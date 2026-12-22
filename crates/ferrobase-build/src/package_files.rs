@@ -115,7 +115,7 @@ pub(crate) async fn resolve_in_root(
     }
     // The resolver follows links. When the path as written is in the package, the file that it names is a link out;
     // else the import leaves the package by its own path.
-    let written: PathBuf = Path::new(importer).parent().map(|dir| crate::sources::normalize(&dir.join(args.specifier))).unwrap_or_default();
+    let written: PathBuf = Path::new(importer).parent().map_or_default(|dir| crate::sources::normalize(&dir.join(args.specifier)));
     if written.starts_with(root) {
         return Ok(Err(Refusal::Outside { file: within(root, &written) }));
     }

@@ -382,7 +382,7 @@ pub async fn operate(args: OperateArgs) -> anyhow::Result<Outcome> {
             }
         }
         Ok(ferrobase_auth::control::Reach::Unreachable { cause }) => {
-            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            let cause = cause.map_or_default(|text| format!(": {text}"));
             anyhow::bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
         }
         Err(error) => anyhow::bail!("{}: {}", error.code, error.message),
@@ -509,7 +509,7 @@ pub async fn change(data: &Path, grant: &str, kind: crate::grants_command::Grant
             }
         }
         Ok(ferrobase_auth::control::Reach::Unreachable { cause }) => {
-            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            let cause = cause.map_or_default(|text| format!(": {text}"));
             anyhow::bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
         }
         Err(error) => anyhow::bail!("{}: {}", error.code, error.message),
@@ -539,7 +539,7 @@ pub async fn fetch(data: &Path, app: &Path, json: bool) -> anyhow::Result<Outcom
             return Ok(refusal_outcome(&refusal, json));
         }
         Ok(ferrobase_auth::control::Reach::Unreachable { cause }) => {
-            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            let cause = cause.map_or_default(|text| format!(": {text}"));
             anyhow::bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
         }
         Err(error) => anyhow::bail!("{}: {}", error.code, error.message),

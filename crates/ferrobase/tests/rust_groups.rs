@@ -224,7 +224,7 @@ fn the_shared_migration_is_what_the_generator_gives() {
         vec![ferrobase::core_package::migrations(), PackageMigrations { package: fbtest.clone(), files: files(2), private_tables }];
     up(&mut conn, &packages).expect("the migrations run");
     let migration = generate(&read_shape(&conn).expect("shape"), &core, &fbtest, &Decisions::default()).expect("generate");
-    let text = migration.map(|migration| render(&migration)).unwrap_or_default();
+    let text = migration.map_or_default(|migration| render(&migration));
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-fbtest/migrations/0003_shared.sql");
     if std::env::var_os("FERROBASE_BLESS").is_some() {
         std::fs::write(&path, &text).expect("write");

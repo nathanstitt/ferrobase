@@ -577,7 +577,7 @@ pub fn pkce() -> (String, String) {
 /// The pairs of the fragment of `url` (after `#`); empty when it has none.
 #[must_use]
 pub fn fragment(url: &str) -> HashMap<String, String> {
-    url.split_once('#').map(|(_, fragment)| pairs(fragment)).unwrap_or_default()
+    url.split_once('#').map_or_default(|(_, fragment)| pairs(fragment))
 }
 
 /// The path and the query of `url`: an absolute URL of the public URL of a test server, or a path as it is.

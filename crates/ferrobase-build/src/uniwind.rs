@@ -881,7 +881,7 @@ fn rebuild<'i>(entries: Vec<serde_json::Value>, parsed: &CssRuleList<'i>) -> Res
                 let label = npm_form::rule_label(&entry);
                 let rule = serde::Deserialize::deserialize(VisitedJson(entry)).map_err(|e| {
                     // Lightning CSS's own deserializer refuses the rule; its npm package does the same in Vite.
-                    let rule = label.map(|label| format!(" (the rule {label})")).unwrap_or_default();
+                    let rule = label.map_or_default(|label| format!(" (the rule {label})"));
                     format!(
                         "a rule from uniwind's visitor{rule}: {e}; Vite with uniwind fails on the same CSS (Lightning CSS cannot \
                          read the rule back), so change or remove the class"

@@ -338,7 +338,7 @@ impl<'a, 'b> State<'a, 'b> {
             self.sources.insert(package.clone(), Source::Npm { npm: npm.clone(), by: "the command".to_owned(), asked: true });
             self.npm_candidates(&package, npm)?;
             self.list_picked(&package, &picked);
-            let candidates = self.candidates.get(&Node::Package(package.clone())).map(Vec::as_slice).unwrap_or_default();
+            let candidates = self.candidates.get(&Node::Package(package.clone())).map_or_default(Vec::as_slice);
             let (set, text) = match &asked.request {
                 Request::Range(range) => {
                     let fits = candidates
@@ -450,7 +450,7 @@ impl<'a, 'b> State<'a, 'b> {
                 self.source_of(&peer, dependant, manifest)?;
                 Node::Package(peer)
             };
-            let candidates = self.candidates.get(&node).map(Vec::as_slice).unwrap_or_default();
+            let candidates = self.candidates.get(&node).map_or_default(Vec::as_slice);
             let set = union_of(candidates.iter().filter(|candidate| range.satisfies(candidate)).cloned().collect());
             self.edges.insert((Node::Package(dependant.clone()), version.clone(), node.clone()), text.clone());
             dependencies.push((node, set));
@@ -671,15 +671,8 @@ const LISTED_VERSIONS: usize = 8;
 impl Explain<'_, '_, '_> {
     /// The candidates of `node` in `set`, from the lowest.
     fn versions(&self, node: &Node, set: &Set) -> Vec<&PackageVersion> {
-        let mut versions: Vec<&PackageVersion> = self
-            .state
-            .candidates
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .filter(|version| set.contains(*version))
-            .collect();
+        let mut versions: Vec<&PackageVersion> =
+            self.state.candidates.get(node).map_or_default(Vec::as_slice).iter().filter(|version| set.contains(*version)).collect();
         versions.sort();
         versions.dedup();
         versions
@@ -714,7 +707,7 @@ impl Explain<'_, '_, '_> {
             Node::Package(package) => match self.state.sources.get(package) {
                 Some(Source::Fixed(_)) => {
                     let version = self.state.candidates.get(node).and_then(|candidates| candidates.first());
-                    version.map(|version| format!(": {package} is installed and stays at ={version}")).unwrap_or_default()
+                    version.map_or_default(|version| format!(": {package} is installed and stays at ={version}"))
                 }
                 Some(Source::Removed) => format!(": the operation uninstalls {package}"),
                 Some(Source::Rust(_) | Source::Npm { .. }) | None => String::new(),

@@ -1287,6 +1287,9 @@ struct Started {
     push: Arc<push_service::PushService>,
     /// The convert service: the one of the process, kept for the stop.
     convert: Arc<ferrobase_convert::service::Convert>,
+    /// The org gate of the backend (ruling 24 of plan mail-2), which the Rust packages of the start hold; the test
+    /// routes of `test-support` hold it too.
+    convert_background: ferrobase_convert::service::BackgroundGate,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1746,6 +1749,7 @@ async fn start(
         push,
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
+        convert_background,
         rust: _,
         js_listeners: _,
         rust_functions,
@@ -1938,6 +1942,7 @@ async fn start(
             channels: rust_channels,
             publisher: channels.clone(),
             convert: convert.clone(),
+            convert_background: convert_background.clone(),
             supervised: supervisor.clone(),
         })
         .await?;
@@ -2132,6 +2137,7 @@ async fn start(
         mailer,
         push,
         convert,
+        convert_background,
         backup,
         control,
         tls,

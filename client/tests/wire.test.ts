@@ -259,6 +259,45 @@ describe('ruleToWire', () => {
         expectWire(ruleToWire({ not: { and: [exists] } }), { _not: { _and: [{ _exists: { _collection: 'members', _on: { user: { _user: 'id' } } } }] } })
     })
 
+    it('writes a join step as _through, and refuses a step with no field of the other collection', () => {
+        const step = (where: [RuleExpr, RuleExpr][]): RuleExpr => ({
+            exists: { collection: 'members', where: [[{ other: 'mailbox' }, { field: 'mailbox' }]], through: { collection: 'ferrobase/group_members', where } },
+        })
+        expectWire(
+            ruleToWire(
+                step([
+                    [{ other: 'group_id' }, { other: 'group_id' }],
+                    [{ other: 'user' }, { user: 'id' }],
+                ])
+            ),
+            {
+                _exists: {
+                    _collection: 'members',
+                    _on: { mailbox: { _field: 'mailbox' } },
+                    _through: { _collection: 'ferrobase/group_members', _on: { group_id: { _other: 'group_id' }, user: { _user: 'id' } } },
+                },
+            }
+        )
+        expect(() => ruleToWire(step([[{ other: 'user' }, { user: 'id' }]]))).toThrow(new Error('a join step of an exists needs a pair with a field of the other collection'))
+        expect(() => ruleToWire(step([]))).toThrow(new Error('a join step of an exists takes 1 to 8 pairs'))
+        const twice = step([
+            [{ other: 'group_id' }, { other: 'group_id' }],
+            [{ other: 'group_id' }, { value: 'x' }],
+        ])
+        expect(() => ruleToWire(twice)).toThrow(new Error('a join step of an exists names the field "group_id" of the join collection twice'))
+        expect(() => ruleToWire(step([[{ other: 'group_id' }, { value: null }]]))).toThrow(new Error(NULL_PAIR))
+        // `{ other }` as the second part is for a pair of a join step only, and a step has no step of its own.
+        expect(() => ruleToWire(members([[{ other: 'user' }, { other: 'user' }]]))).toThrow(new Error(NOT_VALID))
+        const nested = {
+            exists: {
+                collection: 'members',
+                where: [[{ other: 'a' }, { field: 'a' }]],
+                through: { collection: 'groups', where: [[{ other: 'b' }, { other: 'b' }]], through: { collection: 'x', where: [] } },
+            },
+        } as unknown as RuleExpr
+        expect(() => ruleToWire(nested)).toThrow(new Error(NOT_VALID))
+    })
+
     it('refuses the same other field twice', () => {
         const rule = members([
             [{ other: 'user' }, { user: 'id' }],

@@ -132,7 +132,7 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | A route of a package, `GET` or `HEAD` | `read` |
 | A route of a package, each other method | `read` and `write` (the route can write through `ctx.admin.db`) |
 | `POST /api/files` (the answer is the receipt of the upload) | `write` |
-| `POST /api/files/sign`, `GET /api/files/<id>`, a thumbnail | `read` |
+| `POST /api/files/sign`, `GET /api/files/<id>`, `GET /api/files/limits`, a thumbnail | `read` |
 | `GET /api/packages/help-values` | `read` |
 | `POST /api/push/devices` (the answer is the stored row) | `read` and `write` |
 | `GET /api/push/devices` | `read` |
@@ -1706,10 +1706,10 @@ An active package that fails to start stops the server with `package_start_faile
 
 **`package list`.** `ferrobase package list` shows the field `state` (`active`, `inactive`, or `null` for a JS package) and, for an inactive package, the keys in `missing`. With a server that runs, the state is the state of that server. With no server, the command computes it from the env, the `.env` file, the configuration file and the stored secrets, and the JSON has `"stateSource": "offline"`. An offline state can differ from the next start when the start has a flag that sets a key.
 
-**Keys of a package.** A package declares its settings and secrets. The key is `pkg.<package>.<key>`. The sources of a key are in "Configuration", with these differences:
+**Keys of a package.** A package declares its settings and secrets. The key is `pkg.<package>.<key>`. The short key `<key>` is 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`greeting`, `relay.host`, `queue.perDomain`). A key cannot be below another key of the package (`relay` with `relay.host`), and two keys cannot have one env name (`relay.host` with `relayHost`). The sources of a key are in "Configuration", with these differences:
 
-- The env name is `FERROBASE_PKG_<PACKAGE>_<KEY>`.
-- The section of the configuration file is `[pkg.<package>]`.
+- The env name is `FERROBASE_PKG_<PACKAGE>_<KEY>`, with `_` in the place of each `.` and before each capital (`pkg.mailproto.queue.perDomain` is `FERROBASE_PKG_MAILPROTO_QUEUE_PER_DOMAIN`).
+- The section of the configuration file is `[pkg.<package>]`. A dotted key is a table below it: `[pkg.mailproto.relay]` with `host = "smtp.example"` sets `pkg.mailproto.relay.host`.
 - A setting of a package has no flag. A secret comes from the env, from `.env` or from the stored secrets.
 - A key of an installed package that the package does not declare stops the start. A key of a package that is not installed gives the warning `unknown_package_setting`. An operator can set a key before the install.
 - A key of type `duration` is a text of 1 to 12 digits and one unit: `ms`, `s`, `m`, `h` or `d` (`250ms`, `30s`, `5m`, `2h`, `7d`). `config.get` gives it in milliseconds.
@@ -1775,7 +1775,7 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 
 **STARTTLS and the injection rule.** A client can send bytes after the STARTTLS command in the same packet, and a server that keeps them reads them as commands inside TLS (the fault of CVE-2011-0411). `Conn::start_tls(reply)` stops this. The handler gives the reply of its protocol (for example `220 go\r\n`) and does not write it. The layer checks the mode (`NotStartTls`, `AlreadyTls` and `NoTls` are refusals that write nothing), then drops the bytes of the read buffer of the `Conn` and each byte that the socket has ready (at most 64 KiB), counts them in `dropped_before_tls`, then writes the reply, then runs the handshake. A byte that the client sends after it reads the reply (its ClientHello) is never dropped. The limit: the layer can see its own buffer only. A handler that reads with its own buffer, and not with `Conn::read_line`, must drop that buffer itself before it calls `start_tls`. After the handshake, the `Conn` is a TLS connection with an empty buffer, and `Conn::tls()` gives the server name, the version and the cipher suite.
 
-**Top-level paths.** A Rust package can answer at paths outside `/api/<package>/`, for example `/.well-known/caldav`. A path is `/` and 1 to 8 segments of `a-z`, `0-9`, `.`, `_` and `-`, at most 64 bytes, with no `/` at the end. A request belongs to a path when it is equal to the path or is below it. A path cannot use the core prefixes `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one` and `/__ferrobase`, the paths that `ferrobase dev` refuses for the native client, or a path of another package. Each such path stops the start with `path_conflict`. A page of the web shell at a declared path is hidden by the package.
+**Top-level paths.** A Rust package can answer at paths outside `/api/<package>/`, for example `/.well-known/caldav`. A path is `/` and 1 to 8 segments of `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, at most 64 bytes, with no `/` at the end (`/Autodiscover/Autodiscover.xml`). A request belongs to a path when it is equal to the path or is below it. A path that the package also lists in `exact_paths` takes only itself: a request below it goes to the app (`/mail/config-v1.1.xml` is exact, so `/mail/config-v1.1.xml/x` is the app's). Each path of `exact_paths` must be in `top_level_paths`. An exact path overlaps another path only when that path is equal to it, or lies above it and is not exact. The match is case-sensitive: a path that differs only in case is another path. A path cannot use the core prefixes `/api`, `/ws`, `/ota`, `/.well-known/acme-challenge`, `/assets`, `/index.html`, `/manifest.json`, `/status`, `/message`, `/hot`, `/symbolicate`, `/_one` and `/__ferrobase`, the paths that `ferrobase dev` refuses for the native client, or a path of another package. Each such path stops the start with `path_conflict`. A page of the web shell at a declared path is hidden by the package.
 
 **Shared paths.** A declared path is the package's alone. A package can also claim a path that it shares with the web shell, for example the alias `/calendar` of a package `calendar`. The package gives the claims from its data, so a path can come from a registry that other packages fill. The trait method is `RustPackage::claimed_paths(&self, pool: &PackagePool) -> Vec<SharedPath>`. The default gives no claim. A `SharedPath` has a `path` and a `predicate`, `Fn(&http::Method, &http::HeaderMap) -> bool`. The predicate sees the method and the headers only (no body, no peer, no path). It must not block, because it runs on the request path. A panic in the predicate is caught, and the request goes to the web shell.
 
@@ -2053,6 +2053,167 @@ The specification has the full list (`docs/specs/2026-12-17-dav-package-design.m
 
 **litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and on each warning, with one exception: the warning `delete_fragment` of `basic` (owner decision, 2026-12-20). litmus sends `DELETE <folder>/#ment`. hyper builds the request URI with `http::PathAndQuery::from_shared`, which cuts the request target at `#` before a handler sees it. So `dav` gets a DELETE of the folder. RFC 9112 does not allow `#` in a request target. A second warning, or any other warning, fails the job. The check of the litmus output is `tools/dav-conformance/litmus-check.sh`. The CI job runs its test, `tools/dav-conformance/litmus-check-test.sh`, before litmus. Set `LITMUS` to run another litmus program.
 
+## The mail protocols package (mailproto)
+
+The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it stores and serves mail that its own code delivers, and it keeps the members and addresses up to date. SMTP, submission, IMAP and outbound delivery come in later versions. Its listeners close each connection with `421` or `* BYE` "not yet served" until then. The design is in `docs/specs/2026-12-17-mail-package-design.md`.
+
+The name is `mailproto`, not `mail`, so that an app can have its own JS package `mail`. These names keep `mail`: the app-password scope `mail`, the core settings `mail.*` (see "Email"), the error and log codes `mail_*`.
+
+**Install and activate.** The default build has the feature. An app installs the package when it names `mailproto` in its base set or as a peer (see "Rust packages"). An installed `mailproto` is **inactive** until both required keys are set: `pkg.mailproto.hostname` (the DNS name of the mail server) and `pkg.mailproto.outbound` (`direct`, `relay` or `postmark`). An inactive package has its collections, and they sync. Its routes answer 503 `package_inactive`, it binds no listener and starts no task. Set the keys and restart the server:
+
+```toml
+[pkg.mailproto]
+hostname = "mail.example.org"
+outbound = "relay"
+
+[pkg.mailproto.relay]
+host = "smtp.example.org"
+```
+
+**Settings.** Each key is `pkg.mailproto.<key>` (env `FERROBASE_PKG_MAILPROTO_<KEY>`, with `_` for each `.` and before each capital: `pkg.mailproto.queue.perDomain` is `FERROBASE_PKG_MAILPROTO_QUEUE_PER_DOMAIN`). A key can have up to 3 parts joined by `.`. In a configuration file, a dotted key is a table below `[pkg.mailproto]`. A change applies at a restart.
+
+The core has the types string, int, bool and duration. A list, a number and an enum are `string` keys, and the package parses them at start:
+
+- A **list** is comma-separated, and each item is trimmed. An empty text is an empty list. An empty item (`a,,b`) is refused.
+- A **number** is a decimal text that is finite (`6`, `0.8`).
+- An **enum** is one of the values in the table.
+
+A bad value stops the start of the package with `mail_setting_invalid` and the message `<key>: <why>`. `ferrobase config check` shows these keys as `string`, so a bad value shows only at the start.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `hostname` | string | required | The DNS name of the mail server: the MX target, the EHLO name and a TLS name |
+| `outbound` | enum `direct`, `relay`, `postmark` | required | How mail leaves |
+| `inbound` | enum `smtp`, `webhook` | `smtp` | How mail comes in |
+| `maxMessageBytes` | int | `26214400` | The most bytes of one message |
+| `maxRecipients` | int | `100` | The most recipients of one SMTP transaction |
+| `maxReceivedHeaders` | int | `100` | The most `Received` headers (a loop check) |
+| `maxIndexedParts` | int | `256` | The most parts of one message in its part list |
+| `maxIndexedTextBytes` | int | `1048576` | The most bytes of `body_text` and of `attachment_text` of one message |
+| `extractInlineBytes` | int | `2097152` | The most bytes of a part whose text is extracted at receipt |
+| `defaultQuotaMb` | int | `10240` | The quota of a mailbox with no quota of its own, in MiB (0: none) |
+| `plusSeparator` | string | `+` | The separator of a sub-address (empty: off) |
+| `threadSubjectDays` | int | `60` | The days in which a reply with the same subject joins a thread |
+| `smtpIdle`, `imapIdle` | duration | `5m`, `30m` | The idle limits of a connection |
+| `imapSessionsPerUser`, `imapFetchBatch` | int | `20`, `1000` | IMAP limits |
+| `qresyncRetention` | duration | `30d` | How long expunged UIDs are kept |
+| `listen.maxConnections`, `listen.maxPerAddress` | int | `1024`, `32` | The connection caps of a listener |
+| `dns.servers` | list | the system resolvers | The DNS servers. With `outboundDane` they must pass DNSSEC records |
+| `dnsbl.zones` | list | empty | The DNSBL zones |
+| `dnsbl.action` | enum `reject`, `score` | `reject` | What a listed client gets |
+| `dnsbl.score` | number | `5` | The score of a listed client |
+| `dmarcReject` | enum `reject`, `junk` | `reject` | What a DMARC fail with `p=reject` gets |
+| `arcTrustedSealers` | list | empty | The ARC sealers that are trusted |
+| `junkScore`, `rejectScore` | number | `6`, `15` | The scores of the verdicts `junk` and `reject` |
+| `filterFailure` | enum `accept`, `tempfail` | `accept` | What a failed filter gives |
+| `clamav.address` | string | none | `tcp://host:port` or `unix:/path` |
+| `clamav.timeout`, `clamav.onError` | duration, enum `accept`, `tempfail` | `30s`, `tempfail` | |
+| `rspamd.url` | string | none | The rspamd URL |
+| `rspamd.timeout`, `rspamd.onError` | duration, enum `accept`, `tempfail` | `15s`, `accept` | |
+| `queue.concurrency`, `queue.perDomain` | int | `8`, `2` | Outbound deliveries at one time |
+| `queue.warnAfter`, `queue.lifetime` | duration | `4h`, `5d` | The delay notice and the bounce of a delivery that is not done |
+| `outboundBind4`, `outboundBind6` | string | none | The source addresses of outbound connections |
+| `outboundIps` | list | the A and AAAA of `hostname` | The outbound addresses for SPF |
+| `outboundDane` | bool | `false` | DANE for outbound TLS |
+| `relay.host`, `relay.port`, `relay.username`, `relay.spfInclude` | string, int, string, string | none | The smarthost relay |
+| `relay.security` | enum `starttls`, `tls`, `none` | `starttls` | |
+| `relay.pool`, `relay.timeoutSeconds` | int | `2`, `30` | |
+| `postmark.messageStream` | string | `outbound` | The Postmark message stream |
+| `postmark.webhookSources` | list | empty | The source addresses of the Postmark webhook |
+| `sendLimit.recipients`, `.userHour`, `.userDay`, `.deploymentDay` | int | `100`, `500`, `2000`, `0` | Send limits (0: none) |
+| `containment.enabled`, `.window`, `.minFailures` | bool, duration, int | `true`, `24h`, `5` | Sender containment |
+| `containment.share` | number (0 to 1) | `0.8` | |
+| `dkim.rotateDays` | int | `180` | The days between two DKIM keys (0: no rotation) |
+| `mtaSts.mode` | enum `none`, `testing`, `enforce` | `testing` | |
+| `notifyBatch` | duration | `2m` | The time in which new mail gives one notification |
+| `extract.timeout` | duration | `20s` | The wall time of the text extraction of one part |
+| `extract.maxInputBytes` | int | `16777216` | The most decoded bytes of a part whose text is extracted |
+
+The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecret` and `rspamd.password`. A secret comes from the env, from `.env` or from `ferrobase config secret set` (see "Rust packages"). Many of the keys are for the later versions: this version reads them and checks them.
+
+**Collections.** Each collection is `mailproto/<name>` in JS and `mailproto_<name>` in SQL. The client can sync them as other collections. Only the server writes the fields that it derives.
+
+| Collection | Holds |
+|---|---|
+| `domains`, `domain_groups` | The mail domains, and the groups that get an address on a domain |
+| `mailboxes` | `personal` (one owner) or `shared` mailboxes, with `quota_bytes`, `used_bytes` and `message_count` |
+| `members` | A user or a group (`group_id`, the core `user_groups`) with the role `owner`, `member` or `reader` |
+| `addresses` | One `local_part@domain` to one mailbox or one group. `*` is the catch-all. `source` is `manual` or `rule` |
+| `profiles` | The `email_name`, the personal mailbox and the default identity of each user who is not a guest |
+| `identities` | An address that a user may send as |
+| `folders` | The folders of a mailbox, shared by its members: six special folders and the folders that writers made |
+| `threads`, `thread_states` | Threads, and one summary of each thread (unread, total, flagged, folders) |
+| `messages` | The index of each message (see below) |
+| `states` | The folder and the flags of a message: one row for each message, shared by the members |
+| `deliveries` | The state of each outbound recipient |
+
+**Who reads and writes.** A **member** of a mailbox is a user who is not a guest and has a `members` row of it, direct, or through a group of the user (a row of the core `group_members`). A **writer** is a member with the role `owner` or `member`. The read rule of each collection of a mailbox (`members`, `folders`, `threads`, `thread_states`, `messages`, `states`, `deliveries`) is "a member". The rule reads the core group rows with a join step (see "Rules"), so a user who leaves a group loses the rows at the commit of that delete. A **manager** is a user whose role is in `auth.managerRoles`; with the empty default, no user is a manager.
+
+**Shared state.** Each message has one `states` row, shared by the members of its mailbox: its folder, `seen`, `flagged`, `answered`, `deleted` and `keywords` (labels) are the same for each member. When one writer reads, moves or deletes a message, it is read, moved or deleted for all members. A delete frees the quota at once. A new member reads the existing messages at once, and a member who leaves loses them at once. `thread_states` has one summary for each thread. A group address does not share state: it stores one copy in the personal mailbox of each member of the group. (TinyCld keeps the state of a thread for each user; this package keeps it for each mailbox.)
+
+**Drafts are private.** A draft (`messages.direction = 'draft'`) is private to its author (`sent_by`) until it is sent: no other member reads its `messages` row, its `states` row (`user` = the author), its parts or its search words. A draft has no thread and is in no thread summary. It counts in the quota of its mailbox. At the start and at each hourly run, the reconciler deletes each draft whose author is no longer a writer of its mailbox (the author left, became a `reader` or a guest, or was deleted), and frees its quota.
+
+- A `reader` member reads the mailbox and writes nothing: no state, no folder.
+- A writer changes the folder, the flags and `keywords` of a shared `states` row (not into `drafts`, and only to a folder of the same mailbox), and makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted. The author of a draft changes its flags and `keywords`, not its folder.
+- A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
+- An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
+- **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
+- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
+- The `rule` addresses are the reconciler's: no client writes or deletes one.
+
+**The store.** The package stores each message one time, as its raw bytes in the files store (see "Files"). Copies of one message in many mailboxes share the blob. The `messages` row of a copy is its index: the headers for a list, the thread, a snippet of 200 characters, the part list, the verdict and `delivered_to`.
+
+- The part list has one entry for each leaf part and each `message/rfc822` part (at most `maxIndexedParts`): the IMAP part id, the type, the charset, the encoding, the disposition, the name, the `cid`, the size, and the byte range of its header and body in the blob.
+- `delivered_to` is the address that took the copy, with no plus tag: mail to `ann+news@` has the `delivered_to` of `ann@`. The tag is in the raw bytes. A copy that a group or `postmaster@` with no row fanned out to has no `delivered_to`.
+- `reference_ids` holds the last 20 ids of the `References` header (`references` is an SQLite keyword).
+- `used_bytes` of a mailbox is the sum of the `size` of its messages. A copy counts in each mailbox that holds it. The counter changes in the transaction of each insert and delete. `POST /api/mailproto/reconcile` (a manager) computes the counters again.
+- A message that does not parse is stored with what could be read. Nothing is dropped because it does not parse.
+
+**Reads.** Each route needs a bearer (the session or an API token with the scope `read`). A row that the caller cannot read gives 404, the same as a row that does not exist.
+
+| Route | Answer |
+|---|---|
+| `GET /api/mailproto/messages/<id>/parts/<part id>` | The decoded part. Only `text/plain` is inline; each other part, HTML and SVG too, is an attachment |
+| `GET /api/mailproto/messages/<id>/raw` | The raw message, as an attachment |
+| `GET /api/mailproto/messages/<id>/html` | The sanitized HTML body. 404 `mail_no_html` when the message has none |
+| `POST /api/mailproto/reconcile` | Runs the reconciler (a manager, with the scopes `read` and `write`) |
+
+- A message with the verdict `virus` gives 403 `mail_part_blocked` on each of the three reads.
+- Each answer has `X-Content-Type-Options: nosniff` and a sandbox `Content-Security-Policy`.
+- **HTML.** The first read sanitizes the HTML body with `ammonia` and keeps the result as a file. Scripts, forms, frames, event attributes and unsafe URLs go. A `style` attribute with a URL goes. A remote image (`http`, `https`) keeps its URL in `data-src`, not in `src`, so the page loads nothing: the app decides about remote images. A `cid:` image becomes `/api/mailproto/messages/<id>/parts/<part id>` of the same message.
+- **Images in the app.** An `<img>` sends no bearer, so the `cid` link of an image does not load by itself. The app gets each part with its bearer and puts it in the page, as it does for a `data-src` image that the user allows. When the app shows the HTML in `srcdoc` or `innerHTML`, it sets its own CSP.
+
+**Large rows: use windows.** `body_text` and `attachment_text` are fields of `messages` (up to `maxIndexedTextBytes` each), and sync sends each field. So a subscription to `messages` can send up to 2 MiB for each row. List `threads` (or `thread_states`) for a mailbox view. Subscribe to `messages` with a window (`orderBy` and `limit`, see "Ordered and limited queries") or by keys, never to a whole mailbox.
+
+**Search.** `messages` has a search index (see "Search") on `subject`, `from_address`, `from_name`, `to_text`, `body_text` and `attachment_text`, with the analyzer `words` and the prefix index. A search finds words, not parts of words; with `prefix: true` the last word can be the start of a word. The read rule applies: a user finds only the messages of a mailbox where the user is a member.
+
+**Attachment text.** The text of the main body is made at receipt. The text of each other part (`attachment_text`) is made by a job of the package after the commit, oldest first. A row whose `attachment_text` is null waits for the job; `''` means "done, no text".
+
+- Text parts and `message/rfc822` parts are read in the server process.
+- PDF, DOCX, XLSX, XLS, PPTX, EPUB, RTF, HTML, Markdown, CSV, TSV, ODT, ODS and ODP go to the convert worker (see "Convert") in its **background pool**: `convert.backgroundWorkers` (default 1) workers, and one background call at a time for each org. A full pool makes the job leave the row null and try again when a place is free. No text is lost.
+- The worker has the limits of "Convert" (`convert.memoryMb`, `convert.cpuMs`, the read limit and the seccomp filter on Linux), and the wall time `extract.timeout`. A part above `extract.maxInputBytes` is not sent. The text is cut at `maxIndexedTextBytes`. A failure gives no text for that part and one `debug` line `mail_extract_failed` with the type and the reason kind (`timeout`, `output`, `crash`, `refused`). It never fails a delivery.
+- On macOS (development only) the worker has no memory limit, no read limit and no seccomp filter. Deploy on Linux.
+- An app can add an extractor with the registry `mailproto.extract` (a function, 10 s). Its input is `{ type, name, size, bytes }` (`bytes` is base64 of the decoded part). A result `{ text }` wins over the built-in extractor; `undefined` passes the part on.
+
+**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses; a guest is not a writer, so the next start or hourly run deletes the drafts in that mailbox. The reconciler also makes the six special folders of each new mailbox.
+
+The reconciler runs at start, each hour, after a change of domains, addresses or core groups, and at `POST /api/mailproto/reconcile`. The core does not tell a package about a new user, so **a new user can wait up to one hour** for a profile and an address. Call the route after you add users to skip the wait.
+
+**Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
+
+**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one private draft of the owner of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
+
+**Codes.**
+
+| Code | Status | Cause |
+|---|---|---|
+| `mail_setting_invalid` | stops the start | A key with a bad value. The message names the key |
+| `mail_part_blocked` | 403 | A read of a message with the verdict `virus` |
+| `mail_no_html` | 404 | The message has no HTML body |
+| `mailproto_not_served` | 404 | A top-level path of the package (`/.well-known/mta-sts.txt`, autoconfig, Autodiscover) that a later version serves |
+| `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner, or with only guest owners |
+| `mail_extract_failed` | `debug` line | No text for one part |
+
 ## Packages: client code
 
 A package can have client code: routes, a navigation entry, settings screens and help topics. The app (the shell) shows them. The shell names no package: it reads the list of the packages from the module `ferrobase:packages`.
@@ -2326,6 +2487,30 @@ export default defineSchema({ projects, members, tasks })
 
 The other collection can be a collection of the same package, or `ferrobaseTables.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
 
+An `exists` can have one join step, `through`: the row of the other collection must also have a row of the join collection that meets the second condition. Here a user reads a mail of a box when the user has an access row of the box, or when an access row of the box names a group of the user:
+
+<!-- test: readme-rules -->
+```ts
+const boxes = collection({ fields: { name: text({ required: true }) }, rules: { read: () => and() } })
+const access = collection({
+    fields: { box: relation('boxes', { required: true }), user: relation('users'), group_id: relation('user_groups') },
+})
+const mail = collection({
+    fields: { box: relation('boxes', { required: true }), subject: text() },
+    rules: {
+        read: (row) =>
+            or(
+                exists(access, (a) => and(eq(a.box, row.box), eq(a.user, user.id))),
+                exists(access, (a) => eq(a.box, row.box), {
+                    through: [ferrobaseTables.group_members, (g, a) => and(eq(g.group_id, a.group_id), eq(g.user, user.id))],
+                })
+            ),
+    },
+})
+```
+
+The condition of the step compares a field of the join collection (the first argument) with a field of the other collection (the second argument), a field of the row, a user value or a literal. At least one pair compares a field of the other collection, so that the step is never a cross product. A pair is null-safe, as a pair of `exists`: null matches null. So a pair of the step that compares two fields must have one side that cannot be null (`required`, or `id`), as `group_members.group_id` is; else the schema is refused. Then an access row with no group (`group_id` null) never matches a group. The join collection is a dependency of the rule, as the other collection is: a change of a row of `group_members` queries the subscriptions of `mail` again, so a user that the change removes from a group loses the mail of that group at the commit of the change.
+
 `fieldRules` gives one field its own read rule and write rule:
 
 <!-- test: readme-rules -->
@@ -2348,8 +2533,9 @@ A field that a field read rule names decides who can read the protected field, s
 
 Limits:
 
-- `exists` is one level deep: there is no `exists` inside an `exists`.
-- The condition of an `exists` is equalities joined by `and`, at most 8 of them. A rule has at most 4 `exists`.
+- `exists` is one level deep: there is no `exists` inside an `exists` or inside its join step.
+- The condition of an `exists` is equalities joined by `and`, at most 8 of them; so is the condition of its join step. A rule has at most 8 `exists`, and an `exists` with `through` counts 2. The limit bounds the tables that one rule reads for each row.
+- An `exists` has at most one join step. The join collection is not the rule's own collection.
 - `exists` is not allowed in a field rule or in a client filter.
 - `inList` takes at most 100 values. `inArray` in a live query filter has the same limit.
 - A subscription holds at most 10 000 rows, for every collection. A larger result is refused with `too_many_rows`; narrow the filter, or use `orderBy` and `limit` (see "Ordered and limited queries"). Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter or a limit.
@@ -2880,6 +3066,7 @@ const byOwner = createCollection(
 - **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
 - **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
 - A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
+- A text group field (text, enum, relation) groups by bytes, as filters and orders compare text: "Foo" and "foo" are two groups.
 - `key` is reserved: a group field or a measure cannot be named `key`.
 - An integer `sum` outside ±(2^53 − 1) is an error (`aggregate_overflow`): JavaScript cannot hold it exactly. Sums and averages of `real` fields can differ in the last bits from a sum that you compute in another order.
 
@@ -3242,6 +3429,10 @@ The answer is `{"id", "size", "type", "name"}`. The server finds the type in the
 | 403 | `not_allowed` | The session is an impersonation session. An impersonation session cannot upload |
 
 An upload that does not end leaves no row and no blob.
+
+After a refusal, the server reads and drops the rest of the body, then closes the connection. So a client that sends its whole body before it reads (a browser does this) gets the answer, not a reset. This read stops after 20 seconds in all, or after 5 seconds with no data. When the body is still not finished then, the connection is reset.
+
+To refuse a large file before it is sent, read the limit with `GET /api/files/limits` (a bearer with the scope `read`). The answer is `{"maxUploadMb": 100, "maxUploadBytes": 104857600}`, with `Cache-Control: no-store`. A request with no bearer gets `401 invalid_token`. A file field can have a smaller `maxBytes`.
 
 ### Attach
 
@@ -3725,6 +3916,7 @@ The message of each failure is fixed: no text of the worker reaches the caller, 
 | Limit | Value | When it is passed |
 |---|---|---|
 | Workers at one time | `convert.workers` (2) | The call waits for a place for `convert.waitMs` (30 s), then `server_busy` |
+| Background workers at one time | `convert.backgroundWorkers` (1; 1 to 64), apart from `convert.workers`. One org runs one background call at a time | The call does not wait: `server_busy` at once. The caller tries again later |
 | Memory of a worker | `convert.memoryMb` (1,024 MiB of address space, `RLIMIT_AS`) | An allocation fails, the worker ends, `convert_failed`. Linux only |
 | CPU time of a worker | `convert.cpuMs` (60 s), rounded up to whole seconds (`RLIMIT_CPU`) | The kernel ends the worker, `convert_failed` |
 | Wall time of a worker | `convert.timeoutMs` (120 s) | The server kills the worker and reads its exit, `convert_failed` |
@@ -3751,9 +3943,15 @@ The worker sets its own limits in this order, before it reads a byte of the requ
 1. It closes each descriptor above 2 with `close_range`. When the kernel refuses `close_range` (`ENOSYS` before 5.9, or `EPERM`), it calls `close` for each descriptor that `/proc/self/fd` lists. So a descriptor that the parent of the server leaked does not reach the worker. This is the one `unsafe` item of `ferrobase-convert`. The owner approved it on 2026-12-19, and on 2026-12-20 confirmed that the approval covers the listing loop.
 2. The resource limits of the table above.
 3. A read limit with Landlock. The worker can read, write and make files only in its private folder (`TMPDIR`). It can also read the font folders. The font folders come from the system fontconfig only (`/etc/fonts` and `/usr/share/fontconfig`). No entry of a home or an XDG folder counts. The worker refuses a font folder that is `/`, that has fewer than two names (`/usr`), or that holds the temporary folder. The server writes a WARN line for each. Fonts in `~/.fonts` are not visible to the worker.
-4. A seccomp filter refuses the network with `EPERM`: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg` and `sendmmsg`. It also refuses the three io_uring calls, because an io_uring could open a socket around the filter. It refuses each call of the x32 ABI too. Each other call is allowed.
+4. A seccomp filter refuses these calls with `EPERM`. It refuses each call of the x32 ABI too. Each other call is allowed: the filter is a deny list, not an allow list.
+   - The network: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg` and `sendmmsg`, and the three io_uring calls, because an io_uring could open a socket around the filter.
+   - Signals to other processes: `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` when their first argument is not the pid of the worker. A signal to the worker itself passes, so `abort()` still works. `tkill`, `pidfd_open`, `pidfd_send_signal` and `pidfd_getfd` always. `fcntl` with `F_SETOWN`, `F_SETSIG` or `F_SETOWN_EX`, because the kernel then sends a signal to the owner of a descriptor. Each other `fcntl` command passes.
+   - Access to other processes: `ptrace`, `process_vm_readv`, `process_vm_writev`, `process_madvise` and `kcmp`. `prlimit64`, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam` and `sched_setattr` when their target is not 0 and not the pid of the worker. `setpriority` and `ioprio_set` when their target is not 0 and not the pid of the worker, and always when they name a process group or a user.
+   - Kernel calls that a conversion does not need: `bpf`, `perf_event_open`, `userfaultfd`, `keyctl`, `add_key`, `request_key`, `kexec_load`, `kexec_file_load`, `init_module`, `finit_module`, `delete_module`, `mount`, `umount2`, `pivot_root`, `chroot`, `setns`, `unshare`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `swapon`, `swapoff`, `reboot`, `acct`, `quotactl`, `syslog`, `settimeofday`, `clock_settime`, `clock_adjtime`, `adjtimex`, `personality`, `name_to_handle_at`, `open_by_handle_at`, `fanotify_init`, `vhangup`, and on x86-64 `iopl` and `ioperm`.
 
-The server starts the worker with an empty environment: only `TMPDIR` is set. `TMPDIR` is a new private folder (mode 0700), and it is the current folder. The stderr of the worker goes to `/dev/null`. The server deletes the folder after the run.
+   When a name of the list has no number on the architecture, the worker stops with exit code 3 and the conversion is `convert_failed`. The filter never runs with a hole.
+
+The server starts the worker in a process group of its own, so a signal to the group of the worker does not reach the server. The server starts the worker with an empty environment: only `TMPDIR` is set. `TMPDIR` is a new private folder (mode 0700), and it is the current folder. The stderr of the worker goes to `/dev/null`. The server deletes the folder after the run.
 
 **`convert.requireLandlock`** (true by default). A kernel before 5.13, or with Landlock off, has no Landlock. There each worker refuses to start, and each conversion is `convert_failed`. The server writes one ERROR line at its start. To convert there with no read limit, set the key to false. The server then writes a WARN line.
 
@@ -4748,6 +4946,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Pushes of server code and of Rust packages | `push.sendsPerMinute` (600 by default) in a window of one minute | `rate_limited`, and nothing is sent |
 | Capture file of push | 10 MiB for `captured-push.jsonl`; one old file `captured-push.jsonl.1` | The file moves to `.1`; the older `.1` is lost |
 | Convert workers at one time | `convert.workers` (2, `--convert-workers`; 1 to 64); a wait of `convert.waitMs` (30 000, `--convert-wait-ms`; 0 to 600 000) | `server_busy` (see "Convert") |
+| Background convert workers at one time | `convert.backgroundWorkers` (1, `--convert-background-workers`; 1 to 64); no wait; one call of an org at a time | `server_busy` at once (see "Convert") |
 | Memory of a convert worker | `convert.memoryMb` (1 024, `--convert-memory-mb`; 64 to 65 536), Linux only | `convert_failed` |
 | CPU time of a convert worker | `convert.cpuMs` (60 000, `--convert-cpu-ms`; 1 000 to 3 600 000), in whole seconds | `convert_failed` |
 | Wall time of a convert worker | `convert.timeoutMs` (120 000, `--convert-timeout-ms`; 1 000 to 3 600 000) | The server kills the worker: `convert_failed` |
@@ -4770,7 +4969,7 @@ Flags of `serve`:
 
 - `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
 - `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
-- `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>` and `--convert-timeout-ms <ms>`: the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
+- `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>`, `--convert-timeout-ms <ms>` and `--convert-background-workers <n>` (1 by default, 1 to 64): the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
 - `--convert-require-landlock <true|false>` (`convert.requireLandlock`, true by default): on Linux, refuse to convert on a kernel with no Landlock, the read limit of a worker. With false, a worker there runs with no read limit, and the server writes a WARN line. It has no effect on macOS (see "Convert").
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
@@ -5128,7 +5327,7 @@ A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subsc
 Each dependency comes from crates.io, except omnidoc.
 
 - **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
-- **`seccompiler`** (`=0.5.0`, Linux only): the network filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
+- **`seccompiler`** (`=0.5.0`, Linux only): the system-call filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
 - **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
 - **`fontconfig-parser`** (`=0.5.9`, Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
 

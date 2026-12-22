@@ -1,0 +1,20 @@
+Message-ID: <related-1@example.test>
+Date: Tue, 15 Dec 2026 11:10:00 +0000
+From: Ann Example <ann@example.test>
+To: bob@example.test
+Subject: A picture in the text
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel-boundary"
+
+--rel-boundary
+Content-Type: text/html; charset=utf-8
+
+<html><head><style>p { color: red; }</style><script>var x = "<b>no</b>";</script></head>
+<body><p>Look&nbsp;at the <i>logo</i> &amp; the text:</p><!-- a comment <p>hidden</p> --><img src="cid:logo@example.test"><p>Bye</p></body></html>
+--rel-boundary
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-ID: <logo@example.test>
+
+iVBORw0KGgpmYWtlIHBuZw==
+--rel-boundary--
