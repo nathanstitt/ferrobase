@@ -5,14 +5,20 @@
 use std::{
     future::Future,
     io::Cursor,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use ferrobase_remote::{
     Exit, RemoteError,
     body::BodySource,
-    http::{Answer, Client, ClientOptions, Origin, Outcome, RequestBody, RequestKind, USER_AGENT, Verbose, should_retry, wait_of},
+    http::{
+        Answer, Client, ClientOptions, Origin, Outcome, Pause, RequestBody, RequestKind, USER_AGENT, Verbose, should_retry,
+        uses_system_proxy, wait_of,
+    },
     store::Credential,
 };
 use reqwest::{
@@ -35,15 +41,50 @@ async fn guarded<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.unwrap_or_else(|_| panic!("the request did not end in {HANG_GUARD:?}"))
 }
 
-/// A client of `url` with the test credential and the `--verbose` writer `verbose`.
+/// The waits between tries that a client asked for. Its pause records the wait and returns at once, so no test waits.
+#[derive(Clone, Default)]
+struct Waits(Arc<Mutex<Vec<Duration>>>);
+
+impl Waits {
+    /// The pause of a client that records into these waits.
+    fn pause(&self) -> Pause {
+        let waits = Arc::clone(&self.0);
+        Arc::new(move |wait| {
+            waits.lock().unwrap_or_else(PoisonError::into_inner).push(wait);
+            Box::pin(std::future::ready(()))
+        })
+    }
+
+    /// The waits so far.
+    fn taken(&self) -> Vec<Duration> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// A client of `url` with the test credential, the `--verbose` writer `verbose` and the pause of `waits`.
+fn client_with(url: &str, verbose: Option<Verbose>, waits: &Waits) -> Result<Client, RemoteError> {
+    let origin = Origin::parse(url)?;
+    Client::new(ClientOptions { origin, credential: Some(Credential::new(TOKEN)), verbose, pause: Some(waits.pause()) })
+}
+
+/// A client of `url` with the test credential and the `--verbose` writer `verbose`; its waits are not read.
 fn client_of(url: &str, verbose: Option<Verbose>) -> Result<Client, RemoteError> {
-    Client::new(ClientOptions { origin: Origin::parse(url)?, credential: Some(Credential::new(TOKEN)), verbose })
+    client_with(url, verbose, &Waits::default())
+}
+
+/// `GET path` of a new client of `url`, as `kind`, with the waits that it asked for.
+async fn get_waits(url: &str, path: &str, kind: RequestKind) -> (Result<Answer, RemoteError>, Vec<Duration>) {
+    let waits = Waits::default();
+    let result = match client_with(url, None, &waits) {
+        Ok(client) => guarded(client.json(Method::GET, path, None, kind, HeaderMap::new())).await,
+        Err(error) => Err(error),
+    };
+    (result, waits.taken())
 }
 
 /// `GET path` of a new client of `url`, as `kind`.
 async fn get(url: &str, path: &str, kind: RequestKind) -> Result<Answer, RemoteError> {
-    let client = client_of(url, None)?;
-    guarded(client.json(Method::GET, path, None, kind, HeaderMap::new())).await
+    get_waits(url, path, kind).await.0
 }
 
 /// The paths that `server` was asked for.
@@ -180,6 +221,7 @@ async fn the_credential_is_never_printed() {
 fn retry_rules() {
     let retried = [Outcome::Connect, Outcome::Cut, Outcome::Status(429), Outcome::Status(503)];
     let final_ = [
+        Outcome::Tls,
         Outcome::Status(200),
         Outcome::Status(204),
         Outcome::Status(400),
@@ -206,6 +248,7 @@ fn retry_rules() {
     assert_eq!(error(Outcome::Cut, RequestKind::Keyed), unknown);
     assert_eq!(error(Outcome::Cut, RequestKind::Once), unknown);
     for kind in [RequestKind::Read, RequestKind::Keyed, RequestKind::Once] {
+        assert_eq!(error(Outcome::Tls, kind), Some(("tls_failed".to_owned(), Exit::Failure)), "{kind:?}");
         assert_eq!(error(Outcome::Connect, kind), network, "{kind:?}");
         assert_eq!(error(Outcome::Status(503), kind), None, "{kind:?}");
     }
@@ -216,17 +259,46 @@ fn busy() -> Reply {
     Reply::raw(503, &[("retry-after", "0"), ("content-type", "application/json")], br#"{"error":{"code":"busy","message":"busy"}}"#)
 }
 
-/// H4 on the wire, a read: a 503 and then an answer gives the answer; three cuts give `network`.
+/// H4 on the wire, a read: a 503 and then an answer gives the answer after the wait of `Retry-After`; three cuts give
+/// `network` after two waits of 1 s. A cut and then a 503, or a cut and then no connection, stay a read error (exit 8):
+/// the twin of `a_cut_keyed_write_stays_unknown`.
 #[tokio::test]
 async fn retry_rules_of_a_read() {
     let server = FakeServer::start(vec![busy(), Reply::json(200, &json!({"ok": 1}), "req-ok")]).await;
-    let answer = get(&server.url(), "/read", RequestKind::Read).await.map(|answer| answer.body);
-    assert_eq!(answer.map_err(|error| error.code), Ok(json!({"ok": 1})));
+    let (answer, waits) = get_waits(&server.url(), "/read", RequestKind::Read).await;
+    assert_eq!(answer.map(|answer| answer.body).map_err(|error| error.code), Ok(json!({"ok": 1})));
     assert_eq!(paths(&server), ["/read", "/read"]);
+    assert_eq!(waits, [Duration::ZERO]);
 
     let cut = FakeServer::start(vec![Reply::Cut, Reply::Cut, Reply::Cut]).await;
-    assert_eq!(refusal(get(&cut.url(), "/read", RequestKind::Read).await), Err(("network".to_owned(), Exit::Unavailable)));
+    let (result, waits) = get_waits(&cut.url(), "/read", RequestKind::Read).await;
+    assert_eq!(refusal(result), Err(("network".to_owned(), Exit::Unavailable)));
     assert_eq!(paths(&cut), ["/read", "/read", "/read"]);
+    assert_eq!(waits, [Duration::from_secs(1); 2]);
+
+    let cut_then_busy = FakeServer::start(vec![Reply::Cut, busy(), busy()]).await;
+    assert_eq!(refusal(get(&cut_then_busy.url(), "/read", RequestKind::Read).await), Err(("busy".to_owned(), Exit::Unavailable)));
+    let stopped = FakeServer::start(vec![Reply::CutAndStop]).await;
+    assert_eq!(refusal(get(&stopped.url(), "/read", RequestKind::Read).await), Err(("network".to_owned(), Exit::Unavailable)));
+    assert_eq!(stopped.connections(), 1, "the later tries found no listener");
+}
+
+/// H4b: a keyed write that was cut after the send can be done on the server, so it ends as `unknown_outcome` (exit 9)
+/// whatever a later try gives: a 503, or no connection.
+#[tokio::test]
+async fn a_cut_keyed_write_stays_unknown() {
+    let unknown = Err(("unknown_outcome".to_owned(), Exit::Unknown));
+    let cut_then_busy = FakeServer::start(vec![Reply::Cut, busy(), busy()]).await;
+    let client = client_of(&cut_then_busy.url(), None).unwrap();
+    let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), RequestKind::Keyed, HeaderMap::new())).await;
+    assert_eq!(refusal(result), unknown);
+    assert_eq!(paths(&cut_then_busy), ["/write", "/write", "/write"]);
+
+    let stopped = FakeServer::start(vec![Reply::CutAndStop]).await;
+    let client = client_of(&stopped.url(), None).unwrap();
+    let result = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), RequestKind::Keyed, HeaderMap::new())).await;
+    assert_eq!(refusal(result), unknown);
+    assert_eq!(stopped.connections(), 1, "the later tries found no listener");
 }
 
 /// H4 on the wire, `Once`: a 503 is not sent again (the next answer of the server would be a success), and a cut is
@@ -247,14 +319,16 @@ async fn retry_rules_of_once() {
 /// has the same key.
 #[tokio::test]
 async fn retry_rules_of_a_keyed_write() {
-    let limited = Reply::raw(429, &[("retry-after", "0")], b"");
+    let limited = Reply::raw(429, &[("retry-after", "999")], b"");
     let server = FakeServer::start(vec![limited, Reply::json(200, &json!({"seq": 4}), "req-ok")]).await;
-    let client = client_of(&server.url(), None).unwrap();
+    let waits = Waits::default();
+    let client = client_with(&server.url(), None, &waits).unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("idempotency-key", HeaderValue::from_static("key-h4-0123456789"));
     let answer = guarded(client.json(Method::POST, "/write", Some(json!({"ops": []})), RequestKind::Keyed, headers.clone())).await;
     assert_eq!(answer.map(|answer| answer.body).map_err(|error| error.code), Ok(json!({"seq": 4})));
     assert_eq!(paths(&server), ["/write", "/write"]);
+    assert_eq!(waits.taken(), [Duration::from_secs(30)], "Retry-After: 999 waits 30 s");
 
     let cut = FakeServer::start(vec![Reply::Cut, Reply::Cut, Reply::Cut]).await;
     let client = client_of(&cut.url(), None).unwrap();
@@ -298,8 +372,9 @@ async fn path_rules() {
 }
 
 /// H7: an error document gives its code, message and status, with `field` and `reason` in the hint; an error with no
-/// JSON is `invalid_answer` with its status; a success with no JSON is `invalid_answer`; an empty success is `null`; a
-/// body larger than 16 MiB is not read.
+/// JSON is `invalid_answer` with its status and the exit of the status; a success with no JSON is `invalid_answer`; an
+/// empty success is `null`; a body larger than 16 MiB is not read, with a `Content-Length` and with none (the end of
+/// the connection ends the body); a small body with no length is read.
 #[tokio::test]
 async fn answers() {
     let refused = json!({"error": {"code": "invalid_request", "message": "a title is needed", "field": "title", "reason": "required"}});
@@ -310,6 +385,8 @@ async fn answers() {
         Reply::raw(200, &[("content-type", "text/plain")], b"not json"),
         Reply::raw(204, &[], b""),
         Reply::raw(200, &[("content-type", "application/json")], &large),
+        Reply::Unsized { status: 200, body: large.clone() },
+        Reply::Unsized { status: 200, body: br#"{"a":1}"#.to_vec() },
     ])
     .await;
     let url = server.url();
@@ -322,7 +399,10 @@ async fn answers() {
     assert_eq!((error.hint.as_deref(), error.request_id.as_deref()), (Some("field: title; reason: required"), Some("req-422")));
 
     let error = error_of(get(&url, "/b", RequestKind::Read).await);
-    assert_eq!((error.code.as_str(), error.status, error.request_id.as_deref()), ("invalid_answer", Some(502), Some("req-502")));
+    assert_eq!(
+        (error.code.as_str(), error.status, error.exit, error.request_id.as_deref()),
+        ("invalid_answer", Some(502), Exit::Unavailable, Some("req-502"))
+    );
 
     let error = error_of(get(&url, "/c", RequestKind::Read).await);
     assert_eq!((error.code.as_str(), error.status, error.exit), ("invalid_answer", Some(200), Exit::Failure));
@@ -333,6 +413,65 @@ async fn answers() {
     let error = error_of(get(&url, "/e", RequestKind::Read).await);
     assert_eq!((error.code.as_str(), error.exit), ("invalid_answer", Exit::Failure));
     assert!(error.message.contains("16 MiB"), "{error}");
+
+    let error = error_of(get(&url, "/f", RequestKind::Read).await);
+    assert_eq!((error.code.as_str(), error.exit, error.message.contains("16 MiB")), ("invalid_answer", Exit::Failure, true), "{error}");
+
+    let small = get(&url, "/g", RequestKind::Read).await.map(|answer| answer.body);
+    assert_eq!(small.map_err(|error| error.code), Ok(json!({"a": 1})));
+}
+
+/// H10: `Debug` of a request body shows its length and type, never its bytes (a sign-in body holds a password).
+#[test]
+fn a_request_body_debug_hides_the_bytes() {
+    let body = RequestBody::Bytes(br#"{"password":"hunter2-secret"}"#.to_vec(), "application/json");
+    let text = format!("{body:?}");
+    assert!(!text.contains("hunter2"), "the Debug holds the body");
+    assert_eq!(text, "Bytes(29 bytes, application/json)");
+}
+
+/// H11: the proxy of the environment is for `https` only; a loopback `http` origin uses no proxy, which would get the
+/// credential as plain text. (No test sets a proxy variable of its own process, so the choice is tested here.)
+#[test]
+fn the_proxy_is_for_https_only() {
+    let uses = |url: &str| Origin::parse(url).map(|origin| uses_system_proxy(&origin)).map_err(|error| error.code);
+    assert_eq!(uses("https://example.com"), Ok(true));
+    assert_eq!(uses("http://127.0.0.1:3000"), Ok(false));
+    assert_eq!(uses("http://localhost"), Ok(false));
+}
+
+/// H12: a TLS server whose certificate no system root signs gives `tls_failed` (exit 1) after one connection: the
+/// failure is not tried again. The twin `retry_rules_of_a_read` shows that a failed connection is tried again.
+#[tokio::test]
+async fn a_tls_failure_is_not_retried() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap().self_signed(&key).unwrap();
+    let private = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let config = rustls::ServerConfig::builder_with_provider(ferrobase_client_tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.der().clone()], private)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    let serving = ferrobase_spawn::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            // Counted before the server sends its certificate, so before the client can fail.
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = tokio::time::timeout(HANG_GUARD, acceptor.accept(socket)).await;
+        }
+    });
+
+    let (result, waits) = get_waits(&format!("https://127.0.0.1:{port}"), "/x", RequestKind::Read).await;
+    serving.abort();
+    let error = error_of(result);
+    assert_eq!((error.code.as_str(), error.exit), ("tls_failed", Exit::Failure), "{error}");
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "the TLS failure was not tried again");
+    assert_eq!(waits, Vec::<Duration>::new());
 }
 
 /// H8: the body argument: text, `@file`, `@-`; `@` alone is `usage`; stdin is read at most 16 MiB.

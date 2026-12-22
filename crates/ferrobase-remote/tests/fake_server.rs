@@ -20,8 +20,12 @@ use crate::HANG_GUARD;
 pub enum Reply {
     /// An answer with this status, these headers and this body.
     Answer { status: u16, headers: Vec<(String, String)>, body: Vec<u8> },
+    /// An answer with this status and body, with no `content-length`: the end of the connection ends the body.
+    Unsized { status: u16, body: Vec<u8> },
     /// Read the request, then close the connection with no answer.
     Cut,
+    /// Read the request, close the listener, then close the connection with no answer: each later connection fails.
+    CutAndStop,
 }
 
 impl Reply {
@@ -113,23 +117,33 @@ async fn serve(listener: TcpListener, log: Arc<Mutex<Log>>, script: Arc<Mutex<Ve
     while let Ok((stream, _)) = listener.accept().await {
         log.lock().unwrap_or_else(PoisonError::into_inner).connections += 1;
         // A client that never sends its request ends this connection after HANG_GUARD (a failure path only).
-        let _ = tokio::time::timeout(HANG_GUARD, answer(stream, &log, &script)).await;
+        if let Ok(Some(stream)) = tokio::time::timeout(HANG_GUARD, answer(stream, &log, &script)).await {
+            // The listener closes before the connection, so the client sees the cut only when no new connection can
+            // reach the server.
+            drop(listener);
+            drop(stream);
+            return;
+        }
     }
 }
 
-/// Reads one request of `stream`, records it, and gives the next reply of the script.
-async fn answer(mut stream: TcpStream, log: &Mutex<Log>, script: &Mutex<VecDeque<Reply>>) {
-    let Some(seen) = read_request(&mut stream).await else {
-        return;
-    };
+/// Reads one request of `stream`, records it, and gives the next reply of the script. Gives the stream back for
+/// [`Reply::CutAndStop`].
+async fn answer(mut stream: TcpStream, log: &Mutex<Log>, script: &Mutex<VecDeque<Reply>>) -> Option<TcpStream> {
+    let seen = read_request(&mut stream).await?;
     log.lock().unwrap_or_else(PoisonError::into_inner).requests.push(seen);
     let reply = script.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
-    let (status, headers, body) = match reply {
-        Some(Reply::Cut) => return,
-        Some(Reply::Answer { status, headers, body }) => (status, headers, body),
-        None => (200, vec![("content-type".to_owned(), "application/json".to_owned())], b"{}".to_vec()),
+    let (status, headers, body, sized) = match reply {
+        Some(Reply::Cut) => return None,
+        Some(Reply::CutAndStop) => return Some(stream),
+        Some(Reply::Answer { status, headers, body }) => (status, headers, body, true),
+        Some(Reply::Unsized { status, body }) => (status, Vec::new(), body, false),
+        None => (200, vec![("content-type".to_owned(), "application/json".to_owned())], b"{}".to_vec(), true),
     };
-    let mut head = format!("HTTP/1.1 {status} Fake\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
+    let mut head = format!("HTTP/1.1 {status} Fake\r\nconnection: close\r\n");
+    if sized {
+        head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -137,6 +151,7 @@ async fn answer(mut stream: TcpStream, log: &Mutex<Log>, script: &Mutex<VecDeque
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&body).await;
     let _ = stream.shutdown().await;
+    None
 }
 
 /// The request of `stream`: the head up to the empty line, then `content-length` bytes of body.

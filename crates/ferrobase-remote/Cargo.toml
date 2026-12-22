@@ -34,6 +34,8 @@ reqwest.workspace = true
 ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 # The wait of `Retry-After` and the file of a streamed body.
 tokio.workspace = true
+# The type of a TLS failure in the source chain of an error (`tls_failed`).
+rustls.workspace = true
 
 # The owner check of the private files (`geteuid`, safe).
 [target.'cfg(unix)'.dependencies]
@@ -46,6 +48,10 @@ serde_json.workspace = true
 toml.workspace = true
 # The private configuration directories of the tests (mode 0700).
 tempfile.workspace = true
+# The TLS server of `http::a_tls_failure_is_not_retried`, with a certificate that no system root signs.
+rcgen.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
 
 [[test]]
 name = "integration"

@@ -3,19 +3,23 @@
 //!
 //! - [`Origin::parse`] refuses, before any connection, a URL that is not an origin (`usage`) and plain `http` to a
 //!   host that is not `localhost` or a loopback IP (`insecure_url`).
-//! - Each request goes to the origin of the client and a path; the client follows no redirect (`redirect_refused`)
-//!   and uses no proxy, so the credential goes to that origin only.
+//! - Each request goes to the origin of the client and a path; the client follows no redirect
+//!   (`redirect_refused`), so the credential goes to that origin only. An `https` origin uses the proxy of the
+//!   environment (a `CONNECT` tunnel: the credential is inside TLS); a loopback `http` origin uses no proxy.
 //! - A read and a keyed write are tried again after a connect failure, a cut answer, 429 and 503, at most
-//!   [`MAX_TRIES`] times; a request of [`RequestKind::Once`] is never sent again. The decisions are the pure functions
-//!   [`should_retry`] and [`wait_of`].
+//!   [`MAX_TRIES`] times; a request of [`RequestKind::Once`] is never sent again; a TLS failure (`tls_failed`) is never
+//!   tried again. A keyed write that was cut once and does not succeed later is `unknown_outcome`. The decisions are
+//!   the pure functions [`should_retry`] and [`wait_of`]; the wait itself is [`ClientOptions::pause`].
 //! - The credential is in a [`Credential`] (erased on drop). `Debug` of [`Client`] and the `--verbose` line never show
 //!   it, and no error holds it.
 
 use std::{
     fmt,
+    future::Future,
     io::Write,
     net::IpAddr,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -160,7 +164,7 @@ pub enum RequestKind {
     /// A read: sent again after a connect failure, a cut answer, 429 and 503. A cut on the last try is `network`.
     Read,
     /// A write with an `Idempotency-Key`: the server gives the stored answer for a repeat, so it is sent again as a
-    /// read. A cut on the last try is `unknown_outcome`.
+    /// read. When a try was cut after the send and no later try succeeds, the result is `unknown_outcome`.
     Keyed,
     /// A call or a route other than `GET`/`HEAD`: never sent again. A cut is `unknown_outcome`.
     Once,
@@ -173,17 +177,25 @@ pub enum Outcome {
     Status(u16),
     /// No connection was made, so the request was not sent.
     Connect,
+    /// The TLS handshake failed (for example, the server certificate is not trusted), so the request was not sent. A
+    /// new try gives the same result, so there is none.
+    Tls,
     /// The request was sent and no full answer came.
     Cut,
 }
 
 impl Outcome {
-    /// The error of a try with no answer for a request of `kind`: `network` (exit 8) when the request was not sent or
-    /// is a read; `unknown_outcome` (exit 9) when a write or a call was sent. `None` for an answer.
+    /// The error of a try with no answer for a request of `kind`: `tls_failed` (exit 1) for a failed handshake;
+    /// `network` (exit 8) when the request was not sent or is a read; `unknown_outcome` (exit 9) when a write or a call
+    /// was sent. `None` for an answer.
     #[must_use]
     pub fn error(&self, kind: RequestKind) -> Option<RemoteError> {
         match (self, kind) {
             (Outcome::Status(_), _) => None,
+            (Outcome::Tls, _) => Some(
+                RemoteError::new("tls_failed", "the TLS handshake with the server failed", Exit::Failure)
+                    .with_hint("the server certificate must be valid for its name and signed by a root that the system trusts"),
+            ),
             (Outcome::Connect, _) => Some(RemoteError::network("the client could not connect to the server")),
             (Outcome::Cut, RequestKind::Read) => Some(RemoteError::network("the connection ended before the full answer came")),
             (Outcome::Cut, RequestKind::Keyed | RequestKind::Once) => Some(
@@ -215,6 +227,17 @@ pub fn wait_of(headers: &HeaderMap) -> Duration {
 /// A shared writer for the `--verbose` lines (the stderr of the command).
 pub type Verbose = Arc<Mutex<dyn Write + Send>>;
 
+/// The wait between two tries. A test gives one that records the time and returns at once.
+pub type Pause = Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// `true` when the client of `origin` uses the proxy of the environment (`HTTPS_PROXY`, …): for `https` only. Through
+/// a proxy, `https` is a `CONNECT` tunnel, so the credential goes inside TLS to the server. For a loopback `http`
+/// origin, a proxy would get the credential as plain text, so the client uses no proxy.
+#[must_use]
+pub fn uses_system_proxy(origin: &Origin) -> bool {
+    origin.url.scheme() == "https"
+}
+
 /// The settings of a [`Client`].
 pub struct ClientOptions {
     /// The origin of each request.
@@ -223,6 +246,8 @@ pub struct ClientOptions {
     pub credential: Option<Credential>,
     /// Where `--verbose` writes one line for each try: method, path, status, request id and milliseconds.
     pub verbose: Option<Verbose>,
+    /// The wait between two tries; `None` is the real wait (`tokio::time::sleep`).
+    pub pause: Option<Pause>,
 }
 
 /// The HTTP client of one context: one origin and one credential.
@@ -230,6 +255,7 @@ pub struct Client {
     origin: Origin,
     credential: Option<Credential>,
     verbose: Option<Verbose>,
+    pause: Option<Pause>,
     http: reqwest::Client,
 }
 
@@ -257,14 +283,23 @@ pub struct Answer {
     pub body: Value,
 }
 
-/// The body of a request.
-#[derive(Clone, Debug)]
+/// The body of a request. `Debug` shows the length and the type only: a body can hold a password.
+#[derive(Clone)]
 pub enum RequestBody {
     /// These bytes, with this `Content-Type`.
     Bytes(Vec<u8>, &'static str),
     /// The bytes of this file, streamed with its length, with this `Content-Type`; the file is opened again for each
     /// try.
     File(PathBuf, &'static str),
+}
+
+impl fmt::Debug for RequestBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RequestBody::Bytes(bytes, content_type) => write!(formatter, "Bytes({} bytes, {content_type})", bytes.len()),
+            RequestBody::File(path, content_type) => write!(formatter, "File({}, {content_type})", path.display()),
+        }
+    }
 }
 
 /// The end of the read of an answer body.
@@ -276,8 +311,9 @@ enum ReadFail {
 }
 
 impl Client {
-    /// A client for `options`: rustls with the roots of the system and HTTP/1.1 only, no redirect, no proxy, no
-    /// retry of `reqwest` (the client has its own), and the user agent [`USER_AGENT`].
+    /// A client for `options`: rustls with the roots of the system and HTTP/1.1 only, no redirect, the proxy of the
+    /// environment for `https` only (see [`uses_system_proxy`]), no retry of `reqwest` (the client has its own), and
+    /// the user agent [`USER_AGENT`].
     ///
     /// # Errors
     ///
@@ -292,17 +328,17 @@ impl Client {
             ferrobase_client_tls::Alpn::Http1,
         )
         .map_err(|_| RemoteError::network("the client could not make its TLS settings"))?;
+        let tls = if uses_system_proxy(&options.origin) { tls } else { tls.no_proxy() };
         let http = tls
             .redirect(redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .no_proxy()
             .http1_only()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_BOUND)
             .read_timeout(READ_BOUND)
             .build()
             .map_err(|_| RemoteError::network("the client could not make its HTTP client"))?;
-        Ok(Client { origin: options.origin, credential: options.credential, verbose: options.verbose, http })
+        Ok(Client { origin: options.origin, credential: options.credential, verbose: options.verbose, pause: options.pause, http })
     }
 
     /// The origin of each request of this client.
@@ -366,6 +402,8 @@ impl Client {
     ) -> Result<Answer, RemoteError> {
         let url = self.origin.url_of(path)?;
         let mut tries = 0;
+        // A try was sent and cut, so the server can have done the request.
+        let mut sent = false;
         loop {
             tries += 1;
             let started = Instant::now();
@@ -387,21 +425,34 @@ impl Client {
                         Err(ReadFail::TooLarge) => (Outcome::Status(status), Some((headers, Err(status)))),
                     }
                 }
+                Err(error) if is_tls_failure(&error) => (Outcome::Tls, None),
                 Err(error) if error.is_connect() => (Outcome::Connect, None),
+                // Each other error (a timeout, a file that fails to read while it streams, a cut) can come after the
+                // server got the request, so it counts as a cut: a write then ends as `unknown_outcome` (fail closed).
                 Err(_) => (Outcome::Cut, None),
             };
+            sent |= outcome == Outcome::Cut;
             let request_id = answer.as_ref().and_then(|(headers, _)| request_id_of(headers));
             self.trace(&method, path, &outcome, request_id.as_deref(), started.elapsed());
             if should_retry(kind, &outcome, tries) {
                 let wait = answer.as_ref().map_or(DEFAULT_WAIT, |(headers, _)| wait_of(headers));
-                tokio::time::sleep(wait).await;
+                match &self.pause {
+                    Some(pause) => pause(wait).await,
+                    None => tokio::time::sleep(wait).await,
+                }
                 continue;
             }
-            return match (answer, outcome.error(kind)) {
+            let result = match (answer, outcome.error(kind)) {
                 (_, Some(error)) => Err(error),
                 (Some((headers, Ok(bytes))), None) => finish(status_of(outcome), headers, request_id, &bytes),
                 (Some((_, Err(status))), None) => Err(too_large(status, request_id)),
                 (None, None) => Err(RemoteError::network("no answer came")),
+            };
+            // A keyed write whose earlier try was sent and cut can be done on the server: a later failure (no
+            // connection, a 503) does not show that it is not, so the result stays unknown.
+            return match (kind, sent, result) {
+                (RequestKind::Keyed, true, Err(later)) => Err(unknown_after_cut(&later)),
+                (_, _, result) => result,
             };
         }
     }
@@ -414,6 +465,7 @@ impl Client {
         let status = match outcome {
             Outcome::Status(status) => status.to_string(),
             Outcome::Connect => "no-connection".to_owned(),
+            Outcome::Tls => "tls-failed".to_owned(),
             Outcome::Cut => "cut".to_owned(),
         };
         let line = format!("{method} {path} {status} {} {}ms", request_id.unwrap_or("-"), elapsed.as_millis());
@@ -460,6 +512,24 @@ async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, ReadFail
     Ok(bytes)
 }
 
+/// `true` when the source chain of `error` holds a `rustls` error: the TLS handshake failed. A `rustls` error comes
+/// wrapped in `std::io::Error`s (two of them with reqwest 0.13), whose `source` skips the wrapped error, so the walk
+/// goes into the wrapped error of each `io::Error`.
+fn is_tls_failure(error: &reqwest::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        if error.is::<rustls::Error>() {
+            return true;
+        }
+        let wrapped = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref);
+        current = match wrapped {
+            Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+            None => error.source(),
+        };
+    }
+    false
+}
+
 /// The `X-Request-Id` of `headers`, when it is text.
 fn request_id_of(headers: &HeaderMap) -> Option<String> {
     headers.get(REQUEST_ID).and_then(|value| value.to_str().ok()).map(str::to_owned)
@@ -469,8 +539,18 @@ fn request_id_of(headers: &HeaderMap) -> Option<String> {
 fn status_of(outcome: Outcome) -> u16 {
     match outcome {
         Outcome::Status(status) => status,
-        Outcome::Connect | Outcome::Cut => 0,
+        Outcome::Connect | Outcome::Tls | Outcome::Cut => 0,
     }
+}
+
+/// The `unknown_outcome` error of a keyed write whose earlier try was cut after the send and whose last try gave
+/// `later`.
+fn unknown_after_cut(later: &RemoteError) -> RemoteError {
+    let message = format!(
+        "an earlier try was cut after the request was sent, and the last try gave `{}`; the change may or may not be done",
+        later.code
+    );
+    RemoteError::unknown_outcome(message).with_hint("read the data again to see if the change is done")
 }
 
 /// The `invalid_answer` error of a body larger than [`MAX_TEXT_BODY`].
