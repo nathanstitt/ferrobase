@@ -33,6 +33,16 @@ afterEach(() => {
     for (const connection of connections.splice(0)) connection.close()
 })
 
+// The codes that the connections of a test reported. With no `onProtocolError`, a connection gives each one to
+// `reportError`, which prints its stack from a test that passes; here each test checks its codes.
+const reported: string[] = []
+const onProtocolError = (error: FerrobaseError) => {
+    reported.push(error.code)
+}
+afterEach(() => {
+    reported.length = 0
+})
+
 /** Counts the `ready` frames of `connection` from now on; call it right after `connect`. */
 function readyCounter(connection: Connection): (count: number) => Promise<void> {
     let readies = 0
@@ -59,7 +69,7 @@ const readyCounters = new WeakMap<Connection, (count: number) => Promise<void>>(
 
 /** `connect`, with a counter of its `ready` frames for `untilReadyCount`. */
 function connected(options: Parameters<typeof connect>[0]): Connection {
-    const connection = connect(options)
+    const connection = connect({ onProtocolError, ...options })
     readyCounters.set(connection, readyCounter(connection))
     connections.push(connection)
     return connection
@@ -98,6 +108,7 @@ describe('a revoke on the real server', () => {
         expect(sendStateOf(connection).timers).toBe(0)
         expect(signOuts).toBe(0)
         expect(auth.lastUserId).toBe(alice)
+        expect(new Set(reported)).toEqual(new Set(['session_ended']))
     })
 
     it('set-role: 4004, a new connection with the new role, and a new snapshot', async () => {
@@ -225,7 +236,7 @@ describe('the queue and the user (plan Correction 4)', () => {
         const auth = await signedIn('alice')
         const storage = memoryQueue()
         const fake = socketsWithEvents()
-        const connection = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory })
+        const connection = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory, onProtocolError })
         connections.push(connection)
         const queue = connection.queue
         if (queue === undefined) throw new Error('a connection with a queue has a queue')
@@ -237,6 +248,7 @@ describe('the queue and the user (plan Correction 4)', () => {
         socket.receive(readyOf(bob))
         expect(connection.status()).toBe('closed')
         expect(writeFrames(socket)).toEqual([])
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
         // The store kept the entry: the next connection of the user loads it.
         const again = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory })
         connections.push(again)
@@ -271,11 +283,12 @@ describe('the queue and the user (plan Correction 4)', () => {
     it('with a queue and no user after the read, the connection stops with signed_out and opens no socket', async () => {
         const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
         const fake = socketsWithEvents()
-        const connection = connect({ url: URL, auth, queue: memoryQueue(), webSocketFactory: fake.factory })
+        const connection = connect({ url: URL, auth, queue: memoryQueue(), webSocketFactory: fake.factory, onProtocolError })
         connections.push(connection)
         await expect(connection.write(insert('n1', 'alice'))).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
         expect(connection.status()).toBe('closed')
         expect(fake.sockets).toHaveLength(0)
+        expect(new Set(reported)).toEqual(new Set(['signed_out']))
     })
 
     it('with a queue and no user, connect after the read of lastUserId throws signed_out', async () => {
@@ -299,7 +312,7 @@ describe('the queue and the user (plan Correction 4)', () => {
         const auth = await signedIn('alice', memoryStorage(), plainStorage)
         const storage = memoryQueue()
         const fake = socketsWithEvents()
-        const connection = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory })
+        const connection = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory, onProtocolError })
         connections.push(connection)
         const queue = connection.queue
         if (queue === undefined) throw new Error('a connection with a queue has a queue')
@@ -320,6 +333,7 @@ describe('the queue and the user (plan Correction 4)', () => {
         const nextQueue = next.queue
         if (nextQueue === undefined) throw new Error('a connection with a queue has a queue')
         await untilEntries(nextQueue, 2)
+        expect(new Set(reported)).toEqual(new Set(['session_ended']))
     })
 
     it('a second 4002 in sequence gives signedOut and keeps the store', async () => {
@@ -327,7 +341,7 @@ describe('the queue and the user (plan Correction 4)', () => {
         const auth = await signedIn('alice', storage)
         const queueStorage = memoryQueue()
         const fake = socketsWithEvents()
-        const connection = connect({ url: URL, auth, queue: queueStorage, webSocketFactory: fake.factory })
+        const connection = connect({ url: URL, auth, queue: queueStorage, webSocketFactory: fake.factory, onProtocolError })
         connections.push(connection)
         const queue = connection.queue
         if (queue === undefined) throw new Error('a connection with a queue has a queue')
@@ -349,5 +363,6 @@ describe('the queue and the user (plan Correction 4)', () => {
         const next = connect({ url: URL, auth, queue: queueStorage, webSocketFactory: fake.factory })
         connections.push(next)
         await untilEntries(queueOf(next), 1)
+        expect(new Set(reported)).toEqual(new Set(['signed_out']))
     })
 })
