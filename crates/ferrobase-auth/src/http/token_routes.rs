@@ -31,25 +31,17 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/tokens/{id}", delete(revoke))
 }
 
-/// The caller of R55 or R56: an API token only. A session is `not_allowed` (remote-cli ruling 15).
-async fn token_caller(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<Caller> {
-    let caller = caller(state, bearer, route).await?;
-    if caller.scopes.is_none() {
-        return Err(AuthError::new("not_allowed", 403, "this route describes an API token"));
-    }
-    Ok(caller)
-}
-
-/// R55: the API token of the request and its user, with no secret.
+/// R55: the API token of the request and its user, with no secret. `caller` refuses a session (`AnyScope`).
 async fn current(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
-    let caller = token_caller(&state, &bearer, "R55").await?;
+    let caller = caller(&state, &bearer, "R55").await?;
     let current = state.auth.blocking(move |auth| auth.api_token_current(&caller)).await?;
     Ok(Json(current).into_response())
 }
 
-/// R56: the revoke of the API token of the request. It names no id, so a token revokes only itself.
+/// R56: the revoke of the API token of the request. It names no id, so a token revokes only itself. `caller` refuses a
+/// session (`AnyScope`).
 async fn revoke_current(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
-    let caller = token_caller(&state, &bearer, "R56").await?;
+    let caller = caller(&state, &bearer, "R56").await?;
     state.auth.blocking(move |auth| auth.api_token_revoke_current(&caller)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

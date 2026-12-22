@@ -54,8 +54,8 @@ pub enum ApiTokenUse {
     Read,
     /// An API token with the scope `admin` passes.
     Admin,
-    /// An API token with any scope passes; a session is refused by the route (R55, R56: the routes of the token
-    /// itself). App passwords, sessions and impersonation do not use it.
+    /// An API token with any scope passes, and the caller check refuses a session (`not_allowed`): R55 and R56, the
+    /// routes of the token itself. App passwords, sessions and impersonation do not use it.
     AnyScope,
 }
 
@@ -111,6 +111,12 @@ pub(crate) fn api_token_allows(route: &str, scopes: ferrobase_sync::auth::Scopes
     } else {
         Err(AuthError::new("insufficient_scope", 403, format!("the route needs an API token with the scope {scope}")))
     }
+}
+
+/// True when the column `api_token` of `route` (an id of [`ROUTES`]) is `AnyScope`: the route is for an API token only,
+/// and the caller check refuses a session (remote-cli ruling 15). An unknown id is false.
+pub(crate) fn api_token_only(route: &str) -> bool {
+    ROUTES.iter().any(|info| info.id == route && info.api_token == ApiTokenUse::AnyScope)
 }
 
 /// When a route needs step-up (spec 19.3, the list of the `step` routes). The route checks it; the tests read it.

@@ -3,7 +3,11 @@
 //! time: a socket test waits on a close.
 use std::collections::BTreeSet;
 
-use ferrobase_auth::test_support::{Reply, SettingsPatch, TestAuth};
+use ferrobase_auth::{
+    api_tokens::{SECRET_LENGTH, is_token_id},
+    http::{ApiTokenUse, ROUTES},
+    test_support::{Reply, SettingsPatch, TestAuth},
+};
 use serde_json::Value;
 
 use crate::api_tokens::{answer, assert_ended, held, list, token_of};
@@ -67,9 +71,14 @@ async fn a_token_describes_itself() {
     assert!(!text.contains(other.id.as_str()), "the body names another token");
 }
 
-/// The secret of the token text `token`: its last 43 characters (base64url can hold `_`).
+/// The secret of the token text `token` (`fb_pat_<id>_<secret>`, the default prefix): the text after the prefix and
+/// the id. The secret is base64url and can hold `_`, so only the first `_` after the id splits.
 fn secret_of(token: &str) -> &str {
-    &token[token.len() - 43..]
+    let rest = token.strip_prefix("fb_pat_").unwrap_or_else(|| panic!("not a token of the default prefix"));
+    let (id, secret) = rest.split_once('_').unwrap_or_else(|| panic!("no separator after the id"));
+    assert!(is_token_id(id), "the id part has the form of a token id");
+    assert_eq!(secret.len(), SECRET_LENGTH, "the secret part has the length of the format");
+    secret
 }
 
 /// C2: a token with only `read`, only `write`, or only `admin` (of a superuser) gets 200 with its own scopes.
@@ -103,10 +112,34 @@ async fn a_token_revokes_itself() {
     let kept = describe(&auth, &other.token).await;
     assert_eq!(kept.status, 200, "the second token still works: {kept:?}");
     let revoked: Vec<_> = auth.events().into_iter().filter(|event| event.event == "api_token.revoked").collect();
-    let names: BTreeSet<_> = revoked.iter().filter_map(|event| event.api_token.clone()).collect();
-    assert_eq!(names, set(&[made.id.as_str()]), "{revoked:?}");
-    assert_eq!(revoked[0].detail["tokenId"], made.id.as_str(), "{revoked:?}");
-    assert_eq!(revoked[0].user.as_deref(), Some(user.id.as_str()), "{revoked:?}");
+    assert_eq!(revoked.len(), 1, "one revoke event: {revoked:?}");
+    let event = &revoked[0];
+    assert_eq!(event.api_token.as_deref(), Some(made.id.as_str()), "{event:?}");
+    assert_eq!(event.detail["tokenId"], made.id.as_str(), "{event:?}");
+    assert_eq!(event.user.as_deref(), Some(user.id.as_str()), "{event:?}");
+    // The actor is the token: its user, with no session (R31 writes the session of the caller).
+    assert_eq!(event.actor.as_deref(), Some(user.id.as_str()), "{event:?}");
+    assert_eq!(event.session, None, "the actor is the token, not a session: {event:?}");
+}
+
+/// The routes of `AnyScope` are R55 and R56, and each refuses a session with `not_allowed` (fail closed: the check is
+/// of the column, so a new `AnyScope` route refuses a session with no code of its own).
+#[tokio::test]
+async fn any_scope_routes_refuse_a_session() {
+    let routes: Vec<_> = ROUTES.iter().filter(|route| route.api_token == ApiTokenUse::AnyScope).collect();
+    let ids: BTreeSet<String> = routes.iter().map(|route| route.id.to_string()).collect();
+    assert_eq!(ids, set(&["R55", "R56"]));
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let (signed, made) = token_of(&auth, &user, &["read"]).await;
+    for route in &routes {
+        let path = format!("/api/auth{}", route.path);
+        let reply =
+            auth.http().with_bearer(&signed.access_token).send(route.method.as_str(), &path, Some("application/json"), Vec::new()).await;
+        assert_eq!(answer(&reply), (403, "not_allowed".to_string()), "{} with a session: {reply:?}", route.id);
+    }
+    // The positive control: the token of the same user passes R55.
+    assert_eq!(describe(&auth, &made.token).await.status, 200);
 }
 
 /// C4: a session bearer gets 403 `not_allowed` on R55 and R56, and the tokens of its user stay live.
