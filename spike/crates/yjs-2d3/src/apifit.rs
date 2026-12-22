@@ -54,7 +54,7 @@ never types a root of the server document.
    (vendor/yrs/src/block_store.rs:222) merges the chain from right to left; each step appends a clone of the merged
    content on its right (`ItemContent::try_squash`, block.rs:2124-2139), and the merged blocks are dropped only after
    the loop. The input of this case is under the 256 KiB update limit, so the limit does not stop it. y-octo grows
-   linearly (about 370 bytes for each struct). If yrs is chosen, a vendored change to the squash is necessary.
+   linearly (about 380 bytes for each struct). If yrs is chosen, a vendored change to the squash is necessary.
 4. yrs refuses a Yjs-valid update (an item whose parent is a value; JavaScript Yjs 13.6.33 and y-octo apply it) and
    keeps a part of it (the value-parent row). If yrs is chosen, `YDoc::apply` needs a poison on any error after the
    decode.

@@ -259,7 +259,7 @@ pub const BIG_SIZES_MIB: [usize; 2] = [64, 128];
 ///   with no reservation from a false count;
 /// - `any_array_nulls`: one item whose `Any` value is an array of `null`s (1 input byte each) that fills the input;
 /// - `content_any_nulls`: one item whose content is a list of `null`s (1 input byte each) that fills the input;
-/// - `struct_chain`: one client with many items of one `null` each, each item to the right of the one before (about 8
+/// - `struct_chain`: one client with many items of one `null` each, each item to the right of the one before (about 7
 ///   input bytes for each struct), as in a long text typed one character at a time.
 pub const BIG_SHAPES: [&str; 5] = ["nested_maps_8", "nested_maps_8_honest", "any_array_nulls", "content_any_nulls", "struct_chain"];
 
@@ -381,8 +381,60 @@ pub fn counted_case(shape: &str, n: u64) -> Option<Vec<u8>> {
         "content_any_nulls" => item_update(5, 8, n, &vec![126; len]),
         "struct_chain" => struct_chain(n, usize::MAX),
         "text_chain" => text_chain(n),
+        "split_by_deletes" => split_by_deletes(n),
+        "split_by_origins" => split_by_origins(n),
         _ => return None,
     })
+}
+
+/// One item of client 5 in the root `t`: a string of `chars` characters "a" (one struct, `chars` content bytes).
+fn long_item(out: &mut Vec<u8>, chars: usize) {
+    var_uint(1, out); // one block
+    var_uint(5, out);
+    var_uint(0, out); // clock
+    out.push(4); // a string, no origin, no parent key
+    var_uint(1, out); // the parent is a root, by name
+    var_string("t", out);
+    var_string(&"a".repeat(chars), out);
+}
+
+/// Integration splits one long item into about `2 n` structs: one update holds a string item of `2 n + 1` characters
+/// (one struct) and a delete set of `n` ranges of length 1 (clocks 1, 3, 5, ...) inside it. The decoder sees 1 struct
+/// and `n` delete ranges; the document gets `2 n + 1` structs (kept and deleted parts that cannot merge).
+fn split_by_deletes(n: u64) -> Vec<u8> {
+    let chars = usize::try_from(2 * n + 1).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    var_uint(1, &mut out); // one client
+    long_item(&mut out, chars);
+    var_uint(1, &mut out); // the delete set: one client
+    var_uint(5, &mut out);
+    var_uint(n, &mut out);
+    for i in 0..n {
+        var_uint(2 * i + 1, &mut out);
+        var_uint(1, &mut out);
+    }
+    out
+}
+
+/// Integration splits one long item at `n` points: one update holds `n` items of client 6 (one character "b" each)
+/// whose left origins are the characters 0, 2, 4, ... of a string item of client 5 of `2 n + 1` characters. The
+/// decoder sees `n + 1` structs; the document gets about `3 n` (the long item in `2 n + 1` parts plus the `n` items).
+fn split_by_origins(n: u64) -> Vec<u8> {
+    let chars = usize::try_from(2 * n + 1).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    var_uint(2, &mut out); // two clients, the higher first
+    var_uint(n, &mut out);
+    var_uint(6, &mut out);
+    var_uint(0, &mut out);
+    for i in 0..n {
+        out.push(4 | 0x80); // a string, a left origin
+        var_uint(5, &mut out);
+        var_uint(2 * i, &mut out);
+        var_string("b", &mut out);
+    }
+    long_item(&mut out, chars);
+    var_uint(0, &mut out); // the delete set: no client
+    out
 }
 
 /// The K11 cases with a huge count, in the order of the task 1 report, then the twin.

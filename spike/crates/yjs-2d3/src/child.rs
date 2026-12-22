@@ -4,7 +4,8 @@
 //!   child result=<ok|code> micros=<decode time> peak_kib_before=<peak before> peak_kib=<peak after> depth_read=<n|->
 //!   bytes=<input size> refused_by=<y-octo limit|integration|decode|->
 //! `refused_by` is set for a refused big case of a y-octo engine: the limit name of a second decode with the same
-//! limits, `integration` when that decode passes, `decode` for another decode error.
+//! limits; when that decode passes, `integration:<limit>` (a second apply on a new document gave that resource limit)
+//! or `integration` (another integration error); `decode` for another decode error.
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -91,7 +92,15 @@ pub fn run(engine: &str, case: &str) -> ExitCode {
                 (true, Some(limits)) => bytes_of(case).map_or_else(
                     || "-".to_string(),
                     |b| match y_octo::Update::decode_v1_with_limits(&b, &limits) {
-                        Ok(_) => "integration".to_string(),
+                        // The decode passes: apply again on a new document to name the integration error.
+                        Ok(_) => match y_octo::Doc::default().apply_update_from_binary_v1_with_origin_and_limits(
+                            &b,
+                            None::<y_octo::Origin>,
+                            &limits,
+                        ) {
+                            Err(y_octo::ReadError::ResourceLimit(name)) => format!("integration:{}", name.replace(' ', "_")),
+                            _ => "integration".to_string(),
+                        },
                         Err(y_octo::ReadError::ResourceLimit(name)) => name.replace(' ', "_"),
                         Err(_) => "decode".to_string(),
                     },

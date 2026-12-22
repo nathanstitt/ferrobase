@@ -851,7 +851,7 @@ fn big_k11(out: &mut String) {
 
     // Counted cases: a given number of entries or structs, just under a y-octo limit, or a yrs chain small enough to run.
     // The last field: `None` runs yrs too; `Some(reason)` does not run yrs (its memory by the square rule).
-    let counted: [(&str, u64, Option<&str>); 15] = [
+    let counted: [(&str, u64, Option<&str>); 22] = [
         ("text_chain", 10_000, None),
         ("text_chain", 20_000, None),
         // 262,094 bytes: under the update limit of 262,144 bytes.
@@ -872,6 +872,16 @@ fn big_k11(out: &mut String) {
         ("any_array_nulls", 999_990, None),
         ("any_array_nulls", 1_999_990, None),
         ("any_array_nulls", 9_999_990, None),
+        // Integration splits one long item: the document gets more structs than the input declares.
+        ("split_by_deletes", 10_000, None),
+        ("split_by_deletes", 100_000, None),
+        ("split_by_deletes", 150_000, None),
+        ("split_by_origins", 10_000, None),
+        // 261,762 bytes: under the update limit of 262,144 bytes.
+        ("split_by_origins", 30_000, None),
+        ("split_by_origins", 150_000, Some("not run: by the square rule of the rows above (10,000 and 30,000 items), about 27 GiB")),
+        // 999,998 items + the long item: just under `max_structs` of `octo-prod`.
+        ("split_by_origins", 999_998, Some("not run: by the square rule of the rows above, about 1.2 TiB")),
     ];
     let mut rows = Vec::new();
     for (shape, n, yrs_not_run) in counted {
@@ -888,7 +898,12 @@ fn big_k11(out: &mut String) {
     let _ = writeln!(
         out,
         "The child builds the bytes (no file), so the peak before holds the input and its build buffer. A chain item \
-         takes about 7 input bytes and an entry 1 byte.\n"
+         takes about 7 input bytes and an entry 1 byte. The split cases: `split_by_deletes` n is one string item of 2n+1 \
+         characters and a delete set of n ranges of length 1 inside it (the document gets about 2n structs); \
+         `split_by_origins` n is the same item and n one-character items of another client whose left origins are \
+         inside it (the document gets about 3n structs). y-octo charges these splits to its integration step budget \
+         (32 x `max_structs`), not to `max_structs`; `integration:integration_steps` in the refused column is a \
+         refusal by that budget after the decode passed, and the memory of the row is what the apply used before it.\n"
     );
     table(out, &BIG_HEAD, &rows);
 
@@ -916,7 +931,7 @@ fn big_k11(out: &mut String) {
     let _ = writeln!(
         out,
         "Each struct and each entry takes at least 1 input byte, so an input under {PROD_MAX_STRUCTS} bytes (the 256 KiB \
-         update limit included) can never pass `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows \
+         update limit included) can never be over `max_structs` or `max_collection_entries` of `octo-prod`. The S5 rows \
          are at most 72,692 bytes.\n"
     );
     table(out, &["Input", "octo-prod apply"], &rows);
