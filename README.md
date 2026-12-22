@@ -2068,7 +2068,7 @@ The connection of the shell, for the code of packages:
 - `createFerrobaseContext(connection, userId)` makes the value. It holds the connection, the user id and one collection for each (package, collection).
 - `FerrobaseProvider` gives the value to the routes and screens below it. The shell mounts it in `app/_layout.tsx`.
 - `useFerrobase()` gives the value. Outside a provider, it throws `FerrobaseError` with the code `ferrobase_provider_missing`.
-- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'core'` is refused.
+- `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'ferrobase'` is refused.
 - `usePackage(name)` binds one package: `usePackage('notes').collection(schema.notes)`.
 
 The value holds one connection. When the shell makes a new `Connection` (a reconnect with a new object, a reload after 4005), it makes a new value and gives it to the provider. React is an optional peer of `@ferrobase/client`.
@@ -2250,7 +2250,7 @@ const tasks = collection({
 export default defineSchema({ projects, members, tasks })
 ```
 
-The other collection can be a collection of the same package, or `core.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
+The other collection can be a collection of the same package, or `ferrobaseTables.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
 
 `fieldRules` gives one field its own read rule and write rule:
 
@@ -2352,11 +2352,11 @@ The names are not "groups" and "group" because `GROUP` and `GROUPS` are SQLite k
 - **Cascades:** a deleted user leaves each group, and a deleted group loses its members. The rows go in the same commit as the delete, and each subscribed client gets the deletes.
 - **Reserved package names:** `group`, `groups` and `user`. A package with such a name would own the tables `group_members` or `user_groups`. The error is `manifest_name`.
 
-A rule of a package tests membership with `exists` on `core.group_members`. This read rule shows a row only to a member of its group:
+A rule of a package tests membership with `exists` on `ferrobaseTables.group_members`. This read rule shows a row only to a member of its group:
 
 ```ts
 rules: {
-    read: (row) => exists(core.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
+    read: (row) => exists(ferrobaseTables.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id))),
 }
 ```
 

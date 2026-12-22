@@ -155,7 +155,7 @@ export default defineManifest({
   - `app`, `ferrobase`, `pkg`, `api`, `admin`, `dev`, `test`, `ota`, `sync`, `ws`, `health`, `metrics`, `assets`, `static`;
   - the first segment of each path below `/api/` that the core serves (`auth`, `files`, `push`, and each that a later part adds);
   - the first word of the name of each core table that starts with `_` (`_files` gives `files`, `_route_codes` gives `route`, `_auth_events` gives `auth`, `_kv` gives `kv`, and so on).
-- The built-in schema has the name `ferrobase`; its collections have no package part in their address and table. `core` is not reserved: it is a package name like any other.
+- The built-in schema has the name `ferrobase`; its collections have no package part in their address and table. `core` is not reserved: it is a package name like any other. The client gives the built-in collections as `ferrobaseTables` and the built-in schema as `ferrobaseSchema` (`@ferrobase/client/schema`).
 - A test lists the core tables and the core routes of the binary and fails when a name of them is not reserved. So a later core table cannot take a name from a package by accident.
 - The name is the identity in each place: the table prefix, the route prefix, the key prefix, the log field, the ledger. The npm name of a package (`@acme/ferrobase-crm`) is only its source. Two sources that give the same name are a conflict (`package_name_taken`).
 - A JS package and a Rust package share one namespace. A JS package cannot take the name of a Rust package that the binary contains, also when that Rust package is not installed (`package_name_reserved_by_binary`). So a later install of the Rust package never meets a JS package of its name.
@@ -1143,7 +1143,7 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 
 **The client package**
 
-- Rulings 26 and 57: `@ferrobase/client/react` gives `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase` (`ferrobase_provider_missing`) and `useFerrobaseCollection({ package?, collection })`. The cache is a field of the value. React is an optional peer of `@ferrobase/client`. The final pass: the cache key holds the collection handle, `package: 'core'` is refused, `usePackage(name)` binds one package, and a new connection needs a new value.
+- Rulings 26 and 57: `@ferrobase/client/react` gives `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase` (`ferrobase_provider_missing`) and `useFerrobaseCollection({ package?, collection })`. The cache is a field of the value. React is an optional peer of `@ferrobase/client`. The final pass: the cache key holds the collection handle, `package: 'ferrobase'` is refused (the name of the built-in schema; `core` is a package name), `usePackage(name)` binds one package, and a new connection needs a new value.
 
 **Native modules (14.3)**
 

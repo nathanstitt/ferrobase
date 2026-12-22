@@ -38,9 +38,9 @@ describe('the filter module', () => {
         expect(Object.keys(fieldRefs('a/b', ['id']))).toEqual(['id'])
     })
     it('F7 refuses each part that a filter of server code cannot hold, at any depth', () => {
-        const { user, exists, core } = schema
+        const { user, exists, ferrobaseTables } = schema
         let other: OtherRef<'ordered'> | undefined
-        const inExists = exists(core.users, (row) => {
+        const inExists = exists(ferrobaseTables.users, (row) => {
             other = row.id
             return eq(row.id, user.id)
         })

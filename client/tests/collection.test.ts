@@ -16,7 +16,7 @@ import {
 } from '../src/index.ts'
 import { holds } from '../src/collection.ts'
 import type { Scalar } from '../src/protocol.ts'
-import { collection, type CompiledCollection, coreSchema, defineSchema, type InferInsert, json } from '../src/schema.ts'
+import { collection, type CompiledCollection, defineSchema, ferrobaseSchema, type InferInsert, json } from '../src/schema.ts'
 import type { Condition } from '../src/wire.ts'
 import { fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
@@ -872,8 +872,8 @@ describe('ferrobaseCollection', () => {
     })
 
     it('reads the own users row whole and the id and name of another user through the typed core collection, addressed by its name', async () => {
-        const users = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), collection: coreSchema.users }))
-        expectTypeOf<FerrobaseRow<typeof coreSchema.users>>().toEqualTypeOf<{
+        const users = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), collection: ferrobaseSchema.users }))
+        expectTypeOf<FerrobaseRow<typeof ferrobaseSchema.users>>().toEqualTypeOf<{
             id: string
             name: string
             role?: string

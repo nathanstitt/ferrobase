@@ -17,7 +17,7 @@
 declare module 'ferrobase:server' {
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
     import type { RpcFunction } from '@ferrobase/client/rpc'
-    import type { CollectionHandle, coreSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
+    import type { CollectionHandle, ferrobaseSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
 
     /**
      * The schemas that the package can address, by package name: `notes: typeof notes` for `packages/notes/schema.ts`. It
@@ -25,12 +25,12 @@ declare module 'ferrobase:server' {
      */
     export interface Schemas {}
 
-    type CoreHandles = (typeof coreSchema)['collections']
+    type FerrobaseHandles = (typeof ferrobaseSchema)['collections']
     type CollectionsOf<S> = S extends { readonly collections: infer C } ? C : never
     type PackageAddress = { [P in keyof Schemas & string]: `${P}/${keyof CollectionsOf<Schemas[P]> & string}` }[keyof Schemas & string]
 
     /** The address of each collection of the app: `<package>/<collection>`, and the name of each core collection (`users`). */
-    export type Address = PackageAddress | (keyof CoreHandles & string)
+    export type Address = PackageAddress | (keyof FerrobaseHandles & string)
 
     type HandleOf<A extends string> = A extends `${infer P}/${infer N}`
         ? P extends keyof Schemas
@@ -38,8 +38,8 @@ declare module 'ferrobase:server' {
                 ? CollectionsOf<Schemas[P]>[N]
                 : never
             : never
-        : A extends keyof CoreHandles
-          ? CoreHandles[A]
+        : A extends keyof FerrobaseHandles
+          ? FerrobaseHandles[A]
           : never
     type Handle<A extends Address> = Extract<HandleOf<A>, CollectionHandle>
     type Specs<A extends Address> = FieldsOf<Handle<A>>

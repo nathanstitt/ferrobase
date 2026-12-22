@@ -299,7 +299,7 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     let packages: Vec<PackageName> = app
         .compiled
         .iter()
-        .filter(|(name, _)| name != PackageName::builtin().as_str() && visible.contains(name))
+        .filter(|(name, _)| name.as_str() != BUILTIN_PACKAGE && visible.contains(name))
         .map(|(name, _)| PackageName::parse(name))
         .collect::<Result<_, _>>()?;
     let mut env = format!("{HEADER}/// <reference types=\"@ferrobase/client/server\" />\n");

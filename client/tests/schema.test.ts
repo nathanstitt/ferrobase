@@ -3,13 +3,13 @@ import {
     and,
     bool,
     collection,
-    core,
-    coreSchema,
     date,
     defineSchema,
     enumOf,
     eq,
     exists,
+    ferrobaseSchema,
+    ferrobaseTables,
     type FieldRef,
     file,
     gt,
@@ -727,18 +727,27 @@ describe('exists', () => {
     })
 
     it('names a core collection ferrobase/<name> in an app, and by its short name in the core schema', () => {
-        const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
+        const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(ferrobaseTables.users, (u) => eq(u.id, user.id)) } }) })
         expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'ferrobase/users', _on: { id: { _user: 'id' } } } })
         const expected = CORE_COMPILED
-        expect(defineSchema(core).compiled).toEqual(expected)
-        expect(coreSchema.compiled).toEqual(expected)
-        expect(coreSchema.users.compiled).toBe(coreSchema.compiled.collections.users)
-        expect(isSchema(coreSchema)).toBe(true)
+        expect(defineSchema(ferrobaseTables).compiled).toEqual(expected)
+        expect(ferrobaseSchema.compiled).toEqual(expected)
+        expect(ferrobaseSchema.users.compiled).toBe(ferrobaseSchema.compiled.collections.users)
+        expect(isSchema(ferrobaseSchema)).toBe(true)
         const selfRef = defineSchema({
-            users: core.users,
-            n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }),
+            users: ferrobaseTables.users,
+            n: collection({ fields: {}, rules: { read: () => exists(ferrobaseTables.users, (u) => eq(u.id, user.id)) } }),
         })
         expect(selfRef.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'users', _on: { id: { _user: 'id' } } } })
+    })
+
+    it('exports the built-in tables as ferrobaseTables and ferrobaseSchema, and no export named core', async () => {
+        // `core` is a package name an app can use, so the module gives no export of that name.
+        const names = Object.keys(await import('../src/schema.ts'))
+        expect(names).toContain('ferrobaseTables')
+        expect(names).toContain('ferrobaseSchema')
+        expect(names).not.toContain('core')
+        expect(names).not.toContain('coreSchema')
     })
 
     it('refuses a first argument that is not a collection definition, naming the collection and rule', () => {
@@ -993,7 +1002,7 @@ describe('the same bytes on two evaluations', () => {
                 rules: {
                     read: (note) => exists(m, (o) => and(eq(o.project, note.project), eq(o.user, user.id))),
                     create: (note) => inList(note.state, ['draft', 'done']),
-                    update: (note) => or(isNull(note.salary), exists(core.users, (u) => eq(u.id, user.id))),
+                    update: (note) => or(isNull(note.salary), exists(ferrobaseTables.users, (u) => eq(u.id, user.id))),
                 },
             })
             return JSON.stringify(defineSchema({ members: m, notes: n }).compiled)
@@ -1030,12 +1039,12 @@ describe('the JSON form of the compiled schema (format 6)', () => {
 
     it('the core schema has format 6 and its read rules in the JSON form, with the manager roles marker', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
-        expect(coreSchema.compiled).toEqual(CORE_COMPILED)
+        expect(ferrobaseSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.
-        expect(Object.keys(coreSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
+        expect(Object.keys(ferrobaseSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
         // The server fills the marker of each private field's read rule and of each write rule of the 2 group
         // collections; the marker is in no other place.
-        const text = JSON.stringify(coreSchema.compiled)
+        const text = JSON.stringify(ferrobaseSchema.compiled)
         expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6 + 2 * 3)
     })
 
