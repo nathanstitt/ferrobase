@@ -13,9 +13,10 @@ use crate::common;
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _, path::Path};
 
 use common::{
-    PUBLIC_URL, example_copy, ferrobase, ferrobase_test, guarded_output,
+    PUBLIC_URL, ferrobase, ferrobase_test, guarded_output,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of},
     private_dir,
+    shard::example_copy_with_no_js_listener,
 };
 use ferrobase::{
     AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings,
@@ -221,7 +222,7 @@ async fn a_shard_level_key_in_org_files_refuses_the_open() {
         ("tls.mode", "package.json", |app, _| set_package_json(app, &["tls", "mode"], json!("files"))),
     ];
     for (key, file, write) in cases {
-        let org = Org::unbuilt(example_copy());
+        let org = Org::unbuilt(example_copy_with_no_js_listener());
         write(org.app.path(), org.data.path());
         let error = refused(org.spec(org.layers("")), &format!("{key} in {file}")).await;
         let message = format!("{error:#}");
@@ -235,7 +236,7 @@ async fn a_shard_level_key_in_org_files_refuses_the_open() {
 /// shard (the size of the pool, the backup directory).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn org_keys_in_org_files_pass() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     set_package_json(app.path(), &["auth", "passwordMinLength"], json!(14));
     let org = Org::built(app);
     private_file(&org.data.path().join(".env"), "FERROBASE_SYNC_MAX_CONNECTIONS=50\n");
@@ -256,7 +257,7 @@ async fn org_keys_in_org_files_pass() {
 async fn an_org_may_only_narrow_fetch_allow_cidr() {
     let toml = "[fetch]\nallowCidr = [\"10.1.0.0/16\"]\n";
     for (shard, what) in [(None, "the supervisor gives no range"), (Some("10.1.2.0/24"), "the org range is wider")] {
-        let org = Org::unbuilt(example_copy());
+        let org = Org::unbuilt(example_copy_with_no_js_listener());
         private_file(&org.data.path().join("ferrobase.toml"), toml);
         let mut layers = org.layers("");
         if let Some(shard) = shard {
@@ -265,7 +266,7 @@ async fn an_org_may_only_narrow_fetch_allow_cidr() {
         let message = format!("{:#}", refused(org.spec(layers), what).await);
         assert!(message.starts_with("shard_level_key") && message.contains("fetch.allowCidr"), "{what}: {message}");
     }
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     private_file(&org.data.path().join("ferrobase.toml"), toml);
     let mut layers = org.layers("");
     layers.set.insert("fetch.allowCidr".to_string(), "10.0.0.0/8,192.168.0.0/16".to_string());
@@ -305,13 +306,13 @@ async fn a_private_target_in_org_files_refuses_the_open() {
         ("files.s3.endpoint", "[files.s3]\nendpoint = \"http://2130706433:80\"\n"),
     ];
     for (key, toml) in cases {
-        let org = Org::unbuilt(example_copy());
+        let org = Org::unbuilt(example_copy_with_no_js_listener());
         private_file(&org.data.path().join("ferrobase.toml"), toml);
         let message = format!("{:#}", refused(org.spec(org.layers("")), toml).await);
         assert!(message.starts_with("private_target") && message.contains(key), "{toml}: {message}");
         assert!(!message.contains("9137") && !message.contains("localhost"), "the message holds no value: {message}");
     }
-    let org = Org::unbuilt(example_copy());
+    let org = Org::unbuilt(example_copy_with_no_js_listener());
     private_file(&org.data.path().join(".env"), "FERROBASE_MAIL_SMTP_HOST=127.0.0.1\n");
     let message = format!("{:#}", refused(org.spec(org.layers("")), "the .env").await);
     assert!(message.starts_with("private_target") && message.contains("mail.smtp.host"), "{message}");
@@ -321,14 +322,14 @@ async fn a_private_target_in_org_files_refuses_the_open() {
 /// may name a public one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_private_target_of_the_supervisor_and_a_public_one_pass() {
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     private_file(&org.data.path().join("ferrobase.toml"), "[mail.smtp]\nhost = \"smtp.example.com\"\n");
     let mut layers = org.layers("FERROBASE_BACKUP_S3_ENDPOINT=http://[::1]:9000\n");
     layers.set.insert("files.s3.endpoint".to_string(), "http://127.0.0.1:9000".to_string());
     let instance = open(org.spec(layers)).await.unwrap().instance;
     close(instance).await;
 
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     let toml = "[files.s3]\nendpoint = \"https://s3.example.com\"\n[backup.s3]\nendpoint = \"https://backup.example.com\"\n";
     private_file(&org.data.path().join("ferrobase.toml"), toml);
     let mut layers = org.layers("");
@@ -338,7 +339,7 @@ async fn a_private_target_of_the_supervisor_and_a_public_one_pass() {
 
     // Public addresses from an org file pass: a literal, the same address in a shorthand form, and IPv6 (fix round 2).
     for host in ["8.8.8.8", "134744072", "2001:4860:4860::8888"] {
-        let org = Org::built(example_copy());
+        let org = Org::built(example_copy_with_no_js_listener());
         private_file(&org.data.path().join("ferrobase.toml"), &format!("[mail.smtp]\nhost = \"{host}\"\n"));
         let opened = open(org.spec(org.layers(""))).await;
         let instance = opened.unwrap_or_else(|error| panic!("the public host {host} passes: {error:#}")).instance;
@@ -351,7 +352,7 @@ async fn a_private_target_of_the_supervisor_and_a_public_one_pass() {
 /// passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_admin_write_of_a_supervisor_key_is_refused() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     set_package_json(app.path(), &["packages"], json!(["fbtest"]));
     let org = Org::built(app);
     let env =
@@ -393,7 +394,7 @@ async fn an_admin_write_of_a_supervisor_key_is_refused() {
 #[test]
 fn the_process_env_is_not_read() {
     const NAME: &str = "FERROBASE_SYNC_NO_SUCH_KEY";
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     let empty = org.layers("").env_file;
     let run = |args: Vec<String>| {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -424,7 +425,7 @@ fn the_process_env_is_not_read() {
 #[test]
 fn the_process_env_does_not_reach_the_bundle() {
     const MARK: &str = "mark-of-the-shard-process-7d1";
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     let layout = app.path().join("app/_layout.tsx");
     let source = std::fs::read_to_string(&layout).unwrap();
     std::fs::write(&layout, source + "console.info('shard-env', process.env.FERROBASE_PUBLIC_X ?? 'none')\n").unwrap();
@@ -449,7 +450,7 @@ fn the_process_env_does_not_reach_the_bundle() {
 /// took it from there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn env_file_gives_secrets() {
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     let env = format!("FERROBASE_SECRET_KEY={MASTER_KEY}\nFERROBASE_LOG_SENTRY_DSN=https://public@127.0.0.1:1/1\n");
     let instance = open(org.spec(org.layers(&env))).await.unwrap().instance;
     let listed = control(org.data.path(), "secret.list", json!({})).await;
@@ -493,7 +494,7 @@ async fn org_sizes_reach_the_pool_and_readers() {
     };
     assert_eq!(shard.org, sizes, "the keys shard.org.*");
 
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     let instance = open(org.spec(org.layers("").with_sizes(&shard.org))).await.unwrap().instance;
     let (pool, readers, idle) = instance.sizes_for_tests();
     let mib = 1024 * 1024;
@@ -520,7 +521,7 @@ async fn default_org_sizes_open_an_app_with_jobs() {
         shared_thread_memory_mb: 64,
         readers: 2,
     };
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     let opened = open(org.spec(org.layers(""))).await;
     let instance = opened.unwrap_or_else(|error| panic!("the default sizes open the example: {error:#}")).instance;
     let (pool, readers, _) = instance.sizes_for_tests();
@@ -535,7 +536,7 @@ async fn default_org_sizes_open_an_app_with_jobs() {
 /// socket. The twin: a standalone instance on a new data directory prints it.
 #[test]
 fn no_setup_token_is_printed() {
-    let org = Org::built(example_copy());
+    let org = Org::built(example_copy_with_no_js_listener());
     let env_file = org.layers("").env_file;
     let run = |supervised: bool| {
         let data = private_dir();

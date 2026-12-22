@@ -228,6 +228,19 @@ fn below_the_horizon_is_refused() {
     assert_eq!(read.through, fx.db.seq().unwrap());
 }
 
+/// A `with_writer` change has no `_seq`: a follow from the number before it is `BelowHorizon { horizon: S + 1 }`, so the
+/// follower reads again in full. The twin: a follow from S + 1 passes, through S + 1.
+#[test]
+fn a_raw_change_in_with_writer_refuses_a_follow_from_the_old_number() {
+    let fx = open();
+    let one = test_id("item-1");
+    let s = fx.write(vec![item(&one, "t")]);
+    fx.db.with_writer(move |conn| conn.execute(r#"UPDATE "fb_items" SET "title" = 'x' WHERE id = ?1"#, [one]).unwrap()).unwrap();
+    assert_eq!(fx.db.follow_read(&[items()], s), Err(FollowError::BelowHorizon { horizon: s + 1 }));
+    let read = fx.db.follow_read(&[items()], s + 1).unwrap();
+    assert_eq!(read.through, s + 1);
+}
+
 fn delete_item(id: &str) -> Op {
     Op::Delete { collection: items(), id: id.into() }
 }

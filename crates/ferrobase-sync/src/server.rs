@@ -409,6 +409,10 @@ const REFRESH: HubClose = HubClose { code: CLOSE_SESSION_CHANGED, reason: "sessi
 /// The close of a client whose build is not the current generation.
 const GENERATION_CHANGED: HubClose = HubClose { code: CLOSE_GENERATION_CHANGED, reason: "generation_changed" };
 
+/// The close at a raise (`Hub::on_raise`): rows changed with no `_seq`. The client connects again and resumes; its number
+/// is below the new horizon, so each subscription takes a snapshot.
+const RAISED: HubClose = HubClose { code: CLOSE_SERVICE_RESTART, reason: "data_changed" };
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -1095,6 +1099,29 @@ impl Hub {
         })
     }
 
+    /// For `ferrobase_data::Options::on_raise`: rows changed with no `_seq` (a `with_writer` closure, an operation, a down
+    /// step, an uninstall), and the number and the horizon moved. Each connection in the index closes with 1012
+    /// `data_changed`. It runs on the writer thread before the next command, and each connection leaves the index under
+    /// its lock, so no later commit reaches a connection that holds rows from before the raise: a later commit frame would
+    /// move the client's number past the horizon, and the changed rows would never come. The client connects again with
+    /// its number, which is below the horizon, and takes snapshots. It never waits.
+    #[must_use = "the callback does nothing until it is put in the database options"]
+    pub fn on_raise(&self) -> Box<dyn Fn(u64) + Send> {
+        let connections = self.connections.clone();
+        Box::new(move |seq| {
+            let mut index = locked(&connections);
+            let all: Vec<u64> = index.feeds.keys().copied().collect();
+            if !all.is_empty() {
+                tracing::info!(
+                    seq,
+                    connections = all.len(),
+                    "rows changed with no sequence number; each sync connection closes and takes snapshots"
+                );
+            }
+            index.close(all, RAISED);
+        })
+    }
+
     /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
     /// schema is read from the database. The caller computes `schema_version` after the migrations ran.
     ///
@@ -1128,9 +1155,15 @@ impl Hub {
     }
 
     /// An operation: closes each socket, with and with no `hello`, with 4005 and `generation_changed`. The hub goes on
-    /// serving: the next `hello` is answered in the generation of `set_generation`. It sends on channels and takes no lock
-    /// that a writer command can hold, so the swap of an operation can call it on the writer thread (ruling 17).
+    /// serving: the next `hello` is answered in the generation of `set_generation`. It sends on channels and takes the
+    /// lock of the index as [`Hub::close_stale`] does, so the swap of an operation can call it on the writer thread
+    /// (ruling 17). It takes each socket with a `hello` out of the index now: the raise of the same operation, after
+    /// the swap (`Hub::on_raise`), then finds no socket to close with 1012, and the client gets 4005.
     pub fn close_generation(&self) {
+        let mut index = locked(&self.connections);
+        let all: Vec<u64> = index.feeds.keys().copied().collect();
+        index.close(all, GENERATION_CHANGED);
+        drop(index);
         // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
         self.generation_closes.send_modify(|closes| *closes += 1);
     }

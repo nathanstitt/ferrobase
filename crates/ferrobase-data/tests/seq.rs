@@ -13,8 +13,8 @@ use std::{
 
 use ferrobase_data::{
     Authority, Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, HookCall,
-    HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, Row, Schema, SchemaError,
-    TRIM_INTERVAL, TxServer, User, Value, WriteError, test_id,
+    HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, Resume, ResumeRefusal, Row,
+    Schema, SchemaError, TRIM_INTERVAL, TxServer, User, Value, WriteError, test_id,
 };
 
 use rusqlite::OptionalExtension;
@@ -581,8 +581,9 @@ fn the_horizon_of_a_new_database_is_0_and_raise_horizon_sets_it_to_the_current_n
     db.write(&alice(), vec![parent("p1")]).unwrap();
     db.write(&alice(), vec![parent("p2")]).unwrap();
     assert_eq!(db.horizon().unwrap(), 0);
-    assert_eq!(db.raise_horizon().unwrap(), 2);
-    assert_eq!(db.horizon().unwrap(), 2);
+    assert_eq!(db.raise_horizon().unwrap(), 3, "the raise moves the number up by 1");
+    assert_eq!(db.horizon().unwrap(), 3);
+    assert_eq!((db.seq().unwrap(), *db.commit_wake().borrow()), (3, 3));
 }
 
 #[test]
@@ -695,9 +696,9 @@ fn a_raised_horizon_is_never_lowered_by_a_trim() {
     db.write(&user, vec![parent("a"), parent("b")]).unwrap();
     db.write(&user, vec![delete("parents", "a")]).unwrap(); // seq 2
     db.write(&user, vec![parent("c")]).unwrap(); // seq 3
-    assert_eq!(db.raise_horizon().unwrap(), 3);
+    assert_eq!(db.raise_horizon().unwrap(), 4, "the raise moves the number up by 1");
     clock.set(30 * DAY_MS);
-    assert_eq!(db.trim_now().unwrap().horizon, 3);
+    assert_eq!(db.trim_now().unwrap().horizon, 4);
 }
 
 #[test]
@@ -749,7 +750,7 @@ fn with_writer_row_writes_get_no_seq_and_raise_the_horizon_themselves() {
     assert_eq!(db.horizon().unwrap(), 0);
     db.with_writer(|conn| conn.execute("INSERT INTO demo_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap()).unwrap();
     assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("dev"), 0), (test_id("p1"), 1)]));
-    assert_eq!(db.horizon().unwrap(), 1, "the closure changed a collection row: no delta may start below it");
+    assert_eq!(db.horizon().unwrap(), 2, "the closure changed a collection row: no delta may start at or below the number before it");
 }
 
 #[test]
@@ -759,8 +760,63 @@ fn a_with_writer_closure_that_updates_or_deletes_a_collection_row_raises_the_hor
         let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
         db.write(&alice(), vec![parent("p1")]).unwrap();
         db.with_writer(move |conn| conn.execute(sql, [test_id("p1")]).unwrap()).unwrap();
-        assert_eq!(db.horizon().unwrap(), 1, "{sql}");
+        assert_eq!(db.horizon().unwrap(), 2, "{sql}");
     }
+}
+
+/// A closure's change has no `_seq`: the number moves up by 1 and the horizon follows it, so a
+/// cursor at the old number gets a full read and not an empty delta.
+#[test]
+fn a_raw_change_in_with_writer_refuses_a_delta_from_the_old_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    assert_eq!(db.seq().unwrap(), 1);
+    db.with_writer(|conn| conn.execute("UPDATE demo_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
+    assert!(
+        matches!(db.query_delta(&alice(), &name("parents"), None, 1).unwrap(), Resume::Refused(ResumeRefusal::BelowHorizon)),
+        "a cursor at the old number must not get an empty delta"
+    );
+    assert_eq!(db.seq().unwrap(), 2);
+    assert_eq!(db.horizon().unwrap(), 2);
+    assert_eq!(*db.commit_wake().borrow(), 2);
+}
+
+/// Fix A, final wave: a raise is not a commit. `on_commit` gets nothing and `on_raise` gets the new number. A write with
+/// no op and a write with no net change answer the number of the last commit (1), which a listener of `on_commit` saw,
+/// and not the raised number (2), which no commit has.
+#[test]
+fn a_raise_calls_on_raise_and_a_write_with_no_change_answers_the_last_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let raises = Arc::new(Mutex::new(Vec::new()));
+    let (commit_sink, raise_sink) = (commits.clone(), raises.clone());
+    let options = Options {
+        on_commit: Box::new(move |commit: Arc<Commit>| commit_sink.lock().unwrap().push(commit.seq)),
+        on_raise: Box::new(move |seq| raise_sink.lock().unwrap().push(seq)),
+        ..Options::default()
+    };
+    let db = open_with(dir.path(), options);
+    let before = commits.lock().unwrap().len();
+    let last = db.write(&alice(), vec![parent("p1")]).unwrap();
+    db.with_writer(|conn| conn.execute("UPDATE demo_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
+    assert_eq!(db.seq().unwrap(), last + 1);
+    assert_eq!(commits.lock().unwrap()[before..], [last], "the raise is not a commit");
+    assert_eq!(raises.lock().unwrap().last(), Some(&(last + 1)));
+    assert_eq!(db.write(&alice(), Vec::new()).unwrap(), last, "a write with no op");
+    assert_eq!(db.write(&alice(), vec![update("parents", "p1", "x")]).unwrap(), last, "a write with no net change");
+}
+
+/// A closure that changes no collection row leaves the number and the horizon as they are.
+#[test]
+fn a_read_only_closure_moves_neither_the_number_nor_the_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    db.with_writer(|conn| conn.query_row("SELECT count(*) FROM demo_parents", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('other', 1)", []).unwrap()).unwrap();
+    assert_eq!((db.seq().unwrap(), db.horizon().unwrap(), *db.commit_wake().borrow()), (1, 0, 1));
+    assert!(matches!(db.query_delta(&alice(), &name("parents"), None, 1).unwrap(), Resume::Delta(_)));
 }
 
 #[test]
@@ -772,7 +828,7 @@ fn a_core_table_such_as_users_counts_as_a_collection() {
     db.with_writer(|conn| conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY)", []).unwrap()).unwrap();
     assert_eq!(db.horizon().unwrap(), 0, "a new table is no row change");
     db.with_writer(|conn| conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id("u1")]).unwrap()).unwrap();
-    assert_eq!(db.horizon().unwrap(), 1);
+    assert_eq!(db.horizon().unwrap(), 2);
 }
 
 #[test]
@@ -796,7 +852,7 @@ fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
         panic!("the closure broke");
     });
     assert!(panicked.is_err());
-    assert_eq!(db.horizon().unwrap(), 1);
+    assert_eq!(db.horizon().unwrap(), 2);
 }
 
 /// `_meta('dirty')` as a separate connection sees it: the marker of a `with_writer` closure that has not ended.
@@ -806,7 +862,7 @@ fn dirty_marker(dir: &Path) -> Option<i64> {
 }
 
 /// A crash after a closure changed rows and before the horizon rose leaves the marker: the next open
-/// raises the horizon to the current number and clears the marker.
+/// moves the number up by 1, raises the horizon to it and clears the marker.
 #[test]
 fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_the_current_number() {
     let dir = tempfile::tempdir().unwrap();
@@ -823,12 +879,13 @@ fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_
     drop(conn);
     let reopen = || Database::open(&dir.path().join("data"), schema(), Options::default()).unwrap();
     let db = reopen();
-    assert_eq!(db.horizon().unwrap(), 2);
+    // The number moves up by 1 past the unstamped change; the watch starts at it.
+    assert_eq!((db.seq().unwrap(), db.horizon().unwrap(), *db.commit_wake().borrow()), (3, 3, 3));
     assert_eq!(dirty_marker(dir.path()), None);
     // An open without the marker leaves the horizon as it is.
     db.write(&alice(), vec![parent("p3")]).unwrap();
     drop(db);
-    assert_eq!(reopen().horizon().unwrap(), 2);
+    assert_eq!(reopen().horizon().unwrap(), 3);
 }
 
 /// The marker is set while a closure runs and cleared when it ends, whether it changed rows, only read,
@@ -845,7 +902,7 @@ fn a_with_writer_closure_sets_the_marker_while_it_runs_and_leaves_none() {
     assert_eq!(dirty_marker(dir.path()), None, "a read-only closure leaves no marker");
     assert_eq!(db.horizon().unwrap(), 0, "a read-only closure does not raise the horizon");
     db.with_writer(|conn| conn.execute("UPDATE demo_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
-    assert_eq!((dirty_marker(dir.path()), db.horizon().unwrap()), (None, 1));
+    assert_eq!((dirty_marker(dir.path()), db.horizon().unwrap()), (None, 2));
     assert!(db.with_writer(|_| panic!("the closure broke")).is_err());
     assert_eq!(dirty_marker(dir.path()), None, "a panicked closure leaves no marker");
 }

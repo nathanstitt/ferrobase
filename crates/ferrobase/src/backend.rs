@@ -909,6 +909,8 @@ pub(crate) fn open_backend_checking(
             to_hub(commit.clone());
             after(commit);
         }),
+        // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
+        on_raise: hub.on_raise(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
         failed_job_retention: jobs.failed_retention,

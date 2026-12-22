@@ -190,7 +190,8 @@ async fn protocol_8_gets_ready_with_every_field() {
     let ready = ready_of(&server, json!({"t": "hello", "protocol": 8, "token": token("alice")})).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(ready["protocol"], 8);
-    assert_eq!(ready["seq"], 0);
+    // No commit yet: the number that the raw SQL of the start left.
+    assert_eq!(ready["seq"], server.database.seq().unwrap());
     assert_eq!(ready["schemaVersion"], TEST_SCHEMA_VERSION);
     assert!(is_hex32(ready["session"].as_str().unwrap()), "{ready}");
     assert_eq!(ready["resumed"], false);

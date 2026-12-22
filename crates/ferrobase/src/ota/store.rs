@@ -719,8 +719,9 @@ impl Store {
         self.root.join("updates").join(update_id)
     }
 
-    /// Takes the exclusive lock of the store; it is released when the file is dropped.
-    fn lock(&self) -> Result<std::fs::File, OtaError> {
+    /// Takes the exclusive lock of the store; the drop of the guard unlocks it before the close (a child's copy of the
+    /// descriptor cannot keep it).
+    fn lock(&self) -> Result<ferrobase_log::spawn::FileLock, OtaError> {
         if std::fs::symlink_metadata(&self.root).is_err() {
             std::fs::create_dir_all(&self.root).map_err(io("create", &self.root))?;
             // The new entry of the data directory is on the disk before the store is used.
@@ -738,7 +739,7 @@ impl Store {
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(io("lock", &path)(error)),
         }
-        Ok(file)
+        Ok(ferrobase_log::spawn::FileLock::held(file))
     }
 
     /// Copies the bundle in `bundle` into the store (section 8, "Import"). Takes the lock of the store.
@@ -1045,7 +1046,7 @@ impl Store {
     /// Takes the shared lock of the store, the lock of the readers; none when the store or its lock file does not exist
     /// (a reader makes no file: final review, S3). Each change makes the lock file before its first write, so a store
     /// with no lock file holds nothing that a change can sweep.
-    fn lock_shared(&self) -> Result<Option<std::fs::File>, OtaError> {
+    fn lock_shared(&self) -> Result<Option<ferrobase_log::spawn::FileLock>, OtaError> {
         let path = self.root.join("lock");
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
@@ -1053,7 +1054,7 @@ impl Store {
             Err(error) => return Err(io("open", &path)(error)),
         };
         file.lock_shared().map_err(io("lock", &path))?;
-        Ok(Some(file))
+        Ok(Some(ferrobase_log::spawn::FileLock::held(file)))
     }
 
     /// The index with its checks, for a caller that holds a lock. With [`Strict::Yes`] a damaged update is
@@ -1945,6 +1946,43 @@ mod tests {
         ids.sort();
         ids.dedup();
         ids
+    }
+
+    /// A private (0700) directory for the lock tests.
+    fn private_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// A child that holds a copy of the descriptor does not keep the exclusive lock of the store after the drop. A
+    /// child that another thread spawns holds such a copy until its exec; here the copy stays until the kill.
+    #[test]
+    fn a_child_with_a_copy_does_not_keep_the_store_lock() {
+        let work = private_dir();
+        let store = Store::open(&work.path().join("data"));
+        let lock = store.lock().unwrap();
+        let child = ferrobase_testlog::ChildWithCopy::start(&lock);
+        drop(lock);
+        let again = std::fs::File::open(store.root.join("lock")).unwrap().try_lock().map_err(|error| error.to_string());
+        drop(child);
+        assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the store lock after the drop");
+    }
+
+    /// The same for the shared lock of the store.
+    #[test]
+    fn a_child_with_a_copy_does_not_keep_the_shared_store_lock() {
+        let work = private_dir();
+        let store = Store::open(&work.path().join("data"));
+        // A change makes the lock file; a reader makes none.
+        drop(store.lock().unwrap());
+        let lock = store.lock_shared().unwrap().expect("the lock file exists");
+        let child = ferrobase_testlog::ChildWithCopy::start(&lock);
+        drop(lock);
+        let again = std::fs::File::open(store.root.join("lock")).unwrap().try_lock().map_err(|error| error.to_string());
+        drop(child);
+        assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the shared store lock after the drop");
     }
 
     #[test]

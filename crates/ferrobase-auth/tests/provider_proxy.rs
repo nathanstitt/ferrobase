@@ -22,7 +22,7 @@ fn json_server() -> (u16, std::sync::mpsc::Receiver<()>) {
                 head.push(byte[0]);
             }
             // The count comes before the answer: the client reads the count as soon as it has the answer, so a count
-            // sent after the write can arrive too late.
+            // sent after the answer can come too late.
             let _ = seen.send(());
             let _ =
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");

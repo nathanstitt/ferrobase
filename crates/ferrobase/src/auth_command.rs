@@ -1021,7 +1021,7 @@ fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
     )))
 }
 
-async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobase_log::spawn::FileLock) -> anyhow::Result<Value> {
     let (auth, user_changes) = match open_direct_parts(data, inputs).await? {
         Ok(opened) => opened,
         Err(answer) => return Ok(answer),

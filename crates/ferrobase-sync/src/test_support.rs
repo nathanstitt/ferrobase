@@ -1726,6 +1726,7 @@ async fn start_with_options(
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
         on_commit: on_commit(&hub, pool),
+        on_raise: hub.on_raise(),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
@@ -1807,6 +1808,7 @@ impl TestServer {
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
+            on_raise: hub.on_raise(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,
@@ -1905,6 +1907,7 @@ impl TestServer {
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: on_commit(&hub, Some(&pool)),
+            on_raise: hub.on_raise(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             hook_timer: timer,
@@ -1936,6 +1939,7 @@ impl TestServer {
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
+            on_raise: hub.on_raise(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,

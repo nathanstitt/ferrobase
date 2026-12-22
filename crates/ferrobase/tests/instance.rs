@@ -9,9 +9,10 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
-    copy_dir, example_copy,
+    copy_dir,
     in_process::{backup_in, convert_service, org_layers, prebuilt_of},
     private_dir,
+    shard::example_copy_with_no_js_listener,
 };
 use ferrobase::{AuthServe, Embedding, Instance, InstanceSpec, Opened, Settings};
 use ferrobase_js::EngineCounts;
@@ -40,7 +41,7 @@ impl Org {
 
     /// An org of a copy of the example, built.
     fn example() -> Org {
-        Org::of(example_copy())
+        Org::of(example_copy_with_no_js_listener())
     }
 
     /// The supervised spec of this org with the name `org`: the public URL comes from the `set` of the supervisor.
@@ -150,7 +151,7 @@ async fn close_ends_the_instance_and_frees_the_lock() {
 
 /// A copy of the example with the server code of the fixture `two_apps` (a `kv` route), as `tests/two_apps.rs` makes.
 fn two_apps_example() -> tempfile::TempDir {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two_apps"), app.path());
     let index = app.path().join("packages/notes/server/index.ts");
     let source = std::fs::read_to_string(&index).unwrap();
@@ -181,7 +182,7 @@ async fn two_instances_in_one_process() {
 /// with no bind is N1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listener_bind_refuses_a_supervised_open() {
-    let app = example_copy();
+    let app = example_copy_with_no_js_listener();
     let file = app.path().join("package.json");
     let mut package: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     package["ferrobase"]["packages"] = json!(["fbtest"]);
