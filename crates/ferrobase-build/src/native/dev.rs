@@ -602,7 +602,7 @@ impl Core {
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
         if !deletes_a_module {
-            return self.take_task().await;
+            return self.finish_change().await;
         }
         // As `DevWeb::change` (5d): the build after the HMR stage scans each changed file again as an entry, and a deleted
         // file cannot be resolved, so its result says nothing about the files (an editor's rename, a `git checkout`). It
@@ -618,7 +618,29 @@ impl Core {
             let _ = self.engine.wait_for_ongoing_bundle().await;
             self.settle().await;
         }
-        self.take_task().await
+        self.finish_change().await
+    }
+
+    /// The task of a change. After a good task, the failed imports of each importer that left the graph leave the record
+    /// (plan nb-g40, R3), as `DevWeb`'s: a module of the graph that the task built has no failed import. After a failed
+    /// task the graph can be partial, so the record stays as it is.
+    async fn finish_change(&self) -> NativeTask {
+        let task = self.take_task().await;
+        if task.build.is_ok() {
+            // The engine is asked with no lock of the record held.
+            let importers = lock(&self.findings.missing).importers();
+            let gone: BTreeSet<String> = importers
+                .into_iter()
+                .filter(|importer| {
+                    !self
+                        .engine
+                        .get_module_info(importer)
+                        .is_some_and(|info| info.is_entry || !info.importers.is_empty() || !info.dynamic_importers.is_empty())
+                })
+                .collect();
+            lock(&self.findings.missing).retain_importers(|importer| !gone.contains(importer));
+        }
+        task
     }
 
     /// `changes`, with an `Update` of the module of each used asset that a changed file belongs to (a scale file, which

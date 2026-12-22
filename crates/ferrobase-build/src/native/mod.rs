@@ -43,7 +43,7 @@ use crate::packages_module::{FileRefusal, Step as PackagesStep};
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
 };
-use crate::resolve::{MissingImports, Tsconfig, explain_unresolved, failed_import_reads, relative_base};
+use crate::resolve::{MissingImports, Tsconfig, explain_unresolved, failed_import_reads, specifier_base};
 use crate::routes::{EntryRefusal, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
@@ -389,16 +389,34 @@ impl NativePlugin {
             return;
         }
         let resolver = ctx.resolver().clone_default_resolver();
+        let owner = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.dir_of(Path::new(importer));
         let (mut paths, roots) =
-            failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options(), None);
+            failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options(), owner.as_deref());
         // Only a base that the project-root check of `failed_import_reads` kept (it is the first of its paths).
         if asset_file_name(specifier).is_some()
-            && let Some(base) = relative_base(Path::new(importer), specifier)
+            && let Some(base) = specifier_base(Path::new(importer), specifier)
             && paths.contains(&base)
         {
             paths.extend(assets::scale_candidates(&base));
         }
         self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(importer, specifier, paths, roots);
+    }
+
+    /// In dev mode, records what the `ferrobase:packages/file/…` id `specifier` of `importer` would read in the package
+    /// directory `dir` (canonical) when it did not resolve, as the web plugin does.
+    fn record_file_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str, dir: &Path, path: &str) {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            let resolver = ctx.resolver().clone_default_resolver();
+            let paths = crate::resolve::package_file_reads(dir, path, resolver.options());
+            self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(importer, specifier, paths, []);
+        }
+    }
+
+    /// In dev mode, the import `specifier` of `importer` resolved: a record of its failure goes.
+    fn forget_failure(&self, importer: &str, specifier: &str) {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            self.missing.lock().unwrap_or_else(PoisonError::into_inner).resolved(importer, specifier);
+        }
     }
 
     /// Records `error` under `key` and gives the error for the hook to return.
@@ -507,7 +525,7 @@ impl NativePlugin {
                 let error = BuildError::UnsupportedImport { importer: name.clone(), import: args.specifier.to_string(), reason };
                 Err(self.fail(format!("{name}\0{}", args.specifier), error))
             }
-            PackagesStep::File(request) => self.package_file(ctx, &name, args.specifier, &request).await,
+            PackagesStep::File(request) => self.package_file(ctx, importer, args.specifier, &request).await,
         })
     }
 
@@ -516,10 +534,11 @@ impl NativePlugin {
     async fn package_file(
         &self,
         ctx: &PluginContext,
-        name: &str,
+        importer: &str,
         specifier: &str,
         request: &crate::packages_module::FileRequest,
     ) -> HookResolveIdReturn {
+        let name = crate::packages_module::importer_name(importer);
         let key = format!("{name}\0{specifier}");
         let Ok(dir) = request.dir.canonicalize() else {
             return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
@@ -528,10 +547,12 @@ impl NativePlugin {
         let options =
             PluginContextResolveOptions { import_kind: rolldown_common::ImportKind::Import, skip_self: true, ..Default::default() };
         let Ok(resolved) = ctx.resolve(&format!("./{}", request.path), Some(&origin), Some(options)).await? else {
+            self.record_file_failure(ctx, importer, specifier, &dir, &request.path);
             return Err(self.fail(key, crate::packages_module::missing(&self.app, request)));
         };
+        self.forget_failure(importer, specifier);
         if self.is_server_file(resolved.id.as_str()) {
-            return Err(self.refuse_as(name.to_string(), specifier));
+            return Err(self.refuse_as(name, specifier));
         }
         let checked = {
             let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
@@ -540,7 +561,7 @@ impl NativePlugin {
         match checked {
             Ok(canonical) => Ok(Some(HookResolveIdOutput::from_id(canonical.to_string_lossy().into_owned()))),
             Err(FileRefusal::Cross(error)) => Err(self.fail(key, error)),
-            Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name.to_string(), specifier.to_string(), specifier, refusal)),
+            Err(FileRefusal::File(refusal)) => Err(self.refused_file_as(name, specifier.to_string(), specifier, refusal)),
         }
     }
 

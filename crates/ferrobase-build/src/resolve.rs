@@ -295,17 +295,42 @@ fn alias_bases(app: &Path, tsconfig: Option<&Tsconfig>, specifier: &str) -> (Opt
     (None, tsconfig.base_url_candidate(specifier).map(|candidate| app.join(candidate)).into_iter().collect())
 }
 
-/// The nearest directory above `file` with a `package.json` file: the package scope of `file`, where Node reads the
-/// `imports` of a `#` specifier. A stat only: no file is read.
-fn package_scope(file: &Path) -> Option<PathBuf> {
-    file.ancestors().skip(1).find(|dir| dir.join("package.json").is_file()).map(Path::to_path_buf)
+/// The nearest directory above `file` with a `package.json` file, at or below one of `bounds` (the project roots): the
+/// package scope of `file`, where Node reads the `imports` of a `#` specifier. A stat only: no file is read. `None`
+/// when no such directory is inside the bounds (a `package.json` above the app is not the app's).
+fn package_scope(file: &Path, bounds: &[PathBuf]) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .take_while(|dir| bounds.iter().any(|bound| dir.starts_with(bound)))
+        .find(|dir| dir.join("package.json").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// The path that the relative or absolute import `specifier` of `importer` names, lexically normalized, without a
+/// query or a hash (as [`relative_base`]). `None` for any other specifier.
+pub(crate) fn specifier_base(importer: &Path, specifier: &str) -> Option<PathBuf> {
+    let plain = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    if Path::new(plain).is_absolute() {
+        return Some(normalize(Path::new(plain)));
+    }
+    relative_base(importer, specifier)
+}
+
+/// The paths that would resolve the `ferrobase:packages/file/…` id of `path` (a settings component, a help image) in the
+/// package directory `dir` (canonical), as the plugin resolves it (`./<path>` from the package's `package.json`), by
+/// the resolver's own `options`; the package directory is the only root.
+pub(crate) fn package_file_reads(dir: &Path, path: &str, options: &OxcOptions) -> Vec<PathBuf> {
+    missing_paths(&dir.join(path), &[dir.to_path_buf()], options)
 }
 
 /// The paths and roots of plan nb-g40, R2 for the import `specifier` of app code in `importer` (canonical) that did
-/// not resolve, by the resolver's own `options` (`PluginContext::resolver`), as `(paths, roots)`:
-/// - a relative specifier, a tsconfig alias (each target that it tried) and the `baseUrl` candidate: the
-///   [`missing_paths`] of each, inside the project roots (the app and the importer's package scope, R4);
-/// - a `#imports` name: the root is the importer's package scope, the path its `package.json` (an `imports` edit);
+/// not resolve, by the resolver's own `options` (`PluginContext::resolver`), as `(paths, roots)`. The project roots
+/// (R4) are the app and `owner`, the canonical directory of the client package that holds `importer`, if any. Each
+/// path is without the query of the specifier, as the resolve was.
+/// - a relative or absolute specifier, a tsconfig alias (each target that it tried) and the `baseUrl` candidate: the
+///   [`missing_paths`] of each, inside the project roots;
+/// - a `#imports` name: the root is the importer's package scope (searched no higher than the project roots), the
+///   path its `package.json` (an `imports` edit);
 /// - a bare name of a package whose canonical root is below no `node_modules` (a linked package or a companion root,
 ///   which the watcher sees): the root is that package root, the path its `package.json` (an `exports` edit). A
 ///   package below `node_modules` gives nothing: that directory is not watched.
@@ -315,16 +340,18 @@ pub(crate) fn failed_import_reads(
     importer: &Path,
     specifier: &str,
     options: &OxcOptions,
-    _owner: Option<&Path>,
+    owner: Option<&Path>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let scope = package_scope(importer);
-    let project: Vec<PathBuf> = std::iter::once(app.to_path_buf()).chain(scope.clone()).collect();
+    let project: Vec<PathBuf> = std::iter::once(app.to_path_buf()).chain(owner.map(Path::to_path_buf)).collect();
+    let scope = package_scope(importer, &project);
     if specifier.starts_with('#') {
         return scope.map(|root| (vec![root.join("package.json")], vec![root])).unwrap_or_default();
     }
+    // The resolve used the path before a query (`x.css?url`): so does each path here.
+    let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
     let mut paths = Vec::new();
     let mut roots = Vec::new();
-    if let Some(base) = relative_base(importer, specifier) {
+    if let Some(base) = specifier_base(importer, specifier) {
         paths.extend(missing_paths(&base, &project, options));
         return (paths, roots);
     }
@@ -535,7 +562,19 @@ impl MissingImports {
     }
 
     /// `dir` (a file or a directory) was deleted: the record of each importer at or below it goes.
-    pub(crate) fn forget_below(&mut self, _dir: &Path) {}
+    pub(crate) fn forget_below(&mut self, dir: &Path) {
+        self.pairs.retain(|(of, _), _| !Path::new(of.split_once('?').map_or(of.as_str(), |(file, _)| file)).starts_with(dir));
+    }
+
+    /// The importer of each pair.
+    pub(crate) fn importers(&self) -> BTreeSet<String> {
+        self.pairs.keys().map(|(importer, _)| importer.clone()).collect()
+    }
+
+    /// Keeps the pairs of each importer for which `keep` is true.
+    pub(crate) fn retain_importers(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.pairs.retain(|(of, _), _| keep(of));
+    }
 
     /// No failed import is left (a full build, a new engine).
     pub(crate) fn clear(&mut self) {

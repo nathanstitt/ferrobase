@@ -780,7 +780,7 @@ impl Core {
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
         if !deletes_a_module {
-            return self.take_task().await;
+            return self.finish_change().await;
         }
         // The HMR stage of the task starts the update of a deleted module from its importers, so its result is right.
         // The build after it scans each changed file again, as an entry, and a deleted file cannot be resolved
@@ -796,7 +796,7 @@ impl Core {
             // No full build runs: a full build that fails makes the engine run the next change as a full build with
             // no HMR stage, and the page would get nothing (review of Task 12, p1, p2, p4). After this failed task the
             // engine runs the HMR stage again for the next change, with the files that failed.
-            return self.take_task().await;
+            return self.finish_change().await;
         }
         // The updates are kept, and one full build reads the graph again from the entry: an importer of the deleted
         // module resolves the module that took its place, or fails as in production, and the deleted module leaves the
@@ -805,7 +805,30 @@ impl Core {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
-        self.take_task().await
+        self.finish_change().await
+    }
+
+    /// The task of a change. After a good task, the failed imports of each importer that left the graph leave the record
+    /// (plan nb-g40, R3), so that they do not count against its cap: a module of the graph that the task built has no
+    /// failed import, and a lazy route keeps its pairs while its proxy is imported. After a failed task the graph can be
+    /// partial, so the record stays as it is.
+    async fn finish_change(&self) -> Task {
+        let task = self.take_task().await;
+        if task.build.is_ok() {
+            let imported = |id: &str| {
+                self.engine
+                    .get_module_info(id)
+                    .is_some_and(|info| info.is_entry || !info.importers.is_empty() || !info.dynamic_importers.is_empty())
+            };
+            // The engine is asked with no lock of the record held.
+            let importers = lock(&self.state.missing).importers();
+            let gone: BTreeSet<String> = importers
+                .into_iter()
+                .filter(|importer| !imported(importer) && !imported(&format!("{importer}{LAZY_PROXY_QUERY}")))
+                .collect();
+            lock(&self.state.missing).retain_importers(|importer| !gone.contains(importer));
+        }
+        task
     }
 
     /// The source can differ from that of an earlier visit: a new generation, and the kept chunks that no page holds go.
@@ -1371,11 +1394,12 @@ impl exports::Graph for EngineGraph<'_> {
     }
 }
 
-/// Plan nb-g40, R3: the failed imports of each importer that `changes` delete leave the record of the engine.
+/// Plan nb-g40, R3: the failed imports of each importer that `changes` delete, or that lies below a deleted directory,
+/// leave the record of the engine.
 pub(crate) fn forget_deleted(missing: &Mutex<crate::resolve::MissingImports>, changes: &[FileChange]) {
     let mut missing = lock(missing);
     for change in changes.iter().filter(|change| change.kind == ChangeKind::Delete) {
-        missing.forget(&change.path.to_string_lossy());
+        missing.forget_below(&change.path);
     }
 }
 

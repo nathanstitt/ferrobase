@@ -318,6 +318,11 @@ impl ClientOwners {
             .map(|(index, _)| index)
     }
 
+    /// The canonical directory of the package that holds `canonical` ([`ClientOwners::owner_of`]).
+    pub(crate) fn dir_of(&self, canonical: &Path) -> Option<PathBuf> {
+        self.owner_of(canonical).and_then(|index| self.packages.get(index)).map(|(_, dir, _)| dir.clone())
+    }
+
     /// The index of the package `name`, when its directory exists.
     pub(crate) fn index_of(&self, name: &str) -> Option<usize> {
         self.packages.iter().position(|(known, _, _)| known == name)

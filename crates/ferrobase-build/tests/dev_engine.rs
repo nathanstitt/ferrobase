@@ -1115,7 +1115,10 @@ async fn a_read_of_the_importer_again_drops_its_record() {
     errors(&dev.change(&[update(notes.clone())]).await);
     let lib = app.root.join("lib");
     assert!(missing_paths(&dev.missing()).contains(&lib.join("fresh-value.ts")), "{:#?}", dev.missing());
-    app.write("app/notes/index.tsx", format!("import {{ otherValue }} from '../../lib/other-value'\n{original}\nexport const usesOther = () => otherValue\n"));
+    app.write(
+        "app/notes/index.tsx",
+        format!("import {{ otherValue }} from '../../lib/other-value'\n{original}\nexport const usesOther = () => otherValue\n"),
+    );
     errors(&dev.change(&[update(notes)]).await);
     let paths = missing_paths(&dev.missing());
     assert!(paths.contains(&lib.join("other-value.ts")) && !paths.contains(&lib.join("fresh-value.ts")), "{paths:#?}");

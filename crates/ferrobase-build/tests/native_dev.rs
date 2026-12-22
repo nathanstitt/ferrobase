@@ -734,8 +734,7 @@ async fn an_importer_that_leaves_the_graph_leaves_the_record() {
     let (dev, task) = start(&app).await;
     output(Platform::Ios, &task);
     let home = app.read("app/index.tsx");
-    let broken =
-        app.write("lib/broken.ts", "import { freshValue as fresh } from './fresh-value'\nexport const freshValue = () => fresh\n");
+    let broken = app.write("lib/broken.ts", "import { freshValue as fresh } from './fresh-value'\nexport const freshValue = () => fresh\n");
     let index = home_importing(&app, &home, "../lib/broken");
     errors(&dev.change(&[update(index.clone())]).await);
     let fresh = app.root.join("lib/fresh-value.ts");

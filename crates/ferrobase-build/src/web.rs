@@ -242,9 +242,34 @@ impl OneEntryPlugin {
     fn record_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str) {
         if matches!(self.mode, Mode::Dev { .. }) {
             let resolver = ctx.resolver().clone_default_resolver();
-            let (paths, roots) =
-                failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options(), None);
+            let owner = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.dir_of(Path::new(importer));
+            let (paths, roots) = failed_import_reads(
+                &self.app,
+                self.tsconfig.as_ref(),
+                Path::new(importer),
+                specifier,
+                resolver.options(),
+                owner.as_deref(),
+            );
             self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(importer, specifier, paths, roots);
+        }
+    }
+
+    /// In dev mode, records what the `ferrobase:packages/file/…` id `specifier` of `importer` would read in the package
+    /// directory `dir` (canonical) when it did not resolve (a settings component that a manifest names): a new file
+    /// there can repair it.
+    fn record_file_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str, dir: &Path, path: &str) {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            let resolver = ctx.resolver().clone_default_resolver();
+            let paths = crate::resolve::package_file_reads(dir, path, resolver.options());
+            self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(importer, specifier, paths, []);
+        }
+    }
+
+    /// In dev mode, the import `specifier` of `importer` resolved: a record of its failure goes.
+    fn forget_failure(&self, importer: &str, specifier: &str) {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).resolved(importer, specifier);
         }
     }
 
@@ -429,8 +454,10 @@ impl OneEntryPlugin {
         let options =
             PluginContextResolveOptions { import_kind: rolldown_common::ImportKind::Import, skip_self: true, ..Default::default() };
         let Ok(resolved) = ctx.resolve(&format!("./{}", request.path), Some(&origin), Some(options)).await? else {
+            self.record_file_failure(ctx, importer, specifier, &dir, &request.path);
             return Err(self.record_error(format!("{name}\0{specifier}"), crate::packages_module::missing(&self.app, request)));
         };
+        self.forget_failure(importer, specifier);
         if self.is_server_file(resolved.id.as_str()) {
             return Err(self.refuse_as(name, specifier));
         }
