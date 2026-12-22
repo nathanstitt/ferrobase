@@ -1141,6 +1141,7 @@ pub fn api_token_create(
     user: &str,
     args: crate::api_tokens::CliNewToken,
 ) -> AuthResult<crate::api_tokens::CreatedApiToken> {
+    crate::api_tokens::cli_only(actor)?;
     let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
     auth.api_token_create_by(actor, &id, args)
 }
