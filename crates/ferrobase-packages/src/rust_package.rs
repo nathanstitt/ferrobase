@@ -19,7 +19,7 @@ use ferrobase_listen::{Accept, ConnThrottle, Handler, ListenError, ListenLimits,
 use crate::supervisor::{NoSupervisor, Supervisor};
 
 use crate::manifest::ManifestError;
-use crate::package_auth::PackageAuth;
+use crate::package_auth::{BearerCaller, PackageAuth};
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_convert::PackageConvert;
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
@@ -765,6 +765,14 @@ impl PackageContext {
     pub fn as_user(&self, user: User) -> Option<PackageData> {
         let parts = self.data.clone()?;
         Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::User(user), self.db.clone()))
+    }
+
+    /// A handle that reads and writes as the checked caller of a route ([`crate::package_auth::PackageAuth::verify_bearer`]):
+    /// as [`PackageContext::as_user`] with the caller's user, and each write carries the caller's impersonation mark, so
+    /// that the core writes its row of `_impersonation_commits` (spec 21).
+    #[must_use]
+    pub fn as_caller(&self, caller: &BearerCaller) -> Option<PackageData> {
+        self.as_user(caller.user.clone()).map(|data| data.with_mark(caller.mark.clone()))
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the

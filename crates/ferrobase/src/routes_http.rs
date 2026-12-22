@@ -35,6 +35,7 @@ use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes,
 };
+use ferrobase_packages::package_auth::{bearer_refusal, parse_bearer};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
@@ -183,18 +184,14 @@ impl ferrobase_js::TokenKey for MasterTokenKey {
     }
 }
 
-/// The refusal of a bearer, by its code (fact F36).
+/// The refusal of a bearer, by its code (fact F36): the map that Rust package routes use too.
 fn refusal_of(refusal: &AuthRefusal) -> CallerRefusal {
-    match refusal {
-        AuthRefusal::InvalidToken => CallerRefusal::of("invalid_token", 401, "the token is not valid"),
-        AuthRefusal::TokenExpired => CallerRefusal::of("token_expired", 401, "the token has expired"),
-        AuthRefusal::SessionEnded => CallerRefusal::of("session_ended", 401, "the session has ended"),
-        AuthRefusal::UserDisabled => CallerRefusal::of("user_disabled", 403, "the user is disabled"),
-        AuthRefusal::Busy => CallerRefusal { retry_after: Some(1), ..CallerRefusal::of("server_busy", 503, BUSY_MESSAGE) },
-        AuthRefusal::Storage(detail) => {
-            tracing::error!(%detail, "a route request could not read its session");
-            storage_refusal()
-        }
+    let refusal = bearer_refusal(refusal);
+    CallerRefusal {
+        code: refusal.code(),
+        status: refusal.status(),
+        message: refusal.message().to_string(),
+        retry_after: refusal.retry_after(),
     }
 }
 
@@ -290,8 +287,6 @@ fn gone_of(refusal: AuthRefusal) -> CallerGone {
         AuthRefusal::InvalidToken | AuthRefusal::TokenExpired | AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => CallerGone::Ended,
     }
 }
-
-const BUSY_MESSAGE: &str = "the server is busy; send the request again";
 
 /// The limits of the HTTP side of routes.
 #[derive(Debug, Clone)]
@@ -457,18 +452,10 @@ pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>)
 
 /// The `Authorization` header: nothing, a bearer token, or the refusal to answer.
 pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let Some(value) = values.next() else { return Ok(None) };
-    if values.next().is_some() {
-        return Err(Box::new(refuse(400, "invalid_request", "send at most one Authorization header")));
+    match parse_bearer(headers) {
+        Ok(token) => Ok(token.map(|token| token.as_str().to_owned())),
+        Err(refusal) => Err(Box::new(refuse(refusal.status(), refusal.code(), refusal.message()))),
     }
-    let token = value
-        .to_str()
-        .ok()
-        .and_then(|text| text.split_once(' '))
-        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
-        .map(|(_, token)| token.to_string());
-    token.map(Some).ok_or_else(|| Box::new(refuse(401, "invalid_token", "the Authorization header is not `Bearer <token>`")))
 }
 
 /// True for a method that reads: a token needs the scope `read` for it, and `write` for each other.

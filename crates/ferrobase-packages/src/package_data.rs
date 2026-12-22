@@ -16,8 +16,8 @@ use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
 use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row,
-    RowId, Schema, ServerCode, UserId, Value, WriteError,
+    Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
+    QueryError, Row, RowId, Schema, ServerCode, UserId, Value, WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -380,13 +380,21 @@ struct Ready {
 pub struct PackageData {
     reach: Reach,
     authority: Authority,
+    /// The impersonation mark of the caller (`PackageContext::as_caller`): each write carries it in its origin, so that
+    /// the core writes the row of `_impersonation_commits` (spec 21). `None` for each other handle.
+    mark: Option<CommitMark>,
     /// The database as the package sees it: the scope of the private statements of [`PackageData::batch_also`].
     db: PackageDb,
 }
 
 impl PackageData {
     pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority, db }
+        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, db }
+    }
+
+    /// The handle with the impersonation mark `mark` of its caller.
+    pub(crate) fn with_mark(self, mark: Option<CommitMark>) -> PackageData {
+        PackageData { mark, ..self }
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
@@ -554,7 +562,7 @@ impl PackageData {
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
             code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
         }
-        let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: self.mark.clone() };
         Ok(Ready { ops, expect, session, decided, origin })
     }
 

@@ -76,7 +76,8 @@ pub struct BearerCaller {
     pub user: User,
     /// The `read` and `write` scopes of an API token; `None` for a session.
     pub scopes: Option<BearerScopes>,
-    /// The impersonation mark of the session of the caller; `None` else. Each write for the caller carries it.
+    /// The impersonation mark of the session of the caller; `None` else. Each write of the handle of
+    /// [`crate::rust_package::PackageContext::as_caller`] carries it; a handle of `as_user` does not.
     pub mark: Option<CommitMark>,
     /// The token and its authenticator, for [`BearerCaller::recheck`]. Private: the token never leaves this module.
     check: TokenCheck,
@@ -95,9 +96,14 @@ impl BearerCaller {
     /// Reads the caller again, as a JS route does before each write.
     ///
     /// # Errors
-    /// The refusal when the session ended, the user is disabled, the token is no longer valid, or the read failed.
+    /// The refusals of the recheck of a JS route (`CallerGone`): 401 `session_ended` when the session ended, the user is
+    /// disabled or the token is no longer valid; 503 `server_busy` when the read failed.
     pub async fn recheck(&self) -> Result<(), BearerRefusal> {
-        identity_of(self.check.authenticator.clone(), self.check.token.clone()).await.map(drop)
+        match identity_of(self.check.authenticator.clone(), self.check.token.clone()).await {
+            Ok(_) => Ok(()),
+            Err(BearerRefusal::Busy { .. } | BearerRefusal::Storage) => Err(BearerRefusal::Busy { retry_after: 1 }),
+            Err(_) => Err(BearerRefusal::Refused { status: 401, code: "session_ended" }),
+        }
     }
 }
 
@@ -189,6 +195,62 @@ impl BearerRefusal {
             _ => None,
         }
     }
+
+    /// The message for the client: the message of a JS route.
+    #[must_use]
+    pub fn message(&self) -> &'static str {
+        match self {
+            BearerRefusal::Missing => "send the header `Authorization: Bearer <token>`",
+            BearerRefusal::Malformed { status: 400, .. } => "send at most one Authorization header",
+            BearerRefusal::Malformed { .. } => "the Authorization header is not `Bearer <token>`",
+            BearerRefusal::Refused { code, .. } => match *code {
+                "token_expired" => "the token has expired",
+                "session_ended" => "the session has ended",
+                "user_disabled" => "the user is disabled",
+                _ => "the token is not valid",
+            },
+            BearerRefusal::Scope => "the token has no scope for this method",
+            BearerRefusal::Busy { .. } => "the server is busy; send the request again",
+            BearerRefusal::Storage => "the server could not answer this request",
+        }
+    }
+}
+
+/// The token of the `Authorization` header of a route request (the one parse of the server: JS routes and Rust package
+/// routes): `None` for no header. The scheme `Bearer` has no case; the token is not empty and has no space.
+///
+/// # Errors
+/// `Malformed`: 400 `invalid_request` for two headers or more, 401 `invalid_token` for another form.
+pub fn parse_bearer(headers: &HeaderMap) -> Result<Option<Zeroizing<String>>, BearerRefusal> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let Some(value) = values.next() else { return Ok(None) };
+    if values.next().is_some() {
+        return Err(BearerRefusal::Malformed { status: 400, code: "invalid_request" });
+    }
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| text.split_once(' '))
+        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
+        .map(|(_, token)| Some(Zeroizing::new(token.to_owned())))
+        .ok_or(BearerRefusal::Malformed { status: 401, code: "invalid_token" })
+}
+
+/// The refusal of the authenticator with the status and the code of a route request (the one map of the server: JS
+/// routes and Rust package routes). The detail of a storage fault goes to the log only.
+#[must_use]
+pub fn bearer_refusal(refusal: &AuthRefusal) -> BearerRefusal {
+    match refusal {
+        AuthRefusal::InvalidToken => BearerRefusal::Refused { status: 401, code: "invalid_token" },
+        AuthRefusal::TokenExpired => BearerRefusal::Refused { status: 401, code: "token_expired" },
+        AuthRefusal::SessionEnded => BearerRefusal::Refused { status: 401, code: "session_ended" },
+        AuthRefusal::UserDisabled => BearerRefusal::Refused { status: 403, code: "user_disabled" },
+        AuthRefusal::Busy => BearerRefusal::Busy { retry_after: 1 },
+        AuthRefusal::Storage(detail) => {
+            tracing::error!(%detail, "a route request could not read its session");
+            BearerRefusal::Storage
+        }
+    }
 }
 
 /// The caller of the bearer of `headers` for `method`, from `authenticator`.
@@ -203,21 +265,9 @@ async fn verify_with(authenticator: Arc<dyn Authenticator>, headers: &HeaderMap,
     Ok(BearerCaller { user: identity.user, scopes, mark: identity.mark, check: TokenCheck { authenticator, token } })
 }
 
-/// The token of the one `Authorization` header (the `bearer` parse of a JS route): the scheme has no case, and the token
-/// is not empty and has no space.
+/// The token of the one `Authorization` header ([`parse_bearer`]); no header is `Missing`.
 fn bearer_token(headers: &HeaderMap) -> Result<Arc<Zeroizing<String>>, BearerRefusal> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let Some(value) = values.next() else { return Err(BearerRefusal::Missing) };
-    if values.next().is_some() {
-        return Err(BearerRefusal::Malformed { status: 400, code: "invalid_request" });
-    }
-    value
-        .to_str()
-        .ok()
-        .and_then(|text| text.split_once(' '))
-        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
-        .map(|(_, token)| Arc::new(Zeroizing::new(token.to_owned())))
-        .ok_or(BearerRefusal::Malformed { status: 401, code: "invalid_token" })
+    parse_bearer(headers)?.map(Arc::new).ok_or(BearerRefusal::Missing)
 }
 
 /// True for a method that reads: a token needs the scope `read` for it, and `write` for each other.
@@ -229,7 +279,7 @@ fn reads(method: &Method) -> bool {
 async fn identity_of(authenticator: Arc<dyn Authenticator>, token: Arc<Zeroizing<String>>) -> Result<Identity, BearerRefusal> {
     let identity = match ferrobase_spawn::spawn_blocking(move || authenticator.authenticate(&token)).await {
         Ok(Ok(identity)) => identity,
-        Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
+        Ok(Err(refusal)) => return Err(bearer_refusal(&refusal)),
         Err(error) => {
             tracing::error!(%error, "the read of the session of a package route request did not end");
             return Err(BearerRefusal::Storage);
@@ -241,21 +291,6 @@ async fn identity_of(authenticator: Arc<dyn Authenticator>, token: Arc<Zeroizing
         return Err(BearerRefusal::Storage);
     }
     Ok(identity)
-}
-
-/// The refusal of the authenticator, with the status and the code of a JS route.
-fn refusal_of(refusal: &AuthRefusal) -> BearerRefusal {
-    match refusal {
-        AuthRefusal::InvalidToken => BearerRefusal::Refused { status: 401, code: "invalid_token" },
-        AuthRefusal::TokenExpired => BearerRefusal::Refused { status: 401, code: "token_expired" },
-        AuthRefusal::SessionEnded => BearerRefusal::Refused { status: 401, code: "session_ended" },
-        AuthRefusal::UserDisabled => BearerRefusal::Refused { status: 403, code: "user_disabled" },
-        AuthRefusal::Busy => BearerRefusal::Busy { retry_after: 1 },
-        AuthRefusal::Storage(detail) => {
-            tracing::error!(%detail, "a package route request could not read its session");
-            BearerRefusal::Storage
-        }
-    }
 }
 
 #[cfg(test)]
@@ -319,6 +354,58 @@ mod tests {
         let user = Arc::new(Fixed { user: signed_in() });
         let caller = verify_with(user, &headers(), &Method::GET).await.expect("a signed-in caller");
         assert_eq!(caller.user, signed_in());
+    }
+
+    /// An authenticator that gives `user` for [`TOKEN`] until `fault` is set, then a storage fault.
+    struct Faulty {
+        user: User,
+        fault: std::sync::atomic::AtomicBool,
+    }
+
+    impl Authenticator for Faulty {
+        fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+            if self.fault.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AuthRefusal::Storage("a fault of the test".to_owned()));
+            }
+            Fixed { user: self.user.clone() }.authenticate(token)
+        }
+
+        fn recheck(&self, _binding: &Binding) -> Result<Identity, AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+
+        fn access_token(&self, _binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+            Err(AuthRefusal::SessionEnded)
+        }
+    }
+
+    /// A read fault in the recheck is 503 `server_busy`, as the recheck of a JS route (`CallerGone::Fault`). The twin: the
+    /// recheck before the fault passes.
+    #[tokio::test]
+    async fn a_recheck_fault_is_server_busy() {
+        let faulty = Arc::new(Faulty { user: signed_in(), fault: std::sync::atomic::AtomicBool::new(false) });
+        let caller = verify_with(faulty.clone(), &headers(), &Method::POST).await.expect("a caller");
+        assert_eq!(caller.recheck().await, Ok(()));
+        faulty.fault.store(true, std::sync::atomic::Ordering::SeqCst);
+        let refusal = caller.recheck().await.expect_err("a fault");
+        assert_eq!((refusal.status(), refusal.code(), refusal.retry_after()), (503, "server_busy", Some(1)));
+    }
+
+    /// The parse of the header gives the messages of a JS route.
+    #[test]
+    fn the_refusals_of_the_parse_have_the_messages_of_a_js_route() {
+        let mut two = headers();
+        two.append(AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        let refusal = parse_bearer(&two).expect_err("two headers");
+        assert_eq!(
+            (refusal.status(), refusal.code(), refusal.message()),
+            (400, "invalid_request", "send at most one Authorization header")
+        );
+        let mut basic = HeaderMap::new();
+        basic.insert(AUTHORIZATION, HeaderValue::from_static("Basic eA=="));
+        let refusal = parse_bearer(&basic).expect_err("another scheme");
+        assert_eq!(refusal.message(), "the Authorization header is not `Bearer <token>`");
+        assert_eq!(parse_bearer(&HeaderMap::new()), Ok(None), "the twin: no header is no token");
     }
 
     /// The debug text of a caller names its user and not its token.
