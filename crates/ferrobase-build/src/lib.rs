@@ -1,5 +1,6 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
+mod absorbed;
 mod assets;
 mod client_packages;
 #[cfg(feature = "test-support")]

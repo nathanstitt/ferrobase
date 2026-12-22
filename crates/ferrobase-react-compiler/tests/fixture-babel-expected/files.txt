@@ -93,6 +93,11 @@ e2e-native/fixture/app/native-views.tsx
 e2e-native/fixture/app/packages.tsx
 e2e-native/fixture/app/q6.tsx
 e2e-native/fixture/app/queue.tsx
+e2e-native/fixture/app/safe-area-tabs/_layout.tsx
+e2e-native/fixture/app/safe-area-tabs/index.tsx
+e2e-native/fixture/app/safe-area-tabs/second.tsx
+e2e-native/fixture/app/safe-area/_layout.tsx
+e2e-native/fixture/app/safe-area/index.tsx
 e2e-native/fixture/app/second.tsx
 e2e-native/fixture/app/sqlite.tsx
 e2e-native/fixture/app/styled.tsx
