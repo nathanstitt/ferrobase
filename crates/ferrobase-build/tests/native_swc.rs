@@ -108,7 +108,9 @@ fn block_scoping_error_is_a_native_transform_error() {
 /// Async generators of each form (a declaration, `yield*` of another one, a method), with `for await` in async
 /// functions, a plain async function, and the hard cases: an async arrow with `await` and one with `for await` inside
 /// an async generator, a `break` out of `for await` (the generator's `finally` runs), a throw that the consumer
-/// catches, `this` in a method generator and `arguments` in a function generator.
+/// catches, `this` in a method generator and `arguments` in a function generator. Then async functions of the other
+/// forms: an async arrow that reads `this` and `arguments` of its enclosing function, a class async method `m`, an async
+/// method that calls `super`, and an async arrow with no parentheses.
 const ASYNC_GENERATORS: &str = concat!(
     "async function* inner(){ yield 2; yield 3 }\n",
     "async function* numbers(){ yield 1; yield* inner() }\n",
@@ -120,6 +122,11 @@ const ASYNC_GENERATORS: &str = concat!(
     "async function* bad(){ yield 'x'; throw new Error('boom') }\n",
     "const obj = { k: 7, async *m(){ yield this.k } };\n",
     "async function* args(){ yield arguments.length; yield arguments[1] }\n",
+    "function outer(){ const f = async () => { await 0; return this.k + arguments[0] }; return f() }\n",
+    "class C { constructor(){ this.v = 30 } async m(){ await 0; return this.v } }\n",
+    "class B { async base(){ return 40 } }\n",
+    "class D extends B { async base(){ return (await super.base()) + 1 } }\n",
+    "const inc = async x => (await x) + 1;\n",
     "async function main(){ const out=[];\n",
     " for await (const n of numbers()) out.push(n);\n",
     " for await (const n of o.gen()) out.push(n);\n",
@@ -130,6 +137,10 @@ const ASYNC_GENERATORS: &str = concat!(
     " try { for await (const v of bad()) out.push(v) } catch (e) { out.push(e.message) }\n",
     " for await (const v of obj.m()) out.push(v);\n",
     " for await (const v of args(8, 9)) out.push(v);\n",
+    " out.push(await outer.call({ k: 20 }, 1));\n",
+    " out.push(await new C().m());\n",
+    " out.push(await new D().base());\n",
+    " out.push(await inc(49));\n",
     " print(out.join(',')) }\n",
     "main().catch(e => print('error ' + e));\n",
 );
@@ -141,6 +152,10 @@ fn the_hermes_lowering_lowers_async_functions_and_generators() {
     let out = lower_block_scoping_for_tests(ASYNC_GENERATORS, false).unwrap();
     assert!(!out.contains("async function"), "{out}");
     assert!(!out.contains("async ("), "{out}");
+    assert!(!out.contains("async x =>"), "{out}");
+    assert!(!out.contains("async x=>"), "{out}");
+    assert!(!out.contains("async m("), "{out}");
+    assert!(!out.contains("async base("), "{out}");
     assert!(!out.contains("async *"), "{out}");
     assert!(!out.contains("async*"), "{out}");
     assert!(out.contains("_wrap_async_generator"), "{out}");
@@ -163,7 +178,7 @@ fn the_lowered_async_generators_run_in_hermes() {
     let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
     let run = std::process::Command::new(&vm).arg(&js).output().unwrap();
     assert!(run.status.success(), "the Hermes VM failed: {}", String::from_utf8_lossy(&run.stderr));
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "finally\n1,2,3,4,5,11,12,6,a,x,boom,7,2,9");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "finally\n1,2,3,4,5,11,12,6,a,x,boom,7,2,9,21,30,41,50");
 }
 
 #[test]

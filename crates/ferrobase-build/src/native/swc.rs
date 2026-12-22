@@ -1001,7 +1001,7 @@ impl VisitMut for HermesSyntax {
 /// async functions (`@react-native/babel-preset`, `src/configs/main.js`, lines 192-197). The async functions must go
 /// too: SWC's lowering of async generators alone leaves an async arrow inside one with the generator's `yield`.
 /// `unresolved` is the mark of the global names.
-fn async_generators(unresolved: Mark) -> impl Pass {
+fn async_lowering(unresolved: Mark) -> impl Pass {
     let mut options = swc_ecma_transformer::Options::default();
     options.unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved);
     options.env.es2017.async_to_generator = true;
@@ -1012,7 +1012,7 @@ fn async_generators(unresolved: Mark) -> impl Pass {
 /// The lowering for Hermes: async functions and generators, then block scoping. The caller injects the helpers once,
 /// after it.
 fn hermes_lowering(unresolved: Mark) -> impl Pass {
-    (async_generators(unresolved), swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
+    (async_lowering(unresolved), swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
 }
 
 /// The lowering for Hermes ([`hermes_lowering`]), with the helpers it uses at the start of the script.

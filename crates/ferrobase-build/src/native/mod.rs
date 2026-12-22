@@ -8,9 +8,9 @@
 //! run-time path for most core components), then strips Flow types from React Native's source, or
 //! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and in
 //! the final chunk (`render_chunk`) it lowers async functions and generators, because Hermes has no
-//! async generators, and block scoping, because Hermes gives a loop one binding for all its turns. The guards of the web build stay: the read rule
-//! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `packages/<p>/server/`, and a
-//! package's `server.*` until the old hook path goes).
+//! async generators, and block scoping, because Hermes gives a loop one binding for all its turns. The guards of the
+//! web build stay: the read rule (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under
+//! `packages/<p>/server/`, and a package's `server.*` until the old hook path goes).
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
