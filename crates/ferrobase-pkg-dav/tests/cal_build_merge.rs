@@ -3,10 +3,13 @@
 //! or `tests/fixtures/ical/merge/`.
 use std::path::{Path, PathBuf};
 
+use ferrobase_pkg_dav::DavError;
 use ferrobase_pkg_dav::caldav::codec::ICalCodec;
 use ferrobase_pkg_dav::caldav::entry::IndexKey;
 use ferrobase_pkg_dav::caldav::series::normalize_rrule;
-use ferrobase_pkg_dav::object::{CodecCtx, IndexValues, ObjectCodec};
+use ferrobase_pkg_dav::object::etag::etag_of;
+use ferrobase_pkg_dav::object::get::{Stored, stored_text};
+use ferrobase_pkg_dav::object::{CodecCtx, IndexValues, ObjectCodec, Parsed};
 use serde_json::{Value, json};
 
 /// 2026-01-01T00:00:00Z: the `objects.modified` value of the builds that have one.
@@ -194,6 +197,87 @@ fn merge_changes_only_the_changed_properties() {
         "RRULE:FREQ=WEEKLY;UNTIL=20261229T080000Z;INTERVAL=2;BYDAY=TU",
     );
     assert_eq!(lines(&text), want, "rrule changed");
+}
+
+/// Fix round 1 (4): a new RRULE whose walk stops at `maxSeriesInstances` before the overrides keeps them: an override
+/// past the cut can still be an instance.
+#[test]
+fn an_override_past_the_walk_cut_stays() {
+    let (raw, index, raw_lines) = stored();
+    let mut current = index.clone();
+    current.0.insert("rrule", json!("FREQ=WEEKLY;BYDAY=TU"));
+    let mut short = ctx(None, Some(chrono_tz::Europe::Berlin));
+    short.max_series_instances = 3;
+    let text = ICalCodec.merge(&raw, &index, &current, &short).unwrap_or_else(|e| panic!("{e:?}"));
+    let rule = normalize_rrule("FREQ=WEEKLY;BYDAY=TU").unwrap_or_else(|| panic!("no rule"));
+    let want = replaced(&raw_lines, "RRULE:FREQ=WEEKLY;BYDAY=TU;UNTIL=20261229T080000Z", &format!("RRULE:{rule}"));
+    assert_eq!(lines(&text), want, "both overrides stay");
+}
+
+/// Fix round 1 (5): a changed property loses the parameters of its stored line (the CN of the old organizer). The twin:
+/// an unchanged ORGANIZER keeps its CN.
+#[test]
+fn a_changed_property_drops_its_parameters() {
+    let (raw, index, raw_lines) = stored();
+    let mut current = index.clone();
+    current.0.insert("organizer", json!("carl@example.test"));
+    let text = merged(&raw, &index, &current);
+    let want = replaced(&raw_lines, "ORGANIZER;CN=Ann:mailto:ann@example.test", "ORGANIZER:mailto:carl@example.test");
+    assert_eq!(lines(&text), want);
+    let mut current = index.clone();
+    current.0.insert("summary", json!("Other"));
+    assert!(lines(&merged(&raw, &index, &current)).contains(&"ORGANIZER;CN=Ann:mailto:ann@example.test".to_string()), "the twin");
+}
+
+/// A codec whose index and merge give fixed answers, for the choices of `stored_text`.
+struct Fixed {
+    index: bool,
+    merge: bool,
+}
+
+impl ObjectCodec for Fixed {
+    fn content_type(&self) -> &'static str {
+        "text/calendar"
+    }
+    fn extension(&self) -> &'static str {
+        "ics"
+    }
+    fn check(&self, _: &str, _: &CodecCtx) -> Result<(Parsed, IndexValues, String), DavError> {
+        Err(DavError::NotImplemented)
+    }
+    fn index(&self, _: &str, _: &CodecCtx) -> Result<IndexValues, DavError> {
+        if self.index { Ok(IndexValues(std::collections::BTreeMap::new())) } else { Err(DavError::NotImplemented) }
+    }
+    fn build(&self, _: &IndexValues, _: &CodecCtx) -> String {
+        String::new()
+    }
+    fn merge(&self, raw: &str, _: &IndexValues, _: &IndexValues, _: &CodecCtx) -> Result<String, DavError> {
+        if self.merge { Ok(format!("{raw}merged")) } else { Err(DavError::NotImplemented) }
+    }
+}
+
+/// Fix round 1 (3; S32): a stored text that does not parse is given as stored with its ETag. A text that parses but
+/// whose merge fails is given as stored with an ETag that is not the ETag of the stored bytes and that changes with the
+/// web values: a client that holds the stored ETag cannot write over the web edit. The twin: a merge that works gives
+/// the merged text.
+#[test]
+fn a_merge_that_fails_has_another_etag() {
+    let raw = "BEGIN:VCALENDAR\r\n".to_string();
+    let stored = || Stored { raw: raw.clone(), mark: String::new(), keys: vec!["summary"], name: "calendar".into() };
+    let current = |summary: &str| IndexValues([("summary", json!(summary))].into_iter().collect());
+    let ctx = ctx(None, None);
+
+    let unreadable = stored_text(&Fixed { index: false, merge: true }, stored(), &current("a"), &ctx);
+    assert_eq!((unreadable.bytes.as_slice(), unreadable.etag.as_str()), (raw.as_bytes(), etag_of(raw.as_bytes()).as_str()));
+
+    let failed = stored_text(&Fixed { index: true, merge: false }, stored(), &current("a"), &ctx);
+    assert_eq!(failed.bytes, raw.as_bytes(), "the stored bytes");
+    assert_ne!(failed.etag, etag_of(raw.as_bytes()), "not the ETag of the stored text");
+    let other = stored_text(&Fixed { index: true, merge: false }, stored(), &current("b"), &ctx);
+    assert_ne!(failed.etag, other.etag, "the ETag changes with the web values");
+
+    let twin = stored_text(&Fixed { index: true, merge: true }, stored(), &current("a"), &ctx);
+    assert_eq!(twin.bytes, format!("{raw}merged").as_bytes());
 }
 
 /// The content lines of `text` whose name is `name`.

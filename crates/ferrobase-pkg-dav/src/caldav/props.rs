@@ -316,7 +316,7 @@ pub(crate) async fn proppatch_calendar(
             }
         }
     }
-    let etags: Vec<_> = lock::etag_pair(target, path, resource).await?.into_iter().collect();
+    let etags: Vec<_> = lock::etag_pair(target, headers, path, resource).await?.into_iter().collect();
     lock::check(target, headers, vec![lock::written(path, resource)], &etags).await?;
     let member_id = member.as_ref().and_then(|row| text_of(row, "id")).map(str::to_string);
     let parent_collection = calendar.entry.parent.collection.clone();

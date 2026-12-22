@@ -17,7 +17,7 @@ use serde_json::{Map, Value as Json, json};
 use super::etag::etag_of;
 use super::mark::{mark_is_current, mark_of};
 use super::put::values_of;
-use super::{CodecCtx, IndexValues, ObjectEntry};
+use super::{CodecCtx, IndexValues, ObjectCodec, ObjectEntry};
 use crate::caldav::entry::IndexKey;
 use crate::caldav::home::CalendarRef;
 use crate::error::DavError;
@@ -80,38 +80,76 @@ pub async fn object_text(
         let built = blocking(move || Ok(codec.build(&values, &ctx))).await?;
         return Ok(ObjectText::of(built.into_bytes(), false));
     }
-    let raw = entry.raw_of(row).to_string();
-    let mark = text_of(row, &entry.map.mark).unwrap_or_default().to_string();
-    let (keys, name) = (entry.mapped_keys(), entry.name.clone());
-    let (raw, merged) = blocking(move || {
-        if mark_is_current(&mark, &mark_of(&current, &keys)) {
-            return Ok((raw, None));
+    let stored = Stored {
+        raw: entry.raw_of(row).to_string(),
+        mark: text_of(row, &entry.map.mark).unwrap_or_default().to_string(),
+        keys: entry.mapped_keys(),
+        name: entry.name.clone(),
+    };
+    blocking(move || Ok(stored_text(codec.as_ref(), stored, &current, &ctx))).await
+}
+
+/// A stored text with what [`stored_text`] needs of its row.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    /// The stored raw text (not empty).
+    pub raw: String,
+    /// The stored mark.
+    pub mark: String,
+    /// The spec keys that the entry maps.
+    pub keys: Vec<&'static str>,
+    /// The name of the entry, for the log lines.
+    pub name: String,
+}
+
+/// The text of a row with a stored text `stored` and the current index values `current` (spec 16.3, P3, S32):
+///
+/// - a current mark: the stored bytes;
+/// - else the merge of `current` into the stored text; the stored bytes when no value differs;
+/// - a stored text that does not parse (its index fails): the stored bytes with their ETag, and a `warn` line
+///   `dav_text_unreadable` (S32);
+/// - a text that parses but whose merge fails: the stored bytes, a `warn` line `dav_merge_failed`, and an ETag that is
+///   not the ETag of the stored bytes (fix round 1, I3): it changes with the web values, so a client that holds the ETag
+///   of the stored text cannot write over the web edit with `If-Match`.
+///
+/// Each line names the entry and the row id only (`ctx.subject`).
+#[must_use]
+pub fn stored_text(codec: &dyn ObjectCodec, stored: Stored, current: &IndexValues, ctx: &CodecCtx) -> ObjectText {
+    let Stored { raw, mark, keys, name } = stored;
+    let id = &ctx.subject.1;
+    let mark_now = mark_of(current, &keys);
+    if mark_is_current(&mark, &mark_now) {
+        return ObjectText::of(raw.into_bytes(), true);
+    }
+    let Ok(index) = codec.index(&raw, ctx) else {
+        tracing::warn!(event = "dav_text_unreadable", entry = %name, row = %id, "a stored text does not parse: GET gives it as stored");
+        return ObjectText::of(raw.into_bytes(), true);
+    };
+    match codec.merge(&raw, &index, current, ctx) {
+        Ok(text) if text != raw => ObjectText::of(text.into_bytes(), false),
+        Ok(_) => ObjectText::of(raw.into_bytes(), true),
+        Err(_) => {
+            tracing::warn!(event = "dav_merge_failed", entry = %name, row = %id, "the web values do not merge into a stored text: GET gives it as stored");
+            let etag = etag_of(format!("{raw}\0{mark_now}").as_bytes());
+            ObjectText { bytes: raw.into_bytes(), etag, stored: false }
         }
-        let merged = codec.index(&raw, &ctx).and_then(|stored| codec.merge(&raw, &stored, &current, &ctx));
-        match merged {
-            Ok(text) if text != raw => Ok((raw, Some(text))),
-            Ok(_) => Ok((raw, None)),
-            Err(_) => {
-                // S32: the client gets the stored bytes; the line names the entry and the row only.
-                tracing::warn!(event = "dav_text_unreadable", entry = %name, row = %id, "a stored text does not parse: GET gives it as stored");
-                Ok((raw, None))
-            }
-        }
-    })
-    .await?;
-    Ok(match merged {
-        Some(text) => ObjectText::of(text.into_bytes(), false),
-        None => ObjectText::of(raw.into_bytes(), true),
-    })
+    }
 }
 
 /// The text of the calendar object `row` of `calendar`, as the user of `target` reads it with the mapping of the request.
+/// A row of a listing has no raw text column (fix round 1, C1: a listing keeps no texts): it is read again, alone.
 ///
 /// # Errors
-/// As [`object_text`].
+/// As [`object_text`]; 404 when the row is gone; 507 `dav_row_too_large` (P7).
 pub async fn calendar_text(target: &Target<'_>, calendar: &CalendarRef, row: &Row) -> Result<ObjectText, DavError> {
     let entry = ObjectEntry::of_calendar(&calendar.entry);
-    object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), row).await
+    if row.contains_key(&entry.map.raw) {
+        return object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), row).await;
+    }
+    let data = crate::caldav::home::data_of(target.state, target.user)?;
+    let (read, parent, id) = (entry.clone(), calendar.parent_id.clone(), text_of(row, "id").unwrap_or_default().to_string());
+    let full = blocking(move || super::object_by_id(&data, &read, &parent, &id)).await?.ok_or_else(crate::resolve::not_found)?;
+    object_text(target.state, target.user, target.mapping, &entry, calendar.zone(), &full).await
 }
 
 /// The index values that a built text of `row` uses: `current` with the `index` of the `read` hook of the entry's package

@@ -80,11 +80,6 @@ impl Plan {
             None => self.added.extend(values),
         }
     }
-
-    /// The parameters (with their first `;`) of the first line `name` of the master; empty for none.
-    fn params<'a>(lines: &'a [ContentLine], own: &[usize], name: &str) -> &'a str {
-        own.iter().filter_map(|at| lines.get(*at)).find(|line| line.name() == name).map_or("", ContentLine::params)
-    }
 }
 
 /// The merge of `current` into `raw`, whose index values are `stored` (ruling 7).
@@ -116,10 +111,11 @@ pub fn merge(raw: &str, stored: &IndexValues, current: &IndexValues, ctx: &Codec
     let text = |key: &str| plain(value(key)).as_str().map(str::to_string);
     let mut plan = Plan::default();
 
+    // A changed property gets no parameters of the stored line (fix round 1, 5): a CN, ALTREP or LANGUAGE told about the
+    // old value, not the new one.
     for (key, name) in [("summary", "SUMMARY"), ("description", "DESCRIPTION"), ("location", "LOCATION")] {
         if differs(key) {
-            let params = Plan::params(&lines, &own, name).to_string();
-            let values = text(key).map(|value| format!("{name}{params}:{}", escape_text(&value))).into_iter().collect();
+            let values = text(key).map(|value| format!("{name}:{}", escape_text(&value))).into_iter().collect();
             plan.set(&lines, &own, name, values);
         }
     }
@@ -132,8 +128,7 @@ pub fn merge(raw: &str, stored: &IndexValues, current: &IndexValues, ctx: &Codec
     let set_parsed = |plan: &mut Plan, key: &str, name: &str, parse: &dyn Fn(&str) -> Option<String>| {
         // A value that does not parse is left out: the stored property stays (S11).
         if let Some(value) = differs(key).then(|| parsed(key, parse)).flatten() {
-            let params = Plan::params(&lines, &own, name).to_string();
-            plan.set(&lines, &own, name, value.map(|value| format!("{name}{params}:{value}")).into_iter().collect());
+            plan.set(&lines, &own, name, value.map(|value| format!("{name}:{value}")).into_iter().collect());
         }
     };
     set_parsed(&mut plan, "status", "STATUS", &|value| status_of(value, todo).map(str::to_string));
@@ -185,12 +180,14 @@ pub fn merge(raw: &str, stored: &IndexValues, current: &IndexValues, ctx: &Codec
                 if let Some(rule) = normalize_rrule(&rule) {
                     plan.set(&lines, &own, "RRULE", vec![format!("RRULE:{rule}")]);
                     let overrides: Vec<(&Block, i64)> = overrides.collect();
-                    let instances = match (start, overrides.iter().map(|(_, rid)| *rid).max()) {
+                    let walked = match (start, overrides.iter().map(|(_, rid)| *rid).max()) {
                         (Some(start), Some(last)) => instants(start, &rule, &form.form.zone(), last, ctx.max_series_instances)?,
-                        _ => BTreeSet::new(),
+                        _ => Walked::default(),
                     };
                     for (block, rid) in overrides {
-                        if !instances.contains(&rid) {
+                        // An override past the cut of the walk can still be an instance: it stays (fix round 1, 4).
+                        let past_cut = walked.cut_after.is_some_and(|last| rid > last);
+                        if !past_cut && !walked.instants.contains(&rid) {
                             plan.dropped.extend(block.begin..=block.end);
                         }
                     }
@@ -255,15 +252,26 @@ fn time_form(current: &IndexValues, stored: &IndexValues, zones: &Zones) -> Time
     }
 }
 
+/// The instants of a walk of a new RRULE.
+#[derive(Default)]
+struct Walked {
+    /// The instants of the walk, with DTSTART.
+    instants: BTreeSet<i64>,
+    /// When the walk stopped at its most instants before its end: the last instant of the walk. A later instant is not
+    /// known.
+    cut_after: Option<i64>,
+}
+
 /// The instants of the RRULE `rule` from the start `start` (ms UTC) in `zone`, up to the instant `last` (with one day
 /// more), at most `walk` of them, with `start` itself (RFC 5545: DTSTART is the first instance).
-fn instants(start: i64, rule: &str, zone: &Tz, last: i64, walk: usize) -> Result<BTreeSet<i64>, DavError> {
+fn instants(start: i64, rule: &str, zone: &Tz, last: i64, walk: usize) -> Result<Walked, DavError> {
     let local = |ms: i64| {
         DateTime::<Utc>::from_timestamp_millis(ms).map(|at| zone.from_utc_datetime(&at.naive_utc()).naive_local()).ok_or_else(invalid_data)
     };
     let walk_end = local(last)? + TimeDelta::days(1);
     let starts = local_starts(local(start)?, rule, zone, walk_end, walk)?;
-    let mut out: BTreeSet<i64> = starts.starts.into_iter().map(|at| to_instant(at, zone)).collect();
-    out.insert(start);
-    Ok(out)
+    let mut instants: BTreeSet<i64> = starts.starts.into_iter().map(|at| to_instant(at, zone)).collect();
+    instants.insert(start);
+    let cut_after = starts.cut.then(|| instants.last().copied()).flatten();
+    Ok(Walked { instants, cut_after })
 }

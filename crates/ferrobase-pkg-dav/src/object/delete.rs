@@ -16,7 +16,7 @@ use ferrobase_packages::package_data::{DataError, DataOp};
 use serde_json::json;
 
 use super::ObjectEntry;
-use super::put::{Place, check_conditions};
+use super::put::{Place, check_conditions, conditions_name_tag};
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, refusal, user_data, version_of, write_refusal};
@@ -91,12 +91,17 @@ pub async fn delete_object(target: &Target<'_>, entry: &ObjectEntry, headers: &H
     for _ in 0..2 {
         let place = Place::of(path, &resource)?;
         let Some(row) = place.row() else { return Err(not_found()) };
-        // The ETag of GET (spec 16.4): of the merged or built text when the web app changed or made the row.
-        let etag = super::get::calendar_text(target, place.calendar(), row).await?.etag;
-        check_conditions(headers, Some(&etag))?;
+        // The ETag of GET (spec 16.4): of the merged or built text when the web app changed or made the row. It is made
+        // only for a condition that compares a tag (fix round 1, I2); `*` asks only whether the row is there.
+        let etag = if lock::if_names_tag(headers) || conditions_name_tag(headers) {
+            Some(super::get::calendar_text(target, place.calendar(), row).await?.etag)
+        } else {
+            None
+        };
+        check_conditions(headers, Some(etag.as_deref().unwrap_or_default()))?;
         let mut writes = vec![lock::written(path, &resource)];
         writes.extend(lock::written_parent(path, &resource));
-        let etags = vec![(crate::locks::lock_path(path), etag)];
+        let etags: Vec<_> = etag.map(|etag| (crate::locks::lock_path(path), etag)).into_iter().collect();
         let checked = lock::check(target, headers, writes, &etags).await?;
         let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
         let ObjectRemoval { op, key } = removal(target, entry, row).await?;

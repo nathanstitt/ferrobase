@@ -167,8 +167,10 @@ fn a_web_edit_shows_in_the_next_get() {
     assert_ne!(Some(etag.as_str()), first.header("etag"), "a new ETag");
     let again = get(&client, &path);
     assert_eq!((again.body.clone(), again.header("etag")), (merged.body.clone(), Some(etag.as_str())), "the same bytes");
-    let row = event(&dav, ann, &id).unwrap_or_else(|| panic!("no row"));
-    assert_eq!(row["ics"], json!(String::from_utf8(bytes).unwrap_or_default()), "a read writes nothing");
+    let after = event(&dav, ann, &id).unwrap_or_else(|| panic!("no row"));
+    assert_eq!(after["ics"], json!(String::from_utf8(bytes).unwrap_or_default()), "a read writes nothing");
+    assert!(row["ics_mark"].as_str().is_some_and(|mark| !mark.is_empty()), "the PUT wrote a mark: {row}");
+    assert_eq!(after["ics_mark"], row["ics_mark"], "a read writes no mark");
 }
 
 /// W4 (spec 16.1 step 4, 16.4; Review Focus 2): after a web edit, a PUT with the ETag of the stored text is 412 and
@@ -282,6 +284,73 @@ fn a_web_made_row_is_built() {
         let xml = failed.xml();
         assert!(xml.contains("dav_hook_failed") && inner(&xml, "F:error-id").is_some_and(|id| !id.is_empty()), "{key}: {xml}");
         assert!(!xml.contains("VCALENDAR"), "{key}: no text: {xml}");
+    }
+}
+
+/// Fix round 1 (I2): a write with no condition that compares a tag does not make the text of the row, so a failing
+/// `read` hook does not block it: an unconditional PUT and DELETE of a web row whose hook throws succeed. The twin: a PUT
+/// with `If-Match` on such a row needs its ETag and is 500 with an error id.
+#[test]
+fn an_unconditional_write_does_not_need_the_text() {
+    let dav = DavApp::start_edited(|app| append_to(app, "packages/calendar/server/index.ts", READ_HOOK), &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let rows = [web_event(&seeded.work, "w5-throws", "Throws"), web_event(&seeded.work, "w5-throws-2", "Throws")];
+    let inserts: Vec<Value> = rows.iter().map(|row| json!({ "op": "insert", "collection": "calendar/events", "row": row })).collect();
+    web_write(&dav, ann, Value::Array(inserts));
+    let path = object(ann, &seeded.work, &format!("{}.ics", test_id("w5-throws")));
+    let text = String::from_utf8(fixture("u01-new.ics")).unwrap_or_default().replace("u1-new@example.test", "w5-throws@example.test");
+
+    let conditional = put(&client, &path, text.as_bytes(), &[("If-Match", "\"0123\"")]);
+    assert_eq!(conditional.status, 500, "{}", shown(&conditional));
+    assert!(inner(&conditional.xml(), "F:error-id").is_some_and(|id| !id.is_empty()), "{}", shown(&conditional));
+
+    let unconditional = put(&client, &path, text.as_bytes(), &[]);
+    assert_eq!(unconditional.status, 204, "{}", shown(&unconditional));
+    assert_eq!(get(&client, &path).body, text.as_bytes(), "the client's text is stored");
+
+    let other = object(ann, &seeded.work, &format!("{}.ics", test_id("w5-throws-2")));
+    let deleted = client.send("DELETE", &other, &[], b"");
+    assert_eq!(deleted.status, 204, "{}", shown(&deleted));
+    assert_eq!(get(&client, &other).status, 404);
+}
+
+/// A text of `index` of about 9.7 MB (below `maxObjectBytes`): eight of them are more than one page of a read (64 MiB).
+fn large_text(index: usize) -> Vec<u8> {
+    let mut text = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Ferrobase//test//EN\r\nBEGIN:VEVENT\r\nUID:large-{index}@example.test\r\n\
+         DTSTAMP:20260101T000000Z\r\nDTSTART:20260715T120000Z\r\nDTEND:20260715T130000Z\r\nSUMMARY:Large {index}\r\n"
+    );
+    // Long lines: a text has at most 100,000 properties (ruling P8).
+    let pad = format!("X-PAD:{}\r\n", "a".repeat(4_000));
+    for _ in 0..2_400 {
+        text.push_str(&pad);
+    }
+    text.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    text.into_bytes()
+}
+
+/// Fix round 1 (C1; P7): a Depth 1 PROPFIND of a calendar whose texts add up to more than one page of bytes lists each
+/// object with the ETag of its text. The listing keeps no texts: each `getetag` reads its row again, alone (review
+/// note: `caldav::home::objects_in` takes the text column out of each page).
+#[test]
+fn a_listing_of_more_than_one_page_of_bytes_has_each_etag() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let mut want = Vec::new();
+    for index in 0..8 {
+        let path = object(ann, &seeded.home, &format!("large-{index}.ics"));
+        let text = large_text(index);
+        let answer = put(&client, &path, &text, &[]);
+        assert_eq!(answer.status, 201, "{index}: {}", shown(&answer));
+        want.push((path, etag_of(&text)));
+    }
+    let listing = propfind(&client, &calendar(ann, &seeded.home), "1", "<D:getetag/>");
+    assert_eq!(listing.status, 207, "{}", listing.status);
+    let xml = listing.xml();
+    for (path, etag) in &want {
+        assert_eq!(response_of(&xml, path).and_then(etag_in).as_deref(), Some(etag.as_str()), "{path}");
     }
 }
 

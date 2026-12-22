@@ -239,6 +239,17 @@ pub(crate) fn object_named(data: &PackageData, entry: &ObjectEntry, parent: &str
     Ok(rows_where(data, entry, parent, filter, 1)?.into_iter().next())
 }
 
+/// The live row `id` of `entry` in the calendar `parent`, as `data` reads it (one row of a listing, read again with its
+/// text, fix round 1 C1).
+///
+/// # Errors
+/// 507 `dav_row_too_large` (P7); 503 for a stopped read; 500 for a fault of the storage.
+pub(crate) fn object_by_id(data: &PackageData, entry: &ObjectEntry, parent: &str, id: &str) -> Result<Option<Row>, DavError> {
+    let mut filter = vec![eq("id", id)];
+    filter.extend(entry.live());
+    Ok(rows_where(data, entry, parent, filter, 1)?.into_iter().next())
+}
+
 /// The live rows of `entry` in the calendar `parent` whose UID is `uid`, as `data` reads them (ruling 9: a row that the
 /// user cannot read does not conflict), at most 3: the check of `no-uid-conflict` needs one row that is not one of the
 /// (at most two) rows of the write, the moved row and the replaced row.

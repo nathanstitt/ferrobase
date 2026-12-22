@@ -98,6 +98,12 @@ pub(crate) fn data_of(state: &DavState, user: &VerifiedUser) -> Result<PackageDa
 /// [`PAGE_BYTES`] bytes, each after the last id of the page before (P7). A longer list is cut, with a `warn` line
 /// `dav_list_cut`. A row larger than a page alone is left out, with a `warn` line `dav_row_too_large`.
 fn bounded(data: &PackageData, collection: &str, filter: &Expr, limit: usize) -> Result<Vec<Row>, DavError> {
+    bounded_without(data, collection, filter, limit, None)
+}
+
+/// [`bounded`], with the column `dropped` taken out of each row of a page before the next page is read: a list of objects
+/// keeps no texts (fix round 1, C1).
+fn bounded_without(data: &PackageData, collection: &str, filter: &Expr, limit: usize, dropped: Option<&str>) -> Result<Vec<Row>, DavError> {
     let max_bytes = NonZeroU64::new(PAGE_BYTES).ok_or_else(server_error)?;
     let mut rows: Vec<Row> = Vec::new();
     // The first id of the next page: `id >= from` after a byte stop, `id > from` after a full page.
@@ -114,7 +120,12 @@ fn bounded(data: &PackageData, collection: &str, filter: &Expr, limit: usize) ->
             data.find_within(collection, Some(&Expr::And(page_filter)), &by_id(), want, max_bytes).map_err(|error| read_error(&error))?;
         let count = page.rows.len();
         let last = page.rows.last().and_then(|row| text_of(row, "id")).map(str::to_string);
-        rows.extend(page.rows);
+        rows.extend(page.rows.into_iter().map(|mut row| {
+            if let Some(column) = dropped {
+                row.remove(column);
+            }
+            row
+        }));
         if rows.len() > limit {
             rows.truncate(limit);
             tracing::warn!(event = "dav_list_cut", collection, limit, "a list of calendars or objects is cut at maxTreeItems");
@@ -237,7 +248,8 @@ pub(crate) async fn objects_in(
     let mut filter = vec![eq(&objects.map.parent, &calendar.parent_id)];
     filter.extend(objects.map.deleted_at.as_ref().map(|column| Expr::IsNull(field(column))));
     let (entry, filter) = (objects.clone(), Expr::And(filter));
-    let rows = blocking(move || bounded(&data, &entry.map.collection, &filter, limit)).await?;
+    // The texts are taken out page by page: a property that needs a text reads its row again, alone.
+    let rows = blocking(move || bounded_without(&data, &entry.map.collection, &filter, limit, Some(&entry.map.raw))).await?;
     let own = user.id.as_str();
     Ok(rows
         .into_iter()

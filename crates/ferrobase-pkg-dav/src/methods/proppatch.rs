@@ -115,7 +115,7 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
     }
     // The lock check (spec 13.4): the resource (RFC 4918 section 7.1: a write lock also guards the properties), and for a
     // rename the folder, which loses one member name and gets another (section 7.4).
-    let etags: Vec<_> = lock::etag_pair(target, path, resource).await?.into_iter().collect();
+    let etags: Vec<_> = lock::etag_pair(target, headers, path, resource).await?.into_iter().collect();
     let mut writes = vec![lock::written(path, resource)];
     if rename.is_some() {
         writes.extend(lock::written_parent(path, resource));

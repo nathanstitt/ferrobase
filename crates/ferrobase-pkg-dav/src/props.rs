@@ -422,6 +422,12 @@ impl Live<'_> {
     }
 }
 
+/// True when `error` is about the text of one object only: a failed or refusing hook, a row that is gone (404) or too
+/// large (507). Each other error (a stopped read, a fault) is of the whole request.
+fn no_text_of_one(error: &DavError) -> bool {
+    matches!(error, DavError::HookFailed { .. } | DavError::HookRefused { .. } | DavError::Status { status: 404 | 507, .. })
+}
+
 /// The value of a property of a home or of the root folder of an entry, whose display name is `display`.
 fn home(local: &str, display: &str) -> Option<PropValue> {
     match local {
@@ -508,11 +514,14 @@ pub async fn prop_values(
     let dav = crate::xml::names::NS_DAV;
     let wants_text = matches!(request, PropRequest::AllProp { .. }) || names_it(dav, "getetag") || names_it(dav, "getcontentlength");
     let object = match resource {
-        // A text that cannot be made (a failed `read` hook, S33) leaves the two properties out (404) and not the
-        // answer of the other members of a listing; the hook failure has its own log line with its error id.
-        Resource::CalObject(calendar, row) if wants_text => {
-            crate::object::get::calendar_text(target, calendar, row).await.ok().map(|text| (text.etag, text.bytes.len()))
-        }
+        // A text that this one object cannot give (a failed or refusing `read` hook, S33; a row that went away or is
+        // too large since the listing) leaves the two properties out (404), not the answer of the other members; each
+        // of these has its own log line. A stopped read or a fault of the storage (503, 500) fails the request.
+        Resource::CalObject(calendar, row) if wants_text => match crate::object::get::calendar_text(target, calendar, row).await {
+            Ok(text) => Some((text.etag, text.bytes.len())),
+            Err(error) if no_text_of_one(&error) => None,
+            Err(error) => return Err(error),
+        },
         _ => None,
     };
     let limits = (state.settings.max_object_bytes, state.settings.max_series_instances);
@@ -569,6 +578,18 @@ pub async fn prop_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fix round 1 (6): only a failure of the text of one object leaves `getetag` out; a stopped read and a fault fail
+    /// the request.
+    #[test]
+    fn only_an_error_of_one_object_leaves_its_text_out() {
+        let status = |status| DavError::Status { status, precondition: None, code: "x" };
+        assert!(no_text_of_one(&DavError::HookFailed { error_id: "id".into() }));
+        assert!(no_text_of_one(&DavError::HookRefused { status: 403, reason: String::new() }));
+        assert!(no_text_of_one(&status(404)) && no_text_of_one(&status(507)));
+        assert!(!no_text_of_one(&status(503)) && !no_text_of_one(&status(500)));
+        assert!(!no_text_of_one(&crate::auth::server_error()));
+    }
 
     #[test]
     fn the_time_of_a_ulid() {

@@ -187,8 +187,8 @@ impl Mover<'_> {
         writes.push(at_target);
         writes.extend(lock::written_parent(&place.path, &place.resource));
         let mut etags: Vec<(String, String)> =
-            lock::etag_pair(self.target, self.target.path, &source.resource).await?.into_iter().collect();
-        etags.extend(lock::etag_pair(self.target, &place.path, &place.resource).await?);
+            lock::etag_pair(self.target, self.headers, self.target.path, &source.resource).await?.into_iter().collect();
+        etags.extend(lock::etag_pair(self.target, self.headers, &place.path, &place.resource).await?);
         let checked = lock::check(self.target, self.headers, writes, &etags).await?;
         let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
         let (name, _) = place.name_and_segment();

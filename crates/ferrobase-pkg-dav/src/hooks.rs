@@ -246,7 +246,8 @@ fn read_answer(event: HookEvent, value: &Value) -> Result<HookAnswer, Unusable> 
 
 /// The cause of a failure when the `index` of a `read` result (S8) has a key that is not an index key of the entry kind
 /// `kind`, or a value of another type than its index column: a text (or null), a date in ms (`start` and `end` never
-/// null), a bool, or a component name. An empty `index` has no fault. Only calendar entries have index keys here.
+/// null), a bool, or a component name. An empty `index` has no fault. Only calendar entries have index keys here: dav-4
+/// adds the keys of the address books (`KIND_ADDRESSBOOKS`), and until then each `index` of a contact hook is a fault.
 fn index_fault(kind: Option<&str>, index: &Map<String, Value>) -> Option<String> {
     let fits = |key: &str, value: &Value| match (kind, key) {
         (Some(KIND_CALENDARS), "uid") => value.is_string(),

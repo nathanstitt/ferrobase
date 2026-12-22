@@ -266,7 +266,7 @@ impl Request<'_> {
             _ => Err(refusal(409, "dav_parent_missing")),
         };
         let resource = resolve(state, user, mapping, &self.path).await?;
-        let etag = lock::etag_pair(self.target, &self.path, &resource).await?.map(|(_, etag)| etag);
+        let etag = lock::etag_pair(self.target, self.headers, &self.path, &resource).await?.map(|(_, etag)| etag);
         match resource {
             Resource::Missing { parent: Some(parent) } => Ok(Place { parent: parent_of(&parent)?, name, existing: None, etag }),
             Resource::Missing { parent: None } => Err(refusal(409, "dav_parent_missing")),
@@ -302,7 +302,8 @@ impl Request<'_> {
         if let Some(parent) = lock::parent_path(&self.path) {
             writes.push(Written::folder(&parent, entry, place.parent.as_deref()));
         }
-        let mut etags: Vec<(String, String)> = lock::etag_pair(self.target, self.target.path, source).await?.into_iter().collect();
+        let mut etags: Vec<(String, String)> =
+            lock::etag_pair(self.target, self.headers, self.target.path, source).await?.into_iter().collect();
         // Fix round 1, M3: a tagged entity tag of the target is judged on the file that is there.
         etags.extend(place.etag.clone().map(|etag| (lock_path(&self.path), etag)));
         let checked = lock::check(self.target, self.headers, writes, &etags).await?;

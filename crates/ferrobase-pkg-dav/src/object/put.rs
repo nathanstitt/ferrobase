@@ -231,6 +231,14 @@ fn tags(value: &str) -> Vec<&str> {
     value.split(',').map(str::trim).filter(|tag| !tag.is_empty()).collect()
 }
 
+/// True when `If-Match` or `If-None-Match` of `headers` lists an entity tag (not only `*`): the check needs the ETag of
+/// the row, not only whether it is there.
+pub(crate) fn conditions_name_tag(headers: &HeaderMap) -> bool {
+    [header::IF_MATCH, header::IF_NONE_MATCH]
+        .iter()
+        .any(|name| headers.get(name).and_then(|value| value.to_str().ok()).is_some_and(|value| tags(value) != ["*"]))
+}
+
 /// 412 when `If-Match` or `If-None-Match` of `headers` fails against `current`, the ETag of the row at the name (`None`:
 /// no row).
 ///
@@ -367,12 +375,16 @@ impl Store<'_> {
         let existing_id = existing.map(id_of).transpose()?;
         // The ETag of GET (spec 16.4; Review Focus 2): of the merged or built text when the web app changed or made the
         // row, so that a client that holds the ETag of the old text gets 412.
+        // The text is made only for a condition that compares a tag (fix round 1, I2): an unconditional write does not
+        // depend on the `read` hook.
+        let compares = lock::if_names_tag(self.headers) || (self.mode == Mode::Put && conditions_name_tag(self.headers));
         let current = match existing {
-            Some(row) => Some(super::get::calendar_text(self.target, place.calendar(), row).await?.etag),
-            None => None,
+            Some(row) if compares => Some(super::get::calendar_text(self.target, place.calendar(), row).await?.etag),
+            _ => None,
         };
         match self.mode {
-            Mode::Put => check_conditions(self.headers, current.as_deref())?,
+            // `*` asks only whether a row is there: any text stands for the row.
+            Mode::Put => check_conditions(self.headers, existing.map(|_| current.as_deref().unwrap_or_default()))?,
             Mode::Copy { overwrite: false } if existing.is_some() => {
                 return Err(DavError::Status { status: 412, precondition: None, code: "precondition_failed" });
             }
@@ -390,7 +402,8 @@ impl Store<'_> {
         let mut writes = vec![at_target];
         writes.extend(lock::written_parent(&place.path, &place.resource));
         writes.extend(extra);
-        let etags: Vec<(String, String)> = current.map(|etag| (crate::locks::lock_path(&place.path), etag)).into_iter().collect();
+        let tagged = current.filter(|_| lock::if_names_tag(self.headers));
+        let etags: Vec<(String, String)> = tagged.map(|etag| (crate::locks::lock_path(&place.path), etag)).into_iter().collect();
         lock::check(self.target, self.headers, writes, &etags).await?;
         let mut columns = self.columns(place, checked);
         let update = match self.mode {

@@ -328,14 +328,29 @@ pub(crate) fn parent_path(path: &DavPath) -> Option<DavPath> {
 /// object have one. The ETag of an object is the ETag of its GET (spec 16.4): of the text that it builds or merges when
 /// the web app made or changed the row, read as the user of `target`.
 ///
+/// The text of an object is made only when the `If` header of `headers` names an entity tag (fix round 1, I2): a write
+/// with no such condition does not depend on the `read` hook.
+///
 /// # Errors
 /// The errors of [`crate::object::get::object_text`] for a calendar object.
-pub(crate) async fn etag_pair(target: &Target<'_>, path: &DavPath, resource: &Resource) -> Result<Option<(String, String)>, DavError> {
+pub(crate) async fn etag_pair(
+    target: &Target<'_>,
+    headers: &HeaderMap,
+    path: &DavPath,
+    resource: &Resource,
+) -> Result<Option<(String, String)>, DavError> {
     Ok(match resource {
         Resource::File(_, _, Some(record)) => Some((lock_path(path), etag_of(record))),
-        Resource::CalObject(calendar, row) => Some((lock_path(path), crate::object::get::calendar_text(target, calendar, row).await?.etag)),
+        Resource::CalObject(calendar, row) if if_names_tag(headers) => {
+            Some((lock_path(path), crate::object::get::calendar_text(target, calendar, row).await?.etag))
+        }
         _ => None,
     })
+}
+
+/// True when the `If` header of `headers` holds an entity tag (a `[...]` condition, RFC 4918 section 10.4).
+pub(crate) fn if_names_tag(headers: &HeaderMap) -> bool {
+    headers.get("If").and_then(|value| value.to_str().ok()).is_some_and(|value| value.contains('['))
 }
 
 /// The parsed `If` header of `headers`; `None` with no header.
