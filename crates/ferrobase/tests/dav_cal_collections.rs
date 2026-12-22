@@ -155,8 +155,9 @@ fn the_home_lists_own_and_shared_calendars() {
     assert_eq!(calendars, want, "{}", shown(&answer));
 }
 
-/// K2 (spec 14.1): each property of a calendar on `Work`, with its value; `getctag` and `sync-token` are 404 until Task
-/// 9c. `schedule-default-calendar-URL` of Ann's home is `Work`, and her principal has its `calendar-home-set`.
+/// K2 (spec 14.1): each property of a calendar on `Work`, with its value; `getctag` and `sync-token` are 200 (Task 9c;
+/// their values: `dav_cal_sync`). `schedule-default-calendar-URL` of Ann's home is `Work`, and her principal has its
+/// `calendar-home-set`.
 #[test]
 fn a_calendar_has_the_spec_properties() {
     let dav = DavApp::start();
@@ -201,8 +202,9 @@ fn a_calendar_has_the_spec_properties() {
     for report in ["<C:calendar-query/>", "<C:calendar-multiget/>", "<C:free-busy-query/>", "<D:sync-collection/>"] {
         assert!(reports.contains(&format!("<D:supported-report><D:report>{report}</D:report></D:supported-report>")), "{report}: {xml}");
     }
-    for absent in ["<C:calendar-description", "<CS:getctag", "<D:sync-token"] {
-        assert_eq!(status_of(&xml, absent), Some(404), "{absent}: {xml}");
+    assert_eq!(status_of(&xml, "<C:calendar-description"), Some(404), "{xml}");
+    for present in ["<CS:getctag", "<D:sync-token"] {
+        assert_eq!(status_of(&xml, present), Some(200), "{present}: {xml}");
     }
 
     let answer = propfind(&client, &format!("/dav/cal/{ann}/"), "0", "<C:schedule-default-calendar-URL/>");

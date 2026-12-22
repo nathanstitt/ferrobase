@@ -1,0 +1,378 @@
+//! `sync-collection` (RFC 6578) of calendars, the calendar properties `getctag` and `sync-token`, and the trim of the sync
+//! names of calendars (plan dav-3, Task 9c, H4-H6, H8, H9, H11; DAV spec 17.1-17.3; plan ruling 14; S1, S16, S18, S24,
+//! S27). Each `.ics` input is a file in `crates/ferrobase-pkg-dav/tests/fixtures/ical/`.
+//!
+//! Test rules: no sleep, no poll, no time bound. Each wait is on a ready line, an answer or a frame of a sync socket. No
+//! password and no `Authorization` header goes into a failure message: each assert names a status, a header of the
+//! answer or a body of the answer.
+#![cfg(unix)]
+use crate::dav_support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use dav_support::report::responses_with_status;
+use dav_support::{DavAnswer, DavApp, DavClient};
+use serde_json::{Value, json};
+
+const ANN: &str = "ann@example.test";
+const BOB: &str = "bob@example.test";
+const OK: &str = "HTTP/1.1 200 OK";
+const NOT_FOUND: &str = "HTTP/1.1 404 Not Found";
+
+/// The namespaces of each request body of this file.
+const NAMESPACES: &str = r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/""#;
+
+/// The bytes of the fixture `dir/name`.
+fn fixture(dir: &str, name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-dav/tests/fixtures/ical").join(dir).join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn shown(answer: &DavAnswer) -> String {
+    format!("{} {}", answer.status, answer.xml())
+}
+
+/// The path of the calendar `calendar` in the home of `user`.
+fn calendar(user: &str, calendar: &str) -> String {
+    format!("/dav/cal/{user}/calendar/{calendar}/")
+}
+
+/// The path of the object `name` of `calendar` in the home of `user`.
+fn object(user: &str, calendar: &str, name: &str) -> String {
+    format!("/dav/cal/{user}/calendar/{calendar}/{name}")
+}
+
+/// A `sync-collection` REPORT of `path` with `token` (none: a first sync) for `getetag` and `calendar-data`.
+fn report(client: &DavClient, path: &str, token: Option<&str>) -> DavAnswer {
+    let token = token.map_or_else(|| "<D:sync-token/>".to_string(), |token| format!("<D:sync-token>{token}</D:sync-token>"));
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection {NAMESPACES}>{token}<D:sync-level>1</D:sync-level><D:prop><D:getetag/><C:calendar-data/></D:prop></D:sync-collection>"#
+    );
+    client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes())
+}
+
+/// One member of a sync answer: its status, its `getetag` and its `calendar-data`.
+type Member = (String, Option<String>, Option<String>);
+
+/// A sync of `path` that must answer 207: its members by href and its new token.
+fn sync(client: &DavClient, path: &str, token: Option<&str>) -> (BTreeMap<String, Member>, String) {
+    let answer = report(client, path, token);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    (responses_with_status(&answer), token_of(&answer.xml()))
+}
+
+/// The statuses of `members`.
+fn statuses(members: &BTreeMap<String, Member>) -> BTreeMap<String, String> {
+    members.iter().map(|(href, (status, _, _))| (href.clone(), status.clone())).collect()
+}
+
+/// The map of the objects `names` of `base` to `status`.
+fn expect(user: &str, calendar_id: &str, entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries.iter().map(|(name, status)| (object(user, calendar_id, name), (*status).to_string())).collect()
+}
+
+/// The `sync-token` of a multistatus.
+fn token_of(xml: &str) -> String {
+    let token = xml.split("<D:sync-token>").nth(1).and_then(|rest| rest.split("</D:sync-token>").next());
+    token.unwrap_or_else(|| panic!("no sync-token in {xml}")).to_string()
+}
+
+/// The text of the property element `local` (with the prefix `prefix`) in `xml`.
+fn prop_text(xml: &str, prefix: &str, local: &str) -> Option<String> {
+    let open = format!("<{prefix}:{local}>");
+    xml.split(&open).nth(1).and_then(|rest| rest.split(&format!("</{prefix}:{local}>")).next()).map(str::to_string)
+}
+
+/// The `getctag` and the `sync-token` property of the calendar `path`, read by PROPFIND `Depth: 0`.
+fn values(client: &DavClient, path: &str) -> (String, String) {
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propfind {NAMESPACES}><D:prop><CS:getctag/><D:sync-token/></D:prop></D:propfind>"#
+    );
+    let answer = client.send("PROPFIND", path, &[("Depth", "0"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let xml = answer.xml();
+    let tag = prop_text(&xml, "CS", "getctag").unwrap_or_else(|| panic!("no getctag: {xml}"));
+    let token = prop_text(&xml, "D", "sync-token").unwrap_or_else(|| panic!("no sync-token: {xml}"));
+    (tag, token)
+}
+
+/// The `getctag` of the calendar `path`.
+fn ctag(client: &DavClient, path: &str) -> String {
+    values(client, path).0
+}
+
+fn put(client: &DavClient, path: &str, body: &[u8]) {
+    let answer = client.send("PUT", path, &[("Content-Type", "text/calendar; charset=utf-8")], body);
+    assert_eq!(answer.status, 201, "PUT {path}: {}", shown(&answer));
+}
+
+/// A web write of `ops` by `user`, which must pass.
+fn web_write(dav: &DavApp, user: &str, ops: Value) {
+    let answer = dav.sync_write(user, ops);
+    assert!(answer["error"].is_null(), "the web write failed: {answer}");
+}
+
+/// The id of the event of the calendar `calendar` whose `dav_name` is `name`, as `user` reads it.
+fn event_id(dav: &DavApp, user: &str, calendar: &str, name: &str) -> String {
+    let rows = dav.sync_rows(user, "calendar/events");
+    let row =
+        rows.into_iter().find(|row| row["calendar"] == calendar && row["dav_name"] == name).unwrap_or_else(|| panic!("no event {name}"));
+    row["id"].as_str().unwrap_or_default().to_string()
+}
+
+/// The answer of the trim of the test seam (`POST /dav/_test/trim`): the counts of the removed rows.
+fn trim(dav: &DavApp) -> Value {
+    let answer = dav.client(ANN).anonymous().send("POST", "/dav/_test/trim", &[], b"");
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    serde_json::from_slice(&answer.body).unwrap_or_else(|_| panic!("no JSON answer: {}", shown(&answer)))
+}
+
+/// The database id of the data directory of `dav`: `_meta('database_id')`, read with no write.
+fn database_id(dav: &DavApp) -> u64 {
+    let conn = read_only(dav);
+    let id: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |row| row.get(0)).unwrap();
+    // The core keeps the bits of the u64 in the i64 column.
+    u64::from_le_bytes(id.to_le_bytes())
+}
+
+/// The horizon of the live watch of the events (`calendar/events`, `calendar`), read with no write.
+fn events_horizon(dav: &DavApp) -> u64 {
+    let conn = read_only(dav);
+    let seq: i64 = conn
+        .query_row("SELECT seq FROM _horizons WHERE collection = 'calendar/events' AND scope_column = 'calendar' AND live = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    u64::try_from(seq).unwrap()
+}
+
+fn read_only(dav: &DavApp) -> rusqlite::Connection {
+    let file = dav.data.path().join("db/data.sqlite");
+    ferrobase_data::connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+/// The text of the file `path` of `app` with `from` replaced by `to`; the file must hold `from`.
+fn replace_in(app: &Path, path: &str, from: &str, to: &str) {
+    let file = app.join(path);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from), "{path} has no {from}");
+    std::fs::write(&file, text.replace(from, to)).unwrap();
+}
+
+/// H4 (spec 17.3; B5): the `getctag` of `Work` is `<database id>-<seq>`; it changes after a PUT, after a web delete and
+/// after a PROPPATCH of `displayname` (the calendar row), and not after a change in `Home`.
+#[test]
+fn the_ctag_moves() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let work = calendar(ann, &seeded.work);
+    let first = ctag(&client, &work);
+    let (database, _) = first.split_once('-').unwrap_or_else(|| panic!("not a ctag: {first}"));
+    assert_eq!(database.parse::<u64>().unwrap(), database_id(&dav), "{first}");
+
+    put(&client, &object(ann, &seeded.work, "h4-new.ics"), &fixture("sync", "h4-new.ics"));
+    let after_put = ctag(&client, &work);
+    assert_ne!(after_put, first, "a PUT");
+    let new_id = event_id(&dav, ann, &seeded.work, "h4-new.ics");
+    web_write(&dav, ann, json!([{ "op": "delete", "collection": "calendar/events", "id": new_id }]));
+    let after_delete = ctag(&client, &work);
+    assert_ne!(after_delete, after_put, "a web delete");
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": seeded.dst_series, "set": { "title": "Else" } }]));
+    assert_eq!(ctag(&client, &work), after_delete, "a change in Home");
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propertyupdate {NAMESPACES}><D:set><D:prop><D:displayname>Office</D:displayname></D:prop></D:set></D:propertyupdate>"#
+    );
+    let answer = client.send("PROPPATCH", &work, &[("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(answer.xml().contains(OK), "{}", shown(&answer));
+    assert_ne!(ctag(&client, &work), after_delete, "a PROPPATCH of displayname");
+}
+
+/// H5 (spec 17.2; ruling 14; S1): a first sync of `Work` lists each event; after a web title change, a web delete, a MOVE
+/// to `Home` and a DAV PUT, a sync with the token gives the changed (200), the deleted (404), the moved (404) and the new
+/// (200) object; a second sync gives none. Bob's sync of `Home` (a reader) after the move lists the moved event.
+#[test]
+fn sync_of_a_calendar() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (client, bob_client) = (dav.client(ANN), dav.client(BOB));
+    let work = calendar(ann, &seeded.work);
+    let (members, token) = sync(&client, &work, None);
+    let all = [("work-series.ics", OK), ("work-allday.ics", OK), ("work-todo.ics", OK)];
+    assert_eq!(statuses(&members), expect(ann, &seeded.work, &all));
+    assert!(members.values().all(|(_, etag, data)| etag.is_some() && data.is_some()), "{members:?}");
+    let bob_home = calendar(bob, &seeded.home);
+    let (bob_members, bob_token) = sync(&bob_client, &bob_home, None);
+    assert_eq!(statuses(&bob_members), expect(bob, &seeded.home, &[("home-dst-series.ics", OK)]));
+
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": seeded.allday, "set": { "title": "Day off" } }]));
+    web_write(&dav, ann, json!([{ "op": "delete", "collection": "calendar/events", "id": seeded.todo }]));
+    let destination = object(ann, &seeded.home, "work-series.ics");
+    let answer = client.send("MOVE", &object(ann, &seeded.work, "work-series.ics"), &[("Destination", &destination)], b"");
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    put(&client, &object(ann, &seeded.work, "h5-new.ics"), &fixture("sync", "h5-new.ics"));
+
+    let (members, next) = sync(&client, &work, Some(&token));
+    let want = [("work-allday.ics", OK), ("work-todo.ics", NOT_FOUND), ("work-series.ics", NOT_FOUND), ("h5-new.ics", OK)];
+    assert_eq!(statuses(&members), expect(ann, &seeded.work, &want));
+    let allday = members.get(&object(ann, &seeded.work, "work-allday.ics")).cloned().unwrap_or_default();
+    assert!(allday.2.is_some_and(|data| data.contains("Day off")), "{members:?}");
+    let (members, _) = sync(&client, &work, Some(&next));
+    assert!(members.is_empty(), "{members:?}");
+
+    let (bob_members, _) = sync(&bob_client, &bob_home, Some(&bob_token));
+    assert_eq!(statuses(&bob_members), expect(bob, &seeded.home, &[("work-series.ics", OK)]));
+}
+
+/// H5b (S1): the rows are read with the user's authority. After Ann's first sync of `Work` (with the read rule that hides
+/// each event titled `Hidden`), a web change of the all-day event's title to `Hidden` makes it gone (404 at the name that
+/// she got), a new hidden event is not listed, and the twin, a new event with another title, is 200.
+#[test]
+fn a_row_that_the_rule_hides_is_gone() {
+    let dav = DavApp::start_edited(dav_support::hide_titled, &[]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let work = calendar(ann, &seeded.work);
+    let (_, token) = sync(&client, &work, None);
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": seeded.allday, "set": { "title": "Hidden" } }]));
+    put(&client, &object(ann, &seeded.work, "hidden.ics"), &fixture("query", "q06-hidden.ics"));
+    put(&client, &object(ann, &seeded.work, "shown.ics"), &fixture("query", "q06-shown.ics"));
+    let answer = report(&client, &work, Some(&token));
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let want = [("work-allday.ics", NOT_FOUND), ("shown.ics", OK)];
+    assert_eq!(statuses(&responses_with_status(&answer)), expect(ann, &seeded.work, &want));
+    assert!(!answer.xml().contains("Hidden") && !answer.xml().contains("q06-hidden"), "{}", shown(&answer));
+}
+
+/// H5, the twin of K10 (D6): a file sync token of `drive` made while the calendar entry is not valid (so not watched)
+/// stays valid after a start whose mapping step watches the calendar entry too: the folder watch was not replaced.
+#[test]
+fn a_file_token_stays_valid_after_the_calendar_watch() {
+    const OBJECTS_PARENT: &str = "        parent: 'calendar',\n        raw: 'ics',";
+    const BROKEN: &str = "        parent: 'no_such_column',\n        raw: 'ics',";
+    let dav = DavApp::start_edited(|app| replace_in(app, "packages/calendar/server/index.ts", OBJECTS_PARENT, BROKEN), &[]);
+    let (ann, client) = (dav.seeded.ann.clone(), dav.client(ANN));
+    let work = calendar(&ann, &dav.seeded.work);
+    let shared = format!("/dav/files/{ann}/drive/Documents/Shared/");
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:"><D:sync-token/><D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>"#;
+    let answer = client.send("REPORT", &shared, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes());
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let token = token_of(&answer.xml());
+    let answer = client.send("PROPFIND", &work, &[("Depth", "0")], b"");
+    assert_eq!(answer.status, 404, "the calendar entry is not valid: {}", shown(&answer));
+
+    replace_in(dav.app.path(), "packages/calendar/server/index.ts", BROKEN, OBJECTS_PARENT);
+    let dav = dav.restart(&[]);
+    let client = dav.client(ANN);
+    let (members, _) = sync(&client, &work, None);
+    assert_eq!(members.len(), 3, "the calendar entry is valid now: {members:?}");
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:"><D:sync-token>{token}</D:sync-token><D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>"#
+    );
+    let answer = client.send("REPORT", &shared, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes());
+    assert_eq!(answer.status, 207, "the file token from before the calendar watch: {}", shown(&answer));
+}
+
+/// H11 (F9; D8): after Ann's sync of `Home` and a DAV DELETE in it, the trim keeps the sync names of `Home` (the departure
+/// is above the horizon: a valid token needs its 404); after the web delete of the calendar row, the trim removes them.
+#[test]
+fn the_trim_of_sync_names_of_calendars() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let home = calendar(ann, &seeded.home);
+    let (members, token) = sync(&client, &home, None);
+    assert_eq!(statuses(&members), expect(ann, &seeded.home, &[("home-dst-series.ics", OK)]));
+    let answer = client.send("DELETE", &object(ann, &seeded.home, "home-dst-series.ics"), &[], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_eq!(trim(&dav)["names"], 0, "the names of a live calendar stay");
+    let (members, _) = sync(&client, &home, Some(&token));
+    assert_eq!(statuses(&members), expect(ann, &seeded.home, &[("home-dst-series.ics", NOT_FOUND)]), "the name gave the 404");
+
+    web_write(&dav, ann, json!([{ "op": "delete", "collection": "calendar/calendars", "id": seeded.home }]));
+    assert_eq!(trim(&dav)["names"], 1, "the names of a gone calendar go");
+}
+
+/// H6 (spec 16.3; T9-A): after a web edit of the series, its `getetag` and `calendar-data` in the sync answer are those of
+/// its GET (the merged text), and the ETag is not the one of the first sync.
+#[test]
+fn a_web_edit_changes_the_etag_in_sync() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let work = calendar(ann, &seeded.work);
+    let href = object(ann, &seeded.work, "work-series.ics");
+    let (members, token) = sync(&client, &work, None);
+    let before = members.get(&href).and_then(|member| member.1.clone()).unwrap_or_else(|| panic!("{members:?}"));
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": seeded.series, "set": { "title": "Renamed" } }]));
+    let (members, _) = sync(&client, &work, Some(&token));
+    let get = client.send("GET", &href, &[], b"");
+    assert_eq!(get.status, 200, "{}", shown(&get));
+    let text = String::from_utf8(get.body.clone()).unwrap_or_default();
+    assert!(text.contains("SUMMARY:Renamed"), "{text}");
+    let want = (OK.to_string(), get.header("etag").map(str::to_string), Some(text));
+    assert_eq!(members.get(&href), Some(&want), "{members:?}");
+    assert_ne!(want.1, Some(before), "a new ETag");
+}
+
+/// H8 (S18; spec 17.2): with `maxTreeItems=2`, a first sync of `Work` (3 events) is 507 `number-of-matches-within-limits`
+/// with no token; a first sync of `Home` (1 event) passes. A token at the horizon is valid; a token below it is 403
+/// `valid-sync-token`.
+#[test]
+fn a_first_sync_above_max_tree_items_is_507() {
+    let dav = DavApp::start_with(&["pkg.dav.maxTreeItems=2"]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let answer = report(&client, &calendar(ann, &seeded.work), None);
+    assert_eq!(answer.status, 507, "{}", shown(&answer));
+    assert!(answer.xml().contains("<D:number-of-matches-within-limits/>"), "{}", shown(&answer));
+    assert!(!answer.xml().contains("sync-token"), "{}", shown(&answer));
+    let home = calendar(ann, &seeded.home);
+    let (members, _) = sync(&client, &home, None);
+    assert_eq!(statuses(&members), expect(ann, &seeded.home, &[("home-dst-series.ics", OK)]));
+
+    let horizon = events_horizon(&dav);
+    assert!(horizon > 0, "the watch has a horizon");
+    let token_at = |seq: u64| format!("urn:ferrobase:dav:sync:{}:calendar:{}:{seq}", database_id(&dav), seeded.home);
+    let (members, _) = sync(&client, &home, Some(&token_at(horizon)));
+    assert!(members.is_empty(), "no change after the horizon: {members:?}");
+    let answer = report(&client, &home, Some(&token_at(horizon - 1)));
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("<D:valid-sync-token/>"), "{}", shown(&answer));
+}
+
+/// H9 (S27): after a restart of the app, the sync token of `Work` is still valid (no member), and its `sync-token`
+/// property, its `getctag`, the path of a client segment and the ETags of its events are the same.
+#[test]
+fn tokens_and_ctags_survive_a_restart() {
+    const SEGMENT: &str = "9F3B1C2A-0000-4000-8000-0000000000C9";
+    let dav = DavApp::start();
+    let (ann, work_id) = (dav.seeded.ann.clone(), dav.seeded.work.clone());
+    let client = dav.client(ANN);
+    let segment = calendar(&ann, SEGMENT);
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><C:mkcalendar {NAMESPACES}><D:set><D:prop><D:displayname>Kept</D:displayname></D:prop></D:set></C:mkcalendar>"#
+    );
+    let answer = client.send("MKCALENDAR", &segment, &[("Content-Type", "application/xml")], body.as_bytes());
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let work = calendar(&ann, &work_id);
+    let (members, token) = sync(&client, &work, None);
+    let before = values(&client, &work);
+    let segment_values = values(&client, &segment);
+
+    let dav = dav.restart(&[]);
+    let client = dav.client(ANN);
+    let (changes, _) = sync(&client, &work, Some(&token));
+    assert!(changes.is_empty(), "the token is valid and nothing changed: {changes:?}");
+    assert_eq!(values(&client, &work), before, "the ctag and the sync-token of Work");
+    assert_eq!(values(&client, &segment), segment_values, "the calendar of the segment");
+    let (again, _) = sync(&client, &work, None);
+    let etags = |members: &BTreeMap<String, Member>| -> BTreeSet<(String, Option<String>)> {
+        members.iter().map(|(href, (_, etag, _))| (href.clone(), etag.clone())).collect()
+    };
+    assert_eq!(etags(&again), etags(&members), "the ETags");
+    assert_eq!(etags(&members).len(), 3, "{members:?}");
+}

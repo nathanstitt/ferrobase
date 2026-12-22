@@ -25,8 +25,8 @@ use crate::xml::names::{NS_APPLE, NS_CALDAV, NS_CALSERVER, NS_DAV, PropName};
 use crate::xml::read::PatchOp;
 use crate::xml::write::PropValue;
 
-/// The live properties of a calendar (spec 14.1). `getctag` and `sync-token` come with Task 9c: until then a request
-/// for them is a 404 propstat.
+/// The live properties of a calendar (spec 14.1), with `DAV:sync-token` ([`is_calendar_name`]). The values of `getctag`
+/// and `sync-token` are read by `crate::sync::calendar_values` (spec 17.3).
 pub const CALENDAR_NAMES: [(&str, &str); 18] = [
     (NS_DAV, "resourcetype"),
     (NS_DAV, "displayname"),
@@ -75,10 +75,12 @@ pub fn is_calendar_name(name: &PropName) -> bool {
     CALENDAR_NAMES.iter().any(|(ns, local)| name.ns == *ns && name.local == *local) || *name == PropName::dav("sync-token")
 }
 
-/// The names of the calendar properties that a calendar serves now: [`CALENDAR_NAMES`] with no `getctag`.
+/// The names of the calendar properties that a calendar serves: [`CALENDAR_NAMES`] and `DAV:sync-token`.
 #[must_use]
 pub fn calendar_names() -> Vec<PropName> {
-    CALENDAR_NAMES.iter().filter(|(_, local)| *local != "getctag").map(|(ns, local)| PropName::new(ns, local)).collect()
+    let mut names: Vec<PropName> = CALENDAR_NAMES.iter().map(|(ns, local)| PropName::new(ns, local)).collect();
+    names.push(PropName::dav("sync-token"));
+    names
 }
 
 /// A VCALENDAR with the VTIMEZONE of the zone `zone` from [`MIN_DATE_TIME`] to [`MAX_DATE_TIME`]; `None` for a zone that

@@ -251,7 +251,7 @@ pub struct Live<'a> {
     privileges: Option<Privileges>,
     /// The inner XML of `lockdiscovery`: empty for no lock.
     locks: String,
-    /// The `getctag` and the `sync-token` of a folder, when the request names one of them.
+    /// The `getctag` and the `sync-token` of a folder or a calendar, when the request names one of them.
     sync: Option<(String, String)>,
     /// The color of the members row of the user, for a calendar of another user (S10).
     member_color: Option<String>,
@@ -532,6 +532,7 @@ pub(crate) async fn prop_values_with(
             Some(id) => Some(crate::sync::folder_values(state, entry, id).await?),
             None => None,
         },
+        Resource::Calendar(calendar) if wants_sync => Some(crate::sync::calendar_values(state, calendar).await?),
         _ => None,
     };
     let names_it = |ns: &str, local: &str| named(request).iter().any(|name| name.ns == ns && name.local == local);
