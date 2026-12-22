@@ -728,6 +728,9 @@ fn runtime() -> tokio::runtime::Runtime {
 /// Ends when each child of the router of `parent` that the end of its runtime killed has ended: each pid of a pid file
 /// below `root/run/` (the shards, and the jobs of R-9-2). The end of a runtime sends SIGKILL to each child, but a killed
 /// process holds its data directory lock until it is gone, so the next start waits for that end, as a real stop does.
+///
+/// The wait is a poll of the process table that ends on an event (each process is gone), with `HANG_GUARD` as its only
+/// bound: it is not a guess of how long an end takes, and a slow host only makes it poll more times.
 fn wait_stopped_children(parent: &Path) {
     let mut stack = vec![parent.join("root/run")];
     let mut pids = Vec::new();
@@ -822,6 +825,28 @@ async fn g15_the_reap_kills_and_waits_for_a_shard_that_does_not_answer() {
     assert!(gone(pid, start.parse().ok()), "the reap ended before the end of the shard it killed");
     assert!(!shard_run.join("7.pid").exists());
     shard.wait().unwrap();
+}
+
+/// The twin of the group check: a process with the start time of the pid file that does not lead its own process
+/// group is no shard (each shard starts with `process_group(0)`), so the reap leaves it alone. (The twin of the uid
+/// check needs a process of another uid, which a test with no root cannot start.)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn g15_the_reap_leaves_a_process_that_leads_no_group() {
+    let world = World::start(Mode::Direct).await;
+    let mut other = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+    let pid = other.id();
+    let clean_up = KillAtDrop(pid);
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
+    let shard_run = world.root.join("run/shard-0123456789ab-1");
+    std::fs::create_dir_all(shard_run.join("7")).unwrap();
+    private_file(&shard_run.join("7.pid"), &format!("{pid} {start}"));
+    let reaped = tokio::time::timeout(HANG_GUARD, world.privileged.reap()).await.expect("the reap ended").unwrap();
+    assert!(!reaped.contains(&pid), "{reaped:?}");
+    assert!(alive(pid), "the reap killed a process that leads no group");
+    drop(clean_up);
+    other.wait().unwrap();
 }
 
 /// The twin: a pid file whose start time is not that of the process with its pid names another process, which the

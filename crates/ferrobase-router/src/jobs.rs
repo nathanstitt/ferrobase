@@ -6,8 +6,10 @@
 //! from a later process that got the same pid. The router writes and owns `run/jobs/`, and in `Direct` mode each job
 //! runs with the router's uid.
 //!
-//! A known window: the router writes the file after the spawn of the job. A router that is killed between the two
-//! leaves a job with no file, which the next start cannot find. The window is the time of one small write.
+//! A known window: the router writes the file after the spawn of the job, on the task that watches the job, through
+//! `spawn_blocking`. A router that is killed between the spawn and the end of that write leaves a job with no file,
+//! which the next start cannot find. The window is the time until that task runs and the blocking pool does the write;
+//! under load it can be longer than the write itself.
 //!
 //! In `Helper` mode the router writes no job pid file: the root helper ends each child of its session when the router
 //! dies (ruling 40). Linux only: another system has no `/proc/<pid>/stat`, so there a killed router can leave a job.
@@ -140,11 +142,38 @@ fn kill_job(pid: u32, start: u64) -> Vec<Killed> {
         // the job is the job's: its children live on.
         None => {
             let members = crate::reap::group_members(pid);
-            if !members.is_empty() {
-                let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
+            if members.is_empty() || is_own_group(pid, &members) {
+                return Vec::new();
             }
+            let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
             members
         }
+    }
+}
+
+/// True when the process group `group` (with the processes `members`) is the router's own: its id is the router's
+/// group, or the router is one of its processes. The reap never kills it, whatever a pid file names.
+#[cfg(target_os = "linux")]
+fn is_own_group(group: u32, members: &[Killed]) -> bool {
+    let own_group = u32::try_from(nix::unistd::getpgrp().as_raw()).ok();
+    let own_pid = std::process::id();
+    own_group == Some(group) || members.iter().any(|one| one.pid == own_pid)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Item 2 of review 3: the group of the router, by its id or by its member, is never a group to kill.
+    #[test]
+    fn the_own_group_is_never_killed() {
+        let own_group = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap();
+        let own_pid = std::process::id();
+        assert!(is_own_group(own_group, &[]), "the id of the router's group");
+        let member = [Killed { pid: own_pid, start: start_time(own_pid) }];
+        assert!(is_own_group(own_group.wrapping_add(1_000_000), &member), "a group that holds the router");
+        let other = [Killed { pid: 1, start: None }];
+        assert!(!is_own_group(own_group.wrapping_add(1_000_000), &other), "the twin: another group");
     }
 }
 

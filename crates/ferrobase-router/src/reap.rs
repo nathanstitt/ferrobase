@@ -116,10 +116,15 @@ pub(crate) async fn wait_gone(killed: &[Killed]) {
     }
     let since = std::time::Instant::now();
     loop {
-        let left: Vec<Killed> = killed.to_vec();
-        let left = ferrobase_spawn::spawn_blocking(move || left.into_iter().filter(|one| !is_gone(one)).map(|one| one.pid).collect())
-            .await
-            .unwrap_or_else(|_| Vec::<u32>::new());
+        let all: Vec<Killed> = killed.to_vec();
+        let looked =
+            ferrobase_spawn::spawn_blocking(move || all.into_iter().filter(|one| !is_gone(one)).map(|one| one.pid).collect::<Vec<u32>>())
+                .await;
+        // A look that failed proves nothing: each process counts as still there, and the bound still holds.
+        let left = looked.unwrap_or_else(|error| {
+            tracing::error!(error = %error, "a look at the processes that the reap killed failed; the reap looks again");
+            killed.iter().map(|one| one.pid).collect()
+        });
         if left.is_empty() {
             return;
         }
@@ -216,14 +221,23 @@ async fn peer_pid(root: &Path, candidate: &Candidate, ids: &UidMap) -> Option<u3
     u32::try_from(cred.pid()?).ok()
 }
 
+/// The effective uid of the process `pid`: the second number of the `Uid:` line of `/proc/<pid>/status`.
+#[cfg(target_os = "linux")]
+fn effective_uid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// True when the process `pid` is the shard of a pid file with the start time `start`: the process has that start
 /// time, a uid that a child may have (checklist 61: the root helper never signals a process of another uid), and leads
 /// its own process group (each child starts with `process_group(0)`). Linux only.
 fn is_own_shard(pid: u32, start: u64, ids: &UidMap) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let uid_ok = std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|meta| ids.may_run_child(meta.uid()));
+        // The effective uid from `Uid:` of `/proc/<pid>/status` (real, effective, saved, file system): the owner of
+        // `/proc/<pid>` is root for a process that is not dumpable.
+        let uid_ok = effective_uid(pid).is_some_and(|uid| ids.may_run_child(uid));
         let leader = i32::try_from(pid).is_ok_and(|raw| group_of(pid) == Some(raw));
         uid_ok && leader && start_time(pid) == Some(start)
     }
@@ -279,24 +293,37 @@ pub(crate) async fn reap(root_fd: &OwnedFd, root: &Path, ids: UidMap) -> Reaped 
             (Some(pid), Some(peer)) if pid == peer => {
                 let start = start_time(pid);
                 let group = members_before_kill(pid);
-                kill_pid(pid);
-                tracing::warn!(shard = %candidate.shard, generation = candidate.generation, pid, "the reap killed a leftover shard");
-                reaped.push(Killed { pid, start });
-                group_wait.extend(group.into_iter().filter(|one| one.pid != pid));
+                // The scan of the group takes time: the kill comes only when the pid still has the start time of the
+                // answer, so a process that got the pid since is left alone.
+                if start_time(pid) == start {
+                    kill_pid(pid);
+                    tracing::warn!(shard = %candidate.shard, generation = candidate.generation, pid, "the reap killed a leftover shard");
+                    reaped.push(Killed { pid, start });
+                    group_wait.extend(group.into_iter().filter(|one| one.pid != pid));
+                }
             }
             // A shard that does not answer (hung, or dying after the kill of its group) still holds its data directory.
-            // The start time of its pid file, its uid and its own process group tell it from a later process.
-            (Some(pid), _) if candidate.start.is_some_and(|start| is_own_shard(pid, start, &ids)) => {
+            // The start time of its pid file, its uid and its own process group tell it from a later process. The scan
+            // of the group comes first, and the kill directly after the check.
+            (Some(pid), _) if candidate.start.is_some() => {
                 let group = members_before_kill(pid);
-                group_wait.extend(group.into_iter().filter(|one| one.pid != pid));
-                kill_pid(pid);
-                tracing::warn!(
-                    shard = %candidate.shard,
-                    generation = candidate.generation,
-                    pid,
-                    "the reap killed a leftover shard that did not answer on its config socket"
-                );
-                reaped.push(Killed { pid, start: candidate.start });
+                if candidate.start.is_some_and(|start| is_own_shard(pid, start, &ids)) {
+                    kill_pid(pid);
+                    tracing::warn!(
+                        shard = %candidate.shard,
+                        generation = candidate.generation,
+                        pid,
+                        "the reap killed a leftover shard that did not answer on its config socket"
+                    );
+                    reaped.push(Killed { pid, start: candidate.start });
+                    group_wait.extend(group.into_iter().filter(|one| one.pid != pid));
+                } else {
+                    tracing::info!(
+                        shard = %candidate.shard,
+                        generation = candidate.generation,
+                        "the pid file names no live shard; the reap removes it"
+                    );
+                }
             }
             _ => {
                 tracing::info!(
