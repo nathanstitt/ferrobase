@@ -44,3 +44,18 @@ declare module 'ferrobase:packages' {
     export const packages: readonly ClientPackageEntry[]
     export default packages
 }
+
+// The declarations of `ferrobase:packages/schemas` (spec 14.5): the default export of the `schema` module of each package
+// with a client part, by package name. Pass `schemas` to `createFerrobaseContext` of `@ferrobase/client/react` for
+// `collectionByName`. Server code cannot import it.
+declare module 'ferrobase:packages/schemas' {
+    import type { CompiledSchema, CollectionHandle } from '@ferrobase/client/schema'
+
+    /** A schema of a package: read a collection from `collections`, never from the schema object itself. */
+    export interface PackageSchema {
+        readonly compiled: CompiledSchema
+        readonly collections: Readonly<Record<string, CollectionHandle>>
+    }
+    export const schemas: Readonly<Record<string, PackageSchema>>
+    export default schemas
+}

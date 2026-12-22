@@ -5,9 +5,18 @@ import { createElement, type ReactElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
-import { createFerrobaseContext, FerrobaseProvider, useFerrobase, useFerrobaseCollection, usePackage } from '../src/react.ts'
+import {
+    createFerrobaseContext,
+    type FerrobaseContextOptions,
+    FerrobaseProvider,
+    useCollectionByName,
+    useFerrobase,
+    useFerrobaseCollection,
+    usePackage,
+} from '../src/react.ts'
 import { and, collection, defineSchema, ferrobaseSchema, text } from '../src/schema.ts'
 import { fakeSockets, fakeToken } from './fake-socket.ts'
+import type * as PackageSchemas from 'ferrobase:packages/schemas'
 import schema from './fixtures/expand/schema.ts'
 
 const connections: Connection[] = []
@@ -131,5 +140,86 @@ describe('the provider and hooks of packages', () => {
         renderToString(createElement(FerrobaseProvider, { value }, createElement(Reader)))
         expect(seen).toHaveLength(1)
         expect(seen[0]).toBe(value.collection({ package: 'expand', collection: schema.notes }))
+    })
+})
+
+describe('collections by name (spec 14.5)', () => {
+    // As `ferrobase:packages/schemas` gives them: a null-prototype object of schemas by package name.
+    const schemas = Object.freeze(Object.assign(Object.create(null), { notes: schema }))
+
+    it('a_package_address_gives_the_same_collection', () => {
+        const value = createFerrobaseContext(makeConnection(), 'user-1', { schemas })
+        const notes = value.collectionByName('notes/notes')
+        expect(notes).toBeDefined()
+        expect(notes).toBe(value.collection({ package: 'notes', collection: schema.notes }))
+        expect(value.collectionByName('notes/authors')).toBe(value.collection({ package: 'notes', collection: schema.authors }))
+    })
+
+    it('a_name_alone_is_a_builtin', () => {
+        const value = createFerrobaseContext(makeConnection(), 'user-1', { schemas })
+        expect(value.collectionByName('users')).toBe(value.collection({ collection: ferrobaseSchema.users }))
+        // An app with `users.ts` gives its own handle of `users`.
+        const appUsers = { ...ferrobaseSchema.users }
+        const extended = createFerrobaseContext(makeConnection(), 'user-1', {
+            schemas,
+            builtins: { ...ferrobaseSchema.collections, users: appUsers },
+        })
+        const users = extended.collectionByName('users')
+        expect(users).toBe(extended.collection({ collection: appUsers }))
+        expect(users).not.toBe(extended.collection({ collection: ferrobaseSchema.users }))
+    })
+
+    it('an_unknown_address_gives_undefined', () => {
+        const value = createFerrobaseContext(makeConnection(), 'user-1', { schemas })
+        for (const address of [
+            'other/notes',
+            'notes/none',
+            '__proto__/x',
+            'notes/__proto__',
+            'notes/constructor',
+            'constructor/notes',
+            'notes/compiled',
+            'notes/collections',
+            'compiled',
+            'collections',
+            '__proto__',
+            'a/b/c',
+            'notes/notes/x',
+            '',
+            '/',
+            'notes/',
+            '/users',
+            'ferrobase/users',
+        ]) {
+            // A wrong handle (`compiled`, `Object.prototype`) can throw in the collection: the assertion names the address.
+            let found: unknown
+            try {
+                found = value.collectionByName(address)
+            } catch (error) {
+                found = error
+            }
+            expect(found, address).toBeUndefined()
+        }
+        // With no schemas, a package address is unknown.
+        expect(createFerrobaseContext(makeConnection(), 'user-1').collectionByName('notes/notes')).toBeUndefined()
+    })
+
+    it('the_module_schemas_fit_the_option', () => {
+        // tsc checks that the declared `schemas` of `ferrobase:packages/schemas` is a value of the option.
+        const fromModule = (module: typeof PackageSchemas.schemas): FerrobaseContextOptions => ({ schemas: module })
+        const value = createFerrobaseContext(makeConnection(), 'user-1', fromModule(schemas))
+        expect(value.collectionByName('notes/notes')).toBe(value.collection({ package: 'notes', collection: schema.notes }))
+    })
+
+    it('the_hook_gives_the_same_collection', () => {
+        const value = createFerrobaseContext(makeConnection(), 'user-1', { schemas })
+        const seen: unknown[] = []
+        function Reader(): ReactElement {
+            seen.push(useCollectionByName('notes/notes'), useCollectionByName('notes/none'))
+            return createElement('span')
+        }
+        renderToString(createElement(FerrobaseProvider, { value }, createElement(Reader)))
+        expect(seen).toEqual([value.collection({ package: 'notes', collection: schema.notes }), undefined])
+        expect(seen[0]).toBe(value.collection({ package: 'notes', collection: schema.notes }))
     })
 })
