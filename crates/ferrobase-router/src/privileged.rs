@@ -235,15 +235,15 @@ impl Privileged {
         }
     }
 
-    /// Seals `builds/tmp-<n>/` (rulings 10 and 28).
+    /// Seals `builds/tmp-<n>/` (rulings 10 and 28); a tree whose files hold more than `max_mb` MiB is `limit`.
     ///
     /// # Errors
     ///
     /// A [`PrivError`].
-    pub async fn seal_build(&self, n: u32) -> Result<SealedBuild, PrivError> {
+    pub async fn seal_build(&self, n: u32, max_mb: u64) -> Result<SealedBuild, PrivError> {
         match self {
-            Privileged::Direct(direct) => direct.engine.seal_build(n).await,
-            Privileged::Helper(client) => match client.request(Request::SealBuild { n }).await? {
+            Privileged::Direct(direct) => direct.engine.seal_build(n, max_mb).await,
+            Privileged::Helper(client) => match client.request(Request::SealBuild { n, max_mb }).await? {
                 Answer::Sealed { key, build_id, inputs } => Ok(SealedBuild { key, build_id, inputs }),
                 other => Err(unexpected(&other)),
             },

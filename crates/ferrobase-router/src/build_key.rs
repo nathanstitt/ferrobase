@@ -24,6 +24,10 @@ pub const TMP_PREFIX: &str = "tmp-";
 /// own build numbers stay below it.
 pub const FIRST_DELETE_NUMBER: u32 = 1 << 31;
 
+/// The most entries (files and directories) of a tree that the seal takes; a larger tree is `limit`. A build of a large
+/// app has some thousands; the bound keeps the walk and the list of hashes of the seal small.
+pub const MAX_SEAL_ENTRIES: usize = 200_000;
+
 /// True when `text` has `len` characters of lower hex.
 fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -110,7 +114,7 @@ impl BuildKey {
 
     /// The id part of the key: the hash of the sealed tree.
     #[must_use]
-    pub fn build_id(&self) -> &str {
+    pub fn tree_id(&self) -> &str {
         self.0.get(..BUILD_ID_LEN).unwrap_or_default()
     }
 }

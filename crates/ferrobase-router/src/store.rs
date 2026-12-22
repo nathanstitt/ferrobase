@@ -10,6 +10,7 @@
 //! so each path that the router makes from a row has a checked name. A slug is never free again: an archived and a
 //! purged org keep their row (ruling 5).
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::OpenOptions,
     io,
@@ -26,7 +27,9 @@ use crate::root::Root;
 pub const STORE_FILE: &str = "control/router.sqlite";
 
 /// The schema version of the store that this router writes and reads (`PRAGMA user_version`).
-pub const STORE_VERSION: u32 = 1;
+/// Version 2 adds `unnamed_builds`. The router is not released, so a file of version 1 is a version that it does not
+/// know: no step moves an old file to the new version.
+pub const STORE_VERSION: u32 = 2;
 
 /// The reserved slugs (ruling 6). Each slug that starts with [`ARCHIVED_PREFIX`] is reserved too.
 pub const RESERVED_SLUGS: &[&str] =
@@ -35,8 +38,9 @@ pub const RESERVED_SLUGS: &[&str] =
 /// The start of each reserved slug of the archive (ruling 6).
 pub const ARCHIVED_PREFIX: &str = "archived-";
 
-/// The schema of version 1. `hostnames` and `mail_domains` stay empty until part 9-3.
-const SCHEMA_V1: &str = "
+/// The schema of version 2. `hostnames` and `mail_domains` stay empty until part 9-3. `unnamed_builds` holds each build
+/// that no org names, with the time at which the router first saw it unnamed: the sweep keeps that time over a restart.
+const SCHEMA_V2: &str = "
 CREATE TABLE orgs (
     id TEXT PRIMARY KEY NOT NULL,
     slug TEXT NOT NULL UNIQUE,
@@ -75,7 +79,11 @@ CREATE TABLE events (
     detail TEXT
 ) STRICT;
 CREATE INDEX events_org ON events (org, id);
-PRAGMA user_version = 1;
+CREATE TABLE unnamed_builds (
+    build_key TEXT PRIMARY KEY NOT NULL,
+    since INTEGER NOT NULL
+) STRICT;
+PRAGMA user_version = 2;
 ";
 
 /// The state of an operation that has started and has no end yet.
@@ -512,6 +520,9 @@ impl Store {
 
     /// Sets the current build of the org `slug`: its key and the hash of the org files that it was built from.
     ///
+    /// Each caller holds the sweep lock of [`crate::builds::Builds`] (checklist 5): a sweep then never sees a key that is
+    /// sealed but not yet named, nor deletes a key between its check and this write.
+    ///
     /// # Errors
     ///
     /// [`StoreError::UnknownOrg`], or a failure of the store.
@@ -524,6 +535,49 @@ impl Store {
                 inputs_hash
             ])?;
             one_org(changed)
+        })
+        .await
+    }
+
+    /// Records that no org names the build `build_key` since `at`; an earlier record of the key stays.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn mark_unnamed(&self, build_key: &str, at: i64) -> Result<(), StoreError> {
+        let build_key = build_key.to_owned();
+        self.write(move |conn| {
+            conn.prepare_cached("INSERT OR IGNORE INTO unnamed_builds (build_key, since) VALUES (?1, ?2)")?
+                .execute(params![build_key, at])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes the record of the build `build_key` (an org names it again, or it was deleted).
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn clear_unnamed(&self, build_key: &str) -> Result<(), StoreError> {
+        let build_key = build_key.to_owned();
+        self.write(move |conn| {
+            conn.prepare_cached("DELETE FROM unnamed_builds WHERE build_key = ?1")?.execute(params![build_key])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Each recorded unnamed build, with the time since which no org names it.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub async fn unnamed_builds(&self) -> Result<BTreeMap<String, i64>, StoreError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare_cached("SELECT build_key, since FROM unnamed_builds")?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<BTreeMap<_, _>, _>>()?)
         })
         .await
     }
@@ -690,7 +744,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             if tables != 0 {
                 return Err(StoreError::Foreign);
             }
-            tx.execute_batch(SCHEMA_V1)?;
+            tx.execute_batch(SCHEMA_V2)?;
         }
         STORE_VERSION => {}
         found => return Err(StoreError::UnknownVersion { found }),

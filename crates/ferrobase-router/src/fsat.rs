@@ -49,6 +49,8 @@ pub struct Facts {
     pub nlink: u64,
     /// The device and the inode: the identity of the file.
     pub id: (u64, u64),
+    /// The size in bytes (`st_size`; 0 when it is below 0).
+    pub size: u64,
 }
 
 /// A value of a field of `stat` that is narrower or equal on each system (`mode_t`, `nlink_t`).
@@ -88,6 +90,7 @@ fn facts(stat: &FileStat) -> Facts {
         mode: wide_u32(stat.st_mode) & 0o7777,
         nlink: wide_u64(stat.st_nlink),
         id: identity(stat),
+        size: u64::try_from(stat.st_size).unwrap_or(0),
     }
 }
 
@@ -240,6 +243,32 @@ pub fn read_at(dir: impl AsFd, name: &OsStr, limit: u64) -> io::Result<Option<Ve
     let mut bytes = Vec::new();
     File::from(fd).take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= limit).then_some(bytes))
+}
+
+/// The SHA-256 of the bytes of the open file `fd` from its start, which must hold exactly `size` bytes.
+///
+/// # Errors
+///
+/// The error of the system; `InvalidData` when the file gives more or fewer bytes than `size`.
+pub fn sha256_exact(fd: OwnedFd, size: u64) -> io::Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    // One byte more than `size` is read at most: a process that still appends cannot keep the read going.
+    let mut file = File::from(fd).take(size.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut read_total = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        hasher.update(buffer.get(..read).unwrap_or_default());
+    }
+    if read_total != size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the file changed its size"));
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// The flags of [`write_at`]: `O_WRONLY | O_NOFOLLOW` (ruling 38). A build with `test-support` adds

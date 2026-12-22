@@ -9,7 +9,11 @@
 //! `builds.concurrency` places ([`Builds::job_permit`]).
 //!
 //! The router does not trust the build id that a job writes into `build.json`: the seal names a build by the hash of its
-//! sealed tree ([`crate::engine`]), so a job cannot claim the key of another build.
+//! sealed tree ([`crate::engine`]), so a job cannot claim the key of another build. The seal bounds the tree by
+//! `builds.maxMb` and a fixed count of entries.
+//!
+//! Each write of `orgs.build_key` holds the sweep lock of the builds (checklist 5; Tasks 6 and 9 too): the sweep reads
+//! the named keys under that lock, so it never deletes a key that a write names at the same time.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -62,6 +66,11 @@ pub enum BuildEvent {
         /// The org.
         slug: String,
     },
+    /// The sweep marked the build as deleting and waits at its gate, before the delete (a test seam).
+    Deleting {
+        /// The build.
+        key: BuildKey,
+    },
 }
 
 /// An error of a build.
@@ -91,6 +100,9 @@ pub enum BuildError {
     /// Each uid slot is taken.
     #[error("each uid slot of the range is taken")]
     NoSlot,
+    /// The sweep deletes the build now: it cannot be used.
+    #[error("the sweep deletes the build")]
+    Deleting,
 }
 
 impl BuildError {
@@ -105,21 +117,36 @@ impl BuildError {
             BuildError::Privileged(_) => "privileged",
             BuildError::Store(_) => "store",
             BuildError::NoSlot => "no_slot",
+            BuildError::Deleting => "deleting",
         }
     }
 }
 
-/// What the builds hold under their lock.
+/// What the builds hold under their lock. The time since which a build is unnamed is in the store (`unnamed_builds`),
+/// so that a restart does not move a delete.
 #[derive(Debug, Default)]
 struct State {
     /// The next build number.
     next_n: u32,
-    /// Each key that no org named at a sweep, with the time of the first sweep (or build) that saw it unnamed.
-    unnamed_since: BTreeMap<BuildKey, i64>,
     /// The count of uses of each build (an open org; Task 6).
     in_use: BTreeMap<BuildKey, usize>,
+    /// The builds that the sweep deletes now: the sweep adds a key in the same step as its check of `in_use`, and
+    /// [`Builds::in_use`] refuses a key in it (checklist 5).
+    deleting: BTreeSet<BuildKey>,
     /// The orgs whose build runs.
     building: BTreeSet<String>,
+}
+
+/// The mark of a build that the sweep deletes: its drop removes the key from `deleting`, also when the sweep stops.
+struct DeletingMark<'a> {
+    builds: &'a Builds,
+    key: BuildKey,
+}
+
+impl Drop for DeletingMark<'_> {
+    fn drop(&mut self) {
+        lock(&self.builds.inner.state).deleting.remove(&self.key);
+    }
 }
 
 /// What the builds share.
@@ -131,10 +158,14 @@ struct Inner {
     store: Store,
     jobs: Arc<Semaphore>,
     state: Mutex<State>,
-    /// The sweep and the seal of a build hold it: a key that a seal names is never deleted by a sweep at the same time.
+    /// The sweep, the seal of a build and each write of `orgs.build_key` hold it: a key that a seal or a write names is
+    /// never deleted by a sweep at the same time.
     sweep: tokio::sync::Mutex<()>,
     #[cfg(feature = "test-support")]
     events: tokio::sync::broadcast::Sender<BuildEvent>,
+    /// A gate that the sweep waits on before each delete (a test seam).
+    #[cfg(feature = "test-support")]
+    sweep_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 /// The builds of a router. A clone shares them.
@@ -235,6 +266,8 @@ impl Builds {
             sweep: tokio::sync::Mutex::new(()),
             #[cfg(feature = "test-support")]
             events: tokio::sync::broadcast::channel(256).0,
+            #[cfg(feature = "test-support")]
+            sweep_gate: Mutex::new(None),
         };
         Ok(Builds { inner: Arc::new(inner) })
     }
@@ -299,7 +332,7 @@ impl Builds {
         let ran = self.run_child(row, app_dir, n, slot, contents).await;
         let sweep = inner.sweep.lock().await;
         let sealed = match ran {
-            Ok(()) => inner.privileged.seal_build(n).await.map_err(|error| {
+            Ok(()) => inner.privileged.seal_build(n, inner.settings.builds.max_mb).await.map_err(|error| {
                 tracing::warn!(org = %row.slug, n, error = %error, "the seal refused the output of a build");
                 BuildError::Failed { code: BUILD_FAILED.to_string() }
             }),
@@ -310,10 +343,15 @@ impl Builds {
         back?;
         let old = row.build_key.as_deref().and_then(BuildKey::parse);
         inner.store.set_build(&row.slug, sealed.key.as_str(), &hash.0).await?;
-        if let Some(old) = old.filter(|old| *old != sealed.key) {
-            lock(&inner.state).unnamed_since.entry(old).or_insert_with(|| inner.timer.now_ms());
+        // The build is named now. A failed record only moves a delete later: the next sweep records what it sees.
+        if let Some(old) = old.filter(|old| *old != sealed.key)
+            && let Err(error) = inner.store.mark_unnamed(old.as_str(), inner.timer.now_ms()).await
+        {
+            tracing::warn!(build = %old, error = %error, "the time since which a build is unnamed cannot be recorded");
         }
-        lock(&inner.state).unnamed_since.remove(&sealed.key);
+        if let Err(error) = inner.store.clear_unnamed(sealed.key.as_str()).await {
+            tracing::warn!(build = %sealed.key, error = %error, "the record of a build that is named again cannot be removed");
+        }
         drop(sweep);
         Ok(sealed.key)
     }
@@ -424,30 +462,51 @@ impl Builds {
                 BuildName::Tmp(_) => None,
             })
             .collect();
+        let mut since = inner.store.unnamed_builds().await?;
+        // A record of a build that is gone or that an org names again goes.
+        let stale: Vec<String> = since
+            .keys()
+            .filter(|key| named.contains(*key) || BuildKey::parse(key).is_none_or(|key| !keys.contains(&key)))
+            .cloned()
+            .collect();
+        for key in stale {
+            inner.store.clear_unnamed(&key).await?;
+            since.remove(&key);
+        }
         let mut due = Vec::new();
-        {
-            let mut state = lock(&inner.state);
-            state.unnamed_since.retain(|key, _| keys.contains(key) && !named.contains(key.as_str()));
-            for key in keys {
-                if named.contains(key.as_str()) {
-                    continue;
+        for key in keys {
+            if named.contains(key.as_str()) {
+                continue;
+            }
+            let at = match since.get(key.as_str()) {
+                Some(at) => *at,
+                None => {
+                    inner.store.mark_unnamed(key.as_str(), now_ms).await?;
+                    now_ms
                 }
-                let since = *state.unnamed_since.entry(key.clone()).or_insert(now_ms);
-                if now_ms.saturating_sub(since) >= keep_ms && !state.in_use.contains_key(&key) {
-                    due.push(key);
-                }
+            };
+            if now_ms.saturating_sub(at) >= keep_ms {
+                due.push(key);
             }
         }
         let mut deleted = Vec::new();
         for key in due {
             // An open uses only the build that its org names (Task 6), and a named build is not due: a use of a due
-            // build began before its org got a new build. The check runs again just before each delete.
-            if lock(&inner.state).in_use.contains_key(&key) {
-                continue;
-            }
+            // build began before its org got a new build. The check of the uses and the mark are one step, so no use
+            // begins between them and the delete.
+            let mark = {
+                let mut state = lock(&inner.state);
+                if state.in_use.contains_key(&key) {
+                    continue;
+                }
+                state.deleting.insert(key.clone());
+                DeletingMark { builds: self, key: key.clone() }
+            };
+            self.sweep_gate(&key).await;
             inner.privileged.delete_build(BuildName::Key(key.clone())).await?;
+            drop(mark);
             tracing::info!(build = %key, "the sweep deleted a build that no org names");
-            lock(&inner.state).unnamed_since.remove(&key);
+            inner.store.clear_unnamed(key.as_str()).await?;
             deleted.push(key);
         }
         Ok(deleted)
@@ -462,10 +521,39 @@ impl Builds {
     }
 
     /// Marks the build `key` as in use until the guard drops (an open org).
-    #[must_use]
-    pub fn in_use(&self, key: &BuildKey) -> BuildInUse {
-        *lock(&self.inner.state).in_use.entry(key.clone()).or_insert(0) += 1;
-        BuildInUse { builds: self.clone(), key: key.clone() }
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::Deleting`] while the sweep deletes the build.
+    pub fn in_use(&self, key: &BuildKey) -> Result<BuildInUse, BuildError> {
+        let mut state = lock(&self.inner.state);
+        if state.deleting.contains(key) {
+            return Err(BuildError::Deleting);
+        }
+        *state.in_use.entry(key.clone()).or_insert(0) += 1;
+        Ok(BuildInUse { builds: self.clone(), key: key.clone() })
+    }
+
+    /// Sets the gate that the sweep waits on before each delete, after the event [`BuildEvent::Deleting`] (a test seam).
+    #[cfg(feature = "test-support")]
+    pub fn set_sweep_gate(&self, gate: Option<Arc<Semaphore>>) {
+        *self.inner.sweep_gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
+    }
+
+    /// The wait of the sweep at its gate before the delete of `key` (a test seam): none in production.
+    async fn sweep_gate(&self, key: &BuildKey) {
+        #[cfg(feature = "test-support")]
+        {
+            let gate = self.inner.sweep_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(gate) = gate {
+                self.event(BuildEvent::Deleting { key: key.clone() });
+                if let Ok(permit) = gate.acquire().await {
+                    permit.forget();
+                }
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = key;
     }
 
     /// A place of the pool of builds and package jobs (ruling 55); a package job holds it for its run.

@@ -633,9 +633,9 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
             Request::MakeBuildDir { n, slot } => {
                 (format!("tmp-{n} slot {slot}"), helper.engine.make_build_dir(n, slot).await.map(|()| Answer::Done {}))
             }
-            Request::SealBuild { n } => (
+            Request::SealBuild { n, max_mb } => (
                 format!("tmp-{n}"),
-                helper.engine.seal_build(n).await.map(|sealed| Answer::Sealed {
+                helper.engine.seal_build(n, max_mb).await.map(|sealed| Answer::Sealed {
                     key: sealed.key,
                     build_id: sealed.build_id,
                     inputs: sealed.inputs,

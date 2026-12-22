@@ -38,7 +38,7 @@ use ferrobase_sync::{test_support::HANG_GUARD, test_support::TestClock, time::Ti
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt as _, net::UnixStream, sync::broadcast};
 
-use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard};
+use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard, unlock_tree};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The harness.
@@ -67,6 +67,7 @@ struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.task.abort();
+        unlock_tree(&self.root.join("builds"));
     }
 }
 
@@ -550,7 +551,8 @@ fn h5_the_build_form() {
     let ids = helper_ids(100_000, 10);
     let mut set = BTreeMap::new();
     set.insert("files.maxUploadMb".to_string(), "20".to_string());
-    let builds = BuildsSettings { memory_mb: 900, seconds: 600, keep_days: 7, concurrency: 2, pids: Some(300), cpu: Some(150) };
+    let builds =
+        BuildsSettings { memory_mb: 900, seconds: 600, keep_days: 7, concurrency: 2, max_mb: 2048, pids: Some(300), cpu: Some(150) };
     let limits = Limits::of_builds(&builds);
     assert_eq!(limits, Some(Limits { memory_mb: 900, pids: 300, cpu: 150 }), "the limits of BuildsSettings (ruling 49)");
     let form = SpawnForm::Build {
@@ -615,7 +617,8 @@ fn h5_the_package_form() {
     let ids = helper_ids(100_000, 10);
     let mut env = BTreeMap::new();
     env.insert("FERROBASE_PACKAGES_NPM_REGISTRY".to_string(), Hidden("https://npm.example".into()));
-    let builds = BuildsSettings { memory_mb: 700, seconds: 600, keep_days: 7, concurrency: 2, pids: Some(200), cpu: Some(100) };
+    let builds =
+        BuildsSettings { memory_mb: 700, seconds: 600, keep_days: 7, concurrency: 2, max_mb: 2048, pids: Some(200), cpu: Some(100) };
     let form = SpawnForm::Package {
         slug: "acme".into(),
         slot: Some(1),
@@ -1246,7 +1249,7 @@ async fn h12_seal() {
     write_build_json(&tmp, &inputs);
     std::fs::create_dir(tmp.join("client")).unwrap();
     std::fs::write(tmp.join("client/app.js"), "x").unwrap();
-    let sealed = control.ask(json!({"op": "sealBuild", "n": 1})).await;
+    let sealed = control.ask(json!({"op": "sealBuild", "n": 1, "maxMb": 2048})).await;
     assert_eq!(sealed["answer"], "sealed", "{sealed}");
     // The key is the hash of the sealed tree and the hash of the inputs: the claimed build id is not trusted (B9).
     let key = BuildKey::parse(sealed["key"].as_str().unwrap()).unwrap();
@@ -1269,7 +1272,7 @@ async fn h12_seal() {
     write_build_json(&builds.join("tmp-2"), &inputs);
     std::fs::create_dir(builds.join("tmp-2/client")).unwrap();
     std::fs::write(builds.join("tmp-2/client/app.js"), "x").unwrap();
-    assert_eq!(control.ask(json!({"op": "sealBuild", "n": 2})).await["key"], key.as_str());
+    assert_eq!(control.ask(json!({"op": "sealBuild", "n": 2, "maxMb": 2048})).await["key"], key.as_str());
     assert!(!builds.join("tmp-2").exists());
 
     // A link, a hard-linked file, a `build.json` over 1 MiB: refused, nothing renamed.
@@ -1283,7 +1286,7 @@ async fn h12_seal() {
             4 => std::fs::hard_link(dir.join("build.json"), dir.join("twice")).unwrap(),
             _ => std::fs::write(dir.join("build.json"), vec![b' '; (1 << 20) + 1]).unwrap(),
         }
-        assert_eq!(code(&control.ask(json!({"op": "sealBuild", "n": n})).await), want, "tmp-{n}");
+        assert_eq!(code(&control.ask(json!({"op": "sealBuild", "n": n, "maxMb": 2048})).await), want, "tmp-{n}");
         assert!(dir.exists(), "tmp-{n} stays: nothing is renamed");
         assert_eq!(mode_of(&dir), 0o555, "tmp-{n} was locked before its entries were listed (fix 4)");
     }
@@ -1304,12 +1307,12 @@ async fn h12_seal() {
     assert_eq!(spawned["answer"], "spawned", "{spawned}");
     // Fix round 2, N1: a second `MakeBuildDir` of the same `n` cannot change the slot that the seal checks.
     assert_eq!(code(&control.ask(json!({"op": "makeBuildDir", "n": 6, "slot": 5})).await), "busy");
-    assert_eq!(code(&control.ask(json!({"op": "sealBuild", "n": 6})).await), "busy");
+    assert_eq!(code(&control.ask(json!({"op": "sealBuild", "n": 6, "maxMb": 2048})).await), "busy");
     let job_child = spawned["child"].as_u64().unwrap();
     assert_eq!(control.ask(json!({"op": "signal", "child": job_child, "sig": "kill"})).await["answer"], "done");
     job_conn.until_exit().await;
     running.exited(u32::try_from(spawned["pid"].as_u64().unwrap()).unwrap()).await;
-    assert_eq!(control.ask(json!({"op": "sealBuild", "n": 6})).await["answer"], "sealed");
+    assert_eq!(control.ask(json!({"op": "sealBuild", "n": 6, "maxMb": 2048})).await["answer"], "sealed");
 
     // DeleteBuild of a tmp directory and of a sealed (read-only) build.
     assert_eq!(control.ask(json!({"op": "deleteBuild", "name": "tmp-3"})).await["answer"], "done");
@@ -1328,7 +1331,7 @@ async fn h12_the_slot_of_a_build_is_busy_during_its_seal() {
     let (mut control, session) = running.session().await;
     assert_eq!(control.ask(json!({"op": "makeBuildDir", "n": 7, "slot": 3})).await["answer"], "done");
     write_build_json(&running.root.join("builds/tmp-7"), &json!({"n": 7}));
-    control.send(&json!({"op": "sealBuild", "n": 7})).await;
+    control.send(&json!({"op": "sealBuild", "n": 7, "maxMb": 2048})).await;
     running.event(|event| *event == RunEvent::SealWaits { n: 7 }).await;
     assert_eq!(code(&running.spawn(session, &build_form("a", Some(3))).await.1), "busy", "a job on the slot during the seal");
     gate.add_permits(1);
@@ -1342,7 +1345,7 @@ async fn h12_the_slot_of_a_build_is_busy_during_its_seal() {
 /// twin).
 #[tokio::test]
 async fn h7_a_child_that_never_ends_quarantines_its_slot() {
-    let CgroupChild { mut running, _cgroups, cgroup, control, conn: mut child_conn, spawned, session: _ } =
+    let CgroupChild { mut running, _cgroups, cgroup, control, conn: mut child_conn, spawned, session: first } =
         cgroup_child("exit 0", "1").await;
     let pid = u32::try_from(spawned["pid"].as_u64().unwrap()).unwrap();
     running.event(|event| *event == RunEvent::GroupLives { pid }).await;
@@ -1350,7 +1353,9 @@ async fn h7_a_child_that_never_ends_quarantines_its_slot() {
     running.event(|event| *event == RunEvent::Quarantined { pid }).await;
     let (_, exit) = child_conn.until_exit().await;
     assert_eq!(exit["code"], 0, "the exit goes to the router after the bound");
+    // The helper ends the session when it reads the close of its connection: a `Hello` before that is `busy`.
     drop(control);
+    running.session_ended(first).await;
     let (_next, session) = running.session().await;
     assert_eq!(code(&running.spawn(session, &limited_build()).await.1), "busy", "a quarantined slot is not given again");
     std::fs::write(cgroup.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
@@ -1427,7 +1432,7 @@ async fn h13_the_log_holds_no_value() {
     conn.until_exit().await;
     control.ask(json!({"op": "makeBuildDir", "n": 9, "slot": 0})).await;
     write_build_json(&running.root.join("builds/tmp-9"), &json!({"note": "marker-build-13"}));
-    assert_eq!(control.ask(json!({"op": "sealBuild", "n": 9})).await["answer"], "sealed");
+    assert_eq!(control.ask(json!({"op": "sealBuild", "n": 9, "maxMb": 2048})).await["answer"], "sealed");
 
     // Five refusals.
     let mut bad_env = package_form("a", Some(3));

@@ -222,22 +222,23 @@ async fn t7_durability_and_schema_version() {
     assert_eq!(store.writer_synchronous().await.unwrap(), 2);
     store.create_org(new_org("acme"), 1).await.unwrap();
     drop(store);
-    assert_eq!(STORE_VERSION, 1);
+    assert_eq!(STORE_VERSION, 2);
     assert_eq!(version_of(&path), STORE_VERSION);
 
     // The twin: the current version opens, and the row is there.
-    set_version(&path, 1);
+    set_version(&path, 2);
     let store = Store::open_file(&path).unwrap();
     assert!(store.org_by_slug("acme").await.unwrap().is_some());
     drop(store);
 
-    for unknown in [2, 99] {
+    // Version 1 (before `unnamed_builds`) is not moved forward: the router is not released.
+    for unknown in [1, 99] {
         set_version(&path, unknown);
         let error = Store::open_file(&path).map(|_| ()).unwrap_err();
         assert!(matches!(error, StoreError::UnknownVersion { found } if found == unknown), "{error:?}");
         assert_eq!(version_of(&path), unknown, "the open changes nothing");
     }
-    set_version(&path, 1);
+    set_version(&path, 2);
     Store::open_file(&path).unwrap();
 
     // A file of another schema with version 0 is not taken as a new store.

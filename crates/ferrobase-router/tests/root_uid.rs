@@ -600,6 +600,8 @@ async fn ru4_a_give_during_a_swap_changes_no_file_outside_the_tree() {
         let kind = if answer["answer"] == "given" { "given".to_string() } else { code(&answer).to_string() };
         *answers.entry(kind).or_default() += 1;
     }
+    // The swapper ran through all the gives: a child that died at once (a bad path, no rights) would make the race empty.
+    assert!(swapper.try_wait().unwrap().is_none(), "the swapper still runs after the gives: {answers:?}");
     swapper.kill().await.unwrap();
     assert_eq!(owners(&other), before, "no file of orgs/b changed owner: {answers:?}");
     assert!(answers.keys().all(|kind| kind == "given" || kind == "bad_path"), "{answers:?}");

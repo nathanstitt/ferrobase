@@ -147,6 +147,7 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set["sync.maxConnections"], "10000");
     assert_eq!(set["routes.calls"], "2", "half of the 4 places of one shared thread");
     assert_eq!(set["serverCode.jobConcurrency"], "4");
+    assert_eq!(set.get("serverCode.sharedIdleRuntimes").map(String::as_str), Some("1"), "pinned (ruling R-5-1)");
     assert!(set.keys().all(|key| !key.starts_with("shard.")), "no shard.* key: {set:?}");
 
     // The keys are those of the plan, the public URL, the prefixes and the ceilings: no more.
@@ -157,7 +158,14 @@ fn o2_set_holds_the_public_url_the_prefixes_and_the_ceilings() {
     assert_eq!(set.keys().cloned().collect::<BTreeSet<_>>(), want);
 
     // The list of ceilings (prep R-4, made from keys.txt and the README): keys of the org that a plan can set.
-    for name in ["sync.maxConnections", "files.maxUploadMb", "routes.calls", "serverCode.jobConcurrency", "auth.argon2.memoryKiB"] {
+    for name in [
+        "sync.maxConnections",
+        "files.maxUploadMb",
+        "routes.calls",
+        "serverCode.jobConcurrency",
+        "auth.argon2.memoryKiB",
+        "serverCode.sharedIdleRuntimes",
+    ] {
         assert!(ceilings.contains(name), "{name} is a ceiling");
     }
     for (name, _) in CEILINGS {
@@ -215,7 +223,16 @@ fn o2_the_ceiling_defaults_are_those_of_the_core() {
     let (_parent, _root, settings) = world("", "");
     let defaults = ceiling_defaults(&settings.shards);
     assert_eq!(defaults.keys().copied().collect::<BTreeSet<_>>(), CEILINGS.iter().map(|(key, _)| *key).collect());
+    let idle = CEILINGS.iter().filter(|(_, ceiling)| *ceiling == Ceiling::IdleRuntimes).map(|(key, _)| *key).collect::<Vec<_>>();
+    assert_eq!(idle, vec!["serverCode.sharedIdleRuntimes"]);
     for (key, value) in &defaults {
+        if idle.contains(key) {
+            // `config show` with no app gives 0 (no JS listener); the pinned value is the core's default for an app with
+            // a listener (`IDLE_RUNTIMES_WITH_LISTENERS`), which a package with a `listen` grant needs (ruling R-5-1).
+            assert_eq!(core.get(*key).map(String::as_str), Some("0"), "the default of {key} with no listener");
+            assert_eq!(value, "1", "the default of {key}");
+            continue;
+        }
         assert_eq!(Some(value), core.get(*key), "the default of {key}");
     }
     assert!(CEILINGS.iter().any(|(_, ceiling)| *ceiling == Ceiling::RouteCalls), "a derived default is checked too");

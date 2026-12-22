@@ -1,4 +1,4 @@
-//! The builds of each package set (plan 9-2, Task 5: B1-B9).
+//! The builds of each package set (plan 9-2, Task 5: B1-B9; fix round 1: B10-B13).
 //!
 //! The tests run `Builds` in the test's process over `Privileged::Direct` or over the in-process helper of ruling 41
 //! (`HelperConfig::for_test`), on a `TestClock`. B1, B2 and B5 run the real `ferrobase build` on a copy of the `ops`
@@ -17,10 +17,11 @@ use std::{
 
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
-    build_key::{BuildKey, BuildName},
+    build_key::{BuildKey, BuildName, MAX_SEAL_ENTRIES},
     builds::{BUILD_FAILED, BuildError, BuildEvent, Builds, KILL_GRACE},
     cgroup::Limits,
     forms::SpawnForm,
+    fsat,
     helper::{self, HelperConfig, checks::HelloFields, wire::Request},
     org_files::runtime_dir,
     privileged::{Code, Direct, Expect, HelperClient, PrivError, Privileged, open_root, sha256_file},
@@ -42,7 +43,7 @@ use tokio::{
     sync::{broadcast, mpsc},
 };
 
-use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard};
+use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard, unlock_tree};
 
 /// The first uid of the range of the in-process helper (`HelperConfig::for_test`).
 const UID_BASE: u32 = 3_999_100;
@@ -125,6 +126,7 @@ impl Drop for World {
         if let Some(task) = &self.helper {
             task.abort();
         }
+        unlock_tree(&self.root.join("builds"));
     }
 }
 
@@ -495,7 +497,7 @@ async fn b4_the_sweep_deletes_an_unnamed_build_after_keep_days() {
     world.clock.set(unnamed_at + i64::try_from(keep.as_millis()).unwrap() - 1);
     assert_eq!(world.builds.sweep(world.clock.now_ms()).await.unwrap(), Vec::<BuildKey>::new(), "not before keepDays");
     world.clock.advance(Duration::from_millis(1));
-    let used = world.builds.in_use(&old);
+    let used = world.builds.in_use(&old).unwrap();
     assert_eq!(world.builds.sweep(world.clock.now_ms()).await.unwrap(), Vec::<BuildKey>::new(), "a build in use stays");
     drop(used);
     assert_eq!(world.builds.sweep(world.clock.now_ms()).await.unwrap(), vec![old.clone()]);
@@ -620,7 +622,7 @@ fn step(request: &Request) -> Option<String> {
         Request::Spawn { form: SpawnForm::Build { n, slot, limits, .. }, .. } => {
             Some(format!("spawn build {n} slot {slot:?} limits {limits:?}"))
         }
-        Request::SealBuild { n } => Some(format!("sealBuild {n}")),
+        Request::SealBuild { n, max_mb } => Some(format!("sealBuild {n} maxMb {max_mb}")),
         Request::DeleteBuild { name } => Some(format!("deleteBuild {}", name.dir_name())),
         _ => None,
     }
@@ -665,7 +667,7 @@ async fn b8_the_steps_of_a_build_in_order() {
             "makeBuildDir 1 slot 0".to_string(),
             format!("give {org:?} to {:?}", Owner::Slot(0)),
             format!("spawn build 1 slot Some(0) limits {:?}", Some(limits)),
-            "sealBuild 1".to_string(),
+            "sealBuild 1 maxMb 2048".to_string(),
             format!("give {org:?} to {:?}", Owner::Router),
         ]
     );
@@ -698,7 +700,7 @@ async fn seal_tree(world: &World, n: u32, files: &[(&str, &str)], inputs: &Value
     for (path, text) in files {
         std::fs::write(dir.join(path), text).unwrap();
     }
-    world.privileged.seal_build(n).await.map(|sealed| sealed.key)
+    world.privileged.seal_build(n, world.settings.builds.max_mb).await.map(|sealed| sealed.key)
 }
 
 /// B9 (the carried finding of the Task 3b review): a job that writes a `build.json` with the build id and the inputs
@@ -726,4 +728,138 @@ async fn b9_a_forged_build_json_cannot_claim_the_key_of_another_build() {
     // The delete of a sealed build leaves nothing.
     world.privileged.delete_build(BuildName::Key(forged)).await.unwrap();
     assert_eq!(world.build_dirs(), [honest.to_string()].into_iter().collect());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// B10-B13: the bounds of the seal and of the sweep (fix round 1).
+
+/// Makes `builds/tmp-<n>/` with a `build.json` and a sparse file `big.bin` of `size` bytes, and seals it with the
+/// `builds.maxMb` of the settings.
+async fn seal_sparse(world: &World, n: u32, size: u64) -> Result<BuildKey, PrivError> {
+    world.privileged.make_build_dir(n, 0).await?;
+    let dir = world.root.join("builds").join(format!("tmp-{n}"));
+    std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {"app": "one"}}).to_string()).unwrap();
+    std::fs::File::create(dir.join("big.bin")).unwrap().set_len(size).unwrap();
+    world.privileged.seal_build(n, world.settings.builds.max_mb).await.map(|sealed| sealed.key)
+}
+
+/// B10 (fix round 1, I1): the seal bounds the sum of the file sizes of a tree by `builds.maxMb`, with the sizes of the
+/// lock: a sparse file over the bound is `limit`, in both modes. The twin: a file under the bound seals. With the
+/// default bound (2048 MiB) a sparse file of 3 GiB is `limit` too.
+#[tokio::test]
+async fn b10_the_seal_bounds_the_size_of_a_tree() {
+    for mode in [Mode::Direct, Mode::Helper] {
+        let world = World::start(Setup { builds: "maxMb = 1", ..Setup::new(mode) }).await;
+        assert_eq!(world.settings.builds.max_mb, 1);
+        let over = seal_sparse(&world, 1, 2 << 20).await;
+        assert!(matches!(over, Err(PrivError::Code(Code::Limit))), "{mode:?}: {over:?}");
+        world.privileged.delete_build(BuildName::Tmp(1)).await.unwrap();
+        assert_eq!(world.build_dirs(), BTreeSet::new(), "{mode:?}");
+
+        // The twin: under the bound the tree seals.
+        let key = seal_sparse(&world, 2, 512 << 10).await.unwrap();
+        assert_eq!(std::fs::metadata(world.root.join("builds").join(key.as_str()).join("big.bin")).unwrap().len(), 512 << 10);
+        assert_eq!(world.build_dirs(), [key.to_string()].into_iter().collect(), "{mode:?}");
+    }
+    let world = World::start(Setup::new(Mode::Direct)).await;
+    assert_eq!(world.settings.builds.max_mb, 2048);
+    let over = seal_sparse(&world, 1, 3 << 30).await;
+    assert!(matches!(over, Err(PrivError::Code(Code::Limit))), "{over:?}");
+}
+
+/// B10 (fix round 1, I1): a tree with more than `MAX_SEAL_ENTRIES` entries is `limit`. The twin is B10's tree under
+/// the bound.
+#[tokio::test]
+async fn b10_the_seal_bounds_the_entries_of_a_tree() {
+    let world = World::start(Setup::new(Mode::Direct)).await;
+    world.privileged.make_build_dir(1, 0).await.unwrap();
+    let dir = world.root.join("builds/tmp-1");
+    std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {}}).to_string()).unwrap();
+    for i in 0..MAX_SEAL_ENTRIES {
+        std::fs::File::create(dir.join(format!("f{i}"))).unwrap();
+    }
+    let over = world.privileged.seal_build(1, world.settings.builds.max_mb).await;
+    assert!(matches!(over, Err(PrivError::Code(Code::Limit))), "{over:?}");
+}
+
+/// B11 (fix round 1, I1): the hash of a file of a seal reads exactly the size of the lock: a file that gives more bytes
+/// (a process that still appends) or fewer is refused. The twin: the size of the file passes.
+#[test]
+fn b11_the_hash_of_a_file_reads_exactly_its_size() {
+    use sha2::Digest as _;
+    let dir = private_dir();
+    let path = dir.path().join("f");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let open = || std::os::fd::OwnedFd::from(std::fs::File::open(&path).unwrap());
+    let want: [u8; 32] = sha2::Sha256::digest(b"0123456789").into();
+    assert_eq!(fsat::sha256_exact(open(), 10).unwrap(), want);
+    for size in [0, 5, 9, 11, 20] {
+        let refused = fsat::sha256_exact(open(), size);
+        assert!(matches!(&refused, Err(error) if error.kind() == std::io::ErrorKind::InvalidData), "size {size}: {refused:?}");
+    }
+}
+
+/// Builds `old` and then `new` for the org `acme` (other inputs), so that `old` is unnamed from the time it gives.
+async fn old_and_new(world: &World) -> (BuildKey, BuildKey, i64) {
+    world.org("acme").await;
+    world.inputs("acme", &json!({"v": 1}));
+    let old = world.build("acme").await.unwrap();
+    world.inputs("acme", &json!({"v": 2}));
+    let unnamed_at = world.clock.now_ms();
+    let new = world.build("acme").await.unwrap();
+    (old, new, unnamed_at)
+}
+
+/// B12 (fix round 1, checklist 5): while the sweep deletes a build, `in_use` of that build is `deleting` (the sweep
+/// marks it in the step that checks that it is not in use). The twin: another build is used at the same time, and the
+/// mark goes when the delete ends.
+#[tokio::test]
+async fn b12_a_build_that_the_sweep_deletes_cannot_be_used() {
+    let mut world = World::start(Setup { builds: "keepDays = 1", ..Setup::new(Mode::Direct) }).await;
+    let (old, new, _) = old_and_new(&world).await;
+    world.clock.advance(Duration::from_secs(24 * 60 * 60));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    world.builds.set_sweep_gate(Some(Arc::clone(&gate)));
+    let (builds, now) = (world.builds.clone(), world.clock.now_ms());
+    let sweep = ferrobase_spawn::spawn(async move { builds.sweep(now).await });
+    world.event(|event| *event == BuildEvent::Deleting { key: old.clone() }).await;
+    let refused = world.builds.in_use(&old);
+    assert!(matches!(refused, Err(BuildError::Deleting)), "{refused:?}");
+    let used = world.builds.in_use(&new).unwrap();
+    gate.add_permits(1);
+    let deleted = tokio::time::timeout(HANG_GUARD, sweep).await.expect("the sweep ends").unwrap().unwrap();
+    assert_eq!(deleted, vec![old.clone()]);
+    assert_eq!(world.build_dirs(), [new.to_string()].into_iter().collect());
+    drop(used);
+    drop(world.builds.in_use(&old).expect("the mark goes after the delete"));
+}
+
+/// The builds of `world` after a restart of the router: the same settings, store and root.
+async fn restarted(world: &World) -> Builds {
+    Builds::start(
+        Arc::clone(&world.settings),
+        Arc::clone(&world.privileged),
+        world.shards.clone(),
+        world.store.clone(),
+        Arc::clone(&world.timer),
+    )
+    .await
+    .unwrap()
+}
+
+/// B13 (fix round 1): the time at which a build became unnamed is in the store, so a restart between that time and
+/// `builds.keepDays` does not move the delete. The twin: the named build stays after the restarts.
+#[tokio::test]
+async fn b13_a_restart_keeps_the_time_since_a_build_is_unnamed() {
+    let world = World::start(Setup { builds: "keepDays = 2", ..Setup::new(Mode::Direct) }).await;
+    let (old, new, unnamed_at) = old_and_new(&world).await;
+    let keep = i64::try_from(Duration::from_secs(2 * 24 * 60 * 60).as_millis()).unwrap();
+    world.clock.set(unnamed_at + keep / 2);
+    let builds = restarted(&world).await;
+    assert_eq!(builds.sweep(world.clock.now_ms()).await.unwrap(), Vec::<BuildKey>::new(), "not before keepDays");
+    world.clock.set(unnamed_at + keep);
+    let builds = restarted(&world).await;
+    assert_eq!(builds.sweep(world.clock.now_ms()).await.unwrap(), vec![old], "keepDays after the first time it was unnamed");
+    assert_eq!(world.build_dirs(), [new.to_string()].into_iter().collect(), "the named build stays");
+    assert_eq!(world.store.unnamed_builds().await.unwrap(), std::collections::BTreeMap::new(), "no record of a deleted build");
 }

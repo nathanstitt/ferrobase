@@ -22,6 +22,23 @@ pub fn fake_bin(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// Makes each directory below `dir` writable again (0700), with no follow of a link: a seal locks a build (0555), and a
+/// `TempDir` cannot remove the entries of a locked directory, so each test root with a build stayed in `/tmp`. Each
+/// harness calls it in its `Drop`, before its `TempDir` goes. An error leaves the rest as it is (the drop of a test).
+pub fn unlock_tree(dir: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !meta.is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            unlock_tree(&entry.path());
+        }
+    }
+}
+
 /// A new temporary directory of the test, mode 0700, below `parent`.
 pub fn private_dir_in(parent: &Path) -> tempfile::TempDir {
     tempfile::Builder::new().prefix("router-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(parent).unwrap()

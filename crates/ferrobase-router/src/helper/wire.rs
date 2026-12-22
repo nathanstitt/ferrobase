@@ -57,6 +57,8 @@ pub enum Request {
     SealBuild {
         /// The build number.
         n: u32,
+        /// `builds.maxMb`: the largest sum of the file sizes of the tree, in MiB.
+        max_mb: u64,
     },
     /// Deletes a build.
     DeleteBuild {
