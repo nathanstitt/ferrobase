@@ -101,7 +101,7 @@ async fn route_publish(url: &str, channel: &str, data: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_publishes_to_subscribers() {
     let app = server_code::fixture_copy("channels");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app(app.path(), data.path());
     let (mut alice, ready) = common::connect_as(server.port(), data.path(), "alice", None).await;
     assert_eq!((&ready["limits"]["maxChannels"], &ready["limits"]["maxChannelBytes"]), (&json!(64), &json!(16_384)), "{ready}");
@@ -127,7 +127,7 @@ async fn a_route_publishes_to_subscribers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_function_rule_from_the_app() {
     let app = server_code::fixture_copy("channels");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let server = common::start_app(app.path(), data.path());
     let (mut alice, _) = common::connect_as(server.port(), data.path(), "alice", None).await;
     assert_eq!(subscribe(&mut alice, "h1", &format!("notes.mine:{}", alice_id())).await, "chready");
@@ -141,7 +141,7 @@ async fn a_function_rule_from_the_app() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_settings_reach_ready_and_the_bounds() {
     let app = server_code::fixture_copy("channels");
-    let data = common::private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let flags = ["--channels-max-subscriptions", "2", "--channels-max-message-bytes", "100"];
     let server = common::start_app_with(app.path(), data.path(), &flags);
     let (mut alice, ready) = common::connect_as(server.port(), data.path(), "alice", None).await;
@@ -492,7 +492,7 @@ impl AuthScene {
         let schema_json = server_code::compiled_schema(app.path()).await;
         let patch = ferrobase_auth::test_support::SettingsPatch::default().app_package_schema("notes", &schema_json);
         let auth = ferrobase_auth::test_support::TestAuth::start(patch).await;
-        let core = Schema::from_compiled(&PackageName::core(), ferrobase_sync::test_support::CORE_SCHEMA);
+        let core = Schema::from_compiled(&PackageName::builtin(), ferrobase_sync::test_support::CORE_SCHEMA);
         let mut schema = core.unwrap_or_else(|error| panic!("the core schema: {error}"));
         let notes = PackageName::parse("notes").unwrap_or_else(|error| panic!("{error}"));
         let notes = Schema::from_compiled(&notes, &schema_json).unwrap_or_else(|error| panic!("the schema of notes: {error}"));

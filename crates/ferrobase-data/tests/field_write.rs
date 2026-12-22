@@ -111,7 +111,7 @@ fn sample(db: &Database) {
 
 #[test]
 fn an_update_with_a_new_value_of_a_write_protected_field_is_denied_and_names_the_field_and_no_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let error = db.write(&alice(), vec![update(&test_id("p1"), &[("salary", Value::Int(200))])]).unwrap_err();
@@ -125,7 +125,7 @@ fn an_update_with_a_new_value_of_a_write_protected_field_is_denied_and_names_the
 
 #[test]
 fn an_update_with_the_stored_value_or_without_the_field_passes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let seq = db.seq().unwrap();
@@ -138,7 +138,7 @@ fn an_update_with_the_stored_value_or_without_the_field_passes() {
 
 #[test]
 fn a_client_can_send_back_the_row_that_it_read_with_one_changed_title() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     // alice sees salary (her row); bob does not. Each sends back all that he or she read.
@@ -155,7 +155,7 @@ fn a_client_can_send_back_the_row_that_it_read_with_one_changed_title() {
 
 #[test]
 fn a_user_who_cannot_read_the_field_is_denied_whatever_the_value_so_the_answer_tells_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     // bob cannot read salary in p1: the true stored value and another value get the same answer
@@ -171,7 +171,7 @@ fn a_user_who_cannot_read_the_field_is_denied_whatever_the_value_so_the_answer_t
 
 #[test]
 fn on_update_the_rule_sees_the_stored_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     // only the owner may change locked; bob sends the stored value: unchanged, so it passes
@@ -187,7 +187,7 @@ fn on_update_the_rule_sees_the_stored_row() {
 
 #[test]
 fn an_insert_is_checked_only_for_a_field_that_it_sends_with_another_value_than_the_server_fills() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let base = |id: &str| vec![("id", text(id)), ("owner", text(&test_id("alice"))), ("title", text("t"))];
     let with = |id: &str, field: &'static str, value: Value| {
@@ -209,7 +209,7 @@ fn an_insert_is_checked_only_for_a_field_that_it_sends_with_another_value_than_t
 
 #[test]
 fn on_insert_the_rule_sees_the_new_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let locked =
         |id: &str, owner: &str| insert(&[("id", text(id)), ("owner", text(owner)), ("title", text("t")), ("locked", Value::Bool(true))]);
@@ -222,7 +222,7 @@ fn on_insert_the_rule_sees_the_new_row() {
 
 #[test]
 fn a_value_is_compared_after_normalization() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     // a real field: the integer 2 is the stored 2.0, unchanged; 2.5 is a change
@@ -237,7 +237,7 @@ fn a_value_is_compared_after_normalization() {
 
 #[test]
 fn a_json_value_is_compared_by_value_key_order_and_number_text_do_not_count() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let reordered: serde_json::Value = serde_json::from_str(r#"{"b": [1, 2], "a": 1}"#).unwrap();
@@ -249,7 +249,7 @@ fn a_json_value_is_compared_by_value_key_order_and_number_text_do_not_count() {
 
 #[test]
 fn the_row_rule_is_checked_first_then_the_field_rules_then_the_types() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     // insert: the create rule denies a frozen title before the field rule of salary
@@ -277,7 +277,7 @@ fn the_row_rule_is_checked_first_then_the_field_rules_then_the_types() {
 
 #[test]
 fn several_denied_fields_name_the_first_in_name_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let set = update(&test_id("p1"), &[("salary", Value::Int(1)), ("rate", Value::Real(9.0)), ("meta", Value::Json(json!(1)))]);
@@ -292,7 +292,7 @@ fn a_hook_may_set_a_write_protected_field() {
             Ok(row)
         })
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let made = insert(&[("id", text(&test_id("h1"))), ("owner", text(&test_id("alice"))), ("title", text("t"))]);
     before::write(&db, &alice(), None, &[pay()], vec![made], raise(999)).unwrap();
@@ -303,7 +303,7 @@ fn a_hook_may_set_a_write_protected_field() {
 
 #[test]
 fn a_batch_with_one_denied_field_stores_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let seq = db.seq().unwrap();
@@ -395,7 +395,7 @@ fn assert_no_leak(db: &Database, collection: &str, id: &str) {
 
 #[test]
 fn a_user_who_cannot_read_the_row_gets_not_found_for_the_stored_value_and_another_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = unreadable_db(dir.path());
     let t1 = Op::Insert {
         collection: in_app("tasks"),
@@ -407,7 +407,7 @@ fn a_user_who_cannot_read_the_row_gets_not_found_for_the_stored_value_and_anothe
 
 #[test]
 fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_not_found_for_each_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = unreadable_db(dir.path());
     let s1 = Op::Insert {
         collection: in_app("shared"),
@@ -433,7 +433,7 @@ fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_not_found_for_each
 
 #[test]
 fn a_user_who_can_read_the_row_writes_back_the_stored_value_of_a_field_without_a_read_rule() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = unreadable_db(dir.path());
     let t1 = Op::Insert {
         collection: in_app("tasks"),
@@ -447,7 +447,7 @@ fn a_user_who_can_read_the_row_writes_back_the_stored_value_of_a_field_without_a
 
 #[test]
 fn a_json_value_written_back_with_other_number_text_is_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let stored_meta: serde_json::Value = serde_json::from_str(r#"{"a": 1.50, "b": [1.0, 2]}"#).unwrap();
     let p1 = insert(&[

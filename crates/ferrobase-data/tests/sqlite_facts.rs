@@ -473,7 +473,7 @@ fn a_restrict_delete_fails_with_the_trigger_code_and_a_missing_parent_with_the_f
 
 /// A STRICT table of one id, one int, one real, one text and one bool column, in a temporary database file.
 fn conn_aggregates() -> (tempfile::TempDir, Connection) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let conn = ferrobase_data::connection::open(dir.path().join("aggregates.db")).expect("open");
     conn.execute_batch(
         "CREATE TABLE t(
@@ -622,7 +622,7 @@ fn aggregates_a_c_min_of_zeros_keeps_the_first_and_a_real_column_stores_no_negat
 /// Parents `p1` (3 children), `p2` (1 child) and `p3` (no child) in STRICT tables, with an index on the
 /// child field `note`. Child `c5` of `p1` is private to `bob`, so the read rule hides it from `ann`.
 fn conn_children() -> (tempfile::TempDir, Connection) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let conn = ferrobase_data::connection::open(dir.path().join("children.db")).expect("open");
     conn.execute_batch(
         "CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, \"_version\" INTEGER NOT NULL) STRICT;
@@ -821,7 +821,7 @@ const TWO_CHECKPOINTS: u64 = 8 * 1024 * 1024;
 
 /// A writer connection in WAL mode with `synchronous = NORMAL` on a temporary file, and a table of rows.
 fn wal_writer() -> (tempfile::TempDir, Connection) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     let conn = ferrobase_data::connection::open(dir.path().join("wal.db")).expect("open");
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).expect("wal");
     assert_eq!(mode, "wal");

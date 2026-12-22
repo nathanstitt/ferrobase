@@ -22,7 +22,7 @@ fn example_copy() -> tempfile::TempDir {
             }
         }
     }
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();

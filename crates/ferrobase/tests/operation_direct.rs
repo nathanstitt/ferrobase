@@ -7,7 +7,6 @@
 use crate::common;
 
 use std::{
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -18,13 +17,6 @@ use serde_json::{Value, json};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops");
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture (the app and the operator directories) and an empty data directory.
 struct Fixture {
     root: tempfile::TempDir,
@@ -34,11 +26,11 @@ struct Fixture {
 impl Fixture {
     /// The copy and a data directory where the app started once (so the database and its auth tables exist).
     fn started() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(Path::new(FIXTURE), root.path());
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
         std::os::unix::fs::symlink(modules, root.path().join("app/node_modules")).unwrap();
-        let fixture = Fixture { root, data: private_dir() };
+        let fixture = Fixture { root, data: ferrobase_testlog::private_tempdir() };
         drop(start_app(&fixture.app(), fixture.data()));
         fixture
     }
@@ -268,7 +260,7 @@ async fn an_uninstall_drops_the_package_and_keeps_a_backup() {
     }
 
     // The restore into a copy of the data directory brings the rows and the blob back.
-    let copy = private_dir();
+    let copy = ferrobase_testlog::private_tempdir();
     copy_dir(fixture.data(), copy.path());
     let hash = data_encoding::HEXLOWER.encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes));
     let blob = copy.path().join("files/sha256").join(&hash[0..2]).join(&hash[2..4]).join(&hash);

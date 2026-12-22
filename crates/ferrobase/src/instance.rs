@@ -218,7 +218,8 @@ impl Instance {
     /// `prebuilt_required` with no `prebuilt`, `shard_level_key` for a key of the shard in a file of the org,
     /// `private_target` for an egress target of an org file on a loopback or private host, `invalid_config` for
     /// `tls.mode` on or a bind in `listeners.bind` that the supervisor gives, `listener_in_shard` for an active Rust
-    /// package that does not take each listener that it declares as a bound listener, and a refusal of the test server.
+    /// package that does not take each listener that it declares as a bound listener or a JS listener of the bundle,
+    /// and a refusal of the test server.
     pub async fn open(spec: InstanceSpec<'_>) -> anyhow::Result<Opened> {
         match &spec.embedding {
             Embedding::Supervised { org, log_routes, .. } => {

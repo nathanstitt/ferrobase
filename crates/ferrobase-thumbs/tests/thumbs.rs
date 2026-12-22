@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{BufReader, Cursor};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use ferrobase_thumbs::{MAX_PIXELS, SOURCE_MAX_BYTES, SourceFormat, Thumb, ThumbError, ThumbSize, geometry, make_thumb};
@@ -22,17 +21,11 @@ fn size(width: u32, height: u32) -> ThumbSize {
     ThumbSize { width, height }
 }
 
-fn tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A read error of the disk is not a property of the bytes: it is `Io`, which the caller does not record. A directory opened
 /// as a file fails each read with `EISDIR`.
 #[test]
 fn a_read_error_is_io_not_undecodable() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let source = File::open(dir.path()).unwrap();
     assert_eq!(make_thumb(source, SourceFormat::Png, size(64, 64)).unwrap_err(), ThumbError::Io);
 }
@@ -196,7 +189,7 @@ fn the_geometry() {
 
 #[test]
 fn a_pixel_bomb_is_refused_before_its_pixels() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     assert!(u64::from(30_000u32) * u64::from(30_000u32) > MAX_PIXELS);
     let result = make_thumb(file_of(&dir, &bomb_png()), SourceFormat::Png, size(200, 200));
     assert_eq!(result.unwrap_err(), ThumbError::TooManyPixels);
@@ -212,7 +205,7 @@ fn a_pixel_bomb_is_refused_before_its_pixels() {
 
 #[test]
 fn a_memory_bomb_is_refused() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let bomb = header_only_png(7000, 7000, png::ColorType::Rgba, png::BitDepth::Sixteen);
     const { assert!(7000u64 * 7000 <= MAX_PIXELS) };
     let result = make_thumb(file_of(&dir, &bomb), SourceFormat::Png, size(200, 200));
@@ -228,7 +221,7 @@ fn a_memory_bomb_is_refused() {
 
 #[test]
 fn the_orientation_applies() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     // The left 8 columns are red, the rest is blue (a thin column would blur at the scale of 1/4). JPEG is lossy: the
     // colors are near, not equal.
     let pixel = |x: u32, _y: u32| if x < 8 { [255, 0, 0] } else { [0, 0, 255] };
@@ -257,7 +250,7 @@ fn the_orientation_applies() {
 
 #[test]
 fn each_format_makes_a_webp() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let pixel = |x: u32, y: u32| [byte(x), byte(y), 128, 255];
     let sources = [
         (SourceFormat::Png, png_of(300, 150, pixel)),
@@ -277,7 +270,7 @@ fn each_format_makes_a_webp() {
 
 #[test]
 fn an_animation_gives_its_first_frame() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let red = rgba_image(20, 20, |_, _| [255, 0, 0, 255]);
     let green = rgba_image(20, 20, |_, _| [0, 255, 0, 255]);
     let bytes = gif_of(&[red, green]);
@@ -290,7 +283,7 @@ fn an_animation_gives_its_first_frame() {
 
 #[test]
 fn a_text_and_a_cut_image_are_undecodable() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     for format in [SourceFormat::Png, SourceFormat::Jpeg, SourceFormat::Gif, SourceFormat::WebP] {
         let result = make_thumb(file_of(&dir, b"not an image at all"), format, size(10, 10));
         assert_eq!(result.unwrap_err(), ThumbError::Undecodable, "{format:?}");
@@ -318,7 +311,7 @@ fn a_text_and_a_cut_image_are_undecodable() {
 
 #[test]
 fn a_large_source_is_not_read() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let path = dir.path().join("big");
     let file = File::create(&path).unwrap();
     file.set_len(SOURCE_MAX_BYTES + 1).unwrap();
@@ -338,7 +331,7 @@ fn a_large_source_is_not_read() {
 
 #[test]
 fn alpha_is_kept() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let bytes = png_of(40, 40, |x, _| if x < 20 { [255, 0, 0, 0] } else { [0, 0, 255, 255] });
     let thumb = make_thumb(file_of(&dir, &bytes), SourceFormat::Png, size(20, 20)).unwrap();
     let image = decoded(&thumb);
@@ -400,7 +393,7 @@ fn a_progressive_jpeg_is_counted_with_its_coefficients() {
     // allocator needs it): the decoder holds 2 bytes for each sample of each component of a progressive frame, besides
     // the RGB output. 4:2:0 RGB 7071 x 7071 holds 287 MiB, 4:4:4 holds 429 MiB, CMYK 4:4:4 holds 525 MiB. Each is
     // over 256 MiB and is refused from its header.
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let cases = [
         crafted_jpeg(7071, 7071, true, &[0x22, 0x11, 0x11]),
         crafted_jpeg(7071, 7071, true, &[0x11, 0x11, 0x11]),
@@ -427,7 +420,7 @@ fn png_of_rgb(width: u32, height: u32) -> Vec<u8> {
 
 #[test]
 fn a_large_box_of_a_large_source_is_staged() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     // 7071 x 7071 RGB (143 MiB decoded) at a box of 2048: one resize would need 16 bytes for each pixel of
     // 7071 x 2048 (221 MB). A staged resize reduces the source to 2 times the box first (box average, 8 bit), then
     // resizes that. A phone photo of 48 MP works at the largest box (peak 192 MiB measured, with a probe).
@@ -442,7 +435,7 @@ fn a_large_box_of_a_large_source_is_staged() {
 
 #[test]
 fn a_cover_crops_the_source_before_the_resize() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     // 2049 x 24400 at 2048 x 2048: the cover needs only the middle 2049 x 2049 of the source (measured 1048 MiB when the
     // whole image was resized first, 92 MiB by the estimate now). The middle rows are light, the rest is dark: the
     // thumbnail is light, so the middle is the part that is used.
@@ -464,7 +457,7 @@ fn a_cover_crops_the_source_before_the_resize() {
 
 #[test]
 fn a_jpeg_trailer_is_ignored() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let whole = jpeg_of(64, 64, None, |x, y| [byte(x * 4), byte(y * 4), 99]);
     // The trailer of a motion photo: bytes after the end marker, with a start-of-scan marker and an end marker in them.
     let mut with_trailer = whole.clone();
@@ -475,7 +468,7 @@ fn a_jpeg_trailer_is_ignored() {
 
 #[test]
 fn a_cut_jpeg_with_an_end_marker_added_is_refused() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     // A progressive file that is cut inside its scan header, and then gets `FF D9` at its end: the walk by the lengths
     // of the segments takes the added bytes as a part of the segment, so the file is cut.
     let whole = crafted_jpeg(16, 16, true, &[0x11, 0x11, 0x11]);
@@ -492,7 +485,7 @@ fn a_cut_jpeg_with_an_end_marker_added_is_refused() {
 
 #[test]
 fn an_output_side_over_the_webp_limit_is_refused_from_the_header() {
-    let dir = tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     // 1 x 20000 at `2048x0` keeps the ratio, never up: the output is 1 x 20000, and a WebP side is at most 16383. The
     // data of the file is cut, so only a check of the header gives `Encode`.
     let header = header_only_png(1, 20_000, png::ColorType::Grayscale, png::BitDepth::Eight);

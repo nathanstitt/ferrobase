@@ -414,12 +414,12 @@ struct Names<'a>(&'a PackageName);
 
 impl Names<'_> {
     fn table(&self, collection: &str) -> String {
-        if self.0.is_core() { collection.to_string() } else { format!("{}_{collection}", self.0) }
+        if self.0.is_builtin() { collection.to_string() } else { format!("{}_{collection}", self.0) }
     }
 
     fn path(&self, table: &str, column: Option<&str>) -> Path {
         let prefix = format!("{}_", self.0);
-        let collection = if self.0.is_core() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
+        let collection = if self.0.is_builtin() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
         Path { collection: collection.to_string(), field: column.map(str::to_string) }
     }
 

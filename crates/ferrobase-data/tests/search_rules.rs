@@ -273,7 +273,7 @@ impl Case {
                 "search": { "fields": ["title", "body"], "analyzer": "words", "prefixIndex": true }
             }
         } });
-        let mut schema = Schema::from_compiled(&PackageName::core(), &core.to_string()).expect("core schema");
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), &core.to_string()).expect("core schema");
         let own = Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app.to_string()).expect("app schema");
         schema.merge(own).expect("merge");
         schema.validate().expect("valid");

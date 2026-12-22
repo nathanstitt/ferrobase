@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::{Receiver, channel};
 
-use common::{PUBLIC_URL, Server, auth_json, example_copy, ferrobase_test, private_dir};
+use common::{PUBLIC_URL, Server, auth_json, example_copy, ferrobase_test};
 use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 use serde_json::{Value, json};
 
@@ -152,7 +152,7 @@ impl Running {
 
 /// Starts `ferrobase-test serve` of the app with the token of `fbtest` (so it is active), and makes alice and bob.
 fn start() -> Running {
-    let running = launch(app(), private_dir());
+    let running = launch(app(), ferrobase_testlog::private_tempdir());
     for name in ["alice", "bob"] {
         let email = format!("{name}@example.test");
         let created = auth_json(
@@ -394,7 +394,7 @@ const START_ROW: &str = "01KSTARTPR0BE0000000000000";
 fn a_package_writes_in_its_start_after_a_set_change() {
     let app = example_copy();
     name_packages(app.path(), &["fbtest"]);
-    let first = launch(app, private_dir());
+    let first = launch(app, ferrobase_testlog::private_tempdir());
     let Running { server, data, app, .. } = first;
     drop(server);
 

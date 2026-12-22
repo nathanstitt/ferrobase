@@ -233,7 +233,7 @@ describe('key subscriptions on a fake socket', () => {
         const caller = await answered(connection, socket(0), ['x'])
         caller.need(['a'], () => 10)
         await tick()
-        const expanded = [{ path: 'user', collection: 'core/users', rows: [{ id: testId('u'), _version: 1 }] }]
+        const expanded = [{ path: 'user', collection: 'users', rows: [{ id: testId('u'), _version: 1 }] }]
         socket(0).receive({ t: 'keyed', sub: caller.id, n: 2, seq: 10, values: ids('a'), rows: [row('a')], deletes: ids('d'), full: false, expanded })
         expect(caller.seen.rows.at(-1)).toEqual({ values: ids('a'), rows: [row('a')], deletes: ids('d'), full: false, seq: 10, n: 2, expanded })
         expect(caller.ledger.isLive(testId('a'))).toBe(true)
@@ -664,7 +664,7 @@ describe('key subscriptions on a fake socket', () => {
     it('change frames reach onInsert, onUpdate (with expanded) and onDelete; a frame for a key subscription that the client no longer holds is nothing', async () => {
         const { connection, socket, reports } = openFake()
         const caller = await answered(connection, socket(0), ['x'])
-        const expanded = [{ path: 'user', collection: 'core/users', rows: [] }]
+        const expanded = [{ path: 'user', collection: 'users', rows: [] }]
         socket(0).receive({ t: 'change', sub: caller.id, seq: 11, event: 'insert', row: row('y'), expanded })
         socket(0).receive({ t: 'change', sub: caller.id, seq: 11, event: 'update', row: row('x') })
         socket(0).receive({ t: 'change', sub: caller.id, seq: 11, event: 'delete', id: testId('y') })

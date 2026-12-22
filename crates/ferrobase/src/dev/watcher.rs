@@ -671,7 +671,7 @@ mod tests {
     /// `node_modules`, an ignored directory or a tagged directory. A second rescan with no change gives no batch.
     #[test]
     fn a_rescan_gives_each_difference_with_the_known_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let write = |relative: &str, text: &str| {
             let path = root.join(relative);
@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn the_roots_have_each_linked_package_and_ignore_the_data_directory_inside_the_app() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let base = dir.path().canonicalize().unwrap();
         let app = base.join("app");
         std::fs::create_dir_all(app.join("packages/todo")).unwrap();
@@ -761,7 +761,7 @@ mod tests {
     /// package are not.
     #[test]
     fn a_companion_is_a_root_only_when_a_person_can_edit_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let base = dir.path().canonicalize().unwrap();
         let app = base.join("app");
         let (developed, store, inside) = (base.join("fbclient-client"), app.join("node_modules/.pnpm/x/node_modules/y"), app.join("lib/y"));
@@ -800,7 +800,7 @@ mod tests {
     /// refused (review of Task 17).
     #[test]
     fn a_package_that_links_to_a_directory_that_holds_the_app_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let base = dir.path().canonicalize().unwrap();
         let app = base.join("app");
         std::fs::create_dir_all(app.join("packages")).unwrap();
@@ -815,7 +815,7 @@ mod tests {
 
     /// A temporary root with the file `a.ts` (and `lib/b.ts` when `lib`), and a handler that knows them.
     fn root_with_a(lib: bool) -> (tempfile::TempDir, PathBuf, Handler, UnboundedReceiver<Vec<FileChange>>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("a.ts"), "1").unwrap();
         if lib {
@@ -996,7 +996,7 @@ mod tests {
     #[test]
     fn a_delete_of_a_link_that_exists_again_does_not_walk_through_it() {
         let (_dir, root, mut handler, mut batches) = root_with_a(false);
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let real = outside.path().canonicalize().unwrap();
         std::fs::write(real.join("x.ts"), "1").unwrap();
         std::fs::create_dir(root.join("packages")).unwrap();

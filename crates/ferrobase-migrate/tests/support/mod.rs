@@ -18,7 +18,7 @@ const JSON_TEXTS: [&str; 6] = ["null", "0", "\"x\"", "[1,2.5,\"a\"]", "{\"a\":{\
 
 /// The `users` core collection: no fields but `id`.
 pub fn users() -> (CollectionName, Collection) {
-    let name = CollectionName::new(&PackageName::core(), "users").expect("name");
+    let name = CollectionName::new(&PackageName::builtin(), "users").expect("name");
     (name, collection(BTreeMap::new(), Vec::new()))
 }
 
@@ -184,7 +184,7 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 /// of each kind that has a constraint: json, bool, a text and an int default, a relation, an enum, a
 /// required text, a unique index and a two-field index.
 pub fn things() -> Schema {
-    let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
+    let mut schema = compiled(&PackageName::builtin(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let fields = r#"
         "data": {"type": "json", "required": false},
         "flag": {"type": "bool", "required": false, "default": false},

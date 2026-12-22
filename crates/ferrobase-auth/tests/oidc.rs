@@ -893,7 +893,7 @@ fn credentials_of(auth: &TestAuth, user: &str) -> Option<(Option<String>, Option
 }
 
 /// Final wave of mail-1b, item R26(a): a forced remove makes the `_credentials` row of a user who has none. When the
-/// row of another user holds the user's email or username (server code changed `users` and left the old row), that
+/// row of another user holds the user's email or username (data written outside the runtime), that
 /// field is not copied: the remove does not fail on the unique index, and the user is marked. The twin: with no such
 /// row, both fields are copied.
 #[tokio::test]

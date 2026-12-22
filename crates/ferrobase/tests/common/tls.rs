@@ -40,13 +40,6 @@ pub fn host_address() -> IpAddr {
     }
 }
 
-/// A private directory (mode 0700).
-pub fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// Writes `bytes` to `path` with mode 0600.
 pub fn write_private(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();

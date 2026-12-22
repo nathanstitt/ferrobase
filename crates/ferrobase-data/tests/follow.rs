@@ -38,7 +38,7 @@ fn core_schema() -> Schema {
         }}
     }}"#
     );
-    Schema::from_compiled(&PackageName::core(), &json).unwrap()
+    Schema::from_compiled(&PackageName::builtin(), &json).unwrap()
 }
 
 fn schema() -> Schema {
@@ -94,7 +94,7 @@ struct Fx {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let clock = TestClock::at(NOW);
     let options =
@@ -226,6 +226,19 @@ fn below_the_horizon_is_refused() {
     assert_eq!(fx.db.follow_read(&[items()], horizon - 1), Err(FollowError::BelowHorizon { horizon }));
     let read = fx.db.follow_read(&[items()], horizon).unwrap();
     assert_eq!(read.through, fx.db.seq().unwrap());
+}
+
+/// A `with_writer` change has no `_seq`: a follow from the number before it is `BelowHorizon { horizon: S + 1 }`, so the
+/// follower reads again in full. The twin: a follow from S + 1 passes, through S + 1.
+#[test]
+fn a_raw_change_in_with_writer_refuses_a_follow_from_the_old_number() {
+    let fx = open();
+    let one = test_id("item-1");
+    let s = fx.write(vec![item(&one, "t")]);
+    fx.db.with_writer(move |conn| conn.execute(r#"UPDATE "fb_items" SET "title" = 'x' WHERE id = ?1"#, [one]).unwrap()).unwrap();
+    assert_eq!(fx.db.follow_read(&[items()], s), Err(FollowError::BelowHorizon { horizon: s + 1 }));
+    let read = fx.db.follow_read(&[items()], s + 1).unwrap();
+    assert_eq!(read.through, s + 1);
 }
 
 fn delete_item(id: &str) -> Op {

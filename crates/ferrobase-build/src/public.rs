@@ -130,7 +130,7 @@ mod tests {
     /// of the list).
     #[test]
     fn the_list_has_the_rules_of_the_copy() {
-        let app = tempfile::tempdir().unwrap();
+        let app = ferrobase_testlog::private_tempdir();
         let root = app.path();
         assert!(public_files(root).unwrap().is_empty(), "no public/ gives no file");
         for file in ["public/a.txt", "public/sub/b.txt", "public/.DS_Store", "public/.well-known/x", "public/sub/.hidden"] {
@@ -141,7 +141,7 @@ mod tests {
             [".well-known/x", "a.txt", "sub/b.txt"].map(|rel| (rel.to_string(), root.join("public").join(rel))).into();
         assert_eq!(files, expected);
         // The copy writes the same list.
-        let out = tempfile::tempdir().unwrap();
+        let out = ferrobase_testlog::private_tempdir();
         assert_eq!(copy_public(root, out.path()).unwrap(), files.keys().cloned().collect::<Vec<_>>());
 
         write(root, "public/index.html");

@@ -9,7 +9,7 @@ const NOW: i64 = 1_796_860_800_000;
 
 fn schema() -> Schema {
     Schema::from_compiled(
-        &PackageName::core(),
+        &PackageName::builtin(),
         r#"{"formatVersion":6,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#,
     )
     .unwrap()
@@ -37,7 +37,7 @@ struct Fx {
 }
 
 fn open() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = Arc::new(TestClock::at(NOW));
     let options = Options { clock: clock.clone(), durability: ferrobase_data::Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();

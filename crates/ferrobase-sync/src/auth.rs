@@ -66,6 +66,19 @@ impl Scopes {
             .filter_map(|(on, name)| on.then_some(name))
             .collect()
     }
+
+    /// The first scope of the need that is off, `read` before `write`: `None` when the token has each scope that the
+    /// need names. The need is `read` when `read` is true, and `write` when `write` is true.
+    #[must_use]
+    pub fn lacks(self, read: bool, write: bool) -> Option<&'static str> {
+        if read && !self.read {
+            Some("read")
+        } else if write && !self.write {
+            Some("write")
+        } else {
+            None
+        }
+    }
 }
 
 /// What a connection is bound to: the end of it closes the connection.
@@ -213,3 +226,27 @@ pub const CLOSE_AUTH: u16 = 4002;
 pub const CLOSE_SESSION_ENDED: u16 = 4003;
 /// The close code of a changed role or MFA state: the client connects again at once.
 pub const CLOSE_SESSION_CHANGED: u16 = 4004;
+
+#[cfg(test)]
+mod tests {
+    use super::Scopes;
+
+    /// `lacks` names the first scope of the need that is off, `read` before `write`; `admin` never counts.
+    #[test]
+    fn lacks_names_the_first_missing_scope() {
+        let none = Scopes::default();
+        let read = Scopes { read: true, ..none };
+        let write = Scopes { write: true, ..none };
+        let both = Scopes { read: true, write: true, ..none };
+        let admin = Scopes { admin: true, ..none };
+        assert_eq!(none.lacks(false, false), None, "no need");
+        assert_eq!(none.lacks(true, true), Some("read"), "read first");
+        assert_eq!(write.lacks(true, true), Some("read"));
+        assert_eq!(read.lacks(true, true), Some("write"));
+        assert_eq!(read.lacks(true, false), None);
+        assert_eq!(write.lacks(false, true), None);
+        assert_eq!(both.lacks(true, true), None);
+        assert_eq!(admin.lacks(true, false), Some("read"), "admin is not read");
+        assert_eq!(admin.lacks(false, true), Some("write"), "admin is not write");
+    }
+}

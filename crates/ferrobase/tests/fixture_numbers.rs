@@ -81,7 +81,7 @@ fn fingerprint(platform: &str, empty_path: &Path) -> Value {
 #[ignore = "prints the runtime fingerprints of e2e-native/fixture; needs its node_modules; run with --ignored"]
 fn the_fixture_prints_its_fingerprints() {
     let _lock = FixtureLock::take();
-    let empty_path = tempfile::tempdir().unwrap();
+    let empty_path = ferrobase_testlog::private_tempdir();
     for platform in PLATFORMS {
         let found = fingerprint(platform, empty_path.path());
         let inputs: Vec<&str> = found["inputs"].as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
@@ -107,8 +107,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[ignore = "builds e2e-native/fixture with Hermes bytecode and prints its hashes; needs its node_modules; run with --ignored"]
 fn the_fixture_prints_its_bytecode_hashes() {
     let _lock = FixtureLock::take();
-    let work = tempfile::tempdir().unwrap();
-    let empty_path = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
+    let empty_path = ferrobase_testlog::private_tempdir();
     let app = fixture();
     for platform in PLATFORMS {
         let found = fingerprint(platform, empty_path.path());

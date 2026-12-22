@@ -701,7 +701,7 @@ mod tests {
     }
 
     fn app_with(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         for (name, text) in files {
             std::fs::write(dir.path().join(name), text).unwrap();
         }

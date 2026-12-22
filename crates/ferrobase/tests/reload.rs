@@ -107,7 +107,7 @@ fn entry_scripts(server: &Server) -> Vec<String> {
 #[tokio::test]
 async fn sighup_builds_again_and_serves_the_new_web_files_and_the_new_server_code() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, first_id) = serve(app.path(), data.path(), &[]);
     let old_scripts = entry_scripts(&server);
     assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("title_required"));
@@ -127,8 +127,8 @@ async fn sighup_builds_again_and_serves_the_new_web_files_and_the_new_server_cod
 #[tokio::test]
 async fn sighup_with_prebuilt_reads_the_directory_again() {
     let app = example_copy();
-    let out = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
+    let data = ferrobase_testlog::private_tempdir();
     let build = |app: &Path| {
         let output = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -147,7 +147,7 @@ async fn sighup_with_prebuilt_reads_the_directory_again() {
 #[tokio::test]
 async fn a_build_that_fails_keeps_the_old_build() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     set_server_code(app.path(), "import { hooks } from 'ferrobase:server'\n\nhooks.before('notes/notes', 'create', ( => {})\n");
     sighup(&server);
@@ -166,7 +166,7 @@ const RELOAD_ENDS: [&str; 6] = ["reloaded", "reload_failed", "schema_changed", "
 #[tokio::test]
 async fn a_changed_schema_runs_as_an_operation() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     let schema = app.path().join("packages/notes/schema.ts");
     let text = std::fs::read_to_string(&schema).unwrap();
@@ -187,7 +187,7 @@ async fn a_changed_schema_runs_as_an_operation() {
 #[tokio::test]
 async fn a_new_package_directory_runs_as_an_operation() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     common::manifest::write_manifest(app.path(), "crm", &[]);
     set_server_code(app.path(), &rejecting("new_package"));
@@ -225,7 +225,7 @@ async fn a_new_setting_key_with_the_same_version_runs_as_an_operation() {
         std::fs::write(app.path().join("packages/crm/manifest.ts"), text).unwrap();
     };
     manifest("");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     manifest(", config: { syncDays: { type: 'int', default: 30, description: 'Days' } }");
     set_server_code(app.path(), &rejecting("new_key"));
@@ -253,7 +253,7 @@ async fn a_new_description_reloads_and_a_new_type_runs_as_an_operation() {
         std::fs::write(app.path().join("packages/crm/manifest.ts"), text).unwrap();
     };
     manifest("{ type: 'int', default: 30, description: 'Days' }");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
 
     manifest("{ type: 'int', default: 30, description: 'Days between two syncs' }");
@@ -293,7 +293,7 @@ async fn a_reload_reads_the_help_values_again() {
     std::fs::create_dir_all(app.path().join("packages/tips/help")).unwrap();
     std::fs::write(app.path().join("packages/tips/manifest.ts"), manifest).unwrap();
     std::fs::write(app.path().join("packages/tips/help/start.md"), "---\ntitle: Start\nsummary: The start\n---\nText\n").unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     let token = {
         let data = data.path().to_owned();
@@ -321,7 +321,7 @@ async fn a_reload_reads_the_help_values_again() {
 async fn a_change_of_the_peers_is_refused_with_peers_changed() {
     let app = example_copy();
     common::manifest::write_manifest(app.path(), "ztools", &[]);
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     common::manifest::write_manifest(app.path(), "ztools", &[("notes", "*")]);
     set_server_code(app.path(), &rejecting("new_peers"));
@@ -342,7 +342,7 @@ async fn a_change_of_the_peers_is_refused_with_peers_changed() {
 #[tokio::test]
 async fn two_signals_in_a_row_run_two_reloads_one_after_the_other_and_the_last_build_serves() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, lines, _) = serve(app.path(), data.path(), &[]);
     set_server_code(app.path(), &rejecting("hook_a"));
     sighup(&server);
@@ -368,7 +368,7 @@ async fn two_signals_in_a_row_run_two_reloads_one_after_the_other_and_the_last_b
 #[test]
 fn a_sighup_before_the_arguments_are_read_is_kept_and_reloads_after_ready() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase(&[
         "serve",
         "--app",

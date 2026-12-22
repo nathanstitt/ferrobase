@@ -409,6 +409,10 @@ const REFRESH: HubClose = HubClose { code: CLOSE_SESSION_CHANGED, reason: "sessi
 /// The close of a client whose build is not the current generation.
 const GENERATION_CHANGED: HubClose = HubClose { code: CLOSE_GENERATION_CHANGED, reason: "generation_changed" };
 
+/// The close at a raise (`Hub::on_raise`): rows changed with no `_seq`. The client connects again and resumes; its number
+/// is below the new horizon, so each subscription takes a snapshot.
+const RAISED: HubClose = HubClose { code: CLOSE_SERVICE_RESTART, reason: "data_changed" };
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -1095,6 +1099,29 @@ impl Hub {
         })
     }
 
+    /// For `ferrobase_data::Options::on_raise`: rows changed with no `_seq` (a `with_writer` closure, an operation, a down
+    /// step, an uninstall), and the number and the horizon moved. Each connection in the index closes with 1012
+    /// `data_changed`. It runs on the writer thread before the next command, and each connection leaves the index under
+    /// its lock, so no later commit reaches a connection that holds rows from before the raise: a later commit frame would
+    /// move the client's number past the horizon, and the changed rows would never come. The client connects again with
+    /// its number, which is below the horizon, and takes snapshots. It never waits.
+    #[must_use = "the callback does nothing until it is put in the database options"]
+    pub fn on_raise(&self) -> Box<dyn Fn(u64) + Send> {
+        let connections = self.connections.clone();
+        Box::new(move |seq| {
+            let mut index = locked(&connections);
+            let all: Vec<u64> = index.feeds.keys().copied().collect();
+            if !all.is_empty() {
+                tracing::info!(
+                    seq,
+                    connections = all.len(),
+                    "rows changed with no sequence number; each sync connection closes and takes snapshots"
+                );
+            }
+            index.close(all, RAISED);
+        })
+    }
+
     /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
     /// schema is read from the database. The caller computes `schema_version` after the migrations ran.
     ///
@@ -1128,9 +1155,15 @@ impl Hub {
     }
 
     /// An operation: closes each socket, with and with no `hello`, with 4005 and `generation_changed`. The hub goes on
-    /// serving: the next `hello` is answered in the generation of `set_generation`. It sends on channels and takes no lock
-    /// that a writer command can hold, so the swap of an operation can call it on the writer thread (ruling 17).
+    /// serving: the next `hello` is answered in the generation of `set_generation`. It sends on channels and takes the
+    /// lock of the index as [`Hub::close_stale`] does, so the swap of an operation can call it on the writer thread
+    /// (ruling 17). It takes each socket with a `hello` out of the index now: the raise of the same operation, after
+    /// the swap (`Hub::on_raise`), then finds no socket to close with 1012, and the client gets 4005.
     pub fn close_generation(&self) {
+        let mut index = locked(&self.connections);
+        let all: Vec<u64> = index.feeds.keys().copied().collect();
+        index.close(all, GENERATION_CHANGED);
+        drop(index);
         // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
         self.generation_closes.send_modify(|closes| *closes += 1);
     }
@@ -3203,9 +3236,12 @@ impl Connection {
     }
 
     /// A `call` (spec 8.2 steps 1-4, plan rulings 3 and 13): the id must be free, the function must exist, the scopes of
-    /// the connection must allow its scope, and fewer than `max_calls_in_flight` calls may run; then the call service
-    /// runs it, and its answer comes through `serve`. The scope check comes before a place is taken. The connection does
-    /// not wait for the call: it stays free for other frames.
+    /// the connection must allow it, and fewer than `max_calls_in_flight` calls may run; then the call service runs it,
+    /// and its answer comes through `serve`. An answer carries data, so an API token needs `read` for any function, and
+    /// `read` and `write` for a `write` function (fix H ruling R3); else the call gets `insufficient_scope` and does not
+    /// run. `scope_refusal` checks `read` before this runs; this checks `write`. The scope checks come before a place is
+    /// taken. The connection does not wait for the call: it stays free for
+    /// other frames.
     fn call(&mut self, id: String, name: String, args: serde_json::Value) -> Vec<ServerMessage> {
         let Some(session) = self.session.as_ref() else {
             return vec![error("not_ready", "send hello first", Some(id))];
@@ -3217,8 +3253,11 @@ impl Connection {
         let Some(scope) = calls.function(&name) else {
             return Connection::call_refusal(id, "unknown_function", "this server has no function with that name");
         };
-        if scope == FunctionScope::Write && session.scopes.is_some_and(|scopes| !scopes.write) {
-            return Connection::call_refusal(id, "not_allowed", "the API token of this connection has no scope write");
+        // `scope_refusal` refused a token with no `read` before the name was looked up; a `write` function also needs
+        // `write`.
+        if let Some(missing) = session.scopes.and_then(|scopes| scopes.lacks(false, scope == FunctionScope::Write)) {
+            let message = format!("the API token of this connection has no scope {missing}");
+            return Connection::call_refusal(id, "insufficient_scope", &message);
         }
         if self.call_ids.len() >= self.hub.limits.max_calls_in_flight {
             return Connection::call_refusal(id, "too_many_calls", "too many calls are running: wait for an answer");
@@ -3545,14 +3584,23 @@ impl Connection {
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
-    /// an `agg`, a `keys` or a `chsub` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K: a channel
-    /// delivers data, and a publish changes what others see; `chunsub` is free). A `write` gets a `writeResult`, another
-    /// frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and nothing is
-    /// refused.
+    /// an `agg`, a `keys`, a `chsub` or a `call` needs `read`, and a `write` or a `chpub` needs `write` (plan 2d-2 ruling K:
+    /// a channel delivers data, and a publish changes what others see; `chunsub` is free; fix H: a call answers data). A
+    /// `write` gets a `writeResult`, a `call` a `callResult` (before its name is looked up, so no function-name probe),
+    /// another frame an `error` with its id. The connection stays open. A connection of a session has no scopes, and
+    /// nothing is refused. The `write` that a `write` function needs is checked in `call`, after the function is known.
     fn scope_refusal(&self, message: &ClientMessage, keys_n: Option<u64>) -> Option<ServerMessage> {
         let scopes = self.session.as_ref()?.scopes?;
         let refused = |scope: &str| format!("the API token of this connection has no scope {scope}");
         let (id, message) = match message {
+            // A call answers data, so it needs `read`; the check comes before the name is looked up, so that a token with
+            // no `read` cannot learn which functions exist. `call` checks the `write` of a `write` function.
+            ClientMessage::Call { id, .. } if !scopes.read => {
+                let message = refused("read");
+                record_failure("insufficient_scope", &message);
+                let body = ErrorBody::new("insufficient_scope", message);
+                return Some(ServerMessage::CallResult { id: id.clone(), ok: false, value: None, seq: None, error: Some(body) });
+            }
             ClientMessage::Write { id, .. } if !scopes.write => {
                 let message = refused("write");
                 record_failure("insufficient_scope", &message);

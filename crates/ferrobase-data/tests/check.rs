@@ -127,7 +127,7 @@ fn seed_notes(db: &Database) {
 /// `can` with that copy. The stored row has `approved_by`, so the update rule refuses, as the write does.
 #[test]
 fn check_reads_the_stored_row_not_the_record_of_the_caller() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     seed_notes(&db);
     let copy = db.get_record(&Authority::User(alice()), &notes(), &id("n2")).unwrap().unwrap();
@@ -148,7 +148,7 @@ fn check_reads_the_stored_row_not_the_record_of_the_caller() {
 /// so that the caller can send it again. Mutation: `check` maps each read error to `storage` → the code is `storage`.
 #[test]
 fn a_check_that_a_stop_round_stopped_is_server_busy() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     seed_notes(&db);
     let record = row(&[("id", text(&test_id("n1")))]);
@@ -161,7 +161,7 @@ fn a_check_that_a_stop_round_stopped_is_server_busy() {
 
 #[test]
 fn a_record_with_no_id_or_a_bad_id_is_invalid_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     seed_notes(&db);
     let no_id = row(&[("owner", text(alice().id.as_str())), ("title", text("t"))]);
@@ -217,7 +217,7 @@ fn check_equals_the_write_for_each_user_row_and_operation() {
     for user in [alice(), bob(), admin()] {
         for note in ["n1", "n2", "n3", "n9"] {
             for probe in probes {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = ferrobase_testlog::private_tempdir();
                 let db = open(dir.path());
                 seed_notes(&db);
                 let only_id = row(&[("id", text(&test_id(note)))]);
@@ -289,7 +289,7 @@ fn ids(rows: &[Row]) -> Vec<Value> {
 
 #[test]
 fn a_read_rule_with_exists_holds_for_find_get_and_check() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     seed_docs(&db);
     let carol = user("carol", "member");
@@ -310,7 +310,7 @@ fn a_read_rule_with_exists_holds_for_find_get_and_check() {
 
 #[test]
 fn a_write_rule_with_exists_holds_for_check_and_a_user_write() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     seed_docs(&db);
     let set = row(&[("title", text("b"))]);

@@ -31,7 +31,7 @@ fn stored(data: &Path) -> String {
 /// M2, M5: a refusal makes nothing; a value over the bound is refused.
 #[test]
 fn a_refusal_makes_nothing_and_a_value_has_a_bound() {
-    let parent = tempfile::tempdir().expect("parent");
+    let parent = ferrobase_testlog::private_tempdir();
     let missing = parent.path().join("typo");
     for args in [
         &["set", "nope.key", "--value-stdin"][..],
@@ -45,7 +45,7 @@ fn a_refusal_makes_nothing_and_a_value_has_a_bound() {
         assert!(!missing.exists(), "{args:?} made the data directory");
     }
     // The twin: the same command on a directory that exists works.
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let huge = "a".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES + 10);
     let refused = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &huge);
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
@@ -63,7 +63,7 @@ fn a_refusal_makes_nothing_and_a_value_has_a_bound() {
 /// M3, M4, M7: a stored value that the env hides is said so, and an empty env value is marked.
 #[test]
 fn a_hidden_or_empty_env_is_said() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let with_env = |args: &[&str], env: &str, json: bool| {
         let mut command = ferrobase_test(&["config", "secret"]);
         command.args(args).args(["--data", data.path().to_str().expect("path"), "--public-url", URL]);
@@ -89,7 +89,7 @@ fn a_hidden_or_empty_env_is_said() {
 /// I1 through the CLI: the largest values go through the socket of a running server and read back equal.
 #[test]
 fn the_largest_values_reach_a_running_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let _server = start_test_server(Path::new(EXAMPLE), data.path());
     let largest = "a".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES);
     for value in [largest, "\u{1}".repeat(12_000)] {
@@ -117,7 +117,7 @@ fn text(output: &Output) -> String {
 /// X1: a set with no server stores a sealed row; no file of the database holds the value.
 #[test]
 fn cli_secret_without_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let stdin = format!("{MARKER}\n");
     let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &stdin);
     assert_eq!(set.status.code(), Some(0), "{}", text(&set));
@@ -143,7 +143,7 @@ fn cli_secret_without_server() {
 /// X2: through the socket of a running server.
 #[test]
 fn cli_secret_beside_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let _server = start_test_server(Path::new(EXAMPLE), data.path());
     let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n"));
     assert_eq!(set.status.code(), Some(0), "{}", text(&set));
@@ -158,7 +158,7 @@ fn cli_secret_beside_server() {
 /// X3: a value is never an argument, and no output holds it.
 #[test]
 fn the_value_is_never_an_argument_or_in_output() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let usage = secret(data.path(), &["set", "probe.secret", MARKER], "");
     assert_eq!(usage.status.code(), Some(2), "{}", text(&usage));
     assert!(!data.path().join("db").exists(), "a usage error makes nothing");
@@ -184,7 +184,7 @@ fn the_value_is_never_an_argument_or_in_output() {
 /// X4: a key that nothing reads is refused with the list of keys.
 #[test]
 fn an_unknown_key() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let output = secret(data.path(), &["set", "nope.key", "--value-stdin"], &format!("{MARKER}\n"));
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     let failed = answer(&output);
@@ -202,7 +202,7 @@ fn a_secret_of_a_package_of_the_app_is_stored() {
     let app = common::example_copy();
     let manifest = app.path().join("packages/notes/manifest.ts");
     let text_before = std::fs::read_to_string(&manifest).expect("the manifest");
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let set = |app: &Path| {
         let mut command = ferrobase_test(&["config", "secret", "set", "pkg.notes.token"]);
         command.args(["--data", data.path().to_str().expect("path"), "--public-url", URL, "--json", "--value-stdin"]);
@@ -230,10 +230,10 @@ fn a_secret_of_a_package_of_the_app_is_stored() {
 /// secret; only a package key needs the manifests, and a `list` goes on with a warning.
 #[test]
 fn a_bad_app_stops_a_package_key_only() {
-    let app = tempfile::tempdir().expect("app");
+    let app = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(app.path().join("packages/web")).expect("dirs");
     std::fs::write(app.path().join("packages/web/package.json"), "{}").expect("package.json");
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let run_in = |args: &[&str]| {
         let mut command = ferrobase_test(&["config", "secret"]);
         command.args(args).args(["--data", data.path().to_str().expect("path"), "--public-url", URL, "--json"]);
@@ -261,7 +261,7 @@ fn a_bad_app_stops_a_package_key_only() {
 /// prints the time as `show` does.
 #[test]
 fn a_name_that_is_not_a_key_is_not_echoed_and_list_prints_the_time_as_text() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let typed = "sk_live_MARKER_7c56";
     for args in [&["set", typed, "--value-stdin"][..], &["remove", typed]] {
         let output = secret(data.path(), args, &format!("{MARKER}\n"));
@@ -285,7 +285,7 @@ fn a_name_that_is_not_a_key_is_not_echoed_and_list_prints_the_time_as_text() {
 /// X6: the shipped binary has no test key.
 #[test]
 fn the_shipped_binary_has_no_test_key() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let mut command = ferrobase(&["config", "secret", "set", "probe.secret", "--value-stdin", "--public-url", URL, "--json"]);
     command.args(["--data", data.path().to_str().expect("path")]);
     let output = run(command, &format!("{MARKER}\n"));
@@ -297,7 +297,7 @@ fn the_shipped_binary_has_no_test_key() {
 /// X7: the shipped binary stores the password of mail; no output holds the value.
 #[test]
 fn the_shipped_binary_stores_the_password_of_mail() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let on_data = |args: &[&str], stdin: &str| {
         let mut command = ferrobase(&["config", "secret"]);
         command.args(args).args(["--public-url", URL, "--json", "--data", data.path().to_str().expect("path")]);
@@ -317,7 +317,7 @@ fn the_shipped_binary_stores_the_password_of_mail() {
 #[test]
 fn the_shipped_binary_stores_the_dsn() {
     const DSN: &str = "https://mk-x8@o.example/1";
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let on_data = |args: &[&str], stdin: &str| {
         let mut command = ferrobase(&["config", "secret"]);
         command.args(args).args(["--public-url", URL, "--json", "--data", data.path().to_str().expect("path")]);
@@ -344,7 +344,7 @@ fn the_shipped_binary_stores_the_dsn() {
 /// X9: the shipped binary stores the secret key of S3; no output and no file of `db/` holds the value.
 #[test]
 fn the_shipped_binary_stores_the_s3_secret() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let on_data = |args: &[&str], stdin: &str| {
         let mut command = ferrobase(&["config", "secret"]);
         command.args(args).args(["--public-url", URL, "--json", "--data", data.path().to_str().expect("path")]);
@@ -370,7 +370,7 @@ fn the_shipped_binary_stores_the_s3_secret() {
 /// A stored row whose key the server does not read any more is listed as unknown, and removed by its key.
 #[test]
 fn a_stale_row_is_listed_and_removed() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     assert_eq!(secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n")).status.code(), Some(0));
     {
         let conn =
@@ -440,7 +440,7 @@ fn secret_entry(output: &Output) -> Value {
 /// X7: `show` names the source of a stored secret, and says that the env hides it. Nothing on disk changes.
 #[test]
 fn show_names_the_source_of_each_secret() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let line_of = |output: &Output| {
         let all = text(output);
         let found = all.lines().find(|line| line.starts_with("probe.secret:"));
@@ -476,7 +476,7 @@ fn show_names_the_source_of_each_secret() {
     std::fs::remove_file(&env_file).expect("remove");
 
     // With no stored value, the env is the source and nothing is hidden.
-    let empty = tempfile::tempdir().expect("empty");
+    let empty = ferrobase_testlog::private_tempdir();
     let line = line_of(&show_secrets(empty.path(), &[("FERROBASE_PROBE_SECRET", ENV_LONG)], false));
     assert!(line.contains("of the process environment") && !line.contains("hidden"), "{line}");
 }
@@ -484,7 +484,7 @@ fn show_names_the_source_of_each_secret() {
 /// X8: a stored secret is shown through the socket of a running server too.
 #[test]
 fn show_reads_the_secrets_through_a_running_server() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let _server = start_test_server(Path::new(EXAMPLE), data.path());
     let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{STORED_LONG}\n"));
     assert_eq!(set.status.code(), Some(0), "{}", text(&set));
@@ -497,7 +497,7 @@ fn show_reads_the_secrets_through_a_running_server() {
 /// X9: when the stored secrets cannot be read, `show` prints the other keys and ends with exit 1 and the error.
 #[test]
 fn show_prints_the_other_keys_when_the_list_fails() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{STORED_LONG}\n"));
     assert_eq!(set.status.code(), Some(0), "{}", text(&set));
     std::fs::write(data.path().join("db/data.sqlite"), "this is not a database, this is long text to fill a page").expect("garbage");

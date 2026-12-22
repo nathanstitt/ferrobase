@@ -10,12 +10,13 @@ use crate::{
     protocol::ErrorBody,
 };
 
-/// The scope that a function needs (spec 8.1 `options.scope`).
+/// The scope that a function needs (spec 8.1 `options.scope`). The answer of any function carries data, so an API token
+/// needs `read` to call one (fix H ruling R3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionScope {
-    /// The function only reads: a read-only API token may call it.
+    /// The function only reads: an API token with `read` may call it.
     Read,
-    /// The function can write: an API token with no `write` scope cannot call it.
+    /// The function can write: an API token needs `read` and `write` to call it.
     Write,
 }
 

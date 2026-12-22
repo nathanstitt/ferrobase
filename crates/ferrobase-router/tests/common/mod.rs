@@ -66,7 +66,7 @@ pub fn unlock_tree(dir: &Path) {
 
 /// A new temporary directory of the test, mode 0700, below `parent`.
 pub fn private_dir_in(parent: &Path) -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("router-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(parent).unwrap()
+    ferrobase_testlog::private_tempdir_in_with_prefix(parent, "router-")
 }
 
 /// A new temporary directory of the test, mode 0700, below `/tmp`: a short path, so that each socket path of a shard

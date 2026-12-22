@@ -55,7 +55,7 @@ fn line_at<'a>(code: &'a str, position: &str) -> &'a str {
 
 #[tokio::test]
 async fn a_built_typescript_bundle_loads_and_gives_its_table() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     write_server(
         app.path(),
         "notes",
@@ -102,7 +102,7 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
 
 #[tokio::test]
 async fn a_registration_in_a_helper_module_has_the_position_of_its_call_whatever_the_name() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     write_server(
         app.path(),
         "notes",
@@ -128,7 +128,7 @@ async fn a_registration_in_a_helper_module_has_the_position_of_its_call_whatever
 
 #[tokio::test]
 async fn a_built_bundle_with_npm_modules_loads() {
-    let root = tempfile::tempdir().unwrap();
+    let root = ferrobase_testlog::private_tempdir();
     let app = root.path().join("app");
     copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-server-pure"), &app);
     let bundle = built(&app).await;
@@ -141,7 +141,7 @@ async fn a_built_bundle_with_npm_modules_loads() {
 
 #[tokio::test]
 async fn a_built_bundle_that_throws_at_load_names_its_line_in_the_bundle() {
-    let app = tempfile::tempdir().unwrap();
+    let app = ferrobase_testlog::private_tempdir();
     write_server(
         app.path(),
         "notes",

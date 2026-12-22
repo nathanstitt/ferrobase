@@ -561,10 +561,8 @@ fn s19_a_log_record_with_a_odd_target_or_file_is_replaced() {
 /// item 1), and it is not queued: the database holds one report row and no row of that line.
 #[test]
 fn s21_the_drop_report_of_the_writer_reaches_sentry() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use ferrobase_log::database::{CHANNEL_LINES, DatabaseConfig};
-    let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("a data directory");
+    let data = ferrobase_testlog::private_tempdir();
     let transport = RecordingTransport::new();
     let (delivery, parts) = delivery_with(&transport);
     run(parts, || {

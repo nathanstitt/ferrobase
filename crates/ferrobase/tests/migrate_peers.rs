@@ -69,7 +69,7 @@ fn a_rust_package_is_checked_and_its_changes_are_refused() {
     generated.assert_code(1);
     assert!(generated.stderr.contains("Rust package fbtest") && generated.stderr.contains("binary"), "{}", generated.stderr);
 
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let down = migrate("down", app.path(), &["--data", data.path().to_str().unwrap(), "--package", "fbtest", "--to", "none"]);
     down.assert_code(1);
     assert!(down.stderr.contains("Rust package fbtest") && down.stderr.contains("binary"), "{}", down.stderr);
@@ -85,7 +85,7 @@ fn down_refuses_while_a_dependant_cannot_be_read() {
     let app = example_copy();
     write_manifest(app.path(), "crm", &[("notes", "*")]);
     write_migration(app.path(), "crm", "0001_init.sql", "SELECT 1;");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     std::fs::write(app.path().join("packages/crm/manifest.ts"), "export default {\n").unwrap();
     let refused = migrate("down", app.path(), &["--data", data.path().to_str().unwrap(), "--package", "notes", "--to", "none"]);
@@ -98,7 +98,7 @@ fn down_refuses_while_a_dependant_cannot_be_read() {
 #[test]
 fn status_lists_the_good_packages_beside_a_bad_directory() {
     let app = example_copy();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     std::fs::create_dir_all(app.path().join("packages/Bad-Name")).unwrap();
     let status = migrate("status", app.path(), &["--data", data.path().to_str().unwrap()]);
@@ -113,7 +113,7 @@ fn down_waits_for_the_packages_that_require_it() {
     let app = example_copy();
     write_manifest(app.path(), "crm", &[("notes", "*")]);
     write_migration(app.path(), "crm", "0001_init.sql", "SELECT 1;");
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
     let data_arg = data.path().to_str().unwrap();
 

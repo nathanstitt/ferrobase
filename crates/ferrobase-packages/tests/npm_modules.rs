@@ -14,12 +14,6 @@ use ferrobase_packages::npm::{
 
 const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_entries: 100_000 };
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("mode");
-    dir
-}
-
 /// A data directory and an app directory below one private parent. The store entries are made writable before the
 /// tempdir drops.
 struct Case {
@@ -28,7 +22,7 @@ struct Case {
 
 impl Case {
     fn new() -> Case {
-        let case = Case { parent: private_dir() };
+        let case = Case { parent: ferrobase_testlog::private_tempdir() };
         for dir in [case.data(), case.app()] {
             fs::create_dir(&dir).expect("dir");
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("dir mode");

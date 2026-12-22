@@ -56,6 +56,7 @@ jobs:
                       target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
+            - uses: ./.github/actions/apt-fail-fast
             # With a cached compiler the script only checks it and writes the stamp.
             - name: Build the Hermes compiler
               env:
@@ -165,8 +166,11 @@ jobs:
             # crates/ferrobase-js/Cargo.toml and crates/ferrobase-convert/Cargo.toml copy [workspace.lints] (each changes
             # `unsafe_code` only); a lint that one table gets and another does not fails here.
             - run: tools/check-lint-table.sh
-            # Production code makes each temporary directory with private_tempdir (mode 0700), never with the umask.
+            # Each temporary directory, of production and test code, is made with mode 0700, never with the umask.
             - run: tools/check-private-tempdir.sh
+            - run: tools/check-private-tempdir-test.sh
+            # Code reads the ferrobase keys of package.json only through the one list (ferrobase-config's app_keys.rs).
+            - run: tools/check-package-json-keys.sh
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
               env:
@@ -672,6 +676,7 @@ jobs:
                   ./ferrobase --version
             # The test of the check of the litmus output, on the fixtures (it needs no litmus and no server).
             - run: tools/dav-conformance/litmus-check-test.sh
+            - uses: ./.github/actions/apt-fail-fast
             - run: sudo apt-get update && sudo apt-get install -y litmus
             - uses: pnpm/action-setup@v4
               with:
@@ -733,6 +738,8 @@ jobs:
               with:
                   path: ~/.cache/ms-playwright
                   key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
+            # `--with-deps` installs the system packages with apt.
+            - uses: ./.github/actions/apt-fail-fast
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             # Firefox and WebKit for the storage tests (playwright.storage.config.ts).
             - run: pnpm exec playwright install --with-deps chromium firefox webkit

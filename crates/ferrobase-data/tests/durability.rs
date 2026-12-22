@@ -63,7 +63,7 @@ fn unclean_stops_from(old_id: u64) -> Vec<events::Logged> {
 #[test]
 fn the_writer_runs_with_normal_and_the_default_automatic_checkpoint() {
     let pragma = |options: Options, name: &'static str| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let db = open(dir.path(), options);
         let sql = match name {
             "synchronous" => "PRAGMA synchronous",
@@ -83,7 +83,7 @@ fn the_writer_runs_with_normal_and_the_default_automatic_checkpoint() {
 #[test]
 fn a_database_that_was_closed_in_order_keeps_its_id() {
     events::start();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), off());
     let a = db.database_id().unwrap();
     let marked =
@@ -99,7 +99,7 @@ fn a_database_that_was_closed_in_order_keeps_its_id() {
 #[test]
 fn a_database_that_was_not_closed_in_order_gets_a_new_id_at_the_next_open() {
     events::start();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), off());
     let a = db.database_id().unwrap();
     db.stop_unclean_for_tests();
@@ -118,7 +118,7 @@ fn a_database_that_was_not_closed_in_order_gets_a_new_id_at_the_next_open() {
 
 #[test]
 fn a_commit_survives_a_stop_of_the_process_that_was_not_clean() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), Options::default());
     let id = test_id("n1");
     let row: Row = [("id".to_string(), Value::Text(id.clone())), ("title".to_string(), Value::Text("Milk".into()))].into_iter().collect();
@@ -131,7 +131,7 @@ fn a_commit_survives_a_stop_of_the_process_that_was_not_clean() {
 
 #[test]
 fn close_ends_the_writer_and_a_later_write_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), off());
     db.close().unwrap();
     let row: Row =

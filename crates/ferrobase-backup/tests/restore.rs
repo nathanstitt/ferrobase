@@ -86,12 +86,6 @@ impl FileUrlKey for UrlKey {
     }
 }
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 fn private_subdir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -129,7 +123,7 @@ struct Origin {
 
 impl Origin {
     async fn new(uploads: &[&[u8]]) -> Origin {
-        let dir = private_dir();
+        let dir = ferrobase_testlog::private_tempdir();
         let data = dir.path().join("data");
         let db_dir = data.join("db");
         private_subdir(&db_dir);
@@ -327,7 +321,7 @@ impl World {
         match &self.place {
             Place::Local { .. } => std::fs::read(self.set_path(name)).unwrap(),
             Place::S3 { server, key, .. } => {
-                let work = private_dir();
+                let work = ferrobase_testlog::private_tempdir();
                 let (sealed, plain) = (work.path().join("sealed"), work.path().join("plain"));
                 std::fs::write(&sealed, server.object(&self.set_object(name)).unwrap()).unwrap();
                 open_file(key, &format!("{}/{name}", self.set.as_str()), &sealed, &plain, 1 << 20).unwrap();
@@ -341,7 +335,7 @@ impl World {
         match &self.place {
             Place::Local { .. } => std::fs::write(self.set_path(name), bytes).unwrap(),
             Place::S3 { server, key, .. } => {
-                let work = private_dir();
+                let work = ferrobase_testlog::private_tempdir();
                 let (sealed, plain) = (work.path().join("sealed"), work.path().join("plain"));
                 std::fs::write(&plain, bytes).unwrap();
                 seal_file(key, &format!("{}/{name}", self.set.as_str()), &plain, &sealed).unwrap();
@@ -1121,7 +1115,7 @@ async fn a_part_that_the_set_lacks_goes_aside_with_replace() {
 #[tokio::test]
 async fn a_database_with_no_id_is_refused_before_any_blob() {
     let world = World::local(&UPLOADS, false).await;
-    let work = private_dir();
+    let work = ferrobase_testlog::private_tempdir();
     let original = world.read_plain("manifest.json");
     for (case, sql) in [
         ("no _meta table", "CREATE TABLE t (v TEXT)"),

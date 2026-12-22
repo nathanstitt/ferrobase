@@ -12,7 +12,6 @@ use ferrobase_log::database::{CHANNEL_LINES, DatabaseConfig, LogError, log_file}
 use ferrobase_log::layer::Delivery;
 use rusqlite::OpenFlags;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -22,10 +21,6 @@ const START_MS: i64 = 1_800_000_000_000;
 const DAY: Duration = Duration::from_secs(86_400);
 
 type Row = (i64, String, String, String, String, String, Option<String>);
-
-fn data_dir() -> TempDir {
-    tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().expect("a data directory")
-}
 
 fn config(level: LevelFilter) -> DatabaseConfig {
     DatabaseConfig { level, keep_days: 14 }
@@ -85,7 +80,7 @@ fn with_delivery<T>(clock: &TestClock, work: impl FnOnce(&Delivery) -> T) -> T {
 
 /// A new data directory, a database at `level`, `work`, a flush; gives the rows.
 fn run(level: LevelFilter, work: impl FnOnce()) -> Vec<Row> {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(level)).expect("the database opens");
@@ -120,7 +115,7 @@ fn d1_a_line_at_each_level_reaches_the_file_or_not() {
 
 #[test]
 fn d1_a_delivery_that_is_never_opened_makes_no_directory() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         all_levels("d1-off-marker");
@@ -132,7 +127,7 @@ fn d1_a_delivery_that_is_never_opened_makes_no_directory() {
 
 #[test]
 fn d2_the_columns() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -176,7 +171,7 @@ fn hold_and_reach(delivery: &Delivery) -> ferrobase_log::layer::WriterHold {
 
 #[test]
 fn d3_a_full_queue_drops_and_counts() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -215,7 +210,7 @@ fn d3_a_full_queue_drops_and_counts() {
 
 #[test]
 fn d3_a_queue_that_keeps_up_drops_nothing() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -235,7 +230,7 @@ fn d3_a_queue_that_keeps_up_drops_nothing() {
 
 #[test]
 fn d4_the_trim() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -269,7 +264,7 @@ fn clock_ms(clock: &TestClock) -> i64 {
 
 #[test]
 fn d5_the_file_modes() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     let db = data.path().join("db");
     let file = log_file(data.path());
@@ -297,8 +292,8 @@ fn open_result(delivery: &Delivery, data: &Path) -> Result<(), LogError> {
 fn d6_a_link_or_another_kind_of_file_is_refused() {
     let clock = TestClock::at(START_MS);
 
-    let data = data_dir();
-    let elsewhere = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
+    let elsewhere = ferrobase_testlog::private_tempdir();
     let target = elsewhere.path().join("target.sqlite");
     fs::write(&target, b"target bytes").expect("a target");
     fs::create_dir(data.path().join("db")).expect("db");
@@ -314,13 +309,13 @@ fn d6_a_link_or_another_kind_of_file_is_refused() {
     });
     assert_eq!(fs::read(&target).expect("the target"), b"target bytes");
 
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     fs::create_dir_all(log_file(data.path())).expect("a directory in place of the file");
     with_delivery(&clock, |delivery| {
         assert!(matches!(open_result(delivery, data.path()), Err(LogError::File { .. })), "a directory is refused");
     });
 
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     symlink(elsewhere.path(), data.path().join("db")).expect("a link in place of db");
     with_delivery(&clock, |delivery| {
         assert!(matches!(open_result(delivery, data.path()), Err(LogError::File { .. })), "a link to a directory is refused");
@@ -329,7 +324,7 @@ fn d6_a_link_or_another_kind_of_file_is_refused() {
 
 #[test]
 fn d6_a_file_that_others_can_read_gets_mode_0600() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     fs::create_dir(data.path().join("db")).expect("db");
     fs::set_permissions(data.path().join("db"), fs::Permissions::from_mode(0o700)).expect("db mode");
     let file = log_file(data.path());
@@ -351,7 +346,7 @@ fn d6_a_file_that_others_can_read_gets_mode_0600() {
 fn d7_another_version_or_no_database_is_replaced() {
     let clock = TestClock::at(START_MS);
     for bytes in [None, Some(b"not a database, a long text to fill one page of SQLite".as_slice())] {
-        let data = data_dir();
+        let data = ferrobase_testlog::private_tempdir();
         fs::create_dir(data.path().join("db")).expect("db");
         fs::set_permissions(data.path().join("db"), fs::Permissions::from_mode(0o700)).expect("db mode");
         let file = log_file(data.path());
@@ -383,7 +378,7 @@ fn d7_another_version_or_no_database_is_replaced() {
 
 #[test]
 fn d7_a_file_of_version_1_keeps_its_row() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -402,7 +397,7 @@ fn d7_a_file_of_version_1_keeps_its_row() {
 
 #[test]
 fn d8_stop_writes_what_waits() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -459,9 +454,44 @@ fn d10_rustls_is_capped() {
     assert_eq!(marked(&got, "other-marker-d10").len(), 1);
 }
 
+/// A record of the `log` crate through the bridge, the form in which `tungstenite` logs its frames.
+fn bridged(level: tracing_log::log::Level, target: &str, marker: &str) {
+    tracing_log::format_trace(&tracing_log::log::Record::builder().args(format_args!("{marker}")).level(level).target(target).build())
+        .expect("traced");
+}
+
+/// The hold (`ferrobase_log::held`) at the log database: a target of another crate is held above `DEBUG` (a `TRACE`
+/// record of `tungstenite` holds the payload of a frame), `lettre` above `INFO`; our own targets keep `TRACE`. The
+/// database level `TRACE` does not lift it.
+#[test]
+fn d11_payload_targets_are_held() {
+    use tracing_log::log::Level;
+    let got = run(LevelFilter::TRACE, || {
+        bridged(Level::Trace, "tungstenite::protocol", "tungstenite-trace-d11");
+        bridged(Level::Trace, "reqwest::connect::verbose", "reqwest-trace-d11");
+        bridged(Level::Trace, "some_foreign_crate::module", "foreign-trace-d11");
+        bridged(Level::Debug, "lettre::transport::smtp", "lettre-debug-d11");
+        bridged(Level::Debug, "tungstenite::protocol", "tungstenite-debug-d11");
+        bridged(Level::Debug, "reqwest::connect", "reqwest-debug-d11");
+        bridged(Level::Debug, "some_foreign_crate::module", "foreign-debug-d11");
+        bridged(Level::Info, "lettre::transport::smtp", "lettre-info-d11");
+        bridged(Level::Trace, "ferrobase_sync::server", "own-trace-d11");
+        tracing::trace!(target: "some_foreign_crate::native", "native-foreign-trace-d11");
+        tracing::trace!(target: "ferrobase::d11", "native-own-trace-d11");
+    });
+    for held in ["tungstenite-trace-d11", "reqwest-trace-d11", "foreign-trace-d11", "lettre-debug-d11", "native-foreign-trace-d11"] {
+        assert!(marked(&got, held).is_empty(), "{held} is held: {:?}", messages(&got));
+    }
+    for kept in
+        ["tungstenite-debug-d11", "reqwest-debug-d11", "foreign-debug-d11", "lettre-info-d11", "own-trace-d11", "native-own-trace-d11"]
+    {
+        assert_eq!(marked(&got, kept).len(), 1, "{kept} is kept: {:?}", messages(&got));
+    }
+}
+
 #[test]
 fn d4_the_trim_takes_one_step_for_each_batch() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     with_delivery(&clock, |delivery| {
         delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
@@ -500,7 +530,7 @@ fn d4_the_trim_takes_one_step_for_each_batch() {
 
 #[test]
 fn d3_a_queue_over_its_byte_budget_drops() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
     let big = "x".repeat(8_000);
     let sent = CHANNEL_LINES - 1_000;
@@ -526,8 +556,8 @@ fn d3_a_queue_over_its_byte_budget_drops() {
 #[test]
 fn d6_a_file_with_two_names_is_refused() {
     let clock = TestClock::at(START_MS);
-    let data = data_dir();
-    let elsewhere = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
+    let elsewhere = ferrobase_testlog::private_tempdir();
     let other = elsewhere.path().join("other.sqlite");
     fs::write(&other, b"other bytes").expect("another file");
     fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).expect("mode");
@@ -542,7 +572,7 @@ fn d6_a_file_with_two_names_is_refused() {
 
 #[test]
 fn d6_a_directory_that_others_can_read_gets_mode_0700() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let db = data.path().join("db");
     fs::create_dir(&db).expect("db");
     fs::set_permissions(&db, fs::Permissions::from_mode(0o755)).expect("a loose mode");
@@ -558,7 +588,7 @@ fn d6_a_directory_that_others_can_read_gets_mode_0700() {
 
 #[test]
 fn d7_a_file_of_version_0_with_a_table_is_replaced() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     fs::create_dir(data.path().join("db")).expect("db");
     fs::set_permissions(data.path().join("db"), fs::Permissions::from_mode(0o700)).expect("db mode");
     let file = log_file(data.path());

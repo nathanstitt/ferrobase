@@ -123,7 +123,7 @@ fn each_added_file_changes_the_fingerprints_of_its_platforms() {
         ("android/build/generated/x.java", NONE),
         ("android/app/build.gradle", ANDROID),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = fp_app(&work.path().join("app"));
         assert_eq!(changed(&app, |pkg| write(pkg, file, "added\n")), wanted, "{file}");
     }
@@ -145,7 +145,7 @@ fn an_edit_behind_a_link_changes_the_value_of_the_links_path() {
         ("shared/Real.kt", "../shared/Real.kt", "android/Real.kt", "shared/Real.kt", ANDROID),
     ];
     for (file, target, link, edited, wanted) in cases {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = fp_app(&work.path().join("app"));
         let pkg = app.join("node_modules/pkg-a");
         write(&pkg, file, "v1");
@@ -157,17 +157,17 @@ fn an_edit_behind_a_link_changes_the_value_of_the_links_path() {
 #[test]
 fn the_limits_of_the_walk_and_links_out_of_place_are_errors() {
     let error = |app: &Path| both(app).err().unwrap_or_default();
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let deep: String = (0..64).map(|i| format!("d{i}/")).collect();
     write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
     assert!(error(&app).contains("deeper than 64 directories"), "{}", error(&app));
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let deep: String = (0..63).map(|i| format!("d{i}/")).collect();
     write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
     both(&app).unwrap();
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let many = app.join("node_modules/pkg-a/many");
     std::fs::create_dir_all(&many).unwrap();
@@ -175,19 +175,19 @@ fn the_limits_of_the_walk_and_links_out_of_place_are_errors() {
         std::fs::write(many.join(format!("f{i}.js")), "").unwrap();
     }
     assert!(error(&app).contains("more than 50000 files"), "{}", error(&app));
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     write(work.path(), "ext/a/x.cpp", "x");
     symlink(work.path().join("ext/a"), app.join("node_modules/pkg-a/ext")).unwrap();
     assert!(error(&app).contains("outside the workspace"), "{}", error(&app));
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     write(&app, "pnpm-workspace.yaml", "packages: []\n");
     write(&app, "other/x.cpp", "x");
     symlink(app.join("other"), app.join("other/loop")).unwrap();
     symlink(app.join("other"), app.join("node_modules/pkg-a/o")).unwrap();
     assert!(error(&app).contains("symlink loop"), "{}", error(&app));
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     write(&app, "pnpm-workspace.yaml", "packages: []\n");
     write(&app, "fan/d0/x.cpp", "x");
@@ -220,7 +220,7 @@ fn a_codegen_source_is_an_input_of_both_platforms_wherever_it_is() {
         ("README.ts in jsSrcsDir", r#"{"name":"A","type":"modules","jsSrcsDir":"src"}"#, "src/README.ts", BOTH),
         ("spec .d.ts", r#"{"name":"A","type":"modules","jsSrcsDir":"src"}"#, "src/NativeA.d.ts", BOTH),
     ] {
-        let work = tempfile::tempdir().unwrap();
+        let work = ferrobase_testlog::private_tempdir();
         let app = fp_app(&work.path().join("app"));
         let pkg = app.join("node_modules/pkg-a");
         write(&pkg, spec, "export interface Spec { a(): void }\n");
@@ -228,7 +228,7 @@ fn a_codegen_source_is_an_input_of_both_platforms_wherever_it_is() {
         assert_eq!(changed(&app, |pkg| write(pkg, spec, "export interface Spec { a(): void; b(): void }\n")), wanted, "{label}");
     }
     // A codegen directory through a link, and links of other names.
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let pkg = app.join("node_modules/pkg-a");
     write(&pkg, "lib/NativeA.ts", "export interface Spec { a(): void }\n");
@@ -236,20 +236,20 @@ fn a_codegen_source_is_an_input_of_both_platforms_wherever_it_is() {
     symlink("../lib", pkg.join("src/specs")).unwrap();
     write(&pkg, "package.json", r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"name":"A","type":"modules","jsSrcsDir":"src"}}"#);
     assert_eq!(changed(&app, |pkg| write(pkg, "lib/NativeA.ts", "export interface Spec { a(): void; b(): void }\n")), BOTH);
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let pkg = app.join("node_modules/pkg-a");
     write(&pkg, "src/specs/NativeA.ts", "export interface Spec { a(): void }\n");
     symlink("src/specs", pkg.join("spec")).unwrap();
     write(&pkg, "package.json", r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"name":"A","type":"modules","jsSrcsDir":"spec"}}"#);
     assert_eq!(changed(&app, |pkg| write(pkg, "src/specs/NativeA.ts", "export interface Spec { a(): void; b(): void }\n")), BOTH);
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let pkg = app.join("node_modules/pkg-a");
     write(&pkg, "shared/impl.md", "v1");
     symlink("../shared/impl.md", pkg.join("ios/Impl.m")).unwrap();
     assert_eq!(changed(&app, |pkg| write(pkg, "shared/impl.md", "v2")), IOS);
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = fp_app(&work.path().join("app"));
     let pkg = app.join("node_modules/pkg-a");
     write(&pkg, "vendored/V.m", "v1");
@@ -276,7 +276,7 @@ fn the_rules_of_update_paths_and_extra_names() {
             Some(path) => assert!(found.as_deref().is_some_and(|e| e.contains(path)), "{paths:?}: {found:?}"),
         }
     }
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     for extra in ["a\\b", "x/", "/abs"] {
         let error = read_native_manifest_allowing(work.path(), &[extra]).unwrap_err().to_string();
         assert!(error.contains("is not a plain file name"), "{extra:?}: {error}");
@@ -284,7 +284,7 @@ fn the_rules_of_update_paths_and_extra_names() {
 }
 
 fn gen_app() -> (tempfile::TempDir, PathBuf) {
-    let work = tempfile::tempdir().unwrap();
+    let work = ferrobase_testlog::private_tempdir();
     let app = work.path().join("app");
     write_app(&app, &Spec { routes: KIND_ROUTES, seed: 1 }).unwrap();
     link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {

@@ -63,7 +63,7 @@ fn server(body: &str) -> Server {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(0);
     let options = Options {
         durability: Durability::Off,

@@ -13,7 +13,6 @@ use crate::dev_server;
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, mpsc::Receiver},
@@ -37,13 +36,6 @@ fn revoke_answer() -> Value {
 /// The secret that `fbtest` needs to be active.
 const TOKEN_ENV: (&str, &str) = ("FERROBASE_PKG_FBTEST_TOKEN", "t1");
 
-/// A directory with mode 0700.
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
-
 /// A copy of the fixture (`<root>/app` and the operator directories beside it) and an empty data directory.
 struct Fixture {
     root: tempfile::TempDir,
@@ -52,14 +44,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = private_dir();
+        let root = ferrobase_testlog::private_tempdir();
         copy_dir(&Path::new(FIXTURE).join("packages"), &root.path().join("app/packages"));
         for name in OPERATOR_DIRS {
             copy_dir(&Path::new(FIXTURE).join(name), &root.path().join(name));
         }
         std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), root.path().join("app/node_modules"))
             .unwrap();
-        Fixture { root, data: private_dir() }
+        Fixture { root, data: ferrobase_testlog::private_tempdir() }
     }
 
     /// The copy, with `sqluser` installed and granted (with no server), and the app of the start named by its manifest.

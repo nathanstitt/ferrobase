@@ -20,9 +20,10 @@ use std::{
     thread::JoinHandle,
 };
 
-use common::{PUBLIC_URL, example_copy, exit_output, ferrobase, in_process::prebuilt_of, private_dir, wait_guarded};
+use common::{PUBLIC_URL, exit_output, ferrobase, in_process::prebuilt_of, shard::example_copy_with_no_js_listener, wait_guarded};
 use ferrobase::shard::{Supervisor, protocol, supervisor_peer_ok};
 use ferrobase_sync::test_support::HANG_GUARD;
+use ferrobase_testlog::private_tempdir as private_dir;
 use serde_json::{Value, json};
 
 /// The app and the build that each org of these tests opens.
@@ -31,11 +32,12 @@ struct Shared {
     prebuilt: tempfile::TempDir,
 }
 
-/// The copy of the example app and its build, made once for the tests of this module.
+/// The copy of the example app with no JS listener (an org of a shard has none) and its build, made once for the tests of
+/// this module.
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         let prebuilt = prebuilt_of(app.path());
         Shared { app, prebuilt }
     })

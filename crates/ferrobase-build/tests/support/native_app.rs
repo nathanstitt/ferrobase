@@ -53,7 +53,7 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let fixture = fixture();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_entry(|entry| {
             let relative = entry.path().strip_prefix(&fixture).unwrap();
             !matches!(

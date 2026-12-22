@@ -1249,8 +1249,7 @@ async fn a_prefetch_read_that_fails_sends_the_change_frames_without_expanded() {
     // Text that is not UTF-8, written outside capture.
     server
         .database
-        .with_writer(|conn| conn.execute("UPDATE notes_authors SET name = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("bob")]))
-        .unwrap()
+        .behind_the_writer(|conn| conn.execute("UPDATE notes_authors SET name = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("bob")]))
         .unwrap();
     let seq = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
     assert_eq!(

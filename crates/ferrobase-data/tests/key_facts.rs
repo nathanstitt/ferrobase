@@ -69,7 +69,7 @@ fn alice() -> User {
 /// fact), `NOTES` notes over `AUTHORS` authors and one comment for each note.
 fn fixture() -> (tempfile::TempDir, Schema, Connection) {
     let schema = schema();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let conn = ferrobase_data::connection::open(dir.path().join("keys.db")).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
     conn.execute_batch(&support::ddl(&schema)).unwrap();

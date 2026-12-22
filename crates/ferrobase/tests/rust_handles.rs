@@ -9,7 +9,7 @@ use crate::common;
 
 use std::path::Path;
 
-use common::{PUBLIC_URL, Server, example_copy, ferrobase_test, private_dir, start_command};
+use common::{PUBLIC_URL, Server, example_copy, ferrobase_test, start_command};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -50,7 +50,7 @@ fn get(server: &Server, path: &str) -> (u16, Value) {
 /// `fbtest` recorded it.
 #[test]
 fn an_active_package_gives_its_handle() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path(), true);
     assert_eq!(get(&server, "/api/fbtest/itip"), (200, json!([])), "no message before the probe");
 
@@ -71,7 +71,7 @@ fn an_active_package_gives_its_handle() {
 /// H3: an inactive package (its required secret has no value) has no entry: the probe gets `None`. The twin is H2.
 #[test]
 fn an_inactive_package_gives_none() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path(), false);
     let (status, _) = get(&server, "/api/fbtest/itip");
     assert_eq!(status, 503, "fbtest is inactive");
@@ -82,7 +82,7 @@ fn an_inactive_package_gives_none() {
 /// H4: a package that is not installed gives `None`. The twin, in the same server: `fbtest` gives its handle.
 #[test]
 fn a_package_that_is_not_installed_gives_none() {
-    let (app, data) = (app(), private_dir());
+    let (app, data) = (app(), ferrobase_testlog::private_tempdir());
     let server = start(app.path(), data.path(), true);
 
     assert_eq!(get(&server, "/api/fbitipprobe/receive?package=dav"), (200, json!({ "handle": "none" })));

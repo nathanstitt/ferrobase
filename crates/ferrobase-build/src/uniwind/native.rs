@@ -185,7 +185,6 @@ impl Uniwind {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
     use super::*;
@@ -204,7 +203,7 @@ mod tests {
     /// A copy (canonical) of the fixture's sources with links to its packages and a copy of uniwind, whose
     /// `uniwind.css` on disk the test may change.
     fn fixture_copy() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+        let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap().join("app");
         let source = fixture();
         for entry in walkdir::WalkDir::new(&source).into_iter().filter_entry(|e| e.file_name() != "node_modules") {

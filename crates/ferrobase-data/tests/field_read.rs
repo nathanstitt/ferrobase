@@ -118,7 +118,7 @@ fn sample(db: &Database) {
 
 #[test]
 fn a_snapshot_lacks_the_hidden_keys_for_each_user_and_each_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let rows = db.query(&alice(), &people(), None).unwrap().rows;
@@ -132,7 +132,7 @@ fn a_snapshot_lacks_the_hidden_keys_for_each_user_and_each_row() {
 
 #[test]
 fn query_ids_projects_the_rows_as_query_does() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let ids: Vec<RowId> = vec![test_id("a1").into(), test_id("b1").into()];
@@ -162,7 +162,7 @@ fn probes() -> Vec<Expr> {
 
 #[test]
 fn a_filter_on_a_hidden_field_does_not_select_by_its_real_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     for probe in probes() {
@@ -178,7 +178,7 @@ fn a_filter_on_a_hidden_field_does_not_select_by_its_real_value() {
 
 #[test]
 fn the_rows_that_a_filter_gives_do_not_depend_on_hidden_values() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let before: Vec<Vec<String>> = probes().iter().map(|probe| ids(&db, &alice(), probe)).collect();
@@ -191,7 +191,7 @@ fn the_rows_that_a_filter_gives_do_not_depend_on_hidden_values() {
 
 #[test]
 fn a_filter_on_a_statically_hidden_field_is_invalid_expression_and_names_the_field() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     sample(&db);
     let filter = expr(serde_json::json!({ "_or": [{ "name": { "_eq": "x" } }, { "grade": { "_in": [3] } }] }));
@@ -207,7 +207,7 @@ fn a_filter_on_a_statically_hidden_field_is_invalid_expression_and_names_the_fie
 
 #[test]
 fn the_read_rule_of_the_row_sees_the_real_value_of_a_hidden_field() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let pay = CollectionName::parse("demo/pay").unwrap();
     let insert = |id: &str, amount: i64| Op::Insert {
@@ -231,7 +231,7 @@ fn a_masked_node_cannot_come_from_json_and_check_refuses_it() {
         Box::new(Expr::Masked { field: "salary".into(), rule: Box::new(Expr::And(vec![])) }),
         Box::new(Expr::Value(ferrobase_data::Scalar::Int(1))),
     );
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
     let refused = db.query(&alice(), &people(), Some(&masked)).unwrap_err();
     assert_eq!(refused.code(), "invalid_expression", "{refused}");

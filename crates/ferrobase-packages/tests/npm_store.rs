@@ -14,12 +14,6 @@ const MIB: usize = 1024 * 1024;
 
 const LIMITS: UnpackLimits = UnpackLimits { max_bytes: 256 * 1024 * 1024, max_entries: 100_000 };
 
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("mode");
-    dir
-}
-
 /// A data directory below a private parent; its store entries are made writable before the tempdir drops.
 struct Data {
     parent: tempfile::TempDir,
@@ -27,7 +21,7 @@ struct Data {
 
 impl Data {
     fn new() -> Data {
-        let data = Data { parent: private_dir() };
+        let data = Data { parent: ferrobase_testlog::private_tempdir() };
         fs::create_dir(data.path()).expect("data dir");
         fs::set_permissions(data.path(), fs::Permissions::from_mode(0o700)).expect("data mode");
         data
@@ -154,7 +148,7 @@ fn raw_entries_reach_the_reader() {
 /// files 0444 can be hard-linked from, cannot be written, and is deleted only after it is made writable again.
 #[test]
 fn a_read_only_entry_links_and_trims() {
-    let data = private_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let tmp = data.path().join("store/tmp/01ID");
     fs::create_dir_all(tmp.join("lib")).expect("tmp");
     fs::write(tmp.join("lib/a.js"), "a").expect("file");

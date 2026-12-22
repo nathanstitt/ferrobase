@@ -5,7 +5,7 @@
 //! in this process through its lib API, with a `TestClock` as its timer (ruling P1 of the lane); the requests of the
 //! config socket go to `ferrobase::shard::config_router` with `oneshot`, and the HTTP requests of an org go to
 //! `OrgApp::serve` (the HTTP socket is Task 7). The exit code of a failed stop is of the process: C6 runs the shard as a
-//! child process. Each org opens a copy of the example app with the server code of `tests/fixtures/read_only` and one
+//! child process. Each org opens a copy of the example app with no JS listener, with the server code of `tests/fixtures/read_only` and one
 //! build that all tests share (an org never builds, ruling 2b).
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame, a count of the shard or the clock,
@@ -27,9 +27,10 @@ use std::{
 
 use axum::{body::Body, extract::ConnectInfo, http::Request};
 use common::{
-    PUBLIC_URL, copy_dir, example_copy, ferrobase,
+    PUBLIC_URL, copy_dir, ferrobase,
     in_process::{convert_worker, prebuilt_of},
-    private_dir, token_for, wait_guarded,
+    shard::example_copy_with_no_js_listener,
+    token_for, wait_guarded,
 };
 use ferrobase::shard::{HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardCode, ShardSeams, config_router};
 use ferrobase_sync::test_support::{Client, HANG_GUARD, TestClock, test_id};
@@ -52,7 +53,7 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let app = example_copy();
+        let app = example_copy_with_no_js_listener();
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/read_only"), app.path());
         let index = app.path().join("packages/notes/server/index.ts");
         let source = std::fs::read_to_string(&index).unwrap();
@@ -71,11 +72,11 @@ struct Org {
 
 impl Org {
     fn new(name: &str) -> Org {
-        let supervisor = private_dir();
+        let supervisor = ferrobase_testlog::private_tempdir();
         let env = supervisor.path().join("supervisor.env");
         std::fs::write(&env, "").unwrap();
         std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
-        Org { name: name.to_string(), data: private_dir(), supervisor }
+        Org { name: name.to_string(), data: ferrobase_testlog::private_tempdir(), supervisor }
     }
 
     fn org(&self) -> OrgName {
@@ -331,7 +332,7 @@ async fn requests_during_close_get_503_retry_after_1() {
     assert_eq!(states, [("acme".to_string(), json!("closing")), ("beta".to_string(), json!("open"))]);
     assert_eq!(serve(&beta_app, read_request()).await.status, 200, "the other org answers");
     // The review I4: the read-only mode and the snapshot of a closing org are `not_open`.
-    let target = private_dir();
+    let target = ferrobase_testlog::private_tempdir();
     for (path, body) in [("/org/read-only", json!({"on": false})), ("/org/snapshot", json!({"dir": target.path()}))] {
         let answer = config(&shard, path, Some("acme"), &body).await;
         assert_eq!((answer.status, answer.code()), (404, "not_open"), "{path}: {answer:?}");
@@ -403,16 +404,16 @@ async fn snapshot_needs_read_only() {
     std::fs::write(acme.data.path().join("secret.key.new"), "a key of a rotation").unwrap();
     // A stray file of the directory of the databases is not a database of the org (the review M6).
     std::fs::write(acme.data.path().join("db/stray.sqlite"), "").unwrap();
-    let target = private_dir();
+    let target = ferrobase_testlog::private_tempdir();
     let body = json!({"dir": target.path()});
     let refused = config(&shard, "/org/snapshot", Some("acme"), &body).await;
     assert_eq!((refused.status, refused.code()), (409, "not_read_only"), "{refused:?}");
     assert!(names_in(target.path()).is_empty(), "a refused snapshot writes nothing");
     let entered = config(&shard, "/org/read-only", Some("acme"), &json!({"on": true})).await;
     assert_eq!(entered.status, 200, "{entered:?}");
-    let open_dir = private_dir();
+    let open_dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(open_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let full = private_dir();
+    let full = ferrobase_testlog::private_tempdir();
     std::fs::write(full.path().join("file"), "").unwrap();
     for (what, dir) in [("mode 0755", json!(open_dir.path())), ("not empty", json!(full.path())), ("relative", json!("snap"))] {
         let answer = config(&shard, "/org/snapshot", Some("acme"), &json!({"dir": dir})).await;
@@ -463,7 +464,7 @@ async fn snapshot_into(shard: &Arc<Shard>, dir: &Path) -> Answer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_dir_that_is_a_link_is_refused() {
     let (shard, _acme, _app) = read_only_org(ShardSeams::default()).await;
-    let (target, links) = (private_dir(), private_dir());
+    let (target, links) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let link = links.path().join("link");
     std::os::unix::fs::symlink(target.path(), &link).unwrap();
     let refused = snapshot_into(&shard, &link).await;
@@ -483,7 +484,7 @@ async fn a_snapshot_dir_that_is_a_link_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_dir_that_is_a_file_is_refused() {
     let (shard, _acme, _app) = read_only_org(ShardSeams::default()).await;
-    let parent = private_dir();
+    let parent = ferrobase_testlog::private_tempdir();
     let file = parent.path().join("file");
     std::fs::write(&file, "").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -503,7 +504,7 @@ async fn a_snapshot_dir_in_a_data_dir_is_refused() {
     let beta = Org::new("beta");
     open(&shard, &beta).await;
     for (what, org) in [("its own data directory", &acme), ("the data directory of another org", &beta)] {
-        let inside = tempfile::Builder::new().tempdir_in(org.data.path()).unwrap();
+        let inside = ferrobase_testlog::private_tempdir_in(org.data.path());
         std::fs::set_permissions(inside.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let refused = snapshot_into(&shard, inside.path()).await;
         assert_eq!((refused.status, refused.code()), (400, "invalid_request"), "{what}: {refused:?}");
@@ -518,7 +519,7 @@ async fn a_snapshot_dir_in_a_data_dir_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_close_cancels_a_running_snapshot() {
     let (shard, acme, _app) = read_only_org(ShardSeams { hold_snapshots: true, ..ShardSeams::default() }).await;
-    let target = private_dir();
+    let target = ferrobase_testlog::private_tempdir();
     let copying = {
         let (shard, dir) = (Arc::clone(&shard), target.path().to_path_buf());
         ferrobase_log::spawn(async move { snapshot_into(&shard, &dir).await })
@@ -718,7 +719,7 @@ async fn mode_requests_after_the_mark_of_a_close_are_not_open() {
         ferrobase_log::spawn(async move { shard.set_read_only(&org, true).await })
     };
     guarded("the hook", calls.recv()).await.unwrap();
-    let target = private_dir();
+    let target = ferrobase_testlog::private_tempdir();
     let leaving = shard.set_read_only(&org, false);
     let copying = shard.snapshot(&org, target.path());
     tokio::pin!(leaving, copying);
@@ -846,7 +847,7 @@ impl ShardChild {
 
     /// Starts `ferrobase shard` with the environment `env` and the arguments `more`, and waits for its ready line.
     fn start_with(env: &[(&str, &str)], more: &[&str]) -> ShardChild {
-        let sockets = private_dir();
+        let sockets = ferrobase_testlog::private_tempdir();
         let paths = ["config.sock", "http.sock", "listen.sock"].map(|name| sockets.path().join(name));
         let mut args = vec!["shard".to_string()];
         for (flag, path) in ["--config-socket", "--http-socket", "--listen-socket"].iter().zip(&paths) {

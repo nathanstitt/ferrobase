@@ -42,7 +42,7 @@ struct Fixture {
 
 /// A web app with a stand-in `one` package and the probe as its home page.
 fn web_app() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "package.json", "{\"name\": \"tiny\"}");
     write(&root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -124,7 +124,7 @@ fn native_options(platform: Platform, watch: CompileWatch) -> NativeOptions {
 /// A web build of `root` with `packages`: the output directory and its manifest, or the diagnostics of the error (the
 /// output directory is then empty: no build wrote it).
 async fn web(root: &Path, packages: Vec<ClientPackage>) -> Result<(tempfile::TempDir, serde_json::Value), Vec<Diagnostic>> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let options = BuildOptions { minify: false, watch: CompileWatch::default().with_client_packages(packages), ..Default::default() };
     match build_web(root, out.path(), &options).await {
         Ok(_) => {
@@ -141,7 +141,7 @@ async fn native(
     platform: Platform,
     packages: Vec<ClientPackage>,
 ) -> Result<(tempfile::TempDir, NativeOutput, String), Vec<Diagnostic>> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let dir = out.path().join("native");
     match build_native(root, &dir, &native_options(platform, CompileWatch::default().with_client_packages(packages))).await {
         Ok(output) => {
@@ -213,7 +213,7 @@ async fn a_settings_component_resolves_with_the_platform_files() {
 /// a JSON string; two calls give the same text.
 #[test]
 fn the_module_text() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "packages/notes/help/getting-started.md", GETTING_STARTED.replace("MARKER_HELP_BODY", "Body").as_str());
     let read = read_help_topics(&root, "notes", &root.join("packages/notes"), "help").unwrap();
@@ -402,7 +402,7 @@ async fn a_refused_component_of_a_linked_package_is_named_through_the_link() {
     let fixtures = [web_app(), native_app()];
     for (index, fixture) in fixtures.iter().enumerate() {
         let root = &fixture.root;
-        let outside = tempfile::tempdir().unwrap();
+        let outside = ferrobase_testlog::private_tempdir();
         let target = outside.path().canonicalize().unwrap().join("notes");
         write_notes(&target);
         write(&target, "settings/.hidden.tsx", "export default function H() { return 'MARKER_HIDDEN' }\n");
@@ -567,7 +567,7 @@ async fn a_dev_native_full_build_reads_the_module_again() {
 #[tokio::test]
 async fn a_linked_package_serves_its_parts() {
     let fixture = web_app();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = ferrobase_testlog::private_tempdir();
     let target = outside.path().canonicalize().unwrap().join("notes");
     write_notes(&target);
     std::fs::create_dir_all(fixture.root.join("packages")).unwrap();

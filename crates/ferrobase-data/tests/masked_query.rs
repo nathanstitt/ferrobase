@@ -87,7 +87,7 @@ fn all_ids() -> Vec<RowId> {
 /// three times, about 36 000 bound values, over SQLite's limit.
 #[test]
 fn a_filter_with_100_literals_on_a_field_whose_rule_has_40_literals_runs_in_query_and_query_ids() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), 0);
     sample(&db);
     let literals: Vec<serde_json::Value> = (0..100).map(|i| json!(i)).collect();
@@ -103,7 +103,7 @@ fn a_filter_with_100_literals_on_a_field_whose_rule_has_40_literals_runs_in_quer
 /// the row gives `query` restricted to the ids.
 #[test]
 fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_to_the_ids() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), 0);
     sample(&db);
     let filters = [
@@ -135,7 +135,7 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
 /// them would bind about 21 000 values: over the budget, refused before it runs. 60 of them pass.
 #[test]
 fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path(), 70);
     sample(&db);
     let filter = |n: usize| expr(json!({ "_and": (0..n).map(|i| json!({ format!("g{i}"): { "_is_null": true } })).collect::<Vec<_>>() }));

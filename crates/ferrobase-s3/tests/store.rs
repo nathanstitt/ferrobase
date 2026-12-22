@@ -8,7 +8,6 @@
 
 use std::future::Future;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -74,12 +73,6 @@ struct Scene {
     _dir: tempfile::TempDir,
 }
 
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("a tempdir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
-    dir
-}
-
 impl Scene {
     async fn build(key: &str, secret: &str, limits: S3Limits) -> Scene {
         let clock = TestClock::at(START_MS);
@@ -88,7 +81,7 @@ impl Scene {
         let config = S3Config::new(&server.endpoint(), REGION, BUCKET, "", true, key).expect("a config");
         let dynamic: Arc<dyn S3Secret> = secret.clone();
         let store = S3Blobs::new(config, dynamic, Arc::new(clock.clone())).expect("a store").with_limits(limits);
-        let dir = private_tempdir();
+        let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().join("files");
         let local = LocalBlobs::at(&root).expect("a local store for the temp files");
         Scene { server, clock, store: Arc::new(store), secret, local, tmp: root.join("tmp"), _dir: dir }
@@ -601,7 +594,7 @@ async fn a_redirect_is_a_status_and_its_location_is_not_logged() {
     assert_eq!(error.to_string(), text_of(S3Error::Status(307)));
     let error = guard(store.open(HELLO, None)).await.expect_err("a redirect");
     assert_eq!(error.to_string(), text_of(S3Error::Status(307)));
-    let dir = private_tempdir();
+    let dir = ferrobase_testlog::private_tempdir();
     let local = LocalBlobs::at(&dir.path().join("files")).expect("local");
     let (temp, mut file) = local.temp().await.expect("temp");
     file.write_all(b"x").await.expect("write");

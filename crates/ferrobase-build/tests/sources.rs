@@ -21,7 +21,7 @@ fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
 /// A temporary directory with the app in `app-dir/` (a stand-in `one` package), secrets beside it in
 /// `outside/`, and a secret inside the app at its root (`app-secret.json`, `secrets.pdf`, `.env`).
 fn app_with(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     let app = dir.path().join("app-dir");
     write(&app, "package.json", "{\"name\": \"guarded\"}");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
@@ -64,7 +64,7 @@ fn holders(out: &Path, needle: &str) -> Vec<String> {
 /// The build fails; the error names `importer` and `refused` and no absolute path of this machine; no
 /// output file holds the secret.
 async fn refused(dir: &tempfile::TempDir, importer: &str, refused: &str) -> BuildError {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     let result =
         ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await;
     let error = match result {
@@ -84,7 +84,7 @@ async fn refused(dir: &tempfile::TempDir, importer: &str, refused: &str) -> Buil
 
 /// The build succeeds and no output file holds the secret.
 async fn builds(dir: &tempfile::TempDir) -> Vec<(String, Vec<u8>)> {
-    let out = tempfile::tempdir().unwrap();
+    let out = ferrobase_testlog::private_tempdir();
     if let Err(error) =
         ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await
     {

@@ -283,7 +283,7 @@ fn one_write_runtime_starts_with_no_server_session() {
     let app = example_with_looping_hook();
     // The example's `drive` defines a job, which needs a server session: the app of this test has hooks only.
     std::fs::remove_dir_all(app.path().join("packages/drive")).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--write-runtimes", "1", "--log-format", "json"], "ferrobase=info");
     let started = line_where(stderr, |line| line.contains("server_code_settings"));
     let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
@@ -299,7 +299,7 @@ fn one_write_runtime_starts_with_no_server_session() {
 /// `one_write_runtime_starts_with_no_server_session` (hooks only). Red before the ruling: the example started.
 #[test]
 fn jobs_with_no_server_session_refuse_the_start() {
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let output = ferrobase(&[
         "serve",
         "--app",
@@ -743,7 +743,7 @@ fn note(id: &str, title: &str) -> serde_json::Value {
 #[test]
 fn the_start_logs_the_hook_limit_of_the_flag() {
     let app = example_with_looping_hook();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--hook-limit-ms", "20", "--log-format", "json"], "ferrobase=info");
     let started = line_where(stderr, |line| line.contains("server_code_settings"));
     let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
@@ -753,7 +753,7 @@ fn the_start_logs_the_hook_limit_of_the_flag() {
 #[tokio::test]
 async fn log_format_json_writes_one_object_for_each_event_with_its_spans() {
     let app = example_with_looping_hook();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) =
         spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
@@ -777,7 +777,7 @@ async fn log_format_json_writes_one_object_for_each_event_with_its_spans() {
 #[tokio::test]
 async fn log_format_json_has_the_end_of_a_span_with_its_outcome_and_duration() {
     let app = example_with_looping_hook();
-    let data = tempfile::tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) =
         spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
     let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
@@ -843,12 +843,15 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     let app = example_with_looping_hook();
     // The server runs in this process, so it keeps the umask of the test, and its control socket refuses a data
     // directory with a group bit (a tempdir under umask 002 has 775).
-    let data = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
+    let data = ferrobase_testlog::private_tempdir();
     let timer = std::sync::Arc::new(MovedTimer { base: std::time::Instant::now(), offset: std::sync::Mutex::new(Duration::ZERO) });
     let (runs, hook_ran) = std::sync::mpsc::channel();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(HookRuns(std::sync::Mutex::new(runs))));
     // Each thread of the runtime (also its blocking threads, where the pool starts) logs to the layer of the test: the
-    // threads of the pool take the dispatcher of the thread that starts them.
+    // threads of the pool take the dispatcher of the thread that starts them. The test thread has it too, until after
+    // the runtime drops (declared first, dropped last): the spawn helpers carry the default of the test thread, and a
+    // span made under one default and closed under another is released through the wrong registry (fix I).
+    let _default = tracing::dispatcher::set_default(&dispatch);
     let thread_dispatch = dispatch.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

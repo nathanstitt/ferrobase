@@ -17,6 +17,11 @@ rpc.define('notes.add', async (args: { title: string }, ctx) => {
 // A function that only reads, open to a token with the `read` scope.
 rpc.define('notes.list', async (args: unknown, ctx) => (await ctx.db.find('notes/notes', {})).length, { scope: 'read' })
 
+// A function that returns the titles of the rows: its answer carries data, so a token with no `read` scope cannot call it.
+rpc.define('notes.titles', async (args: unknown, ctx) => (await ctx.db.find('notes/notes', {})).map((row) => row.title), {
+    scope: 'read',
+})
+
 // A `read` function that writes: the write is refused when the token has no `write` scope.
 rpc.define('notes.tryWrite', async (args: unknown, ctx) => (await ctx.db.create('notes/notes', { title: 'try' })).id, {
     scope: 'read',

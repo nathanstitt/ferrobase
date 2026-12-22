@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 /// The layers of a start with `env` as its env and `toml` as `ferrobase.toml` (no file when it is empty).
 fn layers(env: &[(&str, &str)], toml: &str, package_json: serde_json::Value) -> Layers {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ferrobase_testlog::private_tempdir();
     if !toml.is_empty() {
         let path = dir.path().join("ferrobase.toml");
         std::fs::write(&path, toml).expect("write");
@@ -209,7 +209,7 @@ fn stored_items(data: &Path) -> Vec<String> {
 /// takes one, and the stored items resolve as the tokens of the hosts.
 #[test]
 fn a_repeated_secret_key_holds_items() {
-    let data = tempfile::tempdir().expect("data");
+    let data = ferrobase_testlog::private_tempdir();
     for item in ["npm.acme.test=t1\n", "127.0.0.1:9=t2\n"] {
         let set = secret(data.path(), &["set", "packages.npmTokens", "--value-stdin"], item);
         assert_eq!(set.status.code(), Some(0), "{}", String::from_utf8_lossy(&set.stdout));

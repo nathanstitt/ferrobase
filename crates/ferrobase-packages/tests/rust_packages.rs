@@ -8,15 +8,18 @@ use std::sync::Arc;
 use ferrobase_auth::app_passwords::BasicProtocol;
 use ferrobase_auth::basic::BasicRefusal;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{Database, Options, PackageAccess, PackageName, Schema};
+use ferrobase_data::{
+    Authority, CollectionName, Database, NoServerCode, Op, Options, PackageAccess, PackageName, Peers, Schema, Value as DataValue, test_id,
+    test_user,
+};
 use ferrobase_js::channels::RowCan;
 use ferrobase_js::rpc::FunctionScope;
-use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_js::{PackageSecretError, PackageSecrets, RouteIdentity, RouteScopes};
 use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::itip::{ItipIncoming, ItipOutgoing, ItipReceiver, ItipRefusal, ItipStatus, ItipTransport};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_channels::{RustChannel, RustChannelRule, check_channels};
-use ferrobase_packages::package_rpc::{RustFunction, RustRpcError, check_functions};
+use ferrobase_packages::package_rpc::{CallRecord, RustCall, RustFunction, RustRpcError, check_functions};
 use ferrobase_packages::peer_handles::{HandleTable, PackageHandles};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{
@@ -126,7 +129,7 @@ impl PackageSecrets for Secrets {
 
 #[test]
 fn a_context_gives_its_parts() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
     let package = PackageName::parse("demo").expect("name");
     let scope = PackageScope {
@@ -295,7 +298,7 @@ fn a_wrong_types_text_is_refused() {
 /// the secrets of the packages to a package (`Pool::package_secrets` is not public).
 #[test]
 fn a_context_reads_the_secrets_of_its_own_package_only() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let demo = context_of("demo", &dir);
     let other = context_of("other", &dir);
     assert_eq!(demo.secret("token").expect("secret").as_deref().map(String::as_str), Some("t"));
@@ -306,7 +309,7 @@ fn a_context_reads_the_secrets_of_its_own_package_only() {
 /// handle runs the Basic check of its `Auth`: a name that no user has is `Invalid`.
 #[tokio::test]
 async fn a_context_with_no_auth_gives_none() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let bare = context_of("demo", &dir);
     assert!(bare.auth().is_none(), "no auth was given");
 
@@ -322,7 +325,7 @@ async fn a_context_with_no_auth_gives_none() {
 /// handle; its clock is the clock of its database (a test clock at 1000 gives 1000).
 #[test]
 fn no_key_handles_without_auth() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let options = Options { clock: Arc::new(ferrobase_data::TestClock::at(1000)), ..Options::default() };
     let database = Database::open(&dir.path().join("clocked"), Schema::default(), options).expect("open");
     let package = PackageName::parse("demo").expect("name");
@@ -359,7 +362,7 @@ impl ferrobase_js::push::AppPush for NoPush {
 /// context with one gives it.
 #[test]
 fn no_push_without_the_service() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     assert!(context_of("nopush", &dir).push().is_none(), "no push handle was given");
     let handle = ferrobase_packages::package_handles::PackagePush::new(Arc::new(NoPush));
     assert!(context_of("withpush", &dir).with_push(handle).push().is_some(), "the twin: a given handle is there");
@@ -392,7 +395,7 @@ impl Supervisor for Kept {
 /// none (`serve`) drops them.
 #[test]
 fn the_events_of_a_context_go_to_its_supervisor() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let kept = Arc::new(Kept::default());
     let cx = context_of("demo", &dir).with_supervisor(kept.clone());
     let claim = SupervisorEvent::Claim { kind: "mail-domain".to_string(), value: "a.example".to_string() };
@@ -408,7 +411,7 @@ fn the_events_of_a_context_go_to_its_supervisor() {
 /// K1: a bound listener is given one time with its mode, and only `take_bound` reaches a TLS bind.
 #[test]
 fn a_bound_listener_is_taken_one_time() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     let greet = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let greet_port = greet.local_addr().expect("addr").port();
     let cx = context_of("demo", &dir).with_bound(BTreeMap::from([("smtp".to_string(), bound(TlsMode::StartTls))]));
@@ -481,7 +484,7 @@ fn tls_names_default_to_none() {
 /// K3: a context made with no `with_tls` has no names handle.
 #[test]
 fn no_tls_handle_without_tls() {
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = ferrobase_testlog::private_tempdir();
     assert!(context_of("demo", &dir).tls().is_none());
 }
 
@@ -690,4 +693,70 @@ fn the_table_gives_the_handles_of_an_entry_until_it_is_removed() {
     assert!(table.remove("dav"), "the entry was there");
     assert!(shared.get::<dyn ItipReceiver>("dav").is_none(), "no handle after the remove");
     assert!(!table.remove("dav"), "the second remove finds no entry");
+}
+
+/// `crm/deals`: a user reads the deals that they own.
+const DEALS: &str = r#"{"formatVersion":6,"collections":{"deals":{
+    "fields":{"owner":{"type":"text","required":true},"title":{"type":"text","required":true}},
+    "indexes":[],
+    "rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+
+/// A context of the package `crm` over a database with one deal of alice, and the database.
+fn deals_context(dir: &tempfile::TempDir) -> PackageContext {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let package = PackageName::parse("crm").expect("name");
+    let schema = Schema::from_compiled(&package, DEALS).expect("schema");
+    let database = Database::open(&dir.path().join("crm"), schema.clone(), Options::default()).expect("open");
+    let mut ddl = Vec::new();
+    for name in schema.collections.keys() {
+        ddl.extend(ferrobase_migrate::create_statements(&schema, &name.table()).expect("ddl"));
+    }
+    let ddl = ddl.join("\n");
+    database.with_writer(move |conn| conn.execute_batch(&ddl)).expect("writer").expect("ddl runs");
+    let row = [("id", test_id("d1")), ("owner", test_id("alice")), ("title", "d1".to_string())]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), DataValue::Text(value)))
+        .collect();
+    let collection = CollectionName::parse("crm/deals").expect("collection");
+    database.write_as(&Authority::Full, vec![Op::Insert { collection, row }]).expect("the deal");
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: Default::default(),
+        access: Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())]))),
+    };
+    PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        BTreeMap::new(),
+        Arc::new(Secrets),
+        BTreeMap::new(),
+    )
+}
+
+/// Fix H ruling R9: `CallerDb::get` and `find` of a caller whose token has no `read` scope are `insufficient_scope`, also
+/// for a row that the rules show to the caller. The twin: a token with `read` reads the row.
+#[tokio::test]
+async fn a_write_only_caller_cannot_read_through_call_db() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let cx = Arc::new(deals_context(&dir));
+    let call = |read: bool| {
+        let identity = RouteIdentity {
+            user: test_user(test_id("alice"), "member"),
+            scopes: Some(RouteScopes { read, write: true }),
+            mark: None,
+            recheck: None,
+        };
+        RustCall::new(identity, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
+    };
+    let writer = call(false);
+    let found = writer.db().find("crm/deals", json!(null)).await.expect_err("a find needs read");
+    assert_eq!(found.code, "insufficient_scope");
+    let got = writer.db().get("crm/deals", &test_id("d1")).await.expect_err("a get needs read");
+    assert_eq!(got.code, "insufficient_scope");
+
+    let reader = call(true);
+    assert_eq!(reader.db().find("crm/deals", json!(null)).await.expect("find").len(), 1);
+    assert!(reader.db().get("crm/deals", &test_id("d1")).await.expect("get").is_some());
 }

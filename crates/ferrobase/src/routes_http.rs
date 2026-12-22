@@ -33,7 +33,7 @@ use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::{Clock, DbError, PackageName};
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
-    RouteResponse, RouteResponseBody, RouteScopes,
+    RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
 };
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
 use futures_util::StreamExt;
@@ -471,7 +471,7 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response
     token.map(Some).ok_or_else(|| Box::new(refuse(401, "invalid_token", "the Authorization header is not `Bearer <token>`")))
 }
 
-/// True for a method that reads: a token needs the scope `read` for it, and `write` for each other.
+/// True for a method that reads: `GET` and `HEAD`. A request of such a method takes no body.
 fn reads(method: &Method) -> bool {
     method == Method::GET || method == Method::HEAD
 }
@@ -485,18 +485,20 @@ pub(crate) fn refused(refusal: &CallerRefusal) -> Response {
     error_answer(refusal.status, &error, refusal.retry_after)
 }
 
-/// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs `read` for `GET` and `HEAD`,
-/// else `write`).
-async fn caller_of(service: &RouteService, token: &str, method: &Method) -> Result<RouteIdentity, Box<Response>> {
-    caller_with(service.caller.as_ref(), token, method).await
+/// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs each scope of `needed`).
+async fn caller_of(service: &RouteService, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
+    caller_with(service.caller.as_ref(), token, needed).await
 }
 
-/// The caller of a bearer from the caller source `caller`, with the scope check of [`caller_of`]: the file routes use it
-/// with no route service.
-pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, method: &Method) -> Result<RouteIdentity, Box<Response>> {
+/// The caller of a bearer from the caller source `caller`, with the scope check of [`caller_of`]: the file, push and
+/// help-value routes use it with no route service. Each entry point states its need: an answer that carries data needs
+/// `read` (fix H). A session has each scope.
+pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
     let identity = caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
-    let allowed = identity.scopes.is_none_or(|scopes| if reads(method) { scopes.read } else { scopes.write });
-    if allowed { Ok(identity) } else { Err(Box::new(refuse(403, "insufficient_scope", "the token has no scope for this method"))) }
+    match RouteScopes::lacking(identity.scopes, needed) {
+        None => Ok(identity),
+        Some(scope) => Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}")))),
+    }
 }
 
 /// The answer is the last one on its connection: the client sends no more request on it.
@@ -820,11 +822,14 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
             return response;
         }
     };
+    // A route answers data, so it needs `read`. A route of another method also needs `write`: it can write through
+    // `ctx.admin.db`, which no inner check covers (fix H ruling R4).
+    let needed = if reads(&parts.method) { ScopeNeed::Read } else { ScopeNeed::ReadWrite };
     let caller = match bearer(&parts.headers) {
         Err(refusal) => return *refusal,
         Ok(None) if !matched.entry.public => return refuse(401, "invalid_token", "sign in to use this route"),
         Ok(None) => None,
-        Ok(Some(token)) => match caller_of(service, &token, &parts.method).await {
+        Ok(Some(token)) => match caller_of(service, &token, needed).await {
             Ok(identity) => Some(identity),
             Err(refusal) => return *refusal,
         },

@@ -17,7 +17,7 @@ fn repo() -> PathBuf {
 /// An app in a temporary directory whose `node_modules/@ferrobase/client` links to the repository's
 /// client, as the example's does (`link:../client`).
 fn app() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     std::fs::create_dir_all(dir.path().join("node_modules/@ferrobase")).unwrap();
     std::os::unix::fs::symlink(repo().join("client"), dir.path().join("node_modules/@ferrobase/client")).unwrap();
     dir
@@ -110,7 +110,7 @@ async fn a_directory_that_is_not_a_package_name_is_refused_before_any_file_is_re
 async fn a_builder_in_a_node_modules_of_the_package_is_not_used() {
     let app = app_with_schema(&format!("{BUILDER}{EMPTY}"));
     let expected = evaluate(app.path()).await.unwrap();
-    let evil = tempfile::tempdir().unwrap();
+    let evil = ferrobase_testlog::private_tempdir();
     write(evil.path(), "package.json", r#"{"name":"@ferrobase/client","exports":{"./schema":"./schema.js"}}"#);
     write(
         evil.path(),
@@ -176,7 +176,7 @@ async fn a_default_export_not_made_by_define_schema_names_the_file() {
 
 #[tokio::test]
 async fn a_missing_builder_names_the_file_and_the_import() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = ferrobase_testlog::private_tempdir();
     write(dir.path(), "packages/notes/schema.ts", &format!("{BUILDER}{EMPTY}"));
     let error = build_error(dir.path()).await;
     assert!(error.contains("packages/notes/schema.ts") && error.contains("\"@ferrobase/client/schema\""), "{error}");

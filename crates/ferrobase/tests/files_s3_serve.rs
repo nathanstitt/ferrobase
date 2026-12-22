@@ -9,7 +9,6 @@
 use crate::common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -26,10 +25,6 @@ use sha2::{Digest as _, Sha256};
 
 const KEY_ID: &str = "mk-key-e";
 const BUCKET: &str = "bkt";
-
-fn data_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
-}
 
 /// The stderr of a child, read on a thread of its own; each line comes through a channel.
 struct Stderr {
@@ -179,7 +174,7 @@ fn objects_below(root: &Path) -> usize {
 /// recorded for the empty deployment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uploads_go_to_s3() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e1").await;
     let bytes = b"e1-bytes";
     let (server, stderr) = start_logged(&mut s3_serve(data.path(), &s3, Some("secret-e1")));
@@ -203,7 +198,7 @@ async fn uploads_go_to_s3() {
 /// starts again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_store_check() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e2").await;
     {
         let (server, _) = start_logged(&mut local_serve(data.path()));
@@ -218,7 +213,7 @@ async fn the_store_check() {
     assert_eq!(s3.count("HEAD"), 0, "the refused start sent no request");
 
     // The twin: an empty deployment adopts S3 and starts again with the same keys.
-    let fresh = data_dir();
+    let fresh = ferrobase_testlog::private_tempdir();
     let (server, _) = start_logged(&mut s3_serve(fresh.path(), &s3, Some("secret-e2")));
     let token = token_for(fresh.path(), "e2");
     assert_eq!(upload(&server.url, &token, b"e2-s3").0, 200);
@@ -235,7 +230,7 @@ async fn the_store_check() {
 /// E3: a wrong credential stops the start; no secret and no key id is in the message, and nothing is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_probe_stops_the_start() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("right").await;
     let refused = exit_output(&mut s3_serve(data.path(), &s3, Some("wrong")));
     let text = stderr_text(&refused);
@@ -253,7 +248,7 @@ async fn a_refused_probe_stops_the_start() {
 /// E4: an outage does not stop a restart; the next upload passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_store_does_not_stop_the_start() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e4").await;
     s3.fail_next("HEAD", 503, 1, "mk-e4");
     let (server, stderr) = start_logged(&mut s3_serve(data.path(), &s3, Some("secret-e4")));
@@ -267,7 +262,7 @@ async fn an_unreachable_store_does_not_stop_the_start() {
 /// E5: a new secret has effect with no restart: through the control socket of the running server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_secret_through_the_socket() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("s1").await;
     set_secret(data.path(), "s1");
     let (server, _) = start_logged(&mut s3_serve(data.path(), &s3, None));
@@ -282,7 +277,7 @@ async fn a_new_secret_through_the_socket() {
 /// E6: a stalled bucket does not hold the stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_store_does_not_hold_the_stop() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e6").await;
     let (mut server, stderr) = start_logged(&mut s3_serve(data.path(), &s3, Some("secret-e6")));
     let token = token_for(data.path(), "e6");
@@ -310,7 +305,7 @@ async fn a_stalled_store_does_not_hold_the_stop() {
 /// E6, the twin for a download: a body that the bucket stalls after its first bytes does not hold the stop either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_download_does_not_hold_the_stop() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e6b").await;
     let (mut server, stderr) = start_logged(&mut s3_serve(data.path(), &s3, Some("secret-e6b")));
     let token = token_for(data.path(), "e6b");
@@ -355,7 +350,7 @@ async fn a_stalled_download_does_not_hold_the_stop() {
 /// E7: no secret and no signature on the disk or in a log; the signature is on the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_secret_on_disk_or_in_the_logs() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let secret = "mk-secret-e7";
     let s3 = s3_server(secret).await;
     let stdin = format!("{secret}\n");
@@ -396,7 +391,7 @@ async fn no_secret_on_disk_or_in_the_logs() {
 /// E8: S3 with no secret key stops the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_secret_stops_the_start() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e8").await;
     let refused = exit_output(&mut s3_serve(data.path(), &s3, None));
     let text = stderr_text(&refused);
@@ -408,7 +403,7 @@ async fn no_secret_stops_the_start() {
 /// E9: a redirect to a bucket with the origin of the app stops the start; the proxy does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_bucket_origin_is_not_the_app_origin() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-e9").await;
     let mut command = serve_command_public(Path::new(EXAMPLE), data.path(), &s3.endpoint());
     s3_env(&mut command, &s3, Some("secret-e9")).env("FERROBASE_FILES_S3_REDIRECT", "true");
@@ -425,7 +420,7 @@ async fn the_bucket_origin_is_not_the_app_origin() {
 /// The redirect twin of E9: a bucket origin that is not the origin of the app starts with the redirect on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redirect_to_another_origin_starts() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-r").await;
     // The public URL of `serve_command` is `http://localhost`; the bucket is on 127.0.0.1.
     let mut command = s3_serve(data.path(), &s3, Some("secret-r"));
@@ -436,7 +431,7 @@ async fn a_redirect_to_another_origin_starts() {
 /// A recorded S3 store of another bucket, prefix or endpoint is refused; the same store starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_s3_store_that_differs_is_refused() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let s3 = s3_server("secret-d").await;
     drop(start_logged(&mut s3_serve(data.path(), &s3, Some("secret-d"))));
     let other = s3_server("secret-d").await;
@@ -460,7 +455,7 @@ async fn a_recorded_s3_store_that_differs_is_refused() {
 async fn a_misconfigured_bucket_stops_the_start() {
     let s3 = s3_server("secret-m").await;
     for status in [301_u16, 405, 409] {
-        let data = data_dir();
+        let data = ferrobase_testlog::private_tempdir();
         s3.fail_next("HEAD", status, 1, "mk-marker");
         let refused = exit_output(&mut s3_serve(data.path(), &s3, Some("secret-m")));
         let text = stderr_text(&refused);
@@ -622,7 +617,7 @@ async fn a_connect_error_stops_the_start_sweep() {
 /// E10: S3 keys with the local store are named.
 #[test]
 fn unused_s3_keys_are_named() {
-    let data = data_dir();
+    let data = ferrobase_testlog::private_tempdir();
     let (server, stderr) = start_logged(local_serve(data.path()).env("FERROBASE_FILES_S3_BUCKET", "b"));
     let log = stop(server, &stderr);
     assert!(log.contains("files_s3_keys_unused"), "{log}");

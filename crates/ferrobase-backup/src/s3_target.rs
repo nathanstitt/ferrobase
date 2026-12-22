@@ -23,6 +23,7 @@ use crate::{BackupError, BackupKey};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::{LocalBlobs, TempBlob};
 use ferrobase_s3::{ObjectName, S3Blobs, S3Config, S3Error, S3Limits, S3Secret};
+use ferrobase_spawn::FileLock;
 use nix::fcntl::OFlag;
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -95,8 +96,9 @@ struct Inner {
     dir: PathBuf,
     lock_path: PathBuf,
     describe: String,
-    // Held while the target lives: the lock goes with the file. A lock that nobody holds marks a spool of a dead owner.
-    _lock: File,
+    // Held while the target lives; its drop unlocks before the close, after `Inner::drop` removed the spool. A lock that
+    // nobody holds marks a spool of a dead owner.
+    _lock: FileLock,
 }
 
 impl Drop for Inner {
@@ -254,6 +256,7 @@ fn remove_stale_spools(work: &Path) -> Result<(), BackupError> {
         let lock = lock_file(&entry.path(), false)?;
         match lock.try_lock() {
             Ok(()) => {
+                let _probe = FileLock::held(lock);
                 std::fs::remove_dir_all(work.join(id))
                     .or_else(|error| if error.kind() == ErrorKind::NotFound { Ok(()) } else { Err(error) })?;
                 std::fs::remove_file(entry.path())?;
@@ -267,10 +270,11 @@ fn remove_stale_spools(work: &Path) -> Result<(), BackupError> {
 
 /// Makes the spool of a new target below `work`: removes the stale spools, then makes `work/<id>.lock` (held) and
 /// `work/<id>/`. A short lock on `work/new.lock` makes the two steps one step for the targets of other processes.
-fn make_spool(work: &Path) -> Result<(PathBuf, PathBuf, File), BackupError> {
+fn make_spool(work: &Path) -> Result<(PathBuf, PathBuf, FileLock), BackupError> {
     private_work_root(work)?;
     let gate = lock_file(&work.join("new.lock"), false)?;
     gate.lock()?;
+    let gate = FileLock::held(gate);
     remove_stale_spools(work)?;
     let mut random = [0_u8; SPOOL_ID_LEN / 2];
     getrandom::fill(&mut random).map_err(|_| BackupError::Random)?;
@@ -282,6 +286,7 @@ fn make_spool(work: &Path) -> Result<(PathBuf, PathBuf, File), BackupError> {
         Err(TryLockError::WouldBlock) => return Err(BackupError::Running),
         Err(TryLockError::Error(error)) => return Err(error.into()),
     }
+    let lock = FileLock::held(lock);
     let dir = work.join(&id);
     DirBuilder::new().mode(0o700).create(&dir)?;
     drop(gate);
@@ -716,5 +721,25 @@ impl Target for S3Target {
 
     fn key_check(&self) -> Option<String> {
         Some(self.inner.key.check_hex())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A child that holds a copy of the descriptor does not keep the lock of a spool after the drop. A child that
+    /// another thread spawns holds such a copy until its exec; here the copy stays until the kill.
+    #[test]
+    fn a_child_with_a_copy_does_not_keep_the_spool_lock() {
+        let base = ferrobase_testlog::private_tempdir();
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let work = base.path().join("work");
+        let (_dir, lock_path, lock) = super::make_spool(&work).unwrap();
+        let child = ferrobase_testlog::ChildWithCopy::start(&lock);
+        drop(lock);
+        let again = super::lock_file(&lock_path, false).unwrap().try_lock().map_err(|error| error.to_string());
+        drop(child);
+        assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the spool lock after the drop");
     }
 }
