@@ -653,6 +653,9 @@ impl Job {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            // A process group of its own (fix round 1 of Task 11a): a signal to the group of the worker, for example
+            // `kill(0, …)`, never reaches the server. The kill below names the worker by its pid, so it still works.
+            .process_group(0)
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|error| {
             tracing::warn!(%error, "the convert worker did not start");

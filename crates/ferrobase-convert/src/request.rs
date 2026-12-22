@@ -144,6 +144,10 @@ pub enum Op {
         /// The process to signal; `None` is the worker itself.
         pid: Option<i32>,
     },
+    /// Test operation: answer `{"pid": n, "pgid": n}`, the pid and the process group of the worker.
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.pgid")]
+    TestPgid,
 }
 
 /// The header frame of a request.

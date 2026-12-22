@@ -328,6 +328,22 @@ async fn the_background_timeout_kills_the_worker() {
     assert_eq!(convert.live_children(), 0);
 }
 
+// Fix round 1 of Task 11a: the service starts each worker in a process group of its own, so a signal to the group of
+// the worker never reaches the server. The kill at the wall time still ends and reaps such a worker.
+#[tokio::test]
+async fn the_worker_has_its_own_process_group() {
+    let convert = service();
+    let report = convert.run_test_op(Op::TestPgid).await.expect("the worker answers");
+    let report: serde_json::Value = serde_json::from_slice(&report.bytes).expect("the report is JSON");
+    let test_group = nix::unistd::getpgrp().as_raw();
+    assert!(report["pid"].is_i64(), "{report}");
+    assert_eq!(report["pgid"], report["pid"], "the worker leads its own group: {report}");
+    assert_ne!(report["pgid"], serde_json::json!(test_group), "the group of the test: {report}");
+    let hang = guarded(convert.run_test_op_background(&BackgroundGate::new(), Op::TestHang, Duration::ZERO)).await;
+    assert!(matches!(hang, Err(Cause::Timeout)), "result: {hang:?}");
+    assert_eq!(convert.live_children(), 0);
+}
+
 // The private directory of the worker: mode 0700, the current directory too, and gone after the call.
 #[cfg(unix)]
 #[tokio::test]

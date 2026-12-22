@@ -614,6 +614,7 @@ mod test_ops {
             Op::TestRead { path } => read(&path),
             Op::TestCrash => std::process::abort(),
             Op::TestKill { pid } => kill(pid),
+            Op::TestPgid => pgid(),
             _ => Err(failed("not a test operation")),
         }
     }
@@ -807,6 +808,19 @@ mod test_ops {
     #[cfg(not(unix))]
     fn kill(_pid: Option<i32>) -> Result<Vec<u8>, WorkerError> {
         Err(failed("no signals on this system"))
+    }
+
+    /// The pid and the process group of this process.
+    #[cfg(unix)]
+    fn pgid() -> Result<Vec<u8>, WorkerError> {
+        use nix::unistd::{getpgrp, getpid};
+        let report = serde_json::json!({ "pid": getpid().as_raw(), "pgid": getpgrp().as_raw() });
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn pgid() -> Result<Vec<u8>, WorkerError> {
+        Err(failed("no process groups on this system"))
     }
 }
 

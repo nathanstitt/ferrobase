@@ -92,10 +92,52 @@ pub const DENIED_SYSCALLS: &[&str] = &[
 /// 22 (a)). A signal to the worker itself passes: `abort()` sends `SIGABRT` with `tgkill` on its own pid.
 pub const DENIED_FOR_OTHER_PIDS: &[&str] = &["kill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo"];
 
+/// One test of one argument of a call, in a rule of [`DENIED_WITH_ARGUMENTS`]. Each test compares the low 32 bits of
+/// the argument (an `int` or a `pid_t`), as the kernel reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgTest {
+    /// The argument at this index is the value.
+    Is(u8, u32),
+    /// The argument at this index is not the value.
+    IsNot(u8, u32),
+    /// The argument at this index is a pid that is neither 0 (the calling process) nor the worker's own pid.
+    OtherProcess(u8),
+}
+
+/// `F_SETOWN`: the owner of a descriptor gets `SIGIO`/`SIGURG` (x86-64 and aarch64 value).
+pub const F_SETOWN: u32 = 8;
+/// `F_SETSIG`: the signal that the owner of a descriptor gets.
+pub const F_SETSIG: u32 = 10;
+/// `F_SETOWN_EX`: the owner of a descriptor, also a thread or a process group.
+pub const F_SETOWN_EX: u32 = 15;
+/// `PRIO_PROCESS`: the `which` of `setpriority` that names one process.
+pub const PRIO_PROCESS: u32 = 0;
+/// `IOPRIO_WHO_PROCESS`: the `which` of `ioprio_set` that names one process.
+pub const IOPRIO_WHO_PROCESS: u32 = 1;
+
+/// The calls that the filter refuses with `EPERM` when one of their rules matches (the fix round 1 ruling of Task 11a,
+/// an extension of ruling 22: no signal to and no change of another process). A rule matches when each of its tests
+/// holds; a call is refused when one of its rules matches. Each other form of the call passes.
+///
+/// - `fcntl` with the commands that make the kernel send a signal to an owner: `F_SETOWN`, `F_SETSIG`, `F_SETOWN_EX`.
+/// - The limits, the priority and the CPU set of another process: the target 0 (the caller) and the own pid pass.
+/// - `setpriority` and `ioprio_set` with a `which` that is not one process (a group or a user) are refused always.
+pub const DENIED_WITH_ARGUMENTS: &[(&str, &[&[ArgTest]])] = &[
+    ("fcntl", &[&[ArgTest::Is(1, F_SETOWN)], &[ArgTest::Is(1, F_SETSIG)], &[ArgTest::Is(1, F_SETOWN_EX)]]),
+    ("prlimit64", &[&[ArgTest::OtherProcess(0)]]),
+    ("sched_setaffinity", &[&[ArgTest::OtherProcess(0)]]),
+    ("sched_setscheduler", &[&[ArgTest::OtherProcess(0)]]),
+    ("sched_setparam", &[&[ArgTest::OtherProcess(0)]]),
+    ("sched_setattr", &[&[ArgTest::OtherProcess(0)]]),
+    ("setpriority", &[&[ArgTest::IsNot(0, PRIO_PROCESS)], &[ArgTest::OtherProcess(1)]]),
+    ("ioprio_set", &[&[ArgTest::IsNot(0, IOPRIO_WHO_PROCESS)], &[ArgTest::OtherProcess(1)]]),
+];
+
 /// Why the filter was not installed.
 #[derive(Debug, Error)]
 pub enum SandboxError {
-    /// A name of `DENIED_SYSCALLS` or `DENIED_FOR_OTHER_PIDS` has no number on this architecture.
+    /// A name of `DENIED_SYSCALLS`, `DENIED_FOR_OTHER_PIDS` or `DENIED_WITH_ARGUMENTS` has no number on this
+    /// architecture.
     #[error("the system call {0:?} has no number on this architecture")]
     UnknownSyscall(&'static str),
     /// The filter does not exist for this architecture, or the kernel refused it.
@@ -129,7 +171,7 @@ pub fn deny_network() -> Result<(), SandboxError> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{DENIED_FOR_OTHER_PIDS, DENIED_SYSCALLS, SandboxError};
+    use super::{ArgTest, DENIED_FOR_OTHER_PIDS, DENIED_SYSCALLS, DENIED_WITH_ARGUMENTS, SandboxError};
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
     };
@@ -210,6 +252,14 @@ mod linux {
             "open_by_handle_at" => libc::SYS_open_by_handle_at,
             "fanotify_init" => libc::SYS_fanotify_init,
             "vhangup" => libc::SYS_vhangup,
+            "fcntl" => libc::SYS_fcntl,
+            "prlimit64" => libc::SYS_prlimit64,
+            "sched_setaffinity" => libc::SYS_sched_setaffinity,
+            "sched_setscheduler" => libc::SYS_sched_setscheduler,
+            "sched_setparam" => libc::SYS_sched_setparam,
+            "sched_setattr" => libc::SYS_sched_setattr,
+            "setpriority" => libc::SYS_setpriority,
+            "ioprio_set" => libc::SYS_ioprio_set,
             #[cfg(target_arch = "x86_64")]
             "iopl" => libc::SYS_iopl,
             #[cfg(target_arch = "x86_64")]
@@ -218,19 +268,36 @@ mod linux {
         })
     }
 
-    /// The rules of the two lists, with `own_pid` as the pid that the signal rules let pass.
+    /// The rules of the three lists, with `own_pid` as the pid that the rules of a process let pass.
     pub(super) fn rules(own_pid: u32) -> Result<BTreeMap<i64, Vec<SeccompRule>>, SandboxError> {
-        rules_of(DENIED_SYSCALLS, DENIED_FOR_OTHER_PIDS, own_pid)
+        rules_of(DENIED_SYSCALLS, DENIED_FOR_OTHER_PIDS, DENIED_WITH_ARGUMENTS, own_pid)
+    }
+
+    /// One condition on the low 32 bits of the argument `index` (`Dword`): each argument that a rule reads is an `int`
+    /// or a `pid_t`, and the kernel reads only those bits.
+    fn condition(index: u8, operator: SeccompCmpOp, value: u32) -> Result<SeccompCondition, SandboxError> {
+        SeccompCondition::new(index, SeccompCmpArgLen::Dword, operator, u64::from(value)).map_err(|error| filter_error(&error))
+    }
+
+    /// The conditions of one test. `OtherProcess` is two conditions (not 0 and not `own_pid`), which hold together.
+    fn conditions(test: ArgTest, own_pid: u32) -> Result<Vec<SeccompCondition>, SandboxError> {
+        Ok(match test {
+            ArgTest::Is(index, value) => vec![condition(index, SeccompCmpOp::Eq, value)?],
+            ArgTest::IsNot(index, value) => vec![condition(index, SeccompCmpOp::Ne, value)?],
+            ArgTest::OtherProcess(index) => {
+                vec![condition(index, SeccompCmpOp::Ne, 0)?, condition(index, SeccompCmpOp::Ne, own_pid)?]
+            }
+        })
     }
 
     /// One rule with no condition for each name of `always`: the call is refused whatever its arguments are. One rule
     /// with one condition for each name of `other_pids`: the call is refused when its first argument is not `own_pid`.
-    /// The argument is a `pid_t` (an `int`), and the kernel reads only its low 32 bits, so the condition compares those
-    /// (`Dword`). A name with no number, or a name on the lists two times, is an error: the worker stops (exit 3) and
-    /// never runs with a filter that has a hole.
+    /// The rules of `with_arguments` as their tests say. A name with no number, a name on the lists two times, or a
+    /// rule with no test, is an error: the worker stops (exit 3) and never runs with a filter that has a hole.
     pub(super) fn rules_of(
         always: &[&'static str],
         other_pids: &[&'static str],
+        with_arguments: &[(&'static str, &[&[ArgTest]])],
         own_pid: u32,
     ) -> Result<BTreeMap<i64, Vec<SeccompRule>>, SandboxError> {
         let twice = |name: &str| SandboxError::Filter(format!("the system call {name:?} is on the lists two times"));
@@ -243,10 +310,27 @@ mod linux {
         }
         for &name in other_pids {
             let number = syscall_number(name).ok_or(SandboxError::UnknownSyscall(name))?;
-            let not_own = SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, u64::from(own_pid))
-                .map_err(|error| filter_error(&error))?;
+            let not_own = condition(0, SeccompCmpOp::Ne, own_pid)?;
             let rule = SeccompRule::new(vec![not_own]).map_err(|error| filter_error(&error))?;
             if rules.insert(number, vec![rule]).is_some() {
+                return Err(twice(name));
+            }
+        }
+        for &(name, alternatives) in with_arguments {
+            let number = syscall_number(name).ok_or(SandboxError::UnknownSyscall(name))?;
+            let mut call_rules = Vec::new();
+            for tests in alternatives {
+                let mut all = Vec::new();
+                for &test in *tests {
+                    all.extend(conditions(test, own_pid)?);
+                }
+                // `SeccompRule::new` refuses a rule with no condition, so a rule with no test cannot refuse nothing.
+                call_rules.push(SeccompRule::new(all).map_err(|error| filter_error(&error))?);
+            }
+            if call_rules.is_empty() {
+                return Err(SandboxError::Filter(format!("the system call {name:?} has no rule")));
+            }
+            if rules.insert(number, call_rules).is_some() {
                 return Err(twice(name));
             }
         }
@@ -310,6 +394,7 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::sandbox::{F_SETOWN, IOPRIO_WHO_PROCESS, PRIO_PROCESS};
 
         /// The pid that the tests give the program as the worker's own pid.
         const OWN_PID: u32 = 4242;
@@ -364,46 +449,77 @@ mod linux {
                 assert_eq!(rules.get(&number).map(Vec::len), Some(1), "{name} has no rule with a condition");
                 assert!(!DENIED_SYSCALLS.contains(name), "{name} is in both lists");
             }
-            let names: std::collections::BTreeSet<&str> = DENIED_SYSCALLS.iter().chain(DENIED_FOR_OTHER_PIDS).copied().collect();
-            assert_eq!(names.len(), DENIED_SYSCALLS.len() + DENIED_FOR_OTHER_PIDS.len(), "a name is on a list two times");
+            assert!(!DENIED_WITH_ARGUMENTS.is_empty());
+            for (name, alternatives) in DENIED_WITH_ARGUMENTS {
+                let number = syscall_number(name).unwrap_or_else(|| panic!("{name} has no number"));
+                assert!(!alternatives.is_empty(), "{name} has no rule");
+                assert_eq!(rules.get(&number).map(Vec::len), Some(alternatives.len()), "{name} does not have its rules");
+            }
+            let names: std::collections::BTreeSet<&str> = DENIED_SYSCALLS
+                .iter()
+                .chain(DENIED_FOR_OTHER_PIDS)
+                .copied()
+                .chain(DENIED_WITH_ARGUMENTS.iter().map(|(name, _)| *name))
+                .collect();
+            let listed = DENIED_SYSCALLS.len() + DENIED_FOR_OTHER_PIDS.len() + DENIED_WITH_ARGUMENTS.len();
+            assert_eq!(names.len(), listed, "a name is on a list two times");
             assert_eq!(rules.len(), names.len(), "each name has its own number");
             // The x86-64 port-access calls are on the list there.
             if cfg!(target_arch = "x86_64") {
                 assert!(DENIED_SYSCALLS.contains(&"iopl") && DENIED_SYSCALLS.contains(&"ioperm"));
             }
+            // The numbers of the table are the ones of the kernel headers that `libc` has.
+            assert_eq!(i32::try_from(F_SETOWN), Ok(libc::F_SETOWN));
+            assert_eq!((PRIO_PROCESS, libc::PRIO_PROCESS), (0, 0), "PRIO_PROCESS is 0 in the kernel headers");
             // The refusal: a name with no number stops the build of the filter, in each list.
-            let unknown = rules_of(&["socket", "no_such_call"], &[], OWN_PID);
+            let unknown = rules_of(&["socket", "no_such_call"], &[], &[], OWN_PID);
             assert!(matches!(unknown, Err(SandboxError::UnknownSyscall("no_such_call"))), "{unknown:?}");
-            let unknown = rules_of(&[], &["kill", "no_such_call"], OWN_PID);
+            let unknown = rules_of(&[], &["kill", "no_such_call"], &[], OWN_PID);
             assert!(matches!(unknown, Err(SandboxError::UnknownSyscall("no_such_call"))), "{unknown:?}");
-            // A name in both lists would let the rule with a condition replace the one with none: refused too.
-            assert!(matches!(rules_of(&["kill"], &["kill"], OWN_PID), Err(SandboxError::Filter(_))));
+            let unknown = rules_of(&[], &[], &[("no_such_call", &[&[ArgTest::Is(1, 8)]])], OWN_PID);
+            assert!(matches!(unknown, Err(SandboxError::UnknownSyscall("no_such_call"))), "{unknown:?}");
+            // A name in two lists would let one rule replace another: refused too. So is a call with no rule, or a rule
+            // with no test (it would refuse each form of the call, or none).
+            assert!(matches!(rules_of(&["kill"], &["kill"], &[], OWN_PID), Err(SandboxError::Filter(_))));
+            assert!(matches!(rules_of(&["fcntl"], &[], &[("fcntl", &[&[ArgTest::Is(1, 8)]])], OWN_PID), Err(SandboxError::Filter(_))));
+            assert!(rules_of(&[], &[], &[("fcntl", &[])], OWN_PID).is_err());
+            assert!(rules_of(&[], &[], &[("fcntl", &[&[]])], OWN_PID).is_err());
             // The twin: the same names with numbers build.
-            assert!(rules_of(&["socket"], &["kill"], OWN_PID).is_ok_and(|rules| rules.len() == 2));
+            let built = rules_of(&["socket"], &["kill"], &[("fcntl", &[&[ArgTest::Is(1, 8)]])], OWN_PID);
+            assert!(built.is_ok_and(|rules| rules.len() == 3));
         }
 
-        /// The value that the filter returns for one call with the first argument `arg0`, found by running the program
-        /// as the kernel does. The program of this crate has only these instructions (rules with no condition, and
-        /// conditions on the low 32 bits of the first argument).
+        /// The value that the filter returns for one call with the first argument `arg0` (the others 0).
         fn verdict(program: &[seccompiler::sock_filter], nr: u32, arch: u32, arg0: u64) -> u32 {
+            verdict_of(program, nr, arch, [arg0, 0])
+        }
+
+        /// The value that the filter returns for one call with the first two arguments `args`, found by running the
+        /// program as the kernel does. The program of this crate has only these instructions (rules with no condition,
+        /// and conditions on the first two arguments).
+        fn verdict_of(program: &[seccompiler::sock_filter], nr: u32, arch: u32, args: [u64; 2]) -> u32 {
             const BPF_JEQ_K: u16 = 0x15;
             const BPF_JGT_K: u16 = 0x25;
             const BPF_JA: u16 = 0x05;
-            let low = u32::try_from(arg0 & 0xFFFF_FFFF).expect("the low half fits");
-            let high = u32::try_from(arg0 >> 32).expect("the high half fits");
+            let half = |arg: u64, high: bool| {
+                let value = if high { arg >> 32 } else { arg & 0xFFFF_FFFF };
+                u32::try_from(value).expect("a half fits")
+            };
             let (mut accumulator, mut counter) = (0u32, 0usize);
             loop {
                 let step = &program[counter];
                 counter += 1;
                 match step.code {
-                    // `seccomp_data`: the number is at 0, the arch at 4, `args[0]` at 16 (low half) and 20 (high half);
-                    // no rule reads another field.
+                    // `seccomp_data`: the number is at 0, the arch at 4, `args[0]` at 16 and 20 (low and high half),
+                    // `args[1]` at 24 and 28; no rule reads another field.
                     BPF_LD_W_ABS => {
                         accumulator = match step.k {
                             0 => nr,
                             4 => arch,
-                            16 => low,
-                            20 => high,
+                            16 => half(args[0], false),
+                            20 => half(args[0], true),
+                            24 => half(args[1], false),
+                            28 => half(args[1], true),
                             other => panic!("the program reads the field at offset {other}, which the test does not know"),
                         };
                     }
@@ -497,6 +613,51 @@ mod linux {
                 libc::SYS_clone3,
             ] {
                 assert_eq!(verdict(&program, number(nr), arch, 7), libc::SECCOMP_RET_ALLOW, "number {nr}");
+            }
+        }
+
+        // CV2, fix round 1: `fcntl` refuses the commands that make the kernel send a signal and passes the others; the
+        // limits, the priority and the CPU set of another process are refused, of the caller (0) and the own pid not.
+        #[test]
+        fn the_program_refuses_the_changes_of_another_process() {
+            let program = program(OWN_PID).expect("the program is built");
+            let arch = this_arch();
+            let own = u64::from(OWN_PID);
+            let allow = libc::SECCOMP_RET_ALLOW;
+            let fcntl = number(libc::SYS_fcntl);
+            for command in [libc::F_SETOWN, 10, 15] {
+                let command = u64::try_from(command).expect("a command is positive");
+                assert_eq!(verdict_of(&program, fcntl, arch, [3, command]), REFUSED, "fcntl {command}");
+            }
+            // The twin: the commands that a conversion uses pass.
+            for command in [libc::F_GETFL, libc::F_SETFL, libc::F_GETFD, libc::F_SETFD, libc::F_DUPFD_CLOEXEC, libc::F_GETOWN] {
+                let command = u64::try_from(command).expect("a command is positive");
+                assert_eq!(verdict_of(&program, fcntl, arch, [3, command]), allow, "fcntl {command}");
+            }
+            for nr in [
+                libc::SYS_prlimit64,
+                libc::SYS_sched_setaffinity,
+                libc::SYS_sched_setscheduler,
+                libc::SYS_sched_setparam,
+                libc::SYS_sched_setattr,
+            ] {
+                assert_eq!(verdict_of(&program, number(nr), arch, [0, 7]), allow, "number {nr} of the caller");
+                assert_eq!(verdict_of(&program, number(nr), arch, [own, 7]), allow, "number {nr} of the own pid");
+                for other in [1, own + 1, u64::from(u32::MAX)] {
+                    assert_eq!(verdict_of(&program, number(nr), arch, [other, 0]), REFUSED, "number {nr} of {other}");
+                }
+            }
+            let processes = [(libc::SYS_setpriority, u64::from(PRIO_PROCESS)), (libc::SYS_ioprio_set, u64::from(IOPRIO_WHO_PROCESS))];
+            for (nr, process) in processes {
+                assert_eq!(verdict_of(&program, number(nr), arch, [process, 0]), allow, "number {nr} of the caller");
+                assert_eq!(verdict_of(&program, number(nr), arch, [process, own]), allow, "number {nr} of the own pid");
+                assert_eq!(verdict_of(&program, number(nr), arch, [process, own + 1]), REFUSED, "number {nr} of another pid");
+                // A group or a user is refused, also with the target 0 or the own pid.
+                for which in [process + 1, process + 2] {
+                    for who in [0, own] {
+                        assert_eq!(verdict_of(&program, number(nr), arch, [which, who]), REFUSED, "number {nr} which {which}");
+                    }
+                }
             }
         }
 
