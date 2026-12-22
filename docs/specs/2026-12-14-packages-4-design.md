@@ -1,7 +1,7 @@
 # Package system and seed data (sub-project 4): design
 
 Date: 2026-12-14
-Status: Approved by the owner 2026-12-14 (all section 'For the owner' recommendations accepted). Package crates: ferrobase-pkg-mail and ferrobase-pkg-dav (package names mail, dav); the outbound mailer keeps the crate ferrobase-mail.
+Status: Approved by the owner 2026-12-14 (all section 'For the owner' recommendations accepted). Package crates: ferrobase-pkg-mailproto and ferrobase-pkg-dav (package names mailproto, dav; owner decision 2026-12-21, section 23, item 3); the outbound mailer keeps the crate ferrobase-mail.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 7 ("Package system"), section 6 ("Runtime pool", "Extension points"), section 8 ("OTA"), section 10 ("Binary upgrade") and the row 4 of section 12. Builds on part 1a (`docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`: the schema file, the migration runner, the ledger `_migrations`), part 1b (rules and `exists`), part 1c (the master key, the control socket, API tokens), part 1e (`docs/specs/2026-12-12-services-1e-design.md`: the configuration registry, `_secrets`, backups), part 3a and 3b (`docs/specs/2026-12-06-js-runtime-3-design.md`: the server bundle, the pool, the swap, KV, cron, routes, the data step of a migration), part 3c (`docs/specs/2026-12-14-js-3c-registries-listeners-design.md`: the catalogue, registries, listeners) and parts 5a to 5e (the web build, native bundles, OTA, dev mode).
 
 The owner asked for the design to be decided with no questions. Each decision is a ruling in section 22, with its reason and its cost if it is wrong. Section 23 lists the decisions that the owner should confirm, with a recommendation for each. The mark **[hard]** shows a decision that is hard to reverse: a stored format, a file layout that apps write, a public name, or a semantics of versions and dependencies.
@@ -424,21 +424,21 @@ pub trait RustPackage: Send + Sync + 'static {
 
 - The routes of a Rust package are under `/api/<name>/`, as for a JS package.
 - A Rust package can also declare top-level paths, such as `/.well-known/caldav`, `/.well-known/carddav` and `/dav/`. The binary refuses a start where two packages declare overlapping paths or a path overlaps a core path (`path_conflict`). A JS package cannot declare a top-level path.
-- A Rust package declares listener names (`mail.imap`, `mail.smtp`). The operator binds them with the key `listeners.bind` of part 3c (`mail.imap`, or `mail.imap=127.0.0.1:1143/plain`). The core binds the socket and gives it to the package at `start`, so the socket passing of the zero-downtime restart covers it. A JS listener of part 3c has the name `<package>.<name>` and the same bind key.
+- A Rust package declares listener names (`mailproto.imaps`, `mailproto.smtp`). The operator binds them with the key `listeners.bind` of part 3c (`mailproto.imaps`, or `mailproto.imaps=127.0.0.1:1143/plain`). The core binds the socket and gives it to the package at `start`, so the socket passing of the zero-downtime restart covers it. A JS listener of part 3c has the name `<package>.<name>` and the same bind key.
 
 ### 12.7 Replacing a Rust package
 
 - An operator can turn a Rust package off: with its cargo feature, or by not installing it. Then an app can install a JS package that does the same work under another name.
-- A JS package cannot take the name of a Rust package of the binary (section 6.1). So a dependant that names `mail` gets the Rust package, never a stranger.
+- A JS package cannot take the name of a Rust package of the binary (section 6.1). So a dependant that names `mailproto` gets the Rust package, never a stranger.
 - A virtual name that more than one package can supply is not in sub-project 4 (section 23, item 6).
 
 ### 12.8 The first Rust packages
 
 These are the owner's decisions of 2026-12-14, recorded as given:
 
-- **`mail`** (SMTP receive and IMAP) and **`dav`** (WebDAV, CalDAV, CardDAV) are Rust packages with a generic interface. Each can be turned off or replaced.
+- **`mailproto`** (SMTP receive and IMAP) and **`dav`** (WebDAV, CalDAV, CardDAV) are Rust packages with a generic interface. Each can be turned off or replaced.
 - Each declares registries (the app code that it calls, such as the handling of an inbound mail and the access to an address book), routes or listeners, its own tables and migrations, and hooks for app code. It has a cargo feature, on by default, and is off until configured. It owns its store schema.
-- The crate `ferrobase-mail` today holds the **outbound** mailer of part 1e-3, a core service. The owner named the inbound package `ferrobase-mail`. Section 23, item 3 has the name question.
+- The crate `ferrobase-mail` today holds the **outbound** mailer of part 1e-3, a core service. The owner named the inbound package `ferrobase-mail`. Section 23, item 3 has the name question: the crate is `ferrobase-pkg-mailproto`, package `mailproto` (owner decision 2026-12-21).
 
 ### 12.9 The test package
 
@@ -716,13 +716,13 @@ Built in 4g: no row (4g adds code; it changes no row of the table).
 
 ## 21. Sequence of a typical install
 
-A typical install of a package `crm` from npm on a running server, with `mail` (Rust) as its peer:
+A typical install of a package `crm` from npm on a running server, with `mailproto` (Rust) as its peer:
 
 1. `ferrobase package install @acme/ferrobase-crm@^1.4 --grant crm:fetch --json`
-2. The plan: crm 1.4.2 from npm, `mail` 1.2.0 (available) to install, migrations `mail/0001` to `0003` and `crm/0001` to `0004`, grants `crm:fetch` given, no native module change, no data loss.
+2. The plan: crm 1.4.2 from npm, `mailproto` 1.2.0 (available) to install, migrations `mailproto/0001` to `0003` and `crm/0001` to `0004`, grants `crm:fetch` given, no native module change, no data loss.
 3. Fetch, build, load, back up (each logged with the operation id).
-4. One transaction: mail's migrations, then crm's; the `_packages` and `_package_lock` rows. Swap.
-5. 4005 to each client. OTA release. `mail` is inactive until `pkg.mail.*` required keys are set and the server restarts.
+4. One transaction: mailproto's migrations, then crm's; the `_packages` and `_package_lock` rows. Swap.
+5. 4005 to each client. OTA release. `mailproto` is inactive until `pkg.mailproto.*` required keys are set and the server restarts.
 
 ## 22. Rulings
 
@@ -733,7 +733,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 3. Ruling: a Rust package gives a `PackageDecl` constant that becomes the same compiled manifest — one validator and one stored form for both kinds — a field that only one kind has needs care in the validator.
 4. Ruling: an unknown manifest field is an error — a typo must not turn a feature off in silence — an older binary refuses a manifest with a newer field; the `ferrobase` range covers this.
 5. Ruling: the package name is `^[a-z][a-z0-9]{0,31}$` with a reserved list made from the core's tables and routes, checked by a test **[hard]** — the name is in table names, routes, keys and env names; no `_` keeps the table prefix clear — a package with a `-` or a long name must take another name.
-6. Ruling: the identity is the manifest `name`, not the npm name; JS and Rust packages share one namespace, and a JS package cannot take the name of any Rust package of the binary **[hard]** — one name in each place; a dependant that names `mail` always gets the Rust package — a JS package can lose a name to a later Rust package of a later binary.
+6. Ruling: the identity is the manifest `name`, not the npm name; JS and Rust packages share one namespace, and a JS package cannot take the name of any Rust package of the binary **[hard]** — one name in each place; a dependant that names `mailproto` always gets the Rust package — a JS package can lose a name to a later Rust package of a later binary.
 7. Ruling: `_packages` is the record of the installed set, a core table that server code cannot read **[hard]** — the master spec needs a record of each package for uninstall and for the start check — a stored format.
 8. Ruling: the owner of a SQLite object comes from its name (`<package>_`, `_<package>_`); no list of objects is stored — the name rule already holds since 1a; an uninstall works with the files gone — a package cannot own an object of another name.
 9. Ruling: relations and `exists` may cross to required peers only; optional peers only in server code — the table must exist on each instance of the dependant — an optional integration that needs a foreign key must make the peer required.
@@ -742,14 +742,14 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 12. Ruling: `_migrations` stores the down text and the down data step of each applied file **[hard]** — a deploy of an older app or an older binary can then go down; the master spec's downgrade needs the files of the newer version — a larger ledger; a stored format.
 13. Ruling: one list, `peerVersions`, with `optionalPeers`; no second list of dependencies with no version **[hard]** — each dependency changes order and access, so it must have a version — a soft hint with no version is not possible.
 14. Ruling: versions are SemVer 2.0 with no build metadata; ranges have npm's syntax and npm's pre-release rule, through `nodejs-semver` **[hard]** — packages come from npm, and developers know that syntax — the rules of a range are a public semantics.
-15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from a package named `mail` — operators write these names in files and env.
+15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from the keys of a package (`pkg.mailproto.*`) — operators write these names in files and env.
 16. Ruling: one Rolldown build of server code for the set, one module for each package, shared chunks for npm modules, and `ferrobase:server/<package>` by a resolve hook — the package of each call comes from the module, never from JS text; shared npm code is loaded once — a bug in the resolve hook would give a call the wrong package; tests cover each primitive.
 17. Ruling: a package file cannot import a file of another package, on the server and on the client — packages meet through collections, registries and RPC; an import would make a peer a build dependency — a shared helper must go in an npm module.
 18. Ruling: hooks of one kind on one collection run in package order: owner first, then dependency order, then name order — deterministic and predictable — a dependant cannot run before the owner.
 19. Ruling: only Rust declares registries in sub-project 4; a Rust package's registry names start with `<package>.` — 3c ruling 3; a typo is a load error — JS packages cannot make extension points for each other yet.
 20. Ruling: `One` stays "one entry for each package" — 3c defined it so — a consumer that needs one in all needs a new cardinality.
 21. Ruling: the binary has one file that lists the Rust packages, each behind the cargo feature `pkg-<name>`, on by default; the core crates name no package — the master rule "the core never names a package"; the binary is the composition root — a new Rust package needs one line there.
-22. Ruling: a Rust package is installed only when it is named (base set, a peer, or an operator), and is active only when its required keys are set **[hard]** — an instance that does not use mail has no mail tables and no open port — an app must name `mail` to get it.
+22. Ruling: a Rust package is installed only when it is named (base set, a peer, or an operator), and is active only when its required keys are set **[hard]** — an instance that does not use mail has no mail tables and no open port — an app must name `mailproto` to get it.
 23. Ruling: a Rust package keeps a checked-in compiled schema JSON and embedded SQL migrations; a test proves that the JSON equals its `schema.ts`; the `schema.ts` is published for types — the binary does not run QuickJS for its own packages; clients get the same types — a developer must update the JSON with the schema (the test fails when not).
 24. Ruling: private tables `_<package>_*` only for Rust packages, closed to JS — a protocol needs state that no client and no app code must see (sync tokens, raw blobs) — a JS package with the same need uses a collection with a deny-all read rule.
 25. Ruling: the new pool is fully loaded before the migration; the migrations and the swap run under one hold of the writer; the swap does no I/O — the swap then cannot fail halfway, so no restore of a backup on a live server is needed (1e-6 has no live restore) — memory for two pools during an operation; writes wait while the migrations run.
@@ -772,7 +772,7 @@ Each item is decided as the ruling says. The owner can veto. **[hard]** marks th
 
 1. **[hard]** The manifest format and its field names (rulings 2, 4, 13): `peerVersions` with `optionalPeers` as the one dependency list, and the key `ferrobase` required for each JS package. Recommendation: accept. It keeps the master spec's name and npm's meaning.
 2. **[hard]** The name rule and the namespaces (rulings 5, 6, 15): 32 characters, no `_`, the reserved list; `pkg.<package>.<key>` for settings and secrets, and the release of `app.*`. Recommendation: accept.
-3. The crate name of the inbound mail package. The crate `ferrobase-mail` already holds the outbound mailer of 1e-3, a core service (the config section `mail`, the `mail` primitive of server code). Decided by the owner 2026-12-14: the new crate is `ferrobase-pkg-mail` (package name `mail`) and the DAV crate is `ferrobase-pkg-dav` (package name `dav`). The outbound mailer keeps the crate `ferrobase-mail`; it is not renamed.
+3. The crate name of the inbound mail package. The crate `ferrobase-mail` already holds the outbound mailer of 1e-3, a core service (the config section `mail`, the `mail` primitive of server code). Decided by the owner 2026-12-14: the new crate is `ferrobase-pkg-mail` (package name `mail`) and the DAV crate is `ferrobase-pkg-dav` (package name `dav`). The outbound mailer keeps the crate `ferrobase-mail`; it is not renamed. Decided by the owner 2026-12-21, and this replaces the name of 2026-12-14: the package is `mailproto` and its crate is `ferrobase-pkg-mailproto` (feature `pkg-mailproto`), because an app (TinyCld) has its own JS package `mail` and a name of the binary is reserved for a package directory (plan mail-2, ruling 60).
 4. **[hard]** Rust packages are installed only when named, and active only when configured (ruling 22). The other reading of "off until configured" installs each compiled-in Rust package on each instance, with its tables, and only starts its services when configured. Recommendation: install only when named. An instance with no use for mail then has no mail tables.
 5. **[hard]** Uninstall drops the data (ruling 27). An option `--keep-data`, which keeps the tables under the record of a detached package, is an addition. Recommendation: accept the master spec now, and add `--keep-data` only when an operator asks.
 6. A virtual capability (`provides: ['mail']`) so that a JS package can replace a Rust package for its dependants. Recommendation: not now. Replacement in sub-project 4 is "turn off the Rust package and install a package of another name" (section 12.7).
@@ -882,7 +882,7 @@ Sub-part 4b (Rust packages) made these decisions. Where one differs from the tex
 
 **Install and build**
 
-- The Cargo feature of a Rust package is off by default (`default = []`). Spec 12.1 says "on by default": a product build adds `pkg-mail` and `pkg-dav` to `default` when those packages exist. The feature `test-support` turns on `pkg-fbtest`. The list of Rust packages is a function of the binary (`compiled_in()`), not a global value.
+- The Cargo feature of a Rust package is off by default (`default = []`). Spec 12.1 says "on by default": a product build adds `pkg-mailproto` and `pkg-dav` to `default` when those packages exist. The feature `test-support` turns on `pkg-fbtest`. The list of Rust packages is a function of the binary (`compiled_in()`), not a global value.
 - A required peer that is an available Rust package and is not installed is installed at start with origin `app`, with no line in `package.json`. The server writes one `info` line, `rust_package_added_as_peer`. An optional peer installs nothing. This is a decision of the owner.
 - The peer of a Rust package must be a Rust package (`manifest_peers`).
 - A decl has two fields that spec 12.2 does not name: `crate_name` (the value of `source` in `_packages`) and `listeners`. The method `seed` is not in the trait of 4b: 4d adds it with `SeedContext`.

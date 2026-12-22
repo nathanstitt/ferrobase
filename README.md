@@ -2015,6 +2015,161 @@ The specification has the full list (`docs/specs/2026-12-17-dav-package-design.m
 
 **litmus in CI.** The CI job `dav` runs the litmus suite (groups `basic`, `copymove`, `props`, `locks` and `http`) on the release binary, with `tools/dav-conformance/litmus.sh <binary>`. The script seeds a copy of the example, starts `serve` on port 0, and runs litmus on Ann's folder `drive`. It fails on each failure and on each warning, with one exception: the warning `delete_fragment` of `basic` (owner decision, 2026-12-20). litmus sends `DELETE <folder>/#ment`. hyper builds the request URI with `http::PathAndQuery::from_shared`, which cuts the request target at `#` before a handler sees it. So `dav` gets a DELETE of the folder. RFC 9112 does not allow `#` in a request target. A second warning, or any other warning, fails the job. The check of the litmus output is `tools/dav-conformance/litmus-check.sh`. The CI job runs its test, `tools/dav-conformance/litmus-check-test.sh`, before litmus. Set `LITMUS` to run another litmus program.
 
+## The mail protocols package (mailproto)
+
+The Rust package `mailproto` (crate `ferrobase-pkg-mailproto`, Cargo feature `pkg-mailproto`) is the mail store of an app: domains, mailboxes, members, addresses, messages and their state, with search. In this version it stores and serves mail that its own code delivers, and it keeps the members and addresses up to date. SMTP, submission, IMAP and outbound delivery come in later versions. Its listeners close each connection with `421` or `* BYE` "not yet served" until then. The design is in `docs/specs/2026-12-17-mail-package-design.md`.
+
+The name is `mailproto`, not `mail`, so that an app can have its own JS package `mail`. These names keep `mail`: the app-password scope `mail`, the core settings `mail.*` (see "Email"), the error and log codes `mail_*`.
+
+**Install and activate.** The default build has the feature. An app installs the package when it names `mailproto` in its base set or as a peer (see "Rust packages"). An installed `mailproto` is **inactive** until both required keys are set: `pkg.mailproto.hostname` (the DNS name of the mail server) and `pkg.mailproto.outbound` (`direct`, `relay` or `postmark`). An inactive package has its collections, and they sync. Its routes answer 503 `package_inactive`, it binds no listener and starts no task. Set the keys and restart the server:
+
+```toml
+[pkg.mailproto]
+hostname = "mail.example.org"
+outbound = "relay"
+
+[pkg.mailproto.relay]
+host = "smtp.example.org"
+```
+
+**Settings.** Each key is `pkg.mailproto.<key>` (env `FERROBASE_PKG_MAILPROTO_<KEY>`, with `_` for each `.` and before each capital: `pkg.mailproto.queue.perDomain` is `FERROBASE_PKG_MAILPROTO_QUEUE_PER_DOMAIN`). A key can have up to 3 parts joined by `.`. In a configuration file, a dotted key is a table below `[pkg.mailproto]`. A change applies at a restart.
+
+The core has the types string, int, bool and duration. A list, a number and an enum are `string` keys, and the package parses them at start:
+
+- A **list** is comma-separated, and each item is trimmed. An empty text is an empty list. An empty item (`a,,b`) is refused.
+- A **number** is a decimal text that is finite (`6`, `0.8`).
+- An **enum** is one of the values in the table.
+
+A bad value stops the start of the package with `mail_setting_invalid` and the message `<key>: <why>`. `ferrobase config check` shows these keys as `string`, so a bad value shows only at the start.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `hostname` | string | required | The DNS name of the mail server: the MX target, the EHLO name and a TLS name |
+| `outbound` | enum `direct`, `relay`, `postmark` | required | How mail leaves |
+| `inbound` | enum `smtp`, `webhook` | `smtp` | How mail comes in |
+| `maxMessageBytes` | int | `26214400` | The most bytes of one message |
+| `maxRecipients` | int | `100` | The most recipients of one SMTP transaction |
+| `maxReceivedHeaders` | int | `100` | The most `Received` headers (a loop check) |
+| `maxIndexedParts` | int | `256` | The most parts of one message in its part list |
+| `maxIndexedTextBytes` | int | `1048576` | The most bytes of `body_text` and of `attachment_text` of one message |
+| `extractInlineBytes` | int | `2097152` | The most bytes of a part whose text is extracted at receipt |
+| `defaultQuotaMb` | int | `10240` | The quota of a mailbox with no quota of its own, in MiB (0: none) |
+| `plusSeparator` | string | `+` | The separator of a sub-address (empty: off) |
+| `threadSubjectDays` | int | `60` | The days in which a reply with the same subject joins a thread |
+| `smtpIdle`, `imapIdle` | duration | `5m`, `30m` | The idle limits of a connection |
+| `imapSessionsPerUser`, `imapFetchBatch` | int | `20`, `1000` | IMAP limits |
+| `qresyncRetention` | duration | `30d` | How long expunged UIDs are kept |
+| `listen.maxConnections`, `listen.maxPerAddress` | int | `1024`, `32` | The connection caps of a listener |
+| `dns.servers` | list | the system resolvers | The DNS servers. With `outboundDane` they must pass DNSSEC records |
+| `dnsbl.zones` | list | empty | The DNSBL zones |
+| `dnsbl.action` | enum `reject`, `score` | `reject` | What a listed client gets |
+| `dnsbl.score` | number | `5` | The score of a listed client |
+| `dmarcReject` | enum `reject`, `junk` | `reject` | What a DMARC fail with `p=reject` gets |
+| `arcTrustedSealers` | list | empty | The ARC sealers that are trusted |
+| `junkScore`, `rejectScore` | number | `6`, `15` | The scores of the verdicts `junk` and `reject` |
+| `filterFailure` | enum `accept`, `tempfail` | `accept` | What a failed filter gives |
+| `clamav.address` | string | none | `tcp://host:port` or `unix:/path` |
+| `clamav.timeout`, `clamav.onError` | duration, enum `accept`, `tempfail` | `30s`, `tempfail` | |
+| `rspamd.url` | string | none | The rspamd URL |
+| `rspamd.timeout`, `rspamd.onError` | duration, enum `accept`, `tempfail` | `15s`, `accept` | |
+| `queue.concurrency`, `queue.perDomain` | int | `8`, `2` | Outbound deliveries at one time |
+| `queue.warnAfter`, `queue.lifetime` | duration | `4h`, `5d` | The delay notice and the bounce of a delivery that is not done |
+| `outboundBind4`, `outboundBind6` | string | none | The source addresses of outbound connections |
+| `outboundIps` | list | the A and AAAA of `hostname` | The outbound addresses for SPF |
+| `outboundDane` | bool | `false` | DANE for outbound TLS |
+| `relay.host`, `relay.port`, `relay.username`, `relay.spfInclude` | string, int, string, string | none | The smarthost relay |
+| `relay.security` | enum `starttls`, `tls`, `none` | `starttls` | |
+| `relay.pool`, `relay.timeoutSeconds` | int | `2`, `30` | |
+| `postmark.messageStream` | string | `outbound` | The Postmark message stream |
+| `postmark.webhookSources` | list | empty | The source addresses of the Postmark webhook |
+| `sendLimit.recipients`, `.userHour`, `.userDay`, `.deploymentDay` | int | `100`, `500`, `2000`, `0` | Send limits (0: none) |
+| `containment.enabled`, `.window`, `.minFailures` | bool, duration, int | `true`, `24h`, `5` | Sender containment |
+| `containment.share` | number (0 to 1) | `0.8` | |
+| `dkim.rotateDays` | int | `180` | The days between two DKIM keys (0: no rotation) |
+| `mtaSts.mode` | enum `none`, `testing`, `enforce` | `testing` | |
+| `notifyBatch` | duration | `2m` | The time in which new mail gives one notification |
+| `extract.timeout` | duration | `20s` | The wall time of the text extraction of one part |
+| `extract.maxInputBytes` | int | `16777216` | The most decoded bytes of a part whose text is extracted |
+
+The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecret` and `rspamd.password`. A secret comes from the env, from `.env` or from `ferrobase config secret set` (see "Rust packages"). Many of the keys are for the later versions: this version reads them and checks them.
+
+**Collections.** Each collection is `mailproto/<name>` in JS and `mailproto_<name>` in SQL. The client can sync them as other collections. Only the server writes the fields that it derives.
+
+| Collection | Holds |
+|---|---|
+| `domains`, `domain_groups` | The mail domains, and the groups that get an address on a domain |
+| `mailboxes` | `personal` (one owner) or `shared` mailboxes, with `quota_bytes`, `used_bytes` and `message_count` |
+| `members` | A user or a group (`group_id`, the core `user_groups`) with the role `owner`, `member` or `reader` |
+| `addresses` | One `local_part@domain` to one mailbox or one group. `*` is the catch-all. `source` is `manual` or `rule` |
+| `profiles` | The `email_name`, the personal mailbox and the default identity of each user who is not a guest |
+| `identities` | An address that a user may send as |
+| `folders` | The folders of a user in a mailbox: six special folders and the user's own |
+| `threads`, `thread_states` | Threads, and a summary of each thread for each user (unread, total, flagged, folders) |
+| `messages` | The index of each message (see below) |
+| `states` | The folder and the flags of a message for a user |
+| `deliveries` | The state of each outbound recipient |
+
+**Who reads and writes.** A **member** of a mailbox is a user with a `members` row of it, direct, or through a group of the user (a row of the core `group_members`). The read rule of each collection of a mailbox (`members`, `threads`, `messages`, `deliveries`) is "a member". The rule reads the core group rows with a join step (see "Rules"), so a user who leaves a group loses the rows at the commit of that delete. A **manager** is a user whose role is in `auth.managerRoles`; with the empty default, no user is a manager.
+
+- A `reader` member reads the mailbox and changes only its own `states` rows. It cannot change mailbox data.
+- An `owner` of a mailbox, or a manager, writes its `members` rows. An owner of a shared mailbox writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
+- **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id.
+- A user reads and changes its own `states`, `folders`, `identities` and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
+- The `rule` addresses are the reconciler's: no client writes or deletes one.
+
+**The store.** The package stores each message one time, as its raw bytes in the files store (see "Files"). Copies of one message in many mailboxes share the blob. The `messages` row of a copy is its index: the headers for a list, the thread, a snippet of 200 characters, the part list, the verdict and `delivered_to`.
+
+- The part list has one entry for each leaf part and each `message/rfc822` part (at most `maxIndexedParts`): the IMAP part id, the type, the charset, the encoding, the disposition, the name, the `cid`, the size, and the byte range of its header and body in the blob.
+- `delivered_to` is the address that took the copy, with no plus tag: mail to `ann+news@` has the `delivered_to` of `ann@`. The tag is in the raw bytes. A copy that a group or `postmaster@` with no row fanned out to has no `delivered_to`.
+- `reference_ids` holds the last 20 ids of the `References` header (`references` is an SQLite keyword).
+- `used_bytes` of a mailbox is the sum of the `size` of its messages. A copy counts in each mailbox that holds it. The counter changes in the transaction of each insert and delete. `POST /api/mailproto/reconcile` (a manager) computes the counters again.
+- A message that does not parse is stored with what could be read. Nothing is dropped because it does not parse.
+
+**Reads.** Each route needs a bearer (the session or an API token with the scope `read`). A row that the caller cannot read gives 404, the same as a row that does not exist.
+
+| Route | Answer |
+|---|---|
+| `GET /api/mailproto/messages/<id>/parts/<part id>` | The decoded part. Only `text/plain` is inline; each other part, HTML and SVG too, is an attachment |
+| `GET /api/mailproto/messages/<id>/raw` | The raw message, as an attachment |
+| `GET /api/mailproto/messages/<id>/html` | The sanitized HTML body. 404 `mail_no_html` when the message has none |
+| `POST /api/mailproto/reconcile` | Runs the reconciler (a manager, with the scopes `read` and `write`) |
+
+- A message with the verdict `virus` gives 403 `mail_part_blocked` on each of the three reads.
+- Each answer has `X-Content-Type-Options: nosniff` and a sandbox `Content-Security-Policy`.
+- **HTML.** The first read sanitizes the HTML body with `ammonia` and keeps the result as a file. Scripts, forms, frames, event attributes and unsafe URLs go. A `style` attribute with a URL goes. A remote image (`http`, `https`) keeps its URL in `data-src`, not in `src`, so the page loads nothing: the app decides about remote images. A `cid:` image becomes `/api/mailproto/messages/<id>/parts/<part id>` of the same message.
+- **Images in the app.** An `<img>` sends no bearer, so the `cid` link of an image does not load by itself. The app gets each part with its bearer and puts it in the page, as it does for a `data-src` image that the user allows. When the app shows the HTML in `srcdoc` or `innerHTML`, it sets its own CSP.
+
+**Large rows: use windows.** `body_text` and `attachment_text` are fields of `messages` (up to `maxIndexedTextBytes` each), and sync sends each field. So a subscription to `messages` can send up to 2 MiB for each row. List `threads` (or `thread_states`) for a mailbox view. Subscribe to `messages` with a window (`orderBy` and `limit`, see "Ordered and limited queries") or by keys, never to a whole mailbox.
+
+**Search.** `messages` has a search index (see "Search") on `subject`, `from_address`, `from_name`, `to_text`, `body_text` and `attachment_text`, with the analyzer `words` and the prefix index. A search finds words, not parts of words; with `prefix: true` the last word can be the start of a word. The read rule applies: a user finds only the messages of a mailbox where the user is a member.
+
+**Attachment text.** The text of the main body is made at receipt. The text of each other part (`attachment_text`) is made by a job of the package after the commit, oldest first. A row whose `attachment_text` is null waits for the job; `''` means "done, no text".
+
+- Text parts and `message/rfc822` parts are read in the server process.
+- PDF, DOCX, XLSX, XLS, PPTX, EPUB, RTF, HTML, Markdown, CSV, TSV, ODT, ODS and ODP go to the convert worker (see "Convert") in its **background pool**: `convert.backgroundWorkers` (default 1) workers, and one background call at a time for each org. A full pool makes the job leave the row null and try again when a place is free. No text is lost.
+- The worker has the limits of "Convert" (`convert.memoryMb`, `convert.cpuMs`, the read limit and the seccomp filter on Linux), and the wall time `extract.timeout`. A part above `extract.maxInputBytes` is not sent. The text is cut at `maxIndexedTextBytes`. A failure gives no text for that part and one `debug` line `mail_extract_failed` with the type and the reason kind (`timeout`, `output`, `crash`, `refused`). It never fails a delivery.
+- On macOS (development only) the worker has no memory limit, no read limit and no seccomp filter. Deploy on Linux.
+- An app can add an extractor with the registry `mailproto.extract` (a function, 10 s). Its input is `{ type, name, size, bytes }` (`bytes` is base64 of the decoded part). A result `{ text }` wins over the built-in extractor; `undefined` passes the part on.
+
+**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses.
+
+The reconciler runs at start, each hour, after a change of domains, addresses or core groups, and at `POST /api/mailproto/reconcile`. The core does not tell a package about a new user, so **a new user can wait up to one hour** for a profile and an address. Call the route after you add users to skip the wait.
+
+**Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
+
+**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, and twelve messages from a corpus with their threads and states. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
+
+**Codes.**
+
+| Code | Status | Cause |
+|---|---|---|
+| `mail_setting_invalid` | stops the start | A key with a bad value. The message names the key |
+| `mail_part_blocked` | 403 | A read of a message with the verdict `virus` |
+| `mail_no_html` | 404 | The message has no HTML body |
+| `mailproto_not_served` | 404 | A top-level path of the package (`/.well-known/mta-sts.txt`, autoconfig, Autodiscover) that a later version serves |
+| `mail_shared_no_owner` | `warn` line | A shared mailbox with no owner |
+| `mail_extract_failed` | `debug` line | No text for one part |
+
 ## Packages: client code
 
 A package can have client code: routes, a navigation entry, settings screens and help topics. The app (the shell) shows them. The shell names no package: it reads the list of the packages from the module `ferrobase:packages`.
@@ -2793,6 +2948,7 @@ const byOwner = createCollection(
 - **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
 - **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
 - A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
+- A text group field (text, enum, relation) groups by bytes, as filters and orders compare text: "Foo" and "foo" are two groups.
 - `key` is reserved: a group field or a measure cannot be named `key`.
 - An integer `sum` outside ±(2^53 − 1) is an error (`aggregate_overflow`): JavaScript cannot hold it exactly. Sums and averages of `real` fields can differ in the last bits from a sum that you compute in another order.
 

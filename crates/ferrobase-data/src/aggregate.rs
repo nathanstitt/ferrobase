@@ -1,5 +1,6 @@
 //! Aggregates of one collection (spec section 8): `count`, `sum`, `avg`, `min` and `max` over the rows
-//! that a user may read, with a filter and at most [`MAX_GROUP_FIELDS`] group fields.
+//! that a user may read, with a filter and at most [`MAX_GROUP_FIELDS`] group fields. A text group field
+//! groups by bytes (`COLLATE BINARY`): "Foo" and "foo" are two groups, also on a `NOCASE` column.
 //!
 //! [`Collection::check_aggregate`] checks a request (spec section 8.2). It does not depend on the user:
 //! a field with a read rule can never be a group field or a measure's field, so neither the refusal nor
@@ -120,7 +121,8 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateSnapshot {
     /// The groups in key order: each group field in turn, null first, text by bytes, numbers by value,
-    /// false before true. With no `group_by`, exactly one group with the key `[]`.
+    /// false before true. A text group field also groups by bytes: "Foo" and "foo" are two groups. With no
+    /// `group_by`, exactly one group with the key `[]`.
     pub groups: Vec<Group>,
     /// The sequence number of the last commit that the groups include.
     pub seq: u64,
@@ -348,8 +350,8 @@ impl CheckedAggregate<'_> {
     /// ```
     ///
     /// A text kind groups and orders with `COLLATE BINARY`: a column of another collation (`NOCASE`) would join
-    /// "a" and "A" into one group with either key, as a comparison of a filter never does. With no group field
-    /// there is no `GROUP BY`, and SQLite gives exactly one row.
+    /// "a" and "A" into one group with either key, as a comparison of a filter never does. So "Foo" and "foo" are
+    /// two groups. With no group field there is no `GROUP BY`, and SQLite gives exactly one row.
     pub(crate) fn statement(self, source: &str, condition: &str) -> String {
         let groups: Vec<String> = self.query.group_by.iter().map(|name| column(name)).collect();
         let mut select = groups;

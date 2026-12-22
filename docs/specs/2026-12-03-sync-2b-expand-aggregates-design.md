@@ -409,6 +409,7 @@ The goal: the server's value equals what a client computes over the same readabl
 - `min` and `max` of a real: a zero is sent as `0.0`, never `-0.0`. SQLite keeps the first of two equal values, so the sign would depend on the scan order (a REAL column stores no `-0.0` today, fact A-c).
 - `min` and `max`: text kinds by bytes (`COLLATE BINARY`), the order of every text comparison of 2a; numbers as numbers; a bool as 0 and 1 (`min` is false when any value is false), sent as a bool. Nulls are ignored.
 - A null group value is one group (SQL `GROUP BY` puts all nulls together); its key holds `null`.
+- A text group value (a text, enum or relation field) groups by bytes (`GROUP BY … COLLATE BINARY`), as the order and every text comparison of a filter: "Foo" and "foo" are two groups, also on a column whose collation is `NOCASE` (owner ruling, plan mail-2).
 - A value goes on the wire as the scalar of its kind (`Scalar`): int as a JSON integer, real as a JSON number, text as a string, bool as a bool.
 
 ### 8.5 Live aggregates (A4)

@@ -158,6 +158,11 @@ export const docsNav: DocSection[] = [
                 label: 'DAV',
                 description: 'Serve files of the app over WebDAV.',
             },
+            {
+                slug: 'the-mail-protocols-package-mailproto',
+                label: 'Mail protocols',
+                description: 'Store mail in mailboxes, with members, addresses and search.',
+            },
         ],
     },
     {

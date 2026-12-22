@@ -499,7 +499,7 @@ impl PackageData {
     /// The number of rows of `collection` that match `filter`, for each value of `field`, as the handle may read them: the
     /// first `limit` groups (1 to `ferrobase_data::MAX_GROUPS`, clamped) in key order (null first). Give the last key of a
     /// page as `after` to read the next groups (also after the null group). No row is decoded: the count is one statement.
-    /// A field with a read rule is refused.
+    /// A field with a read rule is refused. A text value groups by bytes: "Foo" and "foo" are two groups.
     ///
     /// # Errors
     /// `Address`, `Validation` (also a bad filter, an unknown field or a field with a read rule), `Busy` (a stopped read),

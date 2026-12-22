@@ -317,7 +317,7 @@ impl Database {
     }
 
     /// The groups of an aggregate of `collection` for `authority`: with a user, the read rule and the field read rules apply
-    /// as for an `agg` frame; with full authority, none.
+    /// as for an `agg` frame; with full authority, none. A text group field groups by bytes: "Foo" and "foo" are two groups.
     ///
     /// # Errors
     ///
@@ -335,8 +335,9 @@ impl Database {
 
     /// The number of rows of `collection` that `authority` may read and that match `filter`, for each value of `field`: the
     /// first `limit` groups (1 to [`MAX_GROUPS`](crate::aggregate::MAX_GROUPS), clamped) in key order (null first, text
-    /// by bytes), each with its count. With `after` (the last key of the page before), the groups after that key: after
-    /// the null group they start at the first value that is not null.
+    /// by bytes), each with its count. A text value groups by bytes too: "Foo" and "foo" are two groups. With `after` (the
+    /// last key of the page before), the groups after that key: after the null group they start at the first value that is
+    /// not null.
     ///
     /// The checks are those of `aggregate_records` with `field` as its one group field and one `count` of rows: with a
     /// user, the read rule is in the one statement, so a row that the rule hides is never counted; a field with a read
