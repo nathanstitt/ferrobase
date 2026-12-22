@@ -985,7 +985,7 @@ Each change is a row of a collection, so the web app and the native app get it b
 | `mailproto.filters` | Function | Many (one for each package) | 5 s for each call | The end of the filter chain (section 14.1) |
 | `mailproto.delivered` | Function | Many | 5 s | After the commit of an inbound copy (section 15.3) |
 | `mailproto.beforeSend` | Function | Many | 2 s | In the send gate, before the queue (section 16.9) |
-| `mailproto.extract` | Function | Many | 30 s, 16 MiB of input | Text extraction of a part type that no built-in extractor reads (section 10.6) |
+| `mailproto.extract` | Function | Many | 10 s (the most that the core allows), 16 MiB of input | Text extraction of a part type that no built-in extractor reads (section 10.6) |
 
 ### 23.1 `mailproto.filters`
 
@@ -993,7 +993,7 @@ Input: `{ envelope: { from, to[], clientAddress, helo, tls }, headers: { <name>:
 
 ### 23.2 `mailproto.delivered`
 
-Input: `{ message, mailbox, thread, users: [the members], verdict }`. The function runs as a registry call with full authority, so `ctx.as(user)` is the safe path for per-user writes (3c, section 6.5). The result is ignored. This is the hook for the app's rules (labels, moves, automations).
+Input: `{ message, mailbox, thread, users: [the members], verdict }`. The function runs as a registry call with full authority, so `ctx.as(user)` is the safe path for a write that a user's rules must check (3c, section 6.5). The state is shared, so a write of a state row changes it for each member of the mailbox, not for one user (section 34). The result is ignored. This is the hook for the app's rules (labels, moves, automations).
 
 ### 23.3 `mailproto.beforeSend`
 
@@ -1188,7 +1188,7 @@ A test server with an example app that installs `mailproto` and `dav`, with a se
 - **DKIM keys:** the first key, a rotation that waits for DNS, `retiring` after 7 days, signing with the active key only, sealed at rest.
 - **Send gate and containment:** each check; a fail-closed count; five hard bounces from one user disable the user and push to admins.
 - **Submission:** AUTH before TLS refused on 587; an app password with scope `dav` only refused; MAIL FROM and From checks; a `reader`; the Sent copy; the APPEND dedupe.
-- **IMAP:** each capability of section 18.1 with its RFC example; UIDs in two folders; a move gives a new UID; CONDSTORE and QRESYNC after a web flag change and a web move (the departure); UIDVALIDITY change after a restore; IDLE wake-up from a web write; FETCH ranges; APPEND over quota; EXPUNGE of the last state row deletes the message; `reader` writes refused.
+- **IMAP:** each capability of section 18.1 with its RFC example; UIDs in two folders; a move gives a new UID; CONDSTORE and QRESYNC after a web flag change and a web move (the departure); UIDVALIDITY change after a restore; IDLE wake-up from a web write; FETCH ranges; APPEND over quota; EXPUNGE by one writer deletes the message (its one shared state row) for each member; `reader` writes refused.
 - **Sign-in:** the dav-1a guards on IMAP and submission: throttle, dummy hash timing path, MFA user with the account password refused, the address as user name.
 - **Webhooks:** a missing or wrong credential (401), a replayed event id, `RawEmail` missing (422), an unknown recipient (403), a partial store (200 with the list).
 - **iTIP:** dav sends a REQUEST to an outside attendee (a queued message with `text/calendar; method=REQUEST`, status `1.1`); mail absent (`5.1`); an inbound REPLY with DMARC pass reaches dav and updates the organizer's copy; the same with DMARC fail is handed off with `sender_verified = false` and dav does not apply it.

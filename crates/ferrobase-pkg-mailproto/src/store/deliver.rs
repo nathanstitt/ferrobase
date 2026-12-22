@@ -568,7 +568,7 @@ fn try_copy(
 /// ruling 14), the thread lookup and the mailbox read are inside the retry loop (at most 32 retries, ruling 13). `extra`
 /// commits in the same transaction (ruling 40). A `Duplicate` writes none of them. A `Stored` copy has the id `meta.id`;
 /// a `Duplicate` gives the id of the row that exists. The first copy uses `blob`; each other copy of the same bytes
-/// calls `duplicate(blob)` first (the caller does). The special folders of each user are made first when they do not
+/// calls `duplicate(blob)` first (the caller does). The special folders of the mailbox are made first when they do not
 /// exist. A blob whose copy did not commit stays unattached, and the files trim removes it.
 ///
 /// `store.data` is a `system()` handle: the routing of the package decided the targets from the addresses table, so no
