@@ -606,6 +606,31 @@ async fn a_role_change_between_the_read_and_the_join_gives_the_new_role() {
     assert_eq!(ready["user"]["role"], "admin", "{ready}");
 }
 
+/// The gap that [`hello_races_revoke`] rarely hits after its `ready` (CI run 50972754949), made sure with a gate: the
+/// task polled the close of the hub before the end, then read a client frame that came after the end. The task does
+/// not handle that frame: it closes with 4003, and the `ping` gets no `pong`.
+#[tokio::test]
+async fn a_revoke_between_a_frame_read_and_its_handling_closes_first() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (mut client, ready) = auth.socket(&signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let gate = auth.hub().hold_frame_reads().await;
+    client.send(json!({"t": "ping"})).await;
+    auth.hub().until("a frame at the gate", |hub| hub.frames_at_gate() == 1).await;
+    let service = auth.auth().clone();
+    let session = signed.session.clone();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+        .await
+        .expect("the task ends")
+        .expect("the end");
+    assert_eq!(ended, 1);
+    drop(gate);
+    assert_eq!(client.close_before_pong().await, Some(4003));
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
+}
+
 /// The positive control of [`hello_races_revoke`]: a `hello` with no end counts one connection of its session.
 #[tokio::test]
 async fn a_live_session_has_its_connection_in_the_index() {
