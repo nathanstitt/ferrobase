@@ -34,14 +34,45 @@ pub enum Collation {
     Octet,
 }
 
-/// A `text-match`: the text, the collation, and `negate-condition`. The match type is always "contains" (RFC 4791 has
-/// no other; a `match-type` other than `contains` is refused).
+/// The `match-type` of a match (RFC 6352 10.5.4; the CalendarServer extension of RFC 3744 `match`). A missing
+/// `match-type` is `contains`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchType {
+    /// The value holds the text.
+    #[default]
+    Contains,
+    /// The value is the text.
+    Equals,
+    /// The value starts with the text.
+    StartsWith,
+    /// The value ends with the text.
+    EndsWith,
+}
+
+impl MatchType {
+    /// The match type of the `match-type` attribute `value`; `None` for an unknown name.
+    #[must_use]
+    pub fn of(value: Option<&str>) -> Option<MatchType> {
+        match value.map(str::trim) {
+            None | Some("contains") => Some(MatchType::Contains),
+            Some("equals") => Some(MatchType::Equals),
+            Some("starts-with") => Some(MatchType::StartsWith),
+            Some("ends-with") => Some(MatchType::EndsWith),
+            Some(_) => None,
+        }
+    }
+}
+
+/// A `text-match`: the text, the collation, the match type and `negate-condition`. A calendar filter accepts only the
+/// match type "contains" (RFC 4791 has no other; another `match-type` is refused).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextMatch {
     /// The text to find.
     pub value: String,
     /// The collation.
     pub collation: Collation,
+    /// The match type.
+    pub match_type: MatchType,
     /// True for `negate-condition="yes"`.
     pub negate: bool,
 }
@@ -190,7 +221,7 @@ fn text_match(element: &Element) -> Result<TextMatch, DavError> {
         Some(_) => return Err(invalid()),
     };
     match element.attr("match-type").map(str::trim) {
-        None | Some("contains") => Ok(TextMatch { value, collation, negate }),
+        None | Some("contains") => Ok(TextMatch { value, collation, match_type: MatchType::Contains, negate }),
         Some(_) => Err(unsupported("dav_filter_unsupported")),
     }
 }
@@ -385,13 +416,19 @@ fn unicode_fold(text: &str) -> String {
     text.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
-/// True when `value` holds the text of `text_match` in its collation ("contains"), or, when it is negated, does not.
+/// True when `value` matches the text of `text_match` in its collation and match type, or, when it is negated, does not.
 #[must_use]
 pub fn text_matches(text_match: &TextMatch, value: &str) -> bool {
-    let found = match text_match.collation {
-        Collation::Octet => value.contains(&text_match.value),
-        Collation::AsciiCasemap => value.to_ascii_lowercase().contains(&text_match.value.to_ascii_lowercase()),
-        Collation::UnicodeCasemap => unicode_fold(value).contains(&unicode_fold(&text_match.value)),
+    let (value, text) = match text_match.collation {
+        Collation::Octet => (value.to_string(), text_match.value.clone()),
+        Collation::AsciiCasemap => (value.to_ascii_lowercase(), text_match.value.to_ascii_lowercase()),
+        Collation::UnicodeCasemap => (unicode_fold(value), unicode_fold(&text_match.value)),
+    };
+    let found = match text_match.match_type {
+        MatchType::Contains => value.contains(&text),
+        MatchType::Equals => value == text,
+        MatchType::StartsWith => value.starts_with(&text),
+        MatchType::EndsWith => value.ends_with(&text),
     };
     found != text_match.negate
 }

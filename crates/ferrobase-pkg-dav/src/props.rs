@@ -93,11 +93,12 @@ const FOLDER_NAMES: [(&str, &str); 2] = [(crate::xml::names::NS_DAV, "sync-token
 const FOLDER_REPORTS: &str = "<D:supported-report><D:report><D:sync-collection/></D:report></D:supported-report>";
 
 /// The names of the context root and of the principal, with their namespaces.
-const PRINCIPAL_NAMES: [(&str, &str); 10] = [
+const PRINCIPAL_NAMES: [(&str, &str); 11] = [
     (crate::xml::names::NS_DAV, "resourcetype"),
     (crate::xml::names::NS_DAV, "displayname"),
     (crate::xml::names::NS_DAV, "current-user-principal"),
     (crate::xml::names::NS_DAV, "principal-URL"),
+    (crate::xml::names::NS_DAV, "principal-collection-set"),
     (crate::xml::names::NS_DAV, "current-user-privilege-set"),
     (NS_CALDAV, "calendar-home-set"),
     (NS_CARDDAV, "addressbook-home-set"),
@@ -109,7 +110,7 @@ const PRINCIPAL_NAMES: [(&str, &str); 10] = [
 /// The `DAV:` names that only the principal has: its reports (spec 13.2) and its groups (RFC 3744 4.4: none).
 const PRINCIPAL_ONLY_NAMES: [&str; 2] = ["supported-report-set", "group-membership"];
 
-/// The value of `supported-report-set` of the principal (spec 13.2; plan ruling P2).
+/// The value of `supported-report-set` of the principal and of the principal collection (spec 13.2; plan ruling P2).
 const PRINCIPAL_REPORTS: &str = "<D:supported-report><D:report><D:expand-property/></D:report></D:supported-report>\
 <D:supported-report><D:report><D:principal-property-search/></D:report></D:supported-report>\
 <D:supported-report><D:report><D:principal-search-property-set/></D:report></D:supported-report>";
@@ -120,6 +121,8 @@ const HOME_NAMES: [&str; 5] =
 
 /// True when `name` is a live property of some resource kind: a client cannot set or remove it as a dead property (RFC
 /// 4918 `cannot-modify-protected-property`). `displayname` of a row is the one live property that a PROPPATCH writes.
+/// A name of the principal (`group-membership`, `principal-collection-set`) is protected on each resource: no client
+/// sets it (RFC 3744 4.4, 5.8).
 #[must_use]
 pub fn is_live_name(name: &PropName) -> bool {
     let dav = name.ns == crate::xml::names::NS_DAV;
@@ -310,6 +313,7 @@ impl Live<'_> {
             (crate::xml::names::NS_DAV, "displayname") => Some(PropValue::Text(view.name.clone())),
             (crate::xml::names::NS_DAV, "principal-URL") => Some(href(DavPath::Principal { user })),
             (crate::xml::names::NS_DAV, "group-membership") => Some(PropValue::Hrefs(Vec::new())),
+            (crate::xml::names::NS_DAV, "principal-collection-set") => Some(PropValue::Hrefs(vec![self.own(DavPath::Principals)])),
             (NS_CALDAV, "calendar-home-set") => Some(href(DavPath::CalHome { user })),
             (NS_CARDDAV, "addressbook-home-set") => Some(href(DavPath::CardHome { user })),
             (NS_CALDAV, "schedule-inbox-URL") => Some(href(DavPath::Inbox { user })),
@@ -351,7 +355,12 @@ impl LiveProps for Live<'_> {
                 names.push(PropName::new(NS_CALDAV, "schedule-default-calendar-URL"));
                 names
             }
-            Resource::FileHome | Resource::CardHome | Resource::FileEntryRoot(_) | Resource::Inbox | Resource::Outbox => dav(&HOME_NAMES),
+            Resource::Principals
+            | Resource::FileHome
+            | Resource::CardHome
+            | Resource::FileEntryRoot(_)
+            | Resource::Inbox
+            | Resource::Outbox => dav(&HOME_NAMES),
             Resource::Calendar(_) => {
                 // A calendar is lockable (spec 3: class 2), so it has the lock properties of RFC 4918 section 15.
                 let mut names = crate::caldav::props::calendar_names();
@@ -377,7 +386,7 @@ impl LiveProps for Live<'_> {
             "supported-report-set" if matches!(self.resource, Resource::Folder(..)) => {
                 return Some(PropValue::Xml(FOLDER_REPORTS.to_string()));
             }
-            "supported-report-set" if matches!(self.resource, Resource::Principal(_)) => {
+            "supported-report-set" if matches!(self.resource, Resource::Principal(_) | Resource::Principals) => {
                 return Some(PropValue::Xml(PRINCIPAL_REPORTS.to_string()));
             }
             "supported-report-set" if matches!(self.resource, Resource::Calendar(_)) => {}
@@ -411,6 +420,7 @@ impl LiveProps for Live<'_> {
             }
             Resource::Outbox => home(local, "Outbox"),
             Resource::CardHome => home(local, "Contacts"),
+            Resource::Principals => home(local, "Principals"),
             Resource::FileEntryRoot(entry) => home(local, &entry.name),
             Resource::CalObject(calendar, row) => self.object_value(calendar, row, local),
             Resource::Missing { .. } => None,

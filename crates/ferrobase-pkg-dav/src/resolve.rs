@@ -30,6 +30,8 @@ pub struct UserView {
 pub enum Resource {
     /// `/dav/`.
     Context,
+    /// The principal collection: its one member is the principal of the signed-in user.
+    Principals,
     /// The principal of the signed-in user.
     Principal(UserView),
     /// The calendar home: the calendars of the user, the inbox and the outbox.
@@ -116,6 +118,7 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
     let own = user.id.as_str();
     let of_user = match path {
         DavPath::Context => return Ok(Resource::Context),
+        DavPath::Principals => return Ok(Resource::Principals),
         DavPath::Principal { user }
         | DavPath::CalHome { user }
         | DavPath::CardHome { user }
@@ -183,6 +186,11 @@ pub async fn members(
 ) -> Result<Vec<(DavPath, Resource)>, DavError> {
     let own = user.id.as_str().to_string();
     let (entry, names, folder) = match (path, resource) {
+        // No other user's principal is listed (spec ruling 12).
+        (DavPath::Principals, Resource::Principals) => {
+            let view = user_view(state, user).await?;
+            return Ok(vec![(DavPath::Principal { user: own }, Resource::Principal(view))]);
+        }
         (DavPath::CalHome { .. }, Resource::CalHome) => {
             let calendars = crate::caldav::home::calendars_in(state, user, mapping).await?;
             let mut members: Vec<(DavPath, Resource)> = calendars

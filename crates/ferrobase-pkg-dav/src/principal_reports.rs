@@ -1,8 +1,8 @@
 //! The REPORTs of the principal (spec 13.2 REPORT row; plan rulings P2, P14; S1, S9, S17, S24): `expand-property`
 //! (RFC 3253 3.8), `principal-property-search` (RFC 3744 9.4) and `principal-search-property-set` (RFC 3744 9.5). Each
-//! is served on the principal of the asker only: another user's principal is 404 before the report runs (the resolver,
-//! spec ruling 12), and another resource is 403 `supported-report`. The tree has no principal collection, so the
-//! principal of the asker stands for it (`apply-to-principal-collection-set` is accepted and changes nothing).
+//! is served on the principal collection `/dav/principals/` and on the principal of the asker (ruling T9b-A): another
+//! user's principal is 404 before the report runs (the resolver, spec ruling 12), and another resource is 403
+//! `supported-report`. `apply-to-principal-collection-set` is accepted and changes nothing: there is one collection.
 //!
 //! `expand-property`: the requested properties of the principal, and for each `DAV:href` value of a property with
 //! inner `property` elements, a `response` with the inner properties of that resource, resolved as the asker with the
@@ -12,9 +12,12 @@
 //!
 //! `principal-property-search`: the `users` rows are read through `as_user` (S1, S9) with `find_within` in pages of
 //! [`crate::object::PAGE_ROWS`] rows, in id order, at most `maxTreeItems` rows. A read row holds only the fields that the field read
-//! rules let the asker read, so a match never sees a hidden value. The match is "contains" with `i;unicode-casemap`
-//! (`caldav::filter::text_matches`). A property whose column a field read rule hides from the asker is not searchable:
-//! a search on it is 403 `dav_search_not_supported`, and `principal-search-property-set` does not list it. At most
+//! rules let the asker read, so a match never sees a hidden value. The match has the `match-type` of the request
+//! (`contains` when none) with `i;unicode-casemap` (`caldav::filter::text_matches`; ruling T9b-B). The searchable
+//! properties are `displayname`, `CS:first-name` and `CS:last-name` (`users.name`), and `C:calendar-user-address-set`
+//! and `CS:email-address-set` (`users.email`). A property whose column a field read rule hides from the asker is not
+//! searchable: `principal-search-property-set` does not list it; under `allof` a search on it is 403
+//! `dav_search_not_supported`, under `anyof` that clause matches no row. An unknown property matches no row. At most
 //! [`MAX_SEARCH_RESULTS`] results: past them, and past `maxTreeItems` rows, the answer ends with a `response` 507 for
 //! the request URI (RFC 3744 9.4). The href of a found user is not readable by PROPFIND (spec ruling 12).
 
@@ -28,7 +31,7 @@ use axum::response::Response;
 use ferrobase_data::{Row, User, Value};
 use ferrobase_packages::package_data::PackageData;
 
-use crate::caldav::filter::{Collation, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, TextMatch, text_matches};
+use crate::caldav::filter::{Collation, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, MatchType, TextMatch, text_matches};
 use crate::caldav::home::data_of;
 use crate::caldav::query::{ANSWER_BYTES, Pages, response_of, too_many};
 use crate::error::{DavError, Precondition};
@@ -39,8 +42,9 @@ use crate::methods::report::unsupported;
 use crate::path::{DavPath, Href};
 use crate::props::prop_values;
 use crate::resolve::{Resource, blocking, read_error, resolve, text_of};
-use crate::xml::names::{NS_CALDAV, NS_DAV, PropName};
+use crate::xml::names::{NS_CALDAV, NS_CALSERVER, NS_DAV, PropName};
 use crate::xml::read::{Element, PropRequest, parse_raw, prop_request_of};
+use crate::xml::text::esc;
 use crate::xml::write::{MsResponse, PROLOG, PropStat, PropValue, XML_CONTENT_TYPE, multistatus_close, multistatus_open, response_xml};
 
 /// The most levels of `expand-property`: a `property` below this many `property` elements may not hold another.
@@ -113,6 +117,14 @@ fn wanted_of(element: &Element, depth: usize) -> Result<Vec<Wanted>, DavError> {
     Ok(out)
 }
 
+/// 403 `supported-report` unless the resource is the principal of the asker or the principal collection (ruling T9b-A).
+fn check_target(target: &Target<'_>) -> Result<(), DavError> {
+    match target.resource {
+        Resource::Principal(_) | Resource::Principals => Ok(()),
+        _ => Err(unsupported()),
+    }
+}
+
 /// The response part of `href` with only a status.
 fn status_part(href: &str, status: u16) -> String {
     response_xml(&MsResponse::Status { href: href.to_string(), status, error: None })
@@ -123,7 +135,8 @@ struct Expansion<'a> {
     target: &'a Target<'a>,
     walker: Walker,
     hrefs: usize,
-    /// The bytes of the expanded parts: an upper bound of the answer (an inner part is also in its outer part).
+    /// The bytes of the expanded parts: an upper bound of the answer. An inner part is also in its outer part, so with
+    /// [`MAX_EXPAND_DEPTH`] 2 a byte counts at most three times, and an answer near [`ANSWER_BYTES`] can get 507 early.
     bytes: usize,
 }
 
@@ -168,7 +181,9 @@ impl<'a> Expansion<'a> {
             let part = match url_path(href, &HeaderMap::new(), &mapping.roots()) {
                 Err(_) => status_part(href, 404),
                 Ok(path) => match resolve(state, user, mapping, &path).await {
-                    Ok(Resource::Missing { .. }) | Err(DavError::Status { status: 404, .. }) => status_part(href, 404),
+                    // Each refusal of the href (4xx) is 404, as for a missing resource; a stopped read or a fault (503,
+                    // 500) fails the report.
+                    Ok(Resource::Missing { .. }) | Err(DavError::Status { status: 400..=499, .. }) => status_part(href, 404),
                     Ok(resource) => {
                         let propstats = self.propstats(&path, &resource, inner).await?;
                         response_of(href.to_string(), propstats)
@@ -193,7 +208,7 @@ impl<'a> Expansion<'a> {
 /// `number-of-matches-within-limits` past [`MAX_EXPAND_DEPTH`], [`MAX_EXPAND_HREFS`] or [`ANSWER_BYTES`]; 503 for a
 /// stopped read; 500 for a fault of the storage.
 pub async fn expand_property(target: &Target<'_>, raw: &str) -> Result<Response, DavError> {
-    let Resource::Principal(_) = target.resource else { return Err(unsupported()) };
+    check_target(target)?;
     let root = parse_raw(raw, target.state.settings.xml_limits())?;
     let wanted = wanted_of(&root, 0)?;
     let mut run = Expansion { target, walker: Walker::default(), hrefs: 0, bytes: 0 };
@@ -204,12 +219,12 @@ pub async fn expand_property(target: &Target<'_>, raw: &str) -> Result<Response,
     Ok(multistatus_close(answer.body))
 }
 
-/// A searchable property of a principal and its column of `users`.
+/// A column of `users` that a searchable property reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
-    /// `DAV:displayname`: `users.name`.
+    /// `users.name`.
     Name,
-    /// `C:calendar-user-address-set`: `mailto:` and `users.email`.
+    /// `users.email`.
     Email,
 }
 
@@ -222,24 +237,67 @@ impl Column {
             Column::Email => "email",
         }
     }
+}
 
-    fn prop(self) -> PropName {
+/// A searchable property of a principal (RFC 3744 9.5; the CalendarServer names that Apple Calendar searches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Searched {
+    /// `DAV:displayname`: `users.name`.
+    DisplayName,
+    /// `C:calendar-user-address-set`: `mailto:` and `users.email`.
+    AddressSet,
+    /// `CS:email-address-set`: `users.email`.
+    EmailSet,
+    /// `CS:first-name`: `users.name` (the schema has one name field).
+    FirstName,
+    /// `CS:last-name`: `users.name`.
+    LastName,
+}
+
+impl Searched {
+    const ALL: [Searched; 5] = [Searched::DisplayName, Searched::AddressSet, Searched::EmailSet, Searched::FirstName, Searched::LastName];
+
+    fn column(self) -> Column {
         match self {
-            Column::Name => PropName::new(NS_DAV, "displayname"),
-            Column::Email => PropName::new(NS_CALDAV, "calendar-user-address-set"),
+            Searched::DisplayName | Searched::FirstName | Searched::LastName => Column::Name,
+            Searched::AddressSet | Searched::EmailSet => Column::Email,
         }
     }
 
-    fn of(name: &PropName) -> Option<Column> {
-        Column::ALL.into_iter().find(|column| column.prop() == *name)
+    /// The namespace, its prefix in an answer, and the local name.
+    fn name(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Searched::DisplayName => (NS_DAV, "D", "displayname"),
+            Searched::AddressSet => (NS_CALDAV, "C", "calendar-user-address-set"),
+            Searched::EmailSet => (NS_CALSERVER, "CS", "email-address-set"),
+            Searched::FirstName => (NS_CALSERVER, "CS", "first-name"),
+            Searched::LastName => (NS_CALSERVER, "CS", "last-name"),
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Searched::DisplayName => "Display name",
+            Searched::AddressSet => "Calendar user address",
+            Searched::EmailSet => "Email address",
+            Searched::FirstName => "First name",
+            Searched::LastName => "Last name",
+        }
+    }
+
+    fn of(name: &PropName) -> Option<Searched> {
+        Searched::ALL.into_iter().find(|searched| {
+            let (ns, _, local) = searched.name();
+            name.ns == ns && name.local == local
+        })
     }
 
     /// The value of the property in `row`, as the asker reads it; `None` when the row has no value or hides it.
     fn value(self, row: &Row) -> Option<String> {
-        let value = text_of(row, self.field())?;
+        let value = text_of(row, self.column().field())?;
         Some(match self {
-            Column::Name => value.to_string(),
-            Column::Email => format!("mailto:{value}"),
+            Searched::AddressSet => format!("mailto:{value}"),
+            _ => value.to_string(),
         })
     }
 }
@@ -270,66 +328,87 @@ async fn searchable(target: &Target<'_>) -> Result<(PackageData, Vec<Column>), D
     Ok((data, columns))
 }
 
-/// One `property-search`: a match of the text in one of the columns.
+/// One `property-search`: a match of the text in one of the properties. No property matches no row.
 #[derive(Debug)]
 struct Search {
-    columns: Vec<Column>,
+    props: Vec<Searched>,
     text: TextMatch,
 }
 
-/// The `property-search` elements of `root`.
-fn searches_of(root: &Element, searchable: &[Column]) -> Result<Vec<Search>, DavError> {
+/// The searches of a body. `impossible` is true when an `allof` search names a property that the server does not
+/// search: no row can match it.
+#[derive(Debug)]
+struct Searches {
+    list: Vec<Search>,
+    all_of: bool,
+    impossible: bool,
+}
+
+/// The `property-search` elements of `root`, with `test` (`all_of`). A property that the server does not search gives
+/// no match: under `anyof` that clause matches no row, under `allof` no row matches. A property whose column a field
+/// read rule hides from the asker is 403 under `allof` (P14); under `anyof` that clause matches no row, so a row is
+/// never found by a hidden value.
+fn searches_of(root: &Element, searchable: &[Column], all_of: bool) -> Result<Searches, DavError> {
     let dav = |element: &&Element, local: &str| element.name.ns == NS_DAV && element.name.local == local;
-    let mut out = Vec::new();
+    let (mut list, mut impossible, mut elements) = (Vec::new(), false, 0usize);
     for element in root.elements().filter(|element| dav(element, "property-search")) {
-        if out.len() >= MAX_FILTER_ELEMENTS {
+        let prop = element.elements().find(|child| dav(child, "prop")).ok_or_else(invalid_body)?;
+        // Each `property-search` and each property in it count against the limit of the filter elements (S17).
+        elements = elements.saturating_add(1).saturating_add(prop.elements().count());
+        if elements > MAX_FILTER_ELEMENTS {
             return Err(search_too_large());
         }
-        let prop = element.elements().find(|child| dav(child, "prop")).ok_or_else(invalid_body)?;
         let found = element.elements().find(|child| dav(child, "match")).ok_or_else(invalid_body)?;
-        if !matches!(found.attr("match-type"), None | Some("contains")) {
-            return Err(not_searchable());
-        }
+        let match_type = MatchType::of(found.attr("match-type")).ok_or_else(not_searchable)?;
         let value = found.text();
         if value.len() > MAX_TEXT_MATCH_BYTES {
             return Err(search_too_large());
         }
-        let mut columns = Vec::new();
+        let mut props = Vec::new();
         for name in prop.elements() {
-            match Column::of(&name.name) {
-                Some(column) if searchable.contains(&column) => columns.push(column),
-                _ => return Err(not_searchable()),
+            match Searched::of(&name.name) {
+                Some(searched) if searchable.contains(&searched.column()) => props.push(searched),
+                Some(_) if all_of => return Err(not_searchable()),
+                Some(_) => {}
+                None => impossible = impossible || all_of,
             }
         }
-        if columns.is_empty() {
-            return Err(invalid_body());
-        }
-        out.push(Search { columns, text: TextMatch { value, collation: Collation::UnicodeCasemap, negate: false } });
+        let text = TextMatch { value, collation: Collation::UnicodeCasemap, match_type, negate: false };
+        list.push(Search { props, text });
     }
-    if out.is_empty() {
+    if list.is_empty() {
         return Err(invalid_body());
     }
-    Ok(out)
+    Ok(Searches { list, all_of, impossible })
 }
 
 /// True when `row` matches `searches`: each of them (`allof`) or one of them (`anyof`). A search matches when one of
-/// its columns holds its text.
-fn row_matches(row: &Row, searches: &[Search], all_of: bool) -> bool {
+/// its properties matches its text.
+fn row_matches(row: &Row, searches: &Searches) -> bool {
     let one =
-        |search: &Search| search.columns.iter().any(|column| column.value(row).is_some_and(|value| text_matches(&search.text, &value)));
-    if all_of { searches.iter().all(one) } else { searches.iter().any(one) }
+        |search: &Search| search.props.iter().any(|searched| searched.value(row).is_some_and(|value| text_matches(&search.text, &value)));
+    if searches.impossible {
+        return false;
+    }
+    if searches.all_of { searches.list.iter().all(one) } else { searches.list.iter().any(one) }
 }
 
-/// The propstats of the user `row` for `names`: `displayname`, `calendar-user-address-set` (when the asker reads the
-/// email), `calendar-home-set` and `principal-URL` as hrefs; 404 for each other name.
+/// The propstats of the user `row` for `names`: the searchable properties (each only when the asker reads its column),
+/// `calendar-home-set` and `principal-URL` as hrefs; 404 for each other name.
 fn user_propstats(target: &Target<'_>, id: &str, row: &Row, names: &[PropName]) -> Vec<PropStat> {
     let (mut found, mut missing) = (Vec::new(), Vec::new());
     for name in names {
-        let value = match (name.ns.as_str(), name.local.as_str()) {
-            (NS_DAV, "displayname") => Column::Name.value(row).map(PropValue::Text),
-            (NS_CALDAV, "calendar-user-address-set") => Column::Email.value(row).map(|href| PropValue::Hrefs(vec![href])),
-            (NS_CALDAV, "calendar-home-set") => Some(PropValue::Href(Href::of(target.root, &DavPath::CalHome { user: id.to_string() }))),
-            (NS_DAV, "principal-URL") => Some(PropValue::Href(Href::of(target.root, &DavPath::Principal { user: id.to_string() }))),
+        let value = match (Searched::of(name), name.ns.as_str(), name.local.as_str()) {
+            (Some(Searched::AddressSet), ..) => Searched::AddressSet.value(row).map(|href| PropValue::Hrefs(vec![href])),
+            // CalendarServer gives each address in a `CS:email-address` element.
+            (Some(Searched::EmailSet), ..) => {
+                Searched::EmailSet.value(row).map(|email| PropValue::Xml(format!("<CS:email-address>{}</CS:email-address>", esc(&email))))
+            }
+            (Some(searched), ..) => searched.value(row).map(PropValue::Text),
+            (None, NS_CALDAV, "calendar-home-set") => {
+                Some(PropValue::Href(Href::of(target.root, &DavPath::CalHome { user: id.to_string() })))
+            }
+            (None, NS_DAV, "principal-URL") => Some(PropValue::Href(Href::of(target.root, &DavPath::Principal { user: id.to_string() }))),
             _ => None,
         };
         match value {
@@ -351,12 +430,12 @@ fn user_propstats(target: &Target<'_>, id: &str, row: &Row, names: &[PropName]) 
 /// match ("contains", `i;unicode-casemap`), with the requested properties; at most 100 results.
 ///
 /// # Errors
-/// 403 `supported-report` on another resource than the principal; 400 for a bad body; 403 `dav_search_not_supported`
-/// for a property that the asker cannot search or another match type; 403 `dav_search_too_large` for a `match` over 1
-/// KiB or more than 100 `property-search` elements (S17); 507 past [`ANSWER_BYTES`]; 503 for a stopped read; 500 for
-/// a fault of the storage.
+/// 403 `supported-report` on another resource than the principal or the principal collection; 400 for a bad body; 403
+/// `dav_search_not_supported` for an unknown match type, or under `allof` for a property whose column the asker cannot
+/// read; 403 `dav_search_too_large` for a `match` over 1 KiB or more than 100 `property-search` and property elements
+/// (S17); 507 past [`ANSWER_BYTES`]; 503 for a stopped read; 500 for a fault of the storage.
 pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result<Response, DavError> {
-    let Resource::Principal(_) = target.resource else { return Err(unsupported()) };
+    check_target(target)?;
     let root = parse_raw(raw, target.state.settings.xml_limits())?;
     let all_of = match root.attr("test") {
         None | Some("allof") => true,
@@ -364,7 +443,7 @@ pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result
         Some(_) => return Err(invalid_body()),
     };
     let (data, columns) = searchable(target).await?;
-    let searches = Arc::new(searches_of(&root, &columns)?);
+    let searches = Arc::new(searches_of(&root, &columns, all_of)?);
     let names = match prop_request_of(&root) {
         Some(PropRequest::Prop(names)) => names,
         _ => Vec::new(),
@@ -384,7 +463,7 @@ pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result
         let page: Vec<Row> = rows.into_iter().take(left).collect();
         read += page.len();
         let search = Arc::clone(&searches);
-        let matched = blocking(move || Ok(page.into_iter().filter(|row| row_matches(row, &search, all_of)).collect::<Vec<_>>())).await?;
+        let matched = blocking(move || Ok(page.into_iter().filter(|row| row_matches(row, &search)).collect::<Vec<_>>())).await?;
         for row in matched {
             if hits == MAX_SEARCH_RESULTS {
                 cut = true;
@@ -414,16 +493,14 @@ pub async fn principal_property_search(target: &Target<'_>, raw: &str) -> Result
 /// 403 `supported-report` on another resource than the principal; 503 for a stopped read; 500 for a fault of the
 /// storage.
 pub async fn principal_search_property_set(target: &Target<'_>) -> Result<Response, DavError> {
-    let Resource::Principal(_) = target.resource else { return Err(unsupported()) };
+    check_target(target)?;
     let (_, columns) = searchable(target).await?;
-    let mut body = format!("{PROLOG}<D:principal-search-property-set xmlns:D=\"{NS_DAV}\" xmlns:C=\"{NS_CALDAV}\">");
-    for column in columns {
-        let (element, description) = match column {
-            Column::Name => ("D:displayname", "Display name"),
-            Column::Email => ("C:calendar-user-address-set", "Email address"),
-        };
+    let mut body =
+        format!("{PROLOG}<D:principal-search-property-set xmlns:D=\"{NS_DAV}\" xmlns:C=\"{NS_CALDAV}\" xmlns:CS=\"{NS_CALSERVER}\">");
+    for searched in Searched::ALL.into_iter().filter(|searched| columns.contains(&searched.column())) {
+        let ((_, prefix, local), description) = (searched.name(), searched.description());
         body.push_str(&format!(
-            "<D:principal-search-property><D:prop><{element}/></D:prop><D:description xml:lang=\"en\">{description}</D:description></D:principal-search-property>"
+            "<D:principal-search-property><D:prop><{prefix}:{local}/></D:prop><D:description xml:lang=\"en\">{description}</D:description></D:principal-search-property>"
         ));
     }
     body.push_str("</D:principal-search-property-set>");

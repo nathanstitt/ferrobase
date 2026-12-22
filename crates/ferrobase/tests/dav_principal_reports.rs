@@ -37,12 +37,30 @@ fn principal(user: &str) -> String {
     format!("/dav/principals/{user}/")
 }
 
-/// A `principal-property-search` with one `property-search` of `prop` (inner XML of `D:prop`) for `text`, and the
-/// requested properties `displayname`, `calendar-user-address-set` and `calendar-home-set`.
-fn search_body(prop: &str, text: &str) -> String {
+/// A `principal-property-search` with `test` and one `property-search` for each `(prop, match_attrs, text)` (`prop`:
+/// the inner XML of `D:prop`; `match_attrs`: the attributes of `D:match`), and the requested properties `displayname`,
+/// `calendar-user-address-set`, `CS:email-address-set` and `calendar-home-set`.
+fn search(test: &str, clauses: &[(&str, &str, &str)]) -> String {
+    let clauses: String = clauses
+        .iter()
+        .map(|(prop, attrs, text)| {
+            format!("<D:property-search><D:prop>{prop}</D:prop><D:match{attrs}>{text}</D:match></D:property-search>")
+        })
+        .collect();
     format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><D:principal-property-search xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" test="anyof"><D:apply-to-principal-collection-set/><D:property-search><D:prop>{prop}</D:prop><D:match>{text}</D:match></D:property-search><D:prop><D:displayname/><C:calendar-user-address-set/><C:calendar-home-set/></D:prop></D:principal-property-search>"#
+        r#"<?xml version="1.0" encoding="utf-8"?><D:principal-property-search xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" test="{test}"><D:apply-to-principal-collection-set/>{clauses}<D:prop><D:displayname/><C:calendar-user-address-set/><CS:email-address-set/><C:calendar-home-set/></D:prop></D:principal-property-search>"#
     )
+}
+
+/// [`search`] with `anyof` and one "contains" `property-search` of `prop` for `text`.
+fn search_body(prop: &str, text: &str) -> String {
+    search("anyof", &[(prop, "", text)])
+}
+
+/// Asserts that `answer` is a 207 with no response.
+fn assert_none_found(answer: &DavAnswer) {
+    assert_eq!(answer.status, 207, "{}", shown(answer));
+    assert!(!answer.xml().contains("<D:response>"), "{}", shown(answer));
 }
 
 /// The `principal-search-property-set` REPORT body.
@@ -132,7 +150,8 @@ fn search_finds_readable_users_only() {
         assert!(block.contains("<D:displayname>Bob</D:displayname>"), "{block}");
         assert!(block.contains(&format!("<C:calendar-home-set><D:href>/dav/cal/{bob}/</D:href></C:calendar-home-set>")), "{block}");
         assert!(!block.contains("mailto:"), "Ann does not read Bob's email: {block}");
-        assert!(block.contains("<C:calendar-user-address-set/></D:prop><D:status>HTTP/1.1 404 Not Found"), "{block}");
+        let hidden = "<C:calendar-user-address-set/><CS:email-address-set/></D:prop><D:status>HTTP/1.1 404 Not Found";
+        assert!(block.contains(hidden), "{block}");
     }
     let propfind = client.send("PROPFIND", &principal(bob), &[("Depth", "0")], b"");
     assert_eq!(propfind.status, 404, "a found principal stays 404 for PROPFIND: {}", shown(&propfind));
@@ -143,27 +162,92 @@ fn search_finds_readable_users_only() {
     assert!(block.contains("<C:calendar-user-address-set><D:href>mailto:bob@example.test</D:href>"), "{block}");
 }
 
-/// XP4 (P14, S9): the field read rule of `email` hides it from Ann: `calendar-user-address-set` is not in the set and a
-/// search on it is 403. Twin: when the rule lets Ann read it, it is listed and a search on it finds Bob.
+/// XP4 (P14, S9; ruling T9b-B): the field read rule of `email` hides it from Ann: the two address properties are not in
+/// the set, a search on one under `allof` is 403, and under `anyof` that clause matches no row. Twin: when the rule lets
+/// Ann read it, they are listed and a search on each finds Bob.
 #[test]
 fn search_on_a_hidden_column_is_refused() {
     let dav = DavApp::start();
     let ann = &dav.seeded.ann;
     let client = dav.client(ANN);
     let set = report(&client, &principal(ann), SET_BODY);
-    assert_eq!(listed(&set), BTreeSet::from(["D:displayname".to_string()]), "{}", shown(&set));
-    let address = "<C:calendar-user-address-set/>";
-    let refused = report(&client, &principal(ann), &search_body(address, "bob@"));
-    assert_eq!(refused.status, 403, "{}", shown(&refused));
-    assert!(!refused.xml().contains("bob@"), "{}", shown(&refused));
+    let names = BTreeSet::from(["D:displayname", "CS:first-name", "CS:last-name"].map(str::to_string));
+    assert_eq!(listed(&set), names, "{}", shown(&set));
+    for address in ["<C:calendar-user-address-set/>", "<CS:email-address-set/>"] {
+        let refused = report(&client, &principal(ann), &search("allof", &[(address, "", "bob@")]));
+        assert_eq!(refused.status, 403, "{address}: {}", shown(&refused));
+        assert!(!refused.xml().contains("bob@"), "{}", shown(&refused));
+        assert_none_found(&report(&client, &principal(ann), &search("anyof", &[(address, "", "bob@")])));
+    }
 
     let twin = DavApp::start_with(&[MEMBERS_MANAGE]);
     let client = twin.client(ANN);
     let set = report(&client, &principal(&twin.seeded.ann), SET_BODY);
-    assert!(listed(&set).contains("C:calendar-user-address-set"), "{}", shown(&set));
-    let answer = report(&client, &principal(&twin.seeded.ann), &search_body(address, "BOB@example"));
+    assert!(listed(&set).is_superset(&BTreeSet::from(["C:calendar-user-address-set", "CS:email-address-set"].map(str::to_string))));
     let expected: BTreeMap<String, String> = [(principal(&twin.seeded.bob), OK.to_string())].into();
+    for (address, text) in [("<C:calendar-user-address-set/>", "mailto:BOB@example"), ("<CS:email-address-set/>", "bob@")] {
+        let answer = report(&client, &principal(&twin.seeded.ann), &search("allof", &[(address, "", text)]));
+        assert_eq!(found(&answer), expected, "{address}: {}", shown(&answer));
+    }
+}
+
+/// XP8 (ruling T9b-B): a search shaped like Apple Calendar's attendee search (`anyof`, `starts-with`, `displayname`,
+/// `CS:first-name`, `CS:last-name`, `CS:email-address-set`) finds Bob for `bo`, with no 403 for the hidden email. The
+/// match type holds: `ob` starts no name. Under `allof`, an unknown property gives no result.
+#[test]
+fn an_apple_search_is_served() {
+    let dav = DavApp::start();
+    let (ann, bob) = (&dav.seeded.ann, &dav.seeded.bob);
+    let client = dav.client(ANN);
+    let starts = r#" match-type="starts-with""#;
+    let apple = |text: &'static str| {
+        search(
+            "anyof",
+            &[
+                ("<D:displayname/>", starts, text),
+                ("<CS:email-address-set/>", starts, text),
+                ("<CS:first-name/>", starts, text),
+                ("<CS:last-name/>", starts, text),
+            ],
+        )
+    };
+    let answer = report(&client, &principal(ann), &apple("bo"));
+    let expected: BTreeMap<String, String> = [(principal(bob), OK.to_string())].into();
     assert_eq!(found(&answer), expected, "{}", shown(&answer));
+    assert_none_found(&report(&client, &principal(ann), &apple("ob")));
+    let contains = report(&client, &principal(ann), &search("anyof", &[("<CS:last-name/>", "", "ob")]));
+    assert_eq!(found(&contains), expected, "{}", shown(&contains));
+    let unknown = search("allof", &[("<D:displayname/><D:getetag/>", "", "bo")]);
+    assert_none_found(&report(&client, &principal(ann), &unknown));
+    let refused = report(&client, &principal(ann), &search("anyof", &[("<D:displayname/>", r#" match-type="sounds-like""#, "bo")]));
+    assert_eq!(refused.status, 403, "{}", shown(&refused));
+}
+
+/// XP9 (ruling T9b-A): the principal collection `/dav/principals/` lists only Ann's own principal, the principal and the
+/// context name it in `principal-collection-set`, and the reports run on it.
+#[test]
+fn the_principal_collection_serves_the_reports() {
+    let dav = DavApp::start();
+    let (ann, bob) = (&dav.seeded.ann, &dav.seeded.bob);
+    let client = dav.client(ANN);
+    let collection = "/dav/principals/";
+    let zero = client.send("PROPFIND", collection, &[("Depth", "0")], b"");
+    assert_eq!(found(&zero).keys().cloned().collect::<Vec<_>>(), vec![collection.to_string()], "{}", shown(&zero));
+    assert!(zero.xml().contains("<D:resourcetype><D:collection/></D:resourcetype>"), "{}", shown(&zero));
+    let one = client.send("PROPFIND", collection, &[("Depth", "1")], b"");
+    let hrefs: BTreeSet<String> = found(&one).into_keys().collect();
+    assert_eq!(hrefs, BTreeSet::from([collection.to_string(), principal(ann)]), "{}", shown(&one));
+    let body =
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:principal-collection-set/></D:prop></D:propfind>"#;
+    for path in ["/dav/".to_string(), principal(ann)] {
+        let answer = client.send("PROPFIND", &path, &[("Depth", "0")], body.as_bytes());
+        let value = format!("<D:principal-collection-set><D:href>{collection}</D:href></D:principal-collection-set>");
+        assert!(answer.xml().contains(&value), "{path}: {}", shown(&answer));
+    }
+    let answer = report(&client, collection, &search_body("<D:displayname/>", "bo"));
+    let expected: BTreeMap<String, String> = [(principal(bob), OK.to_string())].into();
+    assert_eq!(found(&answer), expected, "{}", shown(&answer));
+    assert!(listed(&report(&client, collection, SET_BODY)).contains("D:displayname"));
 }
 
 /// An edit for [`DavApp::start_edited`]: the seed of `drive` also makes 101 users named `Member 001` to `Member 101`.
@@ -190,8 +274,9 @@ fn search_has_a_result_limit() {
     assert_eq!(all.len(), 101, "{}", shown(&answer));
 }
 
-/// XP7 (S17): a `match` of 1025 bytes is 403, of 1024 bytes it is served; an `expand-property` of three levels is 507,
-/// of two levels it is served (XP1).
+/// XP7 (S17): a `match` of 1025 bytes is 403, of 1024 bytes it is served. The depth limit of `expand-property` is 2
+/// expansions: three nested `current-user-principal` properties ask for three expansions and are 507; two expansions are
+/// served (XP1).
 #[test]
 fn the_reports_have_size_limits() {
     let dav = DavApp::start();
@@ -208,7 +293,7 @@ fn the_reports_have_size_limits() {
     assert_eq!(answer.status, 507, "{}", shown(&answer));
 }
 
-/// XP6 (RFC 3744 9.5): `principal-search-property-set` lists `displayname` and `calendar-user-address-set`, and the
+/// XP6 (RFC 3744 9.5): `principal-search-property-set` lists the five searchable properties (the email readable), and the
 /// principal's `supported-report-set` names the three reports.
 #[test]
 fn search_set_lists_the_properties() {
@@ -216,7 +301,9 @@ fn search_set_lists_the_properties() {
     let ann = &dav.seeded.ann;
     let client = dav.client(ANN);
     let set = report(&client, &principal(ann), SET_BODY);
-    let expected = BTreeSet::from(["D:displayname".to_string(), "C:calendar-user-address-set".to_string()]);
+    let expected = BTreeSet::from(
+        ["D:displayname", "C:calendar-user-address-set", "CS:email-address-set", "CS:first-name", "CS:last-name"].map(str::to_string),
+    );
     assert_eq!(listed(&set), expected, "{}", shown(&set));
     let body =
         r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:supported-report-set/></D:prop></D:propfind>"#;

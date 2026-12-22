@@ -8,7 +8,9 @@ use calcard::{Entry, Parser};
 use chrono::DateTime;
 use ferrobase_pkg_dav::caldav::calendar_data::{DataRequest, parse_data_request, render};
 use ferrobase_pkg_dav::caldav::expand::Window;
-use ferrobase_pkg_dav::caldav::filter::{CompFilter, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, parse_filter};
+use ferrobase_pkg_dav::caldav::filter::{
+    Collation, CompFilter, MAX_FILTER_ELEMENTS, MAX_TEXT_MATCH_BYTES, MatchType, TextMatch, parse_filter, text_matches,
+};
 use ferrobase_pkg_dav::caldav::query::{Budget, Expander, evaluate};
 use ferrobase_pkg_dav::caldav::zones::resolve_zones;
 use ferrobase_pkg_dav::xml::XmlLimits;
@@ -447,4 +449,30 @@ fn filter_limits() {
     let twin =
         in_calendar(&format!(r#"<C:comp-filter name="VEVENT">{}</C:comp-filter>"#, time_range("20260101T000000Z", "20260102T000000Z")));
     assert!(parse_filter(&twin, LIMITS).is_ok(), "a UTC time-range passes");
+}
+
+/// Task 9b fix round 1 (T9b-B): the four match types of `text_matches`, folded by the collation, and a missing
+/// `match-type` is `contains`.
+#[test]
+fn the_match_types() {
+    let with =
+        |value: &str, match_type| TextMatch { value: value.to_string(), collation: Collation::UnicodeCasemap, match_type, negate: false };
+    assert_eq!(MatchType::of(None), Some(MatchType::Contains));
+    assert_eq!(MatchType::of(Some("starts-with")), Some(MatchType::StartsWith));
+    assert_eq!(MatchType::of(Some("sounds-like")), None);
+    let cases = [
+        (MatchType::Contains, "OB", true),
+        (MatchType::Contains, "x", false),
+        (MatchType::StartsWith, "bo", true),
+        (MatchType::StartsWith, "ob", false),
+        (MatchType::EndsWith, "OB", true),
+        (MatchType::EndsWith, "bo", false),
+        (MatchType::Equals, "BOB", true),
+        (MatchType::Equals, "bo", false),
+    ];
+    for (match_type, text, expected) in cases {
+        assert_eq!(text_matches(&with(text, match_type), "Bob"), expected, "{match_type:?} {text}");
+    }
+    let negated = TextMatch { negate: true, ..with("bo", MatchType::StartsWith) };
+    assert!(!text_matches(&negated, "Bob"), "negate-condition inverts each match type");
 }
