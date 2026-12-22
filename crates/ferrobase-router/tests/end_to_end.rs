@@ -13,10 +13,15 @@
 //! `tokio-tungstenite`), with the token of its first superuser: the link of the create sets the password, and the
 //! sign-in gives the token, each at the org's own host.
 //!
-//! Test rules: no sleep, no poll of time, no fixed port, no random input; `HANG_GUARD` is a failure path only. Each "does
-//! not see" has a twin that sees the item in its own org, so a test that wrote nothing cannot pass. Each child is killed
-//! on each path (ruling 57): a `World` kills its shards at its drop, a router child has `kill_on_drop`, and its shards
-//! get a `KillAtDrop`.
+//! X1, E5 (both tests), E6 and B7 run on Linux only: they read `/proc` (the descriptors and their flags, the command lines
+//! and the start times of processes, the memory of a shard), and the job pid files of R-9-2 exist only on Linux. E1-E4
+//! run on each system.
+//!
+//! Test rules: no sleep, no poll of time, no fixed port, no random input; `HANG_GUARD` is a failure path only (the one
+//! poll is the bounded wait of the drop of a router child for the end of the processes that it killed). Each "does not
+//! see" has a twin that sees the item in its own org, so a test that wrote nothing cannot pass. Each child is killed on
+//! each path (ruling 57): a `World` kills its shards at its drop; a router child has `kill_on_drop`, and the drop of the
+//! test `Router` kills each shard and job of its pid files and waits for their end.
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
@@ -45,8 +50,14 @@ const SOLO: &str = "s1";
 /// Each org of the scene.
 const ORGS: [&str; 4] = ["a1", "a2", "a3", "s1"];
 
-/// The password that the link of each first superuser sets.
-const PASSWORD: &str = "a long passphrase of the end to end test";
+/// The password that the link of the first superuser of `slug` sets: each org has its own.
+fn password(slug: &str) -> String {
+    format!("a long passphrase of the end to end test for {slug}")
+}
+
+/// The title of the seed note of the package `demo` (`seed.ts`: the note `n1`, "first"), which each org has from its
+/// first open. The exact set of the rows of an org leaves it out.
+const SEED_TITLE: &str = "first";
 
 /// The peer of each in-memory client: loopback, which the front permits.
 const PEER: &str = "127.0.0.1:40000";
@@ -89,10 +100,10 @@ async fn scene(mode: Mode) -> Scene {
 /// Sets the password of the first superuser of `slug` with the token `link` of its one-time link, signs in, and gives
 /// the access token and the refresh token. Each request goes to the host of `slug`.
 async fn sign_in(world: &World, slug: &str, link: &str) -> (String, String) {
-    let body = json!({ "token": link, "password": PASSWORD });
+    let body = json!({ "token": link, "password": password(slug) });
     let (status, text) = world.http(slug, "POST", "/api/auth/password/reset/confirm", Some(&body)).await;
     assert_eq!(status, 204, "the link of {slug} at its own host: {text}");
-    let body = json!({ "name": OWNER, "password": PASSWORD });
+    let body = json!({ "name": OWNER, "password": password(slug) });
     let (status, text) = world.http(slug, "POST", "/api/auth/sign-in", Some(&body)).await;
     assert_eq!(status, 200, "the sign-in of {slug} at its own host: {text}");
     let answer: Value = serde_json::from_str(&dechunk(&text)).unwrap_or_else(|_| panic!("the sign-in answer of {slug}: {text}"));
@@ -204,7 +215,8 @@ impl Watch {
     }
 }
 
-/// A sync socket of `slug` with the subscription `s1` to the notes, and the ids of its snapshot.
+/// A sync socket of `slug` with the subscription `s1` to the notes, and the ids of its snapshot but the seed note (at
+/// most one row with the title [`SEED_TITLE`]).
 async fn watch(scene: &Scene, slug: &'static str) -> (Watch, BTreeSet<String>) {
     let mut socket = sync_socket(scene, slug).await;
     socket.send(Message::text(json!({ "t": "sub", "id": "s1", "collection": "demo/notes", "where": null }).to_string())).await.unwrap();
@@ -212,7 +224,9 @@ async fn watch(scene: &Scene, slug: &'static str) -> (Watch, BTreeSet<String>) {
         let frame = next_frame(&mut socket).await;
         if frame["t"] == "snapshot" {
             let rows = frame["rows"].as_array().unwrap_or_else(|| panic!("a snapshot has rows: {frame}"));
-            let ids = rows.iter().map(|row| row["id"].as_str().unwrap().to_string()).collect();
+            let seed = rows.iter().filter(|row| row["title"] == SEED_TITLE).count();
+            assert!(seed <= 1, "{slug} has at most the one seed note: {frame}");
+            let ids = rows.iter().filter(|row| row["title"] != SEED_TITLE).map(|row| row["id"].as_str().unwrap().to_string()).collect();
             let seq = frame["seq"].as_u64().unwrap_or_else(|| panic!("a snapshot has a seq: {frame}"));
             return (Watch { slug, socket, seq }, ids);
         }
@@ -251,6 +265,8 @@ fn check_run_dir(world: &World, handle: &ShardHandle, mode: Mode) {
     let want = if mode == Mode::Helper { 0o2710 } else { 0o700 };
     assert_eq!(crate::common::mode_of(&dir), want, "the mode of {}", dir.display());
     if mode == Mode::Helper {
+        // With one uid this check cannot fail: the router's gid is the test's own gid, which each new directory gets
+        // anyway. Its real twin, with another uid and group, is the root test RU6.
         assert_eq!(std::fs::metadata(&dir).unwrap().gid(), nix::unistd::getegid().as_raw(), "the group of {}", dir.display());
     }
     #[cfg(target_os = "linux")]
@@ -291,17 +307,18 @@ async fn each_org_at_its_own_host(scene: &Scene, mode: Mode) {
     for slug in ORGS {
         seen.insert(slug, watch(scene, slug).await.1);
     }
-    for slug in ORGS {
-        assert!(seen[slug].contains(&rows[slug]), "{slug} sees its own row at its own host: {:?}", seen[slug]);
-        for (_, name, _) in strays {
-            assert!(!seen[slug].contains(&test_id(name)), "the write {name} reached {slug}: {:?}", seen[slug]);
-        }
-    }
+    // The leak checks come before the twins, so that a row that went to the wrong org fails as a leak.
     for (index, one) in ORGS.iter().enumerate() {
         for other in &ORGS[index + 1..] {
             assert!(!seen[one].contains(&rows[other]), "{one} sees the row of {other}: {:?}", seen[one]);
             assert!(!seen[other].contains(&rows[one]), "{other} sees the row of {one}: {:?}", seen[other]);
         }
+    }
+    for slug in ORGS {
+        for (_, name, _) in strays {
+            assert!(!seen[slug].contains(&test_id(name)), "the write {name} reached {slug}: {:?}", seen[slug]);
+        }
+        assert_eq!(seen[slug], BTreeSet::from([rows[slug].clone()]), "{slug} sees exactly its own row at its own host");
     }
 }
 
@@ -340,10 +357,17 @@ async fn e2_a_sync_socket_gets_only_the_commits_of_its_own_org() {
         watches[index].until_row(&id, &foreign).await;
         assert!(watches[index].seq > top, "the commit of {slug} has a seq above each other socket: {} <= {top}", watches[index].seq);
     }
+    // Each probe is written first; then each socket is read up to its own probe, and the probes of the other orgs are
+    // foreign ids too.
+    let mut probes = BTreeMap::new();
+    for slug in ORGS {
+        let probe = write_note(world, slug, &format!("p-{slug}")).await;
+        written.get_mut(slug).unwrap().insert(probe.clone());
+        probes.insert(slug, probe);
+    }
     for watch in &mut watches {
-        let probe = write_note(world, watch.slug, &format!("p-{}", watch.slug)).await;
         let foreign = foreign_of(&written, watch.slug);
-        watch.until_row(&probe, &foreign).await;
+        watch.until_row(&probes[watch.slug], &foreign).await;
     }
     drop(watches);
     stop_world(world).await;
@@ -364,6 +388,9 @@ async fn e3_a_kill_of_the_shared_shard_leaves_the_own_process_org() {
     let solo = handle_of(world, SOLO);
     assert_ne!(solo.generation, shared.generation, "the org of the plan that does not share has a shard of its own");
     let (mut solo_watch, _) = watch(&scene, SOLO).await;
+    // The start time tells the solo shard from a new process with the same pid (`/proc`; another system has none).
+    let solo_start = start_of(solo.pid);
+    assert!(solo_start.is_some() || !cfg!(target_os = "linux"), "the start time of the solo shard");
     let mut events = world.lifecycle.events();
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(i32::try_from(shared.pid).unwrap()), nix::sys::signal::Signal::SIGKILL).unwrap();
     let exit = tokio::time::timeout(HANG_GUARD, shared.ended()).await.expect("the shard ended");
@@ -380,6 +407,7 @@ async fn e3_a_kill_of_the_shared_shard_leaves_the_own_process_org() {
 
     let now = handle_of(world, SOLO);
     assert_eq!((now.generation, now.pid), (solo.generation, solo.pid), "the org of its own process keeps its shard");
+    assert_eq!(start_of(now.pid), solo_start, "the solo shard is the same process");
     assert!(!now.has_ended());
     let solo_row = write_note(world, SOLO, "r2-s1").await;
     let foreign: BTreeSet<String> = rows.iter().filter(|(slug, _)| **slug != SOLO).map(|(_, id)| id.clone()).collect();
@@ -401,7 +429,7 @@ async fn e3_a_kill_of_the_shared_shard_leaves_the_own_process_org() {
     let world = &scene.world;
     for slug in SHARED {
         let ids = watch(&scene, slug).await.1;
-        assert!(ids.contains(&rows[slug]), "{slug} opens again with its row: {ids:?}");
+        assert_eq!(ids, BTreeSet::from([rows[slug].clone()]), "{slug} opens again with exactly its own row");
     }
     let again = handle_of(world, SHARED[0]);
     assert_ne!(again.generation, shared.generation, "a new shard");
@@ -424,7 +452,12 @@ async fn e4_orgs_with_other_packages_share_a_shard_and_serve_other_routes() {
     world.run(package_op("a1", PackageCommand::Install, &[&spec])).await.unwrap();
     assert_eq!(world.hello("a1").await, "extra 1.0.0");
     write_note(&world, "a2", "r-a2").await;
-    assert_eq!(world.hello("a2").await, "404", "the org without the package has no such route");
+    // The 404 of a2 comes from its shard: its body is not the router's 404 page of an org that does not exist.
+    let (status, shard_404) = world.http("a2", "GET", "/api/extra/hello", None).await;
+    assert_eq!(status, 404, "the org without the package has no such route: {shard_404}");
+    let (status, router_404) = world.http("nosuch", "GET", "/api/extra/hello", None).await;
+    assert_eq!(status, 404, "{router_404}");
+    assert_ne!(dechunk(&shard_404), dechunk(&router_404), "the 404 of a2 is the shard's, not the router's");
     let (one, two) = (handle_of(&world, "a1"), handle_of(&world, "a2"));
     assert_eq!(one.generation, two.generation, "the two orgs share a shard");
     assert_ne!(world.build_key("a1").await, world.build_key("a2").await, "each org opens its own build");
@@ -439,8 +472,8 @@ async fn stop_world(world: &World) {
     assert!(stopped.shards_left.is_empty() && stopped.orgs_left.is_empty(), "{stopped:?}");
 }
 
-/// The start time of the process `pid` (field 22 of `/proc/<pid>/stat`).
-#[cfg(target_os = "linux")]
+/// The start time of the process `pid` (field 22 of `/proc/<pid>/stat`); `None` with no such file (also on a system with
+/// no `/proc`).
 fn start_of(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
@@ -541,7 +574,10 @@ struct Router {
     child: tokio::process::Child,
     root: PathBuf,
     http: std::net::SocketAddr,
-    log: tokio::task::JoinHandle<String>,
+    /// The task that reads the log; [`Router::stop`] takes it.
+    log: Option<tokio::task::JoinHandle<String>>,
+    /// Each line of the log, as it comes.
+    lines: tokio::sync::mpsc::UnboundedReceiver<String>,
     // The router writes nothing to stdout after its ready line; the pipe stays open until the end of the router.
     _stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
 }
@@ -569,10 +605,17 @@ impl Router {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap());
+        let (sender, lines) = tokio::sync::mpsc::unbounded_channel();
         let log = ferrobase_spawn::spawn(async move {
             let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text).await;
+            let mut line = String::new();
+            // An error of the read ends the log as its end does.
+            while stderr.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+                let _ = sender.send(line.clone());
+                text.push_str(&line);
+                line.clear();
+            }
             text
         });
         let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
@@ -581,7 +624,20 @@ impl Router {
         let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("the ready line of the router: {line:?}"));
         assert_eq!(ready["event"], "ready", "{ready}");
         let http = ready["httpAddress"].as_str().unwrap().parse().unwrap();
-        Router { child, root: root.to_path_buf(), http, log, _stdout: stdout }
+        Router { child, root: root.to_path_buf(), http, log: Some(log), lines, _stdout: stdout }
+    }
+
+    /// Waits for the first line of the log from now on that holds each of `parts`.
+    async fn wait_log(&mut self, parts: &[&str]) {
+        let wait = async {
+            while let Some(line) = self.lines.recv().await {
+                if parts.iter().all(|part| line.contains(part)) {
+                    return;
+                }
+            }
+            panic!("the log of the router ended with no line of {parts:?}");
+        };
+        tokio::time::timeout(HANG_GUARD, wait).await.unwrap_or_else(|_| panic!("a line of {parts:?}"));
     }
 
     /// The pid of the router.
@@ -609,12 +665,59 @@ impl Router {
     }
 
     /// Sends SIGTERM and waits for the end: the exit status and the log.
-    async fn stop(mut self) -> (std::process::ExitStatus, String) {
+    async fn stop(&mut self) -> (std::process::ExitStatus, String) {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(self.pid()).unwrap());
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
         let status = tokio::time::timeout(HANG_GUARD, self.child.wait()).await.expect("the router ended").unwrap();
-        let log = tokio::time::timeout(HANG_GUARD, self.log).await.expect("the log ended").unwrap();
+        let log = self.log.take().expect("one stop");
+        let log = tokio::time::timeout(HANG_GUARD, log).await.expect("the log ended").unwrap();
         (status, log)
+    }
+}
+
+/// The clean-up of a router child on each path (ruling 57; a test that fails leaves its children too): `kill_on_drop`
+/// kills only the router, and each shard and each job leads a process group of its own. So the drop kills the router,
+/// then each process of a pid file below `run/` (`run/<shard>/<generation>.pid` and `run/jobs/<pid>.pid`) that still
+/// has the start time of its file, with its group, and waits for their end: a poll of `/proc` with `HANG_GUARD` as its
+/// bound, with no panic (a panic in a drop during a panic ends the process).
+#[cfg(target_os = "linux")]
+impl Drop for Router {
+    fn drop(&mut self) {
+        use nix::{
+            sys::signal::{Signal, kill, killpg},
+            unistd::Pid,
+        };
+        let _ = self.child.start_kill();
+        let mut stack = vec![self.root.join("run")];
+        let mut killed = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "pid") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let mut parts = text.split_whitespace();
+                let pid = parts.next().and_then(|pid| pid.parse::<u32>().ok());
+                let start = parts.next().and_then(|start| start.parse::<u64>().ok());
+                let Some(pid) = pid.filter(|pid| *pid > 1) else { continue };
+                if start.is_some() && !crate::org_ops::gone(pid, start) {
+                    let raw = Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX));
+                    let _ = killpg(raw, Signal::SIGKILL);
+                    let _ = kill(raw, Signal::SIGKILL);
+                    killed.push((pid, start));
+                }
+            }
+        }
+        let since = std::time::Instant::now();
+        while killed.iter().any(|(pid, start)| !crate::org_ops::gone(*pid, *start)) && since.elapsed() < HANG_GUARD {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
@@ -645,7 +748,7 @@ fn e5_the_stop_of_the_router_leaves_no_process_no_socket_and_no_run_directory() 
     let (_parent, root, spec) = binary_root();
     let runtime = crate::org_ops::runtime();
     runtime.block_on(async {
-        let router = Router::start(&root, false).await;
+        let mut router = Router::start(&root, false).await;
         router.cli(&["org", "package", "a1", "install", &spec]).await;
         assert_eq!(router.http("a1", "GET", "/api/extra/hello", &Value::Null).await, (200, "extra 1.0.0".to_string()));
         for slug in ["a2", SOLO] {
@@ -653,7 +756,6 @@ fn e5_the_stop_of_the_router_leaves_no_process_no_socket_and_no_run_directory() 
             assert_eq!(status, 200, "{slug}: {text}");
         }
         let shards = shard_runs(&root);
-        let _clean_up: Vec<crate::org_ops::KillAtDrop> = shards.iter().map(|shard| crate::org_ops::KillAtDrop(shard.pid)).collect();
         assert_eq!(shards.len(), 2, "the shared shard and the solo shard: {shards:?}");
         for shard in &shards {
             let dir = root.join("run").join(&shard.name).join(&shard.generation);
@@ -667,6 +769,67 @@ fn e5_the_stop_of_the_router_leaves_no_process_no_socket_and_no_run_directory() 
         assert_eq!(processes_naming(&root), Vec::<String>::new(), "no process is left: {log}");
         assert_eq!(sockets_below(&root), Vec::<PathBuf>::new(), "no socket is left");
         assert_eq!(run_leftovers(&root), Vec::<PathBuf>::new(), "no run directory and no pid file is left");
+    });
+}
+
+/// E5, a job in flight (ruling R-9-2): the router gets SIGTERM while a package command runs that ignores SIGTERM. The
+/// stop leaves the pid file of the job, its open operation and its copy (by design); the next start of the router reaps
+/// the job and restores the operation before its ready line. After it, no pid file is below `run/`, the store has no
+/// open operation, and no copy (also no `.part` copy) is below `control/deploy/a1/`.
+#[cfg(target_os = "linux")]
+#[test]
+fn e5_a_job_at_sigterm_is_reaped_and_restored_at_the_next_start() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let (parent, root, spec) = binary_root();
+    let gates = parent.path().join("gates");
+    let deploy = root.join("control/deploy/a1");
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> =
+            std::fs::read_dir(dir).map(|names| names.flatten().map(|entry| entry.path()).collect()).unwrap_or_default();
+        found.sort();
+        found
+    };
+    let runtime = crate::org_ops::runtime();
+    runtime.block_on(async {
+        std::fs::write(gates.join("hang-package"), "").unwrap();
+        let started = crate::org_ops::fifo(&gates.join("package-started"));
+        let mut started = tokio::io::BufReader::new(tokio::net::unix::pipe::Receiver::from_file(started).unwrap());
+        let mut router = Router::start(&root, false).await;
+        let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+            .arg("--root")
+            .arg(&root)
+            .args(["org", "package", "a1", "install", &spec])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)).await.expect("the command started").unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        let _clean_up = crate::org_ops::KillAtDrop(job);
+        // The command can start before the router writes its pid file: the router logs the file.
+        router.wait_log(&["a job started", &job.to_string()]).await;
+        let pid_file = root.join("run/jobs").join(format!("{job}.pid"));
+        assert!(pid_file.is_file(), "the job has its pid file while it runs");
+        assert!(!entries(&deploy).is_empty(), "the operation has its copy while the job runs");
+
+        let (status, log) = router.stop().await;
+        assert!(status.success(), "the router ended with {status}: {log}");
+        tokio::time::timeout(HANG_GUARD, cli.wait()).await.expect("the CLI ended").unwrap();
+        assert!(pid_file.is_file(), "the stop leaves the pid file of the job (R-9-2)");
+        std::fs::remove_file(gates.join("hang-package")).unwrap();
+
+        // The ready line comes after the reap and the restore of the cut operation.
+        let mut router = Router::start(&root, false).await;
+        assert_eq!(run_leftovers(&root), Vec::<PathBuf>::new(), "no pid file is left below run/");
+        assert_eq!(entries(&deploy), Vec::<PathBuf>::new(), "no copy and no .part copy is left");
+        let (status, log) = router.stop().await;
+        assert!(status.success(), "the router ended with {status}: {log}");
+        let store = ferrobase_router::store::Store::open_file(&root.join(ferrobase_router::store::STORE_FILE)).unwrap();
+        assert!(store.open_operations().await.unwrap().is_empty(), "no operation is open");
     });
 }
 
@@ -700,11 +863,10 @@ fn x1_a_shard_of_the_router_binary_holds_no_inherited_descriptor() {
     let (_parent, root, _) = binary_root();
     let runtime = crate::org_ops::runtime();
     runtime.block_on(async {
-        let router = Router::start(&root, true).await;
+        let mut router = Router::start(&root, true).await;
         let (status, text) = router.http("a1", "POST", "/api/demo/note", &note("r-a1")).await;
         assert_eq!(status, 200, "{text}");
         let shards = shard_runs(&root);
-        let _clean_up: Vec<crate::org_ops::KillAtDrop> = shards.iter().map(|shard| crate::org_ops::KillAtDrop(shard.pid)).collect();
         let [shard] = shards.as_slice() else { panic!("one shard runs: {shards:?}") };
 
         let router_fds = descriptors(router.pid());
@@ -733,6 +895,10 @@ async fn e6_e1_and_e5_over_the_root_helper() {
     let scene = scene(Mode::Helper).await;
     each_org_at_its_own_host(&scene, Mode::Helper).await;
     let world = &scene.world;
+    // A package job runs before the stop, so the check of `run/` below covers the jobs in `Helper` mode too.
+    let spec = world.spec("extra-1.0.0");
+    world.run(crate::org_ops::package_op("a1", ferrobase_router::admin::PackageCommand::Install, &[&spec])).await.unwrap();
+    assert_eq!(world.hello("a1").await, "extra 1.0.0");
     let (shared, solo) = placement_of(world);
     let pids = [(shared.pid, start_of(shared.pid)), (solo.pid, start_of(solo.pid))];
     stop_world(world).await;

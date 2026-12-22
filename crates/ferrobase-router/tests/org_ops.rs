@@ -147,7 +147,7 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// Makes the FIFO `path` and opens it for read and write: the open does not wait for a peer.
-fn fifo(path: &Path) -> std::fs::File {
+pub(crate) fn fifo(path: &Path) -> std::fs::File {
     nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
 }
