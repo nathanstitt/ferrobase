@@ -1141,11 +1141,84 @@ pub(crate) fn compile(
         step.flow(id);
         return Ok(None);
     }
+    compile_marked(step, id, code, worklets_version, file)
+}
+
+/// React Compiler on the module `id`, with a `'worklet'` directive in each function of an auto-worklet position
+/// first when the build writes them ([`Build::worklet_directives`](crate::react_compiler::Build::worklet_directives))
+/// and the worklets transform reads the module after the compiler (see [`compile`]). The native build and the web
+/// build share it; only the native build skips a Flow module before it.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the directive step, or the error of [`Step::run`].
+pub(crate) fn compile_marked(
+    step: &Step,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<crate::react_compiler::Module>, BuildError> {
     let marks = step.build().worklet_directives() && worklets_version.is_some() && swc::needs_worklets(id, code) && step.wants(id, code);
     let marked = if marks { swc::worklet_directives(&file(), id, code)? } else { None };
     match marked {
         Some((marked, insertions)) => step.run_marked(id, &marked, &insertions),
         None => step.run(id, code),
+    }
+}
+
+/// The transforms of the web build on the source of the module `id` (after One's patches and the env scan), or
+/// `None` when none changed it: React Compiler (`step`, when the setting is on) with the `'worklet'` directives
+/// ([`compile_marked`]), then the worklets transform for the web (`swc::web_worklets`) when `worklets_version` is
+/// given and the gate takes the module (`swc::needs_worklets`, as in the native build). With `maps`, the map of the
+/// compiler joined with the map of the worklets transform. The web build has no codegen and no Flow strip: a module
+/// that the gate takes and SWC cannot read fails. Each error of an SWC step is a [`BuildError::WebTransform`].
+///
+/// # Errors
+///
+/// A [`BuildError::WebTransform`] of the directive step or of the worklets transform, a module of Reanimated or
+/// worklets in an app with no `react-native-worklets` ([`worklets_missing`]), or the error of [`Step::run`].
+pub(crate) fn web_transforms(
+    app: &Path,
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    maps: bool,
+) -> Result<Option<Stepped>, BuildError> {
+    let file = || display(app, Path::new(id));
+    if worklets_version.is_none() && is_worklets_package_code(id) {
+        return Err(on_web(worklets_missing(app, file())));
+    }
+    let compiled = match step {
+        Some(step) => compile_marked(step, id, code, worklets_version, file).map_err(on_web)?,
+        None => None,
+    };
+    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    let Some(version) = worklets_version.filter(|_| swc::needs_worklets(id, code)) else {
+        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+    };
+    let stepped = swc::web_worklets(&file(), code, version, maps).map_err(on_web)?;
+    let compiler_map = compiled.and_then(|module| module.map);
+    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+}
+
+/// The `version` of the app's `react-native-worklets` for the web build: as [`worklets_version`], with the web
+/// build's error.
+///
+/// # Errors
+///
+/// A [`BuildError::WebTransform`] (step `worklets`) when the package file is not JSON or has no `version` text, and
+/// a [`BuildError::Io`] when it cannot be read.
+pub(crate) fn web_worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
+    worklets_version(app).map_err(on_web)
+}
+
+/// The error of a step that the web build shares with the native build, as the web build reports it.
+fn on_web(error: BuildError) -> BuildError {
+    match error {
+        BuildError::NativeTransform { step, file, reason } => BuildError::WebTransform { step, file, reason },
+        other => other,
     }
 }
 
