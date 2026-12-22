@@ -554,25 +554,23 @@ impl NativePlugin {
         checked.map(|_| ()).map_err(|refusal| self.refused_file(importer, specifier, refusal))
     }
 
-    /// G47: the `exports` file of a tsconfig alias to a package directory (`resolve::AliasEntries`), when it is not the
-    /// file `resolved` that the alias gave, resolved from `origin` and judged as any import: the server guard and the
-    /// read rule with the alias as written, and the one-copy backstop (from `copy_origin`) by the package's bare
-    /// specifier. `None` keeps `resolved`. The plugin gives the result itself, because Rolldown would resolve the
-    /// alias from the importer again.
+    /// G47: the bare specifier and the resolution (from `origin`) of the `exports` file of a tsconfig alias to a package
+    /// directory (`resolve::AliasEntries`), when it is not the file `resolved` that the alias gave. `None` keeps
+    /// `resolved`.
     async fn alias_entry(
         &self,
         ctx: &PluginContext,
         importer: &str,
-        (origin, copy_origin): (&str, &str),
+        origin: &str,
         args: &HookResolveIdArgs<'_>,
         resolved: &ResolvedId,
-    ) -> Result<Option<HookResolveIdOutput>, anyhow::Error> {
+    ) -> Result<Option<(String, ResolvedId)>, anyhow::Error> {
         let (Some(entries), Some(tsconfig)) = (&self.alias_entries, &self.tsconfig) else { return Ok(None) };
         if importer.starts_with('\0') || resolved.id.starts_with('\0') {
             return Ok(None);
         }
         let key = || format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier);
-        let (bare, file) = match entries.package_entry(tsconfig, Path::new(copy_origin), args.specifier, args.kind) {
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), importer, args.specifier, args.kind) {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(error) => return Err(self.fail(key(), error)),
@@ -581,7 +579,7 @@ impl NativePlugin {
             return Ok(None);
         }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        let Ok(entry) = ctx.resolve(&file.to_string_lossy(), Some(copy_origin), Some(options)).await? else {
+        let Ok(entry) = ctx.resolve(&file.to_string_lossy(), Some(origin), Some(options)).await? else {
             let reason = format!("the package entry {bare} of the tsconfig alias does not resolve");
             let error = BuildError::UnsupportedImport {
                 importer: display(&self.app, Path::new(importer)),
@@ -590,15 +588,7 @@ impl NativePlugin {
             };
             return Err(self.fail(key(), error));
         };
-        if self.is_server_file(entry.id.as_str()) {
-            return Err(self.refuse(importer, args.specifier));
-        }
-        self.check_target(origin, args.specifier, entry.id.as_str())?;
-        if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, &bare, entry.id.as_str()) {
-            return Err(self.fail(key(), error));
-        }
-        self.record(importer, args.specifier, entry.id.as_str());
-        Ok(Some(HookResolveIdOutput::from_resolved_id(entry)))
+        Ok(Some((bare, entry)))
     }
 
     /// uniwind's resolver rules (`uniwind::native_resolve`) for the request of `args`, which resolved to `resolved`:
@@ -653,6 +643,22 @@ impl NativePlugin {
 impl Plugin for NativePlugin {
     fn name(&self) -> Cow<'static, str> {
         "ferrobase:one-entry-native".into()
+    }
+
+    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build.
+    async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
+    }
+
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
+    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
     }
 
     /// The entry; the route files that it imports, by their path relative to the app; the refusal of
@@ -757,13 +763,22 @@ impl Plugin for NativePlugin {
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
                 let app_origin = self.app.join("package.json").display().to_string();
                 let copy_origin = if from_app { app_origin.as_str() } else { origin };
-                if !rewrite && let Some(entry) = self.alias_entry(ctx, importer, (origin, copy_origin), args, &resolved).await? {
-                    return Ok(Some(entry));
-                }
+                // G47: an alias to a package directory takes the package's `exports` file, which the steps below judge as
+                // the alias's result (the read rule with the alias as written, the backstop by the bare specifier).
+                let entry = if rewrite { None } else { self.alias_entry(ctx, importer, copy_origin, args, &resolved).await? };
+                let (resolved, copy_specifier, own_entry) = match entry {
+                    Some((bare, entry)) => {
+                        if self.is_server_file(entry.id.as_str()) {
+                            return Err(self.refuse(importer, args.specifier));
+                        }
+                        (entry, bare, true)
+                    }
+                    None => (resolved, args.specifier.to_string(), false),
+                };
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
-                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, args.specifier, resolved.id.as_str()) {
+                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, &copy_specifier, resolved.id.as_str()) {
                     return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
@@ -771,8 +786,8 @@ impl Plugin for NativePlugin {
                     return Ok(Some(redirected));
                 }
                 self.record(importer, args.specifier, resolved.id.as_str());
-                // Rolldown would resolve the request again from the importer, not from the app.
-                Ok((pinned || from_app).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+                // Rolldown would resolve the request again from the importer, not from the app (nor the alias's entry).
+                Ok((pinned || from_app || own_entry).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
             Err(error) if uniwind_pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
@@ -970,7 +985,9 @@ impl Plugin for NativePlugin {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId
+        HookUsage::BuildStart
+            | HookUsage::WatchChange
+            | HookUsage::ResolveId
             | HookUsage::Load
             | HookUsage::Transform
             | HookUsage::RenderChunk

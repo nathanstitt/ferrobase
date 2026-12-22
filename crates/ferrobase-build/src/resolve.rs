@@ -270,15 +270,17 @@ impl AliasEntries {
         Self { app: app.to_path_buf(), resolver }
     }
 
-    /// The bare specifier and the file of `specifier` imported from `origin` when a tsconfig alias maps it to a
-    /// directory of a package with `exports` (see [`AliasEntries`]); `None` when the alias result stands.
+    /// The bare specifier and the file of `specifier` of the module `importer`, resolved from `origin`, when a tsconfig
+    /// alias maps it to a directory of a package with `exports` (see [`AliasEntries`]); `None` when the alias result
+    /// stands.
     ///
     /// # Errors
-    /// `BuildError::UnsupportedImport` when the package's `exports` give a file outside the package.
+    /// `BuildError::UnsupportedImport` (naming `importer`) when the package's `exports` give a file outside the package.
     pub(crate) fn package_entry(
         &self,
         tsconfig: &Tsconfig,
         origin: &Path,
+        importer: &str,
         specifier: &str,
         kind: rolldown_common::ImportKind,
     ) -> Result<Option<(String, PathBuf)>, BuildError> {
@@ -289,20 +291,28 @@ impl AliasEntries {
         for target in tsconfig.alias_targets(specifier) {
             let Some(target_text) = target.to_str() else { continue };
             let Ok(found) = self.resolver.resolve(Some(origin), target_text, kind, false) else { continue };
-            // The resolver took a file (`x` as `x.js`), not the directory: the alias names a file.
-            let Ok(directory) = target.canonicalize() else { return Ok(None) };
-            if !directory.is_dir() || !Path::new(found.path.as_str()).starts_with(&directory) {
+            let target = normalize(&target);
+            if !target.is_dir() || is_file_of(&target, Path::new(found.path.as_str())) {
                 return Ok(None);
             }
-            return self.exports_entry(origin, specifier, &normalize(&target), kind);
+            return self.exports_entry(importer, specifier, &target, kind);
         }
         Ok(None)
+    }
+
+    /// Drops what the resolver has cached (files, directories, `package.json` files, misses). The plugins call it at the
+    /// start of each build (`build_start`) and on each changed file of a dev session (`watch_change`; an HMR task runs no
+    /// `build_start`), so that a dev session sees the packages as they are now. That covers each event on which
+    /// rolldown_dev clears Rolldown's own resolver (a created or deleted file, a `package.json` change, a full build, the
+    /// task after a failed one); this resolver serves only alias imports, so clearing it more often costs little.
+    pub(crate) fn clear_cache(&self) {
+        self.resolver.clear_cache();
     }
 
     /// The `exports` file of the directory `target` (lexical) of a package, by the package's bare specifier.
     fn exports_entry(
         &self,
-        origin: &Path,
+        importer: &str,
         specifier: &str,
         target: &Path,
         kind: rolldown_common::ImportKind,
@@ -315,7 +325,8 @@ impl AliasEntries {
             return Ok(None);
         };
         let Some(name) = json.get("name").and_then(serde_json::Value::as_str).filter(|name| !name.is_empty()) else { return Ok(None) };
-        if json.get("exports").is_none() {
+        // `"exports": null` is no `exports`, as in Node (PACKAGE_SELF_RESOLVE, PACKAGE_EXPORTS_RESOLVE).
+        if json.get("exports").is_none_or(serde_json::Value::is_null) {
             return Ok(None);
         }
         let Ok(rest) = target.strip_prefix(&lexical) else { return Ok(None) };
@@ -330,7 +341,7 @@ impl AliasEntries {
         let Some(canonical) = inside else {
             let label = crate::sources::import_label(&self.app, found.path.as_str());
             return Err(BuildError::UnsupportedImport {
-                importer: crate::sources::import_label(&self.app, &origin.to_string_lossy()),
+                importer: crate::sources::import_label(&self.app, importer),
                 import: specifier.to_string(),
                 reason: format!(
                     "the tsconfig alias names a directory of the package {name}, which resolves through its `exports` to {label}, a file outside the package"
@@ -339,6 +350,16 @@ impl AliasEntries {
         };
         Ok(Some((bare, canonical)))
     }
+}
+
+/// Whether `found` (canonical), which the resolver gave for the path `target` (lexical, a directory), is a file named
+/// `<target>.<ext>` next to it: the resolver tries a file before a directory, so the alias then names that file. Any
+/// other result is the directory's, also a `main` that points out of the directory (`sub/package.json` with
+/// `"main": "../dist/sub.cjs"`).
+fn is_file_of(target: &Path, found: &Path) -> bool {
+    let (Some(name), Some(found_name)) = (target.file_name(), found.file_name()) else { return false };
+    let prefix = format!("{}.", name.to_string_lossy());
+    found_name.to_string_lossy().starts_with(&prefix) && target.with_file_name(found_name).canonicalize().is_ok_and(|file| file == found)
 }
 
 /// The package of an alias target (lexical, absolute) inside the app, by its lexical root and its canonical root. Below
@@ -489,7 +510,8 @@ mod tests {
 
     fn entry(app: &Path, specifier: &str, kind: rolldown_common::ImportKind) -> Option<(String, PathBuf)> {
         let (entries, tsconfig) = entries(app);
-        entries.package_entry(&tsconfig, &app.join("app/index.tsx"), specifier, kind).unwrap()
+        let importer = app.join("app/index.tsx");
+        entries.package_entry(&tsconfig, &importer, &importer.to_string_lossy(), specifier, kind).unwrap()
     }
 
     const DUAL_ALIASES: &str =
@@ -529,13 +551,47 @@ mod tests {
         put(&app, "node_modules/user/index.js", "export default 1\n");
         let (entries, tsconfig) = entries(&app);
         let origin = app.join("node_modules/user/index.js");
-        assert_eq!(entries.package_entry(&tsconfig, &origin, "fx-dual", Import).unwrap(), None);
+        assert_eq!(entries.package_entry(&tsconfig, &origin, &origin.to_string_lossy(), "fx-dual", Import).unwrap(), None);
+        // `"exports": null` is no `exports` (Node's PACKAGE_SELF_RESOLVE and PACKAGE_EXPORTS_RESOLVE skip it).
+        let (_dir, app) = alias_app(DUAL_ALIASES);
+        dual_package(&app.join("node_modules/fx-dual"), r#"{"name":"fx-dual","main":"cjs.cjs","module":"esm.js","exports":null}"#);
+        assert_eq!(entry(&app, "fx-dual", Import), None);
         // A directory of the app, whose own package.json has `exports`: the app is no package here.
         let (_dir, app) = alias_app(r#"{"compilerOptions":{"paths":{"~/*":["./*"]}}}"#);
         put(&app, "package.json", r#"{"name":"tiny","exports":{".":"./lib/other.js","./lib":"./lib/other.js"}}"#);
         put(&app, "lib/index.js", "export default 1\n");
         put(&app, "lib/other.js", "export default 2\n");
         assert_eq!(entry(&app, "~/lib", Import), None);
+    }
+
+    /// A subpath directory whose `package.json` points its `main` out of the directory (the old subpath pattern,
+    /// `sub/package.json` with `"main": "../dist/sub.cjs"`) is a directory, not a file alias: it takes the `exports` file.
+    #[test]
+    fn a_subpath_directory_with_a_main_outside_it_takes_the_exports_file() {
+        let (_dir, app) = alias_app(r#"{"compilerOptions":{"paths":{"fx-dual/sub":["./node_modules/fx-dual/sub"]}}}"#);
+        let package = app.join("node_modules/fx-dual");
+        put(&package, "package.json", r#"{"name":"fx-dual","exports":{"./sub":{"import":"./dist/sub.mjs","require":"./dist/sub.cjs"}}}"#);
+        put(&package, "sub/package.json", r#"{"main":"../dist/sub.cjs"}"#);
+        put(&package, "dist/sub.cjs", "module.exports = 1\n");
+        put(&package, "dist/sub.mjs", "export default 1\n");
+        let package = package.canonicalize().unwrap();
+        assert_eq!(
+            entry(&app, "fx-dual/sub", rolldown_common::ImportKind::Import),
+            Some(("fx-dual/sub".to_string(), package.join("dist/sub.mjs")))
+        );
+    }
+
+    /// A package inside the app and not in `node_modules` (`packages/ui`): the nearest `package.json` below the app.
+    #[test]
+    fn a_directory_alias_to_a_package_of_the_app_takes_its_exports() {
+        let (_dir, app) = alias_app(r#"{"compilerOptions":{"paths":{"@acme/ui":["./packages/ui"],"@acme/ui/*":["./packages/ui/*"]}}}"#);
+        dual_package(&app.join("packages/ui"), &DUAL.replace("fx-dual", "@acme/ui"));
+        let package = app.join("packages/ui");
+        assert_eq!(entry(&app, "@acme/ui", rolldown_common::ImportKind::Import), Some(("@acme/ui".to_string(), package.join("esm.js"))));
+        assert_eq!(
+            entry(&app, "@acme/ui/sub", rolldown_common::ImportKind::Import),
+            Some(("@acme/ui/sub".to_string(), package.join("sub/esm.js")))
+        );
     }
 
     #[cfg(unix)]
@@ -560,9 +616,13 @@ mod tests {
         std::fs::remove_file(package.join("esm.js")).unwrap();
         std::os::unix::fs::symlink(app.join("elsewhere.js"), package.join("esm.js")).unwrap();
         let (entries, tsconfig) = entries(&app);
-        let result = entries.package_entry(&tsconfig, &app.join("app/index.tsx"), "fx-dual", rolldown_common::ImportKind::Import);
+        // Resolved from the app (as a one-copy import or a linked package's import is): the error names the importer.
+        let origin = app.join("package.json");
+        let importer = app.join("app/index.tsx");
+        let result = entries.package_entry(&tsconfig, &origin, &importer.to_string_lossy(), "fx-dual", rolldown_common::ImportKind::Import);
         match result {
             Err(BuildError::UnsupportedImport { importer, import, reason }) => {
+                assert_eq!(importer, "app/index.tsx");
                 assert_eq!(import, "fx-dual");
                 assert!(reason.contains("fx-dual"), "{reason}");
                 assert!(!format!("{importer} {reason}").contains(app.to_str().unwrap()), "{importer} {reason}");

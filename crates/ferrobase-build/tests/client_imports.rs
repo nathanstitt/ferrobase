@@ -8,7 +8,7 @@ use crate::native_app;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
+use ferrobase_build::dev::{ChangeKind, DevOptions, DevWeb, FileChange, LazyError};
 use ferrobase_build::{
     BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, Diagnostic, NativeOptions, Platform, build_native, build_web,
 };
@@ -943,4 +943,39 @@ async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import
     }
     let pairs: Vec<(Mode, char)> = failing.iter().map(|(mode, case, _)| (*mode, *case)).collect();
     assert!(failing.is_empty(), "the alias gave another file than the bare import (mode, case): {pairs:?}\n{failing:#?}");
+}
+
+/// G47, in a dev session: the package entry of an alias follows a change of the package. A package of the app
+/// (`lib/ui`, not in `node_modules`) renames its `exports` file between two builds; the next build takes the new file,
+/// with no error (a resolver cache kept from the first build would give the old file, which no longer exists).
+#[tokio::test]
+async fn a_dev_build_takes_the_new_exports_file_of_an_aliased_package() {
+    let fixture = alias_app(Mode::DevNative, "\"@acme/ui\": [\"./lib/ui\"]", "@acme/ui", "ui-user");
+    let root = &fixture.root;
+    let ui = root.join("lib/ui");
+    write(&ui, "package.json", "{\"name\": \"@acme/ui\", \"main\": \"main.js\", \"exports\": {\".\": \"./a.js\"}}");
+    write(&ui, "main.js", "export const marker = 'MARKER_UI_MAIN'\n");
+    write(&ui, "a.js", "export const marker = 'MARKER_UI_A'\n");
+    // The stand-in `ui-user` of `alias_app` imports `@acme/ui` bare, which only the alias resolves: the route alone.
+    write(root, "app/index.tsx", "import * as dep from '@acme/ui'\nexport default function Page() { return JSON.stringify([dep]) }\n");
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    assert!(text.contains("MARKER_UI_A") && !text.contains("MARKER_UI_MAIN"), "the first build did not take the exports file");
+    write(&ui, "b.js", "export const marker = 'MARKER_UI_B'\n");
+    write(&ui, "package.json", "{\"name\": \"@acme/ui\", \"main\": \"main.js\", \"exports\": {\".\": \"./b.js\"}}");
+    std::fs::remove_file(ui.join("a.js")).unwrap();
+    write(root, "app/index.tsx", "import * as dep from '@acme/ui'\nexport default function Page() { return JSON.stringify([dep, 2]) }\n");
+    let changes = [
+        FileChange { path: ui.join("b.js"), kind: ChangeKind::Create },
+        FileChange { path: ui.join("package.json"), kind: ChangeKind::Update },
+        FileChange { path: ui.join("a.js"), kind: ChangeKind::Delete },
+        FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+    ];
+    let task = dev.change(&changes).await;
+    let result = task.build.map(|_| ());
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    dev.close().await.unwrap();
+    result.unwrap_or_else(|errors| panic!("the build after the rename failed: {errors:#?}"));
+    assert!(text.contains("MARKER_UI_B"), "the build after the rename did not take the new exports file");
 }

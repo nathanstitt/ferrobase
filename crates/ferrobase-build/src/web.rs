@@ -293,7 +293,7 @@ impl OneEntryPlugin {
             return Ok(None);
         }
         let key = || format!("{}\0{}", display_name(&self.app, Path::new(importer)), args.specifier);
-        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), args.specifier, args.kind) {
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), importer, args.specifier, args.kind) {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(error) => return Err(self.record_error(key(), error)),
@@ -583,6 +583,22 @@ fn display_name(app: &Path, file: &Path) -> String {
 impl Plugin for OneEntryPlugin {
     fn name(&self) -> Cow<'static, str> {
         "ferrobase:one-entry".into()
+    }
+
+    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build.
+    async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
+    }
+
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
+    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
     }
 
     /// The entry; the route files that the entry imports, by their path relative to the app; and the
@@ -929,7 +945,7 @@ impl Plugin for OneEntryPlugin {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
+        HookUsage::BuildStart | HookUsage::WatchChange | HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
     }
 }
 
