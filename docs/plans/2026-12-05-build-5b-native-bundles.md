@@ -150,6 +150,7 @@ git add -A && git commit -m "build: native target with Metro's resolve rules, th
 - A TypeScript file gets the TypeScript strip (`no_empty_export: true`) before the worklets pass.
 - A file that got the Flow strip gets no worklets pass.
 - Transform order in the hook after this task: Flow strip, or else worklets.
+- Note: reversed by G43 (nb-g43). One strips Flow, then runs the worklets transform (`@vxrn/compiler` `transformWorklets.ts:164-190`), and packages ship raw worklets. A Flow file that is not a codegen spec now gets the Flow strip, then the worklets pass.
 
 - [ ] **Step 1: Failing tests.** `native_swc.rs`: `worklet_function_gets_its_workletized_form` (input `function f(){'worklet';return 1}` → output contains `__workletHash` and `__initData`); `worklets_reads_tsx` (a `.tsx` id with a typed worklet); `needs_worklets_is_false_for_a_dependency_other_than_reanimated`. `native.rs`: `app_without_reanimated_builds_with_no_worklets_pass` (the generated app; the bundle has no `__workletHash`; Review Focus 2).
 - [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-build --test native_swc --test native` → the new tests fail to compile.
