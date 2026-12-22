@@ -117,6 +117,7 @@ pub fn capture<T>(work: impl FnOnce() -> T) -> (Captured, T) {
 /// default of the thread that awaits, until `work` ends: so a task that `work` spawns on a current-thread runtime
 /// (`#[tokio::test]`) is captured too. On a multi-thread runtime only the threads that carry the context of the work
 /// are captured.
+#[expect(clippy::disallowed_methods, reason = "the default is set for the whole await")]
 pub async fn capture_async<T>(work: impl Future<Output = T>) -> (Captured, T) {
     let (log, dispatch) = new_capture();
     let result = {
