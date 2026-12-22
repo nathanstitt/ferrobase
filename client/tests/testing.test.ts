@@ -176,6 +176,20 @@ it('ready_line_listeners_are_read', async () => {
     await quiet.stop()
 })
 
+// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock); a line with no seed (an app with
+// no seed) gives `undefined`, and a seed of another shape is refused.
+it('ready_line_seed_is_read', async () => {
+    const ready = '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000}}'
+    const seeded = await startServer({ app, binary: readyStub('seeded-server.sh', ready) })
+    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000 })
+    await seeded.stop()
+    const plain = await startServer({ app, binary: readyStub('plain-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
+    expect(plain.seed).toBeUndefined()
+    await plain.stop()
+    const bad = readyStub('bad-seed-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":"1"}}')
+    await expect(startServer({ app, binary: bad })).rejects.toThrow(/seed/)
+})
+
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.
 it('a ready line with a bad listener port rejects', async () => {
     const ready = '{"event":"ready","url":"http://127.0.0.1:1","listeners":{"notes.hello":"4321"}}'
