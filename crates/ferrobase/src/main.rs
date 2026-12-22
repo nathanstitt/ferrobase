@@ -1690,9 +1690,9 @@ fn main() -> ExitCode {
     // code: an org's code, a convert worker or another child must not get a descriptor that the parent leaked (plan 9-2,
     // checklist 41, ruling R-6-D1b). The router passes no descriptor on purpose (the shard binds its own sockets), so
     // there is no list of descriptors to keep; a parent that passes one later must add that list here.
-    // The re-exec with `TZ=UTC` of the lane js-utc must stay before this close (plan 9-2, R-9-UTC): an exec keeps the
-    // inherited descriptors, so the close still sees them. The router starts each shard with `TZ=UTC`, so a shard skips
-    // that exec.
+    // The order of the first steps of `main` (plan 9-2, R-9-UTC): the convert-worker check, then the re-exec with
+    // `TZ=UTC` of the lane js-utc, then this close. An exec keeps the inherited descriptors, so the close still sees
+    // them. The router starts each shard with `TZ=UTC`, so a shard skips that exec.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("shard"))
         && let Err(error) = ferrobase_spawn::close_inherited_fds()
     {
