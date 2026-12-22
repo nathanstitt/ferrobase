@@ -458,6 +458,31 @@ async fn a_compiler_error_after_many_warnings_keeps_its_line() {
     assert!(reason.contains("async generators are unsupported"), "{reason}");
 }
 
+/// G39 (ruling R7): the flags `-w` and `-max-diagnostic-width=80` change only the warnings, not the bytecode. Reuse of
+/// known bytecode depends on it: bytecode from a compile without them stays valid. The input is strict code with
+/// undeclared globals, so hermesc warns on it.
+#[tokio::test]
+async fn the_warning_flags_keep_the_bytecode() {
+    let work = ferrobase_testlog::private_tempdir();
+    let js = work.path().join("bundle.js");
+    let globals: String = (0..400).map(|i| format!("u{i};")).collect();
+    std::fs::write(&js, format!("\"use strict\";function f(){{{globals}}}globalThis.f = f;")).unwrap();
+    let flagged = work.path().join("flagged.hbc");
+    hermes_compile_for_tests(&hermesc(), &js, &flagged).await.unwrap();
+    // The production compile names the file relative to its directory; this one does too, so only the flags differ.
+    let plain = work.path().join("plain.hbc");
+    let run = std::process::Command::new(hermesc().path)
+        .current_dir(work.path())
+        .args(["-emit-binary", "-O", "-out"])
+        .arg(&plain)
+        .arg("bundle.js")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("was not declared"), "the input gives no warning, so the test proves nothing");
+    assert!(std::fs::read(&flagged).unwrap() == std::fs::read(&plain).unwrap(), "the warning flags changed the bytecode");
+}
+
 #[tokio::test]
 async fn plain_js_work_file_is_beside_the_output_and_gone_after_the_build() {
     let work = ferrobase_testlog::private_tempdir();

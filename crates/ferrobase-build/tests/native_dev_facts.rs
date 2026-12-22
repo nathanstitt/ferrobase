@@ -14,7 +14,10 @@ use crate::native_app;
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange};
-use ferrobase_build::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, lower, lower_mapped, lower_patch};
+use ferrobase_build::{
+    DevNative, HermesCompiler, NativeDevOptions, NativeDevOutput, NativeTask, Platform, hermes_compile_for_tests, lower, lower_mapped,
+    lower_patch,
+};
 use native_app::{App, fixture, options, repo};
 use rquickjs::CatchResultExt;
 
@@ -221,16 +224,18 @@ async fn n2_react_lazy_of_app_code_is_in_the_chunk() {
     }
 }
 
-/// Compiles the script `js` with the Hermes compiler of the repo; `what` names the script in a failure.
-fn assert_compiles_with_hermes(what: &str, js: &str) {
-    let hermesc = repo().join("target/hermesc/hermesc");
-    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+/// Compiles the script `js` with the Hermes compiler of the repo through the compile step of the production build
+/// (its flags); `what` names the script in a failure.
+async fn assert_compiles_with_hermes(what: &str, js: &str) {
+    let path = repo().join("target/hermesc/hermesc");
+    assert!(path.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", path.display());
     let work = ferrobase_testlog::private_tempdir();
     let file = work.path().join("bundle.js");
     std::fs::write(&file, js).unwrap();
     let out = work.path().join("bundle.hbc");
-    let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&file).output().unwrap();
-    assert!(run.status.success(), "{what}: hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+    if let Err(error) = hermes_compile_for_tests(&HermesCompiler { path }, &file, &out).await {
+        panic!("{what}: hermesc failed: {error}");
+    }
     assert!(out.metadata().unwrap().len() > 0, "{what}: hermesc wrote no bytecode");
 }
 
@@ -240,7 +245,7 @@ async fn n2_the_lowered_chunk_compiles_with_hermes() {
     for platform in PLATFORMS {
         let (dev, task) = start(&app, platform).await;
         let lowered = lower(&output(platform, &task).chunk).unwrap();
-        assert_compiles_with_hermes(&format!("{platform}: the chunk"), &lowered);
+        assert_compiles_with_hermes(&format!("{platform}: the chunk"), &lowered).await;
         dev.close().await.unwrap();
     }
 }
@@ -255,7 +260,7 @@ async fn n2_a_chunk_with_an_async_generator_compiles_with_hermes() {
     for platform in PLATFORMS {
         let (dev, task) = start(&app, platform).await;
         let lowered = lower(&output(platform, &task).chunk).unwrap();
-        assert_compiles_with_hermes(&format!("{platform}: the chunk"), &lowered);
+        assert_compiles_with_hermes(&format!("{platform}: the chunk"), &lowered).await;
         dev.close().await.unwrap();
     }
 }
@@ -279,7 +284,7 @@ async fn n2_a_lowered_patch_has_no_async_generator() {
         assert!(!patch.code.contains("async function*"), "{platform}: the patch has an async generator: {}", patch.code);
         // A patch runs on its own, so it carries the helpers that its lowered code calls (ruling R2).
         assert!(patch.code.contains("function _wrap_async_generator("), "{platform}: the patch has no helper: {}", patch.code);
-        assert_compiles_with_hermes(&format!("{platform}: the patch"), &patch.code);
+        assert_compiles_with_hermes(&format!("{platform}: the patch"), &patch.code).await;
         dev.close().await.unwrap();
     }
 }
