@@ -452,6 +452,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (20, "7f7c23e6b503171bca78e5c5dff874c32fa4709dc57f3ffea30a64b6276dfadb"),
     // 21: the temporary directories of the step's tests come from `ferrobase-testlog` (mode 0700); the step is the same.
     (21, "f2c667b72453a083d0e192d6a84be0603a69f155b75f87ea221e71525584dc5e"),
+    // 22: one `map(..).unwrap_or_default()` became `map_or_default(..)` for the Rust 1.98 lints; the step is the same.
+    (22, "603dcc6afae0a026024508fe673761eb94a51ce055e85efbd408ff0036ab4f68"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

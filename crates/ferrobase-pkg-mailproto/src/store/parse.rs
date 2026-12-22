@@ -205,7 +205,7 @@ pub fn parse_message(raw: &[u8], limits: &ParseLimits) -> ParsedMessage {
         cc_addresses: root.cc().map_or_default(addresses),
         date: root.date().filter(mail_parser::DateTime::is_valid).and_then(|date| date.to_timestamp().checked_mul(1_000)),
         parts,
-        snippet: snippet(&body_text),
+        snippet: snippet_of(&body_text),
         body_text,
         html_part,
         other_parts,
@@ -260,7 +260,7 @@ fn fold_white_space(text: &str) -> String {
 }
 
 /// The first [`SNIPPET_CHARS`] characters of the text, white space folded.
-fn snippet(text: &str) -> String {
+fn snippet_of(text: &str) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     for word in text.split_whitespace() {
