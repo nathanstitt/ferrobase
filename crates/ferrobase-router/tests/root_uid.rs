@@ -542,12 +542,18 @@ async fn ru1_shards_starts_a_shard_with_the_slot_uid() {
     assert_eq!(status_line(pid, "Uid"), vec![uid.clone(); 4]);
     assert_eq!(status_line(pid, "Gid"), vec![uid; 4]);
     assert_eq!(status_line(pid, "Groups"), Vec::<String>::new(), "no supplementary group");
-    for dir in [world.root.join(format!("run/{name}/{generation}")), world.root.join(format!("shards/{name}"))] {
-        let found = owners(&dir);
-        assert!(found.len() >= 2, "{}: {found:?}", dir.display());
-        for (path, uid, gid) in found {
-            assert_eq!((uid, gid), (slot_uid, slot_uid), "{}", path.display());
-        }
+    // Ruling 42: the generation directory is 02710 with the router's group, and the sockets get that group by setgid.
+    let run = world.root.join(format!("run/{name}/{generation}"));
+    assert_eq!(std::fs::metadata(&run).unwrap().mode() & 0o7777, 0o2710);
+    let found = owners(&run);
+    assert!(found.len() >= 4, "the directory and its three sockets: {found:?}");
+    for (path, uid, gid) in found {
+        assert_eq!((uid, gid), (slot_uid, ROUTER_GID), "{}", path.display());
+    }
+    let found = owners(&world.root.join(format!("shards/{name}")));
+    assert!(found.len() >= 3, "shards/<name>, home and tmp: {found:?}");
+    for (path, uid, gid) in found {
+        assert_eq!((uid, gid), (slot_uid, slot_uid), "{}", path.display());
     }
     child.kill().await.unwrap();
 }

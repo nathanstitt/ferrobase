@@ -87,7 +87,8 @@ impl std::fmt::Debug for ControlAnswer {
     }
 }
 
-/// The client of the config socket of one shard.
+/// The client of the config socket of one shard. Do not use it after the shard ended ([`super::ShardHandle::ended`]):
+/// a later shard can get the same socket path.
 #[derive(Clone)]
 pub struct ShardClient {
     config: PathBuf,

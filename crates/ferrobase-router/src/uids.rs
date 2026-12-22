@@ -410,6 +410,39 @@ fn walk(dir: &OwnedFd, prefix: &str, ids: &UidMap, depth: usize, step: &mut Step
     Ok(())
 }
 
+/// Removes each socket below the directory `dir` (ruling R-4-1): a shard that ended with no clean stop leaves the
+/// sockets that it bound in its generation directory, and a give refuses a socket. The walk goes through descriptors,
+/// with no follow of a link; it removes only socket entries of an owner that [`UidMap::may_hold`] permits, and leaves
+/// each other entry for the walk of the give, which refuses an unexpected kind.
+fn remove_sockets(dir: &OwnedFd, ids: &UidMap, depth: usize) -> Result<(), PrivError> {
+    if depth >= MAX_DEPTH {
+        return Err(PrivError::Code(Code::BadPath));
+    }
+    for name in fsat::names(dir).map_err(|_| PrivError::Code(Code::Io))? {
+        let os_name = fsat::os(&name);
+        let Some(found) = fsat::facts_at(dir, os_name).map_err(|_| PrivError::Code(Code::Io))? else { continue };
+        if !ids.may_hold(found.uid) {
+            return Err(PrivError::Code(Code::BadPath));
+        }
+        match found.kind {
+            Kind::Socket => fsat::unlink_at(dir, os_name).map_err(|error| {
+                tracing::warn!(op = "give", error = %error, "the removal of a socket failed");
+                PrivError::Code(Code::Io)
+            })?,
+            Kind::Dir => {
+                let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
+                let opened = fsat::facts_of(&child).map_err(|_| PrivError::Code(Code::Io))?;
+                if opened.id != found.id || !ids.may_hold(opened.uid) {
+                    return Err(PrivError::Code(Code::BadPath));
+                }
+                remove_sockets(&child, ids, depth + 1)?;
+            }
+            Kind::File | Kind::Link | Kind::Special => {}
+        }
+    }
+    Ok(())
+}
+
 /// The digest of a plan: the SHA-256 of each `kind path` line, in order.
 #[must_use]
 pub fn digest(entries: &[PlanEntry]) -> String {
@@ -431,6 +464,9 @@ pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Res
     let (uid, gid) = ids.effective(ids.ids_of(to)?);
     let run_dir_slot = matches!((target, to), (GiveTarget::RunDir(..), Owner::Slot(_))) && ids.range.is_some();
     let (target_gid, mode) = if run_dir_slot { (ids.effective((uid, ids.router_gid)).1, RUN_DIR_SLOT_MODE) } else { (gid, TARGET_MODE) };
+    if matches!((target, to), (GiveTarget::RunDir(..), Owner::Router)) {
+        remove_sockets(&reach(root, &target.components()?, ids)?, ids, 0)?;
+    }
     let entries = plan(root, target, ids)?;
     let top = reach(root, &target.components()?, ids)?;
     let mut applied = Vec::new();

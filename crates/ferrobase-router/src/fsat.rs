@@ -263,6 +263,19 @@ pub fn write_at(dir: impl AsFd, name: &OsStr, text: &str) -> io::Result<()> {
     File::from(fd).write_all(text.as_bytes())
 }
 
+/// Removes the entry `name` of `dir` that is not a directory, with no follow of a link; an absent one is no error.
+///
+/// # Errors
+///
+/// The error of the system.
+pub fn unlink_at(dir: impl AsFd, name: &OsStr) -> io::Result<()> {
+    let name = component(name)?;
+    match unlinkat(dir, name.as_c_str(), UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(errno) => Err(io_error(errno)),
+    }
+}
+
 /// Removes the entry `name` of `dir`: a directory with each entry below it, by descriptors, with no follow of a link.
 /// A directory that the process can change gets the mode 0700 first (a sealed build is read-only).
 ///

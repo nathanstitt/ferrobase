@@ -27,9 +27,10 @@ pub fn private_dir_in(parent: &Path) -> tempfile::TempDir {
     tempfile::Builder::new().prefix("router-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(parent).unwrap()
 }
 
-/// A new temporary directory of the test, mode 0700.
+/// A new temporary directory of the test, mode 0700, below `/tmp`: a short path, so that each socket path of a shard
+/// below it fits `sun_path` (103 bytes on macOS, where the temporary directory of the system is long).
 pub fn private_dir() -> tempfile::TempDir {
-    private_dir_in(&std::env::temp_dir())
+    private_dir_in(Path::new("/tmp"))
 }
 
 /// The smallest `router.toml`: the keys that have no default.

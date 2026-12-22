@@ -99,7 +99,8 @@ pub struct ShardExit {
     pub back_off: Option<Duration>,
 }
 
-/// A started shard (ruling 47): the uid is the slot's.
+/// A started shard (ruling 47): the uid is the slot's. After [`ShardHandle::ended`] ends, do not use the handle or a
+/// [`ShardClient`] of it again: the slot and the socket paths can go to a new shard.
 #[derive(Debug, Clone)]
 pub struct ShardHandle {
     /// The shard name: `shard-<12 hex of the key>-<n>`.
@@ -200,9 +201,45 @@ pub enum SuperviseError {
     /// The shard ended before its ready line.
     #[error("the shard {} ended before its ready line (code {:?}, signal {:?}: {})", .0.name, .0.code, .0.signal, logs::meaning(.0.code))]
     Ended(Box<ShardExit>),
-    /// A start error of [`Shards`]: the settings of the cgroups.
+    /// A start error of [`Shards`]: the settings of the cgroups or the length of the socket paths.
     #[error("{0}")]
     Settings(String),
+    /// [`Shards::stop_all`] ran: no shard starts after it, and a start that was in flight is stopped.
+    #[error("the router stops its shards; no shard starts")]
+    Stopping,
+}
+
+/// The longest path of a Unix socket, in bytes, with no NUL (`sun_path` is 104 bytes on macOS and 108 on Linux).
+#[cfg(target_os = "macos")]
+pub const MAX_SOCKET_PATH: usize = 103;
+
+/// The longest path of a Unix socket, in bytes, with no NUL (`sun_path` is 104 bytes on macOS and 108 on Linux).
+#[cfg(not(target_os = "macos"))]
+pub const MAX_SOCKET_PATH: usize = 107;
+
+/// The longest socket path of a shard below `root` (checklist C16): `<root>/run/<the longest shard name>/<the longest
+/// generation>/listen.sock`.
+#[must_use]
+pub fn longest_socket_path(root: &Path) -> usize {
+    let name = format!("shard-{}-{MAX_NUMBER}", "0".repeat(12));
+    let path = root.join("run").join(name).join(u64::MAX.to_string()).join("listen.sock");
+    path.as_os_str().len()
+}
+
+/// Checks that each socket path of a shard below `root` fits [`MAX_SOCKET_PATH`].
+///
+/// # Errors
+///
+/// [`SuperviseError::Settings`] when the root is too long.
+pub fn check_socket_paths(root: &Path) -> Result<(), SuperviseError> {
+    let longest = longest_socket_path(root);
+    if longest > MAX_SOCKET_PATH {
+        return Err(SuperviseError::Settings(format!(
+            "the root {} is too long: a socket path of a shard can have {longest} bytes, and this system permits {MAX_SOCKET_PATH}",
+            root.display()
+        )));
+    }
+    Ok(())
 }
 
 /// A live shard of the table.
@@ -227,6 +264,18 @@ struct State {
     next_generation: u64,
     crashes: HashMap<ShardKey, Vec<i64>>,
     backing_off: HashMap<ShardKey, i64>,
+    /// True after [`Shards::stop_all`] began: a start is refused.
+    closed: bool,
+    /// True after the grace of [`Shards::stop_all`]: a start in flight kills its child after the spawn.
+    killing: bool,
+}
+
+/// A test seam: the next start waits before its gives until the test opens it.
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub(crate) struct Gate {
+    reached: tokio::sync::oneshot::Sender<()>,
+    open: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// What the shards share.
@@ -246,6 +295,9 @@ struct Inner {
     /// Each form that a start sent (a test seam).
     #[cfg(feature = "test-support")]
     sent: Mutex<Vec<crate::forms::SpawnForm>>,
+    /// The gate of the next start (a test seam).
+    #[cfg(feature = "test-support")]
+    gate: Mutex<Option<Gate>>,
 }
 
 /// The shard processes of one router.
@@ -328,13 +380,22 @@ impl Shards {
     /// [`SuperviseError::Settings`].
     pub fn new(settings: &RouterSettings, privileged: Arc<Privileged>, timer: Arc<dyn Timer>) -> Result<Shards, SuperviseError> {
         let helper_mode = matches!(*privileged, Privileged::Helper(_));
+        check_socket_paths(&settings.root)?;
         let limits = cgroup_limits(&settings.shards, helper_mode)?;
         if let Some(soft) = soft_nofile() {
             let _ = check_nofile(soft, &settings.shards);
         }
         let slots = helper_mode.then(|| Slots::new(settings.shards.uid_range.unwrap_or(0)));
         let next_generation = u64::try_from(timer.now_ms()).unwrap_or(0).max(1);
-        let state = State { slots, live: BTreeMap::new(), next_generation, crashes: HashMap::new(), backing_off: HashMap::new() };
+        let state = State {
+            slots,
+            live: BTreeMap::new(),
+            next_generation,
+            crashes: HashMap::new(),
+            backing_off: HashMap::new(),
+            closed: false,
+            killing: false,
+        };
         let inner = Inner {
             privileged,
             timer,
@@ -350,6 +411,8 @@ impl Shards {
             emptied: Notify::new(),
             #[cfg(feature = "test-support")]
             sent: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-support")]
+            gate: Mutex::new(None),
         };
         Ok(Shards { inner: Arc::new(inner) })
     }
@@ -373,6 +436,17 @@ impl Shards {
         self.inner.sent.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Holds the next start before its gives (a test seam): the first receiver ends when the start waits there, and a
+    /// send (or a drop) of the sender lets it go on.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_next_start(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (open_tx, open) = tokio::sync::oneshot::channel();
+        *self.inner.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(Gate { reached, open });
+        (reached_rx, open_tx)
+    }
+
     /// Starts a shard of `key` with `shard.maxOrgs` = `cap` and waits for its ready line (ruling 16).
     ///
     /// # Errors
@@ -385,10 +459,12 @@ impl Shards {
 
     /// Stops each shard (ruling 19): SIGTERM through [`Privileged::signal`], then SIGKILL to each shard that lives after
     /// `grace` on the timer (with `cgroup.kill` when it has a cgroup); it ends when each shard ended and its
-    /// directories went back.
+    /// directories went back. After it began, a start is refused ([`SuperviseError::Stopping`]); a start that was in
+    /// flight sends its own signal after its spawn (SIGTERM, or SIGKILL after the grace) and fails.
     pub async fn stop_all(&self, grace: Duration) {
         let children: Vec<(String, ChildId)> = {
             let mut state = lock(&self.inner.state);
+            state.closed = true;
             state
                 .live
                 .iter_mut()
@@ -409,7 +485,8 @@ impl Shards {
             () = wait => {}
         }
         let left: Vec<(String, ChildId)> = {
-            let state = lock(&self.inner.state);
+            let mut state = lock(&self.inner.state);
+            state.killing = true;
             state.live.iter().filter_map(|(name, live)| live.child.map(|child| (name.clone(), child))).collect()
         };
         for (name, child) in &left {

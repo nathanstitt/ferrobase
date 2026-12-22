@@ -26,11 +26,14 @@ use ferrobase_router::{
     root::Root,
     settings::{PrivMode, RouterSettings},
     supervise::{
-        BACK_OFF_FIRST, BUSY_REST, STOP_GRACE, ShardExit, ShardHandle, ShardKey, Shards, SuperviseError, check_nofile,
+        BACK_OFF_FIRST, BACK_OFF_MOST, BUSY_REST, CRASH_WINDOW, MAX_SOCKET_PATH, STOP_GRACE, ShardExit, ShardHandle, ShardKey, Shards,
+        SuperviseError, check_nofile, check_socket_paths,
         client::{MAX_ANSWER, ShardClient, ShardRefusal, keep_known},
+        logs::{EXIT_START_FAILED, EXIT_STOP_FAILED},
+        longest_socket_path,
     },
     test_support::FakeShard,
-    uids::{Slot, Slots, UidMap, UidRange},
+    uids::{GiveTarget, Owner, Slot, Slots, UidMap, UidRange, give},
 };
 use ferrobase_shard_protocol::{OpenBody, OrgReport, OrgState};
 use ferrobase_sync::{
@@ -363,6 +366,43 @@ async fn u2b_the_real_child_env_and_descriptors() {
     drop(lock);
 }
 
+/// A fake shard that writes the set of its open descriptors (0-1023) to stderr as `fds: <n> …`, before its ready line.
+/// The test `[ -e /dev/fd/<n> ]` is a built-in of the shell that opens nothing, on Linux and on macOS.
+/// The list runs in a new shell from `-c`: the shell of the script holds the script open on a descriptor of its own,
+/// with close-on-exec, which an inherited descriptor does not have.
+const LIST_FDS: &str = r#"/bin/sh -c 'fds=""; n=0; while [ "$n" -lt 1024 ]; do if [ -e "/dev/fd/$n" ]; then fds="$fds $n"; fi; n=$((n+1)); done; echo "fds:$fds" >&2'"#;
+
+/// Checklist 41 in one mode: the child has the descriptors 0, 1 and 2 only, also while the router holds the lock of the
+/// root and the test holds other descriptors.
+async fn the_child_has_only_fds_0_1_2(mode: Mode) {
+    let capture = ferrobase_testlog::Capturing::start();
+    let body = format!("{LIST_FDS}\n{}", living());
+    let mut world = World::start(Setup::new(mode, Some(&body))).await;
+    let _lock = (mode == Mode::Direct).then(|| RootLock::take(&Root::check(&world.root, PrivMode::Direct).unwrap()).unwrap());
+    let _open = std::fs::File::open(&world.bin).unwrap();
+    world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    world.shards.stop_all(STOP_GRACE).await;
+    world.exit().await;
+    let lists: Vec<String> = capture
+        .named("shard output")
+        .iter()
+        .filter_map(|event| event.field("text").filter(|text| text.starts_with("fds:")).map(str::to_string))
+        .collect();
+    assert_eq!(lists, ["fds: 0 1 2"], "{mode:?}");
+}
+
+/// Checklist 41 in `Direct` mode.
+#[tokio::test]
+async fn the_child_has_only_fds_0_1_2_direct() {
+    the_child_has_only_fds_0_1_2(Mode::Direct).await;
+}
+
+/// Checklist 41 in `Helper` mode.
+#[tokio::test]
+async fn the_child_has_only_fds_0_1_2_helper() {
+    the_child_has_only_fds_0_1_2(Mode::Helper).await;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // U3 the log lines.
 
@@ -435,6 +475,61 @@ async fn u4_a_killed_shard_is_a_crash_with_a_back_off() {
     kill(other.pid);
 }
 
+/// Starts a shard of `key` in `world`, kills it, and gives the back-off of its crash.
+async fn crash_once(world: &mut World, key: &ShardKey) -> Duration {
+    let handle = world.shards.start(key, 1).await.unwrap();
+    kill(handle.pid);
+    let exit = world.exit().await;
+    assert!(exit.crashed, "{exit:?}");
+    exit.back_off.unwrap()
+}
+
+/// Ruling 18: the back-off doubles for each crash of a key in 10 minutes, and is never more than 60 s.
+#[tokio::test]
+async fn u4_the_back_off_is_at_most_60_s() {
+    let mut world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let one = key("/srv/apps/one");
+    let mut seen = Vec::new();
+    for _ in 0..7 {
+        let back_off = crash_once(&mut world, &one).await;
+        seen.push(back_off.as_secs());
+        world.clock.advance(back_off);
+    }
+    assert_eq!(seen, [1, 2, 4, 8, 16, 32, 60]);
+    assert_eq!(BACK_OFF_MOST, Duration::from_secs(60));
+}
+
+/// Ruling 18: a crash 10 minutes or more after the crashes before it backs off 1 s again (the twin: the doubling of the
+/// test above, with crashes 1 s apart).
+#[tokio::test]
+async fn u4_the_back_off_goes_back_to_1_s_after_10_minutes() {
+    let mut world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let one = key("/srv/apps/one");
+    assert_eq!(crash_once(&mut world, &one).await, BACK_OFF_FIRST);
+    world.clock.advance(BACK_OFF_FIRST);
+    assert_eq!(crash_once(&mut world, &one).await, BACK_OFF_FIRST * 2);
+    world.clock.advance(CRASH_WINDOW);
+    assert_eq!(crash_once(&mut world, &one).await, BACK_OFF_FIRST);
+}
+
+/// Ruling 18: a shard that ends with the code 70 or 1 by itself is a crash, and the crash line names the code and its
+/// meaning.
+#[tokio::test]
+async fn u4_the_crash_line_names_the_exit_code() {
+    for (code, meaning) in [(EXIT_STOP_FAILED, "the stop of an org failed"), (EXIT_START_FAILED, "a failure at the start")] {
+        let capture = ferrobase_testlog::Capturing::start();
+        let body = format!("{READY}\nexit {code}");
+        let mut world = World::start(Setup::new(Mode::Direct, Some(&body))).await;
+        world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+        let exit = world.exit().await;
+        assert_eq!((exit.crashed, exit.code), (true, Some(code)), "{exit:?}");
+        let crashes = capture.named("a shard ended by itself");
+        let [line] = crashes.as_slice() else { panic!("one crash line: {crashes:?}") };
+        assert_eq!(line.field("code"), Some(code.to_string().as_str()));
+        assert!(line.field("meaning").is_some_and(|text| text.starts_with(meaning)), "{line:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // U5 the stop.
 
@@ -475,6 +570,67 @@ async fn u5_a_shard_that_takes_sigterm_ends_at_once() {
     world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
     tokio::time::timeout(HANG_GUARD, world.shards.stop_all(STOP_GRACE)).await.expect("the stop ended with no clock move");
     assert_eq!(world.exit().await.signal, Some(15));
+}
+
+/// A start of `world` held before its gives: the task and the sender that lets it go on.
+async fn held_start(world: &World) -> (tokio::task::JoinHandle<Result<ShardHandle, SuperviseError>>, tokio::sync::oneshot::Sender<()>) {
+    let (reached, open) = world.shards.hold_next_start();
+    let shards = world.shards.clone();
+    let start = ferrobase_spawn::spawn(async move { shards.start(&key("/srv/apps/one"), 1).await });
+    tokio::time::timeout(HANG_GUARD, reached).await.expect("the start waits at the gate").unwrap();
+    (start, open)
+}
+
+/// Ruling 19: a start in flight while `stop_all` runs is stopped after its spawn and fails, and the stop ends when
+/// that shard ended; a start after the stop is refused.
+#[tokio::test]
+async fn u5_a_start_in_flight_during_stop_all_is_stopped() {
+    for mode in [Mode::Direct, Mode::Helper] {
+        let mut world = World::start(Setup::new(mode, Some(&living()))).await;
+        let (start, open) = held_start(&world).await;
+        let before = world.clock.waits();
+        let shards = world.shards.clone();
+        let stop = ferrobase_spawn::spawn(async move { shards.stop_all(STOP_GRACE).await });
+        tokio::time::timeout(HANG_GUARD, world.clock.sleeping(before + 1)).await.expect("the stop waits for its grace");
+        open.send(()).unwrap();
+        let error = tokio::time::timeout(HANG_GUARD, start).await.expect("the start ended").unwrap().unwrap_err();
+        assert!(matches!(error, SuperviseError::Stopping), "{mode:?}: {error}");
+        let exit = world.exit().await;
+        assert_eq!((exit.signal, exit.crashed), (Some(15), false), "{mode:?}: {exit:?}");
+        tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended").unwrap();
+        assert_eq!(world.shards.live(), 0);
+        let refused = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap_err();
+        assert!(matches!(refused, SuperviseError::Stopping), "{mode:?}: {refused}");
+    }
+}
+
+/// Ruling 19: a start in flight that spawns after the grace of the stop gets SIGKILL (a shard that ignores SIGTERM).
+#[tokio::test]
+async fn u5_a_start_in_flight_after_the_grace_gets_sigkill() {
+    let body = format!("trap '' TERM\n{READY}\nexec sleep 300");
+    let mut world = World::start(Setup::new(Mode::Direct, Some(&body))).await;
+    let (start, open) = held_start(&world).await;
+    let before = world.clock.waits();
+    let shards = world.shards.clone();
+    let stop = ferrobase_spawn::spawn(async move { shards.stop_all(STOP_GRACE).await });
+    tokio::time::timeout(HANG_GUARD, world.clock.sleeping(before + 1)).await.expect("the stop waits for its grace");
+    world.clock.advance(STOP_GRACE);
+    open.send(()).unwrap();
+    let error = tokio::time::timeout(HANG_GUARD, start).await.expect("the start ended").unwrap().unwrap_err();
+    assert!(matches!(error, SuperviseError::Stopping), "{error}");
+    assert_eq!(world.exit().await.signal, Some(9));
+    tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended").unwrap();
+}
+
+/// The twin of the start in flight: with no stop, the held start goes on and the shard runs.
+#[tokio::test]
+async fn u5_a_held_start_with_no_stop_completes() {
+    let world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let (start, open) = held_start(&world).await;
+    open.send(()).unwrap();
+    let handle = tokio::time::timeout(HANG_GUARD, start).await.expect("the start ended").unwrap().unwrap();
+    assert_eq!(world.shards.live(), 1);
+    kill(handle.pid);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -761,7 +917,7 @@ async fn u10_a_full_range_is_a_start_error() {
     assert_eq!(first.slot, Some(Slot(0)));
     let error = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap_err();
     assert!(matches!(error, SuperviseError::NoSlot), "{error}");
-    world.shards.stop_all(STOP_GRACE).await;
+    kill(first.pid);
     world.exit().await;
     let next = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap();
     assert_eq!(next.slot, Some(Slot(0)), "the slot is free after the exit and the give-back");
@@ -799,6 +955,97 @@ async fn u10_a_busy_slot_rests_and_the_start_takes_another() {
     assert_eq!(world.shards.sent_forms().len(), 3, "after the rest, one more try of slot 0");
     assert!(!world.path("shards").join(format!("shard-{}-1", key("/srv/apps/two").hex12())).exists());
     kill(handle.pid);
+}
+
+/// Ruling R-4-1 in one mode: a real shard killed with SIGKILL leaves its sockets; after its exit its generation
+/// directory and its pid file are gone, and (in `Helper` mode) its slot is free for the next start.
+async fn a_killed_shard_leaves_no_run_dir(mode: Mode) {
+    let mut world = World::start(Setup { shards: "uidRange = 1", ..Setup::new(mode, None) }).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let (run, pid_file, dirs) = world.shard_paths(&handle);
+    assert!(handle.config.exists(), "the shard bound its sockets");
+    kill(handle.pid);
+    let exit = world.exit().await;
+    assert_eq!(exit.signal, Some(9));
+    assert!(!run.exists(), "{mode:?}: the generation directory is gone");
+    assert!(!pid_file.exists(), "{mode:?}: the pid file is gone");
+    assert!(!dirs.exists(), "{mode:?}: shards/<name> is gone");
+    world.clock.advance(BACK_OFF_FIRST);
+    let next = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    if mode == Mode::Helper {
+        assert_eq!(next.slot, Some(Slot(0)), "the slot is free again");
+    }
+    world.shards.stop_all(STOP_GRACE).await;
+}
+
+/// Ruling R-4-1 in `Direct` mode.
+#[tokio::test]
+async fn a_killed_shard_leaves_no_run_dir_direct() {
+    a_killed_shard_leaves_no_run_dir(Mode::Direct).await;
+}
+
+/// Ruling R-4-1 in `Helper` mode.
+#[tokio::test]
+async fn a_killed_shard_leaves_no_run_dir_helper() {
+    a_killed_shard_leaves_no_run_dir(Mode::Helper).await;
+}
+
+/// Ruling R-4-1 (the twin): a stray entry that is not a socket (a hard-linked file) in the generation directory still
+/// makes the give refuse it, so the directory stays and the slot stays taken.
+#[tokio::test]
+async fn a_stray_file_in_the_run_dir_keeps_the_slot() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let mut world = World::start(Setup { shards: "uidRange = 1", ..Setup::new(Mode::Helper, Some(&living())) }).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let (run, _, _) = world.shard_paths(&handle);
+    std::fs::write(run.join("stray"), "x").unwrap();
+    std::fs::hard_link(run.join("stray"), run.join("stray-2")).unwrap();
+    kill(handle.pid);
+    world.exit().await;
+    assert!(run.join("stray").exists(), "the give refused the directory");
+    assert_eq!(capture.named("the socket directory of an ended shard cannot be given back; the slot stays taken").len(), 1);
+    world.clock.advance(BACK_OFF_FIRST);
+    let error = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap_err();
+    assert!(matches!(error, SuperviseError::NoSlot), "{error}");
+}
+
+/// The give of `RunDir` to the router removes the sockets below it and refuses a fifo (no root: the test's uid).
+#[test]
+fn the_give_of_a_run_dir_removes_sockets_only() {
+    use std::os::fd::OwnedFd;
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let generation = root.join("run").join(LEFTOVER).join("5");
+    std::fs::create_dir_all(&generation).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(generation.join("config.sock")).unwrap();
+    std::fs::write(generation.join("data"), "x").unwrap();
+    let open = || OwnedFd::from(std::fs::File::open(&root).unwrap());
+    let target = GiveTarget::RunDir(LEFTOVER.into(), 5);
+    let plan = give(&open(), &target, Owner::Router, &direct_ids()).unwrap();
+    assert_eq!(plan.entries, 1, "the socket is gone and the file stays");
+    assert!(!generation.join("config.sock").exists());
+    assert!(generation.join("data").exists());
+    nix::unistd::mkfifo(&generation.join("fifo"), nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert_eq!(give(&open(), &target, Owner::Router, &direct_ids()), Err(PrivError::Code(Code::BadPath)), "a fifo still refuses");
+}
+
+/// Checklist C16: the longest socket path of a shard below the root must fit `sun_path`; a root that is too long is a
+/// start error of `Shards` (the twin: a short root, as in each other test).
+#[tokio::test]
+async fn a_root_too_long_for_the_socket_paths_is_a_start_error() {
+    let parent = private_dir();
+    // `<root>/` and the rest: the root of `fits` bytes gives a longest path of exactly the limit.
+    let fits = MAX_SOCKET_PATH - longest_socket_path(Path::new("")) - 1;
+    let root = |length: usize| PathBuf::from(format!("/{}", "r".repeat(length - 1)));
+    assert_eq!(longest_socket_path(&root(fits)), MAX_SOCKET_PATH);
+    check_socket_paths(&root(fits)).unwrap();
+    let error = check_socket_paths(&root(fits + 1)).unwrap_err().to_string();
+    assert!(error.contains("too long"), "{error}");
+    let text = settings_text(Path::new("/bin/f"), "", "");
+    let settings = RouterSettings::parse(root(fits + 1), &text).unwrap();
+    let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
+    let direct = Arc::new(Privileged::Direct(Direct::with(parent.path(), Path::new("/bin/f"), None, Arc::clone(&timer)).unwrap()));
+    assert!(matches!(Shards::new(&settings, direct, timer), Err(SuperviseError::Settings(_))));
 }
 
 /// U11: the shard form that the start sends gives a `ChildSpec` with the slot's uid and gid and the supervisor flags in

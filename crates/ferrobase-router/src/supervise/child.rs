@@ -67,6 +67,9 @@ fn after(inner: &Inner, length: Duration) -> i64 {
 fn reserve(inner: &Inner, key: &ShardKey) -> Result<Reserved, SuperviseError> {
     let now = inner.timer.now_ms();
     let mut state = lock(&inner.state);
+    if state.closed {
+        return Err(SuperviseError::Stopping);
+    }
     if let Some(until) = state.backing_off.get(key).copied().filter(|until| *until > now) {
         let left = u64::try_from(until.saturating_sub(now)).unwrap_or(0);
         return Err(SuperviseError::BackOff { retry_after: Duration::from_millis(left) });
@@ -175,6 +178,14 @@ fn shard_set(inner: &Inner, cap: usize) -> std::collections::BTreeMap<String, St
 /// Gives the directories of a start to the slot (or, in `Direct` mode, checks them with the router's own uid), and
 /// spawns the shard. The slot holds `shards/<name>/` from before its give.
 async fn give_and_spawn(inner: &Inner, name: &str, generation: u64, slot: Option<Slot>, cap: usize) -> Result<ChildHandle, PrivError> {
+    #[cfg(feature = "test-support")]
+    {
+        let gate = inner.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(super::Gate { reached, open }) = gate {
+            let _ = reached.send(());
+            let _ = open.await;
+        }
+    }
     let to = slot.map_or(Owner::Router, Slot::owner);
     if let (Some(slot), Some(slots)) = (slot, lock(&inner.state).slots.as_mut()) {
         slots.lend(slot);
@@ -302,12 +313,25 @@ pub(super) async fn start(inner: &std::sync::Arc<Inner>, key: &ShardKey, cap: us
         }
     };
     let ChildHandle { id: child, pid, lines, exit } = handle;
-    if let Some(entry) = lock(&inner.state).live.get_mut(&name) {
-        entry.child = Some(child);
-    }
+    // Under the same lock as `stop_all`: either the stop sees the child, or the start sees the stop.
+    let stop = {
+        let mut state = lock(&inner.state);
+        let killing = state.killing;
+        state.live.get_mut(&name).and_then(|entry| {
+            entry.child = Some(child);
+            entry.stopping.then_some(if killing { Sig::Kill } else { Sig::Term })
+        })
+    };
+    // The pid file before the watcher: the watcher removes it at the exit.
+    let pid_written = write_pid_file(&paths.pid_file, pid).await;
     let (ready_tx, ready_rx) = oneshot::channel();
     ferrobase_spawn::spawn(watch_shard(std::sync::Arc::clone(inner), name.clone(), lines, exit, ready_tx));
-    let pid_written = write_pid_file(&paths.pid_file, pid).await;
+    if let Some(signal) = stop {
+        if let Err(error) = inner.privileged.signal(child, signal).await {
+            tracing::info!(shard = %name, error = %error, "the signal of a stop did not go out: the shard ended");
+        }
+        return Err(SuperviseError::Stopping);
+    }
     let (config, http, listen) = socket_paths(&paths.run);
     let handle = ShardHandle { name: name.clone(), key: key.clone(), generation, config, http, listen, pid, child, slot, cap, ended };
     let failure = match pid_written {
@@ -415,38 +439,33 @@ async fn finish(inner: &Inner, name: &str, exit: Option<ChildExit>) {
     inner.emptied.notify_waiters();
 }
 
-/// Gives the directories of an ended shard back and deletes them, then frees its slot (checklist 8). The generation
-/// directory can hold the sockets of a crashed shard, which a give refuses: then it stays with its pid file, and the
-/// reap of the next start removes both. A `shards/<name>/` that cannot be given back keeps the slot taken.
+/// Gives the directories of an ended shard back and deletes them with its pid file, then frees its slot (checklist 8).
+/// The give of the generation directory removes the sockets that a crashed shard left (ruling R-4-1). A directory that
+/// cannot be given back stays (the reap of the next start removes the generation directory) and keeps the slot taken.
 async fn release(inner: &Inner, name: &str, generation: u64, paths: &Paths, slot: Option<Slot>) {
-    let run_back = match slot {
-        Some(_) => inner.privileged.give(GiveTarget::RunDir(name.to_string(), generation), Owner::Router).await.map(|_| ()),
-        None => Ok(()),
-    };
-    match run_back {
-        Ok(()) => delete(Some(&paths.run), None, Some(&paths.pid_file)).await,
-        Err(error) => {
-            tracing::warn!(shard = %name, error = %error, "the socket directory of an ended shard cannot be given back; the next reap removes it");
-        }
-    }
     let Some(slot) = slot else {
-        delete(None, Some(&paths.dirs), None).await;
+        delete(Some(&paths.run), Some(&paths.dirs), Some(&paths.pid_file)).await;
         return;
     };
-    match inner.privileged.give(GiveTarget::ShardDirs(name.to_string()), Owner::Router).await {
-        Ok(_) => {
-            delete(None, Some(&paths.dirs), None).await;
-            let mut state = lock(&inner.state);
-            if let Some(slots) = state.slots.as_mut() {
-                slots.returned(slot);
-                slots.ended(slot);
-            }
-        }
+    let run_back = inner.privileged.give(GiveTarget::RunDir(name.to_string(), generation), Owner::Router).await;
+    if let Err(error) = &run_back {
+        tracing::error!(shard = %name, slot = slot.0, error = %error, "the socket directory of an ended shard cannot be given back; the slot stays taken");
+    } else {
+        delete(Some(&paths.run), None, Some(&paths.pid_file)).await;
+    }
+    let dirs_back = inner.privileged.give(GiveTarget::ShardDirs(name.to_string()), Owner::Router).await;
+    match &dirs_back {
+        Ok(_) => delete(None, Some(&paths.dirs), None).await,
         Err(error) => {
             tracing::error!(shard = %name, slot = slot.0, error = %error, "the directories of an ended shard cannot be given back; the slot stays taken");
-            if let Some(slots) = lock(&inner.state).slots.as_mut() {
-                slots.ended(slot);
-            }
         }
+    }
+    let mut state = lock(&inner.state);
+    if let Some(slots) = state.slots.as_mut() {
+        // The slot is free only when each of its directories went back.
+        if run_back.is_ok() && dirs_back.is_ok() {
+            slots.returned(slot);
+        }
+        slots.ended(slot);
     }
 }
