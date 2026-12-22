@@ -5,11 +5,12 @@
 //! update of that transaction: its new blocks and its deletes, nothing older. The room applies it with
 //! `YDoc::apply_server_edit` (ruling 31 (b)).
 //!
-//! Update V1 does not hold the kind of a root. The restore reads it from the content: a root with text or a format is
-//! a text, another list is a list (an array; an XML fragment is the same on the wire), a root with keys is a map.
-//! Known limits: a text that holds only embeds reads as a list; a root with both a list and keys (a text with
-//! attributes, a root XML element), a root whose kind differs in the two documents, a subdocument and an XML hook are
-//! refused with `InvalidUpdate`.
+//! Update V1 does not hold the kind of a root. The restore reads it from the content kinds on the wire
+//! (`root_kinds`): a root with a string, a format or an embed is a text (also a text that holds only embeds, which the
+//! restore writes as embeds again), a root with another list item is a list (an array; an XML fragment is the same on
+//! the wire), a root with keys is a map. Known limits: a root with content of two kinds (a text with attributes, a
+//! root XML element, a text with an embedded type), a root whose kind differs in the two documents, a subdocument and
+//! an XML hook are refused with `InvalidUpdate`.
 //!
 //! A root whose content is equal in the two documents stays out of the update, so an offline edit inside it stays
 //! (prep `2d-3.md` section 3). The compare reads each root as a deep value: a text as its delta (each run with its
@@ -19,9 +20,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use y_octo::{Any, Array, Doc, JwstCodecError, Map, Origin, ReadDoc, ReadTextRun, Text, TextDelta, Value};
+use y_octo::{Any, Array, Doc, JwstCodecError, Map, Origin, Text, TextDelta, Value};
 
 use crate::doc::{DocError, ServerEdit, YDoc, merge_updates_with_limits};
+use crate::root_kinds::{Kind, root_kinds};
 
 /// The deepest nesting of shared types that the restore reads and writes. A deeper value would recurse deeper on the
 /// stack; it is refused.
@@ -29,17 +31,6 @@ const MAX_TYPE_DEPTH: usize = 128;
 
 /// The empty update: no struct, no delete.
 const EMPTY_UPDATE: [u8; 2] = [0, 0];
-
-/// The kind of a root, read from its content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// No visible content.
-    Empty,
-    Text,
-    /// A list: an array or an XML fragment.
-    List,
-    Map,
-}
 
 /// The deep value of a shared type or of a value, for the compare and the copy.
 #[derive(Debug, PartialEq)]
@@ -70,22 +61,6 @@ enum Write {
 fn engine_error(_: JwstCodecError) -> DocError {
     DocError::InvalidUpdate
 }
-
-/// The kind of the root `name` in `read`.
-fn kind_of(read: &ReadDoc, name: &str) -> Result<Kind, DocError> {
-    let is_text =
-        read.text(name).is_some_and(|text| text.runs().any(|run| matches!(run, ReadTextRun::Text(_) | ReadTextRun::Format { .. })));
-    let is_list = read.array(name).is_some_and(|list| !list.is_empty());
-    let is_map = read.map(name).is_some_and(|map| !map.is_empty());
-    match (is_text || is_list, is_map) {
-        (true, true) => Err(DocError::InvalidUpdate),
-        (true, false) if is_text => Ok(Kind::Text),
-        (true, false) => Ok(Kind::List),
-        (false, true) => Ok(Kind::Map),
-        (false, false) => Ok(Kind::Empty),
-    }
-}
-
 /// The handle of the root `name` of `doc` with the kind `kind` (the first such read fixes the kind of the root).
 fn root_of(doc: &Doc, name: &str, kind: Kind) -> Result<Option<Root>, DocError> {
     Ok(match kind {
@@ -211,16 +186,11 @@ fn write_of(doc: &Doc, root: Root, version: Option<&Deep>) -> Result<Write, DocE
 /// The content of each root of `version`: its name, its kind and its deep value (None when it is empty).
 fn version_roots(version: &YDoc) -> Result<Vec<(String, Kind, Option<Deep>)>, DocError> {
     let state = version.encode_state()?;
-    let read = ReadDoc::from_update_v1_with_limits(state.clone(), version.limits().clone()).map_err(|_| DocError::InvalidUpdate)?;
-    let mut names: Vec<String> = read.root_names().map(str::to_string).collect();
-    names.sort();
-    let kinds = names.iter().map(|name| kind_of(&read, name)).collect::<Result<Vec<_>, _>>()?;
-    drop(read);
+    let kinds = root_kinds(&state, version.limits())?;
     let copy = YDoc::load_with_limits(version.client_id(), version.limits().clone(), Some(&state), &[])?;
     copy.run(DocError::InvalidUpdate, |doc| {
-        names
+        kinds
             .into_iter()
-            .zip(kinds)
             .map(|(name, kind)| {
                 let content = root_of(doc, &name, kind)?.map(|root| deep_root(&root)).transpose()?;
                 Ok((name, kind, content))
@@ -288,9 +258,8 @@ pub fn restore_update(current: &YDoc, version: &YDoc) -> Result<ServerEdit, DocE
     let roots = version_roots(version)?;
     let state = current.encode_state()?;
     let limits = current.limits().clone();
-    let read = ReadDoc::from_update_v1_with_limits(state.clone(), limits.clone()).map_err(|_| DocError::InvalidUpdate)?;
-    let current_kinds = roots.iter().map(|(name, _, _)| kind_of(&read, name)).collect::<Result<Vec<_>, _>>()?;
-    drop(read);
+    let held = root_kinds(&state, &limits)?;
+    let current_kinds = roots.iter().map(|(name, _, _)| held.get(name).copied().unwrap_or(Kind::Empty));
     // The copy calls `set_client` after its load (ruling 31 (d)): its edit continues at the next clock of the id.
     let copy = YDoc::load_with_limits(current.client_id(), limits.clone(), Some(&state), &[])?;
     let update = copy.run(DocError::InvalidUpdate, |doc| {

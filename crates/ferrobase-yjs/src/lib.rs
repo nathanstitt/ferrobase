@@ -12,15 +12,16 @@ mod doc;
 mod extract;
 mod limits;
 mod restore;
+mod root_kinds;
 mod roots;
 mod server_id;
 
-pub use awareness::Awareness;
+pub use awareness::{Awareness, MAX_IDS_PER_CONNECTION};
 pub use doc::{
     DocError, MAX_STATE_BYTES, ServerEdit, YDoc, decode_update, decode_update_with_limits, merge_updates, merge_updates_with_limits,
 };
 pub use extract::extract_text;
 pub use limits::{INTEGRATION_STEPS, PRODUCTION_READ_LIMITS, ReadLimits};
 pub use restore::restore_update;
-pub use roots::{apply_with_roots, touches_protected};
+pub use roots::{AppliedUpdate, apply_with_roots, touches_protected};
 pub use server_id::{SERVER_ID_END, SERVER_ID_MIN, UpdateScan, has_new_blocks_of, has_new_deletes_of, scan_update, server_client_id};

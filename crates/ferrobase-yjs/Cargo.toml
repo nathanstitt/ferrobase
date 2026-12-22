@@ -17,6 +17,9 @@ ahash.workspace = true
 thiserror.workspace = true
 # The root extractor of a `yjs` field (`Extractor`, spec 10.1). `ferrobase-data` does not depend on this crate.
 ferrobase-data = { path = "../ferrobase-data" }
+# The V1 decoder of the vendored engine (the `[patch.crates-io]` entry of the workspace gives vendor/y-octo-core): the
+# restore reads the content kinds of each root with it (an embed and an `Any` value look the same to y-octo's reads).
+y-octo-core = "0.2.0"
 
 [dev-dependencies]
 # y-octo reads the format values and the embeds of a text with `serde_json`. The workspace turns on

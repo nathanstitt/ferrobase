@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::Extractor;
 use ferrobase_yjs::{
-    Awareness, DocError, PRODUCTION_READ_LIMITS, SERVER_ID_END, SERVER_ID_MIN, ServerEdit, UpdateScan, YDoc, apply_with_roots,
+    Awareness, DocError, PRODUCTION_READ_LIMITS, ReadLimits, SERVER_ID_END, SERVER_ID_MIN, ServerEdit, UpdateScan, YDoc, apply_with_roots,
     extract_text, has_new_blocks_of, has_new_deletes_of, restore_update, scan_update, server_client_id, touches_protected,
 };
 use y_octo::{Any, DeleteSet, Doc, IncomingUpdate, JwstCodecResult, Origin, StateVector, TextAttributes, TextDeltaOp, Value, XMLText};
+use y_octo_core::CodecError;
+use y_octo_core::decoder_v1::{DecodeLimitsCore, ItemMetaCore, Span, V1Sink, WireId, WireParentCore, decode_update_v1};
 
 use crate::engine::{FLOAT32_2_40_UPDATE, HELLO_V1};
 use crate::record_tests::{K7_UPDATE, SERVER_CLIENT_ID, apply, nested_arrays, ok, peer, var_int, var_string, var_uint};
@@ -22,6 +24,18 @@ fn must<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
 /// The number of `items`, as a varint value.
 fn len<T>(items: &[T]) -> u64 {
     must(u64::try_from(items.len()))
+}
+
+/// The scan of `update` with the production limits.
+fn scan(update: &[u8]) -> Result<UpdateScan, DocError> {
+    scan_update(update, &PRODUCTION_READ_LIMITS)
+}
+
+/// Applies `update` with roots, asserts that nothing waits as pending, and gives the changed roots.
+fn applied(doc: &YDoc, update: &[u8]) -> BTreeSet<String> {
+    let result = ok(apply_with_roots(doc, update));
+    assert!(!result.pending, "pending after the apply: {:?}", result.roots);
+    result.roots
 }
 
 /// A set of root names.
@@ -119,19 +133,19 @@ fn the_changed_roots_are_named() {
         meta.insert("inner".to_string(), Value::Map(doc.create_map()?))
     });
     let server = YDoc::new(SERVER_CLIENT_ID);
-    assert_eq!(ok(apply_with_roots(&server, &first)), names(&["clientAuthors", "meta", "prosemirror"]));
+    assert_eq!(applied(&server, &first), names(&["clientAuthors", "meta", "prosemirror"]));
 
     let nested = changes(&a, |_| paragraph_text(&a).insert(2, "!"));
-    assert_eq!(ok(apply_with_roots(&server, &nested)), names(&["prosemirror"]));
+    assert_eq!(applied(&server, &nested), names(&["prosemirror"]));
 
     let delete = changes(&a, |_| paragraph_text(&a).remove(0, 1));
-    assert_eq!(ok(apply_with_roots(&server, &delete)), names(&["prosemirror"]));
+    assert_eq!(applied(&server, &delete), names(&["prosemirror"]));
 
     let in_map = changes(&a, |doc| {
         let Some(Value::Map(mut inner)) = doc.get_or_create_map("meta")?.get("inner") else { panic!("no inner map") };
         inner.insert("k".to_string(), Value::Any(Any::True))
     });
-    assert_eq!(ok(apply_with_roots(&server, &in_map)), names(&["meta"]));
+    assert_eq!(applied(&server, &in_map), names(&["meta"]));
 
     // The applies took effect: a peer that holds the server's state sees each change.
     let copy = reader(&state_of(&server));
@@ -152,7 +166,7 @@ fn a_protected_root_is_seen() {
         let mut authors = doc.get_or_create_map("clientAuthors")?;
         authors.insert("1".to_string(), Value::Map(doc.create_map()?))
     });
-    let roots = ok(apply_with_roots(&server, &both));
+    let roots = applied(&server, &both);
     assert!(touches_protected(&roots, &protected), "{roots:?}");
     assert!(!touches_protected(&roots, &[]), "no protected root: {roots:?}");
 
@@ -160,11 +174,11 @@ fn a_protected_root_is_seen() {
         let Some(Value::Map(mut author)) = doc.get_or_create_map("clientAuthors")?.get("1") else { panic!("no author map") };
         author.insert("name".to_string(), string_value("a"))
     });
-    let roots = ok(apply_with_roots(&server, &inside));
+    let roots = applied(&server, &inside);
     assert!(touches_protected(&roots, &protected), "{roots:?}");
 
     let other = changes(&a, |_| paragraph_text(&a).insert(0, "x"));
-    let roots = ok(apply_with_roots(&server, &other));
+    let roots = applied(&server, &other);
     assert_eq!(roots, names(&["prosemirror"]));
     assert!(!touches_protected(&roots, &protected), "{roots:?}");
 }
@@ -285,7 +299,7 @@ fn restore_converges_on_two_peers() {
 /// The roots that `edit` changes in a document that holds `state` (a copy, with a client id of its own).
 fn roots_of(state: &[u8], edit: &ServerEdit) -> BTreeSet<String> {
     let copy = ok(YDoc::load(SERVER_CLIENT_ID + 50, Some(state), &[]));
-    ok(apply_with_roots(&copy, edit.bytes()))
+    applied(&copy, edit.bytes())
 }
 
 /// L5: an offline edit inside a root that the restore keeps stays: a root that the version does not have (`notes`),
@@ -397,7 +411,7 @@ fn restore_writes_with_the_client_id_of_the_doc() {
     ok(current.apply(&changes(&a, |doc| doc.get_or_create_text("t")?.insert(3, " and new"))));
 
     let restore = ok(restore_update(&current, &version));
-    let scan = ok(scan_update(restore.bytes()));
+    let scan = ok(scan(restore.bytes()));
     assert!(!scan.groups.is_empty(), "the restore wrote no block");
     for (client, _, _) in &scan.groups {
         assert_eq!(*client, current_id);
@@ -494,15 +508,15 @@ fn text_item(client: u64, text: &str) -> Vec<u8> {
 fn has_new_blocks_of_reads_the_raw_scan() {
     let x = SERVER_CLIENT_ID;
     let empty = ok(YDoc::new(x).state_vector());
-    let new_block = ok(scan_update(&text_item(x, "x")));
+    let new_block = ok(scan(&text_item(x, "x")));
     assert!(ok(has_new_blocks_of(&empty, &new_block, x)));
-    assert!(!ok(has_new_blocks_of(&empty, &ok(scan_update(&text_item(7, "x"))), x)));
+    assert!(!ok(has_new_blocks_of(&empty, &ok(scan(&text_item(7, "x"))), x)));
 
     let held = ok(YDoc::load(x, Some(&text_item(x, "x")), &[]));
     let held_vector = ok(held.state_vector());
     assert!(!ok(has_new_blocks_of(&held_vector, &new_block, x)), "a duplicate is not a new block");
-    assert!(ok(has_new_blocks_of(&held_vector, &ok(scan_update(&text_item(x, "xy"))), x)), "the block reaches past the state");
-    let delete = ok(scan_update(&wire(&[], &[(x, vec![(0, 1)])])));
+    assert!(ok(has_new_blocks_of(&held_vector, &ok(scan(&text_item(x, "xy"))), x)), "the block reaches past the state");
+    let delete = ok(scan(&wire(&[], &[(x, vec![(0, 1)])])));
     assert!(!ok(has_new_blocks_of(&held_vector, &delete, x)));
     assert!(matches!(has_new_blocks_of(&[0xff; 12], &new_block, x), Err(DocError::InvalidUpdate)));
 }
@@ -525,16 +539,18 @@ fn id_places(id: u64) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 /// L9: a client id of 2^53 or more in each of the five places is `invalid_update` from the scan, with no engine
-/// decode before it. The pass twins: the value 2^53 - 1 in each place scans, and the scan gives the full value.
+/// decode before it. The pass twins: the value 2^53 - 1 in each place scans. For a group and a delete set the scan
+/// gives the full value; `UpdateScan` keeps no origin or parent id, so for those three places the twin shows only that
+/// the scan accepts the value.
 #[test]
 fn a_client_id_of_2_pow_53_or_more_is_refused_before_any_engine_decode() {
     let refused = id_places(OVER);
     assert_eq!(refused.len(), 5);
     for (place, update) in &refused {
-        assert!(matches!(scan_update(update), Err(DocError::InvalidUpdate)), "{place}");
+        assert!(matches!(scan(update), Err(DocError::InvalidUpdate)), "{place}");
     }
     for (place, update) in id_places(TOP) {
-        let scan = scan_update(&update).unwrap_or_else(|e| panic!("{place}: {e}"));
+        let scan = scan(&update).unwrap_or_else(|e| panic!("{place}: {e}"));
         match place {
             "group" => assert_eq!(scan.groups, [(TOP, 0, 1)]),
             "delete set" => assert_eq!(scan.deletes, [(TOP, vec![(0, 1)])]),
@@ -597,7 +613,7 @@ fn engine_view(doc: &Doc, update: &[u8]) -> (Ranges, Ranges) {
 
 /// Asserts that the scan and the engine agree on `update`, applied to `doc`.
 fn assert_agrees(name: &str, doc: &Doc, update: &[u8]) {
-    let scan = scan_update(update).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let scan = scan(update).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(!scan.groups.is_empty() || !scan.deletes.is_empty(), "{name}: an empty update");
     assert_eq!(scan_view(&scan), engine_view(doc, update), "{name}");
 }
@@ -663,9 +679,13 @@ fn wire_kinds() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// The frames of `wire-kinds.bin`, made by `wire-kinds.mjs` with JavaScript Yjs 13.6.33: each struct kind, content
+/// kind, type ref, Any tag and item form that the grammar accepts (`the_fixture_holds_each_wire_kind` counts them).
+const WIRE_KINDS: &[u8] = include_bytes!("fixtures/wire-kinds.bin");
+
 /// L10: the scan agrees with the engine. The blocks (with their end clocks) and the delete set of `scan_update` equal
-/// what y-octo decodes, for the fixed updates of JavaScript Yjs (the record fixtures of Task 1 and the tinycld fixtures
-/// of S7) and for hand-made updates of each kind that the grammar accepts. Each refused byte of the grammar is
+/// what y-octo decodes, for the fixed updates of JavaScript Yjs (the record fixtures of Task 1, the tinycld fixtures
+/// of S7 and `wire-kinds.bin`) and for hand-made updates of each kind that the grammar accepts. Each refused byte of the grammar is
 /// `invalid_update`, with a pass twin where one exists.
 #[test]
 fn the_scan_agrees_with_the_engine() {
@@ -693,21 +713,26 @@ fn the_scan_agrees_with_the_engine() {
             assert_agrees(name, &doc, &frame);
         }
     }
+    let fixture = unframe(WIRE_KINDS);
+    assert!(!fixture.is_empty());
+    for frame in &fixture {
+        assert_agrees("wire-kinds", &peer(99), frame);
+    }
     let kinds = wire_kinds();
     assert!(!kinds.is_empty());
     for (name, update) in &kinds {
         assert_agrees(name, &peer(99), update);
     }
     // The clock length of a string is its length in UTF-16 code units: `a😀` is 3, not its 5 UTF-8 bytes.
-    assert_eq!(ok(scan_update(&text_item(7, "a😀"))).groups, [(7, 0, 3)]);
-    assert_eq!(ok(scan_update(&kinds[14].1)).groups, [(7, 0, 2), (7, 5, 6)], "a Skip holds no block");
-    assert_eq!(ok(scan_update(&kinds[13].1)).structs, 2);
+    assert_eq!(ok(scan(&text_item(7, "a😀"))).groups, [(7, 0, 3)]);
+    assert_eq!(ok(scan(&kinds[14].1)).groups, [(7, 0, 2), (7, 5, 6)], "a Skip holds no block");
+    assert_eq!(ok(scan(&kinds[13].1)).structs, 2);
 
     for (name, update) in refused_wires() {
-        assert!(matches!(scan_update(&update), Err(DocError::InvalidUpdate)), "{name}: {update:?}");
+        assert!(matches!(scan(&update), Err(DocError::InvalidUpdate)), "{name}: {update:?}");
     }
     for (name, update) in passing_twins() {
-        assert!(scan_update(&update).is_ok(), "{name}: {update:?}");
+        assert!(scan(&update).is_ok(), "{name}: {update:?}");
     }
 }
 
@@ -841,14 +866,14 @@ fn has_new_deletes_of_reads_the_raw_scan() {
     let x = SERVER_CLIENT_ID;
     let held = ok(YDoc::load(x, Some(&text_item(x, "xy")), &[]));
     let vector = ok(held.state_vector());
-    let deletes = |ranges: Vec<(u64, u64)>| ok(scan_update(&wire(&[], &[(x, ranges)])));
+    let deletes = |ranges: Vec<(u64, u64)>| ok(scan(&wire(&[], &[(x, ranges)])));
     assert!(ok(has_new_deletes_of(&vector, &deletes(vec![(3, 2)]), x)));
     assert!(!ok(has_new_deletes_of(&vector, &deletes(vec![(0, 1)]), x)));
     assert!(!ok(has_new_deletes_of(&vector, &deletes(vec![(1, 1)]), x)), "the range ends at the state");
     assert!(ok(has_new_deletes_of(&vector, &deletes(vec![(1, 2)]), x)), "the range ends one past the state");
-    let other = ok(scan_update(&wire(&[], &[(7, vec![(5, 1)])])));
+    let other = ok(scan(&wire(&[], &[(7, vec![(5, 1)])])));
     assert!(!ok(has_new_deletes_of(&vector, &other, x)));
-    assert!(!ok(has_new_deletes_of(&vector, &ok(scan_update(&text_item(7, "z"))), x)));
+    assert!(!ok(has_new_deletes_of(&vector, &ok(scan(&text_item(7, "z"))), x)));
     assert!(matches!(has_new_deletes_of(&[0xff; 12], &other, x), Err(DocError::InvalidUpdate)));
 }
 
@@ -867,7 +892,12 @@ fn restore_after_a_load_of_server_blocks_deletes_a_map_key() {
     let p = peer(9);
     apply(&p, &state);
     changes(&p, |doc| {
-        doc.get_or_create_map("m")?.remove("k");
+        let map = doc.get_or_create_map("m")?;
+        // The transaction form of a delete (ruling 31 (e); clippy bans `Map::remove`).
+        doc.transact_mut(None::<Origin>, |txn| {
+            txn.map(&map)?.remove("k");
+            Ok(())
+        })?;
         let mut text = doc.get_or_create_text("t")?;
         text.remove(0, 2)?;
         text.insert(0, "other")
@@ -876,7 +906,7 @@ fn restore_after_a_load_of_server_blocks_deletes_a_map_key() {
 
     let current = ok(YDoc::load(s, Some(&state), &[]));
     let restore = ok(restore_update(&current, &version));
-    let scan = ok(scan_update(restore.bytes()));
+    let scan = ok(scan(restore.bytes()));
     assert_eq!(scan.groups.len(), 1, "{scan:?}");
     let (client, start, end) = scan.groups[0];
     assert_eq!((client, start), (current.client_id(), 3), "{scan:?}");
@@ -894,8 +924,8 @@ fn restore_after_a_load_of_server_blocks_deletes_a_map_key() {
     assert_eq!(text_of(&restored, "t"), "other");
 
     let back = ok(restore_update(&second, &ok(YDoc::load(78, Some(&state), &[]))));
-    let scan = ok(scan_update(back.bytes()));
-    assert_eq!(scan.groups.first().map(|group| (group.0, group.1)), Some((s, end)), "{scan:?}");
+    let back_scan = ok(scan_update(back.bytes(), &PRODUCTION_READ_LIMITS));
+    assert_eq!(back_scan.groups.first().map(|group| (group.0, group.1)), Some((s, end)), "{back_scan:?}");
     ok(second.apply_server_edit(&back));
     let again = reader(&state_of(&second));
     assert_eq!(map_keys(&again, "m"), ["k"]);
@@ -965,4 +995,423 @@ fn leave_nulls_each_id_with_clock_plus_one() {
     assert!(awareness.leave(3).is_none());
     assert!(awareness.leave(2).is_some());
     assert!(awareness.snapshot().is_none());
+}
+
+/// The engine's decode of an update (the V1 decoder of y-octo-core), counted by kind: each struct kind, content kind,
+/// type ref and Any tag, with the item headers and the embed spans.
+#[derive(Default)]
+struct Decoded {
+    counts: BTreeMap<&'static str, usize>,
+    items: Vec<ItemMetaCore>,
+    embeds: Vec<Span>,
+    clients: BTreeSet<u64>,
+}
+
+impl Decoded {
+    fn add(&mut self, kind: &'static str) -> Result<(), CodecError> {
+        *self.counts.entry(kind).or_default() += 1;
+        Ok(())
+    }
+}
+
+impl V1Sink for Decoded {
+    fn core_validates_utf8(&self) -> bool {
+        true
+    }
+    fn validate_utf8_early(&mut self, _slot: u8, _value: Span) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_decode_error(&mut self, _err: CodecError, _a: usize, _b: u64) {}
+    fn record_client(&mut self, client: u64) -> Result<bool, CodecError> {
+        Ok(self.clients.insert(client))
+    }
+    fn begin_client(&mut self, _client: u64, _count: usize) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_gc(&mut self, _id: WireId, _len: u64) -> Result<(), CodecError> {
+        self.add("gc")
+    }
+    fn on_skip(&mut self, _id: WireId, _len: u64) -> Result<(), CodecError> {
+        self.add("skip")
+    }
+    fn on_item(&mut self, _id: WireId, _len: u64, meta: ItemMetaCore) -> Result<(), CodecError> {
+        self.items.push(meta);
+        self.add("item")
+    }
+    fn on_deleted(&mut self, _len: u64) -> Result<(), CodecError> {
+        self.add("deleted")
+    }
+    fn on_json_start(&mut self, _count: usize) -> Result<(), CodecError> {
+        self.add("json")
+    }
+    fn on_json_value(&mut self, _value: Span) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_json_finish(&mut self) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_binary(&mut self, _value: Span) -> Result<(), CodecError> {
+        self.add("binary")
+    }
+    fn on_string(&mut self, _value: Span) -> Result<(), CodecError> {
+        self.add("string")
+    }
+    fn on_embed(&mut self, value: Span) -> Result<(), CodecError> {
+        self.embeds.push(value);
+        self.add("embed")
+    }
+    fn on_format(&mut self, _key: Span, _value: Span) -> Result<(), CodecError> {
+        self.add("format")
+    }
+    fn on_type(&mut self, kind: u64, _tag: Option<Span>) -> Result<(), CodecError> {
+        self.add(match kind {
+            0 => "type array",
+            1 => "type map",
+            2 => "type text",
+            3 => "type xml element",
+            4 => "type xml fragment",
+            6 => "type xml text",
+            _ => "type other",
+        })
+    }
+    fn on_any_content_start(&mut self, _count: usize) -> Result<(), CodecError> {
+        self.add("any content")
+    }
+    fn on_any_content_value(&mut self) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_any_content_finish(&mut self) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_doc(&mut self, _guid: Span) -> Result<(), CodecError> {
+        self.add("doc")
+    }
+    fn on_any_start(&mut self) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_any_undefined(&mut self) -> Result<(), CodecError> {
+        self.add("any undefined")
+    }
+    fn on_any_null(&mut self) -> Result<(), CodecError> {
+        self.add("any null")
+    }
+    fn on_any_i32(&mut self, _value: i32) -> Result<(), CodecError> {
+        self.add("any integer")
+    }
+    fn on_any_f32_bits(&mut self, _bits: u32) -> Result<(), CodecError> {
+        self.add("any float32")
+    }
+    fn on_any_f64_bits(&mut self, _bits: u64) -> Result<(), CodecError> {
+        self.add("any float64")
+    }
+    fn on_any_i64_bits(&mut self, _bits: u64) -> Result<(), CodecError> {
+        self.add("any bigint")
+    }
+    fn on_any_bool(&mut self, value: bool) -> Result<(), CodecError> {
+        self.add(if value { "any true" } else { "any false" })
+    }
+    fn on_any_str(&mut self, _value: Span) -> Result<(), CodecError> {
+        self.add("any string")
+    }
+    fn on_any_bytes(&mut self, _value: Span) -> Result<(), CodecError> {
+        self.add("any buffer")
+    }
+    fn on_any_begin_object(&mut self, _count: usize) -> Result<(), CodecError> {
+        self.add("any object")
+    }
+    fn on_any_object_key(&mut self, _key: Span) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_any_begin_array(&mut self, _count: usize) -> Result<(), CodecError> {
+        self.add("any array")
+    }
+    fn on_any_end_container(&mut self) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_any_finish(&mut self, _range: Span) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn begin_delete_client(&mut self, _client: u64, _count: usize) -> Result<(), CodecError> {
+        Ok(())
+    }
+    fn on_delete_range(&mut self, _client: u64, _start: u64, _end: u64) -> Result<(), CodecError> {
+        self.add("delete range")
+    }
+}
+
+/// The engine's decode of `update`.
+fn decoded(update: &[u8]) -> Decoded {
+    let mut sink = Decoded::default();
+    decode_update_v1(update, &mut sink, &DecodeLimitsCore::default_update()).unwrap_or_else(|e| panic!("{e:?}"));
+    sink
+}
+
+/// The item forms of the item `meta` of `update`.
+fn item_forms(update: &[u8], meta: &ItemMetaCore) -> Vec<&'static str> {
+    let mut forms = Vec::new();
+    if meta.origin_left.is_some() {
+        forms.push("origin");
+    }
+    if meta.origin_right.is_some() {
+        forms.push("right origin");
+    }
+    match meta.parent {
+        WireParentCore::Root(_) => forms.push("root parent"),
+        WireParentCore::Item(_) => forms.push("parent id"),
+        WireParentCore::Inherit => {}
+    }
+    if meta.parent_sub.is_some() {
+        forms.push("parent sub");
+    }
+    let info = update.get(meta.raw_range.start).copied().unwrap_or_default();
+    if meta.origin_left.is_some() && info & 0x20 != 0 {
+        forms.push("key set twice");
+    }
+    forms
+}
+
+/// Each kind and item form that the fixture must hold (L10).
+const EACH_KIND: [&str; 35] = [
+    "gc",
+    "skip",
+    "item",
+    "deleted",
+    "binary",
+    "string",
+    "embed",
+    "format",
+    "type array",
+    "type map",
+    "type text",
+    "type xml element",
+    "type xml fragment",
+    "type xml text",
+    "any content",
+    "doc",
+    "any undefined",
+    "any null",
+    "any integer",
+    "any float32",
+    "any float64",
+    "any bigint",
+    "any false",
+    "any true",
+    "any string",
+    "any object",
+    "any array",
+    "any buffer",
+    "delete range",
+    "origin",
+    "right origin",
+    "root parent",
+    "parent id",
+    "parent sub",
+    "key set twice",
+];
+
+/// L10 (counts): the engine's decode of `wire-kinds.bin` (written by JavaScript Yjs) holds each struct kind, content
+/// kind, type ref, Any tag and item form that the grammar accepts, at least once; it holds no JSON content, which the
+/// grammar refuses. The counts come from the decode, not from names that the script writes.
+#[test]
+fn the_fixture_holds_each_wire_kind() {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for frame in unframe(WIRE_KINDS) {
+        let decode = decoded(&frame);
+        for (kind, count) in decode.counts {
+            *counts.entry(kind).or_default() += count;
+        }
+        for meta in &decode.items {
+            for form in item_forms(&frame, meta) {
+                *counts.entry(form).or_default() += 1;
+            }
+        }
+    }
+    let missing: Vec<&str> = EACH_KIND.iter().copied().filter(|kind| counts.get(kind).is_none_or(|count| *count == 0)).collect();
+    assert!(missing.is_empty(), "missing {missing:?} in {counts:?}");
+    assert_eq!(counts.get("json"), None);
+    assert_eq!(counts.get("type other"), None);
+}
+
+/// Read limits with small values, for the limit tests of the scan.
+fn small_limits() -> ReadLimits {
+    ReadLimits { max_structs: 4, max_clients: 2, max_collection_entries: 3, ..PRODUCTION_READ_LIMITS }
+}
+
+/// A group of `count` GC structs of length 1 of client `client`, at clock 0.
+fn gcs(client: u64, count: usize) -> (u64, u64, Vec<Vec<u8>>) {
+    (client, 0, vec![gc(1); count])
+}
+
+fn refused(result: &Result<UpdateScan, DocError>) -> bool {
+    matches!(result, Err(DocError::InvalidUpdate))
+}
+
+/// I1: the scan keeps to the read limits that it gets, before it holds more than they allow: the structs of all
+/// groups (`max_structs`), the groups and the delete-set clients (`max_clients`), and the delete ranges of all clients
+/// (`max_collection_entries`). Each refusal has its pass twin at the limit.
+#[test]
+fn the_scan_keeps_to_the_read_limits() {
+    let limits = small_limits();
+    let at = |update: &[u8]| scan_update(update, &limits);
+
+    assert!(at(&wire(&[gcs(7, 4)], &[])).is_ok(), "4 structs");
+    assert!(refused(&at(&wire(&[gcs(7, 5)], &[]))), "5 structs");
+    assert!(at(&wire(&[gcs(7, 2), gcs(8, 2)], &[])).is_ok(), "4 structs in two groups");
+    assert!(refused(&at(&wire(&[gcs(7, 2), gcs(8, 3)], &[]))), "5 structs in two groups");
+
+    assert!(refused(&at(&wire(&[gcs(7, 1), gcs(8, 1), gcs(9, 1)], &[]))), "3 groups");
+
+    let ranges = |client: u64, count: u64| (client, (0..count).map(|index| (index * 2, 1)).collect::<Vec<_>>());
+    assert!(at(&wire(&[], &[ranges(7, 1), ranges(8, 1)])).is_ok(), "2 delete clients");
+    assert!(refused(&at(&wire(&[], &[ranges(7, 1), ranges(8, 1), ranges(9, 1)]))), "3 delete clients");
+    assert!(at(&wire(&[], &[ranges(7, 3)])).is_ok(), "3 delete ranges");
+    assert!(at(&wire(&[], &[ranges(7, 2), ranges(8, 1)])).is_ok(), "3 delete ranges of two clients");
+    assert!(refused(&at(&wire(&[], &[ranges(7, 4)]))), "4 delete ranges");
+    assert!(refused(&at(&wire(&[], &[ranges(7, 2), ranges(8, 2)]))), "4 delete ranges of two clients");
+
+    let update = wire(&[gcs(7, 1)], &[]);
+    let fits = ReadLimits { max_input_bytes: update.len(), ..limits.clone() };
+    assert!(scan_update(&update, &fits).is_ok(), "the input at its limit");
+    let short = ReadLimits { max_input_bytes: update.len() - 1, ..limits };
+    assert!(refused(&scan_update(&update, &short)), "the input one byte over its limit");
+}
+
+/// M3: the read of a missing root creates no root, so it fixes no kind: a later update that makes the root an XML
+/// fragment is read as one.
+#[test]
+fn the_read_of_a_missing_root_creates_nothing() {
+    let doc = YDoc::new(SERVER_CLIENT_ID);
+    assert_eq!(ok(extract_text(&doc, &extractor("text:x"))), "");
+    ok(doc.apply(&changes(&peer(4), |peer_doc| push_paragraph(peer_doc, "x", "Hello"))));
+    assert_eq!(ok(extract_text(&doc, &extractor("xmlFragment:x"))), "Hello");
+}
+
+/// I2: an update whose struct waits as pending (its origin is the next clock of another client) or whose delete range
+/// waits as pending (it names items that the document does not hold) is reported: its roots are not known. The pass
+/// twins: the same struct and delete with a held origin and a held range are applied and name the protected root.
+#[test]
+fn a_pending_update_is_reported() {
+    let protected = vec!["clientAuthors".to_string()];
+    let b = peer(5);
+    let base = changes(&b, |doc| doc.get_or_create_map("clientAuthors")?.insert("1".to_string(), Value::Any(Any::True)));
+    let fresh = || ok(YDoc::load(SERVER_CLIENT_ID, Some(&base), &[]));
+
+    let waiting = ok(apply_with_roots(&fresh(), &wire(&[(9, 0, vec![after(8, (5, 1), &[1, 121])])], &[])));
+    assert!(waiting.pending, "a struct after a missing clock");
+    assert!(waiting.roots.is_empty(), "{:?}", waiting.roots);
+    let held = ok(apply_with_roots(&fresh(), &wire(&[(9, 0, vec![after(8, (5, 0), &[1, 121])])], &[])));
+    assert!(!held.pending, "a struct after a held clock");
+    assert!(touches_protected(&held.roots, &protected), "{:?}", held.roots);
+
+    let waiting = ok(apply_with_roots(&fresh(), &wire(&[], &[(5, vec![(1, 1)])])));
+    assert!(waiting.pending, "a delete of a missing clock");
+    let held = ok(apply_with_roots(&fresh(), &wire(&[], &[(5, vec![(0, 1)])])));
+    assert!(!held.pending, "a delete of a held clock");
+    assert_eq!(held.roots, names(&["clientAuthors"]));
+}
+
+/// I3: a connection introduces at most 8 awareness ids; the entries of more new ids are dropped (the lowest ids are
+/// kept). The twins: the connection still changes its own ids at the limit, and another connection introduces its own.
+#[test]
+fn a_connection_has_at_most_8_ids() {
+    let mut awareness = Awareness::new();
+    let nine: Vec<(u64, u64, &str)> = (1..=9).map(|id| (id, 1, "x")).collect();
+    let sent = ok(awareness.apply_from(1, &awareness_update(&nine)));
+    let eight: BTreeMap<u64, (u64, String)> = (1..=8).map(|id| (id, entry(1, "x"))).collect();
+    assert_eq!(entries_of(&sent), eight);
+    assert!(ok(awareness.apply_from(1, &awareness_update(&[(10, 1, "y")]))).is_empty());
+
+    let sent = ok(awareness.apply_from(1, &awareness_update(&[(3, 2, "z")])));
+    assert_eq!(entries_of(&sent), BTreeMap::from([(3, entry(2, "z"))]));
+    let sent = ok(awareness.apply_from(2, &awareness_update(&[(9, 1, "w")])));
+    assert_eq!(entries_of(&sent), BTreeMap::from([(9, entry(1, "w"))]));
+    assert_eq!(awareness.snapshot().map(|snapshot| entries_of(&snapshot).len()), Some(9));
+    assert_eq!(awareness.leave(1).map(|leave| entries_of(&leave).len()), Some(8));
+}
+
+/// M1: the fields of `UpdateScan` are public, so a caller can build a range whose end is past `u64::MAX`; the check
+/// does not overflow, and the range is past the state.
+#[test]
+fn a_delete_end_past_the_u64_range_is_new() {
+    let scan = UpdateScan { deletes: vec![(7, vec![(u64::MAX, 2)])], ..UpdateScan::default() };
+    assert!(ok(has_new_deletes_of(&[0], &scan, 7)));
+    let held = UpdateScan { deletes: vec![(7, vec![(0, 0)])], ..UpdateScan::default() };
+    assert!(!ok(has_new_deletes_of(&[0], &held, 7)));
+}
+
+/// The depth of the XML tree of C1.
+const DEPTH: u64 = 100_000;
+
+/// The levels of each update of the tree of C1. The engine charges the walk to the root of each new type (one step a
+/// level) to the integration step budget of the update, so one update of the whole tree is refused; a client can send
+/// the tree in many updates, each in the budget. The build takes about N^2 / 2 steps (most of the test's time).
+const LEVELS_PER_UPDATE: u64 = 250;
+
+/// An XML fragment `prosemirror` with `DEPTH` nested elements and the text `deep` in the last one, as a list of
+/// updates of `LEVELS_PER_UPDATE` levels, written in a loop.
+fn deep_xml() -> Vec<Vec<u8>> {
+    let element = join(&[&[3], &string("p")]);
+    let mut updates = Vec::new();
+    let mut start = 0;
+    while start < DEPTH {
+        let end = (start + LEVELS_PER_UPDATE).min(DEPTH);
+        let mut structs = Vec::new();
+        for clock in start..end {
+            structs.push(if clock == 0 { at_root(7, "prosemirror", &element) } else { in_parent(7, (7, clock - 1), None, &element) });
+        }
+        if end == DEPTH {
+            structs.push(in_parent(7, (7, DEPTH - 1), None, &[6]));
+            structs.push(in_parent(4, (7, DEPTH), None, &string("deep")));
+        }
+        updates.push(wire(&[(7, start, structs)], &[]));
+        start = end;
+    }
+    updates
+}
+
+/// C1: an XML tree 100,000 levels deep does not overflow the stack. The text extraction walks it with no recursion and
+/// gives its text; the restore refuses it (it copies types to a depth of 128 only).
+#[test]
+fn a_deep_xml_tree_is_read_with_no_recursion() {
+    let tree = deep_xml();
+    assert_eq!(len(&tree), DEPTH / LEVELS_PER_UPDATE);
+    for update in &tree {
+        assert!(scan(update).is_ok());
+    }
+    let doc = ok(YDoc::load(SERVER_CLIENT_ID + 1, None, &tree));
+    assert_eq!(ok(extract_text(&doc, &extractor("xmlFragment:prosemirror"))), "deep");
+    assert!(matches!(restore_update(&YDoc::new(SERVER_CLIENT_ID), &doc), Err(DocError::InvalidUpdate)));
+}
+
+/// The bytes of each embed of `update`, in wire order.
+fn embed_bytes(update: &[u8]) -> Vec<Vec<u8>> {
+    decoded(update).embeds.iter().map(|span| update[span.start..span.end].to_vec()).collect()
+}
+
+/// M2: a text root that holds only embeds (text of images only) is restored as a text: the update writes each embed
+/// as an embed (content kind 5) with the version's bytes, and no `Any` content.
+#[test]
+fn restore_keeps_an_embed_only_text() {
+    let c = peer(3);
+    let embeds = changes(&c, |doc| {
+        let mut text = doc.get_or_create_text("t")?;
+        text.insert_embed(0, Any::String("img-a".to_string()))?;
+        text.insert_embed(1, Any::Integer(7))
+    });
+    let version = ok(YDoc::load(SERVER_CLIENT_ID + 1, Some(&embeds), &[]));
+    let server = ok(YDoc::load(SERVER_CLIENT_ID, Some(&embeds), &[]));
+    ok(server.apply(&changes(&c, |doc| {
+        let mut text = doc.get_or_create_text("t")?;
+        text.remove(0, 2)?;
+        text.insert_embed(0, Any::True)
+    })));
+
+    let restore = ok(restore_update(&server, &version));
+    let written = decoded(restore.bytes());
+    assert_eq!(written.counts.get("any content"), None, "{:?}", written.counts);
+    let expected = embed_bytes(&embeds);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(embed_bytes(restore.bytes()), expected);
+    ok(server.apply_server_edit(&restore));
+    assert_eq!(delta_of(&reader(&state_of(&server)), "t"), delta_of(&reader(&embeds), "t"));
 }

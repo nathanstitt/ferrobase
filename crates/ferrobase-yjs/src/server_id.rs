@@ -5,6 +5,7 @@
 //! client id that JavaScript Yjs cannot read exactly. It refuses each byte on which the engines do not agree.
 
 use crate::doc::DocError;
+use crate::limits::ReadLimits;
 
 /// The lowest server client id. JavaScript Yjs makes each client id with `random.uint32`, so each is below it.
 pub const SERVER_ID_MIN: u64 = 1 << 32;
@@ -269,15 +270,29 @@ impl<'a> Wire<'a> {
 /// [`DocError::InvalidUpdate`] when any client-id varint (group, origin, right origin, parent id, delete set) is
 /// [`SERVER_ID_END`] (2^53) or more, a clock, a length or an end clock is 2^32 or more, two groups have one client,
 /// the wire is malformed or holds a byte that the grammar refuses, a count exceeds what the remaining input can hold,
-/// or bytes follow the delete set.
-pub fn scan_update(update: &[u8]) -> Result<UpdateScan, DocError> {
+/// bytes follow the delete set, or the update exceeds `limits`: more input bytes than `max_input_bytes`, more structs
+/// of all groups than `max_structs`, more groups or more delete-set clients than `max_clients`, or more delete ranges
+/// of all clients than `max_collection_entries`. Each count is checked before the scan holds the items that it counts.
+pub fn scan_update(update: &[u8], limits: &ReadLimits) -> Result<UpdateScan, DocError> {
+    if update.len() > limits.max_input_bytes {
+        return invalid();
+    }
+    let limit = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    let max_clients = limit(limits.max_clients);
     let mut wire = Wire { bytes: update };
     let mut scan = UpdateScan::default();
     let mut clients = std::collections::BTreeSet::new();
     // Each group takes at least 3 bytes: its struct count, its client and its clock.
-    for _ in 0..wire.count(3)? {
+    let groups = wire.count(3)?;
+    if groups > max_clients {
+        return invalid();
+    }
+    for _ in 0..groups {
         // Each struct takes at least 2 bytes: its info and its length or its first field.
         let structs = wire.count(2)?;
+        if structs > limit(limits.max_structs).saturating_sub(scan.structs) {
+            return invalid();
+        }
         let client = wire.client()?;
         if !clients.insert(client) {
             return invalid();
@@ -305,10 +320,20 @@ pub fn scan_update(update: &[u8]) -> Result<UpdateScan, DocError> {
         scan.structs += structs;
     }
     // Each delete-set client takes at least 2 bytes, each range 2.
-    for _ in 0..wire.count(2)? {
+    let delete_clients = wire.count(2)?;
+    if delete_clients > max_clients {
+        return invalid();
+    }
+    let mut delete_ranges = 0u64;
+    for _ in 0..delete_clients {
         let client = wire.client()?;
+        let count = wire.count(2)?;
+        if count > limit(limits.max_collection_entries).saturating_sub(delete_ranges) {
+            return invalid();
+        }
+        delete_ranges += count;
         let mut ranges = Vec::new();
-        for _ in 0..wire.count(2)? {
+        for _ in 0..count {
             let clock = wire.clock()?;
             let length = wire.clock()?;
             if clock + length >= CLOCK_END {
@@ -355,7 +380,8 @@ pub fn has_new_blocks_of(state_vector: &[u8], scan: &UpdateScan, client_id: u64)
 
 /// True when `scan` has a delete-set range of client `client_id` whose end (`clock + len`) is more than the clock of
 /// `client_id` in `state_vector` (a delete of items that the document does not hold yet). A range inside the state (a
-/// delete of held items) gives false. Reads the raw values of the scan only.
+/// delete of held items) gives false. Reads the raw values of the scan only. The end is a saturating sum: an
+/// [`UpdateScan`] that a caller builds by hand can hold any values, and an end past `u64::MAX` is still past the state.
 ///
 /// # Errors
 /// [`DocError::InvalidUpdate`] when `state_vector` is not a valid state vector.
@@ -365,5 +391,5 @@ pub fn has_new_deletes_of(state_vector: &[u8], scan: &UpdateScan, client_id: u64
         .deletes
         .iter()
         .filter(|(client, _)| *client == client_id)
-        .any(|(_, ranges)| ranges.iter().any(|(clock, length)| clock + length > held)))
+        .any(|(_, ranges)| ranges.iter().any(|(clock, length)| clock.saturating_add(*length) > held)))
 }

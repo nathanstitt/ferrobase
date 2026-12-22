@@ -29,13 +29,14 @@ pub fn extract_text(doc: &YDoc, from: &Extractor) -> Result<String, DocError> {
 
 fn read(doc: &Doc, from: &Extractor) -> Result<String, JwstCodecError> {
     let mut out = String::new();
+    // A missing root gives no text, and the read creates no root (M3). The read of a root that the document holds
+    // still fixes its kind (y-octo has no read of a root that leaves its kind open).
+    if !doc.keys().iter().any(|name| name == from.root()) {
+        return Ok(out);
+    }
     match from {
         Extractor::Text(root) => push_delta(&mut out, &doc.get_or_create_text(root)?.to_delta()),
-        Extractor::XmlFragment(root) => {
-            for child in doc.get_or_create_xml_fragment(root)?.iter() {
-                push_xml(&mut out, &child);
-            }
-        }
+        Extractor::XmlFragment(root) => push_xml(&mut out, doc.get_or_create_xml_fragment(root)?.iter().collect()),
         Extractor::Map(root) => {
             let mut cells: Vec<(String, Value)> = doc.get_or_create_map(root)?.iter().collect();
             cells.sort_by(|a, b| a.0.cmp(&b.0));
@@ -59,18 +60,30 @@ fn push_delta(out: &mut String, delta: &[TextDeltaOp]) {
     }
 }
 
-/// Appends the text of one node of an XML tree.
-fn push_xml(out: &mut String, node: &Value) {
-    match node {
-        Value::XMLText(text) => push_delta(out, &text.to_delta()),
-        Value::XMLElement(element) => {
-            for child in element.iter() {
-                push_xml(out, &child);
+/// One step of the walk of an XML tree: a node to read, or the end of an element.
+enum Step {
+    Node(Value),
+    Close,
+}
+
+/// Appends the text of the XML nodes `nodes` and of each node below them, in document order. The walk keeps its own
+/// stack on the heap, not the call stack: a client sets the depth of the tree (C1).
+fn push_xml(out: &mut String, nodes: Vec<Value>) {
+    let mut stack: Vec<Step> = nodes.into_iter().rev().map(Step::Node).collect();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Node(Value::XMLText(text)) => push_delta(out, &text.to_delta()),
+            Step::Node(Value::XMLElement(element)) => {
+                stack.push(Step::Close);
+                let children: Vec<Value> = element.iter().collect();
+                stack.extend(children.into_iter().rev().map(Step::Node));
             }
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
+            Step::Node(_) => {}
+            Step::Close => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
             }
         }
-        _ => {}
     }
 }

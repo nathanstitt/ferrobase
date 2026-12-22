@@ -4,7 +4,7 @@
 //! The local id of y-octo's `Awareness` is `u64::MAX`, an id that no client uses: y-octo never stores an update for
 //! its local id. An entry for `u64::MAX` is dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use y_octo::{AwarenessState, AwarenessStates};
 
@@ -12,6 +12,10 @@ use crate::doc::DocError;
 
 /// The local id of the server's `Awareness`: no client uses it (JavaScript Yjs makes 32-bit ids).
 const SERVER_LOCAL_ID: u64 = u64::MAX;
+
+/// The most client ids that one connection introduces. A JavaScript client sends its own id (a few with more than one
+/// document in one tab); the limit keeps one connection from filling the room's states, which go to each connection.
+pub const MAX_IDS_PER_CONNECTION: usize = 8;
 
 /// The content of a state that left (y-protocols).
 const NULL: &str = "null";
@@ -53,14 +57,19 @@ impl Awareness {
     }
 
     /// Applies an update from connection `from` and gives the update to send to the other connections: the entries
-    /// that the room took. It drops each entry for a client id that another connection introduced (spec 12.5), and
+    /// that the room took. It drops each entry for a client id that another connection introduced (spec 12.5), each
+    /// entry for a new id past the [`MAX_IDS_PER_CONNECTION`] ids of the connection (the lowest new ids are kept), and
     /// each entry that is not newer than the state of the room. Empty when nothing is to be sent.
     ///
     /// # Errors
     /// [`DocError::InvalidUpdate`] when the bytes are not an awareness update; nothing is applied.
     pub fn apply_from(&mut self, from: u64, update: &[u8]) -> Result<Vec<u8>, DocError> {
         let mut own = decode(update)?;
-        own.retain(|id, _| *id != SERVER_LOCAL_ID && self.owners.get(id).is_none_or(|owner| *owner == from));
+        let free = MAX_IDS_PER_CONNECTION.saturating_sub(self.owners.values().filter(|owner| **owner == from).count());
+        let mut new_ids: Vec<u64> = own.keys().copied().filter(|id| *id != SERVER_LOCAL_ID && !self.owners.contains_key(id)).collect();
+        new_ids.sort_unstable();
+        let claimed: BTreeSet<u64> = new_ids.into_iter().take(free).collect();
+        own.retain(|id, _| claimed.contains(id) || self.owners.get(id) == Some(&from));
         for id in own.keys() {
             self.owners.insert(*id, from);
         }
