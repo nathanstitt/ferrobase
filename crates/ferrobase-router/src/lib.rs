@@ -9,3 +9,4 @@ pub mod keys;
 pub mod private_temp;
 pub mod root;
 pub mod settings;
+pub mod store;

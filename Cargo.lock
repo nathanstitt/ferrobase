@@ -2224,15 +2224,20 @@ name = "ferrobase-router"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "ferrobase-data",
  "ferrobase-router",
  "ferrobase-shard-protocol",
+ "ferrobase-spawn",
  "ferrobase-testlog",
+ "getrandom 0.4.3",
  "ipnet",
  "nix 0.30.1",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "tracing",
 ]

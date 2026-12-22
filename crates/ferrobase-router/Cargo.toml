@@ -19,13 +19,23 @@ test-support = []
 
 [dependencies]
 clap.workspace = true
+# `store.rs`: the one module that opens SQLite (`ferrobase_data::connection`, ruling 4), and the ULID of an org id.
+ferrobase-data = { path = "../ferrobase-data" }
+# `store.rs`: the writer thread and the blocking reads of the control store.
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `store.rs`: the random part of an org id.
+getrandom.workspace = true
 # The org name rule (ruling 24), also for the names of plans and apps.
 ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 ipnet.workspace = true
+# `store.rs`: the connections of the control store.
+rusqlite.workspace = true
 serde.workspace = true
 # `private_temp.rs`: each temporary directory of production code, with mode 0700.
 tempfile.workspace = true
 thiserror.workspace = true
+# `store.rs`: the answer of the writer thread to an async caller.
+tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
 

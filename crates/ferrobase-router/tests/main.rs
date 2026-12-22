@@ -6,3 +6,4 @@ mod common;
 mod outside_core;
 mod root_uid;
 mod settings;
+mod store;
