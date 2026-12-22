@@ -4207,12 +4207,12 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
 
 ```ts
 import { eq } from '@ferrobase/client/filter'
-import { db, hooks, reject } from 'ferrobase:server'
+import { hooks, reject } from 'ferrobase:server'
 import { fields } from './ferrobase-fields.ts'
 
 const note = fields['notes/notes']
 
-hooks.beforeCommit('notes/notes', async ({ changes }) => {
+hooks.beforeCommit('notes/notes', async ({ changes, db }) => {
     for (const change of changes) {
         const owner = (change.record ?? change.old)?.owner
         if (owner === undefined) continue
@@ -4221,6 +4221,8 @@ hooks.beforeCommit('notes/notes', async ({ changes }) => {
     }
 })
 ```
+
+A hook gets its `db` in its context. The imported `db` throws `unavailable_here` there (see the table below).
 
 A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
 

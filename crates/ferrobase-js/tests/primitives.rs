@@ -1765,3 +1765,31 @@ jobs.define('read', async () => (await db.get('notes/notes', '{}')) === null ? '
     }
     assert_eq!(server.pool.counts().waiting_server_sessions, 0);
 }
+
+/// Fix L, Task 1: the `beforeCommit` example of the README ("The exports of `ferrobase:server`"), with the `eq` of the
+/// PRELUDE in place of `@ferrobase/client/filter`. Its `db` comes from the context: it reads with full authority, so it
+/// counts the private notes of alice when bob writes. The twin: a note of bob passes.
+#[test]
+fn db_table_readme_before_commit_example_counts_with_full_authority() {
+    let server = server(
+        "hooks.beforeCommit('notes/notes', async ({ changes, db }) => {
+    for (const change of changes) {
+        const owner = (change.record ?? change.old)?.owner
+        if (owner === undefined) continue
+        const mine = await db.find('notes/notes', { where: eq('notes/notes', 'owner', owner), limit: 101 })
+        if (mine.length > 100) throw reject('too_many_notes', 'A user can keep 100 notes', { field: 'owner' })
+    }
+})
+",
+    );
+    server.seed((0..100).map(|n| insert(note(&format!("p{n}"), "alice", true, "private"))).collect());
+    match server.write(&bob(), vec![insert(note("b1", "alice", false, "x"))]) {
+        Err(WriteError::Rejected { reason, field, .. }) => {
+            assert_eq!((reason.as_str(), field.as_deref()), ("too_many_notes", Some("owner")));
+        }
+        other => panic!("expected too_many_notes, got {other:?}"),
+    }
+    assert!(server.get(&notes(), "b1").is_none());
+    server.write(&bob(), vec![insert(note("b2", "bob", false, "x"))]).unwrap();
+    assert_eq!(server.title("b2"), Some(text("x")));
+}
