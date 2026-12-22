@@ -26,7 +26,7 @@ use serde_json::{Map, Value as Json, json};
 use super::delete::{ObjectRemoval, removal};
 use super::mark::{mark_is_current, mark_of};
 use super::put::{Mode, Place, Store, check_text, index_columns, other_of_uid, uid_conflict, values_of};
-use super::{IndexValues, ObjectEntry, PutOutcome, deleted_holders};
+use super::{CodecCtx, IndexValues, ObjectEntry, PutOutcome, deleted_holders};
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, refusal, user_data, version_of, write_refusal};
@@ -277,17 +277,37 @@ impl Mover<'_> {
     /// the zone of the calendar of `source` (spec 14.5: a floating time is in the zone of its calendar). `None` when the
     /// zones are equal, the row has no stored text, or its mark is not current (the web app changed a value that the
     /// text does not hold yet: the index columns stay, and the merge of Task 6 brings them to the text).
+    ///
+    /// The stored text gets the index only ([`crate::object::ObjectCodec::index`]), not the preconditions and limits of
+    /// a new text (fix round 2): a MOVE does not refuse a text that a PUT accepted. A text that gives no index keeps the
+    /// old columns.
     async fn index_in(&self, source: &Place, place: &Place, row: &Row, id: &str) -> Result<Option<IndexValues>, DavError> {
         let entry = self.entry;
         let raw = entry.raw_of(row);
-        if place.calendar().zone() == source.calendar().zone() || raw.is_empty() {
+        let zone = place.calendar().zone();
+        if zone == source.calendar().zone() || raw.is_empty() {
             return Ok(None);
         }
         let current = mark_of(&values_of(entry, row), &entry.mapped_keys());
         if !mark_is_current(text_of(row, &entry.map.mark).unwrap_or_default(), &current) {
             return Ok(None);
         }
-        Ok(Some(check_text(self.target, entry, place.calendar(), raw.to_string(), id).await?.values))
+        let ctx = CodecCtx {
+            calendar_tz: zone,
+            max_series_instances: self.target.state.settings.max_series_instances,
+            modified: None,
+            components: entry.components.clone(),
+            subject: (entry.name.clone(), id.to_string()),
+        };
+        let (codec, text) = (entry.codec.clone(), raw.to_string());
+        let index = blocking(move || Ok(codec.index(&text, &ctx))).await?;
+        match index {
+            Ok(values) => Ok(Some(values)),
+            Err(_) => {
+                tracing::warn!(event = "dav_move_index_kept", entry = %entry.name, row = %id, "a stored text gave no index: the MOVE keeps its columns");
+                Ok(None)
+            }
+        }
     }
 
     /// 403 `need-privileges` unless the user may update the row `row` (`id`) with `set` and may create it in the target

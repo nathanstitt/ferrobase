@@ -156,7 +156,7 @@ fn privilege_xml(privileges: &Privileges) -> String {
 
 /// The inner XML of the `lockdiscovery` of `resource` at `path` for `user`: one `activelock` for each live lock that
 /// covers it, also a lock of depth infinity on a folder above it at the path of another user (fix round 1, I1); empty
-/// outside the file tree. The chains are read through `walker`, the memo of the request: the members of one listing
+/// outside the file tree and the calendars. The chains are read through `walker`, the memo of the request: the members of one listing
 /// share the chain of their folder (fix round 2, N1).
 async fn lock_xml(
     state: &DavState,
@@ -166,7 +166,7 @@ async fn lock_xml(
     resource: &Resource,
     walker: &mut Walker,
 ) -> Result<String, DavError> {
-    if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
+    if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..) | Resource::Calendar(_)) {
         return Ok(String::new());
     }
     let href = if resource.is_collection() { Href::collection(root, path) } else { Href::of(root, path) };
@@ -316,7 +316,12 @@ impl LiveProps for Live<'_> {
                 names
             }
             Resource::FileHome | Resource::CardHome | Resource::FileEntryRoot(_) | Resource::Inbox | Resource::Outbox => dav(&HOME_NAMES),
-            Resource::Calendar(_) => crate::caldav::props::calendar_names(),
+            Resource::Calendar(_) => {
+                // A calendar is lockable (spec 3: class 2), so it has the lock properties of RFC 4918 section 15.
+                let mut names = crate::caldav::props::calendar_names();
+                names.extend(dav(&["supportedlock", "lockdiscovery"]));
+                names
+            }
             // The properties of a calendar object come with its GET (Task 6).
             Resource::CalObject(..) | Resource::Missing { .. } => Vec::new(),
         }

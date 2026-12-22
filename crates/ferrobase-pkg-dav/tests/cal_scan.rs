@@ -111,6 +111,25 @@ fn a_cut_walk_logs_the_entry_and_the_row() {
     assert!(log.events.iter().all(|event| event.field("event") != Some("dav_series_walk_cut")), "{:?}", log.events);
 }
 
+/// Fix round 2: the index of a stored text (a MOVE into a calendar of another zone) has no precondition and no limit of
+/// a new text. A text that `check` refuses (403 `min-date-time`, 403 `supported-calendar-component`) gives its index;
+/// a text that does not parse gives no index.
+#[test]
+fn the_index_of_a_stored_text_runs_no_limit() {
+    let early = text("put/u02-before-1900.ics");
+    let refused = ICalCodec.check(&early, &ctx(100)).map(|(_, values, _)| values);
+    assert!(matches!(refused, Err(DavError::Status { status: 403, code: "dav_min_date_time", .. })), "{refused:?}");
+    let values = ICalCodec.index(&early, &ctx(100)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(values.0.get("uid"), Some(&serde_json::json!("u2@example.test")));
+
+    let todo = text("put/u02-todo.ics");
+    let events_only = CodecCtx { components: vec!["VEVENT".to_string()], ..ctx(100) };
+    assert!(ICalCodec.check(&todo, &events_only).is_err());
+    assert!(ICalCodec.index(&todo, &events_only).is_ok());
+
+    assert!(ICalCodec.index("BEGIN:VCARD\r\nEND:VCARD\r\n", &ctx(100)).is_err());
+}
+
 /// The codec gives the index of U1 and its UID.
 #[test]
 fn the_codec_gives_the_index_and_the_uid() {

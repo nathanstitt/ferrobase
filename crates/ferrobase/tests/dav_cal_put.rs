@@ -580,3 +580,189 @@ fn a_component_the_entry_does_not_serve_is_refused() {
     let answer = put(&client, &object(ann, &seeded.work, "event.ics"), &fixture("u02-pass.ics"), &[]);
     assert_eq!(answer.status, 201, "{}", shown(&answer));
 }
+
+/// The path of the calendar `calendar` in the home of `user`.
+fn calendar(user: &str, calendar: &str) -> String {
+    format!("/dav/cal/{user}/calendar/{calendar}/")
+}
+
+/// An exclusive `LOCK` of `path` with the more headers `headers`.
+fn lock(client: &DavClient, path: &str, headers: &[(&str, &str)]) -> DavAnswer {
+    let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>\
+                <D:locktype><D:write/></D:locktype><D:owner><D:href>mailto:x@example.test</D:href></D:owner></D:lockinfo>";
+    let mut all = vec![("Content-Type", "application/xml; charset=utf-8")];
+    all.extend_from_slice(headers);
+    client.send("LOCK", path, &all, body.as_bytes())
+}
+
+/// The token of the `Lock-Token` header of a LOCK answer, with no angle brackets.
+fn token_of(answer: &DavAnswer) -> String {
+    let header = answer.header("Lock-Token").unwrap_or_else(|| panic!("no Lock-Token: {}", shown(answer)));
+    header.trim().trim_start_matches('<').trim_end_matches('>').to_string()
+}
+
+/// An `UNLOCK` of `path` with `token`.
+fn unlock(client: &DavClient, path: &str, token: &str) -> DavAnswer {
+    client.send("UNLOCK", path, &[("Lock-Token", &format!("<{token}>"))], b"")
+}
+
+/// Asserts a 423 with `DAV:lock-token-submitted`.
+fn assert_locked(answer: &DavAnswer, what: &str) {
+    assert_eq!(answer.status, 423, "{what}: {}", shown(answer));
+    assert!(answer.xml().contains("lock-token-submitted"), "{what}: {}", shown(answer));
+}
+
+/// U13 (spec 3, 13.4; RFC 4918 sections 7, 9.10, 9.11; fix round 2): Bob's lock of his object binds it at Ann's path
+/// too. Ann (a writer of Bob's calendar) gets 423 for a PUT, a DELETE, a MOVE of it, and a COPY and a MOVE onto it, and
+/// each row stays. A reader cannot lock (403). A refresh of the lock is 200. Bob's PUT with the token is 204 and keeps
+/// the lock (the PUT updates the row in place); Bob's COPY and MOVE with `Overwrite: T` and the token replace the row
+/// and drop its lock (UNLOCK then 409); Bob's DELETE with the token is 204.
+#[test]
+fn a_lock_binds_each_write_of_an_object() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, bob_client) = (dav.client(ANN), dav.client(BOB));
+    let (bobs, at_ann) = (object(bob, &seeded.bob_cal, "bob-event.ics"), object(ann, &seeded.bob_cal, "bob-event.ics"));
+    let answer = lock(&bob_client, &object(bob, &seeded.home, "home-dst-series.ics"), &[]);
+    assert_eq!(answer.status, 403, "a reader cannot lock: {}", shown(&answer));
+    let answer = lock(&bob_client, &bobs, &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+    let tagged = format!("<{bobs}> (<{token}>)");
+    let refresh = bob_client.send("LOCK", &bobs, &[("If", &format!("(<{token}>)")), ("Timeout", "Second-60")], b"");
+    assert_eq!(refresh.status, 200, "{}", shown(&refresh));
+
+    let before = event_named(&dav, bob, &seeded.bob_cal, "bob-event.ics").unwrap_or_else(|| panic!("no row"));
+    assert_locked(&put(&ann_client, &at_ann, &fixture("u02-pass.ics"), &[]), "PUT");
+    assert_locked(&ann_client.send("DELETE", &at_ann, &[], b""), "DELETE");
+    assert_locked(&send_to(&ann_client, "MOVE", &at_ann, &object(ann, &seeded.work, "m.ics"), &[]), "MOVE of it");
+    let ann_allday = object(ann, &seeded.work, "work-allday.ics");
+    assert_locked(&send_to(&ann_client, "COPY", &ann_allday, &at_ann, &[("Overwrite", "T")]), "COPY onto it");
+    assert_locked(&send_to(&ann_client, "MOVE", &ann_allday, &at_ann, &[("Overwrite", "T")]), "MOVE onto it");
+    assert_eq!(event_named(&dav, bob, &seeded.bob_cal, "bob-event.ics"), Some(before));
+    assert!(event_named(&dav, ann, &seeded.work, "work-allday.ics").is_some());
+
+    let answer = put(&bob_client, &bobs, &fixture("u02-pass.ics"), &[("If", &format!("(<{token}>)"))]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_locked(&ann_client.send("DELETE", &at_ann, &[], b""), "the PUT keeps the lock");
+
+    let from_home = object(bob, &seeded.home, "home-dst-series.ics");
+    let answer = send_to(&bob_client, "COPY", &from_home, &bobs, &[("Overwrite", "T"), ("If", &tagged)]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_eq!(unlock(&bob_client, &bobs, &token).status, 409, "the COPY dropped the lock of the replaced row");
+
+    let token = token_of(&lock(&bob_client, &bobs, &[]));
+    let tagged = format!("<{bobs}> (<{token}>)");
+    let source = object(bob, &seeded.bob_cal, "src.ics");
+    assert_eq!(put(&bob_client, &source, &fixture("u01-new.ics"), &[]).status, 201);
+    let answer = send_to(&bob_client, "MOVE", &source, &bobs, &[("Overwrite", "T"), ("If", &tagged)]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    assert_eq!(unlock(&bob_client, &bobs, &token).status, 409, "the MOVE dropped the lock of the replaced row");
+
+    let token = token_of(&lock(&bob_client, &bobs, &[]));
+    let answer = bob_client.send("DELETE", &bobs, &[("If", &format!("(<{token}>)"))], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+}
+
+/// U14 (spec 13.2, 13.4; RFC 4918 sections 7.4, 9.6.1; fix round 2): a lock of a calendar of depth infinity binds a new
+/// name in it at the path of another user (423), shows in its `lockdiscovery` and ends with an UNLOCK; then the PUT is
+/// 201. A lock of an object blocks the DELETE of its calendar by the owner (423); after the UNLOCK the DELETE is 204. A
+/// LOCK of a missing object is 409 and makes no row and no lock.
+#[test]
+fn a_lock_of_a_calendar_and_the_delete_of_a_calendar() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, bob) = (&seeded.ann, &seeded.bob);
+    let (ann_client, bob_client) = (dav.client(ANN), dav.client(BOB));
+    let bobs_calendar = calendar(bob, &seeded.bob_cal);
+    let answer = lock(&bob_client, &bobs_calendar, &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:lockdiscovery/></D:prop></D:propfind>"#;
+    let found = bob_client.send("PROPFIND", &bobs_calendar, &[("Depth", "0"), ("Content-Type", "application/xml")], body.as_bytes());
+    assert!(found.xml().contains(&token), "{}", shown(&found));
+    let new_name = object(ann, &seeded.bob_cal, "new.ics");
+    assert_locked(&put(&ann_client, &new_name, &fixture("u02-pass.ics"), &[]), "a new name in a locked calendar");
+    assert!(event_named(&dav, ann, &seeded.bob_cal, "new.ics").is_none());
+    assert_eq!(unlock(&bob_client, &bobs_calendar, &token).status, 204);
+    assert_eq!(put(&ann_client, &new_name, &fixture("u02-pass.ics"), &[]).status, 201);
+
+    let answer = lock(&ann_client, &object(ann, &seeded.bob_cal, "bob-event.ics"), &[]);
+    assert_eq!(answer.status, 200, "{}", shown(&answer));
+    let token = token_of(&answer);
+    assert_locked(&bob_client.send("DELETE", &bobs_calendar, &[], b""), "the DELETE of a calendar with a locked object");
+    assert!(event_named(&dav, bob, &seeded.bob_cal, "bob-event.ics").is_some());
+    assert_eq!(unlock(&ann_client, &object(ann, &seeded.bob_cal, "bob-event.ics"), &token).status, 204);
+    let answer = bob_client.send("DELETE", &bobs_calendar, &[], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+
+    let missing = object(ann, &seeded.work, "none.ics");
+    let answer = lock(&ann_client, &missing, &[]);
+    assert_eq!(answer.status, 409, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_lock_no_object"), "{}", shown(&answer));
+    assert!(event_named(&dav, ann, &seeded.work, "none.ics").is_none());
+    assert_eq!(put(&ann_client, &missing, &fixture("u02-pass.ics"), &[]).status, 201, "no lock binds the name");
+}
+
+/// U15 (spec 13.2; fix round 2): the `Allow` header of a calendar object and of a calendar lists their methods.
+#[test]
+fn the_allow_header_of_an_object() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let allow = |path: &str| {
+        let answer = client.send("OPTIONS", path, &[], b"");
+        assert_eq!(answer.status, 200, "{}", shown(&answer));
+        let header = answer.header("Allow").unwrap_or_default().to_string();
+        header.split(',').map(|method| method.trim().to_string()).collect::<std::collections::BTreeSet<_>>()
+    };
+    let want = |methods: &[&str]| methods.iter().map(|method| (*method).to_string()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        allow(&object(ann, &seeded.work, "work-allday.ics")),
+        want(&["OPTIONS", "PUT", "DELETE", "COPY", "MOVE", "PROPFIND", "LOCK", "UNLOCK"])
+    );
+    assert_eq!(allow(&calendar(ann, &seeded.work)), want(&["OPTIONS", "PROPFIND", "PROPPATCH", "DELETE", "REPORT", "LOCK", "UNLOCK"]));
+}
+
+/// U16 (RFC 4918 section 9.8.4; fix round 2): a COPY with `Overwrite: F` onto an object is 412 and changes nothing; the
+/// twin with `Overwrite: T` is 204. A COPY onto its own path is 403 `dav_same_target`.
+#[test]
+fn copy_overwrite_and_same_target() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let (source, to) = (object(ann, &seeded.work, "work-allday.ics"), object(ann, &seeded.home, "home-dst-series.ics"));
+    let answer = send_to(&client, "COPY", &source, &to, &[("Overwrite", "F")]);
+    assert_eq!(answer.status, 412, "{}", shown(&answer));
+    let kept = event(&dav, ann, &seeded.dst_series).map(|row| (row["dav_name"].clone(), row["deleted_at"].clone()));
+    assert_eq!(kept, Some((json!("home-dst-series.ics"), Value::Null)));
+    let answer = send_to(&client, "COPY", &source, &to, &[("Overwrite", "T")]);
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let replaced = event(&dav, ann, &seeded.dst_series).map(|row| (row["dav_name"].clone(), row["deleted_at"].is_i64()));
+    assert_eq!(replaced, Some((Value::Null, true)));
+
+    let answer = send_to(&client, "COPY", &source, &source, &[]);
+    assert_eq!(answer.status, 403, "{}", shown(&answer));
+    assert!(answer.xml().contains("dav_same_target"), "{}", shown(&answer));
+}
+
+/// U17 (spec 14.5; fix round 2): a MOVE does not index a text again when the web app changed a mapped value after the
+/// last DAV write (the mark is not current): the columns stay as they are, also the floating start. The twin of U11
+/// (mark current) indexes it again.
+#[test]
+fn a_move_keeps_the_columns_of_a_changed_row() {
+    let dav = DavApp::start();
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let floating = object(ann, &seeded.work, "floating.ics");
+    assert_eq!(put(&client, &floating, &fixture("u07-floating.ics"), &[]).status, 201);
+    let row = event_named(&dav, ann, &seeded.work, "floating.ics").unwrap_or_else(|| panic!("no row"));
+    let id = row["id"].as_str().unwrap_or_default().to_string();
+    web_write(&dav, ann, json!([{ "op": "update", "collection": "calendar/events", "id": id, "set": { "title": "Changed on the web" } }]));
+    let answer = send_to(&client, "MOVE", &floating, &object(ann, &seeded.home, "floating.ics"), &[]);
+    assert_eq!(answer.status, 201, "{}", shown(&answer));
+    let moved = event(&dav, ann, &id).unwrap_or_else(|| panic!("no row"));
+    assert_eq!((&moved["calendar"], &moved["start"], &moved["title"]), (&json!(seeded.home), &row["start"], &json!("Changed on the web")));
+    assert_eq!(moved["ics_mark"], row["ics_mark"], "the mark stays");
+}

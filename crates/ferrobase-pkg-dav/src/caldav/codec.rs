@@ -143,18 +143,14 @@ impl ObjectCodec for ICalCodec {
         preconditions(&ical, ctx)?;
         let (zones, unmatched) = resolve_zones(&ical);
         warn_unmatched(&unmatched);
-        let index = index_of(&ical, &zones, &IndexCtx { calendar_tz: ctx.calendar_tz, max_series_instances: ctx.max_series_instances })?;
-        if index.walk_cut {
-            let (entry, row) = &ctx.subject;
-            tracing::warn!(
-                event = "dav_series_walk_cut",
-                entry = %entry,
-                row = %row,
-                walk = ctx.max_series_instances,
-                "a series has more instances than maxSeriesInstances: its recurrenceEnd is a bound"
-            );
-        }
+        let index = indexed(&ical, &zones, ctx)?;
         Ok((Parsed::ICal(ical), index.values, index.uid))
+    }
+
+    fn index(&self, text: &str, ctx: &CodecCtx) -> Result<IndexValues, DavError> {
+        let Entry::ICalendar(ical) = Parser::new(text).entry() else { return Err(invalid_data()) };
+        let (zones, _) = resolve_zones(&ical);
+        Ok(indexed(&ical, &zones, ctx)?.values)
     }
 
     fn build(&self, _values: &IndexValues, _ctx: &CodecCtx) -> String {
@@ -164,4 +160,21 @@ impl ObjectCodec for ICalCodec {
     fn merge(&self, _raw: &str, _stored: &IndexValues, _current: &IndexValues, _ctx: &CodecCtx) -> Result<String, DavError> {
         Err(DavError::NotImplemented)
     }
+}
+
+/// The index of `ical` with its zones `zones` in `ctx`, and the `warn` line `dav_series_walk_cut` with the entry and the
+/// row of `ctx` when the walk of a series stopped at `maxSeriesInstances` (ruling 13).
+fn indexed(ical: &ICalendar, zones: &super::zones::Zones, ctx: &CodecCtx) -> Result<super::index::CalIndex, DavError> {
+    let index = index_of(ical, zones, &IndexCtx { calendar_tz: ctx.calendar_tz, max_series_instances: ctx.max_series_instances })?;
+    if index.walk_cut {
+        let (entry, row) = &ctx.subject;
+        tracing::warn!(
+            event = "dav_series_walk_cut",
+            entry = %entry,
+            row = %row,
+            walk = ctx.max_series_instances,
+            "a series has more instances than maxSeriesInstances: its recurrenceEnd is a bound"
+        );
+    }
+    Ok(index)
 }

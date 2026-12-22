@@ -135,7 +135,8 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
 async fn delete_calendar(target: &Target<'_>, headers: &HeaderMap, calendar: &CalendarRef) -> Result<Response, DavError> {
     let Target { state, user, mapping, .. } = *target;
     let etags: Vec<_> = lock::etag_pair(target.path, target.resource).into_iter().collect();
-    let checked = lock::check(target, headers, vec![lock::written(target.path, target.resource)], &etags).await?;
+    // The calendar and each object in it (fix round 2): a lock of an object blocks the DELETE of its calendar.
+    let checked = lock::check(target, headers, vec![lock::written(target.path, target.resource).deep()], &etags).await?;
     let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
     let entry = &calendar.entry;
     let (collection, id, key) = (entry.parent.collection.clone(), calendar.parent_id.clone(), calendar.props_key());

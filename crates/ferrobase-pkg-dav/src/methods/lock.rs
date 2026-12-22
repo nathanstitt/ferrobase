@@ -1,5 +1,9 @@
-//! `LOCK` and `UNLOCK` of a file, a folder or the root folder of a file entry (spec 13.4; RFC 4918 sections 9.10 and
-//! 9.11), and the lock check that each write method calls before its hook ([`check`]).
+//! `LOCK` and `UNLOCK` of a file, a folder, the root folder of a file entry, a calendar or a calendar object (spec 3,
+//! 13.2, 13.4; RFC 4918 sections 9.10 and 9.11), and the lock check that each write method calls before its hook
+//! ([`check`]).
+//!
+//! A LOCK of a missing calendar object is 409 `dav_lock_no_object` and makes nothing: an empty object is not a valid
+//! calendar text, so the lock-null resource of a file has no calendar twin.
 //!
 //! - A LOCK with a `lockinfo` body makes a lock: 200 on a resource that exists, with a write privilege of the user on it
 //!   (else 403: a reader cannot block the writers); 201 on a name that does not exist, which first gets an empty file row
@@ -130,15 +134,21 @@ pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
         Resource::Missing { parent: Some(parent) } => match parent.as_ref() {
             Resource::Folder(entry, row) => Written::at(path, entry, None, text_of(row, "id").map(str::to_string), None),
             Resource::FileEntryRoot(entry) => Written::at(path, entry, None, None, Some(path_user(path).to_string())),
+            Resource::Calendar(calendar) => Written { target: none().target.with_ancestors(vec![calendar.props_key()]), ..none() },
             _ => none(),
         },
         Resource::FileEntryRoot(entry) => Written::folder(path, entry, None),
-        // A calendar and a calendar object have their row key, so that a lock of the row at any path covers it.
+        // A calendar and a calendar object have their row key, so that a lock of the row at any path covers it. An
+        // object and a new name in a calendar have the calendar key as their ancestor: a lock of depth infinity on the
+        // calendar at the path of another user covers them too.
         Resource::Calendar(calendar) => Written { target: none().target.with_row(&calendar.props_key()), ..none() },
-        Resource::CalObject(calendar, row) => match text_of(row, "id") {
-            Some(id) => Written { target: none().target.with_row(&format!("{}:{id}", calendar.entry.name)), ..none() },
-            None => none(),
-        },
+        Resource::CalObject(calendar, row) => {
+            let target = none().target.with_ancestors(vec![calendar.props_key()]);
+            match text_of(row, "id") {
+                Some(id) => Written { target: target.with_row(&format!("{}:{id}", calendar.entry.name)), ..none() },
+                None => Written { target, ..none() },
+            }
+        }
         _ => none(),
     }
 }
@@ -441,13 +451,17 @@ fn answer(target: &Target<'_>, lock: &Lock, status: StatusCode, new: bool) -> Re
 /// The answer of a `LOCK` of the resource of `target` with the request `headers` and `body`.
 ///
 /// # Errors
-/// 405 outside the file tree; 400 for a bad `Depth`, a bad body, an owner over 4 KiB or a refresh with no token; 409 for
-/// a missing parent; 403 `need-privileges` for a user with no write privilege; 412 for a refresh of no lock of the user;
+/// 405 outside the file tree, a calendar and a calendar object; 400 for a bad `Depth`, a bad body, an owner over 4 KiB
+/// or a refresh with no token; 409 for a missing parent and a missing calendar object; 403 `need-privileges` for a user with no write privilege; 412 for a refresh of no lock of the user;
 /// 423 `no-conflicting-lock`; 503 `dav_user_locks_full` and `dav_locks_full`; the refusals of the PUT of a new name.
 pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, mapping, path, resource, .. } = *target;
-    if !matches!(path, DavPath::Files { .. }) {
-        return Err(refusal(405, "dav_not_lockable"));
+    match (path, resource) {
+        (DavPath::Files { .. } | DavPath::Calendar { .. }, _) => {}
+        // An empty object is not a valid calendar text: a LOCK of a new name makes no row and no lock (fix round 2).
+        (DavPath::CalObject { .. }, Resource::Missing { .. }) => return Err(refusal(409, "dav_lock_no_object")),
+        (DavPath::CalObject { .. }, _) => {}
+        _ => return Err(refusal(405, "dav_not_lockable")),
     }
     let depth = depth_of(headers)?;
     let timeout = timeout_of(headers);

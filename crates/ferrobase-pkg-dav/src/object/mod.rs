@@ -40,6 +40,12 @@ pub trait ObjectCodec: Send + Sync + 'static {
     /// # Errors
     /// The refusal of the precondition that the text fails.
     fn check(&self, text: &str, ctx: &CodecCtx) -> Result<(Parsed, IndexValues, String), DavError>;
+    /// The index of a stored text in `ctx` (a MOVE into a calendar of another zone): the parse and the index only, with
+    /// no precondition and no limit of a new text. The stored text passed `check` when it was written.
+    ///
+    /// # Errors
+    /// The refusal of a text that does not parse or gives no index.
+    fn index(&self, text: &str, ctx: &CodecCtx) -> Result<IndexValues, DavError>;
     /// Build a text from index values (spec 16.2). Task 6 builds it; until then the text is empty.
     fn build(&self, values: &IndexValues, ctx: &CodecCtx) -> String;
     /// Merge changed index values into a stored text (spec 16.3).
