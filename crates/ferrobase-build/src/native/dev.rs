@@ -581,7 +581,7 @@ impl Core {
     async fn change(&self, changes: &[FileChange]) -> NativeTask {
         let _turn = self.turn.lock().await;
         self.begin().await;
-        forget_deleted(&self.findings.missing, changes);
+        forget_deleted(&self.findings.missing, |path| lock(&self.entry).owners.canonical_forms(path), changes);
         // After `begin`: the record of used assets and the module infos are of the last task, which has ended.
         let changes = &self.with_asset_modules(changes);
         let changed: FxIndexMap<PathBuf, WatcherChangeKind> = changes
@@ -638,7 +638,7 @@ impl Core {
                         .is_some_and(|info| info.is_entry || !info.importers.is_empty() || !info.dynamic_importers.is_empty())
                 })
                 .collect();
-            lock(&self.findings.missing).retain_importers(|importer| !gone.contains(importer));
+            lock(&self.findings.missing).retain_importers(|importer, _| !gone.contains(importer));
         }
         task
     }

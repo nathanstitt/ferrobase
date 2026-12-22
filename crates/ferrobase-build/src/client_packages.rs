@@ -258,6 +258,8 @@ pub(crate) struct ClientOwners {
     labels: BTreeMap<String, String>,
     /// `<app>/<label>` of each package: the form of a module id that the route table gives (a link path, not canonical).
     links: Vec<PathBuf>,
+    /// Each link form of [`ClientOwners::links`] with the canonical directory of its package.
+    link_dirs: Vec<(PathBuf, PathBuf)>,
 }
 
 /// What the build calls a file of the app outside the packages in the error of a refused import.
@@ -297,8 +299,10 @@ impl ClientOwners {
             let link = app.join(&label);
             let normalized = normalize(&link);
             if normalized != link {
+                owners.link_dirs.push((normalized.clone(), dir.clone()));
                 owners.links.push(normalized);
             }
+            owners.link_dirs.push((link.clone(), dir.clone()));
             owners.links.push(link);
             owners.labels.insert(package.name.clone(), shown);
             owners.packages.push((package.name.clone(), dir, package.required_peers.clone()));
@@ -321,6 +325,20 @@ impl ClientOwners {
     /// The canonical directory of the package that holds `canonical` ([`ClientOwners::owner_of`]).
     pub(crate) fn dir_of(&self, canonical: &Path) -> Option<PathBuf> {
         self.owner_of(canonical).and_then(|index| self.packages.get(index)).map(|(_, dir, _)| dir.clone())
+    }
+
+    /// The canonical paths that `path` names through the link of a package (R5 of plan nb-g40): for `path` at or below a
+    /// link, the same place below the package's canonical directory; for `path` above a link, that directory. Lexical
+    /// only (the link can be gone, as after its `Delete`). Empty for a path that names no link.
+    pub(crate) fn canonical_forms(&self, path: &Path) -> Vec<PathBuf> {
+        self.link_dirs
+            .iter()
+            .filter(|(link, dir)| link != dir)
+            .filter_map(|(link, dir)| match path.strip_prefix(link) {
+                Ok(rest) => Some(dir.join(rest)),
+                Err(_) => link.starts_with(path).then(|| dir.clone()),
+            })
+            .collect()
     }
 
     /// The index of the package `name`, when its directory exists.

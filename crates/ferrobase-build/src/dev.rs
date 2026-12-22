@@ -773,7 +773,7 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
-        forget_deleted(&self.state.missing, changes);
+        forget_deleted(&self.state.missing, |path| lock(&self.state.routes).owners.canonical_forms(path), changes);
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
@@ -810,7 +810,7 @@ impl Core {
 
     /// The task of a change. After a good task, the failed imports of each importer that left the graph leave the record
     /// (plan nb-g40, R3), so that they do not count against its cap: a module of the graph that the task built has no
-    /// failed import, and a lazy route keeps its pairs while its proxy is imported. After a failed task the graph can be
+    /// failed import, and a lazy route and each pair of its lazy compiles stay while its proxy is imported. After a failed task the graph can be
     /// partial, so the record stays as it is.
     async fn finish_change(&self) -> Task {
         let task = self.take_task().await;
@@ -821,12 +821,13 @@ impl Core {
                     .is_some_and(|info| info.is_entry || !info.importers.is_empty() || !info.dynamic_importers.is_empty())
             };
             // The engine is asked with no lock of the record held.
-            let importers = lock(&self.state.missing).importers();
-            let gone: BTreeSet<String> = importers
-                .into_iter()
-                .filter(|importer| !imported(importer) && !imported(&format!("{importer}{LAZY_PROXY_QUERY}")))
-                .collect();
-            lock(&self.state.missing).retain_importers(|importer| !gone.contains(importer));
+            let ids = lock(&self.state.missing).importers();
+            let live: BTreeSet<String> =
+                ids.into_iter().filter(|id| imported(id) || imported(&format!("{id}{LAZY_PROXY_QUERY}"))).collect();
+            // A module that a failed lazy compile brought in has no importer in the graph (the compile's modules were
+            // reverted): its pair stays while the proxy of that compile's entry is imported.
+            lock(&self.state.missing)
+                .retain_importers(|importer, origin| live.contains(importer) || origin.is_some_and(|entry| live.contains(entry)));
         }
         task
     }
@@ -920,6 +921,7 @@ impl Core {
         }
         #[cfg(feature = "test-support")]
         self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _origin = LazyOrigin::start(&self.state.missing, id);
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -1394,12 +1396,43 @@ impl exports::Graph for EngineGraph<'_> {
     }
 }
 
+/// While it lives, each failed import that the record gets is marked with the lazy entry `id` whose compile runs (plan
+/// nb-g40, R3): `Core::finish_change` keeps such a pair while the entry's proxy is imported. The mark ends on each way
+/// out of the compile (a drop).
+struct LazyOrigin<'a> {
+    missing: &'a Mutex<crate::resolve::MissingImports>,
+}
+
+impl<'a> LazyOrigin<'a> {
+    fn start(missing: &'a Mutex<crate::resolve::MissingImports>, id: &str) -> Self {
+        lock(missing).set_origin(Some(id.to_string()));
+        Self { missing }
+    }
+}
+
+impl Drop for LazyOrigin<'_> {
+    fn drop(&mut self) {
+        lock(self.missing).set_origin(None);
+    }
+}
+
 /// Plan nb-g40, R3: the failed imports of each importer that `changes` delete, or that lies below a deleted directory,
-/// leave the record of the engine.
-pub(crate) fn forget_deleted(missing: &Mutex<crate::resolve::MissingImports>, changes: &[FileChange]) {
+/// leave the record of the engine. A deleted link of a package (R5) also names the canonical paths below its target
+/// (`canonical_forms`: `ClientOwners::canonical_forms` of the build), where the ids of the package's modules are. It is
+/// called before the record is locked.
+pub(crate) fn forget_deleted(
+    missing: &Mutex<crate::resolve::MissingImports>,
+    canonical_forms: impl Fn(&Path) -> Vec<PathBuf>,
+    changes: &[FileChange],
+) {
+    let deleted: Vec<PathBuf> = changes
+        .iter()
+        .filter(|change| change.kind == ChangeKind::Delete)
+        .flat_map(|change| std::iter::once(change.path.clone()).chain(canonical_forms(&change.path)))
+        .collect();
     let mut missing = lock(missing);
-    for change in changes.iter().filter(|change| change.kind == ChangeKind::Delete) {
-        missing.forget_below(&change.path);
+    for path in &deleted {
+        missing.forget_below(path);
     }
 }
 

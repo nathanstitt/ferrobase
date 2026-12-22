@@ -306,6 +306,13 @@ fn package_scope(file: &Path, bounds: &[PathBuf]) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The canonical file of the module id `importer` (its query cut), as `ClientOwners::judge` takes it; the id's path as
+/// it is when it cannot be made canonical (a file that is gone). No file is read.
+pub(crate) fn canonical_importer(importer: &str) -> PathBuf {
+    let file = Path::new(crate::web::split_query(importer).0);
+    file.canonicalize().unwrap_or_else(|_| file.to_path_buf())
+}
+
 /// The path that the relative or absolute import `specifier` of `importer` names, lexically normalized, without a
 /// query or a hash (as [`relative_base`]). `None` for any other specifier.
 pub(crate) fn specifier_base(importer: &Path, specifier: &str) -> Option<PathBuf> {
@@ -509,6 +516,8 @@ impl MissingSet {
 struct MissingImport {
     paths: BTreeSet<PathBuf>,
     roots: BTreeSet<PathBuf>,
+    /// The lazy entry (its proxy id) of the lazy compile that recorded the pair, if one did.
+    origin: Option<String>,
 }
 
 /// The record of one engine's failed imports of app code (plan nb-g40, R3): for each (importer, specifier) pair, the
@@ -519,9 +528,16 @@ struct MissingImport {
 pub(crate) struct MissingImports {
     pairs: BTreeMap<(String, String), MissingImport>,
     warned: bool,
+    /// The lazy entry whose compile runs now (web dev only), which each pair recorded meanwhile keeps.
+    origin: Option<String>,
 }
 
 impl MissingImports {
+    /// A lazy compile of the entry `origin` starts (`Some`) or ends (`None`).
+    pub(crate) fn set_origin(&mut self, origin: Option<String>) {
+        self.origin = origin;
+    }
+
     /// The import `specifier` of `importer` failed: a Create of one of `paths`, or of a file below one of `roots`, can
     /// repair it. It replaces the last record of the same pair. A pair with no path and no root records nothing.
     pub(crate) fn insert(
@@ -531,7 +547,7 @@ impl MissingImports {
         paths: impl IntoIterator<Item = PathBuf>,
         roots: impl IntoIterator<Item = PathBuf>,
     ) {
-        let record = MissingImport { paths: paths.into_iter().collect(), roots: roots.into_iter().collect() };
+        let record = MissingImport { paths: paths.into_iter().collect(), roots: roots.into_iter().collect(), origin: self.origin.clone() };
         if record.paths.is_empty() && record.roots.is_empty() {
             return;
         }
@@ -566,14 +582,14 @@ impl MissingImports {
         self.pairs.retain(|(of, _), _| !Path::new(of.split_once('?').map_or(of.as_str(), |(file, _)| file)).starts_with(dir));
     }
 
-    /// The importer of each pair.
+    /// The importer of each pair, and the lazy entry of each pair that a lazy compile recorded.
     pub(crate) fn importers(&self) -> BTreeSet<String> {
-        self.pairs.keys().map(|(importer, _)| importer.clone()).collect()
+        self.pairs.iter().flat_map(|((importer, _), record)| std::iter::once(importer.clone()).chain(record.origin.clone())).collect()
     }
 
-    /// Keeps the pairs of each importer for which `keep` is true.
-    pub(crate) fn retain_importers(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.pairs.retain(|(of, _), _| keep(of));
+    /// Keeps the pairs for which `keep(importer, lazy entry)` is true.
+    pub(crate) fn retain_importers(&mut self, mut keep: impl FnMut(&str, Option<&str>) -> bool) {
+        self.pairs.retain(|(of, _), record| keep(of, record.origin.as_deref()));
     }
 
     /// No failed import is left (a full build, a new engine).

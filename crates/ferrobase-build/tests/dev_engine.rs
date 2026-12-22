@@ -1216,7 +1216,9 @@ async fn a_new_module_of_a_failed_lazy_compile_keeps_its_record_after_another_go
     let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
     output(&dev.change(&[change(created, ChangeKind::Create)]).await);
     let route = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
-    assert!(route.code.contains("MARKER_FRESH_VALUE") || route.output.files.values().any(|f| f.windows(18).any(|w| w == b"MARKER_FRESH_VALUE")));
+    assert!(
+        route.code.contains("MARKER_FRESH_VALUE") || route.output.files.values().any(|f| f.windows(18).any(|w| w == b"MARKER_FRESH_VALUE"))
+    );
     assert_eq!(dev.missing(), MissingSet::default());
     dev.close().await.unwrap();
 }

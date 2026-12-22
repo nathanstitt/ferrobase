@@ -242,15 +242,12 @@ impl OneEntryPlugin {
     fn record_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str) {
         if matches!(self.mode, Mode::Dev { .. }) {
             let resolver = ctx.resolver().clone_default_resolver();
-            let owner = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.dir_of(Path::new(importer));
-            let (paths, roots) = failed_import_reads(
-                &self.app,
-                self.tsconfig.as_ref(),
-                Path::new(importer),
-                specifier,
-                resolver.options(),
-                owner.as_deref(),
-            );
+            // The paths and the bounds in one form, the canonical one that the watcher reports (R5): the id of a route
+            // file of a linked package is its link path.
+            let file = crate::resolve::canonical_importer(importer);
+            let owner = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.dir_of(&file);
+            let (paths, roots) =
+                failed_import_reads(&self.app, self.tsconfig.as_ref(), &file, specifier, resolver.options(), owner.as_deref());
             self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(importer, specifier, paths, roots);
         }
     }

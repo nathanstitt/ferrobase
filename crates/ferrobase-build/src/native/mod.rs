@@ -389,12 +389,14 @@ impl NativePlugin {
             return;
         }
         let resolver = ctx.resolver().clone_default_resolver();
-        let owner = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.dir_of(Path::new(importer));
+        // The paths and the bounds in one form, the canonical one, as the web plugin does (R5).
+        let file = crate::resolve::canonical_importer(importer);
+        let owner = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.dir_of(&file);
         let (mut paths, roots) =
-            failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options(), owner.as_deref());
+            failed_import_reads(&self.app, self.tsconfig.as_ref(), &file, specifier, resolver.options(), owner.as_deref());
         // Only a base that the project-root check of `failed_import_reads` kept (it is the first of its paths).
         if asset_file_name(specifier).is_some()
-            && let Some(base) = specifier_base(Path::new(importer), specifier)
+            && let Some(base) = specifier_base(&file, specifier)
             && paths.contains(&base)
         {
             paths.extend(assets::scale_candidates(&base));

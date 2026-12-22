@@ -626,7 +626,11 @@ async fn a_dev_native_linked_package_records_canonical_paths_and_its_link_delete
     let target = outside.path().canonicalize().unwrap().join("notes");
     write_notes(&target);
     write(&target, "package.json", "{ \"name\": \"notes\", \"version\": \"1.0.0\" }\n");
-    write(&target, "routes/index.tsx", "import { freshValue } from './fresh-value'\nexport default function Index() { return freshValue }\n");
+    write(
+        &target,
+        "routes/index.tsx",
+        "import { freshValue } from './fresh-value'\nexport default function Index() { return freshValue }\n",
+    );
     write(&target, "lib/helper.ts", "import { fresh } from './fresh'\nexport const helper = () => fresh\n");
     std::fs::create_dir_all(fixture.root.join("packages")).unwrap();
     let link = fixture.root.join("packages/notes");
