@@ -3,6 +3,7 @@
 // refresh fails. No server: the fetch of the auth module and the socket are the test's own, so the order is exact.
 import { describe, expect, it } from 'vitest'
 import { type Auth, createAuth, memoryStorage } from '../src/auth/index.ts'
+import { authLinkOf } from '../src/auth/link.ts'
 import { connect } from '../src/index.ts'
 import { FakeSocket } from './fake-socket.ts'
 
@@ -84,6 +85,21 @@ describe('a connection that starts while a sign-in runs', () => {
         await settle(() => sockets.length > 0)
         expect(sockets.length).toBe(1)
         made.close()
+    })
+})
+
+describe('the token of a hello', () => {
+    it('is the token of the sign-in that ended while the refresh of the generation before ran', async () => {
+        const { auth, held, respond } = heldAuth()
+        const signedIn = auth.signIn('alice', 'password')
+        const link = authLinkOf(auth)
+        if (link === undefined) throw new Error('createAuth gave no link')
+        const token = link.tokenFor('connect')
+        await settle(() => held.has('/api/auth/refresh'))
+        respond('sign-in', answer(200, SESSION))
+        await signedIn
+        respond('refresh', noRefreshToken())
+        expect(await token).toBe(SESSION.accessToken)
     })
 })
 
