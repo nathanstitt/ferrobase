@@ -21,11 +21,12 @@ use crate::sources::{normalize, path_from};
 /// One's web order (`vxrn/src/constants.ts`, `webExtensions`): `.web.*` files first, then Vite's
 /// defaults, with `.jsx` added. One drops `.jsx`, but Metro's web resolver (`metro-resolver` `resolveSourceFile`,
 /// default `sourceExts` `js jsx json ts tsx`) tries `.web.jsx` and `.jsx`, and a package in `node_modules` can ship
-/// `.jsx` (gluestack's `withStyleContext/index.jsx`). `.web.jsx` is the last web file, so every `.web.*` file still
-/// wins over every plain file; `.jsx` takes its place in Vite's `DEFAULT_EXTENSIONS` (after `.ts`, before `.tsx`).
+/// `.jsx` (gluestack's `withStyleContext/index.jsx`). `.web.jsx` is the last web file and `.jsx` comes after `.tsx`,
+/// so no import changes the file it picked before (`x.tsx` still wins over `x.jsx`, as in the native list's
+/// `.tsx .ts .jsx .js`), and every `.web.*` file still wins over every plain file.
 /// No `.native`, `.ios` or `.android` file is ever in the list.
 pub(crate) const WEB_EXTENSIONS: &[&str] =
-    &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".web.jsx", ".mjs", ".js", ".ts", ".jsx", ".tsx", ".json"];
+    &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".web.jsx", ".mjs", ".js", ".ts", ".tsx", ".jsx", ".json"];
 
 /// The conditions of a package `exports` map on the web: `vxrn-web` (`vxrn/src/config/getBaseVitePlugins.ts`,
 /// the client environment), Vite's client conditions `module`, `browser` and `production`, and `import`
@@ -303,8 +304,7 @@ mod tests {
         assert!(!WEB_MAIN_FIELDS.contains(&"react-native"));
     }
 
-    /// The web build resolves every source extension that the native-file check knows, each also with its `.web`
-    /// twin, so a file that a native suffix would name always has a web counterpart that resolves.
+    /// The web list has the same source extensions as the native-file check, each plain and with `.web`.
     #[test]
     fn every_source_extension_resolves_on_the_web_with_its_web_twin() {
         use std::collections::BTreeSet;

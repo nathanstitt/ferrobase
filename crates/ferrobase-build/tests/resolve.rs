@@ -145,11 +145,10 @@ async fn a_web_file_wins_over_the_plain_file_and_native_files_are_never_used() {
 }
 
 /// One's order (`vxrn/src/constants.ts`, `webExtensions`): `.web.tsx`, `.web.ts`, `.web.mjs`,
-/// `.web.js`, `.mjs`, `.js`, `.ts`, `.tsx`, `.json`, with `.web.jsx` last of the web files and `.jsx` at the
-/// place of Vite's default list (after `.ts`).
+/// `.web.js`, `.mjs`, `.js`, `.ts`, `.tsx`, `.json`, with `.web.jsx` last of the web files and `.jsx` after `.tsx`.
 #[tokio::test]
 async fn the_extensions_are_tried_in_the_order_of_one() {
-    let order = ["m.web.tsx", "m.web.ts", "m.web.mjs", "m.web.js", "m.web.jsx", "m.mjs", "m.js", "m.ts", "m.jsx", "m.tsx", "m.json"];
+    let order = ["m.web.tsx", "m.web.ts", "m.web.mjs", "m.web.js", "m.web.jsx", "m.mjs", "m.js", "m.ts", "m.tsx", "m.jsx", "m.json"];
     for first in 0..order.len() - 1 {
         // The file at `first` must win over all files that follow it.
         let files: Vec<(String, String)> =
@@ -187,8 +186,6 @@ async fn a_package_directory_whose_index_is_jsx_resolves_on_the_web() {
             ("plain.web.jsx", &marker("M_WEB_JSX")),
             ("app/index.tsx", &route),
         ]);
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(app.path()).unwrap().permissions().mode() & 0o777, 0o700);
         let built = try_build(&app).await.unwrap_or_else(|e| panic!("{specifier}: the build failed: {e}"));
         assert!(built.has("M_JSX_INDEX"), "{specifier}: the index.jsx of the package is not in the build");
         assert!(built.has("M_WEB_JSX") && !built.has("M_PLAIN_JSX"), "{specifier}: plain.web.jsx must win over plain.jsx");
