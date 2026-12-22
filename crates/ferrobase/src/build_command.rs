@@ -718,8 +718,6 @@ async fn check_server_code(
     Ok(server)
 }
 
-/// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
-/// with `fallback_code` and the whole chain as the message.
 /// The failure of a build whose write of the generated types failed (`TypesFirst::Write`): when the server code needs the
 /// field module that was not written (`server_fields_stale`), the error says why and what to run, as `serve` says it
 /// (`needs_fields_module`). Another failure stays as it is.
@@ -734,6 +732,8 @@ fn types_not_written(error: &anyhow::Error, app: &std::path::Path, failure: Buil
     BuildFailure { errors: vec![Diagnostic::new("server_fields_stale", message)], ..failure }
 }
 
+/// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
+/// with `fallback_code` and the whole chain as the message.
 fn failure_of(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
     match error.chain().find_map(|cause| cause.downcast_ref::<BuildError>()) {
         Some(build_error) => BuildFailure { errors: build_error.diagnostics(), ..BuildFailure::default() },

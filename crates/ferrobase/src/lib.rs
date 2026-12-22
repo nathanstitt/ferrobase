@@ -1632,9 +1632,14 @@ async fn start(
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
-    if let Some(on) = &settings.seed_on_start
-        && seed_snapshot::has_seed(&inputs.app)
-    {
+    let seeded = settings.seed_on_start.as_ref().filter(|_| seed_snapshot::has_seed(&inputs.app));
+    // Plan test-e2e, ruling 7: at each open of the test server (its start and each reset) the shifted clock goes to the
+    // start of the seed clock, so that it agrees with the rows of the snapshot; with no seed, to the real time. Nothing of
+    // this open has read the clock yet: the pool, the writer, the files and the jobs start below (F22).
+    if let Some(harness) = &settings.harness {
+        harness.clock.set(seeded.map_or_else(|| ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock), |on| on.start_ms));
+    }
+    if let Some(on) = seeded {
         seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;

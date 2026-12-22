@@ -895,3 +895,211 @@ fn no_seed_no_cache() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
     assert!(!harness().app.join(".ferrobase").exists(), "a start with no seed makes no cache");
 }
+
+/// The port of the URL of a test server.
+fn port_of(server: &TestServer) -> u16 {
+    server.url.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).unwrap_or_else(|| panic!("no port in {}", server.url))
+}
+
+/// `POST /_test/reset` with the body `{}`: the status and the answer.
+fn reset_of(server: &TestServer) -> (u16, Value) {
+    answer_of(ureq::post(&format!("{}/_test/reset", server.url)).set("Content-Type", "application/json").send_string("{}"))
+}
+
+/// The entries of `tmp`: with `--prebuilt`, the data directory of the test server that `TMPDIR` names.
+fn entries_of(tmp: &Path) -> std::collections::BTreeSet<PathBuf> {
+    std::fs::read_dir(tmp).unwrap().map(|entry| entry.unwrap().path()).collect()
+}
+
+/// The one data directory of a test server in `tmp`.
+fn data_of(tmp: &Path) -> PathBuf {
+    let entries = entries_of(tmp);
+    let mut each = entries.iter();
+    match (each.next(), each.next()) {
+        (Some(data), None) => data.clone(),
+        _ => panic!("one data directory: {entries:?}"),
+    }
+}
+
+/// The time of the clock of the server, in ms.
+fn now_of(server: &TestServer) -> i64 {
+    server.control("/_test/clock", &json!({"advanceMs": 0}))["now"].as_i64().unwrap()
+}
+
+/// A runtime for the sync sockets of a test.
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+/// The titles of the rows of `demo/notes` that a socket with `token` reads, in the order of their ids.
+async fn socket_titles(port: u16, token: &str) -> Value {
+    let (mut client, _) = ferrobase_sync::test_support::Client::connect_with_token(port, token).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "demo/notes", "where": null})).await;
+    let rows = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" && message["sub"] == "s1" {
+            break message["rows"].as_array().cloned().unwrap_or_default();
+        }
+    };
+    let mut pairs: Vec<(String, Value)> = rows.iter().map(|row| (row["id"].as_str().unwrap().to_string(), row["title"].clone())).collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    Value::from(pairs.into_iter().map(|(_, title)| title).collect::<Vec<_>>())
+}
+
+/// The access token of a new session of the user `email`.
+fn token_of(server: &TestServer, email: &str) -> String {
+    let (status, session) = session_of(server, email);
+    assert_eq!(status, 200, "{session}");
+    session["token"].as_str().unwrap().to_string()
+}
+
+/// Ruling 7 of plan test-e2e: a seeded test server starts with its clock at the start of the seed clock (`seed.clock`
+/// `fixed`: `SEED_EPOCH_MS`), so that the clock agrees with the rows of the snapshot. A test server with no seed keeps the
+/// real time.
+#[test]
+fn the_clock_of_a_seeded_test_server_starts_at_the_seed_start() {
+    use ferrobase_data::seed::SEED_EPOCH_MS;
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let mut seeded = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let now = now_of(&seeded);
+    assert!((SEED_EPOCH_MS..SEED_EPOCH_MS + 60_000).contains(&now), "the clock starts at {now}, not at the seed start {SEED_EPOCH_MS}");
+    seeded.end_stdin();
+
+    let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let unseeded = start_test_server(tmp.path());
+    let now = now_of(&unseeded);
+    assert!(i128::from(now) >= i128::try_from(real).unwrap(), "with no seed the clock is the real time: {now} < {real}");
+}
+
+/// Task 2 of plan test-e2e (rulings 1-3, 7): `/_test/reset` puts the seed snapshot back under the same URL. A row written
+/// after the start is gone (a); the open socket gets 1012 and a new socket reads the rows of the snapshot (b); the URL and
+/// the port stay (c); the capture file of the mail is a new one and the clock is back at the seed start (d); the old data
+/// directory no longer exists (g).
+#[test]
+fn a_reset_goes_back_to_the_seed_snapshot_under_the_same_url() {
+    use ferrobase_data::seed::SEED_EPOCH_MS;
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let port = port_of(&server);
+    let old_data = data_of(tmp.path());
+    let snapshot = seeded_titles("test", &TEST_ROWS);
+    let rt = runtime();
+    let token = token_of(&server, "ann@example.test");
+    let mut socket = rt.block_on(async {
+        let (mut client, _) = ferrobase_sync::test_support::Client::connect_with_token(port, &token).await;
+        let row = json!({"id": ferrobase_sync::test_support::test_id("later"), "title": "after the start", "owner": seed_user_id("ann@example.test")});
+        let written = client.write("w1", json!([{"op": "insert", "collection": "demo/notes", "row": row}])).await;
+        assert_eq!(written["ok"], true, "{written}");
+        client
+    });
+    let (_, titles) = titles_as(&server, "ann@example.test");
+    assert!(titles.as_array().unwrap().contains(&json!("after the start")), "{titles}");
+    // A mail in the capture file of the old data directory, and a clock one day on.
+    let mut capture = std::fs::OpenOptions::new().append(true).create(true).open(old_data.join("captured-mail.jsonl")).unwrap();
+    std::io::Write::write_all(&mut capture, b"{\"kind\":\"app\",\"to\":\"old@example.test\"}\n").unwrap();
+    drop(capture);
+    server.control("/_test/clock", &json!({"advanceMs": 86_400_000}));
+
+    let (status, answer) = reset_of(&server);
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+
+    let closed = rt.block_on(socket.read_close());
+    assert_eq!(closed.map(|(code, _)| code), Some(1012), "the open socket of the old instance closes with 1012");
+    let (_, titles) = titles_as(&server, "ann@example.test");
+    assert_eq!(titles, snapshot, "the row written after the start is gone, on the same URL");
+    let token = token_of(&server, "ann@example.test");
+    assert_eq!(rt.block_on(socket_titles(port, &token)), snapshot, "a new socket on the same port reads the snapshot");
+    let now = now_of(&server);
+    assert!((SEED_EPOCH_MS..SEED_EPOCH_MS + 60_000).contains(&now), "the clock is back at the seed start: {now}");
+    let new_data = data_of(tmp.path());
+    assert!(!old_data.exists(), "the old data directory is removed");
+    assert_ne!(new_data, old_data, "a new data directory");
+    let mail = std::fs::read_to_string(new_data.join("captured-mail.jsonl")).unwrap_or_default();
+    assert_eq!(mail, "", "the capture file of the new data directory is new");
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+    assert!(entries_of(tmp.path()).is_empty(), "the data directory of the last instance is removed at the end");
+}
+
+/// Task 2 of plan test-e2e (ruling 3): two resets at once both answer (e), and a request that comes while a reset runs
+/// waits for it and answers from the new instance, never from the old one and never with an error (f). The socket that
+/// closes with 1012 says that the close of the old instance has begun: the slot holds each request from before that.
+#[test]
+fn two_resets_at_once_both_answer_and_a_request_during_a_reset_waits_for_the_new_instance() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let port = port_of(&server);
+    assert_eq!(server.post("/api/notes/open/x1")["opened"], true);
+    assert_eq!(server.get("/api/notes/mark/gate-x1")["value"], "open", "a mark of the old instance");
+    let (status, member) = post_user(&server, "{\"role\":\"member\"}");
+    assert_eq!(status, 200, "{member}");
+    let token = member["token"].as_str().unwrap().to_string();
+    let rt = runtime();
+    let (mut socket, _) = rt.block_on(ferrobase_sync::test_support::Client::connect_with_token(port, &token));
+    let day = 86_400_000;
+    let moved = server.control("/_test/clock", &json!({"advanceMs": day}))["now"].as_i64().unwrap();
+    std::thread::scope(|scope| {
+        let first = ferrobase_log::spawn_scoped(scope, || reset_of(&server));
+        let second = ferrobase_log::spawn_scoped(scope, || reset_of(&server));
+        let closed = rt.block_on(socket.read_close());
+        assert_eq!(closed.map(|(code, _)| code), Some(1012), "the close of the old instance has begun");
+        let during = answer_of(ureq::get(&format!("{}/api/notes/mark/gate-x1", server.url)).call());
+        assert_eq!(during, (200, json!({"value": null})), "the request waits and answers from a new instance");
+        assert_eq!(first.join().unwrap(), (200, json!({})));
+        assert_eq!(second.join().unwrap(), (200, json!({})));
+    });
+    assert_eq!(server.get("/api/notes/mark/gate-x1")["value"], Value::Null);
+    let now = now_of(&server);
+    assert!(now < moved - day + 60_000, "with no seed a reset puts the clock back to the real time: {now}, moved to {moved}");
+    data_of(tmp.path());
+}
+
+/// A reset whose new instance cannot open stops the test server with an error (security checklist, durability): the
+/// answer is 500 `reset_failed`, the process ends with a failure, and no data directory is left. The open fails because
+/// the prebuilt directory is gone.
+#[test]
+fn a_reset_that_cannot_open_stops_the_server_with_an_error() {
+    let harness = harness();
+    let (tmp, web_root) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let web = web_root.path().join("web");
+    copy_dir(&harness.web, &web);
+    let mut server = start_test_server_on(&harness.app, &web, tmp.path());
+    std::fs::remove_dir_all(&web).unwrap();
+    let (status, answer) = reset_of(&server);
+    assert_eq!((status, &answer["error"]["code"]), (500, &json!("reset_failed")), "{answer}");
+    let status = wait_guarded(&mut server.child).unwrap();
+    assert!(!status.success(), "a failed reset stops the server with an error: {status}");
+    assert!(entries_of(tmp.path()).is_empty(), "no data directory is left");
+}
+
+/// `/_test/reset` is behind the control guard (ruling 1e): a body that is not JSON and a host of another name are refused
+/// with 403 `forbidden`, and the server serves on.
+#[test]
+fn the_reset_route_is_behind_the_control_guard() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let url = format!("{}/_test/reset", server.url);
+    let (status, answer) = answer_of(ureq::post(&url).set("Content-Type", "text/plain").send_string("{}"));
+    assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
+    let (status, answer) =
+        answer_of(ureq::post(&url).set("Content-Type", "application/json").set("Host", "evil.example").send_string("{}"));
+    assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
+    assert_eq!(server.get("/api/notes/ping")["pong"], true);
+}
+
+/// `serve` has no `/_test/reset`: its static-file fallback answers a POST with 405, as for the other control routes.
+#[test]
+fn the_reset_route_is_not_on_serve() {
+    let harness = harness();
+    let data = ferrobase_testlog::private_tempdir();
+    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
+    let answer = ureq::post(&format!("{}/_test/reset", server.url)).set("Content-Type", "application/json").send_string("{}");
+    match answer {
+        Err(ureq::Error::Status(code, response)) => {
+            assert_eq!(code, 405);
+            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
+        }
+        other => panic!("/_test/reset is not a route of serve: {other:?}"),
+    }
+}

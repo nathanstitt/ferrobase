@@ -5,7 +5,7 @@
 //! and the control routes below `/_test/`. The control router is merged only when `Settings::harness` is set, and only
 //! [`run`] sets it: `serve` and `dev` have none of the routes.
 use std::{
-    future::Future,
+    future::{Future, IntoFuture as _},
     net::{IpAddr, SocketAddr},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -99,7 +99,8 @@ pub struct TestServerArgs {
 /// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
 /// {"<package>.<name>": port}` when a listener is bound) and stops at the end of its stdin or at SIGTERM or SIGINT, then
 /// removes its data directory and its build directory. It binds its listener itself and serves the instance through a
-/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b).
+/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b). `/_test/reset` opens a new instance on a new data
+/// directory under the same listener (rulings 1-3, 1d, 1e); a reset that fails stops it with an error.
 ///
 /// # Errors
 ///
@@ -107,6 +108,9 @@ pub struct TestServerArgs {
 pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let data = data_dir()?;
     private_database_files(data.path()).context("cannot make the database files of the test server private")?;
+    let first = data.path().to_path_buf();
+    // A reset replaces the directory (ruling 2): the one that is current at the end is the one to remove.
+    let dirs = Arc::new(DataDir::new(data));
     let signals = crate::stop_signal().context("cannot catch SIGTERM and SIGINT")?;
     let stop = async move {
         tokio::select! {
@@ -133,7 +137,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
     // package seeds; an app with no seed writes no cache. The layers are the start's own, read one time here.
     let registry = crate::serve_settings::registry().context("cannot make the registry of the settings")?;
-    let layers = crate::serve_settings::layers(data.path(), Some(&args.app), args.prebuilt.as_deref(), &auth)?;
+    let layers = crate::serve_settings::layers(&first, Some(&args.app), args.prebuilt.as_deref(), &auth)?;
     let seed_on_start = crate::seed_snapshot::on_start_of(args.env.as_deref(), &args.app, &layers, &registry, "test")?;
     let mut server_code = args.server_code;
     let filled = server_code.fill_from(&layers, &registry)?;
@@ -161,9 +165,13 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
             crate::private_temp::private_tempdir("ferrobase-test-build-").context("cannot make the build directory of the test server")?,
         ),
     };
-    let served = serve_bound(Bound { app: &args.app, data: data.path(), web: &web, settings }, tcp, stop, ready).await;
-    // The database closed in order before `serve_bound` returned: nothing writes in the directories now.
-    let removed = data.close().context("cannot remove the temporary data directory of the test server");
+    let served = serve_bound(Bound { app: &args.app, data: &first, dirs: &dirs, web: &web, settings }, tcp, stop, ready).await;
+    // The database closed in order before `serve_bound` returned, and each reset ended before it (each end of
+    // `serve_bound` waits for the slot): nothing writes in the directories now.
+    let removed = match dirs.take() {
+        Some(data) => data.close().context("cannot remove the temporary data directory of the test server"),
+        None => Ok(()),
+    };
     // A quiet leak remains after a stop during the build, as for `ferrobase build`: a blocking React Compiler cache
     // worker that runs past `UNWIND_GRACE` is not waited for, and can make `<build>/cache/...` again after this removal.
     let removed = removed.and(web.close().context("cannot remove the build directory of the test server"));
@@ -197,10 +205,30 @@ impl Web {
     }
 }
 
-/// What each instance of the test server opens: the app, the data directory, the web build and the settings.
+/// The data directory of the current instance of the test server. A reset removes the old one and puts a new one here
+/// (ruling 2); `run` removes the one that is here at the end.
+struct DataDir(std::sync::Mutex<Option<tempfile::TempDir>>);
+
+impl DataDir {
+    fn new(dir: tempfile::TempDir) -> DataDir {
+        DataDir(std::sync::Mutex::new(Some(dir)))
+    }
+
+    fn take(&self) -> Option<tempfile::TempDir> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    fn put(&self, dir: tempfile::TempDir) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
+    }
+}
+
+/// What each instance of the test server opens: the app, the data directory of the first one, the place of the current
+/// one, the web build and the settings.
 struct Bound<'a> {
     app: &'a Path,
     data: &'a Path,
+    dirs: &'a Arc<DataDir>,
     web: &'a Web,
     settings: Settings,
 }
@@ -214,7 +242,7 @@ async fn serve_bound(
     stop: impl Future<Output = &'static str>,
     ready: impl FnOnce(&serde_json::Value) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let Bound { app, data, web, settings } = bound;
+    let Bound { app, data, dirs, web, settings } = bound;
     tokio::pin!(stop);
     let port = tcp.local_addr().context("cannot read the port of the listener")?.port();
     let built;
@@ -241,9 +269,13 @@ async fn serve_bound(
             built.as_path()
         }
     };
+    // One count of the kept runtimes for the whole process, so one bound for each instance that a reset opens: a kept
+    // runtime is a thread that the closed instance could not take back, and it stays after the close.
     let engine_counts = ferrobase_js::EngineCounts::new();
     let kept = engine_counts.clone().full();
     tokio::pin!(kept);
+    // The settings of each reset: a clone of the first, read once (ruling 2).
+    let mut again = settings.clone();
     let spec = crate::InstanceSpec {
         app_dir: app,
         data,
@@ -251,7 +283,7 @@ async fn serve_bound(
         source_maps: false,
         settings,
         auth: crate::AuthServe::product(),
-        engine_counts,
+        engine_counts: engine_counts.clone(),
         embedding: crate::Embedding::Bound { port },
     };
     let crate::Opened { instance, ready: line } = tokio::select! {
@@ -270,40 +302,102 @@ async fn serve_bound(
         instance.drop_unclosed();
         return Err(error);
     }
-    // A writer that dies takes no more writes: the server stops (part 1 fixes, M3).
-    let writer_end = instance.writer_end();
-    tokio::pin!(writer_end);
-    let slot = Slot::new(instance);
-    let mut served = slot.serve(tcp);
-    let kept_full = tokio::select! {
-        served = &mut served => {
+    // Ruling 1d: each reset binds the listeners on the ports of the ready line of the first open.
+    if let Some(ports) = line.get("listeners").and_then(serde_json::Value::as_object) {
+        same_listener_ports(&mut again, ports);
+    }
+    // A writer that dies takes no more writes: the server stops (part 1 fixes, M3). The wait follows the current instance:
+    // a reset closes the old one, whose wait then ends, and the loop takes the wait of the new one.
+    let mut writer_end: WriterEnd = Box::pin(instance.writer_end());
+    let reopen = Reopen {
+        app: app.to_path_buf(),
+        prebuilt: prebuilt.to_path_buf(),
+        settings: std::sync::Mutex::new(again),
+        engine_counts,
+        port,
+        dirs: Arc::clone(dirs),
+    };
+    let slot = Slot::with_reset(instance, reopen);
+    let mut generations = slot.state.subscribe();
+    let mut seen = 0;
+    let mut served = slot.serve_until_failed(tcp);
+    let end = loop {
+        tokio::select! {
+            served = &mut served => break End::Served(served),
+            signal = &mut stop => {
+                tracing::info!(event = "stopping", signal, "a signal stops the server");
+                break End::Stop { kept_full: false };
+            }
+            () = &mut kept => {
+                tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
+                break End::Stop { kept_full: true };
+            }
+            end = &mut writer_end => match slot.follow(&mut seen).await {
+                Follow::Same => break End::WriterDied(end),
+                Follow::New(next) => writer_end = next,
+                // A failed reset: the listener ends once the answers in flight are written (`serve_until_failed`).
+                Follow::Gone => writer_end = Box::pin(std::future::pending()),
+            },
+            Ok(()) = generations.changed() => {
+                if let Follow::New(next) = slot.follow(&mut seen).await {
+                    writer_end = next;
+                }
+            }
+        }
+    };
+    match end {
+        End::Served(served) => {
             slot.drop_unclosed().await;
+            slot.failed()?;
             served?;
-            return Ok(());
+            Ok(())
         }
-        signal = &mut stop => {
-            tracing::info!(event = "stopping", signal, "a signal stops the server");
-            false
-        }
-        () = &mut kept => {
-            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
-            true
-        }
-        end = &mut writer_end => {
+        End::WriterDied(end) => {
             tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
             slot.drop_unclosed().await;
             anyhow::bail!("writer_died: the writer of the database ended ({end}); the server stopped");
         }
-    };
-    // The listener accepts no connection during the close (its accept future is not polled): a new connection waits in
-    // the backlog and is reset when the listener drops after the close. A connection that it accepted before goes on to
-    // its end on its own task, so each open sync socket gets its close frame.
-    slot.close(ferrobase_sync::server::CLOSE_GOING_AWAY).await?;
-    drop(served);
-    if kept_full {
-        anyhow::bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
+        End::Stop { kept_full } => {
+            // The listener accepts no connection during the close (its accept future is not polled): a new connection
+            // waits in the backlog and is reset when the listener drops after the close. A connection that it accepted
+            // before goes on to its end on its own task, so each open sync socket gets its close frame. A reset that runs
+            // ends first: the close waits for the slot.
+            slot.close(ferrobase_sync::server::CLOSE_GOING_AWAY).await?;
+            drop(served);
+            slot.failed()?;
+            if kept_full {
+                anyhow::bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
+            }
+            Ok(())
+        }
     }
-    Ok(())
+}
+
+/// The wait for the end of the writer of the current instance.
+type WriterEnd = Pin<Box<dyn Future<Output = String> + Send>>;
+
+/// Why the loop of [`serve_bound`] ended.
+enum End {
+    /// The listener ended: an error of it, or the end after a failed reset.
+    Served(std::io::Result<()>),
+    /// A signal or the end of stdin, or the kept runtimes (`kept_full`).
+    Stop { kept_full: bool },
+    /// The writer of the current instance ended, with no reset.
+    WriterDied(String),
+}
+
+/// Ruling 1d: the binds of `listeners.bind` of each reset are the ports of the ready line of the first open, each on
+/// 127.0.0.1 with no TLS (the test server binds a listener on 127.0.0.1 only, `only_ipv4_loopback`), so that a client that
+/// holds a listener address reaches the new instance. They replace the binds that the flags gave: the flags rank first, so
+/// they replace a bind of the environment too.
+fn same_listener_ports(settings: &mut Settings, ports: &serde_json::Map<String, serde_json::Value>) {
+    let Some(layers) = settings.layers.as_mut() else { return };
+    layers.flags.retain(|(key, _)| key != "listeners.bind");
+    for (name, port) in ports {
+        if let Some(port) = port.as_u64() {
+            layers.flags.push(("listeners.bind".to_string(), format!("{name}=127.0.0.1:{port}/plain")));
+        }
+    }
 }
 
 /// The one web build of a test server with no `--prebuilt` (ruling 1c), by the code path of `ferrobase build`, into
@@ -348,25 +442,167 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
 /// router of the current instance, so a new instance can take the place of the old one under the same port.
 pub struct Slot {
     /// The router of the current instance; `None` after the close. A request clones it and lets the lock go before it
-    /// runs.
+    /// runs. A reset holds it for writing from before the close of the old instance until the new one is in, so a
+    /// request that comes then waits (ruling 3). The lock order is `router`, then `instance`.
     router: tokio::sync::RwLock<Option<Router>>,
     /// The current instance, until the close takes it.
     instance: tokio::sync::Mutex<Option<crate::Instance>>,
+    /// What a reset opens; `None`: the slot has no `/_test/reset`.
+    reopen: Option<Reopen>,
+    /// The count of the resets that put a new instance in, and the error of a reset that failed.
+    state: tokio::sync::watch::Sender<SlotState>,
 }
 
+/// The state of a [`Slot`] that its resets change.
+#[derive(Debug, Clone, Default)]
+struct SlotState {
+    /// The number of the instances that resets put in.
+    generation: u64,
+    /// The error of a reset that failed: the slot has no instance after it, and the test server stops with it.
+    failure: Option<String>,
+}
+
+/// What a reset opens (rulings 1d and 2): the app and the build of the first open, a clone of its settings with the
+/// listener ports of its ready line, its engine counts, the port of the listener, and the place of the data directory.
+struct Reopen {
+    app: PathBuf,
+    prebuilt: PathBuf,
+    /// A mutex for `Sync` only: each reset clones the value.
+    settings: std::sync::Mutex<Settings>,
+    engine_counts: Arc<ferrobase_js::EngineCounts>,
+    port: u16,
+    dirs: Arc<DataDir>,
+}
+
+/// What the wait for the writer does next ([`Slot::follow`]).
+enum Follow {
+    /// The same instance as before: its writer ended.
+    Same,
+    /// A reset put a new instance in: the wait for its writer.
+    New(WriterEnd),
+    /// No instance: a reset failed, or the slot closed.
+    Gone,
+}
+
+/// Why a reset gave no new instance.
+enum ResetError {
+    /// The slot had closed: the test server stops.
+    Stopped,
+    /// The close or the open failed: the test server stops with this error.
+    Failed(String),
+}
+
+/// The most bytes of the message of a failed reset in its answer; the log has all of it.
+const RESET_MESSAGE_MAX: usize = 4096;
+
 impl Slot {
-    /// A slot that holds `instance`, opened with `Embedding::Bound`.
+    /// A slot that holds `instance`, opened with `Embedding::Bound`, with no `/_test/reset`.
     #[must_use]
     pub fn new(instance: crate::Instance) -> Arc<Slot> {
+        Slot::holding(instance, None)
+    }
+
+    /// A slot of the test server: `/_test/reset` opens a new instance from `reopen`.
+    fn with_reset(instance: crate::Instance, reopen: Reopen) -> Arc<Slot> {
+        Slot::holding(instance, Some(reopen))
+    }
+
+    fn holding(instance: crate::Instance, reopen: Option<Reopen>) -> Arc<Slot> {
         let router = instance.router();
-        Arc::new(Slot { router: tokio::sync::RwLock::new(Some(router)), instance: tokio::sync::Mutex::new(Some(instance)) })
+        Arc::new(Slot {
+            router: tokio::sync::RwLock::new(Some(router)),
+            instance: tokio::sync::Mutex::new(Some(instance)),
+            reopen,
+            state: tokio::sync::watch::Sender::new(SlotState::default()),
+        })
     }
 
     /// Serves the slot on `tcp` until the listener ends: each request goes to the router of the current instance, with the
     /// peer address (`ConnectInfo`) that the router reads.
     pub fn serve(self: &Arc<Self>, tcp: tokio::net::TcpListener) -> crate::tls_service::Serving {
-        let outer = Router::new().fallback(forward).with_state(self.clone());
-        crate::tls_service::serving(ferrobase_sync::server::listener(tcp), outer)
+        crate::tls_service::serving(ferrobase_sync::server::listener(tcp), self.outer())
+    }
+
+    /// As [`Slot::serve`], and the listener ends after a failed reset: it takes no new connection, and it ends when the
+    /// answers in flight (the answer of the failed reset too) are written.
+    fn serve_until_failed(self: &Arc<Self>, tcp: tokio::net::TcpListener) -> crate::tls_service::Serving {
+        let mut state = self.state.subscribe();
+        let failed = async move {
+            if state.wait_for(|state| state.failure.is_some()).await.is_err() {
+                // The slot is gone, so is the listener that serves it.
+                std::future::pending::<()>().await;
+            }
+        };
+        let router = ferrobase_tls::linger::lingering(self.outer());
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        Box::pin(axum::serve(ferrobase_sync::server::listener(tcp), service).with_graceful_shutdown(failed).into_future())
+    }
+
+    /// The router of the listener: `/_test/reset` behind the control guard when the slot has a reset (ruling 1e), and
+    /// each other request to the router of the current instance.
+    fn outer(self: &Arc<Self>) -> Router {
+        let outer = match &self.reopen {
+            Some(reopen) => {
+                Router::new().route("/_test/reset", post(reset)).route_layer(middleware::from_fn_with_state(reopen.port, guard))
+            }
+            None => Router::new(),
+        };
+        outer.fallback(forward).with_state(self.clone())
+    }
+
+    /// The error of a reset that failed, as the error of the test server.
+    fn failed(&self) -> anyhow::Result<()> {
+        match &self.state.borrow().failure {
+            Some(failure) => Err(anyhow::anyhow!("reset_failed: {failure}; the server stopped")),
+            None => Ok(()),
+        }
+    }
+
+    /// What the wait for the writer follows now; `seen` is the generation of the instance that it waited for. A reset
+    /// holds the instance from before its close until the new one is in, so this waits for a reset that runs.
+    async fn follow(&self, seen: &mut u64) -> Follow {
+        let held = self.instance.lock().await;
+        let generation = self.state.borrow().generation;
+        match held.as_ref() {
+            None => Follow::Gone,
+            Some(_) if generation == *seen => Follow::Same,
+            Some(instance) => {
+                *seen = generation;
+                Follow::New(Box::pin(instance.writer_end()))
+            }
+        }
+    }
+
+    /// The reset (rulings 1-3, 7): with the slot held, the old instance closes (its sync sockets get 1012), its data
+    /// directory goes, and an instance opens on a new private data directory with the settings, the build and the
+    /// listener ports of the first open; its open restores the seed snapshot (F3) and sets the clock to the seed start.
+    /// A reset that fails leaves no instance, and the test server stops with its error.
+    async fn reset(self: Arc<Self>) -> Result<(), ResetError> {
+        let Some(reopen) = &self.reopen else { return Err(ResetError::Stopped) };
+        let mut router = self.router.write().await;
+        let mut held = self.instance.lock().await;
+        let Some(old) = held.take() else { return Err(ResetError::Stopped) };
+        match reopen.open_again(old).await {
+            Ok(instance) => {
+                *router = Some(instance.router());
+                *held = Some(instance);
+                self.state.send_modify(|state| state.generation += 1);
+                tracing::info!(event = "reset", "the test server is back at its start");
+                Ok(())
+            }
+            Err(error) => {
+                *router = None;
+                let message = format!("{error:#}");
+                tracing::error!(event = "reset_failed", error = %message, "reset_failed: the reset failed; the server stops");
+                self.fail(message.clone());
+                Err(ResetError::Failed(message))
+            }
+        }
+    }
+
+    /// Records the failure of a reset: the listener ends, and the test server stops with the error.
+    fn fail(&self, message: String) {
+        self.state.send_modify(|state| state.failure = Some(message));
     }
 
     /// The sync sockets of the current instance that are open now; 0 after the close.
@@ -396,6 +632,71 @@ impl Slot {
         *self.router.write().await = None;
         if let Some(instance) = self.instance.lock().await.take() {
             instance.drop_unclosed();
+        }
+    }
+}
+
+impl Reopen {
+    /// Closes `old` and opens the new instance (ruling 2): the old data directory is removed once its instance has
+    /// closed (no file of it is open then), and the new one is made and held before the open, so that `run` removes it
+    /// whatever the open does. A close that fails keeps the old directory: its database could still commit, and `run`
+    /// removes it at the stop.
+    async fn open_again(&self, old: crate::Instance) -> anyhow::Result<crate::Instance> {
+        old.close(ferrobase_sync::server::CLOSE_SERVICE_RESTART).await.context("the close of the old instance failed")?;
+        if let Some(dir) = self.dirs.take() {
+            dir.close().context("cannot remove the data directory of the old instance")?;
+        }
+        let data = data_dir()?;
+        private_database_files(data.path()).context("cannot make the database files of the test server private")?;
+        let path = data.path().to_path_buf();
+        self.dirs.put(data);
+        let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let spec = crate::InstanceSpec {
+            app_dir: &self.app,
+            data: &path,
+            prebuilt: Some(&self.prebuilt),
+            source_maps: false,
+            settings,
+            auth: crate::AuthServe::product(),
+            engine_counts: self.engine_counts.clone(),
+            embedding: crate::Embedding::Bound { port: self.port },
+        };
+        let crate::Opened { instance, ready: _ } = crate::Instance::open(spec).await?;
+        Ok(instance)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetBody {}
+
+/// `/_test/reset` with the body `{}`: the test server goes back to its start (the seed snapshot, or an empty database) under
+/// the same URL, and answers `{}` when the new instance serves. The reset runs on a task of its own, so a client that goes
+/// away does not stop it half way. A reset that fails answers 500 `reset_failed` and stops the test server; a reset after
+/// the stop answers 503 `server_stopped`.
+async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Response {
+    let outcome = ferrobase_log::spawn(slot.clone().reset()).await;
+    let failed = |message: String| {
+        let mut end = message.len().min(RESET_MESSAGE_MAX);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        let body = json!({"error": {"code": "reset_failed", "message": &message[..end]}});
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+    };
+    match outcome {
+        Ok(Ok(())) => Json(json!({})).into_response(),
+        Ok(Err(ResetError::Failed(message))) => failed(message),
+        Ok(Err(ResetError::Stopped)) => {
+            let body = json!({"error": {"code": "server_stopped", "message": "the test server stops"}});
+            (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        }
+        Err(error) => {
+            // The task of the reset panicked: the slot may hold no instance, so the test server stops.
+            let message = format!("the reset task failed: {error}");
+            tracing::error!(event = "reset_failed", error = %message, "reset_failed: the reset failed; the server stops");
+            slot.fail(message.clone());
+            failed(message)
         }
     }
 }
