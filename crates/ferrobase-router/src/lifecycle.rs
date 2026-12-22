@@ -81,6 +81,35 @@ const ALREADY_OPEN: &str = "already_open";
 /// The code of a close of an org that the shard does not hold.
 const NOT_OPEN: &str = "not_open";
 
+/// The kind of the event of a refused open (ruling 23); its detail is the reason, one of the `REFUSED_*` texts or a
+/// short code of the step that failed.
+pub const REFUSED_EVENT: &str = "refused";
+
+/// The reason of a refused open: the root helper is lost or recovers.
+const REFUSED_HELPER: &str = "helper_lost";
+
+/// The reason of a refused open: the directory of the org cannot be given to its shard, or back.
+const REFUSED_GIVE: &str = "give_failed";
+
+/// The reason of a refused open: the org backs off after failed opens.
+const REFUSED_BACK_OFF: &str = "back_off";
+
+/// The reason of a refused open: the store cannot be read.
+const REFUSED_STORE: &str = "store";
+
+/// A refused open: the reason of its event (ruling 23) and the answer of the caller.
+struct Refusal {
+    reason: &'static str,
+    error: GetError,
+}
+
+impl Refusal {
+    /// A refusal with `reason` and the answer [`GetError::Unavailable`] with [`RETRY_AFTER`].
+    fn new(reason: &'static str) -> Refusal {
+        Refusal { reason, error: unavailable() }
+    }
+}
+
 /// Why a request does not reach an open org.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GetError {
@@ -281,6 +310,8 @@ struct EntryState {
     requests: usize,
     /// The time of the start of the last request on the router's timer, in ms (the idle close, ruling 15).
     last_request_ms: i64,
+    /// The reason of the last `refused` event since the last open (ruling 23): the same reason again writes no row.
+    last_refusal: Option<&'static str>,
 }
 
 /// One org of the lifecycle.
@@ -336,7 +367,8 @@ enum Tried {
     Opened,
     /// The shard was full, or ended before the directory went to it: the next shard.
     Next,
-    Failed(GetError),
+    /// The open failed with the reason of its `refused` event (ruling 23); the caller gets [`GetError::Unavailable`].
+    Failed(&'static str),
 }
 
 /// What the lifecycle shares.
@@ -1030,7 +1062,14 @@ impl Inner {
             Arc::new(Entry {
                 slug: slug.to_string(),
                 lock: Arc::new(tokio::sync::Mutex::new(())),
-                state: Mutex::new(EntryState { route: Route::Closed, attempt: 0, failed: None, requests: 0, last_request_ms: i64::MIN }),
+                state: Mutex::new(EntryState {
+                    route: Route::Closed,
+                    attempt: 0,
+                    failed: None,
+                    requests: 0,
+                    last_request_ms: i64::MIN,
+                    last_refusal: None,
+                }),
                 changed: watch::channel(0).0,
                 waiting: watch::channel(0).0,
             })
@@ -1075,8 +1114,22 @@ impl Inner {
         {
             let mut state = entry.state();
             state.failed = None;
+            state.last_refusal = None;
         }
         entry.set(Route::Open(open));
+    }
+
+    /// Records the refused open of the org `id` of `entry` with `reason` (ruling 23), once until the reason changes or
+    /// the org opens: a client that tries an org each second does not write a row each second.
+    async fn refused(&self, entry: &Entry, id: &str, reason: &'static str) {
+        {
+            let mut state = entry.state();
+            if state.last_refusal == Some(reason) {
+                return;
+            }
+            state.last_refusal = Some(reason);
+        }
+        self.event(id, REFUSED_EVENT, Some(reason)).await;
     }
 
     /// The open of the org of `entry` by `opener`; the caller holds the org lock. For an operation of the router
@@ -1102,39 +1155,53 @@ impl Inner {
                 return Err(unavailable());
             }
         };
+        match self.open_row(slug, opener, &row).await {
+            Ok(open) => Ok(open),
+            Err(Refusal { reason, error }) => {
+                self.refused(entry, &row.id, reason).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// The open of the org `row` after its row was read: [`Inner::open_locked`] records each refusal as an event.
+    async fn open_row(&self, slug: &str, opener: Opener, row: &OrgRow) -> Result<OpenParts, Refusal> {
         if opener != Opener::OwnOperation {
             match self.store.has_open_operation(&row.id).await {
                 Ok(false) => {}
                 // The failed restore has its own `error` line; each refused open has an `info` line.
                 Ok(true) => {
                     tracing::info!(org = %slug, "the org has an operation with no end (its restore did not end); it does not open");
-                    return Err(unavailable());
+                    return Err(Refusal::new("operation"));
                 }
                 Err(error) => {
                     tracing::error!(org = %slug, error = %error, "the store cannot read the operations of an org for its open");
-                    return Err(unavailable());
+                    return Err(Refusal::new(REFUSED_STORE));
                 }
             }
         }
         let (Some(plan), Some(app_dir)) = (self.settings.plans.get(&row.plan), self.settings.app_dirs.get(&row.app)) else {
             tracing::error!(org = %slug, plan = %row.plan, app = %row.app, "router.toml has no plan or no app of the org; it does not open");
-            return Err(unavailable());
+            return Err(Refusal::new("no_plan_or_app"));
         };
         let Some(key) = row.build_key.as_deref().and_then(BuildKey::parse) else {
             tracing::warn!(org = %slug, "the org has no valid build; a request does not start one, so it does not open");
-            return Err(unavailable());
+            return Err(Refusal::new("no_build"));
         };
         // A back-off also stops the close of a shard that refused it (M6): no new close with its drain at each request.
         if let Some(left) = self.placement.backing_off(slug) {
             tracing::info!(org = %slug, retry_after_ms = left.as_millis(), "the org backs off; it does not open now");
-            return Err(GetError::Unavailable { retry_after: left.max(Duration::from_secs(1)) });
+            return Err(Refusal {
+                reason: REFUSED_BACK_OFF,
+                error: GetError::Unavailable { retry_after: left.max(Duration::from_secs(1)) },
+            });
         }
-        self.free_holder(slug).await?;
-        let contents = self.write_files(&row, plan.clone()).await?;
+        self.free_holder(slug).await.map_err(|error| Refusal { reason: "held", error })?;
+        let contents = self.write_files(row, plan.clone()).await.map_err(|error| Refusal { reason: "org_files", error })?;
         let _place = self.open_place(slug).await;
         let build = self.builds.in_use(&key).map_err(|error| {
             tracing::warn!(org = %slug, build = %key, error = %error, "the build of the org is deleted now; it does not open");
-            unavailable()
+            Refusal::new("build_deleted")
         })?;
         let body = OpenBody {
             org: slug.to_string(),
@@ -1146,19 +1213,19 @@ impl Inner {
         };
         // Each `full` answer marks one more shard full; a new shard counts against `shards.max`, so the tries end.
         for _ in 0..=self.settings.shards.max {
-            let handle = self.placement.shard_for(&row, plan).await.map_err(|error| self.place_error(slug, &error))?;
+            let handle = self.placement.shard_for(row, plan).await.map_err(|error| self.place_error(slug, &error))?;
             match self.try_open(&handle, &body).await {
                 Tried::Opened => {
                     self.placement.opened(slug);
                     self.event(&row.id, "open", Some(&handle.name)).await;
-                    return Ok(OpenParts { id: row.id, handle, build });
+                    return Ok(OpenParts { id: row.id.clone(), handle, build });
                 }
                 Tried::Next => {}
-                Tried::Failed(error) => return Err(error),
+                Tried::Failed(reason) => return Err(Refusal::new(reason)),
             }
         }
         tracing::error!(org = %slug, "each shard that the org tried was full or ended; it does not open");
-        Err(unavailable())
+        Err(Refusal::new("no_room"))
     }
 
     /// The directory `orgs/<slug>/`.
@@ -1209,15 +1276,18 @@ impl Inner {
     }
 
     /// The answer of a request for an error of the placement of `slug`.
-    fn place_error(&self, slug: &str, error: &PlaceError) -> GetError {
+    fn place_error(&self, slug: &str, error: &PlaceError) -> Refusal {
         match error {
             PlaceError::BackOff { retry_after } => {
                 tracing::info!(org = %slug, retry_after_ms = retry_after.as_millis(), "the org backs off; it does not open now");
-                GetError::Unavailable { retry_after: (*retry_after).max(Duration::from_secs(1)) }
+                Refusal {
+                    reason: REFUSED_BACK_OFF,
+                    error: GetError::Unavailable { retry_after: (*retry_after).max(Duration::from_secs(1)) },
+                }
             }
             other => {
                 tracing::error!(org = %slug, error = %other, "the org has no shard; it does not open");
-                unavailable()
+                Refusal::new("no_shard")
             }
         }
     }
@@ -1232,7 +1302,7 @@ impl Inner {
         if self.halted() {
             tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
             self.placement.release(slug, generation);
-            return Tried::Failed(unavailable());
+            return Tried::Failed(REFUSED_HELPER);
         }
         // A give back of a full shard before can have failed: the directory goes back first, and its lend is freed.
         let pending = self.pending().get(slug).copied();
@@ -1241,7 +1311,7 @@ impl Inner {
         {
             self.placement.release(slug, generation);
             self.placement.failed(slug);
-            return Tried::Failed(unavailable());
+            return Tried::Failed(REFUSED_GIVE);
         }
         // The lend checks, under the lock of the table of the shards, that this shard still runs: a slot whose shard
         // ended can be free or a newer shard's, and the directory must never go to it (I2).
@@ -1258,14 +1328,14 @@ impl Inner {
             }
             self.placement.release(slug, generation);
             self.placement.failed(slug);
-            return Tried::Failed(unavailable());
+            return Tried::Failed(REFUSED_GIVE);
         }
         // The directory is with the slot now, and the helper that could give it back can be lost: the recovery or the
         // next open gives it back.
         if self.pend_if_halted(slug, handle.slot) {
             tracing::info!(org = %slug, "the root helper is lost or recovers; the org does not open now");
             self.placement.release(slug, generation);
-            return Tried::Failed(unavailable());
+            return Tried::Failed(REFUSED_HELPER);
         }
         let client = handle.client(Arc::clone(&self.timer));
         let answer = tokio::select! {
@@ -1277,7 +1347,7 @@ impl Inner {
             tracing::warn!(org = %slug, shard = %handle.name, "the shard ended while the org opened");
             self.leave(slug, handle).await;
             self.placement.failed(slug);
-            return Tried::Failed(unavailable());
+            return Tried::Failed("shard_ended");
         };
         match code_of(&answer) {
             None if answer.is_ok() => Tried::Opened,
@@ -1298,13 +1368,13 @@ impl Inner {
                 // A failure has its line; the slot stays taken.
                 let _ = self.give_back_logged(slug, handle).await;
                 self.placement.open_failed(slug, generation);
-                Tried::Failed(unavailable())
+                Tried::Failed(OPEN_FAILED)
             }
             Some(code) => {
                 tracing::error!(org = %slug, shard = %handle.name, code, "the shard refused the open of the org");
                 self.leave(slug, handle).await;
                 self.placement.failed(slug);
-                Tried::Failed(unavailable())
+                Tried::Failed("shard_refused")
             }
             None => {
                 // No answer: the open can still succeed in the shard, so the shard holds the org (and its directory)
@@ -1312,7 +1382,7 @@ impl Inner {
                 let error = answer.as_ref().err().map(ToString::to_string).unwrap_or_default();
                 tracing::error!(org = %slug, shard = %handle.name, error = %error, "the open of the org has no answer; the shard holds the org until a close");
                 self.placement.failed(slug);
-                Tried::Failed(unavailable())
+                Tried::Failed("no_answer")
             }
         }
     }

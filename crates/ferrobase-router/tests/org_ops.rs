@@ -1726,6 +1726,65 @@ async fn g19_shard_list_gives_each_shard_with_its_orgs() {
     assert_eq!(full, [true], "three orgs fill the shared shard: {listed}");
 }
 
+/// The events of the org `slug` from `from` on: (kind, detail).
+async fn events_from(world: &World, slug: &str, from: usize) -> Vec<(String, Option<String>)> {
+    let id = world.store.org_by_slug(slug).await.unwrap().unwrap().id;
+    world.store.events(&id).await.unwrap().into_iter().skip(from).map(|event| (event.kind, event.detail)).collect()
+}
+
+/// The `op` and `state` of the detail of an operation event.
+fn op_state(detail: Option<&String>) -> (String, String) {
+    let detail: Value = serde_json::from_str(detail.unwrap()).unwrap();
+    (detail["op"].as_str().unwrap().to_string(), detail["state"].as_str().unwrap().to_string())
+}
+
+/// G20 (spec gaps, item 4; ruling 23): a package operation writes `operation_started` and `operation_ended` events
+/// with its id, kind and state; a failed one ends `restored`. A refused open writes one `refused` event with its
+/// reason; the same reason again writes no row until the org opens; after the open the next refusal has its row again.
+#[tokio::test]
+async fn g20_operations_and_refused_opens_are_events() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    let start = events_from(&world, "acme", 0).await.len();
+    world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+    world.gate("fail-package");
+    world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
+    std::fs::remove_file(world.gates.join("fail-package")).unwrap();
+    let ops: Vec<(String, (String, String))> = events_from(&world, "acme", start)
+        .await
+        .into_iter()
+        .filter(|(kind, _)| kind.starts_with("operation_"))
+        .map(|(kind, detail)| (kind, op_state(detail.as_ref())))
+        .collect();
+    let pair = |kind: &str, op: &str, state: &str| (kind.to_string(), (op.to_string(), state.to_string()));
+    assert_eq!(
+        ops,
+        [
+            pair("operation_started", "install", "started"),
+            pair("operation_ended", "install", "done"),
+            pair("operation_started", "upgrade", "started"),
+            pair("operation_ended", "upgrade", "restored"),
+        ]
+    );
+
+    // A refused open: an operation with no end keeps the org closed.
+    assert!(world.lifecycle.close("acme").await.unwrap());
+    let id = world.store.org_by_slug("acme").await.unwrap().unwrap().id;
+    let held = world.store.start_operation(&id, "install", world.timer.now_ms()).await.unwrap();
+    let from = events_from(&world, "acme", 0).await.len();
+    assert_eq!(world.hello("acme").await, "503");
+    assert_eq!(world.hello("acme").await, "503");
+    let refused: Vec<_> = events_from(&world, "acme", from).await.into_iter().filter(|(kind, _)| kind == "refused").collect();
+    assert_eq!(refused, [("refused".to_string(), Some("operation".to_string()))], "one row for the same reason");
+    world.store.end_operation(held, "restored", world.timer.now_ms(), None).await.unwrap();
+    assert_eq!(world.hello("acme").await, "extra 1.0.0");
+    assert!(world.lifecycle.close("acme").await.unwrap());
+    world.store.start_operation(&id, "install", world.timer.now_ms()).await.unwrap();
+    assert_eq!(world.hello("acme").await, "503");
+    let kinds: Vec<String> = events_from(&world, "acme", from).await.into_iter().map(|(kind, _)| kind).collect();
+    assert_eq!(kinds, ["refused", "operation_ended", "open", "close", "operation_started", "refused"]);
+}
+
 /// The `set.json` of the org `slug`.
 fn set_json(root: &Path, slug: &str) -> serde_json::Map<String, Value> {
     serde_json::from_str(&std::fs::read_to_string(root.join("orgs").join(slug).join("runtime/set.json")).unwrap()).unwrap()

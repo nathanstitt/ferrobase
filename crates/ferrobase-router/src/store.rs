@@ -23,6 +23,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params};
 
 use crate::root::Root;
 
+/// The event of the operation `?1` with the kind `?2` at `?3` (ruling 23): its org, and the detail
+/// `{"id":…,"op":…,"state":…}` from its row.
+const OPERATION_EVENT: &str = "INSERT INTO events (org, kind, at, detail) \
+     SELECT org, ?2, ?3, json_object('id', id, 'op', kind, 'state', state) FROM operations WHERE id = ?1";
+
 /// The path of the store file below the root (ruling 3).
 pub const STORE_FILE: &str = "control/router.sqlite";
 
@@ -610,22 +615,32 @@ impl Store {
     }
 
     /// Writes the row of a new operation of the org `org` (an org id) with the state [`OPERATION_STARTED`], before
-    /// its first change (ruling 20), and gives its id.
+    /// its first change (ruling 20), with its event `operation_started` (ruling 23), and gives its id.
     ///
     /// # Errors
     ///
     /// [`StoreError::UnknownOrg`], or a failure of the store.
     pub async fn start_operation(&self, org: &str, kind: &str, at: i64) -> Result<i64, StoreError> {
-        let (org, kind) = (org.to_owned(), kind.to_owned());
+        self.insert_operation(org, kind, at, None).await
+    }
+
+    /// The row of a new operation and its event `operation_started` (ruling 23) in one transaction: both, or neither.
+    async fn insert_operation(&self, org: &str, kind: &str, at: i64, detail: Option<&str>) -> Result<i64, StoreError> {
+        let (org, kind, detail) = (org.to_owned(), kind.to_owned(), detail.map(str::to_owned));
         self.write(move |conn| {
-            let inserted = conn
-                .prepare_cached("INSERT INTO operations (org, kind, state, started_at) VALUES (?1, ?2, ?3, ?4)")?
-                .execute(params![org, kind, OPERATION_STARTED, at]);
-            match inserted {
-                Ok(_) => Ok(conn.last_insert_rowid()),
-                Err(error) if is_foreign_key_violation(&error) => Err(StoreError::UnknownOrg),
-                Err(error) => Err(StoreError::Sqlite(error)),
-            }
+            // A dropped transaction rolls back: an error of the event undoes the row.
+            let tx = conn.transaction()?;
+            let inserted = tx
+                .prepare_cached("INSERT INTO operations (org, kind, state, started_at, detail) VALUES (?1, ?2, ?3, ?4, ?5)")?
+                .execute(params![org, kind, OPERATION_STARTED, at, detail]);
+            let id = match inserted {
+                Ok(_) => tx.last_insert_rowid(),
+                Err(error) if is_foreign_key_violation(&error) => return Err(StoreError::UnknownOrg),
+                Err(error) => return Err(StoreError::Sqlite(error)),
+            };
+            tx.prepare_cached(OPERATION_EVENT)?.execute(params![id, "operation_started", at])?;
+            tx.commit()?;
+            Ok(id)
         })
         .await
     }
@@ -637,21 +652,11 @@ impl Store {
     ///
     /// As [`Store::start_operation`].
     pub async fn start_operation_with(&self, org: &str, kind: &str, at: i64, detail: &str) -> Result<i64, StoreError> {
-        let (org, kind, detail) = (org.to_owned(), kind.to_owned(), detail.to_owned());
-        self.write(move |conn| {
-            let inserted = conn
-                .prepare_cached("INSERT INTO operations (org, kind, state, started_at, detail) VALUES (?1, ?2, ?3, ?4, ?5)")?
-                .execute(params![org, kind, OPERATION_STARTED, at, detail]);
-            match inserted {
-                Ok(_) => Ok(conn.last_insert_rowid()),
-                Err(error) if is_foreign_key_violation(&error) => Err(StoreError::UnknownOrg),
-                Err(error) => Err(StoreError::Sqlite(error)),
-            }
-        })
-        .await
+        self.insert_operation(org, kind, at, Some(detail)).await
     }
 
-    /// Ends the running operation `id` with the state `state` at `at`.
+    /// Ends the running operation `id` with the state `state` at `at`, and writes its event `operation_ended` (ruling
+    /// 23) in the same transaction.
     ///
     /// # Errors
     ///
@@ -659,10 +664,16 @@ impl Store {
     pub async fn end_operation(&self, id: i64, state: &str, at: i64, detail: Option<&str>) -> Result<(), StoreError> {
         let (state, detail) = (state.to_owned(), detail.map(str::to_owned));
         self.write(move |conn| {
-            let changed = conn
+            let tx = conn.transaction()?;
+            let changed = tx
                 .prepare_cached("UPDATE operations SET state = ?2, ended_at = ?3, detail = ?4 WHERE id = ?1 AND ended_at IS NULL")?
                 .execute(params![id, state, at, detail])?;
-            if changed == 1 { Ok(()) } else { Err(StoreError::UnknownOperation) }
+            if changed != 1 {
+                return Err(StoreError::UnknownOperation);
+            }
+            tx.prepare_cached(OPERATION_EVENT)?.execute(params![id, "operation_ended", at])?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }
