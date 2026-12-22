@@ -1689,6 +1689,7 @@ dependencies = [
  "ferrobase-packages",
  "ferrobase-pkg-dav",
  "ferrobase-pkg-fbtest",
+ "ferrobase-pkg-mailproto",
  "ferrobase-push",
  "ferrobase-s3",
  "ferrobase-sync",
@@ -2157,6 +2158,25 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ferrobase-pkg-mailproto"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "ferrobase-data",
+ "ferrobase-js",
+ "ferrobase-listen",
+ "ferrobase-packages",
+ "ferrobase-pkg-mailproto",
+ "ferrobase-testlog",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "tracing",
  "zeroize",
 ]

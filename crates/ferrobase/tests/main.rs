@@ -101,6 +101,7 @@ mod logs_cli;
 mod mail_app;
 mod mail_serve;
 mod mail_smtp;
+mod mailproto;
 mod memory_check;
 mod migrate;
 mod migrate_peers;

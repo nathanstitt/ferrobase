@@ -1,0 +1,43 @@
+[package]
+name = "ferrobase-pkg-mailproto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autotests = false
+publish = false
+
+[features]
+# The test seams of the binary (`ferrobase/test-support`). A release build has none of them. The tests of this crate turn
+# it on through the dev-dependency on the crate itself.
+test-support = []
+
+# Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
+[dependencies]
+ferrobase-packages = { path = "../ferrobase-packages" }
+# `RegistryDecl` and `ValueFault` of the four registries.
+ferrobase-js = { path = "../ferrobase-js" }
+# The placeholder listeners (`BoundListener::serve`, `ListenLimits`, `Handler`).
+ferrobase-listen = { path = "../ferrobase-listen" }
+axum.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The tests turn on the feature `test-support` of this crate (plan ruling 51).
+ferrobase-pkg-mailproto = { path = ".", features = ["test-support"] }
+# A context of the package on a real database (tests/decl.rs).
+ferrobase-data = { path = "../ferrobase-data" }
+tempfile.workspace = true
+# The log line of a start with another context (tests/decl.rs).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+zeroize.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

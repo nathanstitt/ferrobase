@@ -1,0 +1,405 @@
+//! The declaration of `mailproto`, its settings, its registries and its text values (plan mail-2, Task 2).
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. Lists of keys are compared as sets.
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::{Database, Options, PackageAccess, PackageName, Peers, Schema};
+use ferrobase_js::{PackageSecretError, PackageSecrets, RegistryForm};
+use ferrobase_packages::rust::{ListenerTls, compile_rust};
+use ferrobase_packages::rust_package::{PackageContext, PackageError, RustPackage, RustPackages};
+use ferrobase_pkg_mailproto::model::{Direction, MemberRole, SpecialFolder, Verdict};
+use ferrobase_pkg_mailproto::registries::{check_before_send_result, check_delivered_result, check_extract_result, check_filter_result};
+use ferrobase_pkg_mailproto::settings::{DnsblAction, MtaStsMode, Outbound, RelaySecurity};
+use ferrobase_pkg_mailproto::{DECL, Mail, MailSettings, SettingError};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+/// The keys of spec 27 that the decl declares: each key but `extract.processes` and `extract.maxMemoryMb` (ruling 24).
+const SPEC_KEYS: &[&str] = &[
+    "hostname",
+    "outbound",
+    "inbound",
+    "maxMessageBytes",
+    "maxRecipients",
+    "maxReceivedHeaders",
+    "maxIndexedParts",
+    "maxIndexedTextBytes",
+    "extractInlineBytes",
+    "defaultQuotaMb",
+    "plusSeparator",
+    "threadSubjectDays",
+    "smtpIdle",
+    "imapIdle",
+    "imapSessionsPerUser",
+    "imapFetchBatch",
+    "qresyncRetention",
+    "listen.maxConnections",
+    "listen.maxPerAddress",
+    "dns.servers",
+    "dnsbl.zones",
+    "dnsbl.action",
+    "dnsbl.score",
+    "dmarcReject",
+    "arcTrustedSealers",
+    "junkScore",
+    "rejectScore",
+    "filterFailure",
+    "clamav.address",
+    "clamav.timeout",
+    "clamav.onError",
+    "rspamd.url",
+    "rspamd.timeout",
+    "rspamd.onError",
+    "queue.concurrency",
+    "queue.perDomain",
+    "queue.warnAfter",
+    "queue.lifetime",
+    "outboundBind4",
+    "outboundBind6",
+    "outboundIps",
+    "outboundDane",
+    "relay.host",
+    "relay.port",
+    "relay.security",
+    "relay.username",
+    "relay.pool",
+    "relay.timeoutSeconds",
+    "relay.spfInclude",
+    "postmark.messageStream",
+    "postmark.webhookSources",
+    "sendLimit.recipients",
+    "sendLimit.userHour",
+    "sendLimit.userDay",
+    "sendLimit.deploymentDay",
+    "containment.enabled",
+    "containment.window",
+    "containment.minFailures",
+    "containment.share",
+    "dkim.rotateDays",
+    "mtaSts.mode",
+    "notifyBatch",
+    "extract.timeout",
+    "extract.maxInputBytes",
+];
+
+fn set<'a>(items: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    items.into_iter().map(str::to_string).collect()
+}
+
+/// A map with the two required keys and `more`.
+fn map_with(more: &[(&str, Value)]) -> BTreeMap<String, Option<Value>> {
+    let mut map =
+        BTreeMap::from([("hostname".to_string(), Some(json!("mx.example.test"))), ("outbound".to_string(), Some(json!("direct")))]);
+    for (key, value) in more {
+        map.insert((*key).to_string(), Some(value.clone()));
+    }
+    map
+}
+
+/// D1: the decl passes the check of `compile_rust` and has the keys, secrets, listeners, paths, tables and registries of
+/// spec 6.1 and 27 with the names of ruling 60.
+#[test]
+fn the_decl_compiles() {
+    let manifest = compile_rust(&DECL).expect("the decl compiles");
+    assert_eq!(manifest.name, "mailproto");
+    assert_eq!(DECL.crate_name, "ferrobase-pkg-mailproto");
+
+    let keys: BTreeSet<String> = manifest.config.keys().cloned().collect();
+    assert!(!keys.is_empty());
+    assert_eq!(keys, set(SPEC_KEYS.iter().copied()));
+    assert!(!keys.contains("extract.processes") && !keys.contains("extract.maxMemoryMb"), "ruling 24");
+
+    let secrets: BTreeSet<String> = manifest.secrets.keys().cloned().collect();
+    assert_eq!(secrets, set(["relay.password", "postmark.serverToken", "postmark.webhookSecret", "rspamd.password"]));
+    assert_eq!(DECL.required, ["hostname", "outbound"]);
+
+    assert_eq!(set(manifest.capabilities.listen.iter().map(String::as_str)), set(["smtp", "submission", "submissions", "imaps"]));
+    let listeners: BTreeSet<(&str, u16, &str)> = DECL
+        .listeners
+        .iter()
+        .map(|listener| {
+            let tls = match listener.tls {
+                ListenerTls::StartTls => "starttls",
+                ListenerTls::Implicit => "implicit",
+                ListenerTls::None => "none",
+            };
+            (listener.name, listener.port, tls)
+        })
+        .collect();
+    assert_eq!(
+        listeners,
+        BTreeSet::from([
+            ("smtp", 25, "starttls"),
+            ("submission", 587, "starttls"),
+            ("submissions", 465, "implicit"),
+            ("imaps", 993, "implicit")
+        ])
+    );
+    assert_eq!(manifest.capabilities.fetch, ["*"]);
+    assert!(!manifest.capabilities.sql);
+
+    assert_eq!(
+        set(DECL.top_level_paths.iter().copied()),
+        set([
+            "/.well-known/mta-sts.txt",
+            "/.well-known/autoconfig",
+            "/mail/config-v1.1.xml",
+            "/autodiscover/autodiscover.xml",
+            "/Autodiscover/Autodiscover.xml"
+        ])
+    );
+    assert_eq!(
+        set(DECL.private_tables.iter().copied()),
+        set([
+            "_mailproto_dkim_keys",
+            "_mailproto_queue",
+            "_mailproto_queue_rcpts",
+            "_mailproto_imap_folders",
+            "_mailproto_imap_uids",
+            "_mailproto_imap_vanished",
+            "_mailproto_send_log",
+            "_mailproto_mta_sts",
+            "_mailproto_webhook_events",
+            "_mailproto_cursors",
+            "_mailproto_after_commit"
+        ])
+    );
+    let registries: BTreeSet<(&str, u16, Duration)> =
+        DECL.registries.iter().map(|registry| (registry.name, registry.max_entries, registry.limit)).collect();
+    assert_eq!(
+        registries,
+        BTreeSet::from([
+            ("mailproto.filters", 16, Duration::from_secs(5)),
+            ("mailproto.delivered", 16, Duration::from_secs(5)),
+            ("mailproto.beforeSend", 16, Duration::from_secs(2)),
+            ("mailproto.extract", 16, Duration::from_secs(10)),
+        ])
+    );
+    assert!(DECL.registries.iter().all(|registry| registry.form == RegistryForm::Function));
+    assert!(DECL.has_seed && DECL.client.is_none() && DECL.wrapped_tables.is_empty() && DECL.peer_versions.is_empty());
+
+    // The types text passes the check of `RustPackages::new` and names each registry.
+    RustPackages::new(vec![Arc::new(Mail::default())]).expect("the types text passes");
+    let text = Mail::default().registry_types().expect("a types text");
+    for registry in DECL.registries {
+        assert!(text.contains(&format!("'{}':", registry.name)), "the text names {}", registry.name);
+    }
+}
+
+/// D2: with only the two required keys, each value is the default of spec 27.
+#[test]
+fn defaults_are_the_spec_values() {
+    let got = MailSettings::from_map(&map_with(&[])).expect("the defaults parse");
+    assert_eq!(got.hostname, "mx.example.test");
+    assert_eq!(got.outbound, Outbound::Direct);
+    assert_eq!(got.max_message_bytes, 26_214_400);
+    assert_eq!(got.max_recipients, 100);
+    assert_eq!(got.plus_separator, "+");
+    assert_eq!(got.thread_subject_days, 60);
+    assert_eq!(got.smtp_idle, Duration::from_secs(5 * 60));
+    assert_eq!(got.imap_idle, Duration::from_secs(30 * 60));
+    assert_eq!(got.qresync_retention, Duration::from_secs(30 * 24 * 3600));
+    assert_eq!(got.dnsbl_zones, Vec::<String>::new());
+    assert!((got.junk_score - 6.0).abs() < f64::EPSILON);
+    assert!((got.reject_score - 15.0).abs() < f64::EPSILON);
+    assert_eq!(got.queue_concurrency, 8);
+    assert!((got.containment_share - 0.8).abs() < f64::EPSILON);
+    assert_eq!(got.mta_sts_mode, MtaStsMode::Testing);
+    assert_eq!(got.extract_timeout, Duration::from_secs(20));
+    assert_eq!(got.extract_max_input_bytes, 16_777_216);
+    assert_eq!(got.default_quota_mb, 10_240);
+    // The keys with no default.
+    assert_eq!((got.dns_servers, got.outbound_ips, got.relay_host), (None, None, None));
+    assert_eq!((got.relay_port, got.relay_security), (587, RelaySecurity::StartTls));
+
+    // A context gives a duration in milliseconds, and a value of the context wins over the default.
+    let got = MailSettings::from_map(&map_with(&[("smtpIdle", json!(1500)), ("maxRecipients", json!(7))])).expect("parses");
+    assert_eq!((got.smtp_idle, got.max_recipients), (Duration::from_millis(1500), 7));
+}
+
+/// D3: each bad value is a `SettingError` with its key, and its text holds no value. The twins pass.
+#[test]
+fn bad_values_name_the_key() {
+    let cases: &[(&str, Value)] = &[
+        ("outbound", json!("smtp")),
+        ("dnsbl.action", json!("drop")),
+        ("junkScore", json!("six")),
+        ("junkScore", json!("1e3")),
+        ("rejectScore", json!("9".repeat(400))),
+        ("containment.share", json!("NaN")),
+        ("dnsbl.zones", json!("a,,b")),
+        ("hostname", json!("mx example")),
+        ("maxRecipients", json!(0)),
+        ("smtpIdle", json!("soon")),
+        ("outboundDane", json!("yes")),
+        ("relay.pool", json!(65)),
+        ("outboundBind4", json!("::1")),
+        ("containment.share", json!("1.5")),
+    ];
+    for (key, value) in cases {
+        let error = MailSettings::from_map(&map_with(&[(key, value.clone())])).expect_err(&format!("{key} = {value}"));
+        assert_eq!(error.key, *key, "{key} = {value}: {error}");
+        let text = PackageError::from(error.clone()).to_string();
+        assert!(text.starts_with(&format!("mail_setting_invalid: pkg.mailproto.{key}: ")), "{text}");
+        if let Some(value) = value.as_str() {
+            assert!(!error.why.contains(value), "the text holds no value: {error}");
+        }
+    }
+    let error = MailSettings::from_map(&map_with(&[("dnsbl.zones", json!("a.test,,b.test"))])).expect_err("an empty item");
+    assert!(error.why.contains("empty item"), "{error}");
+    let error = MailSettings::from_map(&map_with(&[("outbound", json!("relay"))])).expect_err("relay with no host");
+    assert_eq!(error, SettingError { key: "relay.host".to_string(), why: "is required when outbound is relay".to_string() });
+
+    // The twins.
+    let got = MailSettings::from_map(&map_with(&[
+        ("outbound", json!("relay")),
+        ("relay.host", json!("smtp.example.test")),
+        ("relay.security", json!("tls")),
+        ("dnsbl.action", json!("score")),
+        ("junkScore", json!("6.5")),
+        ("containment.share", json!("1")),
+        ("dnsbl.zones", json!("zen.test, b.test")),
+        ("outboundBind4", json!("192.0.2.1")),
+        ("dns.servers", json!("")),
+    ]))
+    .expect("the twins pass");
+    assert_eq!(got.outbound, Outbound::Relay);
+    assert_eq!(got.relay_port, 465, "tls with no port is 465");
+    assert_eq!(got.dnsbl_action, DnsblAction::Score);
+    assert!((got.junk_score - 6.5).abs() < f64::EPSILON);
+    assert_eq!(got.dnsbl_zones, ["zen.test", "b.test"]);
+    assert_eq!(got.dns_servers, Some(Vec::new()), "an empty text is an empty list");
+}
+
+/// R1: the result checks of the four registries (spec 23). Each refused shape has a twin that passes.
+#[test]
+fn registry_results_have_the_spec_shapes() {
+    for good in [json!(null), json!({}), json!({ "verdict": "junk", "score": 3.5, "reason": "my_rule_1", "smtpCode": "5.7.1" })] {
+        assert!(check_filter_result(&good).is_ok(), "{good}");
+    }
+    let bad_filters = [
+        (json!({ "verdict": "virus" }), "$.verdict"),
+        (json!({ "reason": "Has Space" }), "$.reason"),
+        (json!({ "reason": "a".repeat(65) }), "$.reason"),
+        (json!({ "smtpCode": "2.0.0" }), "$.smtpCode"),
+        (json!({ "score": "1" }), "$.score"),
+        (json!({ "other": 1 }), "$.other"),
+        (json!("accept"), "$"),
+    ];
+    for (value, path) in bad_filters {
+        assert_eq!(check_filter_result(&value).map_err(|fault| fault.path), Err(path.to_string()), "{value}");
+    }
+
+    assert!(check_delivered_result(&json!({ "any": ["value"] })).is_ok());
+
+    for good in [json!(null), json!({}), json!({ "refuse": { "reason": "over the limit" } })] {
+        assert!(check_before_send_result(&good).is_ok(), "{good}");
+    }
+    for (value, path) in [
+        (json!({ "refuse": {} }), "$.refuse.reason"),
+        (json!({ "refuse": { "reason": "" } }), "$.refuse.reason"),
+        (json!({ "refuse": true }), "$.refuse"),
+        (json!({ "allow": true }), "$.allow"),
+    ] {
+        assert_eq!(check_before_send_result(&value).map_err(|fault| fault.path), Err(path.to_string()), "{value}");
+    }
+
+    for good in [json!(null), json!({ "text": "words" })] {
+        assert!(check_extract_result(&good).is_ok(), "{good}");
+    }
+    for (value, path) in [(json!({}), "$.text"), (json!({ "text": 1 }), "$.text"), (json!([]), "$")] {
+        assert_eq!(check_extract_result(&value).map_err(|fault| fault.path), Err(path.to_string()), "{value}");
+    }
+}
+
+/// M1: each text value parses back to its value, and a text of another case or of another type is not a value.
+#[test]
+fn text_values_round_trip() {
+    assert!(!Direction::ALL.is_empty() && !Verdict::ALL.is_empty() && !SpecialFolder::ALL.is_empty() && !MemberRole::ALL.is_empty());
+    for value in Direction::ALL {
+        assert_eq!(Direction::parse(value.as_str()), Some(*value));
+    }
+    for value in Verdict::ALL {
+        assert_eq!(Verdict::parse(value.as_str()), Some(*value));
+    }
+    for value in SpecialFolder::ALL {
+        assert_eq!(SpecialFolder::parse(value.as_str()), Some(*value));
+    }
+    for value in MemberRole::ALL {
+        assert_eq!(MemberRole::parse(value.as_str()), Some(*value));
+    }
+    assert_eq!(set(Direction::ALL.iter().map(|value| value.as_str())), set(["in", "out", "draft"]));
+    assert_eq!(set(MemberRole::ALL.iter().map(|value| value.as_str())), set(["owner", "member", "reader"]));
+    assert_eq!(set(SpecialFolder::ALL.iter().map(|value| value.as_str())), set(["inbox", "sent", "drafts", "archive", "junk", "trash"]));
+    assert_eq!(Verdict::parse("Junk"), None);
+    assert_eq!(MemberRole::parse("admin"), None);
+}
+
+struct NoSecrets;
+
+impl PackageSecrets for NoSecrets {
+    fn get(&self, _package: &PackageName, _key: &str) -> Result<Option<Zeroizing<String>>, PackageSecretError> {
+        Ok(None)
+    }
+}
+
+/// A context of `mailproto` on a real database.
+fn context() -> (Arc<PackageContext>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+    let database = Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open");
+    let package = PackageName::parse("mailproto").expect("name");
+    let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
+    let scope = PackageScope {
+        package: package.clone(),
+        private_tables: DECL.private_tables.iter().map(|table| (*table).to_string()).collect(),
+        access,
+    };
+    let settings = map_with(&[]);
+    let cx = PackageContext::new(
+        package,
+        PackageDb::new(Arc::new(database), scope),
+        Arc::new(|| None),
+        settings,
+        Arc::new(NoSecrets),
+        BTreeMap::new(),
+    );
+    (Arc::new(cx), dir)
+}
+
+/// I0 (security T2): the instance of a start belongs to one context. A start with the context of `router` gets the
+/// instance of `router`; a start with another context (another org of a shard, a reload) gets a new instance and an
+/// `error` line, never the instance of the other context.
+#[test]
+fn an_instance_belongs_to_one_context() {
+    let (first, _first_dir) = context();
+    let (second, _second_dir) = context();
+    let mail = Mail::default();
+    let (log, (same, other)) = ferrobase_testlog::capture(|| {
+        let _router = mail.router(&first);
+        let same = mail.state_for(&first);
+        let _router = mail.router(&first);
+        let other = mail.state_for(&second);
+        (same, other)
+    });
+    assert!(Arc::ptr_eq(same.context(), &first), "the context of the router");
+    assert!(Arc::ptr_eq(other.context(), &second), "another context gets a new instance");
+    let mismatches = log
+        .events
+        .iter()
+        .filter(|event| event.field("event") == Some("mail_state_mismatch") && event.level == tracing::Level::ERROR)
+        .count();
+    assert_eq!(mismatches, 1, "one line for the start with another context");
+}
+
+/// T1: the TLS name of the package is the host name when it has a value; none with no value.
+#[test]
+fn the_tls_name_is_the_hostname() {
+    let mail = Mail::default();
+    assert_eq!(mail.tls_names(&map_with(&[("hostname", json!("MX.Example.test"))])), ["mx.example.test"]);
+    assert!(mail.tls_names(&BTreeMap::from([("hostname".to_string(), None)])).is_empty());
+}

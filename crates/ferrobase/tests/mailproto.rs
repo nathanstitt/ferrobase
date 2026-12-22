@@ -1,0 +1,153 @@
+//! The mail package `mailproto` in a server (plan mail-2, Task 2): with no `hostname` it is inactive (its routes answer
+//! 503 `package_inactive` and it binds no listener); a bad value stops the start and names the key; an active package
+//! serves each bound listener with a placeholder that writes its close text and closes. The servers are
+//! `ferrobase-test serve` of a minimal app that names `mailproto`.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. A test waits on the ready line, on a socket read and
+//! on the exit of the process. Each bind uses port 0.
+use crate::common;
+
+use std::{
+    io::{BufRead as _, BufReader, Read as _},
+    net::TcpStream,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::Stdio,
+    thread::JoinHandle,
+};
+
+use common::{EXAMPLE, PUBLIC_URL, Server, exit_output, ferrobase_test};
+use ferrobase_sync::test_support::HANG_GUARD;
+use serde_json::{Value, json};
+
+const HOSTNAME_ENV: (&str, &str) = ("FERROBASE_PKG_MAILPROTO_HOSTNAME", "mx.example.test");
+const OUTBOUND_ENV: (&str, &str) = ("FERROBASE_PKG_MAILPROTO_OUTBOUND", "direct");
+const BIND_IMAPS: &str = "mailproto.imaps=127.0.0.1:0/plain";
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A minimal app: a `package.json` that names `mailproto`, and the dependencies of the example.
+fn mail_app() -> tempfile::TempDir {
+    let app = private_dir();
+    std::fs::write(app.path().join("package.json"), json!({"ferrobase": {"packages": ["mailproto"]}}).to_string()).unwrap();
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    app
+}
+
+/// `ferrobase-test serve` of `app` with one `--set listeners.bind=<bind>` for each of `binds`, and `env`.
+fn serve_command(app: &Path, data: &Path, binds: &[&str], env: &[(&str, &str)]) -> std::process::Command {
+    let mut command = ferrobase_test(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        "0",
+        "--public-url",
+        PUBLIC_URL,
+    ]);
+    for bind in binds {
+        command.args(["--set", &format!("listeners.bind={bind}")]);
+    }
+    command.env("RUST_LOG", "ferrobase=info");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+}
+
+/// A server, its ready line and its log (stderr) that a thread drains.
+struct Logged {
+    server: Server,
+    ready: Value,
+    log: JoinHandle<String>,
+}
+
+impl Logged {
+    /// Stops the server in order, and gives its whole log.
+    fn stop(self) -> String {
+        drop(self.server);
+        self.log.join().unwrap()
+    }
+}
+
+/// Starts the server and waits for its ready line.
+fn start(app: &Path, data: &Path, binds: &[&str], env: &[(&str, &str)]) -> Logged {
+    let mut child = serve_command(app, data, binds, env).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let log = ferrobase_log::spawn_thread(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let Ok(ready) = serde_json::from_str::<Value>(&line) else {
+        drop(child.kill());
+        panic!("no ready line: {line:?}\nstderr of the server:\n{}", log.join().unwrap());
+    };
+    assert_eq!(ready["event"], "ready", "{ready}");
+    let url = ready["url"].as_str().unwrap().to_owned();
+    Logged { server: Server { child, url }, ready, log }
+}
+
+fn get_json(server: &Server, path: &str) -> (u16, Value) {
+    let (status, body) = match ureq::get(&format!("{}{path}", server.url)).call() {
+        Ok(response) => (response.status(), response.into_string().unwrap()),
+        Err(ureq::Error::Status(code, response)) => (code, response.into_string().unwrap()),
+        Err(error) => panic!("{path}: {error}"),
+    };
+    (status, serde_json::from_str(&body).unwrap_or_else(|error| panic!("{path}: {error}: {body}")))
+}
+
+/// D4 (security T2): with no `hostname` the package is inactive: a route answers 503 `package_inactive`, and the bind of
+/// `mailproto.imaps` binds nothing. The twin is D5, where both keys have a value.
+#[test]
+fn the_package_is_inactive_without_its_two_keys() {
+    let app = mail_app();
+    let data = private_dir();
+    let logged = start(app.path(), data.path(), &[BIND_IMAPS], &[OUTBOUND_ENV]);
+    let (status, body) = get_json(&logged.server, "/api/mailproto/anything");
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "package_inactive", "{body}");
+    assert!(logged.ready.get("listeners").and_then(|listeners| listeners.get("mailproto.imaps")).is_none(), "{}", logged.ready);
+    let log = logged.stop();
+    assert!(log.lines().any(|line| line.contains("listener_not_bound") && line.contains("mailproto.imaps")), "{log}");
+}
+
+/// D3b (security T2): a bad value stops the start; the error names the key and holds no value. The twin is D5.
+#[test]
+fn a_bad_value_stops_the_start() {
+    let app = mail_app();
+    let data = private_dir();
+    let mut command =
+        serve_command(app.path(), data.path(), &[], &[HOSTNAME_ENV, OUTBOUND_ENV, ("FERROBASE_PKG_MAILPROTO_DNSBL_ACTION", "drop")]);
+    let output = exit_output(&mut command);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mail_setting_invalid") && stderr.contains("pkg.mailproto.dnsbl.action"), "{stderr}");
+    assert!(!stderr.contains("drop"), "the error holds no value: {stderr}");
+}
+
+/// D5 (security T2): with both keys, `mailproto.imaps` bound in the `/plain` form serves the placeholder: a connection
+/// reads `* BYE not yet served` and then the end of the stream. It reads no command and starts no TLS.
+#[test]
+fn a_placeholder_listener_closes() {
+    let app = mail_app();
+    let data = private_dir();
+    let logged = start(app.path(), data.path(), &[BIND_IMAPS], &[HOSTNAME_ENV, OUTBOUND_ENV]);
+    let port = logged.ready["listeners"]["mailproto.imaps"].as_u64().unwrap_or_else(|| panic!("no listener in {}", logged.ready));
+    let mut stream = TcpStream::connect(("127.0.0.1", u16::try_from(port).unwrap())).unwrap();
+    // A failure path only: a listener that nobody serves holds the connection open with no byte.
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "* BYE not yet served\r\n");
+    let log = logged.stop();
+    assert!(log.lines().any(|line| line.contains("listener_bound") && line.contains("mailproto.imaps")), "{log}");
+}
