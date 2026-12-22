@@ -19,6 +19,34 @@ pub struct CrossPackageImport {
     pub other: String,
 }
 
+/// The facts of an import by npm name that the rule of spec 14.4.3 refuses (boxed in its variant).
+#[derive(Debug)]
+pub struct PackageImportFacts {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The importing package; `the app` for a file of the shell.
+    pub package: String,
+    /// The package that the import names: its package name, or its npm name when the map has no package of it.
+    pub peer: String,
+}
+
+/// The facts of `BuildError::PackageExportMissing` (boxed there).
+#[derive(Debug)]
+pub struct ExportMissing {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The package that the import names.
+    pub peer: String,
+    /// The entry that the import asks for: `.` or `./…`.
+    pub entry: String,
+    /// The member of the entry that the importer uses and the entry does not export; `None` for a missing entry.
+    pub member: Option<String>,
+}
+
 /// Why a native module of a package is missing (`BuildError::NativeModuleMissing`, ruling 13 of plan 4e).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeModuleReason {
@@ -328,6 +356,43 @@ pub enum BuildError {
         .0.importer, .0.package, .0.import, .0.other
     )]
     ClientCrossPackageImport(Box<CrossPackageImport>),
+    /// A file of a package imports, by its npm name, a package that is not its peer (spec 14.4.3).
+    #[error(
+        "package_not_a_peer: {} (package {}) imports {}, and {} is not a peer of {}; name it in peerVersions to import its exports",
+        .0.importer, .0.package, .0.import, .0.peer, .0.package
+    )]
+    PackageNotAPeer(Box<PackageImportFacts>),
+    /// A file of a package imports an optional peer with no `?optional` (spec 14.4.3).
+    #[error(
+        "package_import_optional: {} (package {}) imports {}, and {} is an optional peer of {}; import it with ?optional (import x from '{}?optional')",
+        .0.importer, .0.package, .0.import, .0.peer, .0.package, .0.import
+    )]
+    PackageImportOptional(Box<PackageImportFacts>),
+    /// A `?optional` import names an npm name that is no optional peer with a `peerSources` entry of the package (in the
+    /// shell: no entry of `ferrobase.optionalPackages`), also when the package is installed (spec 14.4.2).
+    #[error(
+        "package_import_unknown: {} ({}) imports {}, and {} is not an optional peer that peerSources names (for the shell: a package of ferrobase.optionalPackages)",
+        .0.importer, .0.package, .0.import, .0.peer
+    )]
+    PackageImportUnknown(Box<PackageImportFacts>),
+    /// An import by npm name asks for an entry that the `exports` of the package's `package.json` does not give, or a
+    /// member that the entry does not export (spec 14.4.1).
+    #[error(
+        "package_export_missing: {} imports {}, and {} does not export {}{}; the exports of its package.json give its public entries",
+        .0.importer, .0.import, .0.peer, .0.entry, member_words(.0.member.as_deref())
+    )]
+    PackageExportMissing(Box<ExportMissing>),
+    /// Two installed packages have one npm name, or the shell's `ferrobase.optionalPackages` gives an installed package
+    /// another npm name than it has (spec 14.4.2, 14.4.5).
+    #[error("package_npm_name_taken: {npm}: {first}, and {second}; one npm name names one package, and a package has one npm name")]
+    PackageNpmNameTaken {
+        /// The npm name.
+        npm: String,
+        /// The first claim of it.
+        first: String,
+        /// The second claim of it.
+        second: String,
+    },
     /// A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports
     /// `ferrobase:server`: the module is the instance of one package.
     #[error(
@@ -811,6 +876,11 @@ impl BuildError {
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerCrossPackageImport(_) => "server_cross_package_import",
             BuildError::ClientCrossPackageImport(_) => "client_cross_package_import",
+            BuildError::PackageNotAPeer(_) => "package_not_a_peer",
+            BuildError::PackageImportOptional(_) => "package_import_optional",
+            BuildError::PackageImportUnknown(_) => "package_import_unknown",
+            BuildError::PackageExportMissing(_) => "package_export_missing",
+            BuildError::PackageNpmNameTaken { .. } => "package_npm_name_taken",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
             BuildError::ServerDirRemoved => "server_dir_removed",
             BuildError::ServerExternalImport { .. } => "server_external_import",
@@ -952,6 +1022,10 @@ impl BuildError {
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
             BuildError::ServerCrossPackageImport(found) | BuildError::ClientCrossPackageImport(found) => vec![whole(Some(&found.importer))],
+            BuildError::PackageNotAPeer(found) | BuildError::PackageImportOptional(found) | BuildError::PackageImportUnknown(found) => {
+                vec![whole(Some(&found.importer))]
+            }
+            BuildError::PackageExportMissing(found) => vec![whole(Some(&found.importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
             BuildError::ServerFieldsStale { file, .. } => vec![whole(Some(file))],
             BuildError::ServerDirRemoved => vec![whole(Some("server"))],
@@ -961,6 +1035,7 @@ impl BuildError {
             | BuildError::NoEntryChunk
             | BuildError::Cancelled
             | BuildError::PackageMissing { .. }
+            | BuildError::PackageNpmNameTaken { .. }
             | BuildError::NativeModuleMissing { .. }
             // The decl of a Rust package is in the binary: no file of the app names the path.
             | BuildError::RustClientPath { .. }
@@ -990,6 +1065,11 @@ impl BuildError {
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
+}
+
+/// The words of the message of `BuildError::PackageExportMissing` for a missing member.
+fn member_words(member: Option<&str>) -> String {
+    member.map(|member| format!(" with a member {member}")).unwrap_or_default()
 }
 
 /// The words of the message of `BuildError::ServerFieldsStale` for its reason.
@@ -1057,6 +1137,7 @@ mod tests {
     fn one_of_each() -> Vec<BuildError> {
         let text = || "x".to_string();
         let io = || std::io::Error::other("cause");
+        let facts = || PackageImportFacts { importer: text(), import: text(), package: text(), peer: text() };
         let all = vec![
             BuildError::AppDir { path: "a".into(), source: io() },
             BuildError::Io { action: "read", path: "a".into(), source: io() },
@@ -1084,6 +1165,17 @@ mod tests {
                 package: text(),
                 other: text(),
             })),
+            BuildError::PackageNotAPeer(Box::new(facts())),
+            BuildError::PackageImportOptional(Box::new(facts())),
+            BuildError::PackageImportUnknown(Box::new(facts())),
+            BuildError::PackageExportMissing(Box::new(ExportMissing {
+                importer: text(),
+                import: text(),
+                peer: text(),
+                entry: text(),
+                member: None,
+            })),
+            BuildError::PackageNpmNameTaken { npm: text(), first: text(), second: text() },
             BuildError::ServerImportOutsidePackage { importer: text() },
             BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
@@ -1167,6 +1259,11 @@ mod tests {
                 | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerCrossPackageImport(_)
                 | BuildError::ClientCrossPackageImport(_)
+                | BuildError::PackageNotAPeer(_)
+                | BuildError::PackageImportOptional(_)
+                | BuildError::PackageImportUnknown(_)
+                | BuildError::PackageExportMissing(_)
+                | BuildError::PackageNpmNameTaken { .. }
                 | BuildError::ServerImportOutsidePackage { .. }
                 | BuildError::ServerDirRemoved
                 | BuildError::ServerExternalImport { .. }

@@ -715,6 +715,7 @@ mod tests {
             packages: Vec::new(),
             compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
             rust: Default::default(),
+            package_imports: Default::default(),
         };
         let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();
         // A module (`export {}`), as the form with imports is: tsc reads the block as an addition to the declarations.
@@ -741,6 +742,7 @@ mod tests {
             packages: Vec::new(),
             compiled: vec![("ferrobase".into(), compiled)],
             rust: Default::default(),
+            package_imports: Default::default(),
         };
         assert_eq!(app.schema.app_user_fields(), &extra);
         let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();
@@ -800,6 +802,7 @@ mod tests {
             ],
             compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
             rust: Default::default(),
+            package_imports: Default::default(),
         };
         assert_eq!(users_import(&app, &PackageName::parse("notes").unwrap()), "../../../users");
         assert_eq!(users_import(&app, &PackageName::parse("crm").unwrap()), "../../../app/users");
@@ -819,6 +822,7 @@ mod tests {
             packages: Vec::new(),
             compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into()), ("core".into(), THINGS.into())],
             rust: Default::default(),
+            package_imports: Default::default(),
         };
         let generated = generated_for(&app, &core, &Peers::default()).unwrap();
         let mut wanted: BTreeSet<String> =

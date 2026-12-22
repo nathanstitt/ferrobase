@@ -156,6 +156,8 @@ pub struct App {
     pub compiled: Vec<(String, String)>,
     /// The available Rust packages (ruling 7); the base set holds the installed ones.
     pub rust: RustPackages,
+    /// The map of the imports between packages by npm name (plan package-imports), read at the load.
+    pub(crate) package_imports: ferrobase_build::PackageImports,
 }
 
 /// What a scan of `packages/` found: the directories that can be packages, and the entries that cannot.
@@ -433,6 +435,185 @@ fn npm_name_failures(local: &[PackageDir], npm: &[NpmLoaded], rust: &RustPackage
     failures
 }
 
+/// The fields of a package's `package.json` that the imports between packages read (rulings 1 and 5 of plan
+/// package-imports).
+#[derive(Default)]
+struct PackageJson {
+    /// `name`, an npm name.
+    name: Option<NpmName>,
+    /// `exports`; none is an empty map: the package publishes nothing.
+    exports: ferrobase_build::PackageExports,
+}
+
+/// Reads `<dir>/package.json` of the package `package`, named `label` in an error. No file is the default: no name and
+/// no entries.
+///
+/// # Errors
+/// `package_exports` for a file that cannot be read, is not JSON, or has a bad `exports` map; the code of
+/// `NpmName::parse` for a `name` that is not an npm name.
+fn read_package_json(dir: &Path, package: &str, label: &str) -> Result<PackageJson, ManifestError> {
+    let refuse = |code: &'static str, field: String, message: String| ManifestError {
+        code,
+        package: package.to_string(),
+        file: label.to_string(),
+        field,
+        message,
+    };
+    let text = match std::fs::read_to_string(dir.join("package.json")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PackageJson::default()),
+        Err(error) => return Err(refuse("package_exports", String::new(), format!("{label} cannot be read: {error}"))),
+    };
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| refuse("package_exports", String::new(), format!("{label} is not JSON: {error}")))?;
+    let name = match json.get("name") {
+        None => None,
+        Some(serde_json::Value::String(name)) => {
+            Some(NpmName::parse(name).map_err(|error| refuse(error.code, "name".to_string(), error.message))?)
+        }
+        Some(_) => return Err(refuse("npm_name", "name".to_string(), format!("the name in {label} must be an npm name"))),
+    };
+    let exports = match json.get("exports") {
+        None => ferrobase_build::PackageExports::default(),
+        Some(value) => ferrobase_build::parse_exports(value).map_err(|error| {
+            let field = error.key.as_ref().map_or_else(|| "exports".to_string(), |key| format!("exports[{key:?}]"));
+            refuse("package_exports", field, format!("{label}: {error}"))
+        })?,
+    };
+    Ok(PackageJson { name, exports })
+}
+
+/// The failures of the `package.json` of each package of `packages/` and each npm package of the base set (ruling 1 of
+/// plan package-imports): a bad `exports` map or `name` stops the load beside the other failures of the set.
+fn package_json_failures(local: &[PackageDir], npm: &[NpmLoaded]) -> Vec<ManifestError> {
+    let local = local.iter().map(|entry| (entry.dir.as_path(), entry.name.as_str(), format!("packages/{}/package.json", entry.name)));
+    let npm = npm
+        .iter()
+        .map(|loaded| (loaded.dir.as_path(), loaded.manifest.name.as_str(), format!("node_modules/{}/package.json", loaded.npm.as_str())));
+    local.chain(npm).filter_map(|(dir, package, label)| read_package_json(dir, package, &label).err()).collect()
+}
+
+/// The most entries of `ferrobase.optionalPackages`.
+const MAX_OPTIONAL_PACKAGES: usize = 256;
+
+/// `ferrobase.optionalPackages` of the app's `package.json` in `dir` (spec 14.4.5): the npm name of each package that
+/// the shell imports with `?optional`, by package name. No key, or no `package.json`, is an empty map (ruling 20).
+///
+/// # Errors
+/// `app_optional_packages` for a value that is not an object of at most 256 package names, each with an npm name; a
+/// `package.json` that cannot be read or is not JSON.
+fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let file = dir.join("package.json");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
+    // A `ferrobase` that is not an object names no package here; the auth load of the start refuses it.
+    let Ok(Some(value)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::OptionalPackages) else {
+        return Ok(BTreeMap::new());
+    };
+    let refuse = |field: String, message: String| {
+        anyhow::Error::new(ManifestError {
+            code: "app_optional_packages",
+            package: String::new(),
+            file: "package.json".to_string(),
+            field,
+            message,
+        })
+    };
+    let whole = "ferrobase.optionalPackages".to_string();
+    if value.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(entries) = value.as_object() else {
+        return Err(refuse(
+            whole,
+            "ferrobase.optionalPackages must be an object of package names, each with its npm name ({\"calendar\": \"@acme/calendar\"})"
+                .to_string(),
+        ));
+    };
+    if entries.len() > MAX_OPTIONAL_PACKAGES {
+        return Err(refuse(whole, format!("ferrobase.optionalPackages has {} entries; at most {MAX_OPTIONAL_PACKAGES}", entries.len())));
+    }
+    let mut found = BTreeMap::new();
+    for (name, npm) in entries {
+        let shown: String = name.chars().take(40).flat_map(char::escape_debug).collect();
+        let field = format!("ferrobase.optionalPackages[\"{shown}\"]");
+        if PackageName::parse(name).is_err() {
+            return Err(refuse(field, format!("ferrobase.optionalPackages names {shown}, which is not a package name")));
+        }
+        let Some(npm) = npm.as_str().and_then(|npm| NpmName::parse(npm).ok()) else {
+            return Err(refuse(field, format!("the value of {shown} in ferrobase.optionalPackages must be an npm name (@scope/name)")));
+        };
+        found.insert(name.clone(), npm.as_str().to_string());
+    }
+    Ok(found)
+}
+
+/// The map of the imports between packages of `packages` of the app in `dir` (rulings 1 and 5 of plan package-imports):
+/// the npm name and the `exports` of each JS package from its `package.json` (an npm package has the name of its
+/// source), the companion of a Rust package with no entries, the peers of each manifest, and the shell's
+/// `ferrobase.optionalPackages`.
+///
+/// # Errors
+/// A [`PackageLoadFailed`] with each bad `package.json` (`package_exports`, `npm_name`); `app_optional_packages`;
+/// `package_npm_name_taken` for two packages with one npm name, or a shell entry that another npm name contradicts.
+pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Result<ferrobase_build::PackageImports> {
+    let mut found = Vec::with_capacity(packages.len());
+    let mut failed = Vec::new();
+    for package in packages {
+        let name = package.name.as_str();
+        let (npm, package_dir, exports) = match &package.source {
+            PackageSource::Rust(_) => {
+                let Some(ClientDir { dir: link, companion: Some(companion), .. }) = client_dir_of(dir, package) else { continue };
+                (Some(companion), link, ferrobase_build::PackageExports::default())
+            }
+            PackageSource::Npm { dir: package_dir, npm } => {
+                let label = format!("node_modules/{}/package.json", npm.as_str());
+                match read_package_json(package_dir, name, &label) {
+                    Ok(read) => (Some(npm.as_str().to_string()), package_dir.clone(), read.exports),
+                    Err(failure) => {
+                        failed.push(failure);
+                        continue;
+                    }
+                }
+            }
+            PackageSource::Local { dir: package_dir } => {
+                let label = match package.origin {
+                    Origin::App => format!("packages/{name}/package.json"),
+                    Origin::Operator => package_dir.join("package.json").to_string_lossy().into_owned(),
+                };
+                match read_package_json(package_dir, name, &label) {
+                    Ok(read) => (read.name.map(|npm| npm.as_str().to_string()), package_dir.clone(), read.exports),
+                    Err(failure) => {
+                        failed.push(failure);
+                        continue;
+                    }
+                }
+            }
+        };
+        let manifest = &package.manifest;
+        found.push(ferrobase_build::ImportingPackage {
+            name: name.to_string(),
+            npm,
+            dir: package_dir.canonicalize().unwrap_or(package_dir),
+            schema: manifest.schema.clone(),
+            exports,
+            required_peers: manifest.required_peers().into_iter().map(str::to_string).collect(),
+            optional_peers: manifest.optional_peers.clone(),
+            peer_sources: manifest.peer_sources.clone(),
+        });
+    }
+    if !failed.is_empty() {
+        failed.sort_by(|a, b| a.package.cmp(&b.package));
+        return Err(PackageLoadFailed(failed).into());
+    }
+    let shell = shell_optional_of(dir)?;
+    ferrobase_build::PackageImports::new(found, shell).map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 /// The installed set: the base set of the app in `dir` ([`base_set`]) and the operator packages that `operator` (the rows
 /// of `_packages`) names, checked as one set, in dependency order.
 ///
@@ -481,6 +662,7 @@ pub(crate) async fn installed_set(
         }
     }
     failed.extend(npm_name_failures(&loaded, &npm_loaded, rust));
+    failed.extend(package_json_failures(&loaded, &npm_loaded));
     if !failed.is_empty() {
         failed.sort_by(|a, b| a.package.cmp(&b.package));
         return Err(PackageLoadFailed(failed).into());
@@ -833,9 +1015,17 @@ impl App {
         data: Option<&Path>,
     ) -> anyhow::Result<App> {
         let packages = installed_set(dir, read, &rust, operator, data).await?;
+        let package_imports = package_imports_of(dir, &packages)?;
         let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
-        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust })
+        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled, rust, package_imports })
+    }
+
+    /// The map of the imports between packages by npm name (plan package-imports): the npm name and the `exports` of
+    /// each package, its peers, and the shell's `ferrobase.optionalPackages`, as the load read them.
+    #[must_use]
+    pub fn package_imports(&self) -> ferrobase_build::PackageImports {
+        self.package_imports.clone()
     }
 
     /// The client parts of each package of the app, in name order (ruling 3): each JS package, and each Rust package whose

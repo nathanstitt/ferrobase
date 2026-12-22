@@ -1,0 +1,429 @@
+//! Imports between packages by npm name (spec 14.4, plan package-imports): the map of each installed package (its npm
+//! name, the `exports` of its `package.json`, its peers and `peerSources`) and the shell's `optionalPackages`, and the
+//! rule that judges one import by it before the `node_modules` resolution.
+// The resolve steps of the builds call the judge (plan package-imports, Task 2); until then only the tests do.
+#![cfg_attr(not(test), expect(dead_code, reason = "the resolve steps of the builds judge with it in Task 2"))]
+mod exports_map;
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+pub use exports_map::{ExportsError, PackageExports, parse_exports};
+pub(crate) use exports_map::{match_export, path_is_inside};
+
+use crate::error::{BuildError, ExportMissing, PackageImportFacts};
+
+/// One installed package as the imports between packages see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportingPackage {
+    /// The package name.
+    pub name: String,
+    /// The npm name: the npm source of an npm package, the `name` of the `package.json` of a local package, or the
+    /// companion of a Rust package. `None`: the package cannot be imported by name.
+    pub npm: Option<String>,
+    /// The canonical package directory.
+    pub dir: PathBuf,
+    /// The manifest `schema` path, relative to `dir`: the implicit client entry `./schema` (ruling 8).
+    pub schema: Option<String>,
+    /// The `exports` of its `package.json`.
+    pub exports: PackageExports,
+    /// The required peers (the keys of `peerVersions` that are not in `optionalPeers`, `ferrobase` left out).
+    pub required_peers: Vec<String>,
+    /// The optional peers.
+    pub optional_peers: Vec<String>,
+    /// The npm name of each peer, by package name (`peerSources`).
+    pub peer_sources: BTreeMap<String, String>,
+}
+
+/// The map of the installed packages for imports by npm name, and the shell's `ferrobase.optionalPackages`. A build
+/// reads it once at its start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageImports {
+    /// The packages, in name order.
+    packages: Vec<ImportingPackage>,
+    /// The npm name of each package that the shell imports with `?optional`, by package name.
+    shell_optional: BTreeMap<String, String>,
+}
+
+/// The file that imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Importer<'a> {
+    /// A file of the package `name`; `label` names the file in an error.
+    Package { name: &'a str, label: &'a str },
+    /// A file of the app outside `packages/`.
+    Shell { label: &'a str },
+}
+
+/// The build that judges the import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// A web, native or dev client build.
+    Client,
+    /// The server build.
+    Server,
+}
+
+/// What an import by npm name names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Judged {
+    /// The entry of an installed package: its targets in the order to try, relative to `dir`.
+    Entry { package: String, dir: PathBuf, targets: Vec<String>, optional: bool },
+    /// A `?optional` import of a package that is not installed: the value is `undefined`.
+    Absent,
+}
+
+impl PackageImports {
+    /// The map of `packages` and of the shell's `shell_optional` (package name → npm name).
+    ///
+    /// # Errors
+    ///
+    /// `PackageNpmNameTaken`: two packages with one npm name; a shell entry whose package is installed with another npm
+    /// name, or whose npm name another installed package has.
+    pub fn new(mut packages: Vec<ImportingPackage>, shell_optional: BTreeMap<String, String>) -> Result<Self, BuildError> {
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        for (index, package) in packages.iter().enumerate() {
+            let Some(npm) = &package.npm else { continue };
+            if let Some(earlier) = packages[..index].iter().find(|earlier| earlier.npm.as_ref() == Some(npm)) {
+                return Err(BuildError::PackageNpmNameTaken {
+                    npm: npm.clone(),
+                    first: format!("the package {} has it", earlier.name),
+                    second: format!("the package {} has it too", package.name),
+                });
+            }
+        }
+        for (name, npm) in &shell_optional {
+            let claim = || format!("ferrobase.optionalPackages gives it to the package {name}");
+            if let Some(installed) = packages.iter().find(|package| &package.name == name).and_then(|package| package.npm.as_ref())
+                && installed != npm
+            {
+                return Err(BuildError::PackageNpmNameTaken {
+                    npm: npm.clone(),
+                    first: claim(),
+                    second: format!("the package {name} is installed with the npm name {installed}"),
+                });
+            }
+            if let Some(other) = packages.iter().find(|package| &package.name != name && package.npm.as_ref() == Some(npm)) {
+                return Err(BuildError::PackageNpmNameTaken {
+                    npm: npm.clone(),
+                    first: claim(),
+                    second: format!("the installed package {} has it", other.name),
+                });
+            }
+        }
+        Ok(Self { packages, shell_optional })
+    }
+
+    /// The packages, in name order.
+    #[must_use]
+    pub fn packages(&self) -> &[ImportingPackage] {
+        &self.packages
+    }
+
+    /// The npm name of each package that the shell imports with `?optional`, by package name.
+    #[must_use]
+    pub fn shell_optional(&self) -> &BTreeMap<String, String> {
+        &self.shell_optional
+    }
+
+    /// The package `name`.
+    fn package(&self, name: &str) -> Option<&ImportingPackage> {
+        self.packages.iter().find(|package| package.name == name)
+    }
+
+    /// The package whose directory holds the canonical file `canonical` (the deepest directory, for a package inside
+    /// another one).
+    pub(crate) fn owner_of(&self, canonical: &Path) -> Option<&ImportingPackage> {
+        self.packages
+            .iter()
+            .filter(|package| package.dir.is_absolute() && canonical.starts_with(&package.dir))
+            .max_by_key(|package| package.dir.components().count())
+    }
+
+    /// The judgement of the import `specifier` of `importer` (spec 14.4.3, rulings 6-8). `None`: the import names no
+    /// package of the map, and resolves as before (ruling 6); the shell's plain imports too (ruling 9).
+    pub(crate) fn judge(&self, importer: Importer<'_>, specifier: &str, side: Side) -> Option<Result<Judged, BuildError>> {
+        let (bare, optional) = specifier.strip_suffix("?optional").map_or((specifier, false), |bare| (bare, true));
+        let npm = crate::sources::package_name(bare)?;
+        let entry = match &bare[npm.len()..] {
+            "" => ".".to_string(),
+            rest => format!(".{rest}"),
+        };
+        let ask = Ask { label: importer.label(), specifier, entry: &entry, side };
+        match importer {
+            Importer::Shell { .. } => {
+                if !optional {
+                    return None;
+                }
+                let Some((name, _)) = self.shell_optional.iter().find(|(_, listed)| listed.as_str() == npm) else {
+                    return Some(Err(ask.unknown("the app", npm)));
+                };
+                Some(self.optional_entry(&ask, "the app", name, npm))
+            }
+            Importer::Package { name, .. } => {
+                let me = self.package(name)?;
+                if optional {
+                    let peer = me.optional_peers.iter().find(|peer| me.peer_sources.get(peer.as_str()).is_some_and(|source| source == npm));
+                    let Some(peer) = peer else { return Some(Err(ask.unknown(name, npm))) };
+                    return Some(self.optional_entry(&ask, name, peer, npm));
+                }
+                if me.npm.as_deref() == Some(npm) {
+                    return Some(ask.own_file(me));
+                }
+                let peer = self.packages.iter().find(|package| package.npm.as_deref() == Some(npm))?;
+                if me.required_peers.contains(&peer.name) {
+                    return Some(ask.entry(peer, false));
+                }
+                let facts = Box::new(ask.facts(name, &peer.name));
+                if me.optional_peers.contains(&peer.name) {
+                    return Some(Err(BuildError::PackageImportOptional(facts)));
+                }
+                Some(Err(BuildError::PackageNotAPeer(facts)))
+            }
+        }
+    }
+
+    /// The `?optional` import of the package `peer` with the npm name `npm`: its entry when it is installed with that
+    /// npm name, `Absent` when it is not installed.
+    fn optional_entry(&self, ask: &Ask<'_>, importer_package: &str, peer: &str, npm: &str) -> Result<Judged, BuildError> {
+        match self.package(peer) {
+            None => Ok(Judged::Absent),
+            Some(package) if package.npm.as_deref() == Some(npm) => ask.entry(package, true),
+            Some(_) => Err(ask.unknown(importer_package, npm)),
+        }
+    }
+}
+
+impl Importer<'_> {
+    fn label(&self) -> &str {
+        match self {
+            Importer::Package { label, .. } | Importer::Shell { label } => label,
+        }
+    }
+}
+
+/// One import that [`PackageImports::judge`] judges.
+struct Ask<'a> {
+    label: &'a str,
+    specifier: &'a str,
+    entry: &'a str,
+    side: Side,
+}
+
+impl Ask<'_> {
+    fn facts(&self, package: &str, peer: &str) -> PackageImportFacts {
+        PackageImportFacts {
+            importer: self.label.to_string(),
+            import: self.specifier.to_string(),
+            package: package.to_string(),
+            peer: peer.to_string(),
+        }
+    }
+
+    fn unknown(&self, package: &str, npm: &str) -> BuildError {
+        BuildError::PackageImportUnknown(Box::new(self.facts(package, npm)))
+    }
+
+    fn missing(&self, peer: &str) -> BuildError {
+        BuildError::PackageExportMissing(Box::new(ExportMissing {
+            importer: self.label.to_string(),
+            import: self.specifier.to_string(),
+            peer: peer.to_string(),
+            entry: self.entry.to_string(),
+            member: None,
+        }))
+    }
+
+    /// The entry of `package` that the import asks for: the implicit client entry `./schema` (ruling 8) unless the map
+    /// has the key, else the map.
+    fn entry(&self, package: &ImportingPackage, optional: bool) -> Result<Judged, BuildError> {
+        let schema = package
+            .schema
+            .as_deref()
+            .filter(|_| self.side == Side::Client && self.entry == "./schema")
+            .filter(|_| !package.exports.entries.iter().any(|(key, _)| key == "./schema"))
+            .map(schema_target)
+            .filter(|target| path_is_inside(target));
+        let targets = match schema {
+            Some(target) => vec![target],
+            None => match_export(&package.exports, self.entry).ok_or_else(|| self.missing(&package.name))?,
+        };
+        Ok(Judged::Entry { package: package.name.clone(), dir: package.dir.clone(), targets, optional })
+    }
+
+    /// A self-import (ruling 7): any own file by its path, with no `exports`; the package itself is its `.` key.
+    fn own_file(&self, package: &ImportingPackage) -> Result<Judged, BuildError> {
+        if self.entry == "." {
+            return self.entry(package, false);
+        }
+        if !path_is_inside(self.entry) {
+            return Err(self.missing(&package.name));
+        }
+        Ok(Judged::Entry {
+            package: package.name.clone(),
+            dir: package.dir.clone(),
+            targets: vec![self.entry.to_string()],
+            optional: false,
+        })
+    }
+}
+
+/// The target of the manifest `schema` path: `./<path>` with no source extension.
+fn schema_target(schema: &str) -> String {
+    let path = schema.strip_prefix("./").unwrap_or(schema);
+    let stem = [".tsx", ".ts", ".jsx", ".js", ".mjs"].iter().find_map(|extension| path.strip_suffix(extension)).unwrap_or(path);
+    format!("./{stem}")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn package(name: &str, exports: serde_json::Value, required: &[&str], optional: &[&str], sources: &[(&str, &str)]) -> ImportingPackage {
+        ImportingPackage {
+            name: name.to_string(),
+            npm: Some(format!("@t/{name}")),
+            dir: PathBuf::from(format!("/app/packages/{name}")),
+            schema: None,
+            exports: if exports.is_null() { PackageExports::default() } else { parse_exports(&exports).unwrap() },
+            required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
+            optional_peers: optional.iter().map(|peer| (*peer).to_string()).collect(),
+            peer_sources: sources.iter().map(|(peer, npm)| ((*peer).to_string(), (*npm).to_string())).collect(),
+        }
+    }
+
+    fn the_set(extra_sources: &[(&str, &str)]) -> Vec<ImportingPackage> {
+        let mut notes = package("notes", json!({"./ui/*": "./ui/*", "./forms": "./forms/index"}), &[], &[], &[]);
+        notes.schema = Some("schema.ts".to_string());
+        vec![
+            notes,
+            package("cal", json!({"./api": "./api"}), &[], &[], &[]),
+            package("bare", json!(null), &[], &[], &[]),
+            package("extra", json!(null), &["notes", "bare"], &["cal", "gone"], extra_sources),
+            package("lone", json!(null), &[], &[], &[]),
+            package("core", json!(null), &[], &[], &[]),
+        ]
+    }
+
+    /// What a judgement should be.
+    #[derive(Debug)]
+    enum Want {
+        No,
+        Entry(&'static str, &'static [&'static str], bool),
+        Absent,
+        Code(&'static str),
+    }
+
+    fn check(imports: &PackageImports, importer: Importer<'_>, specifier: &str, side: Side, want: &Want) {
+        let got = imports.judge(importer, specifier, side);
+        let what = format!("{importer:?} {specifier} {side:?}: want {want:?}, got {got:?}");
+        match (want, got) {
+            (Want::No, None) | (Want::Absent, Some(Ok(Judged::Absent))) => {}
+            (Want::Entry(name, targets, optional), Some(Ok(Judged::Entry { package, dir, targets: found, optional: is_optional }))) => {
+                let found: Vec<&str> = found.iter().map(String::as_str).collect();
+                assert_eq!((package.as_str(), found.as_slice(), is_optional), (*name, *targets, *optional), "{what}");
+                assert_eq!(dir, PathBuf::from(format!("/app/packages/{name}")), "{what}");
+            }
+            (Want::Code(code), Some(Err(error))) => {
+                assert_eq!(error.code(), *code, "{what}");
+                assert!(error.to_string().contains(specifier), "{what}: {error}");
+            }
+            _ => panic!("{what}"),
+        }
+    }
+
+    #[test]
+    fn the_rule_of_each_import() {
+        let sources = [("cal", "@t/cal"), ("gone", "@t/gone")];
+        let imports = PackageImports::new(the_set(&sources), BTreeMap::new()).unwrap();
+        let extra = Importer::Package { name: "extra", label: "packages/extra/routes/index.tsx" };
+        let lone = Importer::Package { name: "lone", label: "packages/lone/routes/index.tsx" };
+        let core = Importer::Package { name: "core", label: "packages/core/lib/emoji/index.ts" };
+        let shell = Importer::Shell { label: "app/index.tsx" };
+        let schema: &[&str] = &["./schema"];
+        let rows: Vec<(Importer<'_>, &str, Side, Want)> = vec![
+            (extra, "@t/notes/ui/card/row", Side::Client, Want::Entry("notes", &["./ui/card/row"], false)),
+            (extra, "@t/notes/ui/card/row", Side::Server, Want::Entry("notes", &["./ui/card/row"], false)),
+            (extra, "@t/notes/forms", Side::Client, Want::Entry("notes", &["./forms/index"], false)),
+            (extra, "@t/notes", Side::Client, Want::Code("package_export_missing")),
+            (extra, "@t/bare/x", Side::Client, Want::Code("package_export_missing")),
+            (extra, "@t/notes/schema", Side::Client, Want::Entry("notes", schema, false)),
+            (extra, "@t/notes/schema", Side::Server, Want::Code("package_export_missing")),
+            (extra, "@t/notes/nope", Side::Client, Want::Code("package_export_missing")),
+            (extra, "@t/cal/api", Side::Client, Want::Code("package_import_optional")),
+            (extra, "@t/cal/api?optional", Side::Client, Want::Entry("cal", &["./api"], true)),
+            (extra, "@t/cal/api?optional", Side::Server, Want::Entry("cal", &["./api"], true)),
+            (extra, "@t/gone/api?optional", Side::Client, Want::Absent),
+            (extra, "@t/notes/ui/x?optional", Side::Client, Want::Code("package_import_unknown")),
+            (extra, "@t/notes/ui/../server/x", Side::Client, Want::Code("package_export_missing")),
+            (extra, "left-pad/x", Side::Client, Want::No),
+            (extra, "./local", Side::Client, Want::No),
+            (lone, "@t/notes/forms", Side::Client, Want::Code("package_not_a_peer")),
+            (lone, "@t/cal/api?optional", Side::Client, Want::Code("package_import_unknown")),
+            (core, "@t/core/lib/emoji/parse", Side::Client, Want::Entry("core", &["./lib/emoji/parse"], false)),
+            (core, "@t/core/lib/emoji/parse", Side::Server, Want::Entry("core", &["./lib/emoji/parse"], false)),
+            (core, "@t/core/lib/../x", Side::Client, Want::Code("package_export_missing")),
+            (shell, "@t/notes/forms", Side::Client, Want::No),
+            (shell, "@t/cal/api?optional", Side::Client, Want::Code("package_import_unknown")),
+        ];
+        for (importer, specifier, side, want) in &rows {
+            check(&imports, *importer, specifier, *side, want);
+        }
+
+        let declared = BTreeMap::from([("cal".to_string(), "@t/cal".to_string()), ("gone".to_string(), "@t/gone".to_string())]);
+        let with_shell = PackageImports::new(the_set(&sources), declared).unwrap();
+        check(&with_shell, shell, "@t/cal/api?optional", Side::Client, &Want::Entry("cal", &["./api"], true));
+        check(&with_shell, shell, "@t/gone/x?optional", Side::Client, &Want::Absent);
+        check(&with_shell, shell, "@t/lone/x?optional", Side::Client, &Want::Code("package_import_unknown"));
+        check(&with_shell, shell, "@t/notes/forms", Side::Client, &Want::No);
+
+        // Review Focus 4: an installed optional peer with no `peerSources` entry is unknown.
+        let twin = PackageImports::new(the_set(&[("gone", "@t/gone")]), BTreeMap::new()).unwrap();
+        check(&twin, extra, "@t/cal/api?optional", Side::Client, &Want::Code("package_import_unknown"));
+        check(&twin, extra, "@t/gone/api?optional", Side::Client, &Want::Absent);
+    }
+
+    #[test]
+    fn two_packages_with_one_npm_name_are_refused() {
+        let mut set = the_set(&[]);
+        let mut new = package("new", json!(null), &[], &[], &[]);
+        new.npm = Some("@t/notes".to_string());
+        set.push(new);
+        let error = PackageImports::new(set, BTreeMap::new()).err().unwrap();
+        let message = error.to_string();
+        assert_eq!(error.code(), "package_npm_name_taken", "{message}");
+        for word in ["@t/notes", "the package notes", "the package new"] {
+            assert!(message.contains(word), "{word}: {message}");
+        }
+
+        let shell = BTreeMap::from([("cal".to_string(), "@t/other".to_string())]);
+        let error = PackageImports::new(the_set(&[]), shell).err().unwrap();
+        let message = error.to_string();
+        assert_eq!(error.code(), "package_npm_name_taken", "{message}");
+        assert!(message.contains("@t/other") && message.contains("@t/cal"), "{message}");
+
+        let claimed = BTreeMap::from([("cal".to_string(), "@t/notes".to_string())]);
+        assert_eq!(PackageImports::new(the_set(&[]), claimed).err().unwrap().code(), "package_npm_name_taken");
+
+        // The positive control: a shell entry that agrees, and one of a package that is not installed.
+        let agrees = BTreeMap::from([("cal".to_string(), "@t/cal".to_string()), ("gone".to_string(), "@t/gone".to_string())]);
+        assert!(PackageImports::new(the_set(&[]), agrees).is_ok());
+    }
+
+    #[test]
+    fn the_owner_of_a_file_is_the_deepest_package_directory() {
+        let mut set = the_set(&[]);
+        let mut inner = package("inner", json!(null), &[], &[], &[]);
+        inner.dir = PathBuf::from("/app/packages/notes/vendor/inner");
+        set.push(inner);
+        let imports = PackageImports::new(set, BTreeMap::new()).unwrap();
+        let owner = |path: &str| imports.owner_of(Path::new(path)).map(|package| package.name.clone());
+        assert_eq!(owner("/app/packages/notes/ui/card.tsx").as_deref(), Some("notes"));
+        assert_eq!(owner("/app/packages/notes/vendor/inner/a.ts").as_deref(), Some("inner"));
+        assert_eq!(owner("/app/packages/notesx/a.ts"), None);
+        assert_eq!(owner("/app/app/index.tsx"), None);
+    }
+}

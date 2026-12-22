@@ -95,19 +95,17 @@ fn link_set_file_differs(app: &Path, dir: &Path, bundle_fingerprint: &str) -> Op
 /// directories of one platform, a binary with no compiler, a failed build (its code and message), or another error of
 /// the import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
 ///
-/// `server_entries`: the manifest `server` entries of the app's packages, which the caller loaded already; the guard of
-/// each build uses them. `client_packages`: the client parts of the packages, which the caller loaded already (ruling 2).
-/// `schema_version` is the schema version of this server: each bundle that this start builds defines it for its client
-/// (a prebuilt directory has what its builder gave).
+/// `inputs`: the data directory, and what the caller loaded already for each build: the manifest `server` entries of the
+/// app's packages (the guard), the client parts of the packages (ruling 2), the map of the imports between packages,
+/// and the schema version of this server, which each bundle that this start builds defines for its client (a prebuilt
+/// directory has what its builder gave).
 pub async fn release_at_start(
     app: &Path,
-    server_entries: &ferrobase_build::ServerEntries,
-    client_packages: &ferrobase_build::ClientPackages,
-    data: &Path,
+    inputs: NativeBuildInputs<'_>,
     native: &NativeServe,
     now: u64,
-    schema_version: &str,
 ) -> anyhow::Result<Vec<StartUpdate>> {
+    let data = inputs.data;
     let channel = native.channel.clone().unwrap_or_else(Channel::production);
     let plain_js = if native.allow_plain_js { PlainJs::Allow } else { PlainJs::Refuse };
     let store = Store::open(data);
@@ -136,7 +134,6 @@ pub async fn release_at_start(
             to_build.push(*platform);
         }
     }
-    let inputs = NativeBuildInputs { data, server_entries, client_packages, schema_version };
     let built = build_native_for(app, &to_build, &data.join("native"), inputs).await?;
     bundles.extend(built.into_iter().map(|bundle| (bundle.platform, bundle.dir)));
     let mut released = Vec::new();
@@ -212,6 +209,8 @@ pub struct NativeBuildInputs<'a> {
     pub server_entries: &'a ferrobase_build::ServerEntries,
     /// The client parts of the app's packages, for the routes, the help and the read rule of each build (ruling 2).
     pub client_packages: &'a ferrobase_build::ClientPackages,
+    /// The map of the imports between packages by npm name (plan package-imports).
+    pub package_imports: &'a ferrobase_build::PackageImports,
     /// The schema version of the set that the bundles are for: each bundle defines it for its client.
     pub schema_version: &'a str,
 }
@@ -268,7 +267,8 @@ pub async fn build_native_for(
             cache: Some(inputs.data.join("cache")),
             watch: CompileWatch::default()
                 .with_server_entries(inputs.server_entries.clone())
-                .with_client_packages(inputs.client_packages.clone()),
+                .with_client_packages(inputs.client_packages.clone())
+                .with_package_imports(inputs.package_imports.clone()),
             known_bytecode,
             schema_version: Some(inputs.schema_version.to_string()),
         };

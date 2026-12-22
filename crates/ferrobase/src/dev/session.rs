@@ -2628,6 +2628,10 @@ impl DevSession {
             self.watch.set_client_packages(client_packages);
             self.client_moved = true;
         }
+        let package_imports = new.app.package_imports();
+        if package_imports != self.watch.package_imports() {
+            self.watch.set_package_imports(package_imports);
+        }
         let new = Arc::new(new);
         let Some(running) = &self.backend else {
             // Steps 2 and 3 are skipped when no backend runs.

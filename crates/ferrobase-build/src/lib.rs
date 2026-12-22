@@ -21,6 +21,7 @@ pub mod module_order;
 mod native;
 mod output;
 mod package_files;
+mod package_imports;
 mod packages_module;
 mod page_ids;
 mod pnpm_patches;
@@ -43,7 +44,7 @@ mod web;
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::{BuildError, CrossPackageImport, FailedBuild, NativeModuleReason};
+pub use error::{BuildError, CrossPackageImport, ExportMissing, FailedBuild, NativeModuleReason, PackageImportFacts};
 pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
@@ -74,6 +75,7 @@ pub use output::{
     ServerModuleFile, ServerPackageFile, ServerStepFile, SourceMaps, no_duplicate_keys, read_manifest,
 };
 pub use package_files::is_package_directory;
+pub use package_imports::{ExportsError, ImportingPackage, PackageExports, PackageImports, parse_exports};
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
