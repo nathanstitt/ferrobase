@@ -45,6 +45,11 @@ for file in "${FIXTURE_EDITED_FILES[@]}"; do
 done
 fixture_mark "$FIX" app/extra.tsx
 echo "route" > "$FIX/app/extra.tsx"
+fixture_mark "$FIX" native-lab/notes.md
+mkdir -p "$FIX/native-lab"
+echo "notes" > "$FIX/native-lab/notes.md"
+fixture_mark "$FIX" lib/fresh-value.ts
+echo "fresh" > "$FIX/lib/fresh-value.ts"
 echo "own change" > "$FIX/app/index.tsx"
 
 fixture_reset "$FIX" > /dev/null 2>&1
@@ -55,6 +60,9 @@ for file in "${FIXTURE_EDITED_FILES[@]}"; do
 done
 check "each marked file is as in git" "$RESTORED"
 check "the added route is gone" "$([ ! -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
+check "the added files of the flow unused are gone, with the directory native-lab" \
+    "$([ ! -e "$FIX/native-lab" ] && [ ! -e "$FIX/lib/fresh-value.ts" ] && echo 0 || echo 1)"
+check "a directory with other files stays" "$([ -f "$FIX/lib/dev-helper.ts" ] && echo 0 || echo 1)"
 check "a file that the runner does not edit keeps its change" "$([ "$(cat "$FIX/app/index.tsx")" = "own change" ] && echo 0 || echo 1)"
 check "the markers are gone after the reset" "$([ -z "$(ls "$(fixture_markers "$FIX")" 2> /dev/null)" ] && echo 0 || echo 1)"
 
@@ -74,7 +82,8 @@ git -C "$FIX" checkout -- app/dev.tsx
 # A route that no marker names is not removed: the reset refuses.
 echo "mine" > "$FIX/app/extra.tsx"
 fixture_reset "$FIX" > /dev/null 2>&1
-check "a route with no marker makes the reset fail" "$([ "$?" != 0 ] && echo 0 || echo 1)"
+STATUS=$?
+check "a route with no marker makes the reset fail" "$([ "$STATUS" != 0 ] && echo 0 || echo 1)"
 check "and the file stays" "$([ -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
 rm -f "$FIX/app/extra.tsx"
 
@@ -97,7 +106,8 @@ fixture_mark "$FIX" lib/dev-helper.ts
 echo "runner edit" > "$FIX/lib/dev-helper.ts"
 fixture_record "$FIX" lib/dev-helper.ts
 fixture_reset "$FIX" > /dev/null 2>&1
-check "a recorded edit that nobody changed is restored" "$([ "$?" = 0 ] && [ "$(cat "$FIX/lib/dev-helper.ts")" = "original lib/dev-helper.ts" ] && echo 0 || echo 1)"
+STATUS=$?
+check "a recorded edit that nobody changed is restored" "$([ "$STATUS" = 0 ] && [ "$(cat "$FIX/lib/dev-helper.ts")" = "original lib/dev-helper.ts" ] && echo 0 || echo 1)"
 
 # The runner marks, edits, restores, and unmarks: the next reset has nothing to do.
 fixture_mark "$FIX" app/dev.tsx
