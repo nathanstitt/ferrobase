@@ -866,6 +866,11 @@ fn check_reset_path(key: &str, path: &str) -> Result<(), SettingsError> {
     if path.matches("{token}").count() != 1 {
         return bad("it must hold {token} exactly once");
     }
+    // R-9-3b: a browser does not send the fragment, so a token after `#` never reaches the access log of a server.
+    let in_fragment = path.split_once('#').is_some_and(|(_, fragment)| fragment.contains("{token}"));
+    if !in_fragment {
+        return bad("it must hold {token} after a #, in the fragment, so the token never reaches an access log");
+    }
     if path.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return bad("it must have no whitespace, no control character and no \\");
     }

@@ -7,9 +7,10 @@ use std::{
     os::{fd::OwnedFd, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
-use ferrobase_sync::time::Timer;
+use ferrobase_sync::time::{SystemTimer, Timer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::{
@@ -175,7 +176,7 @@ impl Privileged {
                     binary_sha256,
                     cgroup_root: settings.shards.cgroup_root.as_ref().map(|path| path.to_string_lossy().into_owned()),
                 };
-                HelperClient::connect(&settings.root, &want).await.map(Privileged::Helper)
+                HelperClient::connect(&settings.root, &want).await.map(|client| Privileged::Helper(client.with_timer(timer)))
             }
         }
     }
@@ -295,7 +296,10 @@ impl Privileged {
                 let mut reaped = direct.engine.reap().await;
                 let root = Arc::clone(&direct.engine.root);
                 match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root)).await {
-                    Ok(jobs) => reaped.extend(jobs),
+                    Ok(jobs) => {
+                        crate::reap::wait_gone(&jobs).await;
+                        reaped.extend(jobs.into_iter().map(|one| one.pid));
+                    }
                     Err(error) => tracing::warn!(error = %error, "the reap of leftover jobs stopped"),
                 }
                 Ok(reaped)
@@ -343,6 +347,10 @@ impl Privileged {
         }
     }
 }
+
+/// The longest wait of a step of a reconnect to the root helper on the client's timer: the end of the old control
+/// connection, and the answer of the new `Hello`.
+pub const HELPER_WAIT: Duration = Duration::from_secs(30);
 
 /// The error of an answer of another kind than the request needs.
 fn unexpected(answer: &Answer) -> PrivError {
@@ -411,19 +419,27 @@ impl Direct {
         // shard has its own pid file, `run/<shard>/<generation>.pid`.) In `Helper` mode the helper ends its children
         // when the router dies (ruling 40).
         let job = !matches!(form, SpawnForm::Shard { .. });
-        if job {
-            match crate::jobs::write(&self.engine.root, started.pid) {
-                Ok(()) => tracing::info!(pid = started.pid, pid_file = cfg!(target_os = "linux"), "a job started"),
-                Err(error) => {
-                    tracing::warn!(pid = started.pid, error = %error, "the pid file of a job cannot be written; a kill of the router can leave the job");
-                }
-            }
-        }
         let (mut exit_tx, exit) = oneshot::channel();
         let control = started.control.clone();
         let mut started_exit = started.exit;
         let (root, pid) = (Arc::clone(&self.engine.root), started.pid);
         ferrobase_spawn::spawn(async move {
+            // The write of the pid file is on the task of the child, off the caller's path, and before the watch of
+            // the exit: the removal below comes after it.
+            if job {
+                let file_root = Arc::clone(&root);
+                let written = ferrobase_spawn::spawn_blocking(move || crate::jobs::write(&file_root, pid))
+                    .await
+                    .unwrap_or_else(|error| Err(io::Error::other(error.to_string())));
+                match written {
+                    Ok(crate::jobs::Written::File) => tracing::info!(pid, pid_file = cfg!(target_os = "linux"), "a job started"),
+                    // A job that ended before its pid file needs no file: nothing is left to kill.
+                    Ok(crate::jobs::Written::Ended) => tracing::debug!(pid, "a job ended before its pid file"),
+                    Err(error) => {
+                        tracing::warn!(pid, error = %error, "the pid file of a job cannot be written; a kill of the router can leave the job");
+                    }
+                }
+            }
             let ended = tokio::select! {
                 end = &mut started_exit => Some(end),
                 () = exit_tx.closed() => None,
@@ -458,6 +474,8 @@ pub struct HelperClient {
     expect: Expect,
     /// The session of the last `Hello` and the mark of the loss; the relay of each child holds them too.
     shared: Arc<Shared>,
+    /// The timer of the bounds of a reconnect ([`HELPER_WAIT`]).
+    timer: Arc<dyn Timer>,
     /// The gate of the next request (a test seam of I3): the request takes its stream, says so, and waits.
     #[cfg(feature = "test-support")]
     request_gate: std::sync::Mutex<Option<RequestGate>>,
@@ -557,11 +575,20 @@ impl HelperClient {
             want: want.clone(),
             expect,
             shared: Arc::new(Shared { session: std::sync::Mutex::new(session), lost: tokio::sync::watch::channel(false).0 }),
+            timer: Arc::new(SystemTimer),
             #[cfg(feature = "test-support")]
             request_gate: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             spawn_gate: std::sync::Mutex::new(None),
         })
+    }
+
+    /// This client with the timer `timer` for the bounds of a reconnect ([`HELPER_WAIT`]); the default is the system
+    /// clock.
+    #[must_use]
+    pub fn with_timer(mut self, timer: Arc<dyn Timer>) -> HelperClient {
+        self.timer = timer;
+        self
     }
 
     /// Holds the next spawn after its `Spawned` came (a test seam of K2): `reached` gets one message there, and the
@@ -639,7 +666,7 @@ impl HelperClient {
     /// As [`HelperClient::connect`]; the client stays lost.
     pub async fn reconnect(&self) -> Result<Vec<u32>, PrivError> {
         let old = Arc::clone(&self.shared.current().control);
-        {
+        let drain = async {
             // An exchange in flight holds the lock until its answer or its error.
             let mut stream = old.lock().await;
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
@@ -647,8 +674,21 @@ impl HelperClient {
             // A lost helper gives the end (or an error) at once.
             let mut rest = [0_u8; 512];
             while matches!(tokio::io::AsyncReadExt::read(&mut *stream, &mut rest).await, Ok(1..)) {}
+        };
+        // A helper that never closes the old connection does not hold the reconnect: at the bound the drain stops, and
+        // a `busy` answer of the `Hello` goes to the caller's back-off.
+        tokio::select! {
+            () = drain => {}
+            () = self.timer.sleep(HELPER_WAIT) => {
+                tracing::warn!(wait_ms = HELPER_WAIT.as_millis(), "the root helper did not close the old connection in the wait; the router sends its Hello");
+            }
         }
-        let mut session = hello(&self.root, &self.want, self.expect).await?;
+        let mut session = tokio::select! {
+            session = hello(&self.root, &self.want, self.expect) => session?,
+            () = self.timer.sleep(HELPER_WAIT) => {
+                return Err(PrivError::Lost("the root helper did not answer the Hello in the wait".to_string()));
+            }
+        };
         let reaped = session.reaped.clone();
         tracing::info!(session = session.id, reaped = reaped.len(), "the router connected to the root helper again");
         let mut current = self.shared.current();

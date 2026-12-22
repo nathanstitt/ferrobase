@@ -6,11 +6,17 @@
 //! from a later process that got the same pid. The router writes and owns `run/jobs/`, and in `Direct` mode each job
 //! runs with the router's uid.
 //!
+//! A known window: the router writes the file after the spawn of the job. A router that is killed between the two
+//! leaves a job with no file, which the next start cannot find. The window is the time of one small write.
+//!
 //! In `Helper` mode the router writes no job pid file: the root helper ends each child of its session when the router
 //! dies (ruling 40). Linux only: another system has no `/proc/<pid>/stat`, so there a killed router can leave a job.
 use std::{ffi::OsStr, io, os::fd::OwnedFd};
 
-use crate::fsat;
+use crate::{
+    fsat,
+    reap::{Killed, start_time},
+};
 
 /// The directory of the job pid files below `run/`.
 const JOBS_DIR: &str = "jobs";
@@ -21,15 +27,13 @@ const PID_SUFFIX: &str = ".pid";
 /// The most bytes of a job pid file.
 const MAX_PID_FILE: u64 = 64;
 
-/// The start time of the process `pid` in clock ticks since the boot (field 22 of `/proc/<pid>/stat`); `None` when the
-/// process is gone or the file has another form.
-#[cfg(target_os = "linux")]
-fn start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name of the command (field 2) is in parentheses and can hold spaces and parentheses: the fields after the
-    // last `)` start with field 3, so field 22 is the 20th of them.
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(19)?.parse().ok()
+/// The result of [`write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The pid file is written (on Linux), or the system keeps no pid files (another system).
+    File,
+    /// The job ended before its pid file: nothing is left to kill, so no file is written.
+    Ended,
 }
 
 /// The name of the pid file of the job `pid`.
@@ -42,9 +46,9 @@ fn file_name(pid: u32) -> String {
 ///
 /// # Errors
 ///
-/// The error of the system; `NotFound` when the process is gone already.
+/// The error of the system.
 #[cfg(target_os = "linux")]
-pub(crate) fn write(root: &OwnedFd, pid: u32) -> io::Result<()> {
+pub(crate) fn write(root: &OwnedFd, pid: u32) -> io::Result<Written> {
     use std::io::Write as _;
 
     use nix::{
@@ -52,7 +56,7 @@ pub(crate) fn write(root: &OwnedFd, pid: u32) -> io::Result<()> {
         sys::stat::Mode,
     };
 
-    let start = start_time(pid).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the job ended before its pid file"))?;
+    let Some(start) = start_time(pid) else { return Ok(Written::Ended) };
     let run = fsat::open_dir(root, OsStr::new("run"))?;
     match fsat::mkdir_at(&run, OsStr::new(JOBS_DIR), 0o700) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
@@ -66,7 +70,8 @@ pub(crate) fn write(root: &OwnedFd, pid: u32) -> io::Result<()> {
     let fd = openat(&jobs, name.as_c_str(), flags, Mode::from_bits_truncate(0o600)).map_err(fsat::io_error)?;
     let mut file = std::fs::File::from(fd);
     file.write_all(format!("{pid} {start}\n").as_bytes())?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(Written::File)
 }
 
 /// Writes nothing: another system has no start time of a process (see the module text).
@@ -75,8 +80,8 @@ pub(crate) fn write(root: &OwnedFd, pid: u32) -> io::Result<()> {
 ///
 /// None.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn write(_root: &OwnedFd, _pid: u32) -> io::Result<()> {
-    Ok(())
+pub(crate) fn write(_root: &OwnedFd, _pid: u32) -> io::Result<Written> {
+    Ok(Written::File)
 }
 
 /// Removes the pid file of the job `pid` (blocking); an absent file is no error.
@@ -104,34 +109,55 @@ fn read_file(jobs: &OwnedFd, name: &str) -> Option<(u32, u64)> {
     (file_pid == pid && pid > 1).then_some((pid, start))
 }
 
-/// Kills the job `pid` and its process group with SIGKILL when the process still has the start time `start`. True
-/// when it sent the kill.
+/// Kills the job `pid` and its process group with SIGKILL when the process still has the start time `start`. When the
+/// job is gone but its group lives on (its children), it kills the group. Gives the processes that it killed.
+///
+/// A race stays: between the check of the start time and the kill, the job can end and a new process can get its pid,
+/// and the kill then reaches that process. It is accepted: the start time check makes the window a few system calls
+/// long, and a close needs a pidfd, which this crate does not use.
 #[cfg(target_os = "linux")]
-fn kill_job(pid: u32, start: u64) -> bool {
+fn kill_job(pid: u32, start: u64) -> Vec<Killed> {
     use nix::{
         sys::signal::{Signal, kill, killpg},
         unistd::Pid,
     };
 
-    if start_time(pid) != Some(start) {
-        return false;
+    let Ok(raw) = i32::try_from(pid) else { return Vec::new() };
+    match start_time(pid) {
+        Some(now) if now == start => {
+            // Each job leads its own process group (`process_group(0)`): the group holds the children of the command too.
+            let mut killed = crate::reap::group_members(pid);
+            let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
+            let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+            if !killed.iter().any(|one| one.pid == pid) {
+                killed.push(Killed { pid, start: Some(start) });
+            }
+            killed
+        }
+        // Another process has the pid: the job is gone, and the group of the pid is not the job's.
+        Some(_) => Vec::new(),
+        // The job is gone. Linux gives no new process a pid that is the id of a live group, so a group with the id of
+        // the job is the job's: its children live on.
+        None => {
+            let members = crate::reap::group_members(pid);
+            if !members.is_empty() {
+                let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
+            }
+            members
+        }
     }
-    let Ok(raw) = i32::try_from(pid) else { return false };
-    // Each job leads its own process group (`process_group(0)`): the group holds the children of the command too.
-    let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
-    kill(Pid::from_raw(raw), Signal::SIGKILL).is_ok()
 }
 
 /// Kills nothing: another system has no start time of a process.
 #[cfg(not(target_os = "linux"))]
-fn kill_job(_pid: u32, _start: u64) -> bool {
-    false
+fn kill_job(_pid: u32, _start: u64) -> Vec<Killed> {
+    Vec::new()
 }
 
 /// The reap of the jobs of an earlier router below `run/jobs/` of the open root `root` (blocking): each job whose pid
-/// still has the start time of its file gets SIGKILL with its process group (a kill is synchronous: the job runs no more
-/// code after it), and each file goes. Gives the pids that it killed. A failure has one `warn` line.
-pub(crate) fn reap(root: &OwnedFd) -> Vec<u32> {
+/// still has the start time of its file gets SIGKILL with its process group, and each file goes. Gives the processes
+/// that it killed; the caller waits for their end ([`crate::reap::wait_gone`]). A failure has one `warn` line.
+pub(crate) fn reap(root: &OwnedFd) -> Vec<Killed> {
     let mut killed = Vec::new();
     let Ok(run) = fsat::open_dir(root, OsStr::new("run")) else { return killed };
     let jobs = match fsat::open_dir(&run, OsStr::new(JOBS_DIR)) {
@@ -142,14 +168,23 @@ pub(crate) fn reap(root: &OwnedFd) -> Vec<u32> {
             return killed;
         }
     };
-    for name in fsat::names(&jobs).unwrap_or_default() {
+    let names = match fsat::names(&jobs) {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::warn!(error = %error, "run/jobs/ cannot be read; the reap of leftover jobs skips it");
+            return killed;
+        }
+    };
+    for name in names {
         let name = fsat::text_of(&name);
         match read_file(&jobs, &name) {
-            Some((pid, start)) if kill_job(pid, start) => {
-                tracing::warn!(pid, "the start killed a leftover job of an earlier router");
-                killed.push(pid);
+            Some((pid, start)) => {
+                let some = kill_job(pid, start);
+                if !some.is_empty() {
+                    tracing::warn!(pid, processes = some.len(), "the start killed a leftover job of an earlier router");
+                }
+                killed.extend(some);
             }
-            Some(_) => {}
             None => tracing::warn!(file = %name, "a file in run/jobs/ is not a job pid file; the reap removes it"),
         }
         if let Err(error) = fsat::remove_tree(&jobs, OsStr::new(&name)) {

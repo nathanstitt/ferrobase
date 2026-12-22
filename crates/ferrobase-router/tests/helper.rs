@@ -1928,6 +1928,57 @@ async fn k2_a_reconnect_during_a_spawn_gives_lost() {
     assert!(matches!(spawned, Err(PrivError::Lost(_))), "a spawn of the old session gives Lost: {:?}", spawned.map(|handle| handle.pid));
 }
 
+/// K2b (fix round 2, minor 7): a helper that never closes the old control connection does not hold a reconnect: the
+/// drain of the old connection waits at most `HELPER_WAIT` on the client's timer, and then the `Hello` goes out. Here
+/// the fake helper answers that `Hello` with `busy`, which the caller's back-off then takes.
+#[tokio::test]
+async fn k2b_a_helper_that_never_closes_does_not_hold_a_reconnect() {
+    use ferrobase_router::helper::wire::{Answer, write_frame};
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = Answer::Hello {
+        session: 1,
+        uid_base: fields.uid_base,
+        uid_range: fields.uid_range,
+        router_uid: fields.router_uid,
+        router_gid: fields.router_gid,
+        binary_sha256: fields.binary_sha256.clone(),
+        cgroup_root: None,
+        reaped: vec![],
+    };
+    // The fake helper: the first `Hello` gets a session and its connection never closes; the next gets `busy`.
+    let fake = ferrobase_spawn::spawn(async move {
+        let mut held = Vec::new();
+        for answer in [hello, Answer::Error { code: Code::Busy }] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+            write_frame(&mut stream, &answer, MAX_HELPER_FRAME).await.unwrap();
+            held.push(stream);
+        }
+        std::future::pending::<()>().await;
+        drop(held);
+    });
+    let (uid, _) = own_ids();
+    let clock = TestClock::at(0);
+    let client =
+        HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let client = Arc::new(client);
+    let reconnect = {
+        let client = Arc::clone(&client);
+        ferrobase_spawn::spawn(async move { client.reconnect().await })
+    };
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the drain waits on the timer");
+    clock.advance(ferrobase_router::privileged::HELPER_WAIT);
+    let answer = tokio::time::timeout(HANG_GUARD, reconnect).await.expect("the reconnect ended").unwrap();
+    assert_eq!(answer.map(|reaped| reaped.len()), Err(PrivError::Code(Code::Busy)));
+    fake.abort();
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // H17 descriptors.
 

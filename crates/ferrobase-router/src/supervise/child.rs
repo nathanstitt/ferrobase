@@ -152,14 +152,19 @@ async fn make_dirs(inner: &Inner, name: &str, paths: &Paths) -> Result<(), Super
     }
 }
 
-/// Writes the pid file of a shard (ruling 45): a temp file in `run/<name>/` (0600), then a rename.
+/// Writes the pid file of a shard (ruling 45): a temp file in `run/<name>/` (0600), then a rename. The file holds the
+/// pid and, when the system gives it, the start time of the process: the reap knows a shard that does not answer by it.
 async fn write_pid_file(pid_file: &Path, pid: u32) -> io::Result<()> {
     let target = pid_file.to_path_buf();
     let written = ferrobase_spawn::spawn_blocking(move || {
         use std::io::Write as _;
         let temp = target.with_extension("pid.tmp");
         let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temp)?;
-        file.write_all(pid.to_string().as_bytes())?;
+        let text = match crate::reap::start_time(pid) {
+            Some(start) => format!("{pid} {start}"),
+            None => pid.to_string(),
+        };
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temp, &target)
     })

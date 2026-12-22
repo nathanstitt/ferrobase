@@ -561,7 +561,15 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
     let ran = run_steps(&inner, &hold, &row, &app_dir, form, id).await;
     let Err((step, code)) = ran else {
         // An end that is not written leaves the operation `built`: the next start ends it `done`.
-        inner.store.end_operation(id, OPERATION_DONE, inner.timer.now_ms(), None).await?;
+        if let Err(error) = inner.store.end_operation(id, OPERATION_DONE, inner.timer.now_ms(), None).await {
+            tracing::error!(
+                org = %row.slug,
+                operation = id,
+                error = %error,
+                "the end of a package operation cannot be written; the org runs now, but it will not open after its next park until the router starts again"
+            );
+            return Err(error.into());
+        }
         remove_copy(&root, &row.slug, id).await;
         tracing::info!(org = %row.slug, operation = id, "a package operation ended");
         return Ok(json!({ "id": id, "state": OPERATION_DONE }));
@@ -749,7 +757,12 @@ fn private_dir(path: &Path) -> io::Result<()> {
         Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a directory", path.display()))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             std::fs::create_dir(path)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            // The new entry is durable only after a sync of its parent (`control/` for `deploy/`).
+            match path.parent() {
+                Some(parent) => sync_dir(parent),
+                None => Ok(()),
+            }
         }
         Err(error) => Err(error),
     }
@@ -829,7 +842,10 @@ pub fn restore_data(data: &Path, copy: &Path) -> io::Result<()> {
     std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))?;
     // The copy was in its bound when it was made.
     let mut budget = u64::MAX;
-    copy_tree(&source, data, 0, &mut budget, &mut || Ok(()))
+    copy_tree(&source, data, 0, &mut budget, &mut || Ok(()))?;
+    // The restore is durable before the operation ends `restored`: the entries of `data`, then `data` in `org`.
+    sync_dir(data)?;
+    sync_dir(org)
 }
 
 /// Copies each entry of the open directory `from` into the directory `to`, at the depth `depth`; `budget` is the count

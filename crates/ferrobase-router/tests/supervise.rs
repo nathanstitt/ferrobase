@@ -315,7 +315,15 @@ async fn u2_the_child_env_and_the_tmp_after_the_exit() {
     let (run, pid_file, dirs) = world.shard_paths(&handle);
     assert_eq!(env_value(&spec, "HOME"), dirs.join("home").to_string_lossy());
     assert_eq!(env_value(&spec, "TMPDIR"), dirs.join("tmp").to_string_lossy());
-    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), handle.pid.to_string(), "the pid file after the spawn");
+    // The pid, then (Linux) the start time of the process, which tells the shard from a later process with its pid.
+    let text = std::fs::read_to_string(&pid_file).unwrap();
+    let mut parts = text.split_whitespace();
+    assert_eq!(parts.next(), Some(handle.pid.to_string().as_str()), "the pid file after the spawn: {text}");
+    if cfg!(target_os = "linux") {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid)).unwrap();
+        let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).map(str::to_string);
+        assert_eq!(parts.next().map(str::to_string), start, "the start time in the pid file: {text}");
+    }
     assert_eq!(crate::common::mode_of(&pid_file), 0o600);
     for dir in [&run, &dirs, &dirs.join("home"), &dirs.join("tmp")] {
         assert_eq!(crate::common::mode_of(dir), 0o700, "{}", dir.display());

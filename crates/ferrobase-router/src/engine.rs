@@ -293,9 +293,14 @@ impl Engine {
         }
     }
 
-    /// The reap of leftover shards (ruling 19).
+    /// The reap of leftover shards (ruling 19). It ends when each shard that it killed is gone (or at
+    /// [`reap::REAP_WAIT`]), so that a start after it does not find the data directory lock of a dying shard. The
+    /// helper's `Hello` and the direct start both reap through this.
     pub async fn reap(&self) -> Vec<u32> {
-        reap::reap(&self.root, &self.root_path, self.ids).await
+        let reaped = reap::reap(&self.root, &self.root_path, self.ids).await;
+        let all: Vec<reap::Killed> = reaped.shards.iter().chain(&reaped.group_wait).copied().collect();
+        reap::wait_gone(&all).await;
+        reaped.shards.into_iter().map(|one| one.pid).collect()
     }
 
     /// The uid and the gid of the owner of a sealed build: root in the helper.

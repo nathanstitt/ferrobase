@@ -494,6 +494,24 @@ async fn g1_with_a_reset_path_the_answer_has_the_link() {
     sign_in_once_then_scan(&world, &capture, token, &[link.to_string(), token.to_string()]).await;
 }
 
+/// G1, the env override (R-9-3): `FERROBASE_AUTH_URLS_RESET` in `control/orgs/<slug>.env` wins over the link of the
+/// app's `resetPath`. (The twin, with no override, is `g1_with_a_reset_path_the_answer_has_the_link`.)
+#[tokio::test]
+async fn g1_the_env_file_of_the_org_wins_the_reset_link() {
+    let world = World::start_with(Mode::Direct, Arc::new(private_dir()), true, "", Some("/reset#token={token}")).await;
+    let env_dir = world.root.join("control/orgs");
+    if !env_dir.exists() {
+        std::fs::create_dir(&env_dir).unwrap();
+        std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    private_file(&env_dir.join("acme.env"), "FERROBASE_AUTH_URLS_RESET=https://acme.example.test/own#t={token}\n");
+    let answer = world.create("acme", "basic").await;
+    let link = answer["owner"]["link"].as_str().unwrap_or_else(|| panic!("a link: {answer}"));
+    let url = url::Url::parse(link).unwrap();
+    assert_eq!(url.path(), "/own", "{link}");
+    assert!(url.fragment().unwrap_or_default().starts_with("t=fb_reset_"), "{link}");
+}
+
 /// The twin of the link form: a `resetPath` with a host (or with no `{token}`) is a start error; a path passes.
 #[test]
 fn g1_a_reset_path_with_a_host_is_a_start_error() {
@@ -507,6 +525,11 @@ fn g1_a_reset_path_with_a_host_is_a_start_error() {
     for bad in
         ["https://evil.test/reset#token={token}", "//evil.test/reset#token={token}", "/reset", "/r#{token}{token}", "reset#token={token}"]
     {
+        let error = parse(bad).expect_err(bad).to_string();
+        assert!(error.contains("apps.one.resetPath"), "{bad}: {error}");
+    }
+    // R-9-3b: the token is in the fragment, so it never reaches the access log of a server.
+    for bad in ["/reset?token={token}", "/reset/{token}", "/{token}#x"] {
         let error = parse(bad).expect_err(bad).to_string();
         assert!(error.contains("apps.one.resetPath"), "{bad}: {error}");
     }
@@ -645,6 +668,7 @@ fn runtime() -> tokio::runtime::Runtime {
 /// process holds its data directory lock until it is gone, so the next start waits for that end, as a real stop does.
 fn wait_stopped_children(parent: &Path) {
     let mut stack = vec![parent.join("root/run")];
+    let mut pids = Vec::new();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries {
@@ -653,13 +677,109 @@ fn wait_stopped_children(parent: &Path) {
                 stack.push(path);
             } else if path.extension().is_some_and(|ext| ext == "pid") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let pid = text.split_whitespace().next().and_then(|pid| pid.parse::<u32>().ok());
-                if let Some(pid) = pid {
-                    crate::common::wait_child_gone(pid);
+                let mut parts = text.split_whitespace();
+                if let Some(pid) = parts.next().and_then(|pid| pid.parse::<u32>().ok()) {
+                    pids.push((pid, parts.next().and_then(|start| start.parse::<u64>().ok())));
                 }
             }
         }
     }
+    // A poll of the process table (no waitpid), with HANG_GUARD as its only bound.
+    let since = std::time::Instant::now();
+    while pids.iter().any(|(pid, start)| !gone(*pid, *start)) {
+        assert!(since.elapsed() < HANG_GUARD, "a killed child lives: {pids:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// True when the process `pid` (with the start time `start`, when it is known) is gone: `/proc/<pid>/stat` is absent,
+/// it has another start time, or its state is `Z` or `X` with no thread left but the leader (the descriptors of a
+/// process with threads close only with its last thread).
+fn gone(pid: u32, start: Option<u64>) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return true };
+    let Some((_, rest)) = stat.rsplit_once(')') else { return true };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let dead = matches!(fields.first(), Some(&("Z" | "X")));
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+    let other = start.is_some_and(|start| fields.get(19).and_then(|value| value.parse::<u64>().ok()) != Some(start));
+    other || (dead && threads <= 1)
+}
+
+/// G15 (fix round 2, important 1): the reap at the start ends only when each process that it killed is gone, so an open
+/// after it never meets the data directory lock of a dying process. The leftover job holds 256 MiB, so its end after
+/// SIGKILL takes time.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn g15_the_reap_ends_when_each_killed_job_is_gone() {
+    let world = World::start(Mode::Direct).await;
+    // An orphan of a killed router: the shell starts the job in the background and ends, so init adopts it.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "dd if=/dev/zero of=/dev/null bs=256M count=1000000 >/dev/null 2>&1 & echo $!"])
+        .output()
+        .unwrap();
+    let job: u32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+    let _clean_up = KillAtDrop(job);
+    let stat = std::fs::read_to_string(format!("/proc/{job}/stat")).unwrap();
+    let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
+    let jobs = world.root.join("run/jobs");
+    if !jobs.exists() {
+        std::fs::create_dir(&jobs).unwrap();
+        std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    private_file(&jobs.join(format!("{job}.pid")), &format!("{job} {start}\n"));
+    let reaped = tokio::time::timeout(HANG_GUARD, world.privileged.reap()).await.expect("the reap ended").unwrap();
+    assert!(reaped.contains(&job), "{reaped:?}");
+    assert!(gone(job, start.parse().ok()), "the reap ended before the end of the job it killed");
+}
+
+/// G15, the shard twin: a shard of a killed router that no longer answers on its config socket (it is hung, or it dies
+/// slowly after the SIGKILL of the group) still holds the lock of its data directory. The reap knows it by the start time
+/// of its pid file, kills it, and ends only when it is gone; with no wait in the test, the next open finds no lock.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn g15_the_reap_kills_and_waits_for_a_shard_that_does_not_answer() {
+    use std::os::unix::process::CommandExt as _;
+    let world = World::start(Mode::Direct).await;
+    let mut shard = std::process::Command::new("dd")
+        .args(["if=/dev/zero", "of=/dev/null", "bs=256M", "count=1000000"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = shard.id();
+    let _clean_up = KillAtDrop(pid);
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().to_string();
+    let shard_run = world.root.join("run/shard-0123456789ab-1");
+    std::fs::create_dir_all(shard_run.join("7")).unwrap();
+    std::fs::set_permissions(&shard_run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    private_file(&shard_run.join("7.pid"), &format!("{pid} {start}"));
+    let reaped = tokio::time::timeout(HANG_GUARD, world.privileged.reap()).await.expect("the reap ended").unwrap();
+    assert!(reaped.contains(&pid), "{reaped:?}");
+    assert!(gone(pid, start.parse().ok()), "the reap ended before the end of the shard it killed");
+    assert!(!shard_run.join("7.pid").exists());
+    shard.wait().unwrap();
+}
+
+/// The twin: a pid file whose start time is not that of the process with its pid names another process, which the
+/// reap leaves alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn g15_the_reap_leaves_a_process_with_another_start_time() {
+    use std::os::unix::process::CommandExt as _;
+    let world = World::start(Mode::Direct).await;
+    let mut other = std::process::Command::new("sleep").arg("600").process_group(0).spawn().unwrap();
+    let pid = other.id();
+    let clean_up = KillAtDrop(pid);
+    let shard_run = world.root.join("run/shard-0123456789ab-1");
+    std::fs::create_dir_all(shard_run.join("7")).unwrap();
+    private_file(&shard_run.join("7.pid"), &format!("{pid} 1"));
+    let reaped = tokio::time::timeout(HANG_GUARD, world.privileged.reap()).await.expect("the reap ended").unwrap();
+    assert!(!reaped.contains(&pid), "{reaped:?}");
+    assert!(alive(pid), "the reap killed a process that is not its shard");
+    drop(clean_up);
+    other.wait().unwrap();
 }
 
 /// G6, the copy twin (C1): a router that stops during the copy before an operation keeps the data directory as it
@@ -768,7 +888,7 @@ fn g6_a_killed_router_leaves_no_job_at_the_next_start() {
     drop(first);
     wait_stopped_children(parent.path());
     let second = runtime();
-    let job = second.block_on(async {
+    let clean_up = second.block_on(async {
         let started = fifo(&gates.join("package-started"));
         let mut started = tokio::io::BufReader::new(pipe::Receiver::from_file(started).unwrap());
         let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
@@ -797,6 +917,7 @@ fn g6_a_killed_router_leaves_no_job_at_the_next_start() {
         let mut line = String::new();
         tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)).await.expect("the command started").unwrap();
         let job = line.trim().parse::<u32>().unwrap();
+        let clean_up = KillAtDrop(job);
         // The command can start before the router writes its pid file: the kill comes after the router's line of it.
         let written = async {
             let mut text = String::new();
@@ -811,17 +932,17 @@ fn g6_a_killed_router_leaves_no_job_at_the_next_start() {
         tokio::time::timeout(HANG_GUARD, written).await.expect("the router wrote the pid file of the job");
         router.kill().await.unwrap();
         tokio::time::timeout(HANG_GUARD, cli.wait()).await.expect("the CLI ended").unwrap();
-        job
+        clean_up
     });
     drop(second);
-    let _clean_up = KillAtDrop(job);
+    let job = clean_up.0;
     assert!(alive(job), "the kill of the router leaves the command");
     std::fs::remove_file(gates.join("hang-package")).unwrap();
     let capture = ferrobase_testlog::Capturing::start();
     let third = runtime();
     third.block_on(async {
         let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
-        crate::common::assert_killed(job);
+        assert!(gone(job, None), "the start waited for the end of the job that it killed");
         let messages: Vec<String> = capture.all().into_iter().map(|event| event.message).collect();
         let reaped = messages.iter().position(|text| text.contains("leftover job")).unwrap_or_else(|| panic!("no reap: {messages:?}"));
         let restored =
@@ -1078,8 +1199,8 @@ fn g9_a_cut_create_runs_again() {
         tokio::time::timeout(HANG_GUARD, world.ops.on_create(&row, OWNER)).await.expect("the create ended").unwrap();
         assert_eq!(world.store.org_by_slug("acme").await.unwrap().unwrap().status, OrgStatus::Provisioning);
     });
+    // No wait for the end of the killed shard: the reap of the next start waits for it (fix round 2, important 1).
     drop(first);
-    wait_stopped_children(parent.path());
     let second = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     second.block_on(async {
         // The stop killed the shard with the org open: the control socket of the core stays, and the give back of the
