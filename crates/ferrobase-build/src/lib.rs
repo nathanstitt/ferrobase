@@ -78,7 +78,9 @@ pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
-pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
+pub use schema_bundle::{
+    USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,
+};
 pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
     build_server_bundle_with_files, has_data_steps, server_entry,

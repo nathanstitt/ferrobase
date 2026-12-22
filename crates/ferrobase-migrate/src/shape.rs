@@ -51,7 +51,19 @@ impl Shape {
             objects: self.objects.iter().filter(|object| mine(&object.table)).cloned().collect(),
         }
     }
+
+    /// The table `users` alone, with no other object: the part of the app's migrations (the extra fields of `users.ts`).
+    #[must_use]
+    pub fn users_table(&self) -> Shape {
+        Shape {
+            tables: self.tables.get(USERS_TABLE).map(|table| (USERS_TABLE.to_string(), table.clone())).into_iter().collect(),
+            objects: Vec::new(),
+        }
+    }
 }
+
+/// The built-in table whose extra fields the app declares.
+pub(crate) const USERS_TABLE: &str = "users";
 
 /// The package that a table name belongs to (see `Shape::for_package`).
 fn owner_of(schema: &Schema, table: &str) -> PackageName {
