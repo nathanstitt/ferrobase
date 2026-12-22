@@ -10,12 +10,14 @@
 
 **Machine:** brokkr. Every cargo command runs through `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-audit-core -- <cmd>` with `CARGO_BUILD_JOBS=16`, in the foreground, at most 10 minutes each.
 
-## Owner questions (sent 2026-12-22, answers pending; Task 1 waits for them)
+## Owner answers (binding, 2026-12-22)
 
-1. **[Security] History of a deleted record** (merges fact-pass item 4). (a) `parent` option, all rows of the deleted record readable by each reader of the parent; the docs tell authors to name a parent only when the record rule implies the parent rule (mail `states`: rule is `memberOf(mailbox)`, so equal). (b) `parent` option, but the parent readers get only the `op = delete` row, with `changes` empty. (c) No parent: superuser only. Recommended: (a) for mail parity, with a load check that refuses a `parent` whose collection has a weaker read rule only when it can be proved (else docs). Cost of (a) if wrong: a package that names a wide parent leaks a deleted record's history.
-2. **The actor of a deleted user.** Recommended: keep the id only; clients show "Deleted user". Alternative: copy the name into each row (keeps a deleted user's name, against erasure).
-3. **[Security] Access by the current rule.** A new member reads the history from before the join; members read each other's read times. Recommended: accept (it is the feature).
-4. **[Security] A superuser reads all audit rows with no step-up** (fact-pass item 6). Recommended: accept; the admin API already lets a superuser token read any collection. Alternative: add `_session.mfa` to the superuser branch.
+1. (a) Readers of the parent read all rows of a deleted record. The spec records the risk of a record rule narrower than the parent's. A `parent` is refused when a cheap check proves the parent collection's read rule wider than the record's; else the docs warn (Task 4 rules how far the check goes).
+2. Audit rows keep only the actor id. A user delete becomes a 'deleted' state in a separate lane (user-deleted-state; not built here): the `users` row stays with its name. Clients resolve the actor through `users`; a missing row shows "Deleted user".
+3. Accept: access follows the current read rule.
+4. Accept: a superuser reads all rows with no step-up.
+
+Go: Tasks 1-5 and 7-9 now. Task 6 waits for the owner's word after #93 merges.
 
 ## Rulings of this plan (reversible; cost if wrong)
 

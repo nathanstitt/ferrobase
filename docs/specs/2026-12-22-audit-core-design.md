@@ -95,9 +95,9 @@ Indexes: `(collection, record, at)`, `(collection, parent, at)`, `(at)`.
 
 - `Origin` (`crates/ferrobase-data/src/session.rs:25`) gets `kind: ActorKind`. A write with a caller (sync, RPC, routes, channels, and hooks under them) is `user` with the caller's id (`Origin::caller`).
 - Jobs and cron: `job` (`crates/ferrobase-js/src/jobs.rs:714`, `cron.rs:262`). Everything else (system and package writes, after hooks `after.rs:215`, seeds `pool.rs:1390`): `system`.
-- The control socket: `cli`. Its ops (`ferrobase_auth::control::dispatch`, `crates/ferrobase-auth/src/control.rs:536`, with `Actor::Cli`) write through `Database::system_write`/`system_write_checked` (`database.rs:6953`), and `system_batch` makes `plain_origin(None)` (`database.rs:3117`). So `cli` needs an actor kind on `WriterCommand::System` and on each auth op that writes. Owner question 5 of the plan. An admin HTTP op of a superuser (`Actor::User`) writes through the same path and is `system`.
+- The control socket: `cli`. Its ops (`ferrobase_auth::control::dispatch`, `crates/ferrobase-auth/src/control.rs:536`, with `Actor::Cli`) write through `Database::system_write`/`system_write_checked` (`database.rs:6953`), and `system_batch` makes `plain_origin(None)` (`database.rs:3117`). So `cli` needs an actor kind on `WriterCommand::System` and on each auth op that writes (plan ruling 12). An admin HTTP op of a superuser (`Actor::User`) writes through the same path and is `system`.
 - An impersonated write records the target user, as all other users see it (1c spec: impersonation writes look like the target's). The real actor stays in `_impersonation_commits`, which has the same commit sequence number.
-- A deleted user: the row keeps the id. A client that finds no `users` row for the id shows "Deleted user", never "System" (`actor_kind` tells the two apart). No name is copied into the row, so a deleted user's name is not kept.
+- A deleted user: the row keeps only the id; clients resolve the actor through `users`. A user delete becomes a 'deleted' state in a separate part (owner, 2026-12-22): the `users` row stays with its name, so a client shows "Alice (deleted)". A client that finds no `users` row shows "Deleted user", never "System" (`actor_kind` tells the two apart).
 
 ### 4.4 Guards
 
@@ -123,7 +123,7 @@ The compile of a target rule: the private `RowRule::sql` (`rule_sql.rs`) takes a
 
 The read rule of a record runs on its stored row. A deleted record has none, so its rows fall back to the parent rule. With no parent, only a superuser reads them. For mail `states`, the parent is the mailbox: the members read who deleted a message.
 
-The parent branch gives all rows of the deleted record, with their values, to each reader of the parent. When the record's rule is narrower than the parent's (a private note in a shared project; fbtest `shared` with parent `group_id` into `user_groups`, which each non-guest reads), a deleted record's history becomes readable by users who never could read the record. Owner question 4 of the plan.
+The parent branch gives all rows of the deleted record, with their values, to each reader of the parent. When the record's rule is narrower than the parent's (a private note in a shared project; fbtest `shared` with parent `group_id` into `user_groups`, which each non-guest reads), a deleted record's history becomes readable by users who never could read the record. The owner accepted this risk (2026-12-22). A registration is refused when a cheap check proves the parent's read rule wider than the record's; otherwise a package author must name a parent only when the record rule implies the parent rule, and the docs say so.
 
 ### 5.3 Subscriptions and aggregates
 
