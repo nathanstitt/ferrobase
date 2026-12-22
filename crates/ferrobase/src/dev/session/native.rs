@@ -721,7 +721,9 @@ impl NativeWorker {
     }
 
     /// The tasks of the native engines for one batch, in the order of spec 6. The classes of 5d decide the work: Config
-    /// makes a new engine, Routes is a full build, a Web or Style path is a change; Public and Server are no work.
+    /// makes a new engine, Routes is a full build, a Web or Style path is a change only when `missing::pick` keeps it (a
+    /// module, a file of a used asset, a missing path; plan nb-g40) or it makes a style module stale (R6); Public and
+    /// Server are no work.
     async fn native_work(
         &mut self,
         classified: &[(FileChange, Classes)],

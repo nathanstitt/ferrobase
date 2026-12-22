@@ -1,7 +1,9 @@
 //! Which changes of a batch the session gives a dev engine (plan nb-g40, R1, R2, R4, R5). Metro's dev server builds
 //! only the files that its graph has; a file that no module uses is no work. The engines of ferrobase scan each changed
 //! path that they get as an entry, so the session gives an engine a path only when it is a module of the engine, or a
-//! path that a failed import of app code would have read.
+//! path that a failed import of app code would have read. The native session also passes a file of a used asset (R12,
+//! `also_module`), and gives a stale native style module's CSS entry in place of a dropped style input (R6). A dropped
+//! change that can change a resolution clears the engine's resolver cache before its next task (R10).
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

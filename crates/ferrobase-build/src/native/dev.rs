@@ -378,7 +378,9 @@ impl DevNative {
     }
 
     /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
-    /// query. The session merges the changes of a batch with these (as `DevWeb::module_files`).
+    /// query. The session merges the changes of a batch with these (as `DevWeb::module_files`). It gives the engine a
+    /// changed path only when the path is one of these, a file of [`DevNative::asset_files`], or in [`DevNative::missing`]
+    /// (plan nb-g40, R1, R11, R12).
     #[must_use]
     pub fn module_files(&self) -> BTreeSet<PathBuf> {
         self.core

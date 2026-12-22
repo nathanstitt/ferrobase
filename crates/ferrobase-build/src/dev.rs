@@ -526,7 +526,9 @@ impl DevWeb {
     }
 
     /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
-    /// query. The session merges the changes of a batch with these (a `Delete` of a directory is a `Delete` of each).
+    /// query. The session merges the changes of a batch with these (a `Delete` of a directory is a `Delete` of each). It
+    /// gives the engine a changed path only when the path is one of these or is in [`DevWeb::missing`] (plan nb-g40, R1):
+    /// the engine scans each path that it gets as an entry, so a file that no module uses would fail the build.
     #[must_use]
     pub fn module_files(&self) -> BTreeSet<PathBuf> {
         self.core
@@ -541,7 +543,10 @@ impl DevWeb {
             .collect()
     }
 
-    /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3).
+    /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3): the paths, and the roots
+    /// below which a new file can repair one. A pair leaves the record when its import resolves, when its importer is
+    /// read again or deleted, and at a full build. A library's own failed import is not in it: no change that the
+    /// session sees can repair it.
     #[must_use]
     pub fn missing(&self) -> crate::MissingSet {
         lock(&self.core.state.missing).set()
