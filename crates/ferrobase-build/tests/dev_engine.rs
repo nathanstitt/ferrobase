@@ -1265,3 +1265,24 @@ async fn a_dropped_create_of_a_shadowing_file_clears_the_resolver_cache() {
     assert!(code.contains("MARKER_FILE") || built, "the importer edit kept the cached directory: {code}");
     dev.close().await.unwrap();
 }
+
+/// Plan nb-g40, Task 5 (R10): after a dropped `Create` of `lib/widget.ts`, the first visit of a route that imports
+/// `lib/widget` (a lazy compile, no task) resolves it again, as production does: the chunk has the file.
+#[tokio::test]
+async fn a_dropped_create_then_a_lazy_route_takes_the_file() {
+    let app = App::new();
+    app.write("lib/widget/index.ts", "export const w = 'MARKER_DIR'\n");
+    notes_importing(&app, "w", "../../lib/widget");
+    let about = app.read("app/(info)/about.tsx");
+    app.write("app/(info)/about.tsx", format!("import {{ w }} from '../../lib/widget'\n{about}\nexport const usesWidget = () => w\n"));
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    let notes = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    assert!(notes.code.contains("MARKER_DIR"), "{}", notes.code);
+
+    app.write("lib/widget.ts", "export const w = 'MARKER_FILE'\n");
+    dev.note_dropped();
+    let about = visit(&dev, &app, "app/(info)/about.tsx", "c1").await;
+    assert!(about.code.contains("MARKER_FILE"), "the lazy compile kept the cached directory: {}", about.code);
+    dev.close().await.unwrap();
+}

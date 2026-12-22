@@ -930,6 +930,9 @@ impl Core {
         #[cfg(feature = "test-support")]
         self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _origin = LazyOrigin::start(&self.state.missing, id);
+        // A compile resolves the imports of the route: a change that the session dropped clears the cache first, as
+        // before a task (plan nb-g40, R10).
+        self.clear_resolver_cache_if_dropped().await;
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
             Ok(compiled) => compiled,
             Err(error) => {

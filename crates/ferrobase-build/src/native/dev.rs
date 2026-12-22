@@ -395,6 +395,22 @@ impl DevNative {
         self.core.note_dropped();
     }
 
+    /// The assets that the entry reaches after the last task (plan nb-g40, R12): a change of one of their files (a
+    /// scale file, which is no module) is work of the engine, which makes the asset module again.
+    #[must_use]
+    pub fn asset_files(&self) -> UsedAssets {
+        let record = lock(&self.core.assets);
+        UsedAssets { assets: record.used.values().cloned().collect(), platform: Some(self.core.platform) }
+    }
+
+    /// What [`stale_style_entries`] compares, for each CSS entry whose style module the engine keeps (plan nb-g40, R6):
+    /// a copy, so the caller can drop its lock of the engine before the scan.
+    #[must_use]
+    pub fn style_inputs(&self) -> StyleInputs {
+        let styles = lock(&self.core.styles);
+        StyleInputs(styles.iter().map(|(entry, styles)| (entry.clone(), styles.inputs_of_current())).collect())
+    }
+
     /// How many times the lowering step ran for a whole chunk (for a test).
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -1082,6 +1098,44 @@ impl Core {
         }
         seen
     }
+}
+
+/// The assets that the entry of a native dev engine reaches ([`DevNative::asset_files`]).
+#[derive(Debug, Clone, Default)]
+pub struct UsedAssets {
+    assets: Vec<NativeAsset>,
+    platform: Option<Platform>,
+}
+
+impl UsedAssets {
+    /// Whether a create, an edit or a delete of `path` can change the module of one of the assets: the rule of
+    /// `with_asset_modules`, by names only (no file is read or checked).
+    #[must_use]
+    pub fn holds(&self, path: &Path) -> bool {
+        self.platform.is_some_and(|platform| self.assets.iter().any(|asset| assets::is_file_of(asset, path, platform)))
+    }
+}
+
+/// A copy of what decides whether each kept native style module is still current ([`DevNative::style_inputs`]).
+#[derive(Debug, Clone, Default)]
+pub struct StyleInputs(Vec<(PathBuf, crate::uniwind::StyleCheck)>);
+
+impl StyleInputs {
+    /// Whether `path` is below a base of the class scan of a kept style module (plan nb-g40, R6): a file that the scan
+    /// can read. The session's own classes of a path know only the scan of the web stylesheet, which a session with no
+    /// web page has not made. Names only: no file is read.
+    #[must_use]
+    pub fn covers(&self, path: &Path) -> bool {
+        self.0.iter().any(|(_, check)| check.covers(path))
+    }
+}
+
+/// The CSS entries of `inputs` whose style module a build made now would not be the same (plan nb-g40, R6): a
+/// stylesheet that it read has other bytes, or a class scan of its sources gives other candidates. It reads files and
+/// scans the sources: call it off the async worker threads (`spawn_blocking`).
+#[must_use]
+pub fn stale_style_entries(inputs: &StyleInputs) -> Vec<PathBuf> {
+    inputs.0.iter().filter(|(_, check)| !check.is_current()).map(|(entry, _)| entry.clone()).collect()
 }
 
 /// The asset files of the engine, by asset module.

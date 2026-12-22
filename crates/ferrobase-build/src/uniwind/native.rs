@@ -61,9 +61,40 @@ impl NativeStyles {
     /// Whether a module made now would be this one (dev mode, Review 11 item 2): each stylesheet that it read has the
     /// same bytes on disk, and a scan of its sources gives the same candidates. Then Tailwind and uniwind need not run.
     pub(crate) fn still_current(&self) -> bool {
-        self.read.iter().all(|(path, bytes)| std::fs::read(path).is_ok_and(|now| now == *bytes))
-            && crate::tailwind::candidates_of(&self.sources) == self.candidates
+        is_current(&self.read, &self.candidates, &self.sources)
     }
+
+    /// A copy of what [`NativeStyles::still_current`] compares, for a check with no lock held (plan nb-g40, R6).
+    pub(crate) fn inputs_of_current(&self) -> StyleCheck {
+        StyleCheck { read: self.read.clone(), candidates: self.candidates.clone(), sources: self.sources.clone() }
+    }
+}
+
+/// What decides whether a native style module is still current: the stylesheets read with their bytes, the class
+/// candidates, and the scan sources.
+#[derive(Debug, Clone)]
+pub(crate) struct StyleCheck {
+    read: Vec<(PathBuf, Vec<u8>)>,
+    candidates: Vec<String>,
+    sources: Vec<tailwindcss_oxide::PublicSourceEntry>,
+}
+
+impl StyleCheck {
+    /// As [`NativeStyles::still_current`].
+    pub(crate) fn is_current(&self) -> bool {
+        is_current(&self.read, &self.candidates, &self.sources)
+    }
+
+    /// Whether `path` is below the base of a scan source that is not negated.
+    pub(crate) fn covers(&self, path: &Path) -> bool {
+        self.sources.iter().any(|source| !source.negated && path.starts_with(&source.base))
+    }
+}
+
+/// Each stylesheet of `read` has the same bytes on disk, and a scan of `sources` gives `candidates`.
+fn is_current(read: &[(PathBuf, Vec<u8>)], candidates: &[String], sources: &[tailwindcss_oxide::PublicSourceEntry]) -> bool {
+    read.iter().all(|(path, bytes)| std::fs::read(path).is_ok_and(|now| now == *bytes))
+        && crate::tailwind::candidates_of(sources) == candidates
 }
 
 impl Uniwind {

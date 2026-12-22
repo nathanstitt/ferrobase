@@ -89,8 +89,8 @@ pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::dev::{
-    BundleError, DevNative, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeTask, head_line, lower, lower_mapped, lower_patch,
-    style_module_runs_first,
+    BundleError, DevNative, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeTask, StyleInputs, UsedAssets, head_line, lower,
+    lower_mapped, lower_patch, stale_style_entries, style_module_runs_first,
 };
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, IosLinkSet, KnownBytecode, LinkCatalog, LinkUsage, LinkedSet,
