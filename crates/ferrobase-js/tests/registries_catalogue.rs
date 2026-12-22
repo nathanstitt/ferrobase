@@ -31,7 +31,7 @@ fn the_test_registries_make_a_catalogue() {
 
 /// C2.
 #[test]
-fn a_registry_name_has_dotted_lower_case_parts() {
+fn a_registry_name_has_dotted_parts_with_a_lower_case_first_letter() {
     let longest = format!("a{}", "b".repeat(63));
     for good in ["a", "mail.accepts", "dav.access", "a1.b2.c3", longest.as_str()] {
         assert!(registry_name_ok(good), "{good}");
