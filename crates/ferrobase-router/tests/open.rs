@@ -20,6 +20,7 @@ use ferrobase_data::Clock as _;
 use ferrobase_router::{
     admin::{Admin, AdminOp},
     builds::{BuildEvent, Builds},
+    child::{KILL_AFTER, Sig},
     forms::SpawnForm,
     helper::{self, HelperConfig, checks::HelloFields, wire::Request},
     lifecycle::{GetError, LifeEvent, Lifecycle, OrgRequest, RETRY_AFTER, RouteState},
@@ -54,9 +55,10 @@ const BINARY: [u8; 32] = [7; 32];
 /// The build id that the fake `ferrobase build` writes.
 const FAKE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// The fake `ferrobase`: `shard` writes the ready line that names the three socket paths of its arguments and lives;
-/// `build` writes a small build into `--out`.
+/// The fake `ferrobase`: `shard` writes the ready line that names the three socket paths of its arguments and lives
+/// (and ignores SIGTERM when the file `IGNORE_TERM` exists); `build` writes a small build into `--out`.
 const FAKE: &str = r#"if [ "$1" = shard ]; then
+    if [ -f IGNORE_TERM ]; then trap '' TERM; fi
     printf '{"event":"ready","configSocket":"%s","httpSocket":"%s","listenSocket":"%s"}\n' "$3" "$5" "$7"
     exec sleep 300
 fi
@@ -151,7 +153,9 @@ impl World {
         let root = parent.path().join("root");
         let app = parent.path().join("app");
         std::fs::create_dir(&app).unwrap();
-        let bin = fake_bin(parent.path(), "ferrobase", &FAKE.replace("FAKE_ID", FAKE_ID));
+        let ignore_term = parent.path().join("ignore-term");
+        let body = FAKE.replace("FAKE_ID", FAKE_ID).replace("IGNORE_TERM", &format!("'{}'", ignore_term.display()));
+        let bin = fake_bin(parent.path(), "ferrobase", &body);
         let clock = TestClock::at(1_000_000);
         let timer: Arc<dyn Timer> = Arc::new(clock.clone());
         let mut shards_toml = shards.to_string();
@@ -303,6 +307,26 @@ impl World {
     /// `get` of `slug`, with the hang guard.
     async fn get(&self, slug: &str) -> Result<OrgRequest, GetError> {
         tokio::time::timeout(HANG_GUARD, self.lifecycle.get(slug)).await.expect("the get ended")
+    }
+
+    /// Each new fake shard ignores SIGTERM.
+    fn shards_ignore_term(&self) {
+        std::fs::write(self._parent.path().join("ignore-term"), "").unwrap();
+    }
+
+    /// The signals (child id and signal) that the helper got since the last call, in order; the gives stay for
+    /// [`World::gives_of`].
+    fn signals(&mut self) -> Vec<(u64, Sig)> {
+        let requests = self.requests.as_mut().unwrap();
+        let mut signals = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            match request {
+                Request::Give { target: GiveTarget::Org(org), to } => self.gives.push((org, to)),
+                Request::Signal { child, sig } => signals.push((child, sig)),
+                _ => {}
+            }
+        }
+        signals
     }
 
     /// The gives of the org `slug` that the helper got since the last call for `slug`, in order.
@@ -957,8 +981,13 @@ async fn gives_when_the_shard_ends_before_the_give(end: bool) -> Vec<Owner> {
         world.clock.advance(ferrobase_router::supervise::BACK_OFF_FIRST);
     }
     gate.add_permits(2);
-    assert_eq!(joined(opening).await.unwrap().slug(), "a");
-    world.gives_of("a")
+    let opened = joined(opening).await;
+    // The gives first: a give to the slot of the ended shard is the defect, and the open then fails too.
+    let gives = world.gives_of("a");
+    let first = if end { Owner::Slot(1) } else { Owner::Slot(0) };
+    assert_eq!(gives.first(), Some(&first), "the first give of `a` (end: {end}): {gives:?}");
+    assert_eq!(opened.unwrap().slug(), "a");
+    gives
 }
 
 /// I2 (checklist 8): a shard that ends between the pick and the give gets no directory, and the directory never goes
@@ -1049,10 +1078,12 @@ async fn m1_a_plan_that_does_not_share_reuses_its_own_shard() {
 
 /// M1b: a full shard of its own that holds no org stops and leaves the table: two full answers in a row from new
 /// shards of a plan that does not share start the one retry shard each and no more, and the slot of the first full
-/// shard is free again after its end.
+/// shard is free again after its end. The fakes ignore SIGTERM (I-1): each full shard gets SIGTERM, then SIGKILL after
+/// `KILL_AFTER` on the test clock.
 #[tokio::test]
 async fn m1b_a_full_shard_of_its_own_stops() {
-    let world = World::start(Mode::Helper, "cap = 3\n", false).await;
+    let mut world = World::start(Mode::Helper, "cap = 3\n", true).await;
+    world.shards_ignore_term();
     world.ready("a", "solo", 1).await;
     for _ in 0..2 {
         world.template().refuse_next_open.push_back((503, "memory_full".into()));
@@ -1060,6 +1091,12 @@ async fn m1b_a_full_shard_of_its_own_stops() {
     let request = world.get("a").await.unwrap();
     assert_eq!(world.started(), 3, "the two full shards and the one that opened");
     assert_eq!(request.shard().generation, world.shard(2).await.handle.generation);
+    let mut full_children = Vec::new();
+    for i in 0..2 {
+        full_children.push((world.shard(i).await.handle.child.0, Sig::Term));
+    }
+    assert_eq!(world.signals(), full_children, "a SIGTERM to each full shard");
+    world.clock.advance(KILL_AFTER);
     for i in 0..2 {
         let full = world.shard(i).await;
         tokio::time::timeout(HANG_GUARD, full.handle.ended()).await.expect("the full shard stopped");

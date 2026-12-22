@@ -507,11 +507,32 @@ impl Shards {
                 live.child
             })
         };
-        if let Some(child) = child
-            && let Err(error) = self.inner.privileged.signal(child, crate::child::Sig::Term).await
-        {
+        let Some(child) = child else { return };
+        if let Err(error) = self.inner.privileged.signal(child, crate::child::Sig::Term).await {
             tracing::info!(shard = %handle.name, error = %error, "the SIGTERM of a stop did not go out: the shard ended");
+            return;
         }
+        // A shard that ignores SIGTERM must not keep its slot (fix round 2, I-1): as `stop_all` does, SIGKILL (with
+        // `cgroup.kill`) after `KILL_AFTER` on the timer, unless it ended first.
+        let (inner, handle) = (Arc::clone(&self.inner), handle.clone());
+        let wait = inner.timer.sleep(crate::child::KILL_AFTER);
+        ferrobase_spawn::spawn(async move {
+            tokio::select! {
+                _ = handle.ended() => return,
+                () = wait => {}
+            }
+            let live = lock(&inner.state)
+                .live
+                .get(&handle.name)
+                .is_some_and(|live| live.generation == handle.generation && live.child == Some(child));
+            if !live || handle.has_ended() {
+                return;
+            }
+            tracing::warn!(shard = %handle.name, "a stopped shard lives after the kill time; it gets SIGKILL");
+            if let Err(error) = inner.privileged.signal(child, crate::child::Sig::Kill).await {
+                tracing::info!(shard = %handle.name, error = %error, "the SIGKILL of a stop did not go out: the shard ended");
+            }
+        });
     }
 
     /// Stops each shard (ruling 19): SIGTERM through [`Privileged::signal`], then SIGKILL to each shard that lives after
