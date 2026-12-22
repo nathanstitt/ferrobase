@@ -643,6 +643,9 @@ async fn control_ops_list() {
         "secret.list",
         "app_password.list",
         "app_password.revoke",
+        "api_token.create",
+        "api_token.list",
+        "api_token.revoke",
     ];
     assert_eq!(OPS, expected);
     let auth = TestAuth::start(SettingsPatch::default()).await;

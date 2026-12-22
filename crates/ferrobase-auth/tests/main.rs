@@ -5,6 +5,7 @@
 mod log_lines;
 
 mod account;
+mod api_token_ops;
 mod api_tokens;
 mod app_password_revoke;
 mod app_passwords;

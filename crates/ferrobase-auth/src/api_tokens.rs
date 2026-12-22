@@ -32,6 +32,10 @@ pub const NAME_CHARS: usize = 100;
 /// The most days of a token's life in R30.
 pub const MAX_DAYS: u32 = 3650;
 
+/// The most days of the life of a token that the operator makes (`ferrobase auth api-token create`, remote-cli ruling
+/// 18): a session ends after 180 days at most, and the operator's token gives no longer access. There is no "never".
+pub const CLI_MAX_DAYS: u32 = 180;
+
 /// The time between two writes of `last_used_at` of one token: one hour (spec 22).
 const LAST_USED_MS: i64 = 60 * 60 * 1000;
 
@@ -86,6 +90,17 @@ pub struct NewApiToken {
     /// The life in days, 1 to 3650; `null` is "never".
     #[serde(default, deserialize_with = "present")]
     pub expires_in_days: Option<Option<u32>>,
+}
+
+/// A new token that the operator makes for a user (`ferrobase auth api-token create`, the op `api_token.create`).
+#[derive(Debug, Clone)]
+pub struct CliNewToken {
+    /// The name, 1 to 100 characters.
+    pub name: String,
+    /// The scopes: one or more of `read`, `write`, `admin`, each one time.
+    pub scopes: Vec<String>,
+    /// The life in days, 1 to [`CLI_MAX_DAYS`]. It is required: there is no "never".
+    pub expires_in_days: u32,
 }
 
 /// A field that is present: `Some` of its value, also of `null`.
@@ -237,9 +252,30 @@ fn checked_scopes(names: &[String]) -> AuthResult<Scopes> {
     Ok(scopes)
 }
 
-/// What the write of R30 found.
+/// `not_allowed` (403) for each actor but `cli` (remote-cli ruling 18): the operator ops of API tokens act on any user,
+/// so only an operator with access to the data directory or its socket may run them.
+pub(crate) fn cli_only(actor: &Actor) -> AuthResult<()> {
+    match actor {
+        Actor::Cli { .. } => Ok(()),
+        Actor::User { .. } | Actor::System | Actor::Package { .. } => {
+            Err(AuthError::new("not_allowed", 403, "only the operator (ferrobase auth) can do this"))
+        }
+    }
+}
+
+/// The name of a new token, trimmed and checked: 1 to [`NAME_CHARS`] characters and no control characters.
+fn checked_name(name: &str) -> AuthResult<String> {
+    let name = name.trim().to_string();
+    if name.is_empty() || name.chars().count() > NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(invalid_request(format!("the name has 1 to {NAME_CHARS} characters and no control characters")));
+    }
+    Ok(name)
+}
+
+/// What the write of a new token found.
 enum Created {
     Done,
+    NoUser,
     NotSuperuser,
     TooMany,
 }
@@ -256,10 +292,7 @@ impl Auth {
         if caller.kind != SessionKind::User {
             return Err(AuthError::new("not_allowed", 403, "only a signed-in session makes an API token"));
         }
-        let name = args.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > NAME_CHARS || name.chars().any(char::is_control) {
-            return Err(invalid_request(format!("the name has 1 to {NAME_CHARS} characters and no control characters")));
-        }
+        let name = checked_name(&args.name)?;
         let scopes = checked_scopes(&args.scopes)?;
         let now = self.timer.now_ms();
         let days = match args.expires_in_days {
@@ -271,6 +304,51 @@ impl Auth {
             Some(_) => return Err(invalid_request(format!("expiresInDays is 1 to {MAX_DAYS}, or null for never"))),
             None => None,
         };
+        // The event names the caller as the actor; only its id is written.
+        let actor = Actor::User {
+            id: caller.user.clone(),
+            session: caller.session.clone(),
+            superuser: false,
+            role: String::new(),
+            api_token: false,
+        };
+        self.create_row(&caller.user, &actor, Some(&caller.session), name, scopes, (now, expires_at))
+    }
+
+    /// The operator path of a new token (`ferrobase auth api-token create`, remote-cli ruling 18): a token of `user` that
+    /// the actor `cli` makes, with the event `api_token.created` of that actor and no session. The life is required and
+    /// is 1 to [`CLI_MAX_DAYS`] days. The checks of R30 hold: `admin` only for a superuser user, and the limit of live
+    /// tokens. The text is shown in the answer only.
+    ///
+    /// # Errors
+    ///
+    /// `not_allowed` (an actor that is not `cli`), `not_found` (no such user), `invalid_request`, `invalid_scope`,
+    /// `too_many_tokens`, `storage`.
+    pub fn api_token_create_by(&self, actor: &Actor, user: &UserId, args: CliNewToken) -> AuthResult<CreatedApiToken> {
+        cli_only(actor)?;
+        let name = checked_name(&args.name)?;
+        let scopes = checked_scopes(&args.scopes)?;
+        if !(1..=CLI_MAX_DAYS).contains(&args.expires_in_days) {
+            return Err(invalid_request(format!("expiresInDays is 1 to {CLI_MAX_DAYS}")));
+        }
+        let now = self.timer.now_ms();
+        let expires_at = Some(now.saturating_add(i64::from(args.expires_in_days) * DAY_MS));
+        self.create_row(user, actor, None, name, scopes, (now, expires_at))
+    }
+
+    /// The write of a new token of `user` (R30 and the operator path): the superuser check of `admin`, the limit of live
+    /// tokens, the row and the event `api_token.created` of `actor` (with `session` when the actor has one), in one
+    /// write. `times` is the time of the start and the end (`None` for "never").
+    fn create_row(
+        &self,
+        user: &UserId,
+        actor: &Actor,
+        session: Option<&str>,
+        name: String,
+        scopes: Scopes,
+        times: (i64, Option<i64>),
+    ) -> AuthResult<CreatedApiToken> {
+        let (now, expires_at) = times;
         let id = new_id()?;
         let secret = Zeroizing::new(random::bytes::<32>()?);
         let token = Zeroizing::new(format!("{}_{id}_{}", self.settings.api_token_prefix, BASE64URL_NOPAD.encode(secret.as_slice())));
@@ -278,20 +356,16 @@ impl Auth {
         let names = scopes.names();
         let stored = names.join(" ");
         let max = i64::from(self.settings.api_tokens_max_per_user);
-        let (user, session) = (caller.user.to_string(), caller.session.clone());
-        // The event names the caller as the actor; only its id is written.
-        let actor =
-            Actor::User { id: caller.user.clone(), session: session.clone(), superuser: false, role: String::new(), api_token: false };
+        let (user, session, actor) = (user.to_string(), session.map(str::to_string), actor.clone());
         let (row_id, row_name) = (id.clone(), name.clone());
         let (_, created) = self
             .db
             .system_write(Vec::new(), move |tx| -> Result<Created, WriteError> {
-                if scopes.admin {
-                    let superuser: Option<bool> =
-                        tx.query_row("SELECT superuser FROM users WHERE id = ?1", [&user], |row| row.get(0)).optional()?;
-                    if superuser != Some(true) {
-                        return Ok(Created::NotSuperuser);
-                    }
+                let superuser: Option<bool> =
+                    tx.query_row("SELECT superuser FROM users WHERE id = ?1", [&user], |row| row.get(0)).optional()?;
+                let Some(superuser) = superuser else { return Ok(Created::NoUser) };
+                if scopes.admin && !superuser {
+                    return Ok(Created::NotSuperuser);
                 }
                 let live: i64 = tx.query_row(
                     "SELECT count(*) FROM _api_tokens \
@@ -312,7 +386,7 @@ impl Auth {
                     at: now,
                     user: Some(&user),
                     actor: Some(&actor),
-                    session: Some(&session),
+                    session: session.as_deref(),
                     api_token: Some(&row_id),
                     source: &source,
                     detail: json!({"tokenId": row_id, "name": row_name, "scopes": stored, "expiresAt": expires_at}),
@@ -323,6 +397,7 @@ impl Auth {
             .map_err(storage)?;
         match created {
             Created::Done => Ok(CreatedApiToken { token: token.to_string(), id, name, scopes: names, expires_at }),
+            Created::NoUser => Err(AuthError::new("not_found", 404, "no such user")),
             Created::NotSuperuser => Err(invalid_scope("only a superuser makes a token with the scope admin")),
             Created::TooMany => Err(AuthError::new("too_many_tokens", 422, format!("a user has at most {max} live API tokens"))),
         }

@@ -1128,6 +1128,49 @@ pub fn app_password_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&s
     Ok(revoked)
 }
 
+/// `api_token.create` (`ferrobase auth api-token create`, remote-cli ruling 18): a new API token of a user that the
+/// operator makes, for the actor `cli` only. The answer holds the token text this one time.
+///
+/// # Errors
+///
+/// `not_allowed` (an actor that is not `cli`), `not_found`, `invalid_request`, `invalid_scope`, `too_many_tokens`,
+/// `storage`.
+pub fn api_token_create(
+    auth: &Auth,
+    actor: &Actor,
+    user: &str,
+    args: crate::api_tokens::CliNewToken,
+) -> AuthResult<crate::api_tokens::CreatedApiToken> {
+    let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    auth.api_token_create_by(actor, &id, args)
+}
+
+/// `api_token.list` (`ferrobase auth api-token list`): the live API tokens of a user, oldest first, with no secret. For
+/// the actor `cli` only.
+///
+/// # Errors
+///
+/// `not_allowed` (an actor that is not `cli`), `not_found`, `storage`.
+pub fn api_token_list(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<Vec<crate::api_tokens::ApiTokenView>> {
+    crate::api_tokens::cli_only(actor)?;
+    let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    auth.api_tokens(&id)
+}
+
+/// `api_token.revoke` (`ferrobase auth api-token revoke`): revokes the API token `id` of a user, or each one when `id`
+/// is `None`, each with the event `api_token.revoked` of the actor; their sockets close. For the actor `cli` only.
+/// Returns the count; 0 for an id that is unknown, of another user, or revoked already.
+///
+/// # Errors
+///
+/// `not_allowed` (an actor that is not `cli`), `not_found`, `storage`.
+pub fn api_token_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&str>) -> AuthResult<usize> {
+    crate::api_tokens::cli_only(actor)?;
+    let target = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    let which = id.map_or(crate::api_tokens::WhichToken::All, crate::api_tokens::WhichToken::One);
+    auth.api_token_revoke(&target, which, actor)
+}
+
 /// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
 /// each session and pending step ends, each open mail token goes, with the event `mfa.reset` of the actor and the notice
 /// mail `MfaReset` to the user. The CLI may do it to each user, a superuser too. Returns the count of the sessions that
