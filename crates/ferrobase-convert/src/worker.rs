@@ -613,6 +613,7 @@ mod test_ops {
             Op::TestAnswer { header, data } => raw_answer(&header, data.as_deref()),
             Op::TestRead { path } => read(&path),
             Op::TestCrash => std::process::abort(),
+            Op::TestKill { pid } => kill(pid),
             _ => Err(failed("not a test operation")),
         }
     }
@@ -787,6 +788,25 @@ mod test_ops {
     #[cfg(not(unix))]
     fn limits() -> Result<Vec<u8>, WorkerError> {
         Err(failed("no limits on this system"))
+    }
+
+    /// `kill(pid, 0)`: the kernel checks the signal and sends none. The answer is the errno, 0 when the call passed. With
+    /// the filter on Linux, another pid gives `EPERM` (ruling 22).
+    #[cfg(unix)]
+    fn kill(pid: Option<i32>) -> Result<Vec<u8>, WorkerError> {
+        use nix::sys::signal::kill;
+        use nix::unistd::{Pid, getpid};
+        let target = pid.map_or_else(getpid, Pid::from_raw);
+        let errno = match kill(target, None) {
+            Ok(()) => 0,
+            Err(errno) => errno as i32,
+        };
+        serde_json::to_vec(&serde_json::json!({ "errno": errno })).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn kill(_pid: Option<i32>) -> Result<Vec<u8>, WorkerError> {
+        Err(failed("no signals on this system"))
     }
 }
 

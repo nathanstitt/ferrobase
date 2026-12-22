@@ -13,7 +13,7 @@ use axum::response::Response;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::service::Auth;
 use ferrobase_config::{Layers, Registry};
-use ferrobase_convert::service::Convert;
+use ferrobase_convert::service::{BackgroundGate, Convert};
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
@@ -647,6 +647,9 @@ pub struct RustStart<'a> {
     /// The one convert service of the process or of the dev session: each package gets this handle, never a new service
     /// (`PackageContext::convert`).
     pub convert: Arc<Convert>,
+    /// The org gate of the backend (ruling 24 of plan mail-2): each package of this start gets a clone of it, so the
+    /// background calls of the org run one at a time. It is made one time for each backend, never here.
+    pub convert_background: BackgroundGate,
     /// The supervisor of an org of a shard (plan 9-1, rulings 19, 20 and 22); `None` for `serve` and `dev`. With a
     /// supervisor, each context sends its events to it, and each listener that an active package declares is a bound
     /// listener with a channel source and no socket ([`RustRunning::doors`]); `listeners` is then empty.
@@ -867,6 +870,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         channels,
         publisher,
         convert,
+        convert_background,
         supervised,
     } = start;
     let mut doors = BTreeMap::new();
@@ -967,7 +971,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             })
             .with_bound(bound)
             .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels))
-            .with_convert(PackageConvert::new(convert.clone()));
+            .with_convert(PackageConvert::new(convert.clone(), convert_background.clone()));
             let context = match &tls {
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
                 None => context,
@@ -1097,7 +1101,7 @@ mod tests {
     use ferrobase_packages::rust::{ListenerDecl, ListenerTls};
     use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
 
-    use ferrobase_convert::service::{Convert, ConvertSettings, WorkerCommand};
+    use ferrobase_convert::service::{BackgroundGate, Convert, ConvertSettings, WorkerCommand};
 
     use super::RustFunctions;
     use super::{
@@ -1276,6 +1280,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
@@ -1343,6 +1348,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
@@ -1394,6 +1400,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
@@ -1501,6 +1508,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await
@@ -1626,6 +1634,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;

@@ -302,6 +302,7 @@ impl Instance {
             mailer,
             push,
             convert,
+            convert_background,
             backup,
             control,
             tls,
@@ -457,8 +458,11 @@ impl Instance {
         #[cfg(feature = "test-support")]
         let routes = routes
             .merge(live::test_router(Arc::downgrade(&live)))
-            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert)))
+            .merge(crate::convert_settings::test_router(Arc::downgrade(&convert), convert_background))
             .merge(log_test_router());
+        // The Rust packages hold their own clones of the org gate; only the test routes keep this one.
+        #[cfg(not(feature = "test-support"))]
+        drop(convert_background);
         let routes = match harness_control {
             Some(control) => routes.merge(control),
             None => routes,

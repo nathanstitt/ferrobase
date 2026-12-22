@@ -136,6 +136,14 @@ pub enum Op {
         /// The path of the file.
         path: String,
     },
+    /// Test operation: `kill(pid, 0)`, which checks that a signal could be sent and sends none, and answer
+    /// `{"errno": n}` (0 when the call passed). The worker's own pid when `pid` is not given (ruling 56).
+    #[cfg(feature = "test-support")]
+    #[serde(rename = "test.kill")]
+    TestKill {
+        /// The process to signal; `None` is the worker itself.
+        pid: Option<i32>,
+    },
 }
 
 /// The header frame of a request.

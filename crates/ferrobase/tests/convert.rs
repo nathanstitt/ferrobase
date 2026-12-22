@@ -11,7 +11,7 @@ use crate::fonts;
 use ferrobase_convert::frame::{FrameError, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
 use ferrobase_convert::model_depth::MAX_MODEL_DEPTH;
 use ferrobase_convert::request::{ModelFormat, Op};
-use ferrobase_convert::service::{Cause, Convert, ConvertError, ConvertSettings, UNSUPPORTED_MESSAGE, WorkerCommand};
+use ferrobase_convert::service::{BackgroundGate, Cause, Convert, ConvertError, ConvertSettings, UNSUPPORTED_MESSAGE, WorkerCommand};
 use ferrobase_sync::test_support::HANG_GUARD;
 use std::ffi::OsString;
 use std::future::Future;
@@ -241,6 +241,91 @@ async fn a_hang_is_killed_at_the_wall_time() {
     // come within the short one).
     let env = service().run_test_op(Op::TestEnv).await;
     assert!(env.is_ok(), "result: {:?}", env.map(|_| ()));
+}
+
+/// The result of `call` when it ends at its first poll, `None` when it would wait. A background call never waits, so a
+/// `Busy` of it is there at the first poll: the test needs no time to see that it did not wait.
+fn at_once<T>(call: impl Future<Output = T>) -> Option<T> {
+    use futures_util::FutureExt as _;
+    call.now_or_never()
+}
+
+/// Waits until `count` workers of `convert` run.
+async fn running(convert: &Convert, count: usize) {
+    let mut running = convert.running_workers();
+    guarded(running.wait_for(|running| *running == count)).await.expect("the count of running workers is kept");
+}
+
+// CV4: a background call never waits. With one background place held by a `test.gate` worker, a second background call
+// (of another org) is `Busy` at its first poll; a foreground call still runs (the pools are apart). When the gate opens,
+// `background_freed` rises and a new background call passes.
+#[tokio::test]
+async fn a_background_call_never_waits() {
+    let convert = Convert::new(ConvertSettings { background_workers: 1, workers: 1, ..settings() }, worker());
+    let (gate_a, gate_b) = (BackgroundGate::new(), BackgroundGate::new());
+    let mut freed = convert.background_freed();
+    let held = convert.run_test_op_background(&gate_a, Op::TestGate, HANG_GUARD);
+    let checks = async {
+        running(&convert, 1).await;
+        let second = at_once(convert.run_test_op_background(&gate_b, Op::TestEnv, HANG_GUARD));
+        assert!(matches!(second, Some(Err(Cause::Busy))), "the second background call: {second:?}");
+        let text = at_once(convert.text_background(&gate_b, hello_docx(), "docx", HANG_GUARD));
+        assert!(matches!(text, Some(Err(ConvertError::Busy))), "a background text call: {text:?}");
+        // The pools are apart: the one foreground place is free while the background place is held.
+        let foreground = guarded(convert.text(hello_docx(), "docx")).await;
+        assert!(foreground.as_ref().is_ok_and(|text| text.text.contains("Hello")), "the foreground call: {foreground:?}");
+        assert!(!freed.has_changed().expect("the sender is a field of the service"), "no background place was freed yet");
+        convert.open_gate();
+    };
+    let (held, ()) = tokio::join!(held, checks);
+    assert_eq!(held.expect("the gate worker answers").bytes, b"gate");
+    guarded(freed.changed()).await.expect("the counter rises when the place is freed");
+    // The twin: with the place free, a new background call (of the other org) passes, and gives the text.
+    let text = guarded(convert.text_background(&gate_b, hello_docx(), "docx", HANG_GUARD)).await;
+    assert!(text.as_ref().is_ok_and(|text| text.text.contains("Hello")), "the background call: {text:?}");
+    assert_eq!(convert.live_children(), 0);
+}
+
+// CV5: one background call for each org. With two background places, a call of org A holds one; a second call of org
+// A is `Busy` at its first poll, and a call of org B runs.
+#[tokio::test]
+async fn one_background_call_for_each_org() {
+    let convert = Convert::new(ConvertSettings { background_workers: 2, ..settings() }, worker());
+    let (gate_a, gate_b) = (BackgroundGate::new(), BackgroundGate::new());
+    let held = convert.run_test_op_background(&gate_a, Op::TestGate, HANG_GUARD);
+    let checks = async {
+        running(&convert, 1).await;
+        let again = at_once(convert.run_test_op_background(&gate_a, Op::TestEnv, HANG_GUARD));
+        assert!(matches!(again, Some(Err(Cause::Busy))), "a second call of org A: {again:?}");
+        let other = guarded(convert.run_test_op_background(&gate_b, Op::TestEnv, HANG_GUARD)).await;
+        assert!(other.is_ok(), "the call of org B: {other:?}");
+        convert.open_gate();
+    };
+    let (held, ()) = tokio::join!(held, checks);
+    assert_eq!(held.expect("the gate worker answers").bytes, b"gate");
+    // The twin: the gate of org A is free again.
+    let again = guarded(convert.run_test_op_background(&gate_a, Op::TestEnv, HANG_GUARD)).await;
+    assert!(again.is_ok(), "org A after its call: {again:?}");
+}
+
+// CV6 (ruling 23): the wall time of a background call is `min(timeout, convert.timeoutMs)`, and the service kills the
+// worker at it. The service's own wall time is one hour, so only the timeout of the call can end the hang (the guard
+// fails the test when it does not).
+#[tokio::test]
+async fn the_background_timeout_kills_the_worker() {
+    let hour = Duration::from_secs(3600);
+    let convert = Convert::new(ConvertSettings { timeout: hour, ..settings() }, worker());
+    let gate = BackgroundGate::new();
+    let hang = guarded(convert.run_test_op_background(&gate, Op::TestHang, Duration::ZERO)).await;
+    assert!(matches!(hang, Err(Cause::Timeout)), "result: {hang:?}");
+    assert_eq!(ConvertError::from(hang.unwrap_err()).code(), "convert_failed");
+    // The service read the exit status of the killed worker before the call returned.
+    assert_eq!(convert.live_children(), 0);
+    // The twin: with a timeout of one hour, a worker that answers is not killed.
+    convert.open_gate();
+    let gated = guarded(convert.run_test_op_background(&gate, Op::TestGate, hour)).await;
+    assert_eq!(gated.expect("the gate worker answers").bytes, b"gate");
+    assert_eq!(convert.live_children(), 0);
 }
 
 // The private directory of the worker: mode 0700, the current directory too, and gone after the call.

@@ -1222,6 +1222,7 @@ async fn start_rust(
         channels: backend.rust_channels.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
+        convert_background: backend.convert_background.clone(),
         supervised: None,
     })
     .await?;

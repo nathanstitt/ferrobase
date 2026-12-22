@@ -582,6 +582,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "convert.cpuMs" => plain(json!(serve.convert.cpu_ms)),
         "convert.timeoutMs" => plain(millis(serve.convert.timeout)),
         "convert.requireLandlock" => plain(json!(serve.convert.require_landlock)),
+        "convert.backgroundWorkers" => plain(json!(serve.convert.background_workers)),
         "shard.maxOrgs" => plain(json!(crate::shard_settings::DEFAULT_MAX_ORGS)),
         "shard.maxKeptRuntimes" => plain(json!(crate::shard_settings::DEFAULT_MAX_KEPT_RUNTIMES)),
         "shard.memoryMb" => plain(json!(crate::shard_settings::DEFAULT_MEMORY_MB)),

@@ -3638,6 +3638,7 @@ The message of each failure is fixed: no text of the worker reaches the caller, 
 | Limit | Value | When it is passed |
 |---|---|---|
 | Workers at one time | `convert.workers` (2) | The call waits for a place for `convert.waitMs` (30 s), then `server_busy` |
+| Background workers at one time | `convert.backgroundWorkers` (1; 1 to 64), apart from `convert.workers`. One org runs one background call at a time | The call does not wait: `server_busy` at once. The caller tries again later |
 | Memory of a worker | `convert.memoryMb` (1,024 MiB of address space, `RLIMIT_AS`) | An allocation fails, the worker ends, `convert_failed`. Linux only |
 | CPU time of a worker | `convert.cpuMs` (60 s), rounded up to whole seconds (`RLIMIT_CPU`) | The kernel ends the worker, `convert_failed` |
 | Wall time of a worker | `convert.timeoutMs` (120 s) | The server kills the worker and reads its exit, `convert_failed` |
@@ -3664,7 +3665,13 @@ The worker sets its own limits in this order, before it reads a byte of the requ
 1. It closes each descriptor above 2 with `close_range`. When the kernel refuses `close_range` (`ENOSYS` before 5.9, or `EPERM`), it calls `close` for each descriptor that `/proc/self/fd` lists. So a descriptor that the parent of the server leaked does not reach the worker. This is the one `unsafe` item of `ferrobase-convert`. The owner approved it on 2026-12-19, and on 2026-12-20 confirmed that the approval covers the listing loop.
 2. The resource limits of the table above.
 3. A read limit with Landlock. The worker can read, write and make files only in its private folder (`TMPDIR`). It can also read the font folders. The font folders come from the system fontconfig only (`/etc/fonts` and `/usr/share/fontconfig`). No entry of a home or an XDG folder counts. The worker refuses a font folder that is `/`, that has fewer than two names (`/usr`), or that holds the temporary folder. The server writes a WARN line for each. Fonts in `~/.fonts` are not visible to the worker.
-4. A seccomp filter refuses the network with `EPERM`: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg` and `sendmmsg`. It also refuses the three io_uring calls, because an io_uring could open a socket around the filter. It refuses each call of the x32 ABI too. Each other call is allowed.
+4. A seccomp filter refuses these calls with `EPERM`. It refuses each call of the x32 ABI too. Each other call is allowed: the filter is a deny list, not an allow list.
+   - The network: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, `sendto`, `sendmsg` and `sendmmsg`, and the three io_uring calls, because an io_uring could open a socket around the filter.
+   - Signals to other processes: `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` when their first argument is not the pid of the worker. A signal to the worker itself passes, so `abort()` still works. `tkill`, `pidfd_open`, `pidfd_send_signal` and `pidfd_getfd` always.
+   - Access to other processes: `ptrace`, `process_vm_readv`, `process_vm_writev`, `process_madvise` and `kcmp`.
+   - Kernel calls that a conversion does not need: `bpf`, `perf_event_open`, `userfaultfd`, `keyctl`, `add_key`, `request_key`, `kexec_load`, `kexec_file_load`, `init_module`, `finit_module`, `delete_module`, `mount`, `umount2`, `pivot_root`, `chroot`, `setns`, `unshare`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `swapon`, `swapoff`, `reboot`, `acct`, `quotactl`, `syslog`, `settimeofday`, `clock_settime`, `clock_adjtime`, `adjtimex`, `personality`, `name_to_handle_at`, `open_by_handle_at`, `fanotify_init`, `vhangup`, and on x86-64 `iopl` and `ioperm`.
+
+   When a name of the list has no number on the architecture, the worker stops with exit code 3 and the conversion is `convert_failed`. The filter never runs with a hole.
 
 The server starts the worker with an empty environment: only `TMPDIR` is set. `TMPDIR` is a new private folder (mode 0700), and it is the current folder. The stderr of the worker goes to `/dev/null`. The server deletes the folder after the run.
 
@@ -4661,6 +4668,7 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Pushes of server code and of Rust packages | `push.sendsPerMinute` (600 by default) in a window of one minute | `rate_limited`, and nothing is sent |
 | Capture file of push | 10 MiB for `captured-push.jsonl`; one old file `captured-push.jsonl.1` | The file moves to `.1`; the older `.1` is lost |
 | Convert workers at one time | `convert.workers` (2, `--convert-workers`; 1 to 64); a wait of `convert.waitMs` (30 000, `--convert-wait-ms`; 0 to 600 000) | `server_busy` (see "Convert") |
+| Background convert workers at one time | `convert.backgroundWorkers` (1, `--convert-background-workers`; 1 to 64); no wait; one call of an org at a time | `server_busy` at once (see "Convert") |
 | Memory of a convert worker | `convert.memoryMb` (1 024, `--convert-memory-mb`; 64 to 65 536), Linux only | `convert_failed` |
 | CPU time of a convert worker | `convert.cpuMs` (60 000, `--convert-cpu-ms`; 1 000 to 3 600 000), in whole seconds | `convert_failed` |
 | Wall time of a convert worker | `convert.timeoutMs` (120 000, `--convert-timeout-ms`; 1 000 to 3 600 000) | The server kills the worker: `convert_failed` |
@@ -4683,7 +4691,7 @@ Flags of `serve`:
 
 - `--channels-max-subscriptions <n>`, `--channels-max-message-bytes <bytes>`, `--channels-publish-per-second <n>` and `--channels-queue-messages <n>`: the channel limits above. Each is also a deployment key (`channels.maxSubscriptions`, `channels.maxMessageBytes`, `channels.publishPerSecond`, `channels.queueMessages`) of the env, the flag or the file. The server tells the first two in `ready.limits.maxChannels` and `ready.limits.maxChannelBytes`. A channel can set its own `maxBytes` (up to 65,536) and `publishPerSecond` (up to 50).
 - `--rpc-max-in-flight <n>` (16 by default, 1 to 1,000): the calls of one connection that have no answer. The server tells the value in `ready.limits.maxCallsInFlight`, and the call limit in `ready.limits.callLimitMs`. The calls share the places, the wait and the call limit of the routes: `--route-calls`, `--route-wait-ms` and `--call-limit-ms` (see "Limits and their flags"). A call that gets no place in the wait is `server_busy`; a call that passes the call limit is `timeout`, with the `seq` of the writes that already committed.
-- `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>` and `--convert-timeout-ms <ms>`: the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
+- `--convert-workers <n>`, `--convert-wait-ms <ms>`, `--convert-memory-mb <mb>`, `--convert-cpu-ms <ms>`, `--convert-timeout-ms <ms>` and `--convert-background-workers <n>` (1 by default, 1 to 64): the convert limits above. Each is also the key `convert.<name>` of the configuration (a deployment value), and the flag wins.
 - `--convert-require-landlock <true|false>` (`convert.requireLandlock`, true by default): on Linux, refuse to convert on a kernel with no Landlock, the read limit of a worker. With false, a worker there runs with no read limit, and the server writes a WARN line. It has no effect on macOS (see "Convert").
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
@@ -5041,7 +5049,7 @@ A refusal of a `chsub` or a `chpub` is an `error` frame with the id of the subsc
 Each dependency comes from crates.io, except omnidoc.
 
 - **omnidoc** (`https://github.com/nathanstitt/omnidoc`): the document converter of the convert service. The root `Cargo.toml` names four of its crates (`omnidoc`, `omnidoc-docx`, `omnidoc-xlsx`, `omnidoc-zip`) from the git source at one commit, `rev = "95d2972411061d3ce15209ec3fba8be15a0b155b"`. That commit holds the fuzz targets of omnidoc (item O4: 25 targets, one for each parser that the worker runs on hostile files; no open crash after the acceptance run). Only `ferrobase-convert` and the tests of `ferrobase` name these crates. A build needs GitHub or a cargo cache that holds the commit. To move the pin, change the `rev` of the four entries together, to a commit of omnidoc `main`.
-- **`seccompiler`** (`=0.5.0`, Linux only): the network filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
+- **`seccompiler`** (`=0.5.0`, Linux only): the system-call filter of the convert worker, from the Firecracker project. It is pinned, because the worker adds instructions to the program that this version builds (the refusal of the x32 ABI).
 - **`landlock`** (`=0.4.8`, Linux only): the read limit of the convert worker, from the Landlock project.
 - **`fontconfig-parser`** (`=0.5.9`, Linux only): the font folders of the read limit, from the system fontconfig files. It is in the lock through omnidoc.
 
