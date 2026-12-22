@@ -761,7 +761,7 @@ fn assert_aborts(name: &str, case: impl std::future::Future<Output = ()>) {
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .args([crate::support::test_path(module_path!(), name).as_str(), "--exact", "--nocapture", "--test-threads=1"])
         .env(ABORT_CASE, "1")
         .output()
         .unwrap();

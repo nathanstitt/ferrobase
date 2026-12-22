@@ -6,7 +6,7 @@ use ferrobase_data::{
     CollectionName, Database, Expr, ExprError, Op, Options, PackageName, QueryError, Row, RowId, Schema, User, Value, test_id,
 };
 
-mod support;
+use crate::support;
 
 /// `people`: every row is readable. `salary` is readable by the row's owner; `grade` by an admin (a rule
 /// that names no row field); `bonus` by a user who is not the row's owner (a rule that reads a field with no read rule: a field

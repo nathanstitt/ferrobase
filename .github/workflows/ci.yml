@@ -1,60 +1,54 @@
 name: ci
-# A push to main, or a pull request: a branch with an open pull request runs once for each commit, not twice.
+# A push to main, or a pull request: a branch with an open pull request runs once for each commit, not twice. These runs
+# are on Linux (x86 and arm) only. The run of the daily schedule (on main) and a run that is started by hand
+# (workflow_dispatch, on any branch) also run every job on macOS (owner, 2026-12-21: macOS runners wait up to an hour).
 on:
     push:
         branches: [main]
     pull_request:
+    schedule:
+        - cron: '17 5 * * *'
+    workflow_dispatch:
 # A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end.
 concurrency:
     group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# Independent parts run at the same time: the Rust tests in five parts, the release build, the build numbers, and the
-# numbers of `ferrobase dev` in two parts. The
-# client and browser tests take the release binary of their platform from the `release` job (an artifact), so that it
-# is built once for each platform.
+# Caches: only a run on main (a push or the schedule) saves a cache; every other run only restores, so that the caches
+# stay below the 10 GB of the repository (a larger total evicts caches, and then each job starts cold). The Rust caches
+# are one for each platform and profile: `debug` (saved by rust-build, read by rust-lint) and `release` (saved by
+# build-numbers, read by release and dev-numbers).
 #
-# The jobs that build the ferrobase binary (the Rust tests of the parts `server-1`, `server-2` and `rest`, `release` and
-# `build-numbers`, the part `session` of `dev-numbers`) and the tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
-# binary embeds (tools/build-hermesc.sh), with the stamp that
-# crates/ferrobase/build.rs watches, and the Hermes VM that the tests of the native dev bundle run (the binary does not
-# embed it). The compiler and the VM are cached for each platform. The key holds the hash of the
-# script, which pins the Hermes tag and commit: a new Hermes version or a changed script makes a new cache. The
-# cache step is after rust-cache: rust-cache restores target/ first, and at the end of the job it deletes the files
-# of target/hermesc/ only after this cache saved them (post steps run in the reverse order). With a cached compiler
-# the script only checks that it writes bytecode version 99.
+# No debug info in CI (owner, 2026-12-21): the test binaries link faster, and the target, the test archive and the cache
+# are smaller (with no debug info cargo also strips the debug info of the standard library). A backtrace in CI has the
+# function names; for file and line, run the test locally. On Linux, mold links (each job that runs cargo installs it).
+env:
+    CARGO_PROFILE_DEV_DEBUG: '0'
+    CARGO_PROFILE_TEST_DEBUG: '0'
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+# The Hermes compiler that the ferrobase binary embeds, and the Hermes VM that the tests of the native dev bundle run,
+# are built in the job hermesc, once for each platform, and only when tools/build-hermesc.sh (which pins the Hermes tag
+# and commit) changes: the cache key holds the hash of the script. The other jobs take them from its artifact
+# (.github/actions/hermesc).
 #
-# On macOS each of these jobs also fails when the linker warns "__eh_frame section too large": the unwind setting of
-# .cargo/config.toml no longer applies (rustc shows the warning through its lint linker_messages).
+# The Rust tests are built once for each platform (rust-build, `cargo nextest archive`); the five parts of the job rust
+# run the archive with cargo-nextest, the tests of all binaries of the part at the same time. rust-lint has the format
+# and lint checks, clippy and the doc tests (nextest does not run doc tests). The client and browser tests take the
+# release binary of their platform from the `release` job (an artifact).
+#
+# On macOS each job that links the ferrobase binary also fails when the linker warns "__eh_frame section too large": the
+# unwind setting of .cargo/config.toml no longer applies (rustc shows the warning through its lint linker_messages).
 jobs:
-    rust:
+    hermesc:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-                # The tests of ferrobase-sync (its property tests run for minutes), the tests of ferrobase-build (its
-                # web and native bundle tests run for minutes), the tests of the ferrobase crate in two parts
-                # (tools/test-server-part.sh), and the tests of every other crate. Each part must also end in the time
-                # limit when its cache is empty: a cancelled job saves no cache, so the next run also starts empty.
-                part: [sync, build, server-1, server-2, rest]
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         runs-on: ${{ matrix.os }}
-        timeout-minutes: 60
-        env:
-            # File and line in a backtrace, no variable info: the test binaries link about a third faster, and the
-            # cache is about half the size.
-            CARGO_PROFILE_DEV_DEBUG: line-tables-only
-            CARGO_PROFILE_TEST_DEBUG: line-tables-only
-            # A build with no embedded compiler fails in build.rs (the part `sync` builds no compiler).
-            FERROBASE_REQUIRE_HERMESC: ${{ matrix.part != 'sync' && '1' || '' }}
+        timeout-minutes: 30
         steps:
             - uses: actions/checkout@v4
-            - name: Install the pinned Rust toolchain
-              run: rustup show
-            - uses: Swatinem/rust-cache@v2
-              with:
-                  key: ${{ matrix.part }}
-            # The ferrobase binary (part `rest`) embeds the compiler; the native tests of ferrobase-build run it.
-            - uses: actions/cache@v4
-              if: matrix.part != 'sync'
+            - uses: actions/cache/restore@v4.3.0
               id: hermesc-cache
               with:
                   path: |
@@ -62,8 +56,8 @@ jobs:
                       target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
+            # With a cached compiler the script only checks it and writes the stamp.
             - name: Build the Hermes compiler
-              if: matrix.part != 'sync'
               env:
                   CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
               run: |
@@ -75,18 +69,106 @@ jobs:
                       fi
                   fi
                   tools/build-hermesc.sh
+            - uses: actions/cache/save@v4.3.0
+              if: steps.hermesc-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+              with:
+                  path: |
+                      target/hermesc/hermesc
+                      target/hermesc/hermes
+                      target/hermesc/hermesc.stamp
+                  key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: hermesc-${{ runner.os }}-${{ runner.arch }}
+                  path: |
+                      target/hermesc/hermesc
+                      target/hermesc/hermes
+                      target/hermesc/hermesc.stamp
+                  retention-days: 1
+                  if-no-files-found: error
+    # Every test binary of the workspace, in one archive for the parts of the job rust. The archive holds the binaries
+    # of the crates too (CARGO_BIN_EXE_*); the parts extract it to target/ of the checkout, the path where it was built,
+    # so that the paths that the tests take at compile time (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*, target/hermesc) hold.
+    rust-build:
+        needs: hermesc
+        strategy:
+            fail-fast: false
+            matrix:
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        env:
+            # A build with no embedded compiler fails in build.rs.
+            FERROBASE_REQUIRE_HERMESC: '1'
+        steps:
+            - uses: actions/checkout@v4
+            - uses: ./.github/actions/free-disk
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            - uses: taiki-e/install-action@v2.91.6
+              with:
+                  tool: ${{ runner.os == 'Linux' && 'cargo-nextest@0.9.154,mold@3.0.0' || 'cargo-nextest@0.9.154' }}
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: debug
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - uses: ./.github/actions/hermesc
+            # The output of the build also goes to a log, for the __eh_frame check.
+            - name: Build the test binaries
+              run: |
+                  set -o pipefail
+                  cargo nextest archive --workspace --archive-file nextest-archive.tar.zst 2>&1 | tee cargo-build.log
+                  ls -l nextest-archive.tar.zst
+                  du -sh target
+                  df -h .
+            - name: No __eh_frame warning of the macOS linker
+              if: runner.os == 'macOS'
+              run: |
+                  if grep -n '__eh_frame' cargo-build.log; then
+                      echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
+                      exit 1
+                  fi
+            # The archive is compressed (zstd): no second compression.
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: nextest-archive-${{ matrix.os }}
+                  path: nextest-archive.tar.zst
+                  retention-days: 1
+                  compression-level: 0
+                  if-no-files-found: error
+    # The format and lint checks, clippy, and the doc tests. It reads the cache of rust-build (the dependencies of the
+    # test build) and saves none.
+    rust-lint:
+        needs: hermesc
+        strategy:
+            fail-fast: false
+            matrix:
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        env:
+            FERROBASE_REQUIRE_HERMESC: '1'
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            - uses: taiki-e/install-action@v2.91.6
+              if: runner.os == 'Linux'
+              with:
+                  tool: mold@3.0.0
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: debug
+                  save-if: false
+            - uses: ./.github/actions/hermesc
             - run: cargo fmt --all --check
-              if: matrix.part == 'rest'
             # crates/ferrobase-js/Cargo.toml and crates/ferrobase-convert/Cargo.toml copy [workspace.lints] (each changes
             # `unsafe_code` only); a lint that one table gets and another does not fails here.
             - run: tools/check-lint-table.sh
-              if: matrix.part == 'rest'
             # Production code makes each temporary directory with private_tempdir (mode 0700), never with the umask.
             - run: tools/check-private-tempdir.sh
-              if: matrix.part == 'rest'
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
-              if: matrix.part == 'rest'
               env:
                   CARGO_BUILD_WARNINGS: deny
             # The feature set that ships: no `--all-targets`, so no dev-dependency turns on `test-support` (in the step
@@ -94,9 +176,63 @@ jobs:
             # ferrobase-js, ferrobase-log, ferrobase-mail, ferrobase-react-compiler, ferrobase-s3 and ferrobase-sync
             # unify it into every lint of their libs).
             - run: cargo clippy --workspace --lib --bins -- -D warnings
-              if: matrix.part == 'rest'
               env:
                   CARGO_BUILD_WARNINGS: deny
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 26
+            - run: pnpm install --frozen-lockfile
+              working-directory: client
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            # The output of the doc tests also goes to a log, for the __eh_frame check.
+            - name: Doc tests
+              run: |
+                  set -o pipefail
+                  cargo test --workspace --doc 2>&1 | tee cargo-doc.log
+            # The patched watcher copy of third-party/ is no member of the workspace (`--workspace` leaves it out); the
+            # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
+            - run: cargo test -p rolldown_fs_watcher --lib
+            # The copy of rolldown-notify has dev-dependencies, so `-p` cannot test it from the workspace: its own
+            # manifest and lock file. Its FSEvents patch is macOS code (third-party/rolldown-notify/PATCHED.md).
+            - run: cargo test --manifest-path third-party/rolldown-notify/Cargo.toml --locked --lib
+              if: runner.os == 'macOS'
+            - name: No __eh_frame warning of the macOS linker
+              if: runner.os == 'macOS'
+              run: |
+                  if grep -n '__eh_frame' cargo-doc.log; then
+                      echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
+                      exit 1
+                  fi
+    rust:
+        needs: rust-build
+        strategy:
+            fail-fast: false
+            matrix:
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+                # The tests of ferrobase-sync, the tests of ferrobase-build, the tests of the ferrobase crate in two parts
+                # (nextest partitions, by test), and the tests of every other crate of the workspace.
+                part: [sync, build, server-1, server-2, rest]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@v4
+            - uses: ./.github/actions/free-disk
+            # nextest asks rustc for the host; the binaries are in the archive.
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            - uses: taiki-e/install-action@v2.91.6
+              with:
+                  tool: cargo-nextest@0.9.154
+            # The tests of ferrobase-build and of the ferrobase crate run the compiler and the VM from target/hermesc.
+            - uses: ./.github/actions/hermesc
+              if: matrix.part != 'sync'
+            - uses: actions/download-artifact@v4
+              with:
+                  name: nextest-archive-${{ matrix.os }}
             - uses: pnpm/action-setup@v4
               if: matrix.part != 'sync'
               with:
@@ -106,12 +242,11 @@ jobs:
               if: matrix.part != 'sync'
               with:
                   node-version: 26
-            # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
-            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e
-            # fixture (One with the launcher patch) is read by the native tests of ferrobase-build (part `build`:
-            # crates/ferrobase-build/tests/native.rs) and by the native dev tests and the tests of `ota patch`, `ota
-            # embed` and `fingerprint` of the ferrobase crate (part `rest`); CI builds no native binary and runs no
-            # device (e2e-native/run-dev.sh is a local command).
+            # The build tests (part `build`) and the build tests of the ferrobase crate read the client with its
+            # @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e fixture (One
+            # with the launcher patch) is read by the native tests of ferrobase-build (crates/ferrobase-build/tests/native.rs)
+            # and by the native dev tests and the tests of `ota patch`, `ota embed` and `fingerprint` of the ferrobase
+            # crate; CI builds no native binary and runs no device (e2e-native/run-dev.sh is a local command).
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: client
@@ -124,7 +259,7 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
-            # Parts `server-1` and `server-2` on the three targets run the native dev tests of part 5e with the feature `test-support` (the
+            # The parts `server-1` and `server-2` run the native dev tests of part 5e with the feature `test-support` (the
             # dev-dependency of the crate on itself turns it on): `dev_lan`, `dev_tls`, `dev_symbolicate`,
             # `dev_native_socket`, `dev_native`, `dev_command` and the unit tests of `dev::`. No test changes the trust
             # settings of the runner: the host install of `ferrobase dev trust` is on the checklist of
@@ -149,44 +284,34 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part == 'rest' || startsWith(matrix.part, 'server-')
               working-directory: crates/ferrobase-js/tests/fixtures/boards
-            # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
-            # part fails, so no part can pass with no tests.
-            - name: cargo test
+            # The test `no_aws_lc` of ferrobase-client-tls runs `cargo tree --offline`, which reads the registry of the
+            # dependencies; this job builds nothing, so it fetches them.
+            - run: cargo fetch --locked
+              if: matrix.part == 'rest'
+            # One step for all parts: an unknown part fails, and a part with no tests fails (nextest), so no part can pass
+            # with no tests. The archive goes to target/ of the checkout (see rust-build); cargo makes target/tmp
+            # (CARGO_TARGET_TMPDIR) at build time, so it is made here.
+            - name: cargo nextest
               env:
                   PART: ${{ matrix.part }}
               run: |
-                  set -o pipefail
-                  run_part() {
-                      case "$PART" in
-                          sync) cargo test -p ferrobase-sync ;;
-                          build) cargo test -p ferrobase-build ;;
-                          server-1) tools/test-server-part.sh 1 ;;
-                          server-2) tools/test-server-part.sh 2 ;;
-                          rest) cargo test --workspace --exclude ferrobase-sync --exclude ferrobase-build --exclude ferrobase ;;
-                          *) echo "error: no packages for the part $PART" >&2; return 1 ;;
-                      esac
-                  }
-                  run_part 2>&1 | tee cargo-test.log
-            # The patched watcher copy of third-party/ is no member of the workspace (`--workspace` leaves it out); the
-            # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
-            - run: cargo test -p rolldown_fs_watcher --lib
-              if: matrix.part == 'rest'
-            # The copy of rolldown-notify has dev-dependencies, so `-p` cannot test it from the workspace: its own
-            # manifest and lock file. Its FSEvents patch is macOS code (third-party/rolldown-notify/PATCHED.md).
-            - run: cargo test --manifest-path third-party/rolldown-notify/Cargo.toml --locked --lib
-              if: matrix.part == 'rest' && runner.os == 'macOS'
-            - name: No __eh_frame warning of the macOS linker
-              if: runner.os == 'macOS'
-              run: |
-                  if grep -n '__eh_frame' cargo-test.log; then
-                      echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
-                      exit 1
-                  fi
+                  case "$PART" in
+                      sync) set -- -E 'package(=ferrobase-sync)' ;;
+                      build) set -- -E 'package(=ferrobase-build)' ;;
+                      server-1) set -- -E 'package(=ferrobase)' --partition count:1/2 ;;
+                      server-2) set -- -E 'package(=ferrobase)' --partition count:2/2 ;;
+                      rest) set -- -E 'not (package(=ferrobase-sync) | package(=ferrobase-build) | package(=ferrobase))' ;;
+                      *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
+                  esac
+                  mkdir -p target/tmp
+                  cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . \
+                      --extract-overwrite --no-fail-fast --no-tests fail "$@"
     release:
+        needs: hermesc
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         env:
@@ -195,31 +320,16 @@ jobs:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
               run: rustup show
+            - uses: taiki-e/install-action@v2.91.6
+              if: runner.os == 'Linux'
+              with:
+                  tool: mold@3.0.0
             # One cache for the release dependencies, saved by build-numbers (its test build needs a few more).
             - uses: Swatinem/rust-cache@v2
               with:
                   shared-key: release
                   save-if: false
-            - uses: actions/cache@v4
-              id: hermesc-cache
-              with:
-                  path: |
-                      target/hermesc/hermesc
-                      target/hermesc/hermes
-                      target/hermesc/hermesc.stamp
-                  key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
-            - name: Build the Hermes compiler
-              env:
-                  CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
-              run: |
-                  if [ "$CACHE_HIT" != "true" ]; then
-                      if [ "$RUNNER_OS" = "Linux" ]; then
-                          sudo apt-get update && sudo apt-get install -y cmake ninja-build
-                      else
-                          brew install ninja
-                      fi
-                  fi
-                  tools/build-hermesc.sh
+            - uses: ./.github/actions/hermesc
             # The output of the build also goes to a log, for the __eh_frame check. The second build is the binary of the
             # client's auth tests, with the test clock (1c plan Task 16, fact B24); the first build has no test code.
             - run: |
@@ -262,10 +372,11 @@ jobs:
                   retention-days: 1
                   if-no-files-found: error
     build-numbers:
+        needs: hermesc
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         env:
@@ -274,29 +385,15 @@ jobs:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
               run: rustup show
+            - uses: taiki-e/install-action@v2.91.6
+              if: runner.os == 'Linux'
+              with:
+                  tool: mold@3.0.0
             - uses: Swatinem/rust-cache@v2
               with:
                   shared-key: release
-            - uses: actions/cache@v4
-              id: hermesc-cache
-              with:
-                  path: |
-                      target/hermesc/hermesc
-                      target/hermesc/hermes
-                      target/hermesc/hermesc.stamp
-                  key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
-            - name: Build the Hermes compiler
-              env:
-                  CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
-              run: |
-                  if [ "$CACHE_HIT" != "true" ]; then
-                      if [ "$RUNNER_OS" = "Linux" ]; then
-                          sudo apt-get update && sudo apt-get install -y cmake ninja-build
-                      else
-                          brew install ninja
-                      fi
-                  fi
-                  tools/build-hermesc.sh
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - uses: ./.github/actions/hermesc
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -316,7 +413,7 @@ jobs:
             - name: web-build-numbers
               run: |
                   set -o pipefail
-                  cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture | tee numbers.txt
+                  cargo test --release -p ferrobase --test numbers -- --ignored --nocapture build_numbers:: | tee numbers.txt
                   grep '^buildId: ' numbers.txt | cut -d' ' -f2 > build-id.txt
                   grep '^reactCompilerFiles: ' numbers.txt >> build-id.txt
                   # -eq: the wc of macOS writes spaces before the number.
@@ -333,7 +430,7 @@ jobs:
             - name: native-build-numbers
               run: |
                   set -o pipefail
-                  cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture | tee native-numbers.txt
+                  cargo test --release -p ferrobase --test numbers -- --ignored --nocapture native_numbers:: | tee native-numbers.txt
                   grep -E '^(nativeBundleId|bundleHbcSha256|nativeReactCompilerFiles) ' native-numbers.txt > native-ids.txt
                   test "$(grep -c '^nativeBundleId ' native-ids.txt)" = 2
                   test "$(grep -c '^nativeReactCompilerFiles ' native-ids.txt)" = 2
@@ -349,7 +446,7 @@ jobs:
             - name: fixture-numbers
               run: |
                   set -o pipefail
-                  cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture | tee fixture-numbers.txt
+                  cargo test --release -p ferrobase --test numbers -- --ignored --nocapture fixture_numbers:: | tee fixture-numbers.txt
                   grep -E '^(fixtureFingerprint|fixtureInput|fixtureBundleId|fixtureHbcSha256|fixtureFilesSha256|fixtureUpdateId) ' fixture-numbers.txt > fixture-ids.txt
                   for key in fixtureFingerprint fixtureBundleId fixtureHbcSha256 fixtureFilesSha256 fixtureUpdateId; do
                       test "$(grep -c "^$key " fixture-ids.txt)" = 2
@@ -361,52 +458,36 @@ jobs:
     # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size and the
     # time of a patch, and the resident size after many changes. They print; they fail on an error, never on a number.
     # They are not in the job build-numbers: on macOS with no cache (a release build of about 40 minutes) that job ran
-    # past its time limit, and a cancelled job saves no cache, so each later run also started with no cache. Each part
-    # must end in the time limit when the cache is empty. The part `build` is the tests of ferrobase-build (their
-    # dev-dependencies change the features of oxc, so most of its build is its own); the part `session` is the tests of
-    # the ferrobase crate, with the Hermes compiler that the binary embeds.
+    # past its time limit. The part `build` is the tests of ferrobase-build (their dev-dependencies change the features
+    # of oxc, so most of its build is its own); the part `session` is the tests of the ferrobase crate, with the Hermes
+    # compiler that the binary embeds.
     dev-numbers:
+        needs: hermesc
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
                 part: [build, session]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         env:
-            # Only the part `session` builds the compiler.
+            # Only the part `session` embeds the compiler.
             FERROBASE_REQUIRE_HERMESC: ${{ matrix.part == 'session' && '1' || '' }}
         steps:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
               run: rustup show
+            - uses: taiki-e/install-action@v2.91.6
+              if: runner.os == 'Linux'
+              with:
+                  tool: mold@3.0.0
             # The cache of build-numbers; this job does not save it.
             - uses: Swatinem/rust-cache@v2
               with:
                   shared-key: release
                   save-if: false
-            - uses: actions/cache@v4
+            - uses: ./.github/actions/hermesc
               if: matrix.part == 'session'
-              id: hermesc-cache
-              with:
-                  path: |
-                      target/hermesc/hermesc
-                      target/hermesc/hermes
-                      target/hermesc/hermesc.stamp
-                  key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
-            - name: Build the Hermes compiler
-              if: matrix.part == 'session'
-              env:
-                  CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
-              run: |
-                  if [ "$CACHE_HIT" != "true" ]; then
-                      if [ "$RUNNER_OS" = "Linux" ]; then
-                          sudo apt-get update && sudo apt-get install -y cmake ninja-build
-                      else
-                          brew install ninja
-                      fi
-                  fi
-                  tools/build-hermesc.sh
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -421,16 +502,16 @@ jobs:
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - name: dev-build-numbers
               if: matrix.part == 'build'
-              run: cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture
+              run: cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture 'dev_numbers::'
             - name: dev-session-numbers
               if: matrix.part == 'session'
-              run: cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture
+              run: cargo test --release -p ferrobase --test numbers -- --ignored --nocapture 'dev_numbers::'
     client:
         needs: release
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
         steps:
@@ -604,11 +685,16 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
         steps:
             - uses: actions/checkout@v4
+            # generated-app.spec.ts builds the generator with `cargo run`, which links with mold on Linux.
+            - uses: taiki-e/install-action@v2.91.6
+              if: runner.os == 'Linux'
+              with:
+                  tool: mold@3.0.0
             - uses: actions/download-artifact@v4
               with:
                   name: ferrobase-${{ matrix.os }}
@@ -638,8 +724,9 @@ jobs:
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             # The browsers are cached by the lock file of e2e (it pins the Playwright version, and so the browser
             # builds): a slow download of the browsers stopped a run at the 10 minutes of the step below. With a
-            # cache hit, the install only adds the system packages.
-            - uses: actions/cache@v4
+            # cache hit, the install only adds the system packages. Only a run on main saves it (see the top of this file).
+            - uses: actions/cache/restore@v4.3.0
+              id: playwright-cache
               with:
                   path: ~/.cache/ms-playwright
                   key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
@@ -648,6 +735,11 @@ jobs:
             - run: pnpm exec playwright install --with-deps chromium firefox webkit
               working-directory: e2e
               timeout-minutes: 10
+            - uses: actions/cache/save@v4.3.0
+              if: steps.playwright-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+              with:
+                  path: ~/.cache/ms-playwright
+                  key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
             # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
             - run: pnpm exec playwright test
               working-directory: e2e
@@ -668,6 +760,9 @@ jobs:
         # number of compiled files on every target.
         needs: build-numbers
         runs-on: ubuntu-24.04
+        env:
+            # The number of targets of the run: macOS runs only on the schedule and by hand.
+            TARGETS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '3' || '2' }}
         steps:
             - uses: actions/download-artifact@v4
               with:
@@ -676,8 +771,8 @@ jobs:
             - name: Compare the build ids
               run: |
                   for f in ids/*/build-id.txt; do echo "$f: $(cat "$f")"; done
-                  test "$(ls ids/*/build-id.txt | wc -l)" = 3
-                  test "$(grep -h '^reactCompilerFiles: ' ids/*/build-id.txt | wc -l)" = 3
+                  test "$(ls ids/*/build-id.txt | wc -l)" -eq "$TARGETS"
+                  test "$(grep -h '^reactCompilerFiles: ' ids/*/build-id.txt | wc -l)" -eq "$TARGETS"
                   test "$(cat ids/*/build-id.txt | sort -u | wc -l)" = 2
     native-id-agree:
         # The native bundle id of the same app, built with React Compiler on, and the number of compiled files are
@@ -685,6 +780,8 @@ jobs:
         # whether it is byte-equal, and does not fail on it.
         needs: build-numbers
         runs-on: ubuntu-24.04
+        env:
+            TARGETS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '3' || '2' }}
         steps:
             - uses: actions/download-artifact@v4
               with:
@@ -693,14 +790,14 @@ jobs:
             - name: Compare the native bundle ids
               run: |
                   for f in ids/*/native-ids.txt; do echo "$f:"; cat "$f"; done
-                  test "$(ls ids/*/native-ids.txt | wc -l)" = 3
+                  test "$(ls ids/*/native-ids.txt | wc -l)" -eq "$TARGETS"
                   test "$(grep -h '^nativeBundleId ' ids/*/native-ids.txt | sort -u | wc -l)" = 2
                   test "$(grep -h '^nativeReactCompilerFiles ' ids/*/native-ids.txt | sort -u | wc -l)" = 2
-                  echo "the native bundle ids are equal on the three targets"
+                  echo "the native bundle ids are equal on the $TARGETS targets"
                   if [ "$(grep -h '^bundleHbcSha256 ' ids/*/native-ids.txt | sort -u | wc -l)" = 2 ]; then
-                      echo "the bytecode (bundle.hbc) is byte-equal on the three targets"
+                      echo "the bytecode (bundle.hbc) is byte-equal on the $TARGETS targets"
                   else
-                      echo "the bytecode (bundle.hbc) is not byte-equal on the three targets"
+                      echo "the bytecode (bundle.hbc) is not byte-equal on the $TARGETS targets"
                   fi
     fixture-id-agree:
         # The runtime fingerprint of the native e2e fixture is equal on every target (fact N4): a server on Linux
@@ -709,6 +806,8 @@ jobs:
         # on it (then each phone downloads the bundle one time after an install).
         needs: build-numbers
         runs-on: ubuntu-24.04
+        env:
+            TARGETS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '3' || '2' }}
         steps:
             - uses: actions/download-artifact@v4
               with:
@@ -718,27 +817,27 @@ jobs:
               run: |
                   for f in ids/*/fixture-ids.txt; do echo "$f:"; cat "$f"; done
                   set -- ids/*/fixture-ids.txt
-                  test "$#" -eq 3
+                  test "$#" -eq "$TARGETS"
                   # -eq: the wc of macOS writes spaces before the number (the same lines run on a Mac).
                   test "$(grep -h '^fixtureFingerprint ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2
-                  echo "the fingerprints of the native fixture are equal on the three targets"
+                  echo "the fingerprints of the native fixture are equal on the $TARGETS targets"
                   test "$(grep -h '^fixtureBundleId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2
-                  echo "the bundle ids of the native fixture are equal on the three targets"
+                  echo "the bundle ids of the native fixture are equal on the $TARGETS targets"
                   if [ "$(grep -h '^fixtureHbcSha256 ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
-                      echo "the fixture bytecode is byte-equal on the three targets"
+                      echo "the fixture bytecode is byte-equal on the $TARGETS targets"
                   else
-                      echo "the fixture bytecode is not byte-equal on the three targets"
+                      echo "the fixture bytecode is not byte-equal on the $TARGETS targets"
                   fi
                   # Each file of the build (bytecode and assets): when only these differ, an asset differs. No failure.
                   if [ "$(grep -h '^fixtureFilesSha256 ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
-                      echo "the files of the fixture build are byte-equal on the three targets"
+                      echo "the files of the fixture build are byte-equal on the $TARGETS targets"
                   else
-                      echo "the files of the fixture build are not byte-equal on the three targets"
+                      echo "the files of the fixture build are not byte-equal on the $TARGETS targets"
                   fi
                   # The update id covers the bytecode: when it differs, each phone downloads the bundle one time after an
                   # install (spec section 5). No failure.
                   if [ "$(grep -h '^fixtureUpdateId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
-                      echo "the fixture update ids are equal on the three targets"
+                      echo "the fixture update ids are equal on the $TARGETS targets"
                   else
-                      echo "the fixture update ids are not equal on the three targets"
+                      echo "the fixture update ids are not equal on the $TARGETS targets"
                   fi

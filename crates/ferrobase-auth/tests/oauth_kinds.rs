@@ -2,8 +2,6 @@
 //! call, Apple's client secret (an ES256 JWT of 1 hour) and its scope, and the native return of a flow. The provider is
 //! the test provider in the process, with its OIDC endpoints and its GitHub-like endpoints. No test waits on real time:
 //! the server's clock is a `TestClock`.
-use std::sync::{Arc, Mutex, OnceLock};
-
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
     oidc::apple,
@@ -13,6 +11,8 @@ use ferrobase_auth::{
 use ferrobase_data::Clock as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Value, json};
+
+use crate::log_lines::test_log;
 
 /// The GitHub provider id of the tests.
 const GITHUB: &str = "gh";
@@ -26,33 +26,6 @@ const NATIVE_RETURN: &str = "com.example.app:/oauth#code={token}";
 /// The Apple fields of the tests.
 const TEAM: &str = "TEAM123456";
 const KEY_ID: &str = "KEY7654321";
-
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The log lines of this test binary, at each level.
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
-}
 
 fn code(reply: &Reply) -> String {
     serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null)["error"]["code"].as_str().unwrap_or_default().to_string()
@@ -115,7 +88,7 @@ fn link_count(auth: &TestAuth) -> i64 {
 /// `id`, or with an `id` that is text, is `provider_error`.
 #[tokio::test]
 async fn github_flow() {
-    let lines = log_lines();
+    let lines = test_log("oauth_kinds::github_flow");
     let (auth, provider) = start_with(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
     auth.github_provider(GITHUB).await;
     let (alice, bob) = (auth.make_user("member").await, auth.make_user("member").await);
@@ -160,7 +133,7 @@ async fn github_flow() {
     let tokens = provider.github_tokens();
     assert_eq!(tokens.len(), 3, "one access token for each flow");
     let db = database_bytes(&auth);
-    let log = lines.0.lock().expect("lock").clone();
+    let log = lines.all_text().into_bytes();
     for token in &tokens {
         assert!(!holds(&db, token), "an access token in the database");
         assert!(!holds(&log, token), "an access token in a log line");

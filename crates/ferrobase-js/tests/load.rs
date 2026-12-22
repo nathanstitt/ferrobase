@@ -7,6 +7,8 @@ use ferrobase_data::{CollectionName, HookTimer, Operation, PackageName, Schema};
 use ferrobase_js::{Bundle, LoadError, MAX_REGISTRATIONS, RawRegistration, Registrations, RuntimeSettings, RuntimeThread};
 use ferrobase_testlog::Event;
 
+use crate::support::test_path;
+
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
 /// `ferrobase-js` does not depend on `ferrobase-sync`).
 const SCHEMA: &str = r#"{
@@ -324,7 +326,7 @@ fn memory_growth_at_load_gives_the_memory_error() {
 /// A child that aborts fails the parent's assertion; it does not take the test binary down.
 fn in_child(name: &str) -> std::process::Output {
     std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .args(["--exact", &test_path(module_path!(), name), "--nocapture", "--test-threads", "1"])
         .env("FERROBASE_CHILD", "1")
         .output()
         .unwrap()

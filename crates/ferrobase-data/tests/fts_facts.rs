@@ -18,8 +18,7 @@ fn int(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).expect("query")
 }
 
-#[path = "support/fts_fixture.rs"]
-mod fts_fixture;
+use crate::fts_fixture;
 
 use fts_fixture::{TOKENIZE_WORDS, TRIGGERS, index_sql};
 

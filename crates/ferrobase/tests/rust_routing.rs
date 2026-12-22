@@ -9,8 +9,7 @@
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. A test waits on the ready
 //! line, on a log event, and on the exit of the process. `HANG_GUARD` is a failure path only.
 #![cfg(unix)]
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 
 [dependencies]
 ferrobase-data = { path = "../ferrobase-data" }
@@ -20,6 +21,10 @@ proptest.workspace = true
 # The spy of the foreign-key tests is a SQL function.
 rusqlite = { workspace = true, features = ["functions"] }
 tempfile.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

@@ -8,9 +8,7 @@
 //! the server, and a test moves it).
 //!
 //! Test rules: no sleep, no bound on elapsed time. A request waits for its answer; `HANG_GUARD` is a failure path only.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
 use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

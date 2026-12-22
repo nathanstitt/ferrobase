@@ -49,8 +49,7 @@ use proptest::{
 };
 use serde_json::{Value, json};
 
-#[path = "../../ferrobase-data/tests/support/aggregate_model.rs"]
-mod aggregate_model;
+use crate::aggregate_model;
 
 use aggregate_model::{ModelGroup, compare_values, model, same};
 
@@ -1314,15 +1313,6 @@ fn the_property_detects_a_client_that_ignores_deletes() {
     let mut runner =
         TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
     let counts = Counts::default();
-    // The failures that this test expects print nothing; a panic on another thread prints as before.
-    let quiet = std::thread::current().name().map(str::to_string);
-    let previous = std::sync::Arc::new(std::panic::take_hook());
-    let fallback = previous.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name().map(str::to_string) != quiet {
-            fallback(info);
-        }
-    }));
     let outcome = runner.run(&case(), |case| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(case, &counts, Defect::IgnoreDeletes))) {
             Ok(()) => Ok(()),
@@ -1336,9 +1326,6 @@ fn the_property_detects_a_client_that_ignores_deletes() {
             }
         }
     });
-    // Gives the earlier hook back for the tests that run after this one.
-    drop(std::panic::take_hook());
-    std::panic::set_hook(Box::new(move |info| previous(info)));
     // The failure must be the property's own: held groups that differ from the model or a fresh query. Any
     // other panic (a frame that breaks an order rule, a socket that closed) is not this defect.
     let Err(TestError::Fail(reason, _)) = outcome else { panic!("a client that ignores deletes went unnoticed: {outcome:?}") };

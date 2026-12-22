@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 
 [features]
@@ -60,6 +61,10 @@ time.workspace = true
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 rustls-webpki.workspace = true
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

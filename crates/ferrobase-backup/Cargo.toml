@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 description = "Backups of a deployment: the backup key and the encrypted file format."
 
@@ -37,6 +38,10 @@ bytes.workspace = true
 ferrobase-s3 = { path = "../ferrobase-s3", features = ["test-support"] }
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

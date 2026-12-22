@@ -4,12 +4,8 @@
 //!
 //! Test rules: no sleep, no bound on elapsed time. The database has a `TestClock` that only the test moves (a time to
 //! live ends when the test moves the clock), and the pool a held timer. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

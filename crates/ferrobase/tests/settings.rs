@@ -3,8 +3,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. A test of the binary waits on its ready
 //! line, on a frame, or on a line of its stderr; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;

@@ -1,6 +1,6 @@
 // Writes the vectors of One's iOS link-set analysis: for each case (one or more modules of an app), the usage and the
 // groups that One's own code finds. The Rust port (`crates/ferrobase-build/src/native/link_set.rs`) must give the same
-// result for each case (`cargo test -p ferrobase-build --test native_link_set`).
+// result for each case (`cargo test -p ferrobase-build --test integration native_link_set::`).
 //
 // A developer tool: it needs Node and the fixture's node_modules (`pnpm install --frozen-lockfile` in
 // e2e-native/fixture), and no build or test runs it. Run it from anywhere after a change of One or of a case:

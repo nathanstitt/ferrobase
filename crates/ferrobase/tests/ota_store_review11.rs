@@ -1,8 +1,7 @@
 //! The review of Task 11 (the probes of `probes11_store.rs`, kept as tests): how the update store handles links, extra
 //! entries, bad ids, an unreadable directory, a bundle that does not copy, a damaged update in the store, and imports at
 //! the same time from 16 threads and 8 processes.
-#[path = "common/ota.rs"]
-mod ota_support;
+use crate::ota_support;
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -256,7 +255,7 @@ fn imports_from_16_threads_and_8_processes_copy_once() {
     let children: Vec<_> = (0..8)
         .map(|_| {
             std::process::Command::new(&exe)
-                .args(["--exact", "one_import_of_a_child_process", "--nocapture", "--test-threads=1"])
+                .args(["--exact", "ota_store_review11::one_import_of_a_child_process", "--nocapture", "--test-threads=1"])
                 .env("REVIEW11_BUNDLE", &b)
                 .env("REVIEW11_DATA", &data)
                 .stdout(std::process::Stdio::piped())

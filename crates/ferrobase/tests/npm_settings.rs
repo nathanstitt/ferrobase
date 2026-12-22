@@ -8,8 +8,7 @@ use std::{
     process::{Output, Stdio},
 };
 
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use ferrobase::{
     AuthStart,

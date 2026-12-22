@@ -1,7 +1,6 @@
 //! Three of One's `node_modules` patches, carried as in-memory transforms, and the drift check against
 //! One's own patch list.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 

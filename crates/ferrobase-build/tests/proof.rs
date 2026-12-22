@@ -1,8 +1,7 @@
 //! The proof app: a generated One app, built in process. The generator is deterministic; a 12-route app
 //! builds, builds again to the same bytes, passes `read_manifest`, and holds no server code, no native
 //! file and no private value. The browser tests (`e2e/generated-app.spec.ts`) serve the same app.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::{
     collections::BTreeMap,

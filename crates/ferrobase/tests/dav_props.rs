@@ -5,10 +5,8 @@
 //! password and no `Authorization` header goes into a failure message: each assert names a status, a header of the
 //! answer or a body of the answer.
 #![cfg(unix)]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[allow(dead_code, reason = "the harness of all the DAV tests; this file uses a part of it")]
-mod dav_support;
+use crate::common;
+use crate::dav_support;
 
 use dav_support::{DavAnswer, DavApp, DavClient};
 use sha2::Digest as _;

@@ -3,6 +3,8 @@
 //! while other tests run.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. Each step waits on an event.
+use crate::own_process;
+
 use std::{future::Future, path::Path, sync::mpsc, task::Poll, thread::JoinHandle};
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
@@ -27,6 +29,11 @@ fn scoped_subscriber(ready: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> Jo
 /// span exists").
 #[tokio::test(flavor = "current_thread")]
 async fn a_capture_that_starts_during_a_rolldown_build_does_not_break_its_spans() {
+    // Its own process: the test is about the first install of the global subscriber of `ferrobase::test_log`, and the
+    // process of the other tests has the log of the tests (`crate::log_lines`) as its global subscriber.
+    if !own_process::is_child("test_log_dispatch::a_capture_that_starts_during_a_rolldown_build_does_not_break_its_spans") {
+        return;
+    }
     let (ready, ready_rx) = mpsc::channel();
     let mut releases = Vec::new();
     let mut threads = Vec::new();

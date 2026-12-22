@@ -2,9 +2,7 @@
 //! of the native bundle or of a patch maps to the source line through the maps that the session keeps, and the request
 //! cannot make the server read a file. The app is a copy of `e2e-native/fixture`; each test waits on events, frames and
 //! HTTP answers, never on time.
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::dev;
 
 use std::sync::Arc;
 

@@ -1,9 +1,7 @@
 //! Raw SQL of server code (part 3a, spec section 6.5) on a collection with a search index (part 1d): the triggers of
 //! the index run under the authorizer of raw SQL, so a raw insert, update and delete keep the index equal to its rows,
 //! and the index finds the row. Raw SQL still cannot write the index itself.
-#[path = "support/search_fixture.rs"]
-mod search_fixture;
-mod support;
+use crate::search_fixture;
 
 use ferrobase_data::{Analyzer, Database, Durability, Options, Origin, SqlValue, test_id};
 use search_fixture::{integrity, notes_schema, search_db};

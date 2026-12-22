@@ -2,7 +2,7 @@
 //! word is in 10 % and in 50 % of 1 000 000 rows, and the costs of fact F11 (a fill of the index). The test
 //! prints numbers and asserts no time. Run it by name in a release build:
 //!
-//! `cargo test --release -p ferrobase-data --test fts_measure -- --ignored --nocapture`
+//! `cargo test --release -p ferrobase-data --test integration fts_measure:: -- --ignored --nocapture`
 //!
 //! The data: each row has a body of 100 words, drawn with a uniform distribution from 20 000 made-up words by
 //! a linear congruential generator with a fixed seed, and a title of 5 such words. Each 10th row also has the
@@ -27,8 +27,7 @@ use ferrobase_data::search::{Analyzer, SearchIndex, engine};
 use ferrobase_data::{Direction, Nulls, OrderTerm, Scalar, window_range};
 use rusqlite::{Connection, StatementStatus, ToSql, params, types::Value};
 
-#[path = "support/fts_fixture.rs"]
-mod fts_fixture;
+use crate::fts_fixture;
 
 use fts_fixture::{TOKENIZE_WORDS, index_sql};
 

@@ -4,12 +4,8 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each server has a
 //! `TestClock` for the time of the jobs and the schedules, which only the test moves, and a held `TestTimer` for the
 //! limits of the calls. A test waits on `Cron::idle()` and `Jobs::idle()`. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

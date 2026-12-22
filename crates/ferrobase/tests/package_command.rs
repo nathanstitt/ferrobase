@@ -3,8 +3,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Data directories are `tempdir`s; the tests wait on the
 //! ready line and on the exit of the process.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

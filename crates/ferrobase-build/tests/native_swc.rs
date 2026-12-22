@@ -1,8 +1,7 @@
 //! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
 //! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
-#[path = "support/worklets.rs"]
-mod worklets;
+use crate::worklets;
 
 use ferrobase_build::{
     BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,

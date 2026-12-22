@@ -4,12 +4,8 @@
 //!
 //! Test rules: no sleep, no bound on elapsed time. The pool has a held timer (no limit comes by real time). A test waits
 //! on a result, on a count of the pool, or on a gate. `HANG_GUARD` is a failure path.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -11,9 +11,7 @@
 //!
 //! The `__test` gates of server code: a gate of a hook on a write runtime is shut by `Pool::gate_hooks_for_tests`, and a
 //! gate of a call on a shared thread (a job, an `after` run) is shut from the start, until `Pool::open_for_tests`.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -27,9 +25,7 @@ use ferrobase_testlog::{Capturing, Event};
 use serde_json::json;
 use server_code::{Built, start_built};
 
-#[path = "../../ferrobase-js/tests/support/native_rows.rs"]
-#[allow(dead_code, reason = "this binary looks up the code of one row by its name")]
-mod native_rows;
+use crate::native_rows;
 
 const MIB: usize = 1024 * 1024;
 
@@ -721,8 +717,9 @@ fn f12_the_end_of_a_thread_while_a_job_has_a_transaction_open() {
     });
 }
 
-/// The name of the test that the child process runs, and the variable that tells the child so.
-const F11: &str = "f11_a_native_loop_in_a_job";
+/// The name of the test that the child process runs (its path in the test binary), and the variable that tells the
+/// child so.
+const F11: &str = "faults::f11_a_native_loop_in_a_job";
 const CHILD: &str = "FERROBASE_FAULT_CHILD";
 
 /// The time after which a child gives up: a failure path only. A passing child ends long before it.

@@ -4,9 +4,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. A test waits on a frame or on
 //! `Jobs::idle()`; `HANG_GUARD` is a failure path only.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
 use std::sync::{Arc, Mutex};
 

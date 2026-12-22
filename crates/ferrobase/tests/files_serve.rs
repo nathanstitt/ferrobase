@@ -1,14 +1,9 @@
 //! The files service in `serve` and `dev` (plan 1e-2, Task 11): the routes are served after the ready line, the start
 //! empties `tmp`, the rule of plain HTTP of `/api/auth` holds for the file routes, and the trim runs each hour of the
 //! clock. Each wait is on the ready line, an answer or an event of the test clock; `HANG_GUARD` is a failure.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
-#[path = "common/files_scene.rs"]
-#[expect(dead_code, reason = "the scene is shared with the other tests of the files routes")]
-mod files_scene;
+use crate::common;
+use crate::dev;
+use crate::files_scene;
 
 use std::future::Future;
 use std::net::SocketAddr;

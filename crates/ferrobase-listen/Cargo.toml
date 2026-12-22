@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 description = "The listen layer of the package protocols: plain and TLS connections, the caps, the throttle, the idle limit and the stop."
 
@@ -43,6 +44,10 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # than the output buffer (the same `nix` as ferrobase-tls).
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "=0.30.1", default-features = false, features = ["net", "fs"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

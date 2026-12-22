@@ -18,8 +18,7 @@ use ferrobase_data::{
 use proptest::prelude::*;
 use serde_json::json;
 
-#[path = "support/two_valued.rs"]
-mod two_valued;
+use crate::two_valued;
 
 /// The columns: text, int, real, bool, date, enum, and two relations. Each is nullable or not at random.
 const FIELDS: &[&str] = &["t", "n", "r", "b", "d", "e", "p", "q"];
@@ -715,7 +714,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
 // `Expr::eval`, the SQL of `Expr::to_sql` in SQLite, and the client's `holds`. The test makes 400 vectors from
 // a deterministic generator and 36 written out (integers that no double holds, against a real field), checks that `eval` and SQLite agree on each, and compares them with the file that
 // the client reads (`client/tests/null-vectors.test.ts`). To write the file after a change of the generator:
-// `FERROBASE_WRITE_VECTORS=1 cargo test -p ferrobase-data --test expr_differential the_vectors_file`.
+// `FERROBASE_WRITE_VECTORS=1 cargo test -p ferrobase-data --test integration expr_differential::the_vectors_file`.
 
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/null_vectors.json");
 const VECTORS: usize = 400;

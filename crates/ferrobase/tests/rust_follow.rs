@@ -7,8 +7,7 @@
 //! Test rules: no sleep, no poll, no time bound but `HANG_GUARD` on a failure path, no random input. A test waits on the
 //! ready line, on the answer of a socket and on the follow route, which answers when the task reached the counts that the
 //! query names.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

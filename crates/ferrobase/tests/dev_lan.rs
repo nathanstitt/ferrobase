@@ -2,9 +2,7 @@
 //! port, with the lists of a LAN listener (the host `127.0.0.1`, the port of that listener, and the peers of the test),
 //! beside the loopback listener of the harness. A real TCP client writes each request as text, so the test sets each
 //! header. Each wait is on an HTTP answer, a frame, or an event of the session; `HANG_GUARD` is a failure, not a wait.
-#[path = "common/dev.rs"]
-#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
-mod dev;
+use crate::dev;
 
 use std::net::IpAddr;
 

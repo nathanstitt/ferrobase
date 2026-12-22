@@ -1,12 +1,9 @@
 //! Hook sessions in the write path (spec sections 8.4, 8.7, 8.8, 9.1, 9.2, 9.5 and 16.2), with a scripted
 //! `HookSession` and no JS. Each test asserts the number of hook calls.
-#[path = "support/events.rs"]
-mod events;
-#[path = "support/scripted.rs"]
-mod scripted;
-mod support;
-#[path = "support/timer.rs"]
-mod timer;
+use crate::events;
+use crate::scripted;
+use crate::support;
+use crate::timer;
 
 use std::{
     sync::{

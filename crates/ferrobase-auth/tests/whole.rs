@@ -7,7 +7,6 @@ use std::{
     io::Write as _,
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -27,6 +26,8 @@ use ferrobase_auth::{
 use ferrobase_data::{Clock as _, CollectionName, Op, Row, Value as DataValue, WriteError, test_id};
 use ferrobase_sync::test_support::Client;
 use serde_json::{Value, json};
+
+use crate::log_lines::test_log;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -242,40 +243,6 @@ fn revocation_table_is_covered() {
             assert!(attribute.starts_with("#[tokio::test]") || attribute.starts_with("#[test]"), "{row}: {function} is not a test");
         }
     }
-}
-
-/// The log lines of this test binary: one subscriber for the whole process, so that the lines of the blocking threads
-/// of the server are in it too.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            // No time on a line: a time is a run of digits that could hold a code of 6 digits by chance.
-            tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .without_time()
-                .with_max_level(tracing::Level::TRACE)
-                .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
 }
 
 /// The marked values of the scripted run: each holds `MARK`, so a search finds it.
@@ -790,10 +757,11 @@ fn holds(text: &str, secret: &str) -> bool {
 /// in or got out.
 #[tokio::test]
 async fn no_secret_in_logs() {
-    let lines = log_lines();
+    let lines = test_log("whole::no_secret_in_logs");
     let (auth, seen) = scripted_run().await;
     let events: Vec<String> = auth.events().iter().map(|event| format!("{event:?}")).collect();
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
+    let all = lines.all_text();
     assert!(!events.is_empty() && !seen.errors.is_empty() && !seen.control.is_empty() && !logged.is_empty());
     // The positive controls of the search: a marked value that is no secret is found where it belongs.
     assert!(events.iter().any(|row| row.contains("Marked Member")), "the new name is in user.renamed");
@@ -805,7 +773,7 @@ async fn no_secret_in_logs() {
         for row in &events {
             assert!(!holds(row, secret), "a secret in an event row: {row}");
         }
-        assert!(!holds(&logged, secret), "a secret in the log: {secret}");
+        assert!(!holds(&all, secret), "a secret in the log: {secret}");
         for body in &seen.errors {
             assert!(!holds(body, secret), "a secret in an error body: {body}");
         }
@@ -815,7 +783,7 @@ async fn no_secret_in_logs() {
             assert!(!answer.contains(value), "a given secret in a control answer: {answer}");
         }
     }
-    assert!(!logged.contains("MARK"), "a marked value in the log");
+    assert!(!all.contains("MARK"), "a marked value in the log");
     assert!(!events.iter().any(|row| row.contains("MARK")), "a marked value in an event row");
 }
 

@@ -1,5 +1,6 @@
-//! The panic hook (Task 5 of part 1e-4; plan 9-1, ruling 17). The hook is process-wide, so this binary has exactly one
-//! test. The global subscriber is the routing layer of a shard ([`LogRoutes`]): a panic goes to the delivery of the
+//! The panic hook (Task 5 of part 1e-4; plan 9-1, ruling 17). The hook and the global subscriber are process-wide, and
+//! the other tests of this binary run in the same process, so the test runs its work in a child process of its own (the
+//! test binary again, with only this test). The global subscriber is the routing layer of a shard ([`LogRoutes`]): a panic goes to the delivery of the
 //! nearest `org` span of the thread that panics, else to the delivery of the process.
 
 use std::sync::Arc;
@@ -47,6 +48,24 @@ fn reach(transport: &Arc<RecordingTransport>, n: usize) {
 
 #[test]
 fn g4_a_panic_is_an_event_and_the_old_hook_runs() {
+    const CHILD: &str = "FERROBASE_PANIC_HOOK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        panic_hook_in_this_process();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", "panic_hook::g4_a_panic_is_an_event_and_the_old_hook_runs", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .expect("the child ran");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the child failed: {stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "the child ran the test: {stdout}");
+}
+
+/// The work of the test; it changes the panic hook and the global subscriber of the process.
+fn panic_hook_in_this_process() {
     std::panic::set_hook(Box::new(|_| {
         OLD_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
     }));

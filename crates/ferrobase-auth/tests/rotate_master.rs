@@ -5,7 +5,7 @@ use std::{
     io::Write as _,
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use ferrobase_auth::{
@@ -22,35 +22,10 @@ use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
+use crate::log_lines::test_log;
+
 const WHOAMI: &str = "/api/auth/_test/whoami";
 const REFRESH: &str = "/api/auth/refresh";
-
-/// The log lines of the process, for the check that no line holds a key.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
-}
 
 fn result(answer: &Value) -> &Value {
     assert_eq!(answer["ok"], true, "{answer}");
@@ -202,7 +177,7 @@ fn env_key(byte: u8) -> String {
 /// with it works.
 #[tokio::test]
 async fn rotate_master_key_to_env() {
-    let lines = log_lines();
+    let lines = test_log("rotate_master::rotate_master_key_to_env");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
@@ -220,9 +195,9 @@ async fn rotate_master_key_to_env() {
     assert_eq!(events_named(&events, "key.master_rotated").len(), 1);
     assert_eq!(events_named(&events, "key.master_rotated")[0].detail["toEnv"], true);
     assert!(!format!("{events:?}").contains(&key), "an event holds the key");
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("key.rotate_master"), "the op is logged");
-    assert!(!logged.contains(&key), "a log line holds the key");
+    assert!(!lines.all_text().contains(&key), "a log line holds the key");
     assert_eq!(whoami(&auth, &signed.access_token).await.status, 200);
     refresh_works(&auth, &signed.refresh_token).await;
     let stopped = auth.stop().await;

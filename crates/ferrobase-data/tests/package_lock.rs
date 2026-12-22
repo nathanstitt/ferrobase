@@ -1,6 +1,6 @@
 //! The lockfile table of npm packages (plan 4g, Task 6): `replace_lock_on` makes the table hold exactly the rows it is
 //! given, the edge text is kept byte for byte, `resolved` is never printed, and raw SQL cannot reach the table.
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

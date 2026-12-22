@@ -1,8 +1,7 @@
 //! One's iOS link set: the port of One's analysis gives One's result for each vector that One's own code wrote
 //! (`tools/one-link-set-vectors.mjs`), an iOS build records the set of its bundle in `native.json`, and the iOS
 //! fingerprint has a line of the set: the binary's from `ios/one-link-set.json`, an update's from its bundle.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 

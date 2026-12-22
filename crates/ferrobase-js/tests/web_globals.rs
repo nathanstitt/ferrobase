@@ -5,12 +5,8 @@
 //! as a `ReferenceError` in the result and the assertion on the result reads it. Test rules: no sleep, no assertion on
 //! elapsed time; a timer runs on the clock of the database, which the test moves (`TestClock`) only after it has seen the
 //! request of the timer; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;

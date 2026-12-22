@@ -1,5 +1,5 @@
 //! Starts the real binary on the example app and talks to it.
-mod common;
+use crate::common;
 
 use std::{
     io::{BufRead, BufReader},

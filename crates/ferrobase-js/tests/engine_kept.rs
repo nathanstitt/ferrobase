@@ -8,8 +8,7 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on the
 //! events of a call, on a gate, or on the lines of a child process. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +32,7 @@ fn code(body: &str) -> String {
 
 /// Runs the case `name` in a child process and asserts that it ended with success and printed each of `lines`.
 fn assert_child(name: &str, lines: &[&str]) -> Child {
-    let child = run_child(KEPT_CASE, name);
+    let child = run_child(KEPT_CASE, module_path!(), name);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in lines {
@@ -318,7 +317,7 @@ fn a_value_left_beside_a_failed_job_aborts_the_process() {
         println!("survived {end:?}");
         return;
     }
-    let child = run_child(KEPT_CASE, NAME);
+    let child = run_child(KEPT_CASE, module_path!(), NAME);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert_eq!(std::os::unix::process::ExitStatusExt::signal(&child.status), Some(6), "{report}");
     assert!(child.stderr.contains("list_empty(&rt->gc_obj_list)"), "{report}");

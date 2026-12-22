@@ -2,8 +2,7 @@
 //! reads its caller from the auth service of the process.
 //!
 //! No test sleeps or polls. Each wait is a request, an answer or a child process; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;

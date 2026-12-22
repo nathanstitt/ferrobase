@@ -3,8 +3,7 @@
 //! No test sleeps or bounds a time: each wait is on a line, on a frame or on the end of a process, and `HANG_GUARD` is a
 //! failure path only.
 #![cfg(unix)]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
+use crate::common;
 
 use std::{
     collections::BTreeMap,

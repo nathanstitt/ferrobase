@@ -1,7 +1,6 @@
 //! The native modules of the packages (plan 4e, Task 10, rulings 13, 14 and 47): each client build checks that the app
 //! lists and has installed each module that a package needs, and the native build writes the list into `native.json`.
-#[path = "support/native_app.rs"]
-mod native_app;
+use crate::native_app;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

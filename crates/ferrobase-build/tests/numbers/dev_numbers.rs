@@ -1,9 +1,8 @@
 //! The numbers of web dev mode in the generated app of 300 routes (`docs/specs/2026-12-07-build-5d-web-dev-design.md`,
 //! section 22). Each test is ignored: run them with
-//! `cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture`.
+//! `cargo test --release -p ferrobase-build --test numbers -- --ignored --nocapture dev_numbers::`.
 //! They print the numbers (the median of the runs, with the low and the high) and assert correctness only.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;

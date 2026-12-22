@@ -3,16 +3,9 @@
 //! Test rules: no sleep, no assertion on elapsed time. A timer runs on the clock of the database, which the test moves
 //! (`TestClock`) only after it has seen the request of the timer. The waits are on a result, on a request that the
 //! pool's test server recorded, or on `Pool::wait_for_counts`; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
-
-#[path = "../../ferrobase-data/tests/support/events.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the log capture of the data core")]
-mod events;
+use crate::data_support;
+use crate::events;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;

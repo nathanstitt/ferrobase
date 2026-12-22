@@ -5,12 +5,8 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
 //! `Pool::settled()`, on `Pool::wait_for_counts`, on a request that the pool's test server recorded, or on a gate that
 //! it opens. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

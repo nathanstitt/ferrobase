@@ -1,7 +1,6 @@
 //! `migrate check`, `generate` and `down` with several packages in the app: the whole app is the base of the check, and a
 //! package is reversed after the packages that require it.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

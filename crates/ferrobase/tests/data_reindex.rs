@@ -2,7 +2,7 @@
 //! repair of the search indexes (spec section 7.4). The check compares each index with the compiled schema (its
 //! virtual table, its shadow tables and its triggers) and then with its rows; the repair makes every object again
 //! from the schema and fills the index.
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

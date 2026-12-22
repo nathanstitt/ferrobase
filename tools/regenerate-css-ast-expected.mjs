@@ -1,4 +1,4 @@
-// Writes the reference of the npm form of the Lightning CSS AST (`cargo test -p ferrobase-build --test css_ast`):
+// Writes the reference of the npm form of the Lightning CSS AST (`cargo test -p ferrobase-build --test integration css_ast::`):
 // the AST that uniwind's own `lightningcss` npm package gives the JS visitor of uniwind's native style compiler
 // (`compileNativeCSS`, which calls `transform` with `filename: 'tailwind.css'` and a `StyleSheet` visitor).
 //

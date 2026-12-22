@@ -43,7 +43,7 @@ async fn a_proxy_in_the_env_does_not_divert_a_provider_request() {
     let (proxy_port, proxied) = json_server();
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args(["--exact", "a_proxy_in_the_env_does_not_divert_a_provider_request", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "provider_proxy::a_proxy_in_the_env_does_not_divert_a_provider_request", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .env("HTTP_PROXY", &proxy_url)
         .env("http_proxy", &proxy_url)

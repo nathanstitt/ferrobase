@@ -1,9 +1,7 @@
 //! The builds walk the module tree (plan 4g, Task 9; facts B2 and B8): a Ferrobase package of the tree builds with its
 //! npm dependencies, an alias import finds its target, and the refusals of the build hold in the tree.
 
-#[path = "../../ferrobase-build/tests/support/native_app.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the native app helpers")]
-mod native_app;
+use crate::native_app;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

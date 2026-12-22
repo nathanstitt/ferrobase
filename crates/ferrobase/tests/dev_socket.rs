@@ -1,6 +1,8 @@
 //! The dev socket (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 13): `hello`, the frames of a page, the
 //! limits, and the checks of an upgrade. Each test serves `Clients::upgrade` on a port of its own and waits on frames
 //! and events, never on time (`HANG_GUARD` is a failure, not a wait).
+use crate::log_lines::test_log;
+
 use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
@@ -17,7 +19,6 @@ use ferrobase::dev::guard::Lists;
 use ferrobase::dev::native_log::LOG_LINES_PER_WINDOW;
 use ferrobase::dev::rules::Action;
 use ferrobase::dev::secret::SessionSecret;
-use ferrobase::test_log::Capture;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
@@ -264,7 +265,7 @@ async fn a_log_frame_that_does_not_parse_is_dropped_and_the_socket_stays_open() 
 /// parser: a frame cannot put a line end, an escape or a bidi control on stderr (the reviewer's frames).
 #[tokio::test]
 async fn the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame() {
-    let capture = Capture::start();
+    let capture = test_log("dev_socket::the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame");
     let mut server = Server::start().await;
     let mut socket = server.joined(PAGE_A).await;
     for text in [
@@ -312,15 +313,18 @@ async fn send_bad_log_frames(count: usize) {
 /// thread that hits the site first: a thread with no subscriber (another test) caches "never", and the capture then
 /// misses its own line. The order here is that of the parallel runs that failed: the capture starts, another thread
 /// hits the warn line, then the test's own thread. With a scoped subscriber (`set_default`) this test failed
-/// (`left: 0 right: 1`); the capture of `ferrobase::test_log` is one global subscriber.
+/// (`left: 0 right: 1`); the log of the tests (`crate::log_lines`) is one global subscriber. The other thread is
+/// detached: it is not in the span of this test, as the thread of another test.
 #[tokio::test]
 async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
-    let capture = Capture::start();
-    ferrobase_log::spawn_thread(|| {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1));
-    })
-    .join()
-    .unwrap();
+    let capture = test_log("dev_socket::a_warning_that_another_thread_hit_first_is_in_the_capture");
+    ferrobase_log::thread("another-test")
+        .spawn_detached(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     send_bad_log_frames(1).await;
     let log = capture.text();
     assert_eq!(log.lines().filter(|line| line.contains("does not parse")).count(), 1, "{log}");
@@ -331,7 +335,7 @@ async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
 /// some lines are dropped; with no limit, each frame has its line.
 #[tokio::test]
 async fn the_lines_of_log_frames_that_do_not_parse_are_rate_limited() {
-    let capture = Capture::start();
+    let capture = test_log("dev_socket::the_lines_of_log_frames_that_do_not_parse_are_rate_limited");
     let frames = 2 * LOG_LINES_PER_WINDOW as usize + 10;
     send_bad_log_frames(frames).await;
     let log = capture.text();

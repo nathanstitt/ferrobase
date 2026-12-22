@@ -1,13 +1,10 @@
 //! The `beforeCommit` hooks (spec sections 8.7, 9.3, 9.5 and 10.4), the origin of a commit and the mark of a
 //! record change, with a scripted `HookSession` and no JS. Each test asserts the number of hook calls. A test that
 //! needs time moves a `TestTimer`; no real time passes.
-#[path = "support/events.rs"]
-mod events;
-#[path = "support/scripted.rs"]
-mod scripted;
-mod support;
-#[path = "support/timer.rs"]
-mod timer;
+use crate::events;
+use crate::scripted;
+use crate::support;
+use crate::timer;
 
 use std::{
     sync::{Arc, Mutex},

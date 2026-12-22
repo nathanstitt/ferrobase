@@ -36,6 +36,8 @@ const RECORDED: &[(u32, &str)] = &[
     (12, "709a9d0bb2272cf9167bb4908be1bcb4744d0551471601062921ceec44996774"),
     // 13: the spawn calls go through the spawn helpers.
     (13, "8d56589c1ffca6373567141497d33611324606462d9b952da31c50201d62e61a"),
+    // 14: `Cargo.toml` declares the test binaries (one integration binary and the stack test); `src/` is the same.
+    (14, "910e0c3dacb0121aaab0228c7b46724968fdd3aeaf78fda84526ae77195cfd71"),
 ];
 
 fn crate_dir() -> PathBuf {

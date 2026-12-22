@@ -1,5 +1,5 @@
 //! Idempotent writes at the `Database` level (spec section 9).
-mod support;
+use crate::support;
 
 use std::{
     path::Path,
@@ -15,9 +15,7 @@ use ferrobase_data::{
     Schema, User, Value, WriteError, WriteKey, test_id,
 };
 
-#[path = "support/before.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the hook support")]
-mod before;
+use crate::before;
 
 const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 
@@ -469,7 +467,7 @@ fn a_keyed_batch_with_no_net_change_stores_its_answer() {
 }
 
 /// The cost of the key that spec section 16 (risk 6) asks to measure. Run it with
-/// `cargo test --release -p ferrobase-data --test write_keys -- --ignored --nocapture`.
+/// `cargo test --release -p ferrobase-data --test integration write_keys:: -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, not a check; run it by hand in a release build"]
 fn write_benchmark() {

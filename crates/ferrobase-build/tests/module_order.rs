@@ -5,8 +5,7 @@
 //! edge. So every resolution of one module must carry the same facts, `package.json` and `sideEffects`
 //! included. Each test here builds one app under several forced orders (`ferrobase_build::module_order`)
 //! and compares the bytes. The orders are fixed lists, not random waits, so a failure repeats.
-#[path = "support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::{
     future::Future,

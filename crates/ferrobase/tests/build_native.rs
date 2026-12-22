@@ -1,7 +1,6 @@
 //! The `build-native` command, run as the real binary: bytecode from the embedded Hermes compiler,
 //! `--plain-js`, the JSON result and the JSON error with its code, and the exit codes.
-#[path = "../../ferrobase-build/tests/support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::{
     path::{Path, PathBuf},

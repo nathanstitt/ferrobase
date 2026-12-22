@@ -1,8 +1,6 @@
 //! The snapshot of a search (spec sections 8.1 to 8.7 and 9): the checked request, the rows under the read
 //! rule, the window, the snippets, and the budget of operations.
-#[path = "support/search_fixture.rs"]
-mod search_fixture;
-mod support;
+use crate::search_fixture;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

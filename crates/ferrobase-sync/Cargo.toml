@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+# One integration test binary (`tests/main.rs`): each test file is a module of it.
+autotests = false
 
 [features]
 # A WebSocket test client and a test server, for the tests of this crate and of the crates that serve it. The test
@@ -40,6 +42,10 @@ proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # The capture of the log events of a write, with their spans (`tests/logging.rs`).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

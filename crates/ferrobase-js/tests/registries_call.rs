@@ -5,12 +5,8 @@
 //! Test rules: no sleep, no bound on elapsed time. The pool has a held timer: no limit and no wait ends by real time. A
 //! test holds an entry at a gate (`__test.wait`) and opens it; it waits on an answer, a count of the pool or a log line.
 //! A limit is tested with a limit of zero and a twin of one hour. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

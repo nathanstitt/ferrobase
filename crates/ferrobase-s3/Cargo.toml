@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 description = "The S3 store of the blobs of files: its configuration, its HTTP client and a test S3 server."
 
@@ -51,6 +52,10 @@ ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 ferrobase-s3 = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

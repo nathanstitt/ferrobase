@@ -1,7 +1,7 @@
 //! The update store (spec `docs/specs/2026-12-07-build-5c-ota-design.md`, section 8): its layout, the import of a
 //! bundle and the verification of an update. Bundles are made by the test: no app, no binary, no compiler.
-#[path = "common/ota.rs"]
-mod ota_support;
+use crate::log_lines::{TestLog, test_log};
+use crate::ota_support;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -1110,17 +1110,23 @@ fn a_damaged_record_is_replaced_with_an_audit_line() {
     assert_eq!(std::fs::read_to_string(store.root().join("audit.log")).unwrap().lines().count(), 1);
 }
 
-/// Runs `call` under a log capture of this thread (`ferrobase::test_log`) and gives its result and the `WARN` lines
-/// that it logged.
-fn warnings<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
-    let (result, text) = ferrobase::test_log::capture(call);
+/// Runs `call` and gives its result and the lines of the test's log (`crate::log_lines`) that it logged.
+fn logged<R>(log: &TestLog, call: impl FnOnce() -> R) -> (R, String) {
+    let before = log.text().len();
+    let result = call();
+    (result, log.text()[before..].to_string())
+}
+
+/// Runs `call` and gives its result and the `WARN` lines of the test's log that it logged.
+fn warnings<R>(log: &TestLog, call: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let (result, text) = logged(log, call);
     (result, text.lines().filter(|line| line.contains("WARN")).map(String::from).collect())
 }
 
 /// The lines of the store that a publish retired lines: an `INFO` line (review 17, item 8: `ota publish` writes the
 /// warning on stderr, so the log line is info), and no `WARN` line for them.
-fn retire_lines<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
-    let (result, text) = ferrobase::test_log::capture(call);
+fn retire_lines<R>(log: &TestLog, call: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let (result, text) = logged(log, call);
     let lines: Vec<String> = text.lines().filter(|line| line.contains("set these lines inactive")).map(String::from).collect();
     assert!(lines.iter().all(|line| line.contains("INFO")), "{lines:?}");
     (result, lines)
@@ -1133,11 +1139,13 @@ fn probe_warning() {
 
 /// The cause of a flaky warning test (Task 16 concern): `tracing` caches the interest of a callsite when a thread hits
 /// it first. A thread with no subscriber caches "never" while one scoped subscriber is live, and the thread of that
-/// subscriber then misses its own warning. The capture must see each line of its own thread all the same.
+/// subscriber then misses its own warning. The capture must see each line of its own thread all the same. The other
+/// thread is detached: it is not in the span of this test, as the thread of another test.
 #[test]
 fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
-    let ((), warned) = warnings(|| {
-        ferrobase_log::spawn_thread(probe_warning).join().unwrap();
+    let log = test_log("ota_store::a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first");
+    let ((), warned) = warnings(&log, || {
+        ferrobase_log::thread("another-test").spawn_detached(probe_warning).unwrap().join().unwrap();
         probe_warning();
     });
     assert_eq!(warned.len(), 1, "{warned:?}");
@@ -1149,6 +1157,7 @@ fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
 /// keep their state. Each time that this sets an inactive line active is one warning, because it can undo `ota retire`.
 #[test]
 fn a_serve_release_sets_its_own_line_active_again() {
+    let log = test_log("ota_store::a_serve_release_sets_its_own_line_active_again");
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     let line = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].clone();
@@ -1166,7 +1175,7 @@ fn a_serve_release_sets_its_own_line_active_again() {
     assert!(line(OTHER_FINGERPRINT).active);
 
     // A's update again by serve (a server that builds A again): A is active, current of A stays, B stays active.
-    let (released, warned) = warnings(|| store.release(&production(), &a2, Source::Serve, NOW + 5).unwrap());
+    let (released, warned) = warnings(&log, || store.release(&production(), &a2, Source::Serve, NOW + 5).unwrap());
     assert!(released.changed);
     assert_eq!(released.current, a1, "a serve release never undoes a release rollback");
     let a = line(FINGERPRINT);
@@ -1178,14 +1187,14 @@ fn a_serve_release_sets_its_own_line_active_again() {
     assert!(warned[0].contains(&warning), "{warned:?}");
 
     // An active line: a serve release of a listed update changes nothing and warns nothing.
-    let (released, warned) = warnings(|| store.release(&production(), &a2, Source::Serve, NOW + 6).unwrap());
+    let (released, warned) = warnings(&log, || store.release(&production(), &a2, Source::Serve, NOW + 6).unwrap());
     assert!(!released.changed);
     assert!(warned.is_empty(), "{warned:?}");
 
     // The operator retires A; a serve release to A sets it active again, with one warning.
     store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap();
     assert!(!line(FINGERPRINT).active);
-    let (released, warned) = warnings(|| store.release(&production(), &a1, Source::Serve, NOW + 7).unwrap());
+    let (released, warned) = warnings(&log, || store.release(&production(), &a1, Source::Serve, NOW + 7).unwrap());
     assert!(released.changed);
     assert!(line(FINGERPRINT).active);
     assert_eq!(line(FINGERPRINT).current, a1);
@@ -1195,7 +1204,7 @@ fn a_serve_release_sets_its_own_line_active_again() {
     // A new release of serve into the retired line of A sets it active too, with one warning.
     store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap();
     let a3 = import(&store, work.path(), "ios", FINGERPRINT, "a3");
-    let (released, warned) = warnings(|| store.release(&production(), &a3, Source::Serve, NOW + 8).unwrap());
+    let (released, warned) = warnings(&log, || store.release(&production(), &a3, Source::Serve, NOW + 8).unwrap());
     assert!(released.changed);
     assert_eq!(released.current, a3);
     assert!(line(FINGERPRINT).active);
@@ -1258,6 +1267,7 @@ fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
 /// of that warning is often first hit by them.
 #[test]
 fn only_a_new_line_of_publish_retires_the_other_lines() {
+    let log = test_log("ota_store::only_a_new_line_of_publish_retires_the_other_lines");
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     let active = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].active;
@@ -1268,7 +1278,7 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
     import_and_release(&store, work.path(), &"staging".parse().unwrap(), "ios", FINGERPRINT, "staging", Source::Serve);
 
     let third = import(&store, work.path(), "ios", THIRD_FINGERPRINT, "c");
-    let (_, warned) = retire_lines(|| store.release(&production(), &third, Source::Publish, NOW).unwrap());
+    let (_, warned) = retire_lines(&log, || store.release(&production(), &third, Source::Publish, NOW).unwrap());
     assert_eq!(warned.len(), 1, "{warned:?}");
     for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT] {
         assert!(warned[0].contains(&format!("production ios {fingerprint}")), "{warned:?}");
@@ -1288,6 +1298,7 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
 #[test]
 fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
     use std::os::unix::fs::PermissionsExt;
+    let log = test_log("ota_store::a_publish_names_what_it_retired_and_warns_only_after_its_commit");
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a", Source::Publish);
@@ -1295,16 +1306,16 @@ fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
     // The index cannot be written: the store directory is read-only (its lock file exists).
     let root = store.root().to_path_buf();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let (result, warned) = retire_lines(|| store.release(&production(), &other, Source::Publish, NOW));
+    let (result, warned) = retire_lines(&log, || store.release(&production(), &other, Source::Publish, NOW));
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(result.unwrap_err().code(), "io_error");
     assert!(warned.is_empty(), "a failed publish warned: {warned:?}");
     assert!(store.read_index().unwrap().channels["production"]["ios"][FINGERPRINT].active);
 
-    let (released, warned) = retire_lines(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());
+    let (released, warned) = retire_lines(&log, || store.release(&production(), &other, Source::Publish, NOW).unwrap());
     assert_eq!(released.retired, [FINGERPRINT.to_string()]);
     assert_eq!(warned.len(), 1, "{warned:?}");
-    let (released, _) = warnings(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());
+    let (released, _) = warnings(&log, || store.release(&production(), &other, Source::Publish, NOW).unwrap());
     assert!(released.retired.is_empty());
 }
 

@@ -6,8 +6,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. Each data directory is
 //! private (0700). A test waits on the ready line and on the exit of the server.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;

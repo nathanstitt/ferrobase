@@ -2,8 +2,7 @@
 //! locked data directory. The fixture `tests/fixtures/seed` has the packages `demo` and `extra`. The key, the prune and the
 //! check of an empty database are unit tests of `src/seed_snapshot.rs`. No test sleeps or bounds a time; each wait is on a
 //! line or on the end of a process, and `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
+use crate::common;
 
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},

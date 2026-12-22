@@ -4,8 +4,7 @@
 //! reaches); the schedule runs on the `TestClock` that the test moves, and the test waits on `runs()`, a held step or a
 //! count; no random input (a set id has a random part: the tests check its form); each directory is a 0700 tempdir; the
 //! S3 cases use the test S3 server of the process; the child process reads its answers on the control socket.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::future::Future;

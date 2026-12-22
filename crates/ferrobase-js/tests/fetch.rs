@@ -5,16 +5,9 @@
 //! elapsed time; a test waits on a result, on a gate, or on what a test server recorded; `HANG_GUARD` is a failure path
 //! only. A test of a refusal also looks at a listener that the fetch must not reach: an accept that is still queued is
 //! found by a non-blocking `accept` after the fetch ended.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
-
-#[path = "../../ferrobase-data/tests/support/events.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the log capture of the data core")]
-mod events;
+use crate::data_support;
+use crate::events;
+use crate::support;
 
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::sync::mpsc::Receiver;
@@ -517,7 +510,7 @@ fn a_proxy_of_the_environment_is_not_used() {
     let (proxy, port) = Watch::on("127.0.0.1:0");
     let address = format!("http://127.0.0.1:{port}");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+        .args(["--exact", &support::test_path(module_path!(), NAME), "--nocapture", "--test-threads", "1"])
         .env(support::CHILD_CASE, NAME)
         .env("HTTP_PROXY", &address)
         .env("http_proxy", &address)

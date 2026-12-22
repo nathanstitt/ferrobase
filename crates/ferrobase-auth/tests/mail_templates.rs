@@ -7,41 +7,10 @@ use ferrobase_auth::{
 };
 use ferrobase_mail::templates::{RenderFault, TEMPLATE_FUEL, TemplateError, Templates};
 use serde_json::json;
-use std::{
-    io::Write,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The log lines of this test binary (one global subscriber: a mail job runs on a thread of the blocking pool).
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The text that the global subscriber has caught so far.
-fn logged() -> String {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    let lines = LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
-        // Another test of the binary may have set one: then the text of this one stays empty and the test says so.
-        let _ = tracing::subscriber::set_global_default(subscriber);
-        lines
-    });
-    String::from_utf8_lossy(&lines.0.lock().expect("lock")).into_owned()
-}
+use crate::log_lines::test_log;
 
 const LINK: &str = "https://a.example/r?t=T";
 
@@ -319,7 +288,7 @@ const FAILS_WITHOUT_A_LINK: &str = "Subject: Reset\n\n{% if link is not none %}{
 /// puts no address or token in the event or the log.
 #[tokio::test]
 async fn a_failed_render_sends_nothing_and_leaks_nothing() {
-    let _ = logged();
+    let own = test_log("mail_templates::a_failed_render_sends_nothing_and_leaks_nothing");
     let dir = app_mail(&[("reset.txt", FAILS_WITHOUT_A_LINK)]);
     let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
     let user = auth.make_user_with(NewTestUser { email: Some("fail.one@example.test".into()), ..NewTestUser::default() }).await;
@@ -333,16 +302,17 @@ async fn a_failed_render_sends_nothing_and_leaks_nothing() {
     assert_eq!(failed[0].detail, json!({"kind": "reset"}));
     let text = format!("{failed:?}");
     assert!(!text.contains("fail.one") && !text.contains("fb_reset"), "{text}");
-    let log = logged();
+    let log = own.text();
     assert!(log.contains("a mail was not rendered"), "the warning: {log}");
-    assert!(!log.contains("fail.one@example.test") && !log.contains("fb_reset"), "{log}");
+    let all = own.all_text();
+    assert!(!all.contains("fail.one@example.test") && !all.contains("fb_reset"), "{all}");
 }
 
 /// Review 1, item 6: a template that fails again and again writes one event and one warning for each kind in a
 /// minute of the service clock; the next line tells how many failures it left out.
 #[tokio::test]
 async fn a_failing_template_is_reported_once_a_minute() {
-    let _ = logged();
+    let own = test_log("mail_templates::a_failing_template_is_reported_once_a_minute");
     let dir = app_mail(&[("reset.txt", FAILS_WITHOUT_A_LINK)]);
     let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
     let user = auth.make_user_with(NewTestUser { email: Some("cap@example.test".into()), ..NewTestUser::default() }).await;
@@ -361,5 +331,5 @@ async fn a_failing_template_is_reported_once_a_minute() {
     auth.mails().await;
     auth.mail_events_settled().await;
     assert_eq!(count(&auth), 2);
-    assert!(logged().contains("suppressed_before=1"), "{}", logged());
+    assert!(own.text().contains("suppressed_before=1"), "{}", own.text());
 }

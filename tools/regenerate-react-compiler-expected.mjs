@@ -1,6 +1,6 @@
 // Writes the output and the events of React Compiler's Babel plugin (`babel-plugin-react-compiler`) for each
 // file of a corpus, the reference of the Rust port in the build (`cargo test -p ferrobase-react-compiler --test
-// babel_reference`).
+// integration babel_reference::`).
 //
 // The pair of versions that this reference is for:
 //   oxc_react_compiler 0.158.0
@@ -32,7 +32,7 @@
 //      `pnpm install` there.
 //   4. Write the revisions, the gap (the commits between the two, and which of them change the plugin's
 //      source) and REVISIONS.for below, and the pair in this header.
-//   5. Run this tool, then `cargo test -p ferrobase-react-compiler --test babel_reference`.
+//   5. Run this tool, then `cargo test -p ferrobase-react-compiler --test integration babel_reference::`.
 //   6. Check again each reason in differences.json that names a version gap: a difference that the new pair
 //      does not have fails the test as a record that no file uses; a reason that is no longer true must be
 //      written again.

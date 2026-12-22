@@ -4,9 +4,7 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on a frame,
 //! on a gate of the pool, on a request that the pool recorded, or on `Pool::wait_for_counts`. A check that passes because
 //! a step did not run is a failed check: each test also proves that the step ran.
-#[path = "../../ferrobase-data/tests/support/events.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the log capture of the data core")]
-mod events;
+use crate::events;
 
 use std::{path::Path, sync::Arc, time::Duration};
 

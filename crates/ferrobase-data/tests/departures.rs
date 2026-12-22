@@ -4,11 +4,8 @@
 //! loads them at open.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Each statement is static with bound values.
-#[allow(dead_code, reason = "this binary uses only the session with no hooks")]
-#[path = "support/scripted.rs"]
-mod scripted;
-#[allow(dead_code, reason = "this binary uses the DDL of the support module")]
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::{
     os::unix::fs::PermissionsExt as _,

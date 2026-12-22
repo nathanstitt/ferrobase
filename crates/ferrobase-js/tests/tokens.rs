@@ -5,12 +5,8 @@
 //! code end when the test moves the clock), and the pool a held timer. `HANG_GUARD` is a failure path only. No test claims
 //! to see a timing difference (ruling 37): `mac_eq` is the one compare of a MAC, and the review checks that with `rg`. No
 //! random test: the digit sampler is tested by construction, over a fixed source of bytes.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "../../ferrobase-data/tests/support/mod.rs"]
-#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
-mod data_support;
+use crate::data_support;
+use crate::support;
 
 use std::io;
 use std::sync::Arc;

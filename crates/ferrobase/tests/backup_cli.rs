@@ -5,8 +5,7 @@
 //! No test sleeps or polls. Each wait is an event: the ready line, a log line through a channel, the exit of a child.
 //! `HANG_GUARD` ends a wait on a failure path only. The S3 server of a test runs in the process of the test with the
 //! system clock (the child signs with the real time). Each directory is a private (0700) tempdir.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;

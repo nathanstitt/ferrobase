@@ -5,8 +5,7 @@
 //! process and waits on a log event of its stderr (`--log-format json`) or on a frame. `HANG_GUARD` is a failure path
 //! only.
 #![cfg(unix)]
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;

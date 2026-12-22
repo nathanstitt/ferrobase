@@ -1,7 +1,6 @@
 //! The native dev engine of the product (`DevNative`): its env files, its React Compiler cache, its bundle with the
 //! lowering step, its errors and its stub of React Native's HMR client (spec 8 of part 5e).
-#[path = "support/native_app.rs"]
-mod native_app;
+use crate::native_app;
 
 use std::path::PathBuf;
 use std::sync::Arc;

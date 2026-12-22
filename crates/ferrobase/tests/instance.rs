@@ -3,8 +3,7 @@
 //! with `oneshot` and a `ConnectInfo` of a loopback peer, as a shard gives it.
 //!
 //! Test rules: no sleep, no poll, no fixed port. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{net::SocketAddr, path::Path, sync::Arc};
 

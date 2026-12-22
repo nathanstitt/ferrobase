@@ -2,12 +2,9 @@
 //! that the start read.
 //!
 //! Test rules: no sleep, no poll, no bound on elapsed time. The test waits for the ready line of the server.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use serde_json::{Value, json};
 

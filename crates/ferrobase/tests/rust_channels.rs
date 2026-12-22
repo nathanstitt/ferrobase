@@ -9,8 +9,7 @@
 //!
 //! Test rules: no sleep, no poll, no bound on elapsed time. A test waits on a frame or a process line; a frame that must not
 //! come is proved by a later `ping` and its `pong`. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::future::Future;

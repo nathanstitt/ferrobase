@@ -1,7 +1,6 @@
 //! `ferrobase types` for an app with several packages: each package with server code gets its own declaration file, its
 //! own field references and its own `tsconfig.json`, with the schemas that it can address (plan 4a-2, ruling 15).
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

@@ -1,6 +1,6 @@
 //! The numbers of web dev mode in a long session (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 22,
 //! fact U8). The test is ignored: run it with
-//! `cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture`.
+//! `cargo test --release -p ferrobase --test numbers -- --ignored --nocapture dev_numbers::`.
 //! It prints the numbers and asserts correctness only.
 use std::path::Path;
 

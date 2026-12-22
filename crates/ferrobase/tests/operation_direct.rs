@@ -4,8 +4,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Data and app directories are `tempdir`s
 //! with mode 0700; the tests wait on the ready line and on the exit of the process.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     os::unix::fs::PermissionsExt as _,

@@ -6,12 +6,9 @@
 //! `tests/fixtures/routes` (the test caller maps `t-alice` to a user). The client is `reqwest`.
 //!
 //! Test rules: no sleep, no bound on elapsed time. A request waits for its answer; `HANG_GUARD` is a failure path only.
-#[path = "common/server_code.rs"]
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod server_code;
+use crate::server_code;
 
-#[allow(dead_code, reason = "each test binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::future::{Future, IntoFuture};
 use std::io;

@@ -1,7 +1,7 @@
 //! Key reads (spec section 9): `Schema::key_field`, `Database::query_keys` and `Database::query_keys_delta`
 //! on fixed data. A key read gives the rows whose key field is one of a set of values, under the read rule
 //! and the field read rules of the user, as `Database::query` gives them.
-mod support;
+use crate::support;
 
 use std::path::Path;
 

@@ -3,6 +3,8 @@
 //!
 //! No test sleeps or polls. Each wait is an event of the sink or of the sender, with `HANG_GUARD` as the failure path.
 
+use crate::log_lines::test_log_all;
+
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,10 +15,8 @@ use ferrobase_mail::message::{OutgoingMail, Sender, build, parse_address, random
 use ferrobase_mail::sink::{SinkEvent, SinkOptions, SmtpSink};
 use ferrobase_mail::smtp::{Credentials, Delivered, Lane, Roots, Security, SendError, SmtpConfig, SmtpSender, is_loopback_host};
 use ferrobase_sync::test_support::HANG_GUARD;
-use ferrobase_testlog::Capturing;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use tracing_subscriber::util::SubscriberInitExt;
 use zeroize::Zeroizing;
 
 async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
@@ -501,9 +501,8 @@ async fn send_blocking_off_and_on_a_blocking_thread() {
 /// name and no password.
 #[tokio::test]
 async fn no_secret_or_address_in_the_logs() {
-    // The records of `rustls` go through `log`; this installs the bridge to `tracing` (fact B6).
-    let _ = tracing_subscriber::registry().try_init();
-    let log = Capturing::start();
+    // Every level. The records of `rustls` go through `log`; the log of the tests has the bridge to `tracing` (fact B6).
+    let log = test_log_all("mail_smtp::no_secret_or_address_in_the_logs");
     let ca = make_ca();
     let sink = SmtpSink::start(ca.localhost(Some(("user-marker-e12", "pw-marker-e1")))).await.unwrap();
     let mut with_user = config(sink.port(), Security::StartTls, ca.roots());
@@ -521,26 +520,25 @@ async fn no_secret_or_address_in_the_logs() {
     let error = guarded("send", refuser.send(Lane::Auth, message("subj-marker-e12"))).await.unwrap_err();
     assert_eq!(error, SendError::Refused { code: 550 });
 
-    let events = log.all();
     // The test is not empty: the debug line of the first send is there.
-    assert!(events.iter().any(|event| event.message == "a mail was sent"), "{events:?}");
+    let own = log.text();
+    assert!(own.contains("a mail was sent"), "{own}");
     // Records at `info` and above hold none of the values. A debug record of `rustls` names the host ("No cached
-    // session for DnsName(..)"), so at debug the check skips the target `rustls`; the default level of a release
+    // session for DnsName(..)"), so at debug the check skips the lines of `rustls`; the default level of a release
     // build is `info` or above, and the filter of the server decides which debug lines appear.
-    let secrets = ["pw-marker-e1", "ann@b.example", "subj-marker-e12", "localhost", "user-marker-e12"];
-    // The bridge files a `log` record under the target `log`; the real target is in the field `log.target`.
-    let from_rustls = |event: &ferrobase_testlog::Event| event.field("log.target").is_some_and(|target| target.starts_with("rustls"));
-    for event in events.iter().filter(|event| event.level <= tracing::Level::INFO || !from_rustls(event)) {
-        let mut text = format!("{} {}", event.target, event.message);
-        for (name, value) in &event.fields {
-            text.push_str(&format!(" {name}={value}"));
+    let below_info = |line: &str| ["DEBUG ", "TRACE "].iter().any(|level| line.trim_start().starts_with(level));
+    let checked = |text: String| -> Vec<String> {
+        text.lines().filter(|line| !(below_info(line) && line.contains("rustls"))).map(String::from).collect()
+    };
+    // The secrets are in no line of the process; the host is in no line of this test (other tests log their own
+    // `localhost` servers).
+    for line in checked(log.all_text()) {
+        for secret in ["pw-marker-e1", "ann@b.example", "subj-marker-e12", "user-marker-e12"] {
+            assert!(!line.contains(secret), "{secret} is in a log line: {line}");
         }
-        for (name, fields) in &event.spans {
-            text.push_str(&format!(" {name} {fields:?}"));
-        }
-        for secret in secrets {
-            assert!(!text.contains(secret), "{secret} is in a log record: {text}");
-        }
+    }
+    for line in checked(own) {
+        assert!(!line.contains("localhost"), "the host is in a log line: {line}");
     }
     let debug = format!("{with_user:?} {sender:?}");
     assert!(!debug.contains("user-marker-e12") && !debug.contains("pw-marker-e1"), "{debug}");

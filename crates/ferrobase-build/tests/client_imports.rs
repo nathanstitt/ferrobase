@@ -3,9 +3,7 @@
 //! (iOS, plain JavaScript) and in dev. The tests make links, so the file is for a Unix system.
 #![cfg(unix)]
 
-#[path = "support/native_app.rs"]
-#[expect(dead_code, reason = "these tests write their files with their own helper and read none")]
-mod native_app;
+use crate::native_app;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

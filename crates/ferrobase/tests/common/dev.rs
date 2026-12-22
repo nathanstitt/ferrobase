@@ -356,19 +356,23 @@ pub fn shared_ios() -> &'static SharedNative {
         let _ = std::fs::remove_dir_all(&own);
         std::fs::create_dir(&own).unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
-        ferrobase_log::spawn_thread(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            runtime.block_on(async move {
-                let dir = tempfile::Builder::new().prefix("app").tempdir_in(&own).unwrap();
-                let (dir, app, data) = copy_native_app_into(dir, &[]);
-                let h = Harness::start_on(&app, &data, vec![dir], |options| options.native = vec![Platform::Ios]).await;
-                assert!(matches!(&h.ready, Event::Ready { native, .. } if native.len() == 1), "{:?}", h.ready);
-                sender.send(SharedNative { router: h.router.clone(), port: h.port, app: h.app.clone() }).unwrap();
-                // The session lives as long as the process.
-                std::future::pending::<()>().await;
-                drop(h);
-            });
-        });
+        // A process-wide worker: detached, so that the lines of the session are not in the span of the test that
+        // started it (`crate::log_lines`).
+        let _session = ferrobase_log::thread("shared-native")
+            .spawn_detached(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+                runtime.block_on(async move {
+                    let dir = tempfile::Builder::new().prefix("app").tempdir_in(&own).unwrap();
+                    let (dir, app, data) = copy_native_app_into(dir, &[]);
+                    let h = Harness::start_on(&app, &data, vec![dir], |options| options.native = vec![Platform::Ios]).await;
+                    assert!(matches!(&h.ready, Event::Ready { native, .. } if native.len() == 1), "{:?}", h.ready);
+                    sender.send(SharedNative { router: h.router.clone(), port: h.port, app: h.app.clone() }).unwrap();
+                    // The session lives as long as the process.
+                    std::future::pending::<()>().await;
+                    drop(h);
+                });
+            })
+            .expect("the thread of the shared native session starts");
         receiver.recv().expect("the shared native session did not start")
     })
 }

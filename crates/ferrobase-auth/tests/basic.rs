@@ -3,11 +3,7 @@
 //! the events and `last_used`. No test waits on real time: the server's clock is a `TestClock` that only the test
 //! moves, a held hash is a gate of the hasher that the test opens, and a test waits on a channel or on the count of
 //! calls that the queue let in. `HANG_GUARD` bounds a wait only on a failure path.
-use std::{
-    net::IpAddr,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 
 use ferrobase_auth::{
     app_passwords::{BasicProtocol, normal_text},
@@ -19,6 +15,8 @@ use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 
+use crate::log_lines::test_log;
+
 /// A password that no user of these tests has.
 const WRONG: &str = "a wrong password that no user has";
 
@@ -27,38 +25,6 @@ const OTHER_APP_PASSWORD: &str = "abcd-efgh-jkmn-pqrs-tuvw";
 
 /// One hour in milliseconds.
 const HOUR_MS: u64 = 60 * 60 * 1000;
-
-/// The log lines of this test binary: one subscriber for the whole process, so that the lines of the blocking threads
-/// are in it too.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .without_time()
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
-}
 
 /// The address `198.51.100.<last>`.
 fn ip(last: u8) -> IpAddr {
@@ -320,7 +286,7 @@ fn holds(text: &str, secret: &str) -> bool {
 /// B5: no event and no log line holds the account password, the app password, its typed form or its normal form.
 #[tokio::test]
 async fn no_secret_in_events_or_logs() {
-    let lines = log_lines();
+    let lines = test_log("basic::no_secret_in_events_or_logs");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let member = auth.make_user("member").await;
     let (_, password) = app_password(&auth, &member, Some(&["dav"])).await;
@@ -338,7 +304,8 @@ async fn no_secret_in_events_or_logs() {
         assert_eq!(auth.auth().verify_basic(&name, &text, protocol, ip(1)).await, Err(BasicRefusal::Invalid));
     }
     let events: Vec<String> = auth.events().iter().map(|row| format!("{row:?}")).collect();
-    let logged = String::from_utf8_lossy(&lines.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
+    let logged = lines.text();
+    let all = lines.all_text();
     // The positive controls: the search reads rows and lines that exist.
     assert!(events.iter().any(|row| row.contains("basic_signin")), "the success events are read");
     assert!(events.iter().any(|row| row.contains("wrong_scope")), "the refusal events are read");
@@ -356,7 +323,7 @@ async fn no_secret_in_events_or_logs() {
         for row in &events {
             assert!(!holds(row, secret), "{label} is in an event row");
         }
-        assert!(!holds(&logged, secret), "{label} is in the log");
+        assert!(!holds(&all, secret), "{label} is in the log");
     }
 }
 

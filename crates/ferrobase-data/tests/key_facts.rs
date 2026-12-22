@@ -9,7 +9,7 @@
 use ferrobase_data::{CollectionName, PackageName, RowRule, Scalar, Schema, User, test_id};
 use rusqlite::Connection;
 
-mod support;
+use crate::support;
 
 /// `notes` has a pure read rule (public, or mine) and a relation `author` with an index. `comments` is
 /// dependent: a comment is readable when its note is public (`_exists` on `notes`).

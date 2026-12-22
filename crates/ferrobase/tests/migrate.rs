@@ -1,7 +1,7 @@
 //! The commands `migrate generate | check | status | down` and `schema print`, run as the real binary
 //! on copies of the example app. Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change
 //! that needs a decision.
-mod common;
+use crate::common;
 
 use std::path::Path;
 

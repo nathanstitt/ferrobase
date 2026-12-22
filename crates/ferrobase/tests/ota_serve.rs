@@ -1,10 +1,7 @@
 //! `serve --native`, `--native-channel` and `--prebuilt-native` (spec section 9, `ferrobase serve`): the real binary on
 //! the generated app (12 routes, seed 1), its ready line, and the answers of `/ota/v1` after the start.
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "../../ferrobase-build/tests/support/generate_app.rs"]
-#[allow(dead_code, reason = "the generator of the proof app; this file uses some of it")]
-mod generate_app;
+use crate::common;
+use crate::generate_app;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

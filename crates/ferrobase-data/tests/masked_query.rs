@@ -9,7 +9,7 @@ use ferrobase_data::{
 };
 use serde_json::json;
 
-mod support;
+use crate::support;
 
 /// The literals `s0` to `s<n-1>`, as compiled literals.
 fn texts(n: usize) -> Vec<serde_json::Value> {

@@ -3,10 +3,8 @@
 //!
 //! Test rules: no sleep, no poll, no time bound. Each wait is on a line, on a frame or on the end of a process.
 #![cfg(unix)]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[allow(dead_code, reason = "the harness of all the DAV tests; this file uses a part of it")]
-mod dav_support;
+use crate::common;
+use crate::dav_support;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

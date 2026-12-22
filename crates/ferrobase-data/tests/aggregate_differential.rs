@@ -32,9 +32,8 @@ use proptest::{
     test_runner::{Config, TestCaseError, TestRunner},
 };
 
-#[path = "support/aggregate_model.rs"]
-mod aggregate_model;
-mod support;
+use crate::aggregate_model;
+use crate::support;
 
 use aggregate_model::{model, same};
 

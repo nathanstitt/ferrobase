@@ -4,8 +4,7 @@
 //!
 //! Test rules: no sleep, no time bound. A test waits on the load, the swap, an answer or the watch of the swap
 //! (`HANG_GUARD` is a failure path only). `registration_differs` uses `crypto.randomUUID()`: any two loads differ.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 

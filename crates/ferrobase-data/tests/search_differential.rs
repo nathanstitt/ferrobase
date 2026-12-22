@@ -1,11 +1,8 @@
 //! The match against a model (spec section 16): the `IN` form over all rows (`Database::search` and
 //! `Database::search_window`) and the `EXISTS` form for given ids (`Database::search_window_ids`) give the rows
 //! that the model of `support/search_model.rs` keeps, for `words` and for `trigram`.
-#[path = "support/search_fixture.rs"]
-mod search_fixture;
-#[path = "support/search_model.rs"]
-mod search_model;
-mod support;
+use crate::search_fixture;
+use crate::search_model;
 
 use std::{cell::RefCell, collections::BTreeMap};
 

@@ -3,7 +3,7 @@
 //! writes of an `on_enter` hook pass and are in the number that the enter gives. The tests of the binary
 //! (`crates/ferrobase/tests/read_only.rs`) cover the surfaces; this file covers each command of the writer, one by one, so
 //! that a mutation of one refusal fails here on its assertion.
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -3,9 +3,11 @@
 //! in the crate's documentation). The proof reads the compiler's counters for the whole process: a compile moves them, and a bound
 //! one step above their value before the call discards each compile that runs.
 //!
-//! This file has one test function: the test functions of one binary run on parallel threads, and a compile on
-//! another thread would move the counters between the reads of a test.
+//! The test runs alone in a child process (`support::alone`): the tests of one binary run on parallel threads, and a
+//! compile on another thread would move the counters between the reads of a test.
 use ferrobase_react_compiler::{Bounds, Counters, Input, Options, Outcome, Outlining, compile_within, counters};
+
+use crate::support;
 
 /// A component with `k` locals and an arrow nested `n` deep whose innermost body reads all `k`: the shape whose
 /// compile time grows fast with `n`.
@@ -21,6 +23,14 @@ fn locals_in_nested_arrows(k: usize, n: usize) -> String {
 
 #[test]
 fn a_file_level_opt_out_skips_the_compiler_and_a_function_level_one_does_not() {
+    support::alone(
+        module_path!(),
+        "a_file_level_opt_out_skips_the_compiler_and_a_function_level_one_does_not",
+        file_level_opt_out_skips_the_compiler,
+    );
+}
+
+fn file_level_opt_out_skips_the_compiler() {
     let options = Options { jsx_in_js: false, outlining: Outlining::On };
     let deep = locals_in_nested_arrows(20, 12);
     let start = counters();

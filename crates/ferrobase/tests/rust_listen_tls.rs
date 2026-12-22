@@ -9,15 +9,9 @@
 //! line, an answer, a stderr line, an exit or a count of the ACME server. `HANG_GUARD` is a failure path only. Each bind
 //! uses port 0, and each client connects to loopback. A data directory is private (0700) and a key, certificate or
 //! configuration file has mode 0600.
-#[path = "common/mod.rs"]
-#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
-mod common;
-#[path = "common/dev.rs"]
-#[allow(dead_code, reason = "the harness of the dev tests; this file uses its start and its listeners")]
-mod dev;
-#[path = "common/tls.rs"]
-#[allow(dead_code, reason = "the helpers of the TLS tests; this file uses some of them")]
-mod tls;
+use crate::common;
+use crate::dev;
+use crate::tls;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;

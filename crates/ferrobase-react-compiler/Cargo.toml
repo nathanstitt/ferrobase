@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 
 [features]
 # `compile_without_catch_rule_for_tests`: the compile with the catch rule off, for the guard of stale catch values.
@@ -43,9 +44,15 @@ ferrobase-spawn = { path = "../ferrobase-spawn" }
 name = "corpus"
 test = true
 
+# All integration tests in one binary: each test binary links the whole dependency tree.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
 # The stack test runs its tries in child processes of its own program, so it has its own `main`.
 [[test]]
 name = "stack"
+path = "tests/stack.rs"
 harness = false
 
 [lints]

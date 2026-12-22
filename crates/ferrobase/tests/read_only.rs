@@ -9,8 +9,7 @@
 //!
 //! Test rules: no sleep, no poll, no fixed port. A test waits on an answer, a frame, the hold of the writer or a count of
 //! the job runner; `HANG_GUARD` is a failure path only. Each refusal has a twin that sees the same write pass.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::net::SocketAddr;

@@ -3,9 +3,11 @@
 //! and after each compile: a compile that starts at or above a bound is refused and not run; a compile that ends at
 //! or above a bound is discarded. Both are [`Outcome::Failed`] with [`LIMIT_REASON`].
 //!
-//! This file has one test function: the test functions of one binary run on parallel threads, and a compile on
-//! another thread would move the counters between the reads of a test.
+//! The test runs alone in a child process (`support::alone`): the tests of one binary run on parallel threads, and a
+//! compile on another thread would move the counters between the reads of a test.
 use ferrobase_react_compiler::{Bounds, Counters, Input, LIMIT_REASON, Options, Outcome, Outlining, compile_within, counters};
+
+use crate::support;
 
 const OPTIONS: Options = Options { jsx_in_js: false, outlining: Outlining::On };
 const COMPONENT: &str = "export function A({ x }) {\n    const y = [x]\n    return <p>{y}</p>\n}\n";
@@ -35,6 +37,10 @@ fn limited(outcome: Outcome) -> String {
 
 #[test]
 fn the_real_counters_bound_each_compile_before_and_after() {
+    support::alone(module_path!(), "the_real_counters_bound_each_compile_before_and_after", real_counters_bound_each_compile);
+}
+
+fn real_counters_bound_each_compile() {
     // The safe bounds hold half of the range of each counter below its wrap point.
     assert_eq!(Bounds::SAFE, Bounds::new(Counters { value: 1 << 30, shape: 1 << 31, reference: 1 << 31 }));
     assert!(Bounds::SAFE.hold(counters()));

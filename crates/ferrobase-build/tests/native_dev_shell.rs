@@ -2,11 +2,8 @@
 //! phase 2 (`dev_shell.js`, the module `virtual:ferrobase-dev-native-shell`), with stand-ins for React Native's parts: a
 //! `FakeSocket` that records what was sent and lets the test call `onopen`, `onmessage` and `onclose`, a `fetch` that
 //! answers from a map, a `setTimeout` that only records, and `DevSettings` and `LogBox` that count calls.
-#[path = "support/generate_app.rs"]
-#[expect(dead_code, reason = "these tests take only link_node_modules of the proof app's support")]
-mod generate_app;
-#[path = "support/native_app.rs"]
-mod native_app;
+use crate::generate_app;
+use crate::native_app;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, payload_url};
 use ferrobase_build::{DevNative, NativeDevOptions, Platform, lower};

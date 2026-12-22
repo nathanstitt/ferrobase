@@ -6,12 +6,8 @@
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The child waits on the
 //! results of its calls; its watchdog (`HANG_GUARD`) is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "support/native_rows.rs"]
-#[allow(dead_code, reason = "this binary looks up one row by its name")]
-mod native_rows;
+use crate::native_rows;
+use crate::support;
 
 use std::time::Duration;
 
@@ -65,7 +61,7 @@ fn a_native_loop_on_a_shared_thread_abandons_the_thread_and_answers_each_call() 
         return;
     }
     println!("the row: {row}");
-    let child = run_child(support::CHILD_CASE, NAME);
+    let child = run_child(support::CHILD_CASE, module_path!(), NAME);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["B abandoned", "A recreated thread_abandoned", "C done", "abandoned 1", "one runtime_thread_abandoned"] {
@@ -122,7 +118,7 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         }
         return;
     }
-    let child = run_child(support::CHILD_CASE, RELOAD);
+    let child = run_child(support::CHILD_CASE, module_path!(), RELOAD);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["hook out of memory", "abandoned 1", "next lease done"] {

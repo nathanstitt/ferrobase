@@ -1,0 +1,10 @@
+//! The integration tests of ferrobase-pkg-dav, in one test binary: each module is one former test file.
+
+mod dead_props;
+mod decl;
+mod locks;
+mod paths;
+mod registry_shapes;
+mod sync_token;
+mod vendored;
+mod xml;

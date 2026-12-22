@@ -3,8 +3,7 @@
 //! in `_horizons`, and a closure that changes rows with no stamp raises each horizon.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. Each statement is static with bound values.
-#[allow(dead_code, reason = "this binary uses the DDL of the support module")]
-mod support;
+use crate::support;
 
 use std::{os::unix::fs::PermissionsExt as _, sync::Arc, time::Duration};
 

@@ -9,8 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 use common::{EXAMPLE, ferrobase, ferrobase_test, start_test_server};
 
 const MARKER: &str = "fb-marker-stored-7c27";

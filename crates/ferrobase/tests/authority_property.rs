@@ -24,8 +24,7 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep; the test waits on a
 //! frame or on the result of `Pool::run_for_tests`. The tally at the end proves that the generator made allowed and
 //! denied writes of each operation, and guard refusals outside a transaction.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod proof_support;
+use crate::proof_support;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

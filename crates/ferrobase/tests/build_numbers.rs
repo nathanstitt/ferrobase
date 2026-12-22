@@ -1,9 +1,8 @@
 //! The numbers of the web build for a generated app of 300 routes (design 5a, section 9). The test is
-//! ignored: run it with `cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture`.
+//! ignored: run it with `cargo test --release -p ferrobase --test numbers -- --ignored --nocapture build_numbers::`.
 //! It runs the real binary, so each build is a new process, and it prints the numbers. It asserts
 //! correctness only: both builds succeed, the two outputs are the same bytes, and the manifest verifies.
-#[path = "../../ferrobase-build/tests/support/generate_app.rs"]
-mod generate_app;
+use crate::generate_app;
 
 use std::{
     collections::BTreeMap,

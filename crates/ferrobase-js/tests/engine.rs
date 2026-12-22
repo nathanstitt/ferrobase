@@ -4,12 +4,8 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on the
 //! events of a call, on a gate, or on the lines of a child process; time is a `TestTimer` that only the test moves, or
 //! code that never ends. `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
-
-#[path = "support/native_rows.rs"]
-#[allow(dead_code, reason = "this binary looks up one row by its name")]
-mod native_rows;
+use crate::native_rows;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -729,7 +725,7 @@ fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
         return;
     }
     println!("the row: {row}");
-    let child = run_child(support::CHILD_CASE, NAME);
+    let child = run_child(support::CHILD_CASE, module_path!(), NAME);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["running B", "abandoned 1", "A gone", "B gone"] {
@@ -778,7 +774,7 @@ fn two_counts_do_not_meet() {
         println!("B {}", b.abandoned());
         return;
     }
-    let child = run_child(support::CHILD_CASE, NAME);
+    let child = run_child(support::CHILD_CASE, module_path!(), NAME);
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["B done", "A 1", "B 0"] {

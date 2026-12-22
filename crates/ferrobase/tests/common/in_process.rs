@@ -42,15 +42,9 @@ pub fn prebuilt_of(app: &Path) -> tempfile::TempDir {
 }
 
 /// The log of the process of a test binary that runs orgs: the dispatch of these routes is the global subscriber, set at
-/// the first call, as in a shard. Each org registers its own delivery in them.
+/// the first call, as in a shard (`crate::log_lines`). Each org registers its own delivery in them.
 pub fn process_log_routes() -> &'static ferrobase_log::LogRoutes {
-    static ROUTES: std::sync::OnceLock<ferrobase_log::LogRoutes> = std::sync::OnceLock::new();
-    ROUTES.get_or_init(|| {
-        ferrobase_testlog::keep_call_sites_open();
-        let routes = ferrobase_log::LogRoutes::new(false);
-        tracing::dispatcher::set_global_default(routes.dispatch().clone()).expect("the global subscriber");
-        routes
-    })
+    crate::log_lines::process_routes()
 }
 
 /// The backup settings with the default directory of `data` (`Settings::default` has no data directory to resolve).

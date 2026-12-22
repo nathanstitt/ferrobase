@@ -1,10 +1,7 @@
 //! The audit events of spec 23 that Task 10 writes: each row is written in the transaction of its change, keeps the
 //! cut IP and the user agent, and holds no secret; failed sign-ins of a known user have a bound, and an unknown name
 //! writes no row. No test waits on real time.
-use std::{
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use ferrobase_auth::{
     events::EVENTS,
@@ -12,36 +9,10 @@ use ferrobase_auth::{
 };
 use serde_json::{Value, json};
 
+use crate::log_lines::test_log;
+
 const AGENT: &str = "events-test-agent/1.0";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The log lines of this test binary: one subscriber for the whole process, so that the lines of the blocking
-/// threads of the server are in it too.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn log_lines() -> &'static Lines {
-    static LINES: OnceLock<Lines> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::DEBUG).finish();
-        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
-        lines
-    })
-}
 
 fn code(reply: &Reply) -> String {
     reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
@@ -166,7 +137,7 @@ async fn failed_sign_in_rows_are_bounded() {
 /// row of `_auth_events`, no log line and no error body.
 #[tokio::test]
 async fn events_have_no_secret() {
-    let lines = log_lines();
+    let lines = test_log("events::events_have_no_secret");
     let password = "MARKpw-right-0d1e2f3a4b5c";
     let wrong = "MARKpw-wrong-9f8e7d6c5b4a";
     let unknown = "markunknown-7a6b5c@example.test";
@@ -216,7 +187,8 @@ async fn events_have_no_secret() {
     let events = auth.events();
     assert!(events.len() >= 8, "the routes wrote their events: {events:?}");
     let rows: Vec<String> = events.iter().map(|event| format!("{event:?}")).collect();
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
+    let all = lines.all_text();
     assert!(logged.contains("an unknown name"), "the failed sign-in of an unknown name is a log line: {logged}");
     assert!(!bodies.is_empty());
     for secret in &secrets {
@@ -224,7 +196,7 @@ async fn events_have_no_secret() {
         for row in &rows {
             assert!(!row.contains(secret.as_str()), "a secret in an event row: {row}");
         }
-        assert!(!logged.contains(secret.as_str()), "a secret in the log");
+        assert!(!all.contains(secret.as_str()), "a secret in the log");
         for body in &bodies {
             assert!(!body.contains(secret.as_str()), "a secret in an answer body: {body}");
         }
@@ -274,7 +246,7 @@ async fn failures_past_the_bound_are_counted() {
 /// the hash of the throttle maps.
 #[tokio::test]
 async fn the_unknown_name_log_line_has_its_own_label() {
-    let lines = log_lines();
+    let lines = test_log("events::the_unknown_name_log_line_has_its_own_label");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let name = "label-check-5e4d@example.test";
     let reply = auth.http().post("/api/auth/sign-in", &sign_in_body(name, "some password text")).await;
@@ -282,7 +254,7 @@ async fn the_unknown_name_log_line_has_its_own_label() {
     let form = ferrobase_auth::names::email(name).expect("an email");
     let throttle = auth.auth().master().mac_key(ferrobase_auth::secrets::MacLabel::Throttle).mac(&[b"name", form.as_bytes()]);
     let throttle = data_encoding::HEXLOWER.encode(&throttle);
-    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    let logged = lines.text();
     assert!(logged.contains("an unknown name"), "{logged}");
-    assert!(!logged.contains(&throttle), "the log line holds the hash of the throttle maps");
+    assert!(!lines.all_text().contains(&throttle), "the log line holds the hash of the throttle maps");
 }

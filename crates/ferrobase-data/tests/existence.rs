@@ -3,9 +3,8 @@
 //! same code, the same message shape (the message names only the id that the client sent), the same stored
 //! answer of its write key, the same hook calls with the same inputs, and the same database. A row that the user
 //! CAN read, and whose update or delete rule refuses the write, stays `rule_denied`: the user knows that it exists.
-#[path = "support/scripted.rs"]
-mod scripted;
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::{
     sync::{Arc, Mutex},

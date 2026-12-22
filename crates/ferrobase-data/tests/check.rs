@@ -8,7 +8,7 @@ use ferrobase_data::{
     Authority, CheckOperation, CollectionName, Database, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id,
 };
 
-mod support;
+use crate::support;
 
 /// `notes`: a user reads their own rows (an admin reads each row), creates and deletes their own rows, and
 /// updates their own rows while `approved_by` is null. `approved_by` is readable by an admin only, so a

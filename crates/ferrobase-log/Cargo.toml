@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 publish = false
 description = "Log delivery: the line of an event, the log database and the Sentry client."
 
@@ -43,6 +44,10 @@ tempfile.workspace = true
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-log = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

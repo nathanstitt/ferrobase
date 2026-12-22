@@ -1,9 +1,8 @@
 //! The static file handler of `ferrobase serve`, for a prebuilt directory and for a build at start:
 //! headers, conditional requests, the fallback, paths that try to leave the directory, and a directory
 //! that the server refuses.
-mod common;
-#[path = "common/package_server.rs"]
-mod package_server;
+use crate::common;
+use crate::server_code::package_server;
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -33,10 +32,12 @@ const PUBLIC: &[(&str, &[u8], &str)] = &[
 /// The server code of the prebuilt app: its marker must never reach a client.
 const SERVER_CODE: &str = "export const marker = 'MARKER_SERVER_ONLY'\n";
 
-/// The prebuilt directory of the example with the public files, made once by `ferrobase build`.
+/// The prebuilt directory of the example with the public files, made once for each test process by `ferrobase build`, in
+/// a private directory of that process: a test runner that starts one process for each test (nextest) runs these builds
+/// at the same time.
 fn prebuilt() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
+    static DIR: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &DIR.get_or_init(|| {
         let app = example_copy();
         // The example has a `public/` of its own (its favicon): the fixture's files go into it, and replace a file of
         // the same name.
@@ -48,12 +49,13 @@ fn prebuilt() -> &'static Path {
         // The package `notes` of the example has `server/` with the generated type files of `ferrobase types`.
         assert!(app.path().join("packages/notes/server").is_dir());
         std::fs::write(app.path().join("packages/notes/server/index.ts"), SERVER_CODE).unwrap();
-        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static-files-prebuilt");
-        let _ = std::fs::remove_dir_all(&out);
+        let root = common::private_dir();
+        let out = root.path().join("prebuilt");
         let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.to_str().unwrap()]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        out
+        (root, out)
     })
+    .1
 }
 
 /// A private copy of the prebuilt directory, for a test that changes it.

@@ -6,8 +6,7 @@ use std::time::Duration;
 use ferrobase_build::build_schema_bundle;
 use ferrobase_js::evaluate_pure;
 
-#[path = "support/server_one.rs"]
-mod server_one;
+use crate::server_one;
 
 const LIMIT: Duration = Duration::from_secs(5);
 

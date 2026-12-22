@@ -4,8 +4,7 @@
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. A test waits on the ready line and on the exit of the
 //! process; the log is read after the process ended.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{io::Read as _, os::unix::fs::PermissionsExt as _, path::Path, process::Stdio, thread::JoinHandle};
 

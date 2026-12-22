@@ -3,10 +3,8 @@
 //! enqueue counts as a change of its transaction (E10), and an enqueue outside a transaction is its own small write
 //! with no sequence number. A scripted `HookSession` runs the hooks; no JS runs. A test of "no row" has its twin that
 //! makes the row. A wait uses the writer queue (`with_writer` runs after the commands before it), never a poll.
-#[path = "support/scripted.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
-mod scripted;
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::sync::{
     Arc, Mutex,

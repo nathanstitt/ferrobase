@@ -2,10 +2,8 @@
 //! seed requests of a transaction.
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
-#[path = "support/scripted.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
-mod scripted;
-mod support;
+use crate::scripted;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

@@ -5,8 +5,7 @@
 //! `Pool::wait_for_counts`, on a request that the pool's test server recorded, on a gate, or on the result of a call.
 //! The pools run on a held timer: a test about a limit sees the call at its point and moves the timer past the limit.
 //! `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

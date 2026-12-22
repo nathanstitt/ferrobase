@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ferrobase_data::{Authority, CollectionName, Database, Op, Options, Origin, PackageName, Row, RowId, Schema, User, Value, test_id};
 
-mod support;
+use crate::support;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,

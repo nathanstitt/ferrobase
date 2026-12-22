@@ -2,13 +2,9 @@
 //!
 //! Test rules: no sleep, no poll, no bound on elapsed time. The clock of the database is a `TestClock` that only the test
 //! moves, and the ids and the bytes are fixed texts.
-#[path = "support/before.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the hook support")]
-mod before;
-#[path = "support/scripted.rs"]
-#[allow(dead_code, reason = "this binary uses a part of the hook support")]
-mod scripted;
-mod support;
+use crate::before;
+use crate::scripted;
+use crate::support;
 
 use std::sync::Arc;
 

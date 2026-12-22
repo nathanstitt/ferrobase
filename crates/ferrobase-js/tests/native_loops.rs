@@ -17,11 +17,8 @@ use std::time::Duration;
 use ferrobase_data::SystemTimer;
 use ferrobase_js::{Bundle, EngineCounts, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread};
 
-#[path = "support/native_rows.rs"]
-#[allow(dead_code, reason = "this binary builds the rows by itself and does not look one up by its name")]
-mod native_rows;
-
-use native_rows::{NOT_QUICK, OTHER_CALLS, PROTOTYPES, prototype_code, receivers, row_code};
+use crate::native_rows::{NOT_QUICK, OTHER_CALLS, PROTOTYPES, prototype_code, receivers, row_code};
+use crate::support::test_path;
 
 /// The time after which a child gives up: a failure path only. A passing child ends long before it.
 const WATCHDOG: Duration = Duration::from_secs(60);
@@ -47,7 +44,7 @@ fn in_child(name: &str) -> bool {
 /// checks that the child ended by itself with success.
 fn run_child(name: &str, row: Option<&str>, fills_memory: bool) -> String {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", name, "--nocapture", "--test-threads", "1"]).env("FERROBASE_CHILD", name);
+    command.args(["--exact", &test_path(module_path!(), name), "--nocapture", "--test-threads", "1"]).env("FERROBASE_CHILD", name);
     if let Some(row) = row {
         command.env("FERROBASE_ROW", row);
     }

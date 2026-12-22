@@ -11,9 +11,8 @@ use ferrobase_data::{
 use proptest::prelude::*;
 use rusqlite::Connection;
 
-mod support;
-#[path = "support/two_valued.rs"]
-mod two_valued;
+use crate::support;
+use crate::two_valued;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,

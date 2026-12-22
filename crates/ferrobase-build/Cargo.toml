@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 
 [features]
 # `module_order`: a forced order in which a build finishes chosen modules, for the determinism tests.
@@ -95,6 +96,17 @@ oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
+
+# All integration tests in one binary: each test binary links the whole dependency tree.
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+# The measurements that CI runs in the release profile: a binary of their own, so that a release build of them does
+# not compile the integration tests.
+[[test]]
+name = "numbers"
+path = "tests/numbers/main.rs"
 
 [lints]
 workspace = true

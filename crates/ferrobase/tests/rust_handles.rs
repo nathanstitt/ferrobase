@@ -5,8 +5,7 @@
 //! live uninstall is in `operation_live.rs`.
 //!
 //! Test rules: no sleep, no poll, no time bound but `HANG_GUARD` on a failure path, no random input.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

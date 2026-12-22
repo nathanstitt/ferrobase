@@ -4,8 +4,7 @@
 //! code (a route of the app).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input. No failure message holds a title, body or data value.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 

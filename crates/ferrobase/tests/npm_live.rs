@@ -11,8 +11,7 @@
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port, no network. Data and app directories are
 //! `tempdir`s with mode 0700. A test waits on the ready line, a log line, the answer of a command, a `HoldGate` or the exit
 //! of a process; `HANG_GUARD` is a failure path only.
-#[allow(dead_code, reason = "this binary uses a part of the helpers")]
-mod common;
+use crate::common;
 
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},

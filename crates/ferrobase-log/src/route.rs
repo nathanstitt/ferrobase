@@ -22,7 +22,7 @@ use tracing::{Dispatch, Metadata, Span, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Context, Filter, SubscriberExt as _};
-use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use crate::layer::Delivery;
 use crate::line::SpanStore;
@@ -204,8 +204,25 @@ impl LogRoutes {
         LogRoutes::with_writer(stderr.then_some(std::io::stderr))
     }
 
+    /// [`LogRoutes::new`] with no stderr layer and with `layer` in the one subscriber, beside the routing layer (feature
+    /// `test-support`): the subscriber of a test process whose tests also read the lines that they log. The routing is
+    /// the same as in a shard.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_test_layer(layer: Box<dyn Layer<Registry> + Send + Sync>) -> LogRoutes {
+        LogRoutes::build(None::<fn() -> std::io::Sink>, Some(layer))
+    }
+
     /// [`LogRoutes::new`] with the writer of the stderr layer (a buffer in a test).
     fn with_writer<W>(writer: Option<W>) -> LogRoutes
+    where
+        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+    {
+        LogRoutes::build(writer, None)
+    }
+
+    /// The log with the writer of the stderr layer, and one more layer below the routing layer.
+    fn build<W>(writer: Option<W>, extra: Option<Box<dyn Layer<Registry> + Send + Sync>>) -> LogRoutes
     where
         W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
     {
@@ -221,7 +238,7 @@ impl LogRoutes {
             tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(false).log_internal_errors(false).with_filter(STDERR_LEVEL)
         });
         let routing = RoutingLayer { routes: Arc::clone(&routes) }.with_filter(RouteFilter { routes: Arc::clone(&routes) });
-        let dispatch = Dispatch::new(tracing_subscriber::registry().with(routing).with(stderr));
+        let dispatch = Dispatch::new(tracing_subscriber::registry().with(extra).with(routing).with(stderr));
         LogRoutes { routes, dispatch }
     }
 

@@ -4,8 +4,7 @@
 //! Test rules: no sleep, no time bound. A test waits on the load, the swap or an answer (`HANG_GUARD` is a failure path
 //! only). `registration_differs` uses `Math.random()` in an option, in a band that `__test.loads()` sets: the load of a
 //! call and the load of its thread give two other values by construction.
-#[allow(dead_code, reason = "each test binary uses a part of the support module")]
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;
