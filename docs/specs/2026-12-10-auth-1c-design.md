@@ -835,9 +835,9 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `POST /api/files` (the receipt of the upload) | `write` |
 | `POST /api/files/sign`, `GET /api/files/<id>`, a thumbnail, `GET /api/packages/help-values` | `read` |
 | `POST /api/push/devices` (the stored row); `GET`; `DELETE` (`204`) | `read` and `write`; `read`; `write` |
-| R6 | `read` |
-| R39, R40, R41, R43, R48, R49, R51 (R40 and R41 answer an invite token, a credential) | `read` and `admin` |
-| R42, R47 (`204`) | `admin` |
+| The route R6 | `read` |
+| The routes R39, R40, R41, R43, R48, R49, R51 (R40 and R41 answer an invite token, a credential) | `read` and `admin` |
+| The routes R42, R47 (`204`) | `admin` |
 | Each other route of section 12 | refused (`not_allowed`) |
 
 - **What a receipt still tells.** A write tells one bit: a `writeResult` tells whether a rule passed, and an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists. This is part of any write, and it is accepted.
