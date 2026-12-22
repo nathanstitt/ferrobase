@@ -510,7 +510,7 @@ pub(crate) fn failed_import_reads(
     let project: Vec<PathBuf> = std::iter::once(app.to_path_buf()).chain(owner.map(Path::to_path_buf)).collect();
     let scope = package_scope(importer, &project);
     if specifier.starts_with('#') {
-        return scope.map(|root| (vec![root.join("package.json")], vec![root])).unwrap_or_default();
+        return scope.map_or_default(|root| (vec![root.join("package.json")], vec![root]));
     }
     // The resolve used the path before a query (`x.css?url`): so does each path here.
     let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
@@ -851,8 +851,7 @@ mod tests {
     /// The paths of the import `specifier` of `<root>/app/index.tsx`, with `root` as the only root.
     fn missing_of(root: &Path, specifier: &str) -> BTreeSet<PathBuf> {
         relative_base(&root.join("app/index.tsx"), specifier)
-            .map(|base| missing_paths(&base, &[root.to_path_buf()], &options()))
-            .unwrap_or_default()
+            .map_or_default(|base| missing_paths(&base, &[root.to_path_buf()], &options()))
             .into_iter()
             .collect()
     }

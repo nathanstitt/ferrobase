@@ -771,7 +771,7 @@ impl NativeWorker {
             } else {
                 None
             };
-            let style_entries = style_scan.as_ref().map(StyleScan::stale).unwrap_or_default();
+            let style_entries = style_scan.as_ref().map_or_default(StyleScan::stale);
             for path in style_entries.iter().flat_map(|entry| links.module_paths(entry, &modules)) {
                 if !changes.iter().any(|change| change.path == path) {
                     changes.push(FileChange { path, kind: ChangeKind::Update });
