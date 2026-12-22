@@ -14,7 +14,8 @@
 #   otherwise; the runs after it do not run). The parts are results/parts/s4-checkpoint-linux-octo-prod-run-<n>.md.
 #
 # - s3-slices (Task 4g): with no --round, rounds 1, 2 and 3 in one call, each in a new process (its own baseline);
-#   one round is a baseline run and three import runs (control, 1 MiB, 256 KiB), about 5 min. A round starts only
+#   one round is a baseline run and three import runs (control, 1 MiB, 256 KiB; the order turns with the round),
+#   about 5 min. The parts are results/parts/s3-slices-linux-octo-prod-round-<n>.md. A round starts only
 #   with no other build and a load average of at most 12.0 (`busy` otherwise; the rounds after it do not run).
 #
 # - One command is one round of S3 (a baseline run and an import run, about 3 min) or one run of S4 (about 3 min), so

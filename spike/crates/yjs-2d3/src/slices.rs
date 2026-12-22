@@ -39,9 +39,12 @@ const START_LOAD_MAX: f64 = 12.0;
 const BOUND_MICROS: u64 = 70_000;
 /// The prefix of the line that gives the numbers of one arm of one round to `report s3-slices`:
 /// `S3SLICESRUN\t<machine>\t<engine>\t<arm>\t<round>\t<baseline max>\t<import max>\t<baseline count>\t<import count>\t
-/// <slices>\t<largest lock held>\t<largest commit of one slice>\t<total import time>\t<valid>\t<failed checks>`
-/// (microseconds; valid 0 or 1).
+/// <slices>\t<largest lock held>\t<largest commit of one slice>\t<total import time>\t<slice-1 encode>\t<valid>\t
+/// <failed checks of the arm>\t<failed checks of the round's baseline>` (microseconds; valid 0 or 1). The baseline's
+/// checks have their own field, so a failed baseline is counted once, not once for each arm.
 const SLICES_RUN: &str = "S3SLICESRUN\t";
+/// The numbers after the machine, the engine and the arm in a `S3SLICESRUN` line.
+const SLICES_RUN_NUMBERS: usize = 13;
 
 /// One arm: its name and its slice size (`None`: the import as one update, as S3).
 #[derive(Clone, Copy)]
@@ -55,6 +58,13 @@ const ARMS: [Arm; 3] = [
     Arm { name: "1mib", slice_bytes: Some(1_048_576) },
     Arm { name: "256kib", slice_bytes: Some(262_144) },
 ];
+
+/// The arm order of a round (review I1: a warm process helps the later arms, so each arm is first in one round):
+/// round 1 control, 1mib, 256kib; round 2 1mib, 256kib, control; round 3 256kib, control, 1mib.
+fn arm_order(round: u32) -> [usize; 3] {
+    let first = usize::try_from(round.saturating_sub(1)).unwrap_or(0) % ARMS.len();
+    [first, (first + 1) % ARMS.len(), (first + 2) % ARMS.len()]
+}
 
 /// The import of `count` cells from `first` (the text of `salt`) by client `client`, as Yjs transactions whose updates
 /// are each at most `limit` bytes. `whole_len` (the size of the same import as one update) gives the first guess of the
@@ -260,12 +270,15 @@ fn sliced_run<E: RoomEngine>(
         let reloaded = E::load(state.checkpoint.as_ref().map(|(_, s)| s.as_slice()), &state.log_bytes_only())
             .map_err(|e| format!("reload: {}", e.code()))?;
         let cells = reloaded.map_of("cells").map_err(|e| e.code().to_string())?;
-        let text_of = |i: usize| cells.get(cell_key(i)).and_then(serde_json::Value::as_str).map(str::to_string);
-        if text_of(0) != Some(cell_text(0, "import")) || text_of(IMPORT_CELLS - 1) != Some(cell_text(IMPORT_CELLS - 1, "import")) {
-            checks.push("the reloaded document does not hold the whole import".into());
+        let holds = |i: usize, salt: &str| cells.get(cell_key(i)).and_then(serde_json::Value::as_str) == Some(cell_text(i, salt).as_str());
+        // Every cell (review M1): the import's cells hold the import, the other cells the base (not the twin).
+        let not_imported = (0..IMPORT_CELLS).filter(|&i| !holds(i, "import")).count();
+        if not_imported > 0 {
+            checks.push(format!("the reloaded document does not hold the whole import: {not_imported} of {IMPORT_CELLS} cells differ"));
         }
-        if text_of(IMPORT_CELLS) != Some(cell_text(IMPORT_CELLS, "base")) {
-            checks.push("the reloaded document holds the stale twin (or lost the base)".into());
+        let not_base = (IMPORT_CELLS..WORKBOOK_CELLS).filter(|&i| !holds(i, "base")).count();
+        if not_base > 0 {
+            checks.push(format!("the reloaded document holds the stale twin or lost the base: {not_base} cells differ"));
         }
         if keys_of(&cells).len() != WORKBOOK_CELLS {
             checks.push("the reloaded document has another count of cells".into());
@@ -338,7 +351,13 @@ fn import_line(label: &str, import: &SlicedImport) -> String {
 
 fn s3_slices<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
     let part = part_name(E::NAME, "round", rounds);
-    machine_load::require_idle_below(&format!("s3-slices {part}"), START_LOAD_MAX)?;
+    // Review I2, M2: a timed round runs only on Linux and always passes the start gate; only `--smoke` runs elsewhere.
+    if !report::smoke() {
+        if report::machine_kind() != "linux" {
+            return Err(format!("refused: a timed round of s3-slices {part} runs only on Linux (use --smoke here)"));
+        }
+        machine_load::require_start(&format!("s3-slices {part}"), START_LOAD_MAX)?;
+    }
     let scratch = Scratch::new(&format!("s3-slices-{part}"))?;
     let mut text = report::part_header("S3 slices", &part, scratch.path());
     let started = Instant::now();
@@ -382,15 +401,18 @@ fn s3_slices<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
     );
     let (mut detail, mut round_lines, mut load_lines, mut run_lines, mut verdicts) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut all_checks = Vec::new();
+    let (mut all_checks, mut order_lines) = (Vec::new(), Vec::new());
     for &round in rounds {
         let label = format!("baseline-{round}");
         let baseline = sliced_run::<E>(&scratch, &base, None, &label)?;
         text.push_str(&table_row(&label, &baseline));
         load_lines.push(format!("- {label}: {}", baseline.record.line()));
-        let base_checks: Vec<String> = baseline.checks.iter().chain(baseline.errors.iter()).map(|c| format!("{label}: {c}")).collect();
-        all_checks.extend(base_checks.iter().cloned());
-        for (arm, slices) in &arms {
+        let base_failed = baseline.checks.len() + baseline.errors.len();
+        all_checks.extend(baseline.checks.iter().chain(baseline.errors.iter()).map(|c| format!("{label}: {c}")));
+        let order = arm_order(round);
+        let names: Vec<&str> = order.iter().map(|&i| arms[i].0.name).collect();
+        let mut encodes = Vec::new();
+        for (arm, slices) in order.iter().map(|&i| &arms[i]) {
             let label = format!("{}-{round}", arm.name);
             let run = sliced_run::<E>(&scratch, &base, Some((slices, &twin)), &label)?;
             text.push_str(&table_row(&label, &run));
@@ -399,6 +421,7 @@ fn s3_slices<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
             all_checks.extend(checks.iter().cloned());
             let import = run.import.as_ref().ok_or("an import run has no import")?;
             detail.push(import_line(&label, import));
+            encodes.push(format!("{} {}", arm.name, ms_of(import.encode)));
             let bound = baseline.stats.max + BOUND_MICROS;
             round_lines.push(format!(
                 "- round {round}, arm {}: import max {} {} its baseline max {} + 70 ms",
@@ -408,9 +431,9 @@ fn s3_slices<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
                 ms(baseline.stats.max)
             ));
             let valid = baseline.record.not_valid().is_none() && run.record.not_valid().is_none();
-            let failed = base_checks.len() + checks.len();
+            let failed = base_failed + checks.len();
             run_lines.push(format!(
-                "{SLICES_RUN}{}\t{}\t{}\t{round}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{failed}",
+                "{SLICES_RUN}{}\t{}\t{}\t{round}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{base_failed}",
                 report::machine_kind(),
                 E::NAME,
                 arm.name,
@@ -422,11 +445,13 @@ fn s3_slices<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
                 largest(import, |s| s.lock_held),
                 largest(import, |s| s.commit),
                 micros(import.total),
-                u8::from(valid)
+                micros(import.encode),
+                u8::from(valid),
+                checks.len()
             ));
             let numbers = format!("import max {}, baseline max {}", ms(run.stats.max), ms(baseline.stats.max));
             let verdict = if failed > 0 {
-                format!("FAIL (checks: {failed})")
+                format!("FAIL (failed checks: arm {}, baseline {base_failed})", checks.len())
             } else if baseline.stats.count < 10_000 || run.stats.count < 10_000 {
                 format!("no data (fewer than 10,000 appends); {numbers}")
             } else if run.stats.max <= bound {
@@ -442,9 +467,14 @@ fn s3_slices<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
                 &value,
             ));
         }
+        order_lines.push(format!(
+            "- round {round}: arm order {} (after baseline-{round}); slice-1 state read (encode) under the lock: {}",
+            names.join(", "),
+            encodes.join(", ")
+        ));
     }
     text.push('\n');
-    for line in detail.iter().chain(round_lines.iter()) {
+    for line in order_lines.iter().chain(detail.iter()).chain(round_lines.iter()) {
         text.push_str(line);
         text.push('\n');
     }
@@ -474,7 +504,7 @@ pub fn run(engine: &str, rounds: &[u32]) -> ExitCode {
     finish("s3-slices", result)
 }
 
-pub const INTRO: &str = "# S3 with the import in smaller slices (plan Task 4g, ruling 29; spec 20 row S3)\n\nThe workload is S3's (a 17 MB state, 10 typing tasks, one 5 MB import, one document behind one lock; the latency from the arrival at the queue to the return of the commit), on y-octo with the production limits (`octo-prod`). The import is made as k Yjs transactions of the same content (slices); each slice is its own append (the apply under the room lock, the commit after the lock); the full-state read stays one encode under the lock of the first slice; the first slice has `expectSeq`, the later ones none. A sliced import is no longer one atomic append: an import that fails after its first slice leaves a part of it in the document.\n\nArms in turn in each round: the control (the import as one update, as S3), slices of 1 MiB, slices of 256 KiB. Each round is one process with its own baseline run. Bound of today: baseline + 70 ms (the batch window 20 ms plus 50 ms). Two rules (spec 26, block S3): the own-baseline rule (each round's import max against the same round's baseline max + 70 ms) and the all-runs rule (the largest import max of the three rounds against the largest baseline max + 70 ms). R5: a run with another build process or a load average over half the cores is not valid; a timed round starts only with no other build and a load average of at most 12.0.";
+pub const INTRO: &str = "# S3 with the import in smaller slices (plan Task 4g, ruling 29; spec 20 row S3)\n\nThe workload is S3's (a 17 MB state, 10 typing tasks, one 5 MB import, one document behind one lock; the latency from the arrival at the queue to the return of the commit), on y-octo with the production limits (`octo-prod`). The import is made as k Yjs transactions of the same content (slices); each slice is its own append (the apply under the room lock, the commit after the lock); the full-state read stays one encode under the lock of the first slice; the first slice has `expectSeq`, the later ones none. A sliced import is no longer one atomic append: an import that fails after its first slice leaves a part of it in the document.\n\nArms in turn in each round, after its baseline: the control (the import as one update, as S3), slices of 1 MiB, slices of 256 KiB, in a rotated order (round 1 control, 1mib, 256kib; round 2 1mib, 256kib, control; round 3 256kib, control, 1mib), so that the warm process does not help the same arm in each round; each part gives its order and the slice-1 encode time of each arm. Timed rounds run only on Linux. Each round is one process with its own baseline run. Bound of today: baseline + 70 ms (the batch window 20 ms plus 50 ms). Two rules (spec 26, block S3): the own-baseline rule (each round's import max against the same round's baseline max + 70 ms) and the all-runs rule (the largest import max of the three rounds against the largest baseline max + 70 ms). R5: a run with another build process or a load average over half the cores is not valid; a timed round starts only with no other build and a load average of at most 12.0.";
 
 /// The rows of each arm over all the parts (`S3SLICESRUN` lines): the all-runs rule, the own-baseline rule of each
 /// round, and the ranges of the slice numbers. A row gives a verdict only when rounds 1, 2 and 3 are each there once and
@@ -487,19 +517,21 @@ pub fn overall(texts: &[String]) -> Vec<String> {
         let fields: Vec<&str> = rest.split('\t').collect();
         let numbers: Option<Vec<u64>> = fields.iter().skip(3).map(|f| f.parse().ok()).collect();
         if let (Some(machine), Some(engine), Some(arm), Some(numbers)) = (fields.first(), fields.get(1), fields.get(2), numbers)
-            && numbers.len() == 11
+            && numbers.len() == SLICES_RUN_NUMBERS
         {
             groups.entry(((*machine).to_string(), (*engine).to_string(), (*arm).to_string())).or_default().push(numbers);
         }
     }
     let mut rows = Vec::new();
     for ((machine, engine, arm), runs) in groups {
-        // [round, base max, import max, base count, import count, slices, lock max, commit max, total, valid, checks]
+        // [round, base max, import max, base count, import count, slices, lock max, commit max, total, encode, valid,
+        //  arm checks, baseline checks]; a group holds each round once, so each baseline counts once.
         let mut ids: Vec<u64> = runs.iter().map(|r| r[0]).collect();
         ids.sort_unstable();
         let ids_text = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-        let invalid = runs.iter().filter(|r| r[9] == 0).count();
-        let checks: u64 = runs.iter().map(|r| r[10]).sum();
+        let invalid = runs.iter().filter(|r| r[10] == 0).count();
+        let (arm_checks, base_checks): (u64, u64) = (runs.iter().map(|r| r[11]).sum(), runs.iter().map(|r| r[12]).sum());
+        let checks = arm_checks + base_checks;
         let base_max = runs.iter().map(|r| r[1]).max().unwrap_or(0);
         let import_max = runs.iter().map(|r| r[2]).max().unwrap_or(0);
         let enough = runs.iter().all(|r| r[3] >= 10_000 && r[4] >= 10_000);
@@ -509,14 +541,15 @@ pub fn overall(texts: &[String]) -> Vec<String> {
             format!("{} to {}", ms(low), ms(high))
         };
         let numbers = format!(
-            "rounds {ids_text}: import max {}, baseline max {}; own-baseline fails in rounds [{}]; slices {}; largest lock held {}; largest commit of one slice {}; total import time {}",
+            "rounds {ids_text}: import max {}, baseline max {}; own-baseline fails in rounds [{}]; slices {}; largest lock held {}; largest commit of one slice {}; total import time {}; slice-1 encode {}",
             ms(import_max),
             ms(base_max),
             own_fails.join(","),
             runs.first().map_or(0, |r| r[5]),
             range(6),
             range(7),
-            range(8)
+            range(8),
+            range(9)
         );
         let verdict = if !enough {
             "no data (fewer than 10,000 appends)".to_string()
@@ -530,7 +563,7 @@ pub fn overall(texts: &[String]) -> Vec<String> {
             format!("FAIL, both rules ({numbers})")
         };
         let value = if checks > 0 {
-            format!("FAIL (failed checks or errors: {checks}); {numbers}")
+            format!("FAIL (failed checks or errors: {checks}: arm {arm_checks}, baselines {base_checks}); {numbers}")
         } else if ids != [1, 2, 3] {
             format!("no data (incomplete: need 1,2,3 once each, have {ids_text}); numbers, information only: {numbers}")
         } else if invalid > 0 {
@@ -545,33 +578,40 @@ pub fn overall(texts: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{overall, slices_of};
+    use super::{arm_order, overall, slices_of};
     use crate::client::MapClient;
-    use crate::load::{cell_key, cell_text, import_update, workbook_state};
+    use crate::load::{import_update, workbook_state};
 
     #[test]
-    fn slices_stay_under_the_limit_and_hold_the_whole_import() {
+    fn slices_stay_under_the_limit_and_give_the_same_map_as_the_whole_import() {
         let base = workbook_state(600);
         let whole = import_update(&base, 88, 0, 400, "import").expect("whole import");
         let limit = 16 * 1024;
         let slices = slices_of(&base, whole.len(), (88, 0, 400, "import"), limit).expect("slices");
         assert!(slices.len() > 1, "{} slices", slices.len());
         assert!(slices.iter().all(|s| s.len() <= limit));
-        let doc = MapClient::new(5);
-        doc.apply(&base).expect("base");
+        let sliced = MapClient::new(5);
+        sliced.apply(&base).expect("base");
         for slice in &slices {
-            doc.apply(slice).expect("slice");
+            sliced.apply(slice).expect("slice");
         }
-        let cells = doc.map_json("cells");
-        for i in [0, 199, 399] {
-            assert_eq!(cells[cell_key(i)].as_str(), Some(cell_text(i, "import").as_str()));
-        }
-        assert_eq!(cells[cell_key(400)].as_str(), Some(cell_text(400, "base").as_str()));
+        let one = MapClient::new(6);
+        one.apply(&base).expect("base");
+        one.apply(&whole).expect("whole");
+        assert_eq!(sliced.map_json("cells"), one.map_json("cells"));
+        assert_ne!(one.map_json("cells"), MapClient::new(7).map_json("cells"));
+    }
+
+    #[test]
+    fn each_arm_is_first_in_one_round() {
+        assert_eq!(arm_order(1), [0, 1, 2]);
+        assert_eq!(arm_order(2), [1, 2, 0]);
+        assert_eq!(arm_order(3), [2, 0, 1]);
     }
 
     fn line(arm: &str, round: u32, base: u64, import: u64, valid: u8, checks: u64) -> String {
         format!(
-            "x\nS3SLICESRUN\tlinux\tocto-prod\t{arm}\t{round}\t{base}\t{import}\t30000\t30000\t5\t9000\t20000\t300000\t{valid}\t{checks}\n"
+            "x\nS3SLICESRUN\tlinux\tocto-prod\t{arm}\t{round}\t{base}\t{import}\t30000\t30000\t5\t9000\t20000\t300000\t30000\t{valid}\t{checks}\t0\n"
         )
     }
 
@@ -596,6 +636,11 @@ mod tests {
         let invalid = overall(&[1, 2, 3].map(|r| line("1mib", r, 5_000, 30_000, u8::from(r != 3), 0)));
         assert!(invalid[0].contains("not valid (R5: 1 of 3 runs)"), "{invalid:?}");
         let failed = overall(&[line("1mib", 1, 5_000, 30_000, 1, 2)]);
-        assert!(failed[0].contains("FAIL (failed checks or errors: 2)"), "{failed:?}");
+        assert!(failed[0].contains("FAIL (failed checks or errors: 2: arm 2, baselines 0)"), "{failed:?}");
+        // A failed baseline counts once in each arm's row (its own field), not once more for each arm.
+        let base_failed =
+            "x\nS3SLICESRUN\tlinux\tocto-prod\t1mib\t1\t5000\t30000\t30000\t30000\t5\t9000\t20000\t300000\t30000\t1\t0\t1\n".to_string();
+        let rows = overall(&[base_failed]);
+        assert!(rows[0].contains("FAIL (failed checks or errors: 1: arm 0, baselines 1)"), "{rows:?}");
     }
 }

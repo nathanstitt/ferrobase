@@ -19,9 +19,9 @@
 //!   yjs-2d3 report <s1|s2|s3|s3-slices|s4|s4-checkpoint|s6>   (joins the part files into results/<spike>.md)
 //!
 //! `--smoke`: short windows that only prove that the code paths work; no part file is written.
-//! `YJS_2D3_REQUIRE_IDLE=1`: a timed part (s3, s3-slices, s4, s6) prints `busy` and stops when another build process
-//! runs; s3-slices also when the load average is over 12.0 at its start. A timed s4-checkpoint run always has that gate
-//! (with or without the variable), and is refused on a machine that is not Linux.
+//! `YJS_2D3_REQUIRE_IDLE=1`: a timed part (s3, s4, s6) prints `busy` and stops when another build process runs. A timed
+//! s3-slices round or s4-checkpoint run always has the start gate (no other build, load average at most 12.0; with or
+//! without the variable), and is refused on a machine that is not Linux.
 #![forbid(unsafe_code)]
 mod apifit;
 mod backup;
