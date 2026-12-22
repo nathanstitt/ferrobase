@@ -52,10 +52,10 @@ sha2.workspace = true
 
 # `user`: the effective uid and the passwd lookup of the uid checks (ruling 26). `fs` and `dir`: the walk of the root
 # helper by descriptors (`openat`, `fstat`, `fstatat`, `fchown`, `fchownat`, `fchmod`, `mkdirat`, `renameat`,
-# `unlinkat`, `Dir::from_fd`, `umask`). `signal`: the signal to the process group of a child. Safe functions only: the
-# workspace's `unsafe_code = "forbid"` holds.
+# `unlinkat`, `Dir::from_fd`, `umask`). `signal`: the signal to the process group of a child. `resource`: the
+# `RLIMIT_NOFILE` check of the start (checklist 42). Safe functions only: the workspace's `unsafe_code = "forbid"` holds.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["user", "fs", "dir", "signal"] }
+nix = { version = "=0.30.1", default-features = false, features = ["user", "fs", "dir", "signal", "resource"] }
 
 [dev-dependencies]
 # The test seams of the crate (ruling 41), as `crates/ferrobase/Cargo.toml` does for its own.

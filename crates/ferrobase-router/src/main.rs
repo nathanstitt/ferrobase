@@ -224,6 +224,8 @@ fn init_helper_log() {
 }
 
 fn main() -> ExitCode {
+    // Each file and directory that the router makes is of its own uid only, from the first one (ruling 3, checklist 43).
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     let args = Args::parse();
     let Some(root) = args.root else {
         eprintln!("ferrobase-router: --root <dir> is required");

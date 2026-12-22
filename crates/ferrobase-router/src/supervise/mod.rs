@@ -1,0 +1,441 @@
+//! The shard processes on the router's side (plan 9-2, rulings 16-19, 26, 41, 45-47): the uid slots, the start of a
+//! shard through [`Privileged`], its ready line, its log lines, its crash and back-off, and the stop of all shards.
+//!
+//! Each spawn, signal, change of owner and cgroup write goes through [`Privileged`], so the logic is the same in
+//! `Direct` and in `Helper` mode; this module never starts a process or sends a signal itself. The reap of leftover
+//! shards is no step of this module: the router's start calls `Privileged::reap` after the lock of the root (ruling 46).
+mod child;
+pub mod client;
+pub mod logs;
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use ferrobase_sync::time::Timer;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Notify, broadcast, watch};
+
+pub use self::client::{ControlAnswer, ShardClient, ShardRefusal};
+use crate::{
+    cgroup::Limits,
+    forms::Hidden,
+    helper::checks::CGROUP_CONTROLLERS,
+    privileged::{ChildId, PrivError, Privileged},
+    settings::{RouterSettings, ShardsSettings},
+    uids::{Slot, Slots},
+};
+
+/// The longest wait for the ready line of a shard, on the router's timer (ruling 16).
+pub const READY_WAIT: Duration = Duration::from_secs(30);
+
+/// The time between the SIGTERM and the SIGKILL of a stop of the router (ruling 19).
+pub const STOP_GRACE: Duration = crate::child::KILL_AFTER;
+
+/// The first back-off after a crash of a shard key (ruling 18); it doubles for each crash of the key in
+/// [`CRASH_WINDOW`], up to [`BACK_OFF_MOST`].
+pub const BACK_OFF_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest back-off after crashes.
+pub const BACK_OFF_MOST: Duration = Duration::from_secs(60);
+
+/// The window in which the crashes of one shard key count for its back-off.
+pub const CRASH_WINDOW: Duration = Duration::from_secs(600);
+
+/// The time that a slot rests after the root helper called it `busy`: the longest wait of the helper for what an
+/// exited child left, after which a quarantined slot is checked each second (Task 3b).
+pub const BUSY_REST: Duration = crate::child::CLEAR_BOUND;
+
+/// The most shards of one key: the number of a shard name has 1 to 6 digits.
+pub const MAX_NUMBER: u32 = 999_999;
+
+/// The open descriptors that one permitted connection can need: the client, the shard and one more (checklist 42).
+pub const FILES_PER_CONNECTION: u64 = 3;
+
+/// The key of a shard (ruling 8): the canonical path of the app directory and the SHA-256 of the `ferrobase` binary.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ShardKey {
+    /// The canonical path of the app directory.
+    pub app: PathBuf,
+    /// The SHA-256 of the `ferrobase` binary.
+    pub binary: [u8; 32],
+}
+
+impl ShardKey {
+    /// The 12 lower hex characters of the name of a shard of this key: the start of the SHA-256 of the app path, a
+    /// zero byte, and the hash of the binary.
+    #[must_use]
+    pub fn hex12(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.app.as_os_str().as_encoded_bytes());
+        hasher.update([0u8]);
+        hasher.update(self.binary);
+        hasher.finalize().iter().take(6).map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// The end of a shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardExit {
+    /// The shard name.
+    pub name: String,
+    /// Its key.
+    pub key: ShardKey,
+    /// Its generation.
+    pub generation: u64,
+    /// Its exit code.
+    pub code: Option<i32>,
+    /// The signal that ended it.
+    pub signal: Option<i32>,
+    /// True when the shard ended by itself (any code), not after a stop of the router: a crash (ruling 18).
+    pub crashed: bool,
+    /// True when the connection of the child ended with no exit (the loss of the root helper, ruling 40): the slot
+    /// stays taken and the directories stay with the slot's uid.
+    pub lost: bool,
+    /// The back-off of the key after a crash: no shard of the key starts before it passed.
+    pub back_off: Option<Duration>,
+}
+
+/// A started shard (ruling 47): the uid is the slot's.
+#[derive(Debug, Clone)]
+pub struct ShardHandle {
+    /// The shard name: `shard-<12 hex of the key>-<n>`.
+    pub name: String,
+    /// Its key.
+    pub key: ShardKey,
+    /// Its generation: the directory of its sockets.
+    pub generation: u64,
+    /// The config socket.
+    pub config: PathBuf,
+    /// The HTTP socket.
+    pub http: PathBuf,
+    /// The listener socket.
+    pub listen: PathBuf,
+    /// The pid.
+    pub pid: u32,
+    /// The child id for [`Privileged::signal`].
+    pub child: ChildId,
+    /// The slot of the range (`Helper` mode).
+    pub slot: Option<Slot>,
+    /// `shard.maxOrgs`.
+    pub cap: usize,
+    ended: watch::Receiver<Option<ShardExit>>,
+}
+
+impl ShardHandle {
+    /// The client of the config socket, with the time limits on `timer`.
+    #[must_use]
+    pub fn client(&self, timer: Arc<dyn Timer>) -> ShardClient {
+        ShardClient::new(self.config.clone(), timer)
+    }
+
+    /// Ends at the exit of the shard (checklist 6): a caller that waits for an answer of the shard waits for this too.
+    pub async fn ended(&self) -> ShardExit {
+        let mut ended = self.ended.clone();
+        let seen = ended.wait_for(Option::is_some).await.ok().and_then(|exit| exit.clone());
+        seen.unwrap_or_else(|| ShardExit {
+            name: self.name.clone(),
+            key: self.key.clone(),
+            generation: self.generation,
+            code: None,
+            signal: None,
+            crashed: true,
+            lost: true,
+            back_off: None,
+        })
+    }
+}
+
+/// An error of the start of a shard, or of the start of [`Shards`].
+#[derive(Debug, thiserror::Error)]
+pub enum SuperviseError {
+    /// `shards.max` shards run.
+    #[error("{0} shards run, the most that shards.max permits")]
+    Full(usize),
+    /// Each slot of the uid range is taken or rests.
+    #[error("no slot of the uid range is free")]
+    NoSlot,
+    /// Each number of a shard name of this key is in use.
+    #[error("each number of a shard name of this key is in use")]
+    NoName,
+    /// The key backs off after a crash (ruling 18).
+    #[error("the shards of this key back off after a crash; the next start is in {retry_after:?}")]
+    BackOff {
+        /// The time to the end of the back-off.
+        retry_after: Duration,
+    },
+    /// A directory or the pid file of the shard cannot be made.
+    #[error("the shard {name}: cannot make {path}: {source}")]
+    Dirs {
+        /// The shard name.
+        name: String,
+        /// The path.
+        path: PathBuf,
+        /// The error of the system.
+        source: std::io::Error,
+    },
+    /// A privileged step (a change of owner, the spawn) failed.
+    #[error("the shard {name}: {source}")]
+    Privileged {
+        /// The shard name.
+        name: String,
+        /// The error of the step.
+        source: PrivError,
+    },
+    /// The ready line is not valid, or names other socket paths than the router gave: the shard is killed.
+    #[error("the shard {name} wrote a ready line that does not name its three socket paths; it is killed")]
+    BadReady {
+        /// The shard name.
+        name: String,
+    },
+    /// No ready line came in [`READY_WAIT`]: the shard is killed.
+    #[error("the shard {name} wrote no ready line in {READY_WAIT:?}; it is killed")]
+    NoReady {
+        /// The shard name.
+        name: String,
+    },
+    /// The shard ended before its ready line.
+    #[error("the shard {} ended before its ready line (code {:?}, signal {:?}: {})", .0.name, .0.code, .0.signal, logs::meaning(.0.code))]
+    Ended(Box<ShardExit>),
+    /// A start error of [`Shards`]: the settings of the cgroups.
+    #[error("{0}")]
+    Settings(String),
+}
+
+/// A live shard of the table.
+#[derive(Debug)]
+struct Live {
+    key: ShardKey,
+    generation: u64,
+    slot: Option<Slot>,
+    /// The child, after the spawn.
+    child: Option<ChildId>,
+    /// True after the router asked it to stop: its exit is no crash.
+    stopping: bool,
+    /// The exit, for each [`ShardHandle::ended`].
+    ended: watch::Sender<Option<ShardExit>>,
+}
+
+/// The table of the shards.
+#[derive(Debug)]
+struct State {
+    slots: Option<Slots>,
+    live: BTreeMap<String, Live>,
+    next_generation: u64,
+    crashes: HashMap<ShardKey, Vec<i64>>,
+    backing_off: HashMap<ShardKey, i64>,
+}
+
+/// What the shards share.
+struct Inner {
+    privileged: Arc<Privileged>,
+    timer: Arc<dyn Timer>,
+    root: PathBuf,
+    helper_mode: bool,
+    set: BTreeMap<String, String>,
+    shard_memory_mb: Option<u64>,
+    limits: Option<Limits>,
+    max: usize,
+    sentry_dsn: Option<Hidden>,
+    state: Mutex<State>,
+    exits: broadcast::Sender<ShardExit>,
+    emptied: Notify,
+    /// Each form that a start sent (a test seam).
+    #[cfg(feature = "test-support")]
+    sent: Mutex<Vec<crate::forms::SpawnForm>>,
+}
+
+/// The shard processes of one router.
+#[derive(Clone)]
+pub struct Shards {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Shards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shards").field("root", &self.inner.root).field("helper_mode", &self.inner.helper_mode).finish_non_exhaustive()
+    }
+}
+
+/// The lock of the table: a panic of another holder does not stop the router.
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// True, with one `warn`, when the soft limit `soft` of open descriptors is lower than [`FILES_PER_CONNECTION`] for each
+/// connection that the settings permit (checklist 42): the pooled connections to the shards (`shards.max` ×
+/// `shards.poolPerShard`), each with its client.
+#[must_use]
+pub fn check_nofile(soft: u64, shards: &ShardsSettings) -> bool {
+    let connections = u64::try_from(shards.max.saturating_mul(shards.pool_per_shard)).unwrap_or(u64::MAX);
+    let need = connections.saturating_mul(FILES_PER_CONNECTION);
+    let low = soft < need;
+    if low {
+        tracing::warn!(soft, need, connections, "nofile_low: RLIMIT_NOFILE is lower than 3 open files for each permitted connection");
+    }
+    low
+}
+
+/// The soft limit of open descriptors of the process.
+fn soft_nofile() -> Option<u64> {
+    match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE) {
+        Ok((soft, _)) => Some(soft),
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot read RLIMIT_NOFILE");
+            None
+        }
+    }
+}
+
+/// The limits of the cgroup of each shard (ruling 17), or `None` with one `warn` when no `shards.cgroupRoot` is set. In
+/// `Direct` mode the router writes the cgroup files itself, so it checks `cgroup.subtree_control` of the root here (in
+/// `Helper` mode the helper checks it at its start).
+fn cgroup_limits(shards: &ShardsSettings, helper_mode: bool) -> Result<Option<Limits>, SuperviseError> {
+    let Some(root) = &shards.cgroup_root else {
+        tracing::warn!(
+            "cgroups_off: shards.cgroupRoot is not set, so the shards run with no cgroup and no hard memory bound (set it on a Linux production host)"
+        );
+        return Ok(None);
+    };
+    let (Some(memory_mb), Some(pids), Some(cpu)) = (shards.memory_mb, shards.pids, shards.cpu) else {
+        return Err(SuperviseError::Settings("shards.cgroupRoot needs shards.memoryMb, shards.pids and shards.cpu".to_string()));
+    };
+    if !helper_mode {
+        let control = root.join("cgroup.subtree_control");
+        let text = std::fs::read_to_string(&control)
+            .map_err(|error| SuperviseError::Settings(format!("shards.cgroupRoot: cannot read {}: {error}", control.display())))?;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if let Some(missing) = CGROUP_CONTROLLERS.iter().find(|wanted| !words.contains(wanted)) {
+            return Err(SuperviseError::Settings(format!(
+                "shards.cgroupRoot: {} does not hold {missing} (it must hold memory pids cpu)",
+                control.display()
+            )));
+        }
+    }
+    Ok(Some(Limits { memory_mb, pids, cpu }))
+}
+
+impl Shards {
+    /// The shards of the router of `settings`, with the privileged steps of `privileged` and the waits on `timer`. The
+    /// start checks: a `shards.cgroupRoot` needs its three limits, and in `Direct` mode a `cgroup.subtree_control` with
+    /// `memory pids cpu`; no `shards.cgroupRoot` gives one `warn`; a low `RLIMIT_NOFILE` gives one `warn`.
+    ///
+    /// # Errors
+    ///
+    /// [`SuperviseError::Settings`].
+    pub fn new(settings: &RouterSettings, privileged: Arc<Privileged>, timer: Arc<dyn Timer>) -> Result<Shards, SuperviseError> {
+        let helper_mode = matches!(*privileged, Privileged::Helper(_));
+        let limits = cgroup_limits(&settings.shards, helper_mode)?;
+        if let Some(soft) = soft_nofile() {
+            let _ = check_nofile(soft, &settings.shards);
+        }
+        let slots = helper_mode.then(|| Slots::new(settings.shards.uid_range.unwrap_or(0)));
+        let next_generation = u64::try_from(timer.now_ms()).unwrap_or(0).max(1);
+        let state = State { slots, live: BTreeMap::new(), next_generation, crashes: HashMap::new(), backing_off: HashMap::new() };
+        let inner = Inner {
+            privileged,
+            timer,
+            root: settings.root.clone(),
+            helper_mode,
+            set: settings.shards.set.clone(),
+            shard_memory_mb: settings.shards.memory_mb.map(|_| settings.shards.shard_memory_mb()),
+            limits,
+            max: settings.shards.max,
+            sentry_dsn: settings.shard_sentry_dsn.as_ref().map(|dsn| Hidden(dsn.expose().to_string())),
+            state: Mutex::new(state),
+            exits: broadcast::channel(64).0,
+            emptied: Notify::new(),
+            #[cfg(feature = "test-support")]
+            sent: Mutex::new(Vec::new()),
+        };
+        Ok(Shards { inner: Arc::new(inner) })
+    }
+
+    /// The exits of the shards, each once.
+    #[must_use]
+    pub fn exited(&self) -> broadcast::Receiver<ShardExit> {
+        self.inner.exits.subscribe()
+    }
+
+    /// The count of live shards (also those that start or end).
+    #[must_use]
+    pub fn live(&self) -> usize {
+        lock(&self.inner.state).live.len()
+    }
+
+    /// The forms that the starts sent, in order (a test seam).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn sent_forms(&self) -> Vec<crate::forms::SpawnForm> {
+        self.inner.sent.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Starts a shard of `key` with `shard.maxOrgs` = `cap` and waits for its ready line (ruling 16).
+    ///
+    /// # Errors
+    ///
+    /// A [`SuperviseError`]: a full table or uid range, a back-off, a failed step, or a bad or missing ready line (the
+    /// shard is then killed).
+    pub async fn start(&self, key: &ShardKey, cap: usize) -> Result<ShardHandle, SuperviseError> {
+        child::start(&self.inner, key, cap).await
+    }
+
+    /// Stops each shard (ruling 19): SIGTERM through [`Privileged::signal`], then SIGKILL to each shard that lives after
+    /// `grace` on the timer (with `cgroup.kill` when it has a cgroup); it ends when each shard ended and its
+    /// directories went back.
+    pub async fn stop_all(&self, grace: Duration) {
+        let children: Vec<(String, ChildId)> = {
+            let mut state = lock(&self.inner.state);
+            state
+                .live
+                .iter_mut()
+                .filter_map(|(name, live)| {
+                    live.stopping = true;
+                    live.child.map(|child| (name.clone(), child))
+                })
+                .collect()
+        };
+        for (name, child) in &children {
+            if let Err(error) = self.inner.privileged.signal(*child, crate::child::Sig::Term).await {
+                tracing::info!(shard = %name, error = %error, "the SIGTERM of a stop did not go out: the shard ended");
+            }
+        }
+        let wait = self.inner.timer.sleep(grace);
+        tokio::select! {
+            () = self.emptied() => return,
+            () = wait => {}
+        }
+        let left: Vec<(String, ChildId)> = {
+            let state = lock(&self.inner.state);
+            state.live.iter().filter_map(|(name, live)| live.child.map(|child| (name.clone(), child))).collect()
+        };
+        for (name, child) in &left {
+            tracing::warn!(shard = %name, "a shard lives after the grace of the stop; it gets SIGKILL");
+            if let Err(error) = self.inner.privileged.signal(*child, crate::child::Sig::Kill).await {
+                tracing::info!(shard = %name, error = %error, "the SIGKILL of a stop did not go out: the shard ended");
+            }
+        }
+        self.emptied().await;
+    }
+
+    /// Ends when the table has no shard.
+    async fn emptied(&self) {
+        loop {
+            let notified = self.inner.emptied.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock(&self.inner.state).live.is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The three socket paths of a generation directory.
+fn socket_paths(run: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (run.join("config.sock"), run.join("http.sock"), run.join("listen.sock"))
+}

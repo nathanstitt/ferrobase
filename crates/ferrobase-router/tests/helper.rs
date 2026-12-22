@@ -38,7 +38,7 @@ use ferrobase_sync::{test_support::HANG_GUARD, test_support::TestClock, time::Ti
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt as _, net::UnixStream, sync::broadcast};
 
-use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir};
+use crate::common::{fake_bin, ferrobase_bin, mode_of, private_dir, real_shard};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The harness.
@@ -1459,32 +1459,6 @@ async fn h13_the_log_holds_no_value() {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // H14 reap.
-
-/// A real `ferrobase shard` with its sockets in `dir` (0700), and its pid after the ready line.
-async fn real_shard(dir: &Path) -> (tokio::process::Child, u32) {
-    use tokio::io::AsyncBufReadExt as _;
-    let socket = |name: &str| dir.join(name);
-    let mut child = tokio::process::Command::new(ferrobase_bin())
-        .arg("shard")
-        .arg("--config-socket")
-        .arg(socket("config.sock"))
-        .arg("--http-socket")
-        .arg(socket("http.sock"))
-        .arg("--listen-socket")
-        .arg(socket("listen.sock"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    tokio::time::timeout(HANG_GUARD, stdout.read_line(&mut line)).await.expect("the ready line").unwrap();
-    assert!(line.contains("\"ready\""), "{line}");
-    let pid = child.id().unwrap();
-    (child, pid)
-}
 
 /// A root with `run/` (0711) and the generation directory `run/<SHARD>/<generation>/` (0700).
 fn root_with_run(parent: &Path, generation: u64) -> PathBuf {

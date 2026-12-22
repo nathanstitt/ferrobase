@@ -1,0 +1,954 @@
+//! The shard processes on the router's side (plan 9-2, Task 4: U1-U14).
+//!
+//! The tests run `Shards` in the test's process over `Privileged::Direct` or over the in-process helper of ruling 41
+//! (`HelperConfig::for_test`), on a `TestClock`. A shard is a fake `ferrobase` (a shell script that writes the ready line
+//! from its arguments) where the test needs one that ignores SIGTERM or writes given lines, else the real `ferrobase`.
+//! The router's start (the lock, the reap, the ready line) runs as a child process (`ferrobase-router serve`). The
+//! client tests use `FakeShard`. The steps that need root are in `tests/root_uid.rs` (RU1).
+//!
+//! Test rules: no sleep, no poll, no fixed port; `HANG_GUARD` is a failure path only. Each refusal has a twin that
+//! passes.
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use ferrobase_router::{
+    child::Sig,
+    forms::{ChildSpec, Layout, SpawnForm, child_spec},
+    helper::{self, HelperConfig, checks::HelloFields},
+    lines::MAX_LINE,
+    lock::RootLock,
+    privileged::{Code, Direct, Expect, HelperClient, PrivError, Privileged, sha256_file},
+    root::Root,
+    settings::{PrivMode, RouterSettings},
+    supervise::{
+        BACK_OFF_FIRST, BUSY_REST, STOP_GRACE, ShardExit, ShardHandle, ShardKey, Shards, SuperviseError, check_nofile,
+        client::{MAX_ANSWER, ShardClient, ShardRefusal, keep_known},
+    },
+    test_support::FakeShard,
+    uids::{Slot, Slots, UidMap, UidRange},
+};
+use ferrobase_shard_protocol::{OpenBody, OrgReport, OrgState};
+use ferrobase_sync::{
+    test_support::{HANG_GUARD, TestClock},
+    time::Timer,
+};
+use serde_json::{Value, json};
+use tokio::{io::AsyncBufReadExt as _, sync::broadcast};
+
+use crate::common::{MINIMAL, fake_bin, ferrobase_bin, private_dir, real_shard};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The harness.
+
+/// The first uid of the range of the in-process helper (`HelperConfig::for_test`).
+const UID_BASE: u32 = 3_999_100;
+
+/// The count of uids of the range of the in-process helper.
+const UID_RANGE: u32 = 8;
+
+/// The start of a fake `ferrobase`: for `shard`, the ready line that names the three socket paths of its arguments.
+const READY: &str = r#"if [ "$1" = shard ]; then printf '{"event":"ready","configSocket":"%s","httpSocket":"%s","listenSocket":"%s"}\n' "$3" "$5" "$7"; fi"#;
+
+/// A fake shard that writes its ready line and lives.
+fn living() -> String {
+    format!("{READY}\nexec sleep 300")
+}
+
+/// The mode of the privileged steps of a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Direct,
+    Helper,
+}
+
+/// The test's own uid and gid.
+fn own_ids() -> (u32, u32) {
+    (nix::unistd::geteuid().as_raw(), nix::unistd::getegid().as_raw())
+}
+
+/// A shard key of the tests.
+fn key(app: &str) -> ShardKey {
+    ShardKey { app: PathBuf::from(app), binary: [7; 32] }
+}
+
+/// The `router.toml` of a test: the binary `bin`, then `router_extra` in `[router]`, then `[shards]` with `shards`.
+fn settings_text(bin: &Path, router_extra: &str, shards: &str) -> String {
+    format!(
+        "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n{router_extra}\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[shards]\ncap = 3\n{shards}\n",
+        bin.display()
+    )
+}
+
+/// The `Shards` of a test, with its root, its clock and its privileged steps.
+struct World {
+    _parent: tempfile::TempDir,
+    root: PathBuf,
+    bin: PathBuf,
+    clock: TestClock,
+    timer: Arc<dyn Timer>,
+    privileged: Arc<Privileged>,
+    shards: Shards,
+    exits: broadcast::Receiver<ShardExit>,
+    helper: Option<tokio::task::JoinHandle<Result<(), helper::HelperError>>>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(task) = &self.helper {
+            task.abort();
+        }
+    }
+}
+
+/// What a [`World`] takes: the mode, the fake script (or the real `ferrobase`), and the settings.
+struct Setup<'a> {
+    mode: Mode,
+    body: Option<&'a str>,
+    router_extra: &'a str,
+    shards: &'a str,
+    cgroup_root: Option<&'a Path>,
+}
+
+impl<'a> Setup<'a> {
+    fn new(mode: Mode, body: Option<&'a str>) -> Setup<'a> {
+        Setup { mode, body, router_extra: "", shards: "", cgroup_root: None }
+    }
+}
+
+impl World {
+    async fn start(setup: Setup<'_>) -> World {
+        let parent = private_dir();
+        let root = parent.path().join("root");
+        let bin = match setup.body {
+            Some(body) => fake_bin(parent.path(), "ferrobase", body),
+            None => ferrobase_bin(),
+        };
+        let clock = TestClock::at(1_000_000);
+        let timer: Arc<dyn Timer> = Arc::new(clock.clone());
+        let mut shards_toml = setup.shards.to_string();
+        if setup.mode == Mode::Helper {
+            shards_toml.push_str(&format!("\nuidBase = {UID_BASE}\n"));
+            if !setup.shards.contains("uidRange") {
+                shards_toml.push_str(&format!("uidRange = {UID_RANGE}\n"));
+            }
+        }
+        if let Some(cgroup) = setup.cgroup_root {
+            shards_toml.push_str(&format!("\ncgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroup.display()));
+        }
+        let text = settings_text(&bin, setup.router_extra, &shards_toml);
+        let settings = RouterSettings::parse(root.clone(), &text).unwrap();
+        let (privileged, helper) = match setup.mode {
+            Mode::Direct => {
+                std::fs::create_dir(&root).unwrap();
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::write(root.join("router.toml"), &text).unwrap();
+                std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+                Root::check(&root, PrivMode::Direct).unwrap();
+                (Privileged::Direct(Direct::with(&root, &bin, setup.cgroup_root, Arc::clone(&timer)).unwrap()), None)
+            }
+            Mode::Helper => {
+                let config = HelperConfig::for_test(&root, &bin);
+                let mut events = config.events();
+                let task = ferrobase_spawn::spawn(helper::serve(config, Arc::clone(&timer)));
+                tokio::time::timeout(HANG_GUARD, async {
+                    while events.recv().await.unwrap() != ferrobase_router::child::RunEvent::Serving {}
+                })
+                .await
+                .expect("the helper serves");
+                let (uid, gid) = own_ids();
+                let fields = HelloFields {
+                    uid_base: UID_BASE,
+                    uid_range: UID_RANGE,
+                    router_uid: uid,
+                    router_gid: gid,
+                    binary_sha256: sha256_file(&bin).unwrap(),
+                    cgroup_root: None,
+                };
+                let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+                (Privileged::Helper(client), Some(task))
+            }
+        };
+        let privileged = Arc::new(privileged);
+        let shards = Shards::new(&settings, Arc::clone(&privileged), Arc::clone(&timer)).unwrap();
+        let exits = shards.exited();
+        World { _parent: parent, root, bin, clock, timer, privileged, shards, exits, helper }
+    }
+
+    /// The next exit of a shard.
+    async fn exit(&mut self) -> ShardExit {
+        tokio::time::timeout(HANG_GUARD, self.exits.recv()).await.expect("an exit came").unwrap()
+    }
+
+    /// The path below the root.
+    fn path(&self, below: &str) -> PathBuf {
+        self.root.join(below)
+    }
+
+    /// The paths of the shard `handle` below the root: its generation directory, its pid file and `shards/<name>/`.
+    fn shard_paths(&self, handle: &ShardHandle) -> (PathBuf, PathBuf, PathBuf) {
+        let run = self.root.join("run").join(&handle.name);
+        (
+            run.join(handle.generation.to_string()),
+            run.join(format!("{}.pid", handle.generation)),
+            self.root.join("shards").join(&handle.name),
+        )
+    }
+}
+
+/// Sends SIGKILL to the process `pid` from the test, as a crash.
+fn kill(pid: u32) {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap()), nix::sys::signal::Signal::SIGKILL).unwrap();
+}
+
+/// The uids of the in-process helper's range with no own ids: the uids that the real helper sets.
+fn helper_ids() -> UidMap {
+    let (uid, gid) = own_ids();
+    UidMap { root_uid: 0, router_uid: uid, router_gid: gid, range: Some(UidRange { base: UID_BASE, count: UID_RANGE }), own: None }
+}
+
+/// The uids of `Direct` mode.
+fn direct_ids() -> UidMap {
+    let (uid, gid) = own_ids();
+    UidMap { root_uid: uid, router_uid: uid, router_gid: gid, range: None, own: Some((uid, gid)) }
+}
+
+/// The names of the environment of a spec.
+fn env_names(spec: &ChildSpec) -> BTreeSet<String> {
+    spec.env.iter().map(|(name, _)| name.to_string_lossy().into_owned()).collect()
+}
+
+/// The value of the environment variable `name` of a spec.
+fn env_value(spec: &ChildSpec, name: &str) -> String {
+    spec.env.iter().find(|(found, _)| found == name).map(|(_, value)| value.to_string_lossy().into_owned()).unwrap()
+}
+
+/// The arguments of a spec as text.
+fn args_of(spec: &ChildSpec) -> Vec<String> {
+    spec.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U1 the ready line.
+
+/// U1: a real `ferrobase shard` starts; its ready line names the three paths that the router gave; `stats` answers
+/// with the cap; the stop ends it in order (no crash) and removes its directories.
+#[tokio::test]
+async fn u1_a_real_shard_starts_and_answers_stats() {
+    let mut world = World::start(Setup::new(Mode::Direct, None)).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 2).await.unwrap();
+    let run = world.root.join("run").join(&handle.name).join(handle.generation.to_string());
+    assert_eq!(
+        (handle.config.clone(), handle.http.clone(), handle.listen.clone()),
+        (run.join("config.sock"), run.join("http.sock"), run.join("listen.sock"))
+    );
+    assert!(handle.name.starts_with(&format!("shard-{}-", key("/srv/apps/one").hex12())), "{}", handle.name);
+    let stats = handle.client(Arc::clone(&world.timer)).stats().await.unwrap();
+    assert_eq!(stats.ceilings.max_orgs, 2, "shard.maxOrgs is the cap");
+    assert_eq!(stats.orgs, 0);
+    world.shards.stop_all(STOP_GRACE).await;
+    let exit = world.exit().await;
+    assert_eq!((exit.name.as_str(), exit.crashed, exit.code), (handle.name.as_str(), false, Some(0)), "{exit:?}");
+    let (run, pid_file, dirs) = world.shard_paths(&handle);
+    assert!(!run.exists() && !pid_file.exists() && !dirs.exists());
+}
+
+/// U1: a fake shard whose ready line names other paths is killed and the start fails; the twin with the right paths
+/// starts.
+#[tokio::test]
+async fn u1_a_ready_line_with_other_paths_is_killed() {
+    let swapped = r#"printf '{"event":"ready","configSocket":"%s","httpSocket":"%s","listenSocket":"%s"}\n' "$5" "$3" "$7"
+exec sleep 300"#;
+    let mut world = World::start(Setup::new(Mode::Direct, Some(swapped))).await;
+    let error = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap_err();
+    assert!(matches!(error, SuperviseError::BadReady { .. }), "{error}");
+    let exit = world.exit().await;
+    assert_eq!(exit.signal, Some(9), "the shard is killed: {exit:?}");
+    assert_eq!(world.shards.live(), 0);
+
+    let mut twin = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let handle = twin.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    assert!(handle.pid > 0);
+    kill(handle.pid);
+    twin.exit().await;
+}
+
+/// U1: a shard that writes no ready line in 30 s on the timer is killed (the twin: the ready line comes at once, as in
+/// the test above).
+#[tokio::test]
+async fn u1_no_ready_line_in_30_s_is_a_kill() {
+    let world = World::start(Setup::new(Mode::Direct, Some("exec sleep 300"))).await;
+    let before = world.clock.waits();
+    let shards = world.shards.clone();
+    let start = ferrobase_spawn::spawn(async move { shards.start(&key("/srv/apps/one"), 1).await });
+    tokio::time::timeout(HANG_GUARD, world.clock.sleeping(before + 2)).await.expect("the ready wait waits on the clock");
+    assert!(!start.is_finished(), "no ready line: the start waits");
+    world.clock.advance(ferrobase_router::supervise::READY_WAIT);
+    let error = tokio::time::timeout(HANG_GUARD, start).await.expect("the start ended").unwrap().unwrap_err();
+    assert!(matches!(error, SuperviseError::NoReady { .. }), "{error}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U2 the environment, the descriptors and the tmp directory.
+
+/// U2: the `ChildSpec` of the form that the start sent holds only the names of ruling 16 (with a Sentry DSN), `HOME`
+/// and `TMPDIR` are the shard's own directories; the pid file is written after the spawn; after the exit the shard's
+/// `tmp`, its generation directory and its pid file are gone.
+#[tokio::test]
+async fn u2_the_child_env_and_the_tmp_after_the_exit() {
+    let dsn = "shardSentryDsn =\"https://key@sentry.example.test/1\"";
+    let mut world = World::start(Setup { router_extra: dsn, ..Setup::new(Mode::Direct, Some(&living())) }).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let forms = world.shards.sent_forms();
+    let [form] = forms.as_slice() else { panic!("one form: {forms:?}") };
+    let layout = Layout { root: world.root.clone(), ferrobase_bin: world.bin.clone(), has_cgroup: false };
+    let spec = child_spec(form, &layout, &direct_ids()).unwrap();
+    let want: BTreeSet<String> = ["HOME", "TMPDIR", "PATH", "FERROBASE_LOG_SENTRY_DSN"].into_iter().map(str::to_string).collect();
+    assert_eq!(env_names(&spec), want);
+    let (run, pid_file, dirs) = world.shard_paths(&handle);
+    assert_eq!(env_value(&spec, "HOME"), dirs.join("home").to_string_lossy());
+    assert_eq!(env_value(&spec, "TMPDIR"), dirs.join("tmp").to_string_lossy());
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), handle.pid.to_string(), "the pid file after the spawn");
+    assert_eq!(crate::common::mode_of(&pid_file), 0o600);
+    for dir in [&run, &dirs, &dirs.join("home"), &dirs.join("tmp")] {
+        assert_eq!(crate::common::mode_of(dir), 0o700, "{}", dir.display());
+    }
+    std::fs::write(dirs.join("tmp/scratch"), "x").unwrap();
+    world.shards.stop_all(STOP_GRACE).await;
+    world.exit().await;
+    assert!(!dirs.join("tmp").exists(), "the shard's tmp is deleted after the exit");
+    assert!(!run.exists() && !pid_file.exists());
+}
+
+/// U2 (the twin of the DSN): with no DSN in `router.toml`, the child gets `HOME`, `TMPDIR` and `PATH` only.
+#[tokio::test]
+async fn u2_with_no_dsn_the_env_is_three_names() {
+    let world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let layout = Layout { root: world.root.clone(), ferrobase_bin: world.bin.clone(), has_cgroup: false };
+    let spec = child_spec(&world.shards.sent_forms()[0], &layout, &direct_ids()).unwrap();
+    let want: BTreeSet<String> = ["HOME", "TMPDIR", "PATH"].into_iter().map(str::to_string).collect();
+    assert_eq!(env_names(&spec), want);
+    kill(handle.pid);
+}
+
+/// U2b: the real child has only the three names in `/proc/<pid>/environ`; its stdin is `/dev/null`, its stdout and
+/// stderr are pipes, and no descriptor of it is the lock of the root that the router holds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn u2b_the_real_child_env_and_descriptors() {
+    let world = World::start(Setup::new(Mode::Direct, None)).await;
+    let lock = RootLock::take(&Root::check(&world.root, PrivMode::Direct).unwrap()).unwrap();
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let environ = std::fs::read(format!("/proc/{}/environ", handle.pid)).unwrap();
+    let names: BTreeSet<String> = environ
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).split('=').next().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["HOME", "PATH", "TMPDIR"].into_iter().map(str::to_string).collect::<BTreeSet<_>>());
+    let link = |fd: &str| std::fs::read_link(format!("/proc/{}/fd/{fd}", handle.pid)).unwrap().to_string_lossy().into_owned();
+    assert_eq!(link("0"), "/dev/null");
+    assert!(link("1").starts_with("pipe:") && link("2").starts_with("pipe:"), "{} {}", link("1"), link("2"));
+    let lock_path = world.root.join(ferrobase_router::lock::LOCK_FILE);
+    for entry in std::fs::read_dir(format!("/proc/{}/fd", handle.pid)).unwrap() {
+        let target = std::fs::read_link(entry.unwrap().path()).unwrap_or_default();
+        assert_ne!(target, lock_path, "the lock of the root is close-on-exec");
+    }
+    world.shards.stop_all(STOP_GRACE).await;
+    drop(lock);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U3 the log lines.
+
+/// U3: in `Direct` mode the output of the shard goes through `lines`: a line over 1 MiB arrives cut to the limit, as
+/// one `shard output` line of the router's log with the shard name.
+#[tokio::test]
+async fn u3_a_long_line_arrives_cut() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let body = format!("{READY}\nhead -c {} /dev/zero | tr '\\0' a\necho\nexit 0", MAX_LINE + 4096);
+    let mut world = World::start(Setup::new(Mode::Direct, Some(&body))).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    world.exit().await;
+    let lines = capture.named("shard output");
+    let long: Vec<_> = lines.iter().filter(|event| event.field("text").is_some_and(|text| text.starts_with('a'))).collect();
+    let [line] = long.as_slice() else { panic!("one long line: {} lines", lines.len()) };
+    assert_eq!(line.field("text").unwrap().len(), MAX_LINE, "cut to the limit");
+    assert_eq!(line.field("shard"), Some(handle.name.as_str()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U4 the crash and the back-off.
+
+/// U4: a killed shard is a crash with its signal and a back-off of 1 s on the test clock; a start of its key in the
+/// back-off is refused, and after it passes it starts; the next crash doubles the back-off. A waiter on an answer of
+/// the shard ends at the exit event, not at a time limit (checklist 6).
+#[tokio::test]
+async fn u4_a_killed_shard_is_a_crash_with_a_back_off() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let mut world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let one = key("/srv/apps/one");
+    let handle = world.shards.start(&one, 1).await.unwrap();
+    kill(handle.pid);
+    let exit = world.exit().await;
+    assert_eq!((exit.crashed, exit.signal, exit.back_off), (true, Some(9), Some(BACK_OFF_FIRST)), "{exit:?}");
+    let crashes = capture.named("a shard ended by itself");
+    assert_eq!(crashes.len(), 1);
+    assert_eq!(crashes[0].field("signal"), Some("9"));
+    let refused = world.shards.start(&one, 1).await.unwrap_err();
+    assert!(matches!(refused, SuperviseError::BackOff { retry_after } if retry_after == BACK_OFF_FIRST), "{refused}");
+    // The twin: another key starts in the back-off of the first.
+    let other = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap();
+    world.clock.advance(BACK_OFF_FIRST);
+    let again = world.shards.start(&one, 1).await.unwrap();
+
+    // A waiter on an open that the shard never answers ends at the exit.
+    let listener = tokio::net::UnixListener::bind(&again.config).unwrap();
+    let client = ShardClient::new(again.config.clone(), Arc::clone(&world.timer));
+    let body = OpenBody {
+        org: "a".into(),
+        app_dir: "/srv/apps/one".into(),
+        data: "/x".into(),
+        prebuilt: "/y".into(),
+        set: Default::default(),
+        env_file: "/z".into(),
+    };
+    let waiter = {
+        let again = again.clone();
+        ferrobase_spawn::spawn(async move {
+            tokio::select! {
+                answer = client.open(&body) => format!("answer {answer:?}"),
+                exit = again.ended() => format!("exit {:?}", exit.signal),
+            }
+        })
+    };
+    let (_held, _) = tokio::time::timeout(HANG_GUARD, listener.accept()).await.expect("the open connects").unwrap();
+    kill(again.pid);
+    assert_eq!(tokio::time::timeout(HANG_GUARD, waiter).await.expect("the waiter ended").unwrap(), "exit Some(9)");
+    let exit = world.exit().await;
+    assert_eq!(exit.back_off, Some(BACK_OFF_FIRST * 2), "the second crash of the key in 10 minutes doubles it");
+    kill(other.pid);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U5 the stop.
+
+/// U5 in one mode: a shard that ignores SIGTERM lives through the grace, and gets SIGKILL after 15 s on the test clock.
+async fn stop_all_kills_after_the_grace(mode: Mode) {
+    let body = format!("trap '' TERM\n{READY}\nexec sleep 300");
+    let mut world = World::start(Setup::new(mode, Some(&body))).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let before = world.clock.waits();
+    let shards = world.shards.clone();
+    let stop = ferrobase_spawn::spawn(async move { shards.stop_all(STOP_GRACE).await });
+    tokio::time::timeout(HANG_GUARD, world.clock.sleeping(before + 1)).await.expect("the grace waits on the clock");
+    assert!(matches!(world.exits.try_recv(), Err(broadcast::error::TryRecvError::Empty)), "SIGTERM is ignored: no exit yet");
+    assert!(!stop.is_finished());
+    world.clock.advance(STOP_GRACE);
+    let exit = world.exit().await;
+    assert_eq!((exit.name.as_str(), exit.signal, exit.crashed), (handle.name.as_str(), Some(9), false), "{mode:?}: {exit:?}");
+    tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ended").unwrap();
+    assert_eq!(world.shards.live(), 0);
+}
+
+/// U5 in `Direct` mode.
+#[tokio::test]
+async fn u5_stop_all_kills_after_the_grace_direct() {
+    stop_all_kills_after_the_grace(Mode::Direct).await;
+}
+
+/// U5 in `Helper` mode (the in-process helper).
+#[tokio::test]
+async fn u5_stop_all_kills_after_the_grace_helper() {
+    stop_all_kills_after_the_grace(Mode::Helper).await;
+}
+
+/// U5 (the twin): a shard that takes SIGTERM ends before the grace, with no SIGKILL.
+#[tokio::test]
+async fn u5_a_shard_that_takes_sigterm_ends_at_once() {
+    let mut world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    tokio::time::timeout(HANG_GUARD, world.shards.stop_all(STOP_GRACE)).await.expect("the stop ended with no clock move");
+    assert_eq!(world.exit().await.signal, Some(15));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U6, U8, U9 the router's start: the lock, the reap, the accept.
+
+/// A root of a router child in `parent`: `router.toml` = [`MINIMAL`], checked in `Direct` mode.
+fn router_root(parent: &Path) -> Root {
+    let root = parent.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(root.join("router.toml"), MINIMAL).unwrap();
+    std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    Root::check(&root, PrivMode::Direct).unwrap()
+}
+
+/// The shard name of the leftover shards.
+const LEFTOVER: &str = "shard-0123456789ab-1";
+
+/// A leftover real shard of an earlier router in `run/<LEFTOVER>/5/`, with its pid file: the child, its pid, the pid
+/// file and the generation directory.
+async fn leftover(root: &Root) -> (tokio::process::Child, u32, PathBuf, PathBuf) {
+    let shard_run = root.path().join("run").join(LEFTOVER);
+    let generation = shard_run.join("5");
+    for dir in [&shard_run, &generation] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (child, pid) = real_shard(&generation).await;
+    let pid_file = shard_run.join("5.pid");
+    std::fs::write(&pid_file, pid.to_string()).unwrap();
+    (child, pid, pid_file, generation)
+}
+
+/// Starts `ferrobase-router serve --root <root>` and gives the child and its ready line.
+async fn router_child(root: &Path) -> (tokio::process::Child, Value) {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+        .args(["serve", "--root"])
+        .arg(root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(HANG_GUARD, stdout.read_line(&mut line)).await.expect("a ready line").unwrap();
+    (child, serde_json::from_str(&line).unwrap())
+}
+
+/// Runs `ferrobase-router serve --root <root>` to its end: the success and stderr.
+async fn router_refused(root: &Path) -> (bool, String) {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ferrobase-router"))
+        .args(["serve", "--root"])
+        .arg(root)
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(HANG_GUARD, output).await.expect("the router ended").unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// U6: the router's start reaps a leftover shard after the lock and before the first accept: its ready line (written
+/// after the bind, before the first accept) names the reaped pid, the shard is killed, and its pid file is gone.
+#[tokio::test]
+async fn u6_the_start_reaps_before_the_first_accept() {
+    let parent = private_dir();
+    let root = router_root(parent.path());
+    let (mut shard, pid, pid_file, generation) = leftover(&root).await;
+    let (mut router, ready) = router_child(root.path()).await;
+    assert_eq!(ready["reaped"], json!([pid]), "{ready}");
+    let status = tokio::time::timeout(HANG_GUARD, shard.wait()).await.expect("the shard ended").unwrap();
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(9));
+    assert!(!pid_file.exists() && !generation.exists());
+    router.kill().await.unwrap();
+}
+
+/// U6 in `Helper` mode (ruling 46): `Privileged::reap` gives the pids that the helper reaped before its `Hello`.
+#[tokio::test]
+async fn u6_in_helper_mode_the_reaped_pids_come_from_hello() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let generation = root.join("run").join(LEFTOVER).join("5");
+    std::fs::create_dir_all(&generation).unwrap();
+    for dir in [root.clone(), root.join("run"), root.join("run").join(LEFTOVER)] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+    }
+    std::fs::set_permissions(&generation, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut shard, pid) = real_shard(&generation).await;
+    std::fs::write(root.join("run").join(LEFTOVER).join("5.pid"), pid.to_string()).unwrap();
+    let bin = fake_bin(parent.path(), "ferrobase", "exit 0");
+    let config = HelperConfig::for_test(&root, &bin);
+    let mut events = config.events();
+    let clock = TestClock::at(1_000_000);
+    let task = ferrobase_spawn::spawn(helper::serve(config, Arc::new(clock)));
+    tokio::time::timeout(HANG_GUARD, async { while events.recv().await.unwrap() != ferrobase_router::child::RunEvent::Serving {} })
+        .await
+        .expect("the helper serves");
+    let (uid, gid) = own_ids();
+    let fields = HelloFields {
+        uid_base: UID_BASE,
+        uid_range: UID_RANGE,
+        router_uid: uid,
+        router_gid: gid,
+        binary_sha256: sha256_file(&bin).unwrap(),
+        cgroup_root: None,
+    };
+    let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    assert_eq!(Privileged::Helper(client).reap().await.unwrap(), vec![pid]);
+    let status = tokio::time::timeout(HANG_GUARD, shard.wait()).await.expect("the shard ended").unwrap();
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(9));
+    task.abort();
+}
+
+/// U9: a router that cannot take the lock of the root reaps nothing (the lock comes before the reap): the leftover
+/// shard lives and its pid file stays (the twin: U6, where the lock is free).
+#[tokio::test]
+async fn u9_a_router_that_cannot_lock_reaps_nothing() {
+    let parent = private_dir();
+    let root = router_root(parent.path());
+    let (mut shard, _, pid_file, generation) = leftover(&root).await;
+    let held = RootLock::take(&root).unwrap();
+    let (ok, stderr) = router_refused(root.path()).await;
+    assert!(!ok);
+    assert!(stderr.contains("another router runs on this root"), "{stderr}");
+    assert!(pid_file.exists() && generation.exists(), "no reap ran");
+    assert!(shard.try_wait().unwrap().is_none(), "the leftover shard lives");
+    drop(held);
+    shard.kill().await.unwrap();
+}
+
+/// U8: a second router on the same root is refused by the lock, and the first one still serves (the second did not
+/// remove its admin socket).
+#[tokio::test]
+async fn u8_a_second_router_on_the_same_root_is_refused() {
+    let parent = private_dir();
+    let root = router_root(parent.path());
+    let (mut first, ready) = router_child(root.path()).await;
+    assert_eq!(ready["event"], "ready");
+    let (ok, stderr) = router_refused(root.path()).await;
+    assert!(!ok);
+    assert!(stderr.contains("another router runs on this root"), "{stderr}");
+    let answer = ferrobase_router::admin::call(root.path(), &ferrobase_router::admin::AdminOp::OrgList).await.unwrap();
+    assert!(answer.ok, "{answer:?}");
+    first.kill().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U7 cgroups.
+
+/// A fake cgroup root: a 0700 temporary directory with `cgroup.subtree_control`.
+fn fake_cgroup_root(controllers: &str) -> tempfile::TempDir {
+    let dir = private_dir();
+    std::fs::write(dir.path().join("cgroup.subtree_control"), controllers).unwrap();
+    dir
+}
+
+/// U7: in `Direct` mode the router writes the cgroup of a shard: the limits before the child (the child reads them at
+/// its start), the pid in `cgroup.procs` before the start ends (so before any open), and `shard.memoryMb` is 90% of
+/// `shards.memoryMb`.
+#[tokio::test]
+async fn u7_the_cgroup_files_and_their_order() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let cgroups = fake_cgroup_root("cpu io memory pids");
+    // On stderr and before the ready line: the start waits for it, so the line is out before the stop.
+    let body = format!(
+        "echo \"limits=$(cat {}/*/memory.max) $(cat {}/*/pids.max)\" >&2\n{READY}\nexec sleep 300",
+        cgroups.path().display(),
+        cgroups.path().display()
+    );
+    let mut world = World::start(Setup { cgroup_root: Some(cgroups.path()), ..Setup::new(Mode::Direct, Some(&body)) }).await;
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let made: Vec<PathBuf> =
+        std::fs::read_dir(cgroups.path()).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect();
+    let [cgroup] = made.as_slice() else { panic!("one cgroup: {made:?}") };
+    let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).unwrap();
+    assert_eq!(read("memory.max"), (512u64 * 1024 * 1024).to_string());
+    assert_eq!(read("pids.max"), "256");
+    assert_eq!(read("cpu.max"), "50000 100000");
+    assert_eq!(read("cgroup.procs"), handle.pid.to_string(), "the pid is in cgroup.procs when the start ends");
+    let SpawnForm::Shard { set, limits, .. } = &world.shards.sent_forms()[0] else { panic!("a shard form") };
+    assert_eq!(set.get("shard.memoryMb").map(String::as_str), Some("460"), "90% of 512");
+    assert!(limits.is_some());
+    std::fs::write(cgroup.join("cgroup.events"), "populated 0\n").unwrap();
+    world.shards.stop_all(STOP_GRACE).await;
+    world.exit().await;
+    let seen: Vec<String> = capture.named("shard output").iter().filter_map(|event| event.field("text").map(str::to_string)).collect();
+    assert!(seen.contains(&format!("limits={} 256", 512u64 * 1024 * 1024)), "the child saw the limits at its start: {seen:?}");
+}
+
+/// U7: a cgroup write that fails stops the start: no shard runs, and its directories are gone (the twin: the test
+/// above).
+#[tokio::test]
+async fn u7_a_failed_cgroup_write_stops_the_start() {
+    let cgroups = fake_cgroup_root("cpu memory pids");
+    let world = World::start(Setup { cgroup_root: Some(cgroups.path()), ..Setup::new(Mode::Direct, Some(&living())) }).await;
+    std::fs::set_permissions(cgroups.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let error = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap_err();
+    std::fs::set_permissions(cgroups.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(error, SuperviseError::Privileged { source: PrivError::Code(Code::Io), .. }), "{error}");
+    assert_eq!(world.shards.live(), 0);
+    assert_eq!(std::fs::read_dir(world.path("shards")).unwrap().count(), 0, "no shard directory is left");
+}
+
+/// U7b: `shards.cgroupRoot` with no `shards.memoryMb`, `pids` or `cpu` is a start error (one case for each); the twin
+/// with all three passes. In `Direct` mode a `cgroup.subtree_control` with no `pids` is a start error that names it.
+#[tokio::test]
+async fn u7b_a_cgroup_root_needs_its_limits() {
+    let all = "cgroupRoot = \"/sys/fs/cgroup/router\"\nmemoryMb = 512\npids = 256\ncpu = 50\n";
+    for missing in ["memoryMb", "pids", "cpu"] {
+        let text: String = all.lines().filter(|line| !line.starts_with(missing)).map(|line| format!("{line}\n")).collect();
+        let error =
+            RouterSettings::parse(PathBuf::from("/srv/router"), &settings_text(Path::new("/bin/f"), "", &text)).unwrap_err().to_string();
+        assert!(error.contains(&format!("shards.{missing}")) && error.contains("cgroupRoot"), "{missing}: {error}");
+    }
+    RouterSettings::parse(PathBuf::from("/srv/router"), &settings_text(Path::new("/bin/f"), "", all)).unwrap();
+
+    let cgroups = fake_cgroup_root("cpu memory io");
+    let parent = private_dir();
+    let text = format!("cgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 50\n", cgroups.path().display());
+    let settings = RouterSettings::parse(parent.path().to_path_buf(), &settings_text(Path::new("/bin/f"), "", &text)).unwrap();
+    let timer: Arc<dyn Timer> = Arc::new(TestClock::at(0));
+    let direct =
+        Arc::new(Privileged::Direct(Direct::with(parent.path(), Path::new("/bin/f"), Some(cgroups.path()), Arc::clone(&timer)).unwrap()));
+    let error = Shards::new(&settings, direct, timer).unwrap_err().to_string();
+    assert!(error.contains("cgroup.subtree_control") && error.contains("pids"), "{error}");
+}
+
+/// U7b: no `shards.cgroupRoot` gives one `warn` at the start (the twin: with a cgroup root, none).
+#[tokio::test]
+async fn u7b_no_cgroup_root_warns_once() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let _world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    assert_eq!(capture.named("cgroups_off").len(), 1);
+    let capture = ferrobase_testlog::Capturing::start();
+    let cgroups = fake_cgroup_root("cpu memory pids");
+    let _world = World::start(Setup { cgroup_root: Some(cgroups.path()), ..Setup::new(Mode::Direct, Some(&living())) }).await;
+    assert!(capture.named("cgroups_off").is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U10 slots, U11 the uid of the form.
+
+/// U10: the slot to uid math (no root).
+#[test]
+fn u10_slot_to_uid() {
+    let ids = helper_ids();
+    assert_eq!(Slot(0).uid(&ids), Ok(UID_BASE));
+    assert_eq!(Slot(UID_RANGE - 1).uid(&ids), Ok(UID_BASE + UID_RANGE - 1));
+    assert_eq!(Slot(UID_RANGE).uid(&ids), Err(PrivError::Code(Code::BadUid)), "uidRange is out");
+    assert_eq!(Slot(0).uid(&direct_ids()), Err(PrivError::Code(Code::BadUid)), "Direct mode has no slot");
+}
+
+/// U10: the lowest free slot; a slot whose child ended is not free before each of its directories went back; a full
+/// range gives no slot; a resting slot is skipped until its time.
+#[test]
+fn u10_the_lowest_free_slot() {
+    let mut slots = Slots::new(3);
+    assert_eq!(slots.take(0), Some(Slot(0)));
+    assert_eq!(slots.take(0), Some(Slot(1)));
+    slots.lend(Slot(0));
+    slots.lend(Slot(0));
+    slots.ended(Slot(0));
+    assert!(!slots.is_free(Slot(0)), "two directories are not back");
+    slots.returned(Slot(0));
+    assert!(!slots.is_free(Slot(0)), "one directory is not back");
+    assert_eq!(slots.take(0), Some(Slot(2)), "slot 0 is still taken");
+    assert_eq!(slots.take(0), None, "a full range");
+    slots.returned(Slot(0));
+    assert!(slots.is_free(Slot(0)));
+    assert_eq!(slots.take(0), Some(Slot(0)), "the lowest free slot again");
+    slots.ended(Slot(1));
+    slots.rest(Slot(1), 100);
+    assert_eq!(slots.take(99), None, "slot 1 rests");
+    assert_eq!(slots.take(100), Some(Slot(1)), "the rest ended");
+}
+
+/// U10: in `Helper` mode a full range is a start error of the shard; a shard that ended and whose directories went back
+/// frees its slot for the next start.
+#[tokio::test]
+async fn u10_a_full_range_is_a_start_error() {
+    let mut world = World::start(Setup { shards: "uidRange = 1", ..Setup::new(Mode::Helper, Some(&living())) }).await;
+    let first = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    assert_eq!(first.slot, Some(Slot(0)));
+    let error = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap_err();
+    assert!(matches!(error, SuperviseError::NoSlot), "{error}");
+    world.shards.stop_all(STOP_GRACE).await;
+    world.exit().await;
+    let next = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap();
+    assert_eq!(next.slot, Some(Slot(0)), "the slot is free after the exit and the give-back");
+    world.shards.stop_all(STOP_GRACE).await;
+}
+
+/// The carried item of Task 3b: the helper calls a slot `busy` that the router thinks free (a quarantined slot). The
+/// start gives the directories back, rests the slot, and takes the next one; when no other slot is free the start
+/// fails at once, and the rested slot is not tried again before its rest ends (no loop that does not end).
+#[tokio::test]
+async fn u10_a_busy_slot_rests_and_the_start_takes_another() {
+    let world = World::start(Setup { shards: "uidRange = 2", ..Setup::new(Mode::Helper, Some(&living())) }).await;
+    std::fs::create_dir_all(world.path("orgs/a/tmp")).unwrap();
+    let build = SpawnForm::Build {
+        slug: "a".into(),
+        n: 1,
+        slot: Some(0),
+        app: PathBuf::from("/srv/apps/one"),
+        set: Default::default(),
+        memory_mb: 512,
+        seconds: 60,
+        limits: None,
+    };
+    let _held = world.privileged.spawn(build).await.unwrap();
+    let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    assert_eq!(handle.slot, Some(Slot(1)), "slot 0 is busy in the helper: the start took slot 1");
+    let sent = world.shards.sent_forms().iter().map(SpawnForm::slot).collect::<Vec<_>>();
+    assert_eq!(sent, vec![Some(0), Some(1)], "one try of slot 0, then slot 1");
+    let error = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap_err();
+    assert!(matches!(error, SuperviseError::NoSlot), "{error}");
+    assert_eq!(world.shards.sent_forms().len(), 2, "slot 0 rests: no spawn was sent");
+    world.clock.advance(BUSY_REST);
+    let error = world.shards.start(&key("/srv/apps/two"), 1).await.unwrap_err();
+    assert!(matches!(error, SuperviseError::NoSlot), "{error}");
+    assert_eq!(world.shards.sent_forms().len(), 3, "after the rest, one more try of slot 0");
+    assert!(!world.path("shards").join(format!("shard-{}-1", key("/srv/apps/two").hex12())).exists());
+    kill(handle.pid);
+}
+
+/// U11: the shard form that the start sends gives a `ChildSpec` with the slot's uid and gid and the supervisor flags in
+/// `Helper` mode, and none in `Direct` mode.
+#[tokio::test]
+async fn u11_the_uid_of_the_shard_form() {
+    let helper = World::start(Setup::new(Mode::Helper, Some(&living()))).await;
+    let handle = helper.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    let layout = Layout { root: helper.root.clone(), ferrobase_bin: helper.bin.clone(), has_cgroup: false };
+    let form = helper.shards.sent_forms()[0].clone();
+    assert_eq!(form.slot(), handle.slot.map(|slot| slot.0));
+    let spec = child_spec(&form, &layout, &helper_ids()).unwrap();
+    let uid = UID_BASE + handle.slot.unwrap().0;
+    assert_eq!(spec.uid, Some((uid, uid)));
+    let args = args_of(&spec);
+    assert!(args.contains(&"--supervisor-uid".to_string()) && args.contains(&"--supervisor-gid".to_string()), "{args:?}");
+    kill(handle.pid);
+
+    let direct = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
+    let handle = direct.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
+    assert_eq!(handle.slot, None);
+    let layout = Layout { root: direct.root.clone(), ferrobase_bin: direct.bin.clone(), has_cgroup: false };
+    let form = direct.shards.sent_forms()[0].clone();
+    assert_eq!(form.slot(), None);
+    let spec = child_spec(&form, &layout, &direct_ids()).unwrap();
+    assert_eq!(spec.uid, None);
+    assert!(!args_of(&spec).contains(&"--supervisor-uid".to_string()));
+    kill(handle.pid);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// U12 the answers of a shard, U13 the open files, U14 the control op.
+
+/// A fake shard in a private directory, and its client.
+fn fake_shard() -> (tempfile::TempDir, FakeShard, ShardClient) {
+    let dir = private_dir();
+    let timer: Arc<dyn Timer> = Arc::new(TestClock::at(1_000_000));
+    let fake = FakeShard::start(dir.path(), Arc::clone(&timer)).unwrap();
+    let client = ShardClient::new(fake.config().to_path_buf(), timer);
+    (dir, fake, client)
+}
+
+/// An open body of the org `org`.
+fn open_body(org: &str) -> OpenBody {
+    OpenBody {
+        org: org.into(),
+        app_dir: "/srv/apps/one".into(),
+        data: format!("/srv/router/orgs/{org}/data").into(),
+        prebuilt: "/srv/router/builds/x".into(),
+        set: Default::default(),
+        env_file: format!("/srv/router/orgs/{org}/runtime/operator.env").into(),
+    }
+}
+
+/// U12: an answer of a shard over 1 MiB is an error; at the limit it is read (and is then not a report).
+#[tokio::test]
+async fn u12_an_answer_over_1_mib_is_an_error() {
+    let (_dir, fake, client) = fake_shard();
+    client.stats().await.unwrap();
+    fake.state().answer_bytes = Some(MAX_ANSWER + 1);
+    assert_eq!(client.stats().await.unwrap_err(), ShardRefusal::TooLarge);
+    fake.state().answer_bytes = Some(MAX_ANSWER);
+    assert!(matches!(client.stats().await.unwrap_err(), ShardRefusal::BadAnswer(_)), "at the limit the answer is read");
+}
+
+/// U12: an org that the router does not know in `GET /shard/orgs` is ignored with one log line each (the twin: a
+/// known org stays).
+#[tokio::test]
+async fn u12_an_unknown_org_in_orgs_is_ignored_with_one_line() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let (_dir, fake, client) = fake_shard();
+    client.open(&open_body("a")).await.unwrap();
+    let report = |org: &str| OrgReport {
+        org: org.into(),
+        state: OrgState::Open,
+        requests: 0,
+        request_nanos: 0,
+        sockets: 0,
+        listener_conns: 0,
+        last_activity_ms: 0,
+        kept_runtimes: 0,
+        memory_mb: 0,
+    };
+    fake.state().extra_reports = vec![report("Not An Org"), report("b")];
+    let answer = client.orgs().await.unwrap();
+    let names: Vec<&str> = answer.orgs.iter().map(|report| report.org.as_str()).collect();
+    assert_eq!(names, ["a", "b"], "a text that is not an org name is ignored");
+    assert_eq!(capture.named("a shard reports an org that the router does not know; the report is ignored").len(), 1);
+    let known = keep_known(answer, |org| org == "a");
+    assert_eq!(known.orgs.iter().map(|report| report.org.as_str()).collect::<Vec<_>>(), ["a"]);
+    let lines = capture.named("a shard reports an org that the router does not know; the report is ignored");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1].field("org"), Some("b"));
+}
+
+/// U13: a `RLIMIT_NOFILE` below 3 for each permitted connection gives one `warn` (the twin: at the need, none).
+#[test]
+fn u13_a_low_nofile_limit_warns_once() {
+    let settings =
+        RouterSettings::parse(PathBuf::from("/srv/router"), &settings_text(Path::new("/bin/f"), "", "max = 4\npoolPerShard = 10")).unwrap();
+    let (captured, low) = ferrobase_testlog::capture(|| check_nofile(119, &settings.shards));
+    assert!(low);
+    assert_eq!(captured.events_named("nofile_low").len(), 1);
+    let (captured, low) = ferrobase_testlog::capture(|| check_nofile(120, &settings.shards));
+    assert!(!low);
+    assert!(captured.events_named("nofile_low").is_empty());
+}
+
+/// U14: `control` sends a `ControlBody` to `POST /org/control` and gives its answer; a refusal comes back with its
+/// code; `Debug` of the answer hides its values.
+#[tokio::test]
+async fn u14_control_reaches_post_org_control() {
+    let (_dir, fake, client) = fake_shard();
+    client.open(&open_body("a")).await.unwrap();
+    fake.state().control_answer = json!({"token": "secret-token-14", "link": "https://a.example.test/reset"});
+    let answer = client.control("a", "user.password_reset_link", json!({"user": "u1"})).await.unwrap();
+    assert_eq!(answer.0["token"], "secret-token-14");
+    assert!(!format!("{answer:?}").contains("secret-token-14"));
+    let controls = fake.state().controls.clone();
+    assert_eq!(controls.len(), 1);
+    assert_eq!(
+        (controls[0].org.as_str(), controls[0].op.as_str(), &controls[0].args),
+        ("a", "user.password_reset_link", &json!({"user": "u1"}))
+    );
+    let refused = client.control("a", "user.delete", json!({})).await.unwrap_err();
+    assert_eq!(refused.code(), Some("op_not_allowed"));
+    assert!(matches!(refused, ShardRefusal::Refused { status: 403, .. }));
+    let refused = client.control("b", "backup.list", json!({})).await.unwrap_err();
+    assert_eq!(refused.code(), Some("unknown_org"));
+}
+
+/// The other calls of the client against a `FakeShard`: read-only, snapshot, events and close.
+#[tokio::test]
+async fn the_other_calls_of_the_client() {
+    let (_dir, fake, client) = fake_shard();
+    client.open(&open_body("a")).await.unwrap();
+    assert_eq!(client.read_only("a", true).await.unwrap(), Some(42));
+    assert_eq!(client.read_only("a", false).await.unwrap(), None);
+    assert_eq!(client.snapshot("a", Path::new("/srv/x")).await.unwrap().files, ["data.sqlite"]);
+    assert!(client.events("a").await.unwrap().events.is_empty());
+    client.close("a", Duration::from_secs(10)).await.unwrap();
+    assert_eq!(fake.state().closes[0].drain_ms, Some(10_000));
+    assert_eq!(client.close("a", Duration::from_secs(10)).await.unwrap_err().code(), Some("not_open"));
+}
+
+/// A call to a socket that no shard serves is `Unreachable`.
+#[tokio::test]
+async fn a_call_with_no_shard_is_unreachable() {
+    let dir = private_dir();
+    let client = ShardClient::new(dir.path().join("config.sock"), Arc::new(TestClock::at(0)));
+    assert!(matches!(client.stats().await.unwrap_err(), ShardRefusal::Unreachable(_)));
+    let _ = Sig::Term;
+}

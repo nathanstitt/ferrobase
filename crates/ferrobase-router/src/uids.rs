@@ -159,6 +159,109 @@ impl UidMap {
     }
 }
 
+/// A slot of the uid range (ruling 26): slot `s` is the uid and the gid `uidBase + s`. The router keeps the slot of a
+/// shard or a job, never its uid: the uid comes from the slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Slot(pub u32);
+
+impl Slot {
+    /// The uid of the slot in the uids `ids`: `uidBase + s` with `s < uidRange` and a checked add.
+    ///
+    /// # Errors
+    ///
+    /// `bad_uid` for a slot outside the range, or for a map with no range (`Direct` mode).
+    pub fn uid(self, ids: &UidMap) -> Result<u32, PrivError> {
+        ids.slot_uid(self.0)
+    }
+
+    /// The owner that a change of owner to this slot sets.
+    #[must_use]
+    pub fn owner(self) -> Owner {
+        Owner::Slot(self.0)
+    }
+}
+
+/// The state of a slot that is not free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Hold {
+    /// True while the child of the slot runs (from the take to its exit).
+    running: bool,
+    /// The directories that the slot holds: each was given to the slot, and was not given back to the router yet.
+    lent: u32,
+}
+
+/// The slots of the uid range of one router (rulings 26 and 55, checklist 8). A shard or a job takes the lowest free
+/// slot. A slot is free again only when its child ended and each directory that was given to it was given back to the
+/// router's uid: a failed give-back keeps the slot taken for the life of the router. A slot that the root helper
+/// called `busy` (a quarantined slot of an earlier child that did not end in time) rests until a time on the clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slots {
+    count: u32,
+    held: std::collections::BTreeMap<u32, Hold>,
+    resting: std::collections::BTreeMap<u32, i64>,
+}
+
+impl Slots {
+    /// The slots `0..count` (`uidRange`), all free.
+    #[must_use]
+    pub fn new(count: u32) -> Slots {
+        Slots { count, held: std::collections::BTreeMap::new(), resting: std::collections::BTreeMap::new() }
+    }
+
+    /// Takes the lowest free slot that does not rest at the clock time `now_ms`, for a child that starts; `None` when
+    /// each slot is taken or rests.
+    pub fn take(&mut self, now_ms: i64) -> Option<Slot> {
+        self.resting.retain(|_, until| *until > now_ms);
+        let slot = (0..self.count).find(|slot| !self.held.contains_key(slot) && !self.resting.contains_key(slot))?;
+        self.held.insert(slot, Hold { running: true, lent: 0 });
+        Some(Slot(slot))
+    }
+
+    /// Records that a directory was given to `slot`. Call it before the give, so that a give that fails half way keeps
+    /// the slot taken.
+    pub fn lend(&mut self, slot: Slot) {
+        let hold = self.held.entry(slot.0).or_default();
+        hold.lent = hold.lent.saturating_add(1);
+    }
+
+    /// Records that a directory of `slot` was given back to the router's uid.
+    pub fn returned(&mut self, slot: Slot) {
+        if let Some(hold) = self.held.get_mut(&slot.0) {
+            hold.lent = hold.lent.saturating_sub(1);
+        }
+        self.free_if_done(slot);
+    }
+
+    /// Records that the child of `slot` ended (or never started).
+    pub fn ended(&mut self, slot: Slot) {
+        if let Some(hold) = self.held.get_mut(&slot.0) {
+            hold.running = false;
+        }
+        self.free_if_done(slot);
+    }
+
+    /// The root helper called `slot` busy: the slot is not taken by this router, and is not taken again before the
+    /// clock time `until_ms`. Its directories must be given back first (each `lend` has its `returned`).
+    pub fn rest(&mut self, slot: Slot, until_ms: i64) {
+        self.ended(slot);
+        self.resting.insert(slot.0, until_ms);
+    }
+
+    /// True when `slot` is free: not taken, and each of its directories was given back.
+    #[must_use]
+    pub fn is_free(&self, slot: Slot) -> bool {
+        slot.0 < self.count && !self.held.contains_key(&slot.0)
+    }
+
+    /// Frees `slot` when its child ended and it holds no directory.
+    fn free_if_done(&mut self, slot: Slot) {
+        if self.held.get(&slot.0).is_some_and(|hold| !hold.running && hold.lent == 0) {
+            self.held.remove(&slot.0);
+        }
+    }
+}
+
 /// The kind of an entry of a plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -42,6 +42,32 @@ ferrobaseBin = "/usr/local/bin/ferrobase"
 bind = "127.0.0.1:0"
 "#;
 
+/// A real `ferrobase shard` with its sockets in `dir` (0700), and its pid after the ready line.
+pub async fn real_shard(dir: &Path) -> (tokio::process::Child, u32) {
+    use tokio::io::AsyncBufReadExt as _;
+    let socket = |name: &str| dir.join(name);
+    let mut child = tokio::process::Command::new(ferrobase_bin())
+        .arg("shard")
+        .arg("--config-socket")
+        .arg(socket("config.sock"))
+        .arg("--http-socket")
+        .arg(socket("http.sock"))
+        .arg("--listen-socket")
+        .arg(socket("listen.sock"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, stdout.read_line(&mut line)).await.expect("the ready line").unwrap();
+    assert!(line.contains("\"ready\""), "{line}");
+    let pid = child.id().unwrap();
+    (child, pid)
+}
+
 /// The mode bits (`0o7777`) of `path`, with no follow of a link.
 pub fn mode_of(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777

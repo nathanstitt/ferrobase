@@ -46,7 +46,7 @@ use tokio::{
 use crate::{
     common::{MINIMAL, ferrobase_bin, private_dir, private_dir_in},
     helper::{Conn, code},
-    root_harness::{PROXY_ENV, PROXY_READY, PROXY_TEST},
+    root_harness::{PROXY_ENV, PROXY_READY, PROXY_TEST, SHARDS_ENV, SHARDS_TEST},
 };
 
 /// The uid that the router of RU5 compares its peers with: no passwd entry is needed.
@@ -494,4 +494,60 @@ async fn ru6_the_router_reaches_the_sockets_of_a_shard_with_a_slot_uid() {
     let mut other = world.connect_as(RANGE_UID + 5, RANGE_UID + 5, &config).await;
     let answer = http(&mut other, "POST /org/control HTTP/1.1", &body).await;
     assert_eq!(answer, "", "a uid of the range gets no answer");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The shards of the router (Task 4: RU1).
+
+/// RU1 (the twins: U1, U10 and U11 of `tests/supervise.rs` with the test's uid): `Shards` in a child with the router's
+/// uid and gid starts a shard through a real helper as root. The shard runs with the uid and gid of its slot and no
+/// supplementary group, and its generation directory and `shards/<name>/` belong to the slot's uid.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn ru1_shards_starts_a_shard_with_the_slot_uid() {
+    let world = RootHelper::start().await;
+    world.router_dir("run");
+    world.router_dir("shards");
+    let bin = world.parent.path().join("bin/ferrobase");
+    let text = format!(
+        "[router]\nbaseDomain = \"example.test\"\nferrobaseBin = \"{}\"\n\n[router.http]\nbind = \"127.0.0.1:0\"\n\n[shards]\ncap = 3\nuidBase = {RANGE_UID}\nuidRange = {RANGE_COUNT}\ncgroupRoot = \"{}\"\nmemoryMb = 512\npids = 256\ncpu = 100\n",
+        bin.display(),
+        world.cgroup.display()
+    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", SHARDS_TEST, "--ignored", "--nocapture", "--test-threads", "1"])
+        .env(SHARDS_ENV, format!("{}\n{text}", world.root.display()))
+        .uid(ROUTER_UID)
+        .gid(ROUTER_GID)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped());
+    let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let started: Value = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let line = lines.next_line().await.unwrap().expect("the shards child writes the started shard");
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                return value;
+            }
+        }
+    })
+    .await
+    .expect("the shard started");
+    let pid = u32::try_from(started["pid"].as_u64().unwrap()).unwrap();
+    let slot_uid = RANGE_UID + u32::try_from(started["slot"].as_u64().unwrap()).unwrap();
+    let name = started["name"].as_str().unwrap();
+    let generation = started["generation"].as_u64().unwrap();
+    let uid = slot_uid.to_string();
+    assert_eq!(status_line(pid, "Uid"), vec![uid.clone(); 4]);
+    assert_eq!(status_line(pid, "Gid"), vec![uid; 4]);
+    assert_eq!(status_line(pid, "Groups"), Vec::<String>::new(), "no supplementary group");
+    for dir in [world.root.join(format!("run/{name}/{generation}")), world.root.join(format!("shards/{name}"))] {
+        let found = owners(&dir);
+        assert!(found.len() >= 2, "{}: {found:?}", dir.display());
+        for (path, uid, gid) in found {
+            assert_eq!((uid, gid), (slot_uid, slot_uid), "{}", path.display());
+        }
+    }
+    child.kill().await.unwrap();
 }

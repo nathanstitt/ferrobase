@@ -13,6 +13,47 @@ pub const PROXY_READY: &str = "proxy-ready";
 /// The name of [`proxy_child`] for `--exact`.
 pub const PROXY_TEST: &str = "root_harness::proxy_child";
 
+/// The env variable of the shards child: `<root>\n<the text of router.toml>`. RU1 sets it on the `Command` of the
+/// child, never on its own process.
+pub const SHARDS_ENV: &str = "FERROBASE_ROUTER_ROOT_TEST_SHARDS";
+
+/// The name of [`shards_child`] for `--exact`.
+pub const SHARDS_TEST: &str = "root_harness::shards_child";
+
+/// The shards child of RU1: with the router's uid, it connects to the real helper of the root as the router does
+/// (`Privileged::start` in `Helper` mode), starts one shard with `Shards`, writes one line
+/// `{"pid":…,"name":…,"generation":…,"slot":…}`, and waits until the test kills it. Its end closes the connection to the
+/// helper, which stops the shard.
+#[tokio::test]
+#[ignore = "a harness of tests/root_uid.rs: only the root tests start it, as a child"]
+async fn shards_child() {
+    use std::sync::Arc;
+
+    use ferrobase_router::{
+        privileged::Privileged,
+        settings::{PrivMode, RouterSettings},
+        supervise::{ShardKey, Shards},
+    };
+    use ferrobase_sync::time::{SystemTimer, Timer};
+
+    let spec = std::env::var(SHARDS_ENV).expect("the shards child runs only as a child of a root test of tests/root_uid.rs");
+    let (root, text) = spec.split_once('\n').unwrap();
+    let settings = RouterSettings::parse(root.into(), text).unwrap();
+    let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
+    let privileged = Arc::new(Privileged::start(PrivMode::Helper, &settings, Arc::clone(&timer)).await.unwrap());
+    let shards = Shards::new(&settings, privileged, timer).unwrap();
+    let key = ShardKey { app: "/srv/apps/one".into(), binary: [1; 32] };
+    let handle = shards.start(&key, 1).await.unwrap();
+    let line = serde_json::json!({
+        "pid": handle.pid,
+        "name": handle.name,
+        "generation": handle.generation,
+        "slot": handle.slot.map(|slot| slot.0),
+    });
+    println!("{line}");
+    std::future::pending::<()>().await;
+}
+
 /// The proxy: it listens on the listen path, writes [`PROXY_READY`], takes one connection, connects to the target path
 /// with its own uid and gid, and copies the bytes both ways until one side ends. A failed connect closes the taken
 /// connection with no byte.

@@ -10,3 +10,4 @@ mod root_harness;
 mod root_uid;
 mod settings;
 mod store;
+mod supervise;

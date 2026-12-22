@@ -292,7 +292,7 @@ async fn a1_the_cli_against_a_router_in_a_child() {
     tokio::time::timeout(HANG_GUARD, tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line)).await.expect("a ready line").unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap();
     let socket = root.path().join(ADMIN_SOCKET);
-    assert_eq!(ready, json!({"event": "ready", "adminSocket": socket.to_str().unwrap()}));
+    assert_eq!(ready, json!({"event": "ready", "adminSocket": socket.to_str().unwrap(), "reaped": []}));
     assert_eq!(std::fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o7777, 0o600);
     let suspended = cli_ok(root.path(), &["org", "suspend", "acme"]).await;
     assert_eq!(suspended["org"]["status"], "suspended");

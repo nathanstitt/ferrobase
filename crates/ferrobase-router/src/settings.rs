@@ -650,6 +650,15 @@ fn shards_settings(file: FileShards) -> Result<ShardsSettings, SettingsError> {
     };
     if let Some(dir) = &shards.cgroup_root {
         check_absolute("shards.cgroupRoot", dir)?;
+        // Each shard gets a cgroup with these limits (ruling 17): a cgroup root with no limit is a start error.
+        let missing =
+            [("shards.memoryMb", shards.memory_mb.is_none()), ("shards.pids", shards.pids.is_none()), ("shards.cpu", shards.cpu.is_none())];
+        if let Some((key, _)) = missing.into_iter().find(|(_, absent)| *absent) {
+            return Err(SettingsError::BadValue {
+                key: key.to_string(),
+                reason: "it is required when shards.cgroupRoot is set".to_string(),
+            });
+        }
     }
     let most = shards.most_orgs();
     if u64::try_from(shards.cap).unwrap_or(u64::MAX) > most {

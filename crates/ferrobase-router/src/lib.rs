@@ -15,6 +15,7 @@ pub mod fsat;
 pub mod helper;
 pub mod keys;
 pub mod lines;
+pub mod lock;
 pub mod private_temp;
 pub mod privileged;
 mod reap;
@@ -22,4 +23,7 @@ pub mod root;
 pub mod serve;
 pub mod settings;
 pub mod store;
+pub mod supervise;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod uids;
