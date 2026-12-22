@@ -29,10 +29,6 @@ afterAll(async () => {
     await server?.stop()
 })
 
-afterEach(() => {
-    for (const connection of connections.splice(0)) connection.close()
-})
-
 // The codes that the connections of a test reported. With no `onProtocolError`, a connection gives each one to
 // `reportError`, which prints its stack from a test that passes; here each test takes its codes, and a code that no test
 // took fails the test.
@@ -48,7 +44,10 @@ function takeReported(): Set<string> {
     return codes
 }
 
+// One hook, in this order: a report that a close makes is checked here, for the test that made it, and does not go to
+// the next test.
 afterEach(() => {
+    for (const connection of connections.splice(0)) connection.close()
     const left = [...reported]
     reported.length = 0
     expect(left, 'a connection reported a code that the test did not expect').toEqual([])

@@ -811,10 +811,9 @@ pub(crate) struct DataDirLock {
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
 pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    // Each command that writes in the data directory takes this lock first, and some never run the check of the data
-    // directory (`secure_data_dir`, which sets the same umask): the files that they make (the database of an offline
-    // grant, a migration, a restore) must be for this user only, or the next start finds them open to others, closes
-    // them and warns.
+    // Some commands that take this lock never run the check of the data directory (`secure_data_dir`, which sets the
+    // same umask): the files that they make (an offline grant, a migration, `data new-id` and `reindex`, the direct path
+    // of `seed`) must be for this user only, or the next start finds them open to others, closes them and warns.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     // The modes are also explicit, so that the lock and the directory do not depend on the line above.
     std::fs::DirBuilder::new()
