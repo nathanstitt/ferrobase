@@ -8,15 +8,22 @@
 //! [`FALLBACK_RECEIVED_MS`]), never from the seed clock, so a second run writes the same values: its puts only mark.
 //!
 //! The seed writes:
-//! - for each user of the app who is not a guest and has no profile: a profile, a personal mailbox with its `owner`
-//!   row, and the six special folders;
+//! - for each user of the app who is not a guest and has no profile: a profile and a personal mailbox with its `owner`
+//!   row;
 //! - the domain [`DOMAIN`] (coverage `everyone`);
 //! - the shared mailbox [`SUPPORT`] with an `owner`, a `member` and a `reader` (the first users who are not guests, in id
 //!   order). When a seed of the app made the core group [`TEAM`] before this seed, the group is the `member` (ruling
 //!   37); the seed cannot write a core row, so with no such group a user is the `member`;
 //! - the address `support@` and the catch-all `*@` of the domain, to the shared mailbox;
-//! - the twelve messages of [`CORPUS`] in the shared mailbox, with their threads, the state rows of each user of the
-//!   mailbox, the `thread_states` rows, and the counters of the mailbox.
+//! - the six special folders of each mailbox (one set for each mailbox: the state is shared);
+//! - the twelve messages of [`CORPUS`] in the shared mailbox, with their threads, one shared state row for each message
+//!   (in the inbox), one `thread_states` row for each thread, and the counters of the mailbox;
+//! - one demo draft of the `owner` of the shared mailbox, in its Drafts folder: a message with no thread and a state row
+//!   whose `user` is the author. Only the author reads it. It counts in the quota and in no summary.
+//!
+//! The seed is a job of the superuser: it writes with static statements and no rule applies. Each row is derived from
+//! the users and the corpus as the store, the reconciler and the summaries make it, so it holds the server invariants
+//! (`states.user` is `sent_by` exactly for the draft).
 //!
 //! A row that exists with another id (a user or the reconciler made it) is used as it is, and the seed does not write
 //! it. A blob is stored only for a message row that has none yet, so a second run stores no new blob.
@@ -74,6 +81,27 @@ pub const CORPUS: [(&str, &[u8]); 12] = [
     ("text-parts", include_bytes!("../tests/fixtures/text-parts.eml")),
 ];
 
+/// The name of the demo draft among the stored messages of a run.
+const DRAFT_NAME: &str = "draft";
+
+/// The demo draft of the owner of the shared mailbox (task S7): a reply that is not sent yet.
+const DRAFT: &[u8] = b"Message-ID: <seed-draft@example.test>\r\n\
+Date: Tue, 15 Dec 2026 09:30:00 +0000\r\n\
+From: Support <support@example.test>\r\n\
+To: customer@example.org\r\n\
+Subject: Your question about the invoice\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hello,\r\n\
+\r\n\
+Thank you for your message. We will send the corrected invoice soon.\r\n";
+
+/// Each message that the seed stores: the corpus, then the demo draft.
+fn seed_messages() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    CORPUS.into_iter().chain([(DRAFT_NAME, DRAFT)])
+}
+
 /// The core role of a guest: a guest gets no profile and no place in the shared mailbox.
 const GUEST: &str = "guest";
 
@@ -127,9 +155,9 @@ const PROFILES: Table = Table {
 
 const FOLDERS: Table = Table {
     collection: "mailproto/folders",
-    columns: &["id", "user", "mailbox", "name", "special"],
-    insert: "INSERT INTO \"mailproto_folders\" (\"id\", \"user\", \"mailbox\", \"name\", \"special\") VALUES (?1, ?2, ?3, ?4, ?5)",
-    update: "UPDATE \"mailproto_folders\" SET \"user\" = ?2, \"mailbox\" = ?3, \"name\" = ?4, \"special\" = ?5 WHERE \"id\" = ?1",
+    columns: &["id", "mailbox", "name", "special"],
+    insert: "INSERT INTO \"mailproto_folders\" (\"id\", \"mailbox\", \"name\", \"special\") VALUES (?1, ?2, ?3, ?4)",
+    update: "UPDATE \"mailproto_folders\" SET \"mailbox\" = ?2, \"name\" = ?3, \"special\" = ?4 WHERE \"id\" = ?1",
 };
 
 const ADDRESSES: Table = Table {
@@ -194,20 +222,20 @@ const MESSAGES: Table = Table {
 
 const STATES: Table = Table {
     collection: "mailproto/states",
-    columns: &["id", "message", "user", "mailbox", "thread", "folder", "user_mailbox", "seen", "flagged", "received_at"],
-    insert: "INSERT INTO \"mailproto_states\" (\"id\", \"message\", \"user\", \"mailbox\", \"thread\", \"folder\", \"user_mailbox\", \
-             \"seen\", \"flagged\", \"received_at\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    columns: &["id", "message", "user", "mailbox", "thread", "folder", "seen", "flagged", "draft", "received_at"],
+    insert: "INSERT INTO \"mailproto_states\" (\"id\", \"message\", \"user\", \"mailbox\", \"thread\", \"folder\", \"seen\", \
+             \"flagged\", \"draft\", \"received_at\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     update: "UPDATE \"mailproto_states\" SET \"message\" = ?2, \"user\" = ?3, \"mailbox\" = ?4, \"thread\" = ?5, \"folder\" = ?6, \
-             \"user_mailbox\" = ?7, \"seen\" = ?8, \"flagged\" = ?9, \"received_at\" = ?10 WHERE \"id\" = ?1",
+             \"seen\" = ?7, \"flagged\" = ?8, \"draft\" = ?9, \"received_at\" = ?10 WHERE \"id\" = ?1",
 };
 
 const THREAD_STATES: Table = Table {
     collection: "mailproto/thread_states",
-    columns: &["id", "thread", "user", "mailbox", "unread", "total", "flagged", "latest_at", "folders"],
-    insert: "INSERT INTO \"mailproto_thread_states\" (\"id\", \"thread\", \"user\", \"mailbox\", \"unread\", \"total\", \"flagged\", \
-             \"latest_at\", \"folders\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-    update: "UPDATE \"mailproto_thread_states\" SET \"thread\" = ?2, \"user\" = ?3, \"mailbox\" = ?4, \"unread\" = ?5, \"total\" = ?6, \
-             \"flagged\" = ?7, \"latest_at\" = ?8, \"folders\" = ?9 WHERE \"id\" = ?1",
+    columns: &["id", "thread", "mailbox", "unread", "total", "flagged", "latest_at", "folders"],
+    insert: "INSERT INTO \"mailproto_thread_states\" (\"id\", \"thread\", \"mailbox\", \"unread\", \"total\", \"flagged\", \
+             \"latest_at\", \"folders\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    update: "UPDATE \"mailproto_thread_states\" SET \"thread\" = ?2, \"mailbox\" = ?3, \"unread\" = ?4, \"total\" = ?5, \
+             \"flagged\" = ?6, \"latest_at\" = ?7, \"folders\" = ?8 WHERE \"id\" = ?1",
 };
 
 /// A failure of the seed with `code`.
@@ -267,14 +295,14 @@ struct World {
     personal: BTreeMap<String, String>,
     /// The email names of the profiles and the local parts of the addresses: a new profile does not take them.
     taken: BTreeSet<String>,
-    /// The id of each special folder, by (user, mailbox, special).
-    folders: BTreeMap<(String, String, String), String>,
+    /// The id of each special folder, by (mailbox, special).
+    folders: BTreeMap<(String, String), String>,
     /// The id of the domain [`DOMAIN`].
     domain: Option<String>,
     /// The id of each address of the domain, by local part.
     addresses: BTreeMap<String, String>,
-    /// The id of the group [`TEAM`] and the ids of its users.
-    team: Option<(String, Vec<String>)>,
+    /// The id of the group [`TEAM`].
+    team: Option<String>,
     /// The `raw` of each message of the seed that exists, by message id.
     raws: BTreeMap<String, String>,
     /// The id and the size of each message of the shared mailbox.
@@ -321,8 +349,8 @@ impl World {
                 for local in locals.query_map([], |row| row.get::<_, String>(0))? {
                     world.taken.insert(local?);
                 }
-                let mut folders = conn.prepare("SELECT user, mailbox, special, id FROM mailproto_folders WHERE special IS NOT NULL")?;
-                for folder in folders.query_map([], |row| Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get::<_, String>(3)?)))? {
+                let mut folders = conn.prepare("SELECT mailbox, special, id FROM mailproto_folders WHERE special IS NOT NULL")?;
+                for folder in folders.query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get::<_, String>(2)?)))? {
                     let (key, id) = folder?;
                     world.folders.insert(key, id);
                 }
@@ -336,13 +364,8 @@ impl World {
                         world.addresses.insert(local, id);
                     }
                 }
-                let team =
+                world.team =
                     conn.query_row("SELECT id FROM user_groups WHERE name = ?1", [TEAM], |row| row.get::<_, String>(0)).optional()?;
-                if let Some(team) = team {
-                    let mut members = conn.prepare("SELECT user FROM group_members WHERE group_id = ?1 ORDER BY user")?;
-                    let users = members.query_map([&team], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
-                    world.team = Some((team, users));
-                }
                 for message in messages {
                     let raw = conn
                         .query_row("SELECT raw FROM mailproto_messages WHERE id = ?1", [&message], |row| row.get::<_, String>(0))
@@ -364,11 +387,6 @@ impl World {
     /// The users who are not guests, in id order.
     fn members(&self) -> Vec<&User> {
         self.users.iter().filter(|user| !user.guest).collect()
-    }
-
-    /// True for a user who is a guest or is not a user.
-    fn is_guest(&self, id: &str) -> bool {
-        self.users.iter().find(|user| user.id == id).is_none_or(|user| user.guest)
     }
 }
 
@@ -425,18 +443,12 @@ impl Plan {
         }
     }
 
-    /// The six special folders of `user` in `mailbox`; gives the id of each by special.
-    fn folders(
-        &mut self,
-        cx: &SeedContext,
-        world: &World,
-        user: &str,
-        mailbox: &str,
-    ) -> Result<BTreeMap<&'static str, String>, PackageError> {
+    /// The six special folders of `mailbox`; gives the id of each by special.
+    fn folders(&mut self, cx: &SeedContext, world: &World, mailbox: &str) -> Result<BTreeMap<&'static str, String>, PackageError> {
         let mut ids = BTreeMap::new();
         for special in SpecialFolder::ALL.iter().copied() {
-            let found = world.folders.get(&(user.to_string(), mailbox.to_string(), special.as_str().to_string()));
-            let (id, ours) = slot(cx, &format!("folder:{user}:{mailbox}:{}", special.as_str()), found)?;
+            let found = world.folders.get(&(mailbox.to_string(), special.as_str().to_string()));
+            let (id, ours) = slot(cx, &format!("folder:{mailbox}:{}", special.as_str()), found)?;
             self.put(&FOLDERS, special_folder_row(&id, mailbox, special, name_of(special)), ours);
             ids.insert(special.as_str(), id);
         }
@@ -461,7 +473,7 @@ impl Plan {
             }
             let (profile, ours) = slot(cx, &format!("profile:{user}"), profile.as_ref().map(|(id, _)| id))?;
             self.put(&PROFILES, profile_row(&profile, &user, &name, &mailbox), ours);
-            self.folders(cx, world, &user, &mailbox)?;
+            self.folders(cx, world, &mailbox)?;
         }
         Ok(())
     }
@@ -475,12 +487,12 @@ struct Stored {
     parsed: ParsedMessage,
 }
 
-/// The `member` and the `reader` of the shared mailbox, and its users: see the module text.
+/// The `member` and the `reader` of the shared mailbox, and its owner: see the module text.
 struct Roles {
     /// (role, key, who) of each member row.
     rows: Vec<(MemberRole, &'static str, Target)>,
-    /// The users of the mailbox, each one time.
-    users: Vec<String>,
+    /// The `owner` user: the author of the demo draft.
+    owner: Option<String>,
 }
 
 /// Who a member row of the shared mailbox names.
@@ -495,28 +507,22 @@ fn roles(world: &World) -> Roles {
     let members: Vec<String> = world.members().iter().map(|user| user.id.clone()).collect();
     let mut direct = members.iter();
     let mut rows = Vec::new();
-    let mut users = BTreeSet::new();
-    if let Some(owner) = direct.next() {
+    let owner = direct.next().cloned();
+    if let Some(owner) = &owner {
         rows.push((MemberRole::Owner, "owner", Target::User(owner.clone())));
-        users.insert(owner.clone());
     }
     match &world.team {
-        Some((team, team_users)) => {
-            rows.push((MemberRole::Member, "member", Target::Group(team.clone())));
-            users.extend(team_users.iter().filter(|user| !world.is_guest(user)).cloned());
-        }
+        Some(team) => rows.push((MemberRole::Member, "member", Target::Group(team.clone()))),
         None => {
             if let Some(member) = direct.next() {
                 rows.push((MemberRole::Member, "member", Target::User(member.clone())));
-                users.insert(member.clone());
             }
         }
     }
     if let Some(reader) = direct.next() {
         rows.push((MemberRole::Reader, "reader", Target::User(reader.clone())));
-        users.insert(reader.clone());
     }
-    Roles { rows, users: users.into_iter().collect() }
+    Roles { rows, owner }
 }
 
 /// The thread of `parsed` among the threads of the seed (spec 15.2 step 2): the thread of the message of
@@ -558,11 +564,14 @@ fn support(cx: &SeedContext, world: &World, plan: &mut Plan, stored: &[Stored]) 
     plan.put(&DOMAINS, domain_row.into_iter().map(|(key, value)| (key.to_string(), value)).collect(), ours);
 
     let mailbox = keyed(cx, &format!("mailbox:{SUPPORT}"))?;
-    let seeded: BTreeSet<&str> = stored.iter().map(|message| message.id.as_str()).collect();
+    let roles = roles(world);
+    // The demo draft needs an author: with no user, it is not written and does not count.
+    let written: Vec<&Stored> = stored.iter().filter(|message| message.name != DRAFT_NAME || roles.owner.is_some()).collect();
+    let seeded: BTreeSet<&str> = written.iter().map(|message| message.id.as_str()).collect();
     let others: i64 = world.support_sizes.iter().filter(|(id, _)| !seeded.contains(id.as_str())).map(|(_, size)| *size).sum();
-    let used = stored.iter().map(|message| size_of(&message.blob)).sum::<i64>().saturating_add(others);
+    let used = written.iter().map(|message| size_of(&message.blob)).sum::<i64>().saturating_add(others);
     let count =
-        i64::try_from(world.support_sizes.keys().filter(|id| !seeded.contains(id.as_str())).count() + stored.len()).unwrap_or(i64::MAX);
+        i64::try_from(world.support_sizes.keys().filter(|id| !seeded.contains(id.as_str())).count() + written.len()).unwrap_or(i64::MAX);
     let mailbox_row = [
         ("id", Value::Text(mailbox.clone())),
         ("kind", Value::Text("shared".to_string())),
@@ -573,7 +582,6 @@ fn support(cx: &SeedContext, world: &World, plan: &mut Plan, stored: &[Stored]) 
     ];
     plan.put(&SHARED_MAILBOXES, mailbox_row.into_iter().map(|(key, value)| (key.to_string(), value)).collect(), true);
 
-    let roles = roles(world);
     for (role, key, target) in &roles.rows {
         let who = match target {
             Target::User(user) => MemberTarget::User(user),
@@ -581,13 +589,11 @@ fn support(cx: &SeedContext, world: &World, plan: &mut Plan, stored: &[Stored]) 
         };
         plan.put(&MEMBERS, member_row(&keyed(cx, &format!("member:{SUPPORT}:{key}"))?, &mailbox, who, *role), true);
     }
-    let mut inboxes = BTreeMap::new();
-    for user in &roles.users {
-        let folders = plan.folders(cx, world, user, &mailbox)?;
-        if let Some(inbox) = folders.get(SpecialFolder::Inbox.as_str()) {
-            inboxes.insert(user.clone(), inbox.clone());
-        }
-    }
+    let folders = plan.folders(cx, world, &mailbox)?;
+    let folder = |special: SpecialFolder| {
+        folders.get(special.as_str()).cloned().ok_or_else(|| failure("mail_seed_failed", "a special folder of the seed has no id"))
+    };
+    let (inbox, drafts) = (folder(SpecialFolder::Inbox)?, folder(SpecialFolder::Drafts)?);
 
     let mut delivered_to = None;
     for local in [SUPPORT, CATCH_ALL] {
@@ -603,17 +609,54 @@ fn support(cx: &SeedContext, world: &World, plan: &mut Plan, stored: &[Stored]) 
         delivered_to.get_or_insert(address);
     }
 
-    messages(cx, plan, stored, (&mailbox, delivered_to), &inboxes)
+    let (drafts_stored, corpus): (Vec<&Stored>, Vec<&Stored>) = written.into_iter().partition(|message| message.name == DRAFT_NAME);
+    messages(cx, plan, &corpus, (&mailbox, delivered_to), &inbox)?;
+    if let (Some(author), Some(draft)) = (&roles.owner, drafts_stored.first()) {
+        demo_draft(cx, plan, draft, (&mailbox, &drafts), author)?;
+    }
+    Ok(())
 }
 
-/// The threads, the messages, the states and the `thread_states` of the corpus in `mailbox`. `inboxes` is the inbox
-/// folder of each user of the mailbox.
+/// The demo draft of `author` (the owner of the shared mailbox) in the Drafts folder `drafts` of `mailbox`: a message
+/// with no thread, and its state row with the author as `user`. Only the author reads it (the read rules of `messages`
+/// and `states`). It counts in the quota of the mailbox, and in no thread summary.
+fn demo_draft(
+    cx: &SeedContext,
+    plan: &mut Plan,
+    draft: &Stored,
+    (mailbox, drafts): (&str, &str),
+    author: &str,
+) -> Result<(), PackageError> {
+    let received_at = draft.parsed.date.unwrap_or(FALLBACK_RECEIVED_MS);
+    let state = StateTarget { folder: SpecialFolder::Drafts, seen: true, flagged: false };
+    let target = CopyTarget { mailbox: mailbox.to_string(), delivered_to: None, state };
+    let meta = CopyMeta {
+        id: draft.id.clone(),
+        direction: Direction::Draft,
+        verdict: Verdict::Accept,
+        score: 0.0,
+        reasons: Vec::new(),
+        auth: None,
+        envelope_from: None,
+        sent_by: Some(author.to_string()),
+        received_at,
+        quota: QuotaMode::Grace,
+    };
+    plan.put(&MESSAGES, message_row(&draft.blob, &draft.parsed, &target, &meta, None).map_err(|error| failed(&error))?, true);
+    let id = keyed(cx, &format!("state:{}", draft.name))?;
+    let fields = StateFields { id: &id, message: &draft.id, author: Some(author), mailbox, thread: None, folder: drafts, received_at };
+    plan.put(&STATES, state_row(fields, &state), true);
+    Ok(())
+}
+
+/// The threads, the messages, the shared states (one for each message, in `inbox`) and the `thread_states` (one for each
+/// thread) of the corpus in `mailbox`.
 fn messages(
     cx: &SeedContext,
     plan: &mut Plan,
-    stored: &[Stored],
+    stored: &[&Stored],
     (mailbox, delivered_to): (&str, Option<String>),
-    inboxes: &BTreeMap<String, String>,
+    inbox: &str,
 ) -> Result<(), PackageError> {
     let mut threads: Vec<Row> = Vec::new();
     let mut by_message_id = BTreeMap::new();
@@ -654,18 +697,15 @@ fn messages(
             quota: QuotaMode::Grace,
         };
         message_rows.push(message_row(&message.blob, parsed, &target, &meta, Some(&thread_id)).map_err(|error| failed(&error))?);
-        // Task S7 gives the seed one set of folders for each mailbox; until then the first inbox holds the shared row.
-        if let Some(inbox) = inboxes.values().next() {
-            // A fixed pattern of flags, so that the app shows read, unread and flagged mail.
-            let state = StateTarget { folder: SpecialFolder::Inbox, seen: index % 3 == 0, flagged: index % 4 == 1 };
-            let id = keyed(cx, &format!("state:{}", message.name))?;
-            let fields =
-                StateFields { id: &id, message: &message.id, author: None, mailbox, thread: Some(&thread_id), folder: inbox, received_at };
-            state_rows.push(state_row(fields, &state));
-            summaries.entry(thread_id.clone()).or_default().add(state.seen, state.flagged, Some(received_at), inbox);
-        }
+        // A fixed pattern of flags, so that the app shows read, unread and flagged mail.
+        let state = StateTarget { folder: SpecialFolder::Inbox, seen: index % 3 == 0, flagged: index % 4 == 1 };
+        let id = keyed(cx, &format!("state:{}", message.name))?;
+        let fields =
+            StateFields { id: &id, message: &message.id, author: None, mailbox, thread: Some(&thread_id), folder: inbox, received_at };
+        state_rows.push(state_row(fields, &state));
+        summaries.entry(thread_id.clone()).or_default().add(state.seen, state.flagged, Some(received_at), inbox);
     }
-    let specials: BTreeMap<String, SpecialFolder> = inboxes.values().map(|inbox| (inbox.clone(), SpecialFolder::Inbox)).collect();
+    let specials = BTreeMap::from([(inbox.to_string(), SpecialFolder::Inbox)]);
     for thread in threads {
         plan.put(&THREADS, thread, true);
     }
@@ -682,10 +722,10 @@ fn messages(
     Ok(())
 }
 
-/// The blob of each message of the corpus: the blob of the message row when it exists, else a new blob of its bytes.
+/// The blob of each message of the seed: the blob of the message row when it exists, else a new blob of its bytes.
 async fn blobs(cx: &SeedContext, files: &PackageFiles, world: &World, limits: &ParseLimits) -> Result<Vec<Stored>, PackageError> {
     let mut stored = Vec::new();
-    for (name, raw) in CORPUS {
+    for (name, raw) in seed_messages() {
         let id = keyed(cx, &format!("message:{name}"))?;
         let found = match world.raws.get(&id).cloned() {
             Some(file) => {
@@ -715,7 +755,7 @@ pub async fn run(cx: SeedContext) -> Result<(), PackageError> {
         return Err(failure("mail_seed_no_files", "the seed run gave no files service; the seed stores the corpus messages as files"));
     };
     let limits = default_limits()?;
-    let messages = CORPUS.iter().map(|(name, _)| keyed(&cx, &format!("message:{name}"))).collect::<Result<Vec<_>, _>>()?;
+    let messages = seed_messages().map(|(name, _)| keyed(&cx, &format!("message:{name}"))).collect::<Result<Vec<_>, _>>()?;
     let shared = keyed(&cx, &format!("mailbox:{SUPPORT}"))?;
     let reader = cx.clone();
     let mut world = blocking(move || World::read(&reader, messages, shared)).await?;

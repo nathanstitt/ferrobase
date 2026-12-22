@@ -112,7 +112,7 @@ fn ids(db: &Path) -> BTreeMap<&'static str, BTreeSet<String>> {
 }
 
 /// SD1 (B12) and SD2: a fresh run gives the seed of `mailproto` the files service, so it passes and stores the twelve
-/// messages with attached blobs; each user who is not a guest has a profile, and `used_bytes` is the sum of the sizes.
+/// corpus messages and the one draft with attached blobs; each user who is not a guest has a profile, and `used_bytes` is the sum of the sizes.
 #[test]
 fn the_seed_has_files() {
     let dir = ferrobase_testlog::private_tempdir();
@@ -122,7 +122,7 @@ fn the_seed_has_files() {
 
     let db = db_of(dir.path());
     let raws = texts(&db, "raws");
-    assert_eq!(raws.len(), 12, "the twelve corpus messages: {raws:?}");
+    assert_eq!(raws.len(), 13, "the twelve corpus messages and the one draft: {raws:?}");
     assert!(raws.iter().all(|row| !row[1].is_empty()), "each raw is an attached file: {raws:?}");
     let users = texts(&db, "users");
     assert!(!users.is_empty());

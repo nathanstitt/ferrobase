@@ -49,6 +49,11 @@ fn int_of(row: &Row, name: &str) -> i64 {
     }
 }
 
+/// The six specials.
+fn all_specials() -> BTreeSet<&'static str> {
+    BTreeSet::from(["inbox", "sent", "drafts", "archive", "junk", "trash"])
+}
+
 /// The bytes of the corpus fixture `name`, read from the disk.
 fn fixture_bytes(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(format!("{name}.eml"));
@@ -117,6 +122,27 @@ impl Fx {
         rows.into_iter().next().expect("one row")
     }
 
+    /// The id of each special folder of `mailbox`, by special.
+    fn specials(&self, mailbox: &str) -> BTreeMap<&'static str, String> {
+        let folders = self.rows("mailproto/folders", eq("mailbox", mailbox));
+        let specials: BTreeMap<&'static str, String> = folders
+            .iter()
+            .map(|row| {
+                let special = all_specials().into_iter().find(|name| *name == text_of(row, "special")).expect("a special folder");
+                (special, text_of(row, "id").to_string())
+            })
+            .collect();
+        assert_eq!(specials.len(), folders.len(), "one row for each special of {mailbox}: {folders:?}");
+        specials
+    }
+
+    /// The draft of the seed: the one message of `support` whose `direction` is `draft`.
+    fn draft(&self, mailbox: &str) -> Row {
+        let drafts = self.rows("mailproto/messages", Expr::And(vec![eq("mailbox", mailbox), eq("direction", "draft")]));
+        assert_eq!(drafts.len(), 1, "one draft in {SUPPORT}: {drafts:?}");
+        drafts.into_iter().next().expect("one draft")
+    }
+
     /// The role of each member row of `mailbox`, as (user or group, role).
     fn roles(&self, mailbox: &str) -> BTreeSet<(String, String)> {
         self.rows("mailproto/members", eq("mailbox", mailbox))
@@ -141,7 +167,7 @@ async fn the_seed_has_files() {
     assert!(cx.files().is_some(), "the context of the run has the files service");
     fx.seed(cx).await.expect("the seed passes");
     end.end();
-    assert_eq!(fx.rows("mailproto/messages", every_row()).len(), CORPUS.len());
+    assert_eq!(fx.rows("mailproto/messages", every_row()).len(), CORPUS.len() + 1, "the corpus and the one draft");
 }
 
 /// SD1, the refusal: with no files service the seed fails with `mail_seed_no_files`; it does not skip the messages.
@@ -157,8 +183,10 @@ async fn a_seed_with_no_files_fails() {
 }
 
 /// SD2: the seed fills the app: profiles and mailboxes of the users who are not guests, the domain, the shared mailbox
-/// with an owner, a member and a reader, its addresses, and the twelve messages with their threads, states and
-/// `thread_states`; each raw opens, is attached and equals its fixture; `used_bytes` is the sum of the sizes.
+/// with an owner, a member and a reader, its six special folders and its addresses, and the twelve messages with their
+/// threads, one shared state row each and one `thread_states` row for each thread; each raw opens, is attached and
+/// equals its fixture. The one draft is ann's, in Drafts, with no thread and in no summary; `used_bytes` is the sum of
+/// the sizes, the draft too.
 #[tokio::test]
 async fn the_seed_fills_the_app() {
     let fx = Fx::new().await;
@@ -172,9 +200,7 @@ async fn the_seed_fills_the_app() {
         assert_eq!(profiles.len(), 1, "the profile of {user}");
         assert_eq!(text_of(&profiles[0], "inbox"), mailbox, "the inbox of the profile is the personal mailbox");
         assert_eq!(fx.roles(mailbox), BTreeSet::from([(format!("user:{user}"), "owner".to_string())]));
-        let folders = fx.rows("mailproto/folders", Expr::And(vec![eq("user", user), eq("mailbox", mailbox)]));
-        let specials: BTreeSet<&str> = folders.iter().map(|row| text_of(row, "special")).collect();
-        assert_eq!(specials, BTreeSet::from(["inbox", "sent", "drafts", "archive", "junk", "trash"]));
+        assert_eq!(fx.specials(mailbox).keys().copied().collect::<BTreeSet<_>>(), all_specials(), "the folders of {user}");
     }
     let names: BTreeSet<String> =
         fx.rows("mailproto/profiles", every_row()).iter().map(|row| text_of(row, "email_name").to_string()).collect();
@@ -201,7 +227,8 @@ async fn the_seed_fills_the_app() {
         .collect();
     assert_eq!(addresses, BTreeSet::from([(SUPPORT.to_string(), mailbox.clone()), ("*".to_string(), mailbox.clone())]));
 
-    let messages = fx.rows("mailproto/messages", eq("mailbox", &mailbox));
+    assert_eq!(fx.specials(&mailbox).keys().copied().collect::<BTreeSet<_>>(), all_specials(), "the folders of {SUPPORT}");
+    let messages = fx.rows("mailproto/messages", Expr::And(vec![eq("mailbox", &mailbox), eq("direction", "in")]));
     assert_eq!(messages.len(), CORPUS.len(), "the twelve corpus messages");
     let files = fx.h.cx().files().expect("the files service");
     let mut sizes = 0;
@@ -227,34 +254,47 @@ async fn the_seed_fills_the_app() {
         assert_eq!(text_of(&thread[0], "mailbox"), mailbox);
     }
     assert_eq!(subjects.len(), CORPUS.len(), "each fixture is one message");
-    assert_eq!(int_of(&support, "used_bytes"), sizes, "used_bytes is the sum of the sizes");
-    assert_eq!(int_of(&support, "message_count"), i64::try_from(CORPUS.len()).expect("small"));
     let thread_count: i64 = fx.rows("mailproto/threads", eq("mailbox", &mailbox)).iter().map(|row| int_of(row, "message_count")).sum();
     assert_eq!(thread_count, i64::try_from(CORPUS.len()).expect("small"), "the threads count each message one time");
 
-    for user in [&fx.ann, &fx.bob, &fx.cid] {
-        let states = fx.rows("mailproto/states", Expr::And(vec![eq("user", user), eq("mailbox", &mailbox)]));
-        assert_eq!(states.len(), CORPUS.len(), "a state row of each message for {user}");
-        let inbox = fx.rows("mailproto/folders", Expr::And(vec![eq("user", user), eq("mailbox", &mailbox), eq("special", "inbox")]));
-        assert_eq!(inbox.len(), 1);
-        assert!(states.iter().all(|state| text_of(state, "folder") == text_of(&inbox[0], "id")), "each state is in the inbox");
-        let unread = states.iter().filter(|state| state.get("seen") == Some(&Value::Bool(false))).count();
-        assert!(unread > 0 && unread < states.len(), "some mail is read and some is not");
-        let summaries = fx.rows("mailproto/thread_states", Expr::And(vec![eq("user", user), eq("mailbox", &mailbox)]));
-        let threads: BTreeSet<&str> = states.iter().map(|state| text_of(state, "thread")).collect();
-        let summed: BTreeSet<&str> = summaries.iter().map(|row| text_of(row, "thread")).collect();
-        assert_eq!(summed, threads, "a thread_states row of each thread for {user}");
-        let total: i64 = summaries.iter().map(|row| int_of(row, "total")).sum();
-        let unread_sum: i64 = summaries.iter().map(|row| int_of(row, "unread")).sum();
-        assert_eq!(total, i64::try_from(states.len()).expect("small"));
-        assert_eq!(unread_sum, i64::try_from(unread).expect("small"));
-        assert!(summaries.iter().all(|row| text_of(row, "folders") == "inbox"));
-    }
-    assert!(fx.rows("mailproto/states", eq("user", &fx.gus)).is_empty(), "a guest gets no state");
+    // The one draft: ann's (the owner), in Drafts, with no thread; it counts in the quota.
+    let specials = fx.specials(&mailbox);
+    let draft = fx.draft(&mailbox);
+    let draft_id = text_of(&draft, "id").to_string();
+    assert_eq!(text_of(&draft, "sent_by"), fx.ann);
+    assert_eq!(draft.get("thread"), Some(&Value::Null), "a draft has no thread");
+    let draft_states = fx.rows("mailproto/states", eq("message", &draft_id));
+    assert_eq!(draft_states.len(), 1, "one state row of the draft");
+    assert_eq!(text_of(&draft_states[0], "user"), fx.ann, "the state of the draft is ann's");
+    assert_eq!(text_of(&draft_states[0], "folder"), specials["drafts"], "the draft is in Drafts");
+    assert_eq!(draft_states[0].get("thread"), Some(&Value::Null));
+    sizes += int_of(&draft, "size");
+    assert_eq!(int_of(&support, "used_bytes"), sizes, "used_bytes is the sum of the sizes, the draft too");
+    assert_eq!(int_of(&support, "message_count"), i64::try_from(CORPUS.len() + 1).expect("small"));
+
+    // One shared state row for each corpus message, in the inbox of support.
+    let all_states = fx.rows("mailproto/states", eq("mailbox", &mailbox));
+    assert_eq!(all_states.len(), CORPUS.len() + 1, "one state row for each message");
+    let states: Vec<&Row> = all_states.iter().filter(|state| state.get("user") == Some(&Value::Null)).collect();
+    assert_eq!(states.len(), CORPUS.len(), "one shared state row for each corpus message");
+    assert!(states.iter().all(|state| text_of(state, "folder") == specials["inbox"]), "each shared state is in the inbox");
+    let unread = states.iter().filter(|state| state.get("seen") == Some(&Value::Bool(false))).count();
+    assert!(unread > 0 && unread < states.len(), "some mail is read and some is not");
+    let summaries = fx.rows("mailproto/thread_states", eq("mailbox", &mailbox));
+    let threads: BTreeSet<&str> = states.iter().map(|state| text_of(state, "thread")).collect();
+    let summed: BTreeSet<&str> = summaries.iter().map(|row| text_of(row, "thread")).collect();
+    assert_eq!(summed, threads, "one thread_states row for each thread");
+    assert_eq!(summaries.len(), threads.len(), "one summary for each thread");
+    let total: i64 = summaries.iter().map(|row| int_of(row, "total")).sum();
+    let unread_sum: i64 = summaries.iter().map(|row| int_of(row, "unread")).sum();
+    assert_eq!(total, i64::try_from(states.len()).expect("small"), "the draft is in no summary");
+    assert_eq!(unread_sum, i64::try_from(unread).expect("small"));
+    assert!(summaries.iter().all(|row| text_of(row, "folders") == "inbox"));
 }
 
-/// Ruling 37: when the group `team` exists before the seed, it is the `member` of the shared mailbox, and its users get
-/// state rows. The twin (no group: a user is the member) is `the_seed_fills_the_app`.
+/// Ruling 37: when the group `team` exists before the seed, it is the `member` of the shared mailbox. The state is
+/// shared, so the rows do not change with the members: one row for each message, and the owner writes the draft. The
+/// twin (no group: a user is the member) is `the_seed_fills_the_app`.
 #[tokio::test]
 async fn the_team_group_is_the_member() {
     let fx = Fx::new().await;
@@ -267,9 +307,36 @@ async fn the_team_group_is_the_member() {
         (format!("user:{}", fx.bob), "reader".to_string()),
     ]);
     assert_eq!(fx.roles(&mailbox), expected);
-    let users: BTreeSet<String> =
-        fx.rows("mailproto/states", eq("mailbox", &mailbox)).iter().map(|row| text_of(row, "user").to_string()).collect();
-    assert_eq!(users, BTreeSet::from([fx.ann.clone(), fx.bob.clone()]), "the guest of the group gets no state");
+    let states = fx.rows("mailproto/states", eq("mailbox", &mailbox));
+    assert_eq!(states.len(), CORPUS.len() + 1, "one state row for each message");
+    assert_eq!(text_of(&fx.draft(&mailbox), "sent_by"), fx.ann, "the owner writes the draft");
+}
+
+/// SD-new (task S7): the draft of the seed is private to its author. Bob, a member of `support`, reads neither the
+/// draft nor its state row; ann, its author, reads both. The twin: bob reads a shared message and its state row.
+#[tokio::test]
+async fn bob_cannot_read_the_draft_of_ann() {
+    let fx = Fx::new().await;
+    fx.seed_at(SEED_START_MS).await;
+    let mailbox = text_of(&fx.support(), "id").to_string();
+    let draft = text_of(&fx.draft(&mailbox), "id").to_string();
+    let state = |id: &str| fx.rows("mailproto/states", eq("message", id)).into_iter().next().expect("a state row");
+    let draft_state = text_of(&state(&draft), "id").to_string();
+    let shared = fx
+        .rows("mailproto/messages", Expr::And(vec![eq("mailbox", &mailbox), eq("direction", "in")]))
+        .into_iter()
+        .next()
+        .expect("a shared message");
+    let shared = text_of(&shared, "id").to_string();
+    let shared_state = text_of(&state(&shared), "id").to_string();
+    let reads = |user: &str, collection: &str, id: &str| fx.h.as_user(user).get(collection, id).expect("a read").is_some();
+
+    assert!(!reads(&fx.bob, "mailproto/messages", &draft), "bob does not read the draft of ann");
+    assert!(!reads(&fx.bob, "mailproto/states", &draft_state), "bob does not read its state row");
+    assert!(reads(&fx.ann, "mailproto/messages", &draft), "ann reads her draft");
+    assert!(reads(&fx.ann, "mailproto/states", &draft_state), "ann reads its state row");
+    assert!(reads(&fx.bob, "mailproto/messages", &shared), "the twin: bob reads a shared message");
+    assert!(reads(&fx.bob, "mailproto/states", &shared_state), "the twin: bob reads its state row");
 }
 
 /// SD3: a second run gives the same set of row ids, and stores no new blob. Its seed clock starts at another time (as an
