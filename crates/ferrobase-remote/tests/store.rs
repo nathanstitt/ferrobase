@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _, path::Path};
 
 use ferrobase_remote::{
     Exit, RemoteError,
-    store::{Credential, CredentialStore, FileStore, MemoryStore, StoreKind, open_store_with},
+    store::{Credential, CredentialStore, FileStore, KeychainStore, MemoryStore, StoreKind, keychain_available, open_store_with},
 };
 
 use crate::support::private_dir;
@@ -57,7 +57,8 @@ fn the_file_store_is_private() {
     assert_eq!((mode(&config), mode(&dir), mode(&dir.join("work"))), (0o700, 0o700, 0o600));
     assert_eq!(names(&dir), BTreeSet::from(["work".to_owned()]), "no temp file stays");
 
-    // A crash between the write of the temp file and the rename leaves the temp file only.
+    // A crash between the write of the temp file and the rename leaves the temp file only. This makes that state by
+    // hand: it checks the read, not the temp + rename of the write (a direct write would pass it too).
     let left = dir.join(".work.tmp-01JFCRASH0000000000000000");
     std::fs::write(&left, br#"{"origin":"https://work.example","token":"token-crash"}"#).unwrap();
     set_mode(&left, 0o600);
@@ -65,8 +66,72 @@ fn the_file_store_is_private() {
 
     // The credential goes only to the origin that it was stored for.
     assert!(got(&store, "work", "https://other.example").unwrap().is_none(), "another origin gets nothing");
-    store.delete("work", ORIGIN).unwrap();
+    assert!(store.delete("work", ORIGIN).unwrap(), "the delete removed a credential");
     assert!(got(&store, "work", ORIGIN).unwrap().is_none(), "deleted");
+}
+
+/// K11: a put or a delete with another origin than the stored one leaves no old secret: the put replaces the
+/// credential of the context, and the delete removes it and says so. Twin: a delete with nothing stored says that
+/// nothing was removed. For the file store and the memory store.
+#[test]
+fn another_origin_leaves_no_old_secret() {
+    let home = private_dir();
+    let config = home.path().join("ferrobase");
+    let stores: [(&str, Box<dyn CredentialStore>); 2] =
+        [("file", Box::new(FileStore::new(&config))), ("memory", Box::new(MemoryStore::new()))];
+    let other = "https://moved.example";
+    for (what, store) in stores {
+        store.put("work", ORIGIN, &Credential::new("token-old")).unwrap();
+        store.put("work", other, &Credential::new("token-new")).unwrap();
+        assert!(got(store.as_ref(), "work", ORIGIN).unwrap().is_none(), "{what}: the put replaced the old origin");
+        assert!(got(store.as_ref(), "work", other).unwrap().as_deref() == Some("token-new"), "{what}: the new one");
+
+        assert!(store.delete("work", ORIGIN).unwrap(), "{what}: a delete with the old origin removes the credential");
+        assert!(got(store.as_ref(), "work", other).unwrap().is_none(), "{what}: nothing stays after the delete");
+        assert!(!store.delete("work", ORIGIN).unwrap(), "{what}: twin: nothing stored, nothing removed");
+    }
+    assert_eq!(names(&config.join("credentials")), BTreeSet::new(), "no file stays");
+}
+
+/// K12: a write removes the temp files of an earlier crashed write of the same name, and no other file.
+#[test]
+fn a_write_removes_crashed_temp_files() {
+    let home = private_dir();
+    let config = home.path().join("ferrobase");
+    let store = FileStore::new(&config);
+    store.put("work", ORIGIN, &Credential::new("token-one")).unwrap();
+    let dir = config.join("credentials");
+    for name in [".work.tmp-01JFCRASH0000000000000000", ".home.tmp-01JFCRASH0000000000000000", "home"] {
+        std::fs::write(dir.join(name), b"{}").unwrap();
+        set_mode(&dir.join(name), 0o600);
+    }
+
+    store.put("work", ORIGIN, &Credential::new("token-two")).unwrap();
+    let left = BTreeSet::from([".home.tmp-01JFCRASH0000000000000000", "home", "work"].map(str::to_owned));
+    assert_eq!(names(&dir), left, "the crashed temp file of work went; the files of home stay");
+}
+
+/// K13: on a system with no native keychain store, `keyring` gives a store in memory that keeps nothing after the
+/// process; the keychain store refuses there with `token_store` before any keychain call. Twin: the systems with a
+/// native store.
+#[test]
+fn no_native_keychain_is_refused() {
+    for os in ["linux", "macos", "ios", "freebsd", "openbsd"] {
+        assert!(keychain_available(os), "{os} has a native store");
+    }
+    for os in ["windows", "android", "netbsd", "illumos"] {
+        assert!(!keychain_available(os), "{os} has no native store");
+        let store = KeychainStore::for_os(os);
+        let results = [
+            ("probe", store.probe().map(|()| None)),
+            ("get", got(&store, "work", ORIGIN)),
+            ("put", store.put("work", ORIGIN, &Credential::new("token-work")).map(|()| None)),
+            ("delete", store.delete("work", ORIGIN).map(|_| None)),
+        ];
+        for (call, result) in results {
+            assert_refused(result, &format!("{call} on {os}"));
+        }
+    }
 }
 
 /// K4: a credential file or directory with a group or other bit, or a symbolic link, is refused with `token_store`
@@ -117,7 +182,7 @@ fn memory_store_round_trip() {
     assert!(got(&store, "work", ORIGIN).unwrap().as_deref() == Some("token-work"), "put, then get");
     assert!(got(&store, "work", "https://other.example").unwrap().is_none(), "another origin gets nothing");
     assert!(got(&store, "home", ORIGIN).unwrap().is_none(), "another context gets nothing");
-    store.delete("work", ORIGIN).unwrap();
+    assert!(store.delete("work", ORIGIN).unwrap(), "the delete removed a credential");
     assert!(got(&store, "work", ORIGIN).unwrap().is_none(), "deleted");
 }
 
@@ -132,7 +197,10 @@ fn open_store_falls_back_to_the_file() {
     let working = || -> Result<Box<dyn CredentialStore>, RemoteError> { Ok(Box::new(MemoryStore::new())) };
     let refused = || -> Result<Box<dyn CredentialStore>, RemoteError> { panic!("the keychain was opened") };
 
-    let opened = open_store_with(None, &config, &failing).unwrap();
+    let opened = match open_store_with(None, &config, &failing) {
+        Ok(opened) => opened,
+        Err(error) => panic!("a failed keychain with no --token-store gives an error, not the file store: {error}"),
+    };
     assert_eq!(opened.kind, StoreKind::File);
     let path = config.join("credentials");
     let warning = opened.warning.unwrap_or_default();
@@ -143,8 +211,10 @@ fn open_store_falls_back_to_the_file() {
     let opened = open_store_with(None, &config, &working).unwrap();
     assert_eq!((opened.kind, opened.warning), (StoreKind::Keychain, None), "twin: a working keychain, no warning");
 
-    let error = open_store_with(Some(StoreKind::Keychain), &config, &failing).unwrap_err();
-    assert_eq!((error.code.as_str(), error.exit), ("token_store", Exit::Failure));
+    match open_store_with(Some(StoreKind::Keychain), &config, &failing) {
+        Err(error) => assert_eq!((error.code.as_str(), error.exit), ("token_store", Exit::Failure)),
+        Ok(opened) => panic!("--token-store keychain with a failed keychain gave the store {:?}", opened.kind),
+    }
 
     let opened = open_store_with(Some(StoreKind::File), &config, &refused).unwrap();
     assert_eq!((opened.kind, opened.warning), (StoreKind::File, None));

@@ -82,12 +82,15 @@ pub trait CredentialStore: Send + Sync {
     /// `token_store` when the store cannot be written.
     fn put(&self, context: &str, origin: &str, credential: &Credential) -> Result<(), RemoteError>;
 
-    /// Deletes the credential of `context` for `origin`; no credential is not an error.
+    /// Deletes the credential of `context`; `true` when one was removed, `false` when none was found. The file store
+    /// and the memory store remove the credential of `context` whatever its origin. The keychain finds an entry only
+    /// by `<context>@<origin>`, so the caller gives the origin that the credential was stored with (the `url` of the
+    /// context); with another origin the keychain answers `false`, never a false success.
     ///
     /// # Errors
     ///
     /// `token_store` when the store cannot be written.
-    fn delete(&self, context: &str, origin: &str) -> Result<(), RemoteError>;
+    fn delete(&self, context: &str, origin: &str) -> Result<bool, RemoteError>;
 }
 
 /// The `token_store` error (exit 1) with `message`.
@@ -98,22 +101,55 @@ fn store_error(message: impl Into<String>) -> RemoteError {
 /// The keychain of the system, through the `keyring` crate. Each call runs on its own thread with the bound
 /// [`KEYCHAIN_BOUND`]: the blocking calls of `keyring` start their own Tokio runtime, which must not run on a thread of
 /// the runtime of the client, and a call can wait for D-Bus activation (B9).
-#[derive(Debug, Default)]
-pub struct KeychainStore;
+///
+/// On a system with no native store, `keyring` gives a store in memory that keeps nothing after the process and does not
+/// fail; this store then refuses each call with `token_store`, so a credential is never lost with no message.
+#[derive(Debug)]
+pub struct KeychainStore {
+    /// `false` on a system with no native store: each call is refused before `keyring` is called.
+    available: bool,
+}
+
+impl Default for KeychainStore {
+    fn default() -> KeychainStore {
+        KeychainStore::new()
+    }
+}
+
+/// `true` when `keyring`, with the features of this crate, has a native store on the system `os` (the value of
+/// `std::env::consts::OS`): Secret Service on Linux and the BSDs that `keyring` supports, the Keychain on macOS and iOS.
+#[must_use]
+pub fn keychain_available(os: &str) -> bool {
+    matches!(os, "linux" | "freebsd" | "openbsd" | "macos" | "ios")
+}
 
 impl KeychainStore {
-    /// The keychain store.
+    /// The keychain store of this system.
     #[must_use]
     pub fn new() -> KeychainStore {
-        KeychainStore
+        KeychainStore::for_os(std::env::consts::OS)
+    }
+
+    /// The keychain store as on the system `os` (see [`keychain_available`]). A test gives an `os` with no native store
+    /// to see the refusal; it never calls the keychain.
+    #[must_use]
+    pub fn for_os(os: &str) -> KeychainStore {
+        KeychainStore { available: keychain_available(os) }
+    }
+
+    /// The refusal of a system with no native store.
+    fn check_available(&self) -> Result<(), RemoteError> {
+        if self.available { Ok(()) } else { Err(store_error("this system has no keychain that the client can use")) }
     }
 
     /// Reads an account that holds nothing, to see if the keychain answers.
     ///
     /// # Errors
     ///
-    /// `token_store` when the keychain is not there, is locked, or does not answer in time.
+    /// `token_store` when the system has no native store, or the keychain is not there, is locked, or does not answer
+    /// in time.
     pub fn probe(&self) -> Result<(), RemoteError> {
+        self.check_available()?;
         bounded(|| match keyring::Entry::new(KEYCHAIN_SERVICE, PROBE_ACCOUNT)?.get_password() {
             Ok(_) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error),
@@ -160,6 +196,7 @@ fn keychain_error(error: &keyring::Error) -> RemoteError {
 
 impl CredentialStore for KeychainStore {
     fn get(&self, context: &str, origin: &str) -> Result<Option<Credential>, RemoteError> {
+        self.check_available()?;
         let account = account(context, origin);
         bounded(move || match keyring::Entry::new(KEYCHAIN_SERVICE, &account)?.get_password() {
             Ok(text) => Ok(Some(Credential::new(text))),
@@ -169,15 +206,18 @@ impl CredentialStore for KeychainStore {
     }
 
     fn put(&self, context: &str, origin: &str, credential: &Credential) -> Result<(), RemoteError> {
+        self.check_available()?;
         let account = account(context, origin);
         let credential = credential.clone();
         bounded(move || keyring::Entry::new(KEYCHAIN_SERVICE, &account)?.set_password(credential.expose()))
     }
 
-    fn delete(&self, context: &str, origin: &str) -> Result<(), RemoteError> {
+    fn delete(&self, context: &str, origin: &str) -> Result<bool, RemoteError> {
+        self.check_available()?;
         let account = account(context, origin);
         bounded(move || match keyring::Entry::new(KEYCHAIN_SERVICE, &account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
             Err(error) => Err(error),
         })
     }
@@ -251,10 +291,8 @@ impl CredentialStore for FileStore {
         private_fs::write_private(&path, &bytes)
     }
 
-    fn delete(&self, context: &str, origin: &str) -> Result<(), RemoteError> {
-        if self.get(context, origin)?.is_none() {
-            return Ok(());
-        }
+    /// The file of a context holds one credential, so the delete removes it whatever its origin.
+    fn delete(&self, context: &str, _origin: &str) -> Result<bool, RemoteError> {
         private_fs::remove_private(&self.path(context)?)
     }
 }
@@ -286,10 +324,11 @@ impl CredentialStore for MemoryStore {
         Ok(())
     }
 
-    fn delete(&self, context: &str, origin: &str) -> Result<(), RemoteError> {
+    fn delete(&self, context: &str, _origin: &str) -> Result<bool, RemoteError> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.remove(&(context.to_owned(), origin.to_owned()));
-        Ok(())
+        let before = entries.len();
+        entries.retain(|(name, _), _| name != context);
+        Ok(entries.len() < before)
     }
 }
 

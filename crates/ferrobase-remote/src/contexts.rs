@@ -71,7 +71,7 @@ impl ContextsFile {
             return Ok(ContextsFile::default());
         };
         let text = std::str::from_utf8(&bytes).map_err(|_| file_error(format!("{} is not UTF-8 text", path.display())))?;
-        let file: ContextsFile = toml::from_str(text).map_err(|error| file_error(format!("{} does not parse: {error}", path.display())))?;
+        let file: ContextsFile = toml::from_str(text).map_err(|error| parse_error(&path, text, &error))?;
         for name in file.contexts.keys().chain(file.current.as_ref()) {
             check_name(name).map_err(|error| file_error(format!("{}: {}", path.display(), error.message)))?;
         }
@@ -91,6 +91,24 @@ impl ContextsFile {
         private_fs::ensure_private_dir(config_dir)?;
         private_fs::write_private(&config_dir.join(CONTEXTS_FILE), text.as_bytes())
     }
+}
+
+/// The `token_store` error of a `contexts.toml` that does not parse: the path, the line and the column only. The text
+/// of the TOML error is not used: it quotes the line of the file, and its message can quote a value (a pasted
+/// `token = "…"` line, or a secret in a field of the wrong type).
+fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> RemoteError {
+    let place = error.span().map(|span| {
+        let before = &text.as_bytes()[..span.start.min(text.len())];
+        let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let column = before.iter().rev().take_while(|byte| **byte != b'\n').count() + 1;
+        format!(" at line {line}, column {column}")
+    });
+    file_error(format!(
+        "{} does not parse{}: it must hold only `current` and the tables [contexts.<name>] with url, user, made_by_login and \
+         token_store",
+        path.display(),
+        place.unwrap_or_default()
+    ))
 }
 
 /// Checks the name of a context: 1 to [`MAX_NAME_CHARS`] of ASCII letters, digits, `_`, `-` and `.`, not first a `.`.

@@ -4,6 +4,7 @@ use ferrobase_remote::{
     Env, Exit,
     contexts::{ContextEntry, ContextsFile, Source, resolve},
     env::{ENV_CONTEXT, ENV_TOKEN, ENV_URL},
+    output::ErrorDoc,
     store::{Credential, CredentialStore, FileStore, MemoryStore, StoreKind},
 };
 
@@ -79,6 +80,42 @@ fn a_context_file_never_holds_a_secret() {
     assert_eq!(ContextsFile::load(&config).unwrap(), file, "the file reads back the same");
 }
 
+/// The 6-character parts of `secret` that are in `text`.
+fn parts_in(secret: &str, text: &str) -> usize {
+    (0..=secret.len() - 6).filter(|start| text.contains(&secret[*start..start + 6])).count()
+}
+
+/// K10: a `contexts.toml` that does not parse gives `token_store` with its line and column, and never a part of the
+/// file text: a pasted `token = "…"` line, or a secret in a field of the wrong type, does not reach the message, the
+/// hint or the JSON error document. Twin: the same file with no such line loads.
+#[test]
+fn a_parse_error_holds_no_source_text() {
+    let home = private_dir();
+    let config = home.path().join("ferrobase");
+    let secret = "fbt_Q7mZ2xW9kL4pR8vN3cT6yH1jB5dF0gS";
+    let valid = "current = \"work\"\n\n[contexts.work]\nurl = \"https://work.example\"\ntoken_store = \"file\"\n";
+    let pasted = format!("{valid}token = \"{secret}\"\n");
+    let wrong_type = format!("{valid}made_by_login = \"{secret}\"\n");
+    for (what, text) in [("a pasted token line", pasted), ("a secret in a boolean field", wrong_type)] {
+        let mut file = ContextsFile::default();
+        file.contexts.insert("work".to_owned(), entry("https://work.example"));
+        file.save(&config).unwrap();
+        std::fs::write(config.join("contexts.toml"), text).unwrap();
+        match ContextsFile::load(&config) {
+            Err(error) => {
+                assert_eq!((error.code.as_str(), error.exit), ("token_store", Exit::Failure), "{what}");
+                assert!(error.message.contains("line 6"), "{what}: the message names the line");
+                let document = ErrorDoc::of(&error).to_string();
+                let shown = format!("{} {} {document}", error.message, error.hint.unwrap_or_default());
+                assert_eq!(parts_in(secret, &shown), 0, "{what}: the error holds parts of the secret");
+            }
+            Ok(_) => panic!("{what}: the file loaded"),
+        }
+    }
+    std::fs::write(config.join("contexts.toml"), valid).unwrap();
+    assert!(ContextsFile::load(&config).unwrap().contexts.contains_key("work"), "twin: the valid file loads");
+}
+
 /// K5: `--context work` with `FERROBASE_REMOTE_TOKEN` set gives the stored credential and a note, never the env token.
 #[test]
 fn context_flag_ignores_the_env_token() {
@@ -138,9 +175,14 @@ fn url_without_token() {
         vec![(ENV_URL, "https://env.example"), (ENV_CONTEXT, "b")],
     ];
     for pairs in halves {
-        let error = resolve(&file, &Env::from_pairs(&pairs), None, &store).unwrap_err();
-        assert_eq!((error.code.as_str(), error.exit), ("usage", Exit::Usage), "{pairs:?}: {error}");
-        assert!(!error.message.contains("token-env"), "the error never holds the token");
+        let names: Vec<&str> = pairs.iter().map(|(name, _)| *name).collect();
+        match resolve(&file, &Env::from_pairs(&pairs), None, &store) {
+            Err(error) => {
+                assert_eq!((error.code.as_str(), error.exit), ("usage", Exit::Usage), "{names:?}: {error}");
+                assert!(!error.message.contains("token-env"), "the error never holds the token");
+            }
+            Ok(resolved) => panic!("{names:?}: a half pair is not refused; it gave the source {:?}", resolved.source),
+        }
     }
 
     let env = Env::from_pairs(&[(ENV_URL, "https://env.example"), (ENV_TOKEN, "token-env")]);

@@ -100,8 +100,28 @@ mod imp {
             let _ = std::fs::remove_file(&temp);
         }
         written?;
-        // The rename is durable only when the directory is on the disk.
+        remove_crashed_temps(dir, &name.to_string_lossy())?;
+        // The rename and the removes are durable only when the directory is on the disk.
         File::open(dir).and_then(|dir| dir.sync_all()).map_err(|error| refused(format!("cannot write {}: {error}", dir.display())))
+    }
+
+    /// Removes the temp files `.<name>.tmp-*` in `dir` that a crashed write of `name` left: each one can hold a full
+    /// credential. A write of the same name that runs at this time in another process then fails at its rename, with
+    /// an error.
+    fn remove_crashed_temps(dir: &Path, name: &str) -> Result<(), RemoteError> {
+        let prefix = format!(".{name}.tmp-");
+        let failed = |error: std::io::Error| refused(format!("cannot clean {}: {error}", dir.display()));
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                match std::fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Writes `bytes` to the new file `temp` (mode 0600, no link followed) and puts them on the disk.
@@ -144,13 +164,13 @@ mod imp {
         Ok(Some(bytes))
     }
 
-    pub(super) fn remove_private(path: &Path) -> Result<(), RemoteError> {
+    pub(super) fn remove_private(path: &Path) -> Result<bool, RemoteError> {
         if !check_dir(parent(path)?)? {
-            return Ok(());
+            return Ok(false);
         }
         match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(refused(format!("cannot remove {}: {error}", path.display()))),
         }
     }
@@ -183,7 +203,7 @@ mod imp {
         Err(unavailable())
     }
 
-    pub(super) fn remove_private(_: &Path) -> Result<(), RemoteError> {
+    pub(super) fn remove_private(_: &Path) -> Result<bool, RemoteError> {
         Err(unavailable())
     }
 }
@@ -199,7 +219,8 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), RemoteError> {
 }
 
 /// Writes `bytes` to `path` with mode 0600, through a temp file in the same private directory and a rename. The
-/// directory is made private first. The temp file of a failed write is removed.
+/// directory is made private first. The temp file of a failed write is removed, and after the rename so are the temp
+/// files of `path` that a crashed write left.
 ///
 /// # Errors
 ///
@@ -218,11 +239,11 @@ pub fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, RemoteErr
     imp::read_private(path)
 }
 
-/// Removes the private file `path`; a file that is not there is not an error.
+/// Removes the private file `path`: `true` when it was removed, `false` when it was not there.
 ///
 /// # Errors
 ///
 /// `token_store` when the directory is not private or the remove fails.
-pub fn remove_private(path: &Path) -> Result<(), RemoteError> {
+pub fn remove_private(path: &Path) -> Result<bool, RemoteError> {
     imp::remove_private(path)
 }
