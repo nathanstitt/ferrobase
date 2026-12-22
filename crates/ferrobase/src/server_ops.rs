@@ -296,7 +296,7 @@ impl LiveSeed {
             kind: RunKind::InPlace(handles),
             env: plan.env,
             start_ms: plan.start_ms,
-            limit: plan.limit,
+            limit: crate::seed_run::SeedLimit::timer(plan.limit),
             server_code: self.server_code.clone(),
             counts: self.counts.clone(),
         };

@@ -36,7 +36,7 @@ use ferrobase_js::{
     CallError, Class, Jobs, Pool, PoolSettings, SeedTimers,
     seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
 };
-use ferrobase_packages::rust_package::{RustPackage, SeedContext};
+use ferrobase_packages::rust_package::{RustPackage, SeedContext, SeedEnd};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -140,13 +140,60 @@ pub(crate) struct FreshRun<'a> {
     pub push: PushSettings,
 }
 
+/// The limit of each seed call of a run (`seed.limitMs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeedLimit {
+    /// The time of the limit.
+    pub time: Duration,
+    /// The test seam `--test-seed-limit-on-signal` (feature `test-support`): a Rust seed meets its limit when it calls
+    /// `SeedContext::at_limit_for_tests`, and has no timer. A JS seed keeps the timer of `time`.
+    #[cfg(feature = "test-support")]
+    pub on_signal: bool,
+}
+
+impl SeedLimit {
+    /// The limit of `time`, on its timer.
+    pub(crate) fn timer(time: Duration) -> SeedLimit {
+        SeedLimit {
+            time,
+            #[cfg(feature = "test-support")]
+            on_signal: false,
+        }
+    }
+
+    /// The signal that ends a Rust seed in place of the timer: the test seam of [`SeedLimit::on_signal`]. It holds no
+    /// borrow of `end`, whose receiver is not `Sync`, so an await can hold it.
+    #[cfg(feature = "test-support")]
+    fn signal(self, end: &SeedEnd) -> Option<impl Future<Output = ()> + Send + 'static> {
+        self.on_signal.then(|| end.at_limit_for_tests())
+    }
+
+    /// A build with no test seam has no signal: the timer ends each Rust seed.
+    #[cfg(not(feature = "test-support"))]
+    fn signal(self, _end: &SeedEnd) -> Option<std::future::Pending<()>> {
+        None
+    }
+
+    /// Runs the seed of a Rust package under the limit: `None` when the seed meets the limit, at `signal` when there is
+    /// one, else at the timer. The future of the seed is dropped when this returns.
+    async fn bound<T>(self, signal: Option<impl Future<Output = ()>>, seed: impl Future<Output = T>) -> Option<T> {
+        match signal {
+            Some(signal) => tokio::select! {
+                outcome = seed => Some(outcome),
+                () = signal => None,
+            },
+            None => tokio::time::timeout(self.time, seed).await.ok(),
+        }
+    }
+}
+
 /// One run of the seeds.
 pub(crate) struct SeedRun<'a> {
     pub inputs: &'a BackendInputs,
     pub kind: RunKind<'a>,
     pub env: SeedEnv,
     pub start_ms: i64,
-    pub limit: Duration,
+    pub limit: SeedLimit,
     /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
     /// the seed overrides of [`seed_pool_settings`] on top.
     pub server_code: ServerCodeSettings,
@@ -233,13 +280,13 @@ async fn fresh(
     pool: FreshPool<'_>,
     env: SeedEnv,
     start_ms: i64,
-    limit: Duration,
+    limit: SeedLimit,
 ) -> anyhow::Result<SeedReport> {
     let FreshPool { settings, counts } = pool;
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
-    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit);
+    let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.time);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), pool_settings, timer.clone())
         .await
@@ -283,10 +330,10 @@ async fn in_place(
     counts: &Arc<ferrobase_js::EngineCounts>,
     env: SeedEnv,
     start_ms: i64,
-    limit: Duration,
+    limit: SeedLimit,
 ) -> anyhow::Result<SeedReport> {
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
-    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
+    let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit.time);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
     // The database keeps the clock of the system, so a timer of a seed call waits in system time (ruling 33).
     pool_settings.seed_timers = Some(SeedTimers(Arc::new(SystemClock)));
@@ -336,7 +383,7 @@ struct Drive<'a> {
     /// The seed clock of a fresh run, which the drain moves; `None` in place.
     clock: Option<Arc<SeedClock>>,
     env: SeedEnv,
-    limit: Duration,
+    limit: SeedLimit,
 }
 
 /// Runs `work` on a blocking thread.
@@ -411,7 +458,7 @@ impl Drive<'_> {
                 }
                 self.seed_rust(&package.name, rust, info).await?;
             } else if with_seed.seeds.contains_key(&package.name) {
-                self.pool.run_seed(&package.name, info, self.limit).await.map_err(|error| {
+                self.pool.run_seed(&package.name, info, self.limit.time).await.map_err(|error| {
                     anyhow!(
                         "seed_failed: the seed of the package {} (packages/{}/seed.ts) failed: {}",
                         package.name.as_str(),
@@ -473,17 +520,20 @@ impl Drive<'_> {
             bail!("seed_failed: the Rust package {name} says that it has a seed (has_seed) and gives none (seed_missing)");
         };
         // The future of the seed drops at the end of this statement, with its clone of the context.
-        let outcome = tokio::time::timeout(self.limit, seed).await;
+        let outcome = self.limit.bound(self.limit.signal(&end), seed).await;
         end.end();
-        if outcome.is_err() {
+        if outcome.is_none() {
             tracing::warn!(package = %name, "seed_rust_stopping: the Rust seed met seed.limitMs; the run waits until its blocking work stops");
         }
         blocking(move || end.wait_stopped()).await?;
         match outcome {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
-            Err(_) => {
-                bail!("seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)", self.limit.as_millis())
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => bail!("seed_failed: the seed of the Rust package {name} failed: {error}"),
+            None => {
+                bail!(
+                    "seed_failed: the seed of the Rust package {name} did not end within {} ms (seed.limitMs)",
+                    self.limit.time.as_millis()
+                )
             }
         }
     }
@@ -1024,6 +1074,9 @@ pub struct SeedForTests {
     pub system_now_ms: Option<i64>,
     /// `--seed-limit-ms`.
     pub limit_ms: Option<u64>,
+    /// `--test-seed-limit-on-signal`: a Rust seed meets its limit when it calls `SeedContext::at_limit_for_tests`, not on
+    /// a timer.
+    pub limit_on_signal: bool,
     /// `--test-runtime-memory-mb`: the operator's runtime memory limit of the server code.
     pub runtime_memory_mb: Option<usize>,
 }
@@ -1036,7 +1089,7 @@ pub struct SeedForTests {
 #[cfg(feature = "test-support")]
 pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     use std::os::unix::fs::PermissionsExt as _;
-    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, runtime_memory_mb } = args;
+    let SeedForTests { app, dir, env, in_place, system_now_ms, limit_ms, limit_on_signal, runtime_memory_mb } = args;
     if !in_place {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).context("cannot protect the scratch directory")?;
@@ -1059,7 +1112,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
     let secret_keys: Vec<String> = registry.secret_keys().map(String::from).collect();
     let inputs = BackendInputs::load(&app, &auth_settings.manager_roles, rust, package_settings.config, &operator, Some(&dir)).await?;
     let env = crate::seed_settings::seed_env_of(env.as_deref(), &layers, &registry, "test")?;
-    let limit = crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?;
+    let limit =
+        SeedLimit { on_signal: limit_on_signal, ..SeedLimit::timer(crate::seed_settings::seed_limit_of(limit_ms, &layers, &registry)?) };
     let system_now = system_now_ms.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
     });

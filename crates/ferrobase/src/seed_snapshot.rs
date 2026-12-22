@@ -666,7 +666,7 @@ async fn make_snapshot(
         kind: fresh,
         env: on.env.clone(),
         start_ms: on.start_ms,
-        limit: on.limit,
+        limit: crate::seed_run::SeedLimit::timer(on.limit),
         server_code: server_code.clone(),
         counts: counts.clone(),
     })

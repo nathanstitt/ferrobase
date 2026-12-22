@@ -8,7 +8,8 @@ autotests = false
 publish = false
 
 [dependencies]
-ferrobase-packages = { path = "../ferrobase-packages" }
+# `SeedContext::at_limit_for_tests`, which the seed of `fbstopprobe` calls. This crate is only in a test build.
+ferrobase-packages = { path = "../ferrobase-packages", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-data = { path = "../ferrobase-data" }
 # The route `/api/fbtest/basic` gives the Basic header to `PackageAuth::verify_basic` (`basic.rs`).

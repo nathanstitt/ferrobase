@@ -32,7 +32,7 @@ use crate::{
     mail_settings::MailSettings,
     migrate::Outcome,
     push_settings::PushSettings,
-    seed_run::{FreshRun, RunKind, SeedReport, SeedRun, auth_inputs_of, off_the_workers, run_seeds},
+    seed_run::{FreshRun, RunKind, SeedLimit, SeedReport, SeedRun, auth_inputs_of, off_the_workers, run_seeds},
     seed_settings::{seed_env_of, seed_limit_of, seed_start_of},
     serve_settings,
 };
@@ -270,7 +270,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         kind: RunKind::InPlace(started.live_handles()),
         env: plan.env,
         start_ms: plan.start_ms,
-        limit: plan.limit,
+        limit: SeedLimit::timer(plan.limit),
         server_code: settings.server_code.clone(),
         counts,
     };
@@ -312,7 +312,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         kind,
         env: plan.env,
         start_ms: plan.start_ms,
-        limit: plan.limit,
+        limit: SeedLimit::timer(plan.limit),
         server_code: settings.server_code.clone(),
         // A fresh run with no server: its seed pool has counts of its own.
         counts: ferrobase_js::EngineCounts::new(),

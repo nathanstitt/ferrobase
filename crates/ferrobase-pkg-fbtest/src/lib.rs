@@ -178,6 +178,15 @@ pub const STOP_PROBE_DECL: PackageDecl = PackageDecl {
     ..PUT_PROBE_DECL
 };
 
+/// The declaration of `fbhangprobe`: a package with no peer and a seed that never returns and writes nothing, so that it can
+/// be the only seed of an app, to test the timer of `seed.limitMs`.
+pub const HANG_PROBE_DECL: PackageDecl = PackageDecl {
+    name: "fbhangprobe",
+    description: "The seed of this package never ends, to test the timer of seed.limitMs",
+    peer_versions: &[],
+    ..PUT_PROBE_DECL
+};
+
 /// The declaration of `fbfailprobe`: a package that is always active and never starts, to test the end of a start that a
 /// package stops (`package_start_failed`) after the TLS service started (mail-1a, E7).
 pub const FAIL_PROBE_DECL: PackageDecl = PackageDecl {
@@ -561,6 +570,11 @@ pub fn stop_probe() -> impl RustPackage {
     Probe { decl: &STOP_PROBE_DECL, seed: |cx| Box::pin(seed_stop_probe(cx)) }
 }
 
+/// The seed-only test package of the timer of `seed.limitMs`.
+pub fn hang_probe() -> impl RustPackage {
+    Probe { decl: &HANG_PROBE_DECL, seed: |cx| Box::pin(seed_hang_probe(cx)) }
+}
+
 /// The test package of the client parts of a Rust package: no router, no service, no seed.
 pub struct ClientProbe;
 
@@ -646,7 +660,8 @@ async fn seed_serial_probe(cx: SeedContext) -> Result<(), PackageError> {
 }
 
 /// The seed of `fbstopprobe`: puts the rows `stop-<n>` on a blocking thread that it does not wait for, until a put fails; then
-/// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. The seed itself never returns.
+/// logs `fbstopprobe_stopped` with the count of the puts and the code of the failure. After its first put it tells a run on
+/// the test seam of the limit that it meets its limit, and goes on. The seed itself never returns.
 async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
     drop(ferrobase_spawn::spawn_blocking(move || {
         let mut puts: u64 = 0;
@@ -657,8 +672,16 @@ async fn seed_stop_probe(cx: SeedContext) -> Result<(), PackageError> {
                 return;
             }
             puts += 1;
+            if puts == 1 {
+                cx.at_limit_for_tests();
+            }
         }
     }));
+    std::future::pending().await
+}
+
+/// The seed of `fbhangprobe`: it never returns and writes nothing.
+async fn seed_hang_probe(_cx: SeedContext) -> Result<(), PackageError> {
     std::future::pending().await
 }
 

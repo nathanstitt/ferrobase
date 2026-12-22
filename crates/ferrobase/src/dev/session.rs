@@ -1549,7 +1549,7 @@ impl DevSession {
                 kind,
                 env,
                 start_ms: on.start_ms,
-                limit: on.limit,
+                limit: crate::seed_run::SeedLimit::timer(on.limit),
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
             };
