@@ -849,7 +849,8 @@ impl Build {
     /// compiler reads a module that the worklets transform reads after it (`native::compile_marked`): each build, as
     /// each build runs the worklets transform. The id text names it, because it changes the text that the compiler
     /// reads. The web build keeps outlining on: on the web each worklet runs on the JS thread, so a worklet that calls
-    /// an outlined function that is no worklet still runs.
+    /// an outlined function that is no worklet still runs. The flag stays, and the id and key texts keep
+    /// `worklet-directives=on`, on purpose: a build id or cache entry of a build that wrote no directives never matches.
     pub(crate) fn worklet_directives(self) -> bool {
         match self {
             Build::Web | Build::WebDev | Build::Native | Build::NativeDev => true,

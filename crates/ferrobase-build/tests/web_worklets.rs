@@ -3,6 +3,7 @@
 //! the `web_transform` error.
 use std::path::{Path, PathBuf};
 
+use ferrobase_build::dev::{DevOptions, DevWeb, LazyChunk};
 use ferrobase_build::{BuildError, BuildOptions, ReactCompiler, build_web};
 
 use crate::worklets;
@@ -153,10 +154,11 @@ export default function Page() {\n\
     assert!(chunk.contains("FadeIn.withCallback(_temp)"), "the compiler did not move the callback:\n{chunk}");
     let found = worklets::check(&chunk);
     assert_eq!(found.worklets, 2, "the updater and the callback are worklets:\n{chunk}");
-    assert!(found.closures.iter().any(|closure| closure == &["sv"]), "{found:?}\n{chunk}");
-    // The factory of the callback, which reads no outer name, takes no closure argument.
-    let problems: Vec<&String> = found.problems.iter().filter(|p| p.as_str() != "a factory call has no closure array").collect();
-    assert!(problems.is_empty(), "{problems:?}\n{chunk}");
+    // The factory of the callback, which reads no outer name, takes no closure: an empty closure.
+    let mut closures = found.closures.clone();
+    closures.sort();
+    assert_eq!(closures, [Vec::<String>::new(), vec!["sv".to_string()]], "{found:?}\n{chunk}");
+    assert!(found.problems.is_empty(), "{:?}\n{chunk}", found.problems);
     assert!(!chunk.contains("__initData"), "{chunk}");
 }
 
@@ -203,5 +205,122 @@ async fn a_module_that_the_transform_cannot_read_fails_the_build() {
         assert!(["worklets", "worklet-directives"].contains(step), "{error}");
         assert_eq!(file, "lib/typed.js", "{error}");
         assert!(error.to_string().starts_with("lib/typed.js: the web step "), "{error}");
+    }
+}
+
+/// A copy of `tests/fixture-react-compiler` (React Compiler is on) with the route `app/anim.tsx` = `route`, a
+/// `node_modules` of links to the example's packages, and the fake Reanimated and worklets packages: the temporary
+/// directory and the app root (canonical).
+fn dev_app(route: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = ferrobase_testlog::private_tempdir();
+    let root = dir.path().join("app");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler");
+    for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = root.join(entry.path().strip_prefix(&fixture).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+    let modules = root.join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    for entry in std::fs::read_dir(repo().join("example/node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        if !["react-native-reanimated", "react-native-worklets"].iter().any(|name| entry.file_name() == *name) {
+            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+        }
+    }
+    for (name, text) in [("app/anim.tsx", route), REANIMATED, REANIMATED_INDEX, WORKLETS, WORKLETS_INDEX] {
+        write(&root, name, text);
+    }
+    let root = root.canonicalize().unwrap();
+    (dir, root)
+}
+
+/// The lazy chunk of the route `app/anim.tsx` for the client `c1`, from the web dev engine of the app at `root` with
+/// Fast Refresh on.
+async fn dev_anim(root: &Path, react_compiler: ReactCompiler) -> LazyChunk {
+    let options = DevOptions { fast_refresh: true, react_compiler, ..Default::default() };
+    let (dev, first) = DevWeb::start(root, options).await.unwrap();
+    if let Err(errors) = &first.build {
+        panic!("the first build failed: {errors:#?}");
+    }
+    dev.register_client("c1").await;
+    let lazy = match dev.lazy("app/anim.tsx?rolldown-lazy=1", "c1").await {
+        Ok(chunk) => chunk,
+        Err(error) => panic!("the lazy compile failed: {error:#?}"),
+    };
+    dev.close().await.unwrap();
+    lazy
+}
+
+/// The text of the module `id` in the lazy chunk `code`: from its `registerFactory(` to the next one.
+fn module_text<'a>(code: &'a str, id: &str) -> &'a str {
+    let quoted = format!("\"{id}\"");
+    let starts: Vec<usize> = code.match_indices("registerFactory(").map(|(at, _)| at).collect();
+    let start = starts
+        .iter()
+        .copied()
+        .find(|at| code[at + "registerFactory(".len()..].trim_start().starts_with(&quoted))
+        .unwrap_or_else(|| panic!("no module {id} in:\n{code}"));
+    let end = starts.iter().copied().find(|at| *at > start).unwrap_or(code.len());
+    &code[start..end]
+}
+
+/// The web dev build (Fast Refresh on, React Compiler on) gives the worklet of a route its closure and its hash, with
+/// no init data, and the dev footer follows the transformed code, before the registrations of the refresh transform.
+#[tokio::test]
+async fn the_dev_build_gives_a_worklet_its_closure_and_the_footer_follows_it() {
+    let (_dir, root) = dev_app(ROUTE);
+    let lazy = dev_anim(&root, ReactCompiler::FromApp).await;
+    let module = module_text(&lazy.code, "app/anim.tsx");
+    assert!(module.contains("compiler-runtime"), "the route is not compiled:\n{module}");
+    let found = worklets::check(&lazy.code);
+    assert!(found.problems.is_empty(), "{:?}\n{module}", found.problems);
+    assert!(found.closures.iter().any(|closure| closure == &["sv"]), "{found:?}\n{module}");
+    assert!(!module.contains("__initData"), "{module}");
+    let closure = module.find("__closure").unwrap_or_else(|| panic!("no __closure:\n{module}"));
+    let hash = module.rfind("__workletHash").unwrap_or_else(|| panic!("no __workletHash:\n{module}"));
+    let footer = module.find("ferrobaseEnd()").unwrap_or_else(|| panic!("no dev footer:\n{module}"));
+    let registration = module.find("$RefreshReg$(").unwrap_or_else(|| panic!("no $RefreshReg$(:\n{module}"));
+    assert!(closure < footer && hash < footer && footer < registration, "{closure} {hash} {footer} {registration}:\n{module}");
+}
+
+/// The route of the map test: a worklet, then a function whose `throw` is on line 11 (from 1).
+const MAPPED_ROUTE: &str = "import { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\n\n\
+export default function Page() {\n\
+    const sv = useSharedValue(0)\n\
+    const style = useAnimatedStyle(() => ({ width: sv.value, height: 'MARKER_ROUTE' }))\n\
+    return <div style={style} />\n\
+}\n\
+\n\
+export function after(n: number): number {\n\
+    if (n < 0) {\n\
+        throw new Error('MARKER_AFTER')\n\
+    }\n\
+    return n + 1\n\
+}\n";
+
+/// R5: the map of the web dev build maps a line after the worklet back to its line in the source, through the worklets
+/// transform alone (compiler off) and through the compiler's map joined with the worklets map (compiler on).
+#[tokio::test]
+async fn a_line_after_a_worklet_maps_to_its_source_line() {
+    assert_eq!(MAPPED_ROUTE.lines().position(|line| line.contains("MARKER_AFTER")), Some(10));
+    for react_compiler in [ReactCompiler::Off, ReactCompiler::FromApp] {
+        let (_dir, root) = dev_app(MAPPED_ROUTE);
+        let lazy = dev_anim(&root, react_compiler).await;
+        let module = module_text(&lazy.code, "app/anim.tsx");
+        assert!(module.contains("__workletHash"), "{react_compiler:?}: no worklet:\n{module}");
+        assert_eq!(module.contains("compiler-runtime"), react_compiler == ReactCompiler::FromApp, "{module}");
+        let map = oxc_sourcemap::SourceMap::from_json_string(lazy.map.as_deref().expect("a map")).unwrap();
+        let (line, text) = lazy.code.lines().enumerate().find(|(_, text)| text.contains("MARKER_AFTER")).expect("the throw");
+        let column = text.find("throw").expect("the line has the throw");
+        let table = map.generate_lookup_table();
+        let place = map
+            .lookup_token(&table, u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+            .and_then(|token| Some((map.get_source(token.get_source_id()?)?.to_string(), token.get_src_line() + 1)));
+        assert_eq!(place, Some(("app/anim.tsx".to_string(), 11)), "{react_compiler:?}:\n{module}");
     }
 }

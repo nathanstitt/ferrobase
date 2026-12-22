@@ -457,6 +457,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 23: the web build writes the worklet directives before the compiler too (G52): its key text has
     // `worklet-directives=on`.
     (23, "471dc857fc970623e2ba644ac5f49e7fe715ed1e10015d415d94ae2ffb5a41ec"),
+    // 24: a doc line of `Build::worklet_directives` (why the flag stays); the step is the same.
+    (24, "cd44ed2675d031cf377861523b62fa42c3b81d1ee91f222656c9a5e60367b534"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes
