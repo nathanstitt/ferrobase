@@ -1,5 +1,5 @@
 // A package of the client tests' own app (tests/global-setup.ts copies it into the copy of the
-// example as `packages/kinds`): one collection with a field of every type, one with a field read rule, and one
+// example as `packages/kinds`): one collection with a field of every type (but yjs) and a derived field, one with a field read rule, and one
 // with fields named `user` and `value`.
 import { and, bool, collection, date, defineSchema, enumOf, eq, int, json, real, relation, text, user } from '@ferrobase/client/schema'
 
@@ -14,6 +14,8 @@ export default defineSchema({
             state: enumOf(['draft', 'done'], { default: 'draft' }),
             data: json<{ tags: string[] } | number[]>(),
             owner: relation('users', { required: true, onDelete: 'cascade' }),
+            // Only the server writes it: a client write of it is refused before it leaves the client.
+            digest: text({ derived: true }),
         },
         rules: {
             read: (thing) => eq(thing.owner, user.id),

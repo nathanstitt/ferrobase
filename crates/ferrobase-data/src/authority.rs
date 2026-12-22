@@ -195,7 +195,9 @@ fn record_id(collection: &CollectionName, record: &Row) -> Result<RowId, WriteEr
 /// # Errors
 ///
 /// An unknown collection; for `Read`, `Update` and `Delete` a record with no id or with an id that is not a
-/// ULID (`invalid_row`); `set` with an `id` (`invalid_row`, as the write); or a SQLite failure.
+/// ULID (`invalid_row`); `set` with an `id` (`invalid_row`, as the write); for `Create` a `record`, and for
+/// `Update` a `set`, that names a `derived` field (`invalid_row` with the field, as the write: only the server writes
+/// one); or a SQLite failure.
 pub(crate) fn check_on(
     conn: &Connection,
     schema: &Schema,

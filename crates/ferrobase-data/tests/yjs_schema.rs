@@ -2,9 +2,9 @@
 //! compiled options, each load error, the format, a derived field that no user reads or writes, and the search of
 //! a derived field.
 use ferrobase_data::{
-    AggregateError, AggregateFn, AggregateQuery, Authority, CollectionName, Database, Direction, ExprError, Extent, Extractor, FieldType,
-    MAX_SEARCH_OPS, Measure, Nulls, Op, Options, OrderError, OrderTerm, PackageName, QueryError, Resume, Row, RowId, Schema, SchemaError,
-    SearchSpec, User, Value, WriteError, YjsOptions, YjsText, test_id,
+    AggregateError, AggregateFn, AggregateQuery, Authority, CollectionName, Database, Direction, ExpandLimits, ExprError, Extent,
+    Extractor, FieldType, MAX_SEARCH_OPS, Measure, Nulls, Op, Options, OrderError, OrderTerm, PackageName, QueryError, Resume, Row, RowId,
+    Schema, SchemaError, SearchSpec, User, Value, WriteError, YjsOptions, YjsText, test_id,
 };
 use serde_json::json;
 
@@ -299,6 +299,14 @@ fn each_bad_yjs_option_is_refused() {
             "t",
             "the key \"text\" is only for a field of type yjs".into(),
         ),
+        (
+            format!(r#""body": {}"#, yjs(&["a".into(), "b".into(), "a".into()], "")),
+            "",
+            None,
+            "schema_invalid",
+            "body",
+            "the protected key \"a\" is given twice".into(),
+        ),
     ];
     // Each case that does not give its refusal is listed, so that one run shows every case that a change breaks.
     let wrong: Vec<String> = cases
@@ -372,6 +380,47 @@ fn a_derived_field_is_not_sent() {
     let refused = db.query_aggregate(&alice(), &docs(), None, &group("body_text")).unwrap_err();
     assert_eq!(refused, QueryError::InvalidAggregate(AggregateError::DerivedField { field: "body_text".into() }));
     assert!(db.query_aggregate(&alice(), &docs(), None, &group("title")).is_ok());
+    let max = |field: &str| AggregateQuery {
+        group_by: vec![],
+        measures: vec![Measure { function: AggregateFn::Max, field: Some(field.into()), name: "longest".into() }],
+    };
+    let refused = db.query_aggregate(&alice(), &docs(), None, &max("body_text")).unwrap_err();
+    assert_eq!(refused, QueryError::InvalidAggregate(AggregateError::DerivedField { field: "body_text".into() }));
+    assert!(db.query_aggregate(&alice(), &docs(), None, &max("title")).is_ok());
+}
+
+/// `docs` as in `schema()`, and `notes`, each of which links to a doc: for the expanded reads.
+const LINKED: &str = r#"{"formatVersion": 7, "collections": {
+    "docs": {"fields": {
+        "title": {"type": "text", "required": true},
+        "body": {"type": "yjs", "required": true, "protectedKeys": [], "text": {"field": "body_text", "from": "text:t"}},
+        "body_text": {"type": "text", "required": false, "derived": true}},
+        "indexes": [], "rules": {"read": {}, "create": {}, "update": {}, "delete": {}}},
+    "notes": {"fields": {
+        "doc": {"type": "relation", "target": "docs", "onDelete": "cascade", "required": true}},
+        "indexes": [{"fields": ["doc"], "unique": false}], "rules": {"read": {}, "create": {}, "update": {}, "delete": {}}}
+}}"#;
+
+#[test]
+fn a_keyed_read_and_an_expanded_node_hold_no_derived_field() {
+    let (_dir, db) = search_db(parse(LINKED).unwrap(), Options::default());
+    let notes = CollectionName::parse("demo/notes").unwrap();
+    let doc =
+        row(&[("id", text(&test_id("d1"))), ("title", text("plan")), ("body", text(&test_id("b1"))), ("body_text", text("the quokka"))]);
+    let note = row(&[("id", text(&test_id("n1"))), ("doc", text(&test_id("d1")))]);
+    let ops = vec![Op::Insert { collection: docs(), row: doc }, Op::Insert { collection: notes.clone(), row: note }];
+    db.system_write(ops, |_| Ok(())).unwrap();
+    // A key subscription by id of docs.
+    let key = db.schema().key_field(&docs(), "id").unwrap();
+    let keyed = db.query_keys(&alice(), &key, &[RowId::from(test_id("d1").as_str())]).unwrap();
+    assert_eq!(keyed.rows.len(), 1);
+    assert!(!has_body_text(&keyed.rows[0]) && keyed.rows[0].contains_key("title"), "{:?}", keyed.rows[0]);
+    // The doc of each note, as an expanded node: its row does not hold the text.
+    let plan = db.schema().expand_plan(&notes, &["doc".to_string()]).unwrap();
+    let expanded = db.query_expanded(&alice(), &notes, None, None, &plan, ExpandLimits::default()).unwrap();
+    let node = expanded.nodes.first().unwrap_or_else(|| panic!("no node: {expanded:?}"));
+    assert_eq!(node.rows.len(), 1);
+    assert!(!has_body_text(&node.rows[0]) && node.rows[0].contains_key("title"), "{:?}", node.rows[0]);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! `Collection::visible_fields`, `project`, `statically_hidden` and `has_field_read_rules`: what a user may read of a row.
+//! `Collection::visible_fields`, `project`, `statically_hidden` and `hides_fields`: what a user may read of a row.
 use std::collections::BTreeSet;
 
 use ferrobase_data::{Collection, CollectionName, PackageName, Row, Schema, User, Value, test_id};
@@ -153,9 +153,15 @@ fn project_keeps_only_the_visible_fields_of_the_schema_id_and_version() {
 }
 
 #[test]
-fn has_field_read_rules_is_true_when_any_field_has_one() {
-    assert!(!people("", "", "").has_field_read_rules());
-    assert!(people("", "", ADMIN).has_field_read_rules());
+fn hides_fields_is_true_when_a_field_has_a_read_rule_or_is_derived() {
+    assert!(!people("", "", "").hides_fields());
+    assert!(people("", "", ADMIN).hides_fields());
+    let derived = r#"{"formatVersion":7,"collections":{"people":{"fields":{"name":{"type":"text","required":false},"digest":{"type":"text","required":false,"derived":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), derived).unwrap();
+    let people = &schema.collections[&CollectionName::parse("notes/people").unwrap()];
+    assert!(people.hides_fields());
+    let full = Row::from([("id".to_string(), Value::Text(test_id("r1"))), ("digest".to_string(), Value::Text("d".into()))]);
+    assert_eq!(keys(&people.project(&full, &user("u1", "admin"))), set(&["id"]), "no user reads a derived field");
 }
 
 #[test]

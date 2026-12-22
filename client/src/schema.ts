@@ -487,6 +487,10 @@ function refuseYjsProblems(collectionName: string, fields: Readonly<Record<strin
         if (badKey !== undefined) {
             fail(fieldName, `the protected key "${String(badKey)}" must have 1 to ${MAX_YJS_NAME_BYTES} bytes`)
         }
+        const twice = field.protectedKeys.find((key, index) => field.protectedKeys.indexOf(key) !== index)
+        if (twice !== undefined) {
+            fail(fieldName, `the protected key "${twice}" is given twice`)
+        }
         if (field.text === undefined) {
             continue
         }
@@ -1075,6 +1079,12 @@ type DerivedKeys<F extends FieldMap> = { [K in keyof F]: F[K] extends DerivedSpe
 type SentKeys<C> = Exclude<keyof FieldsOf<C>, DerivedKeys<FieldsOf<C>>>
 
 /**
+ * The field map of a collection with no derived field: the fields that a filter, an order or an aggregate of a user
+ * can name (the server refuses a derived field there).
+ */
+export type SentFieldsOf<C> = Pick<FieldsOf<C>, SentKeys<C>>
+
+/**
  * The row of a collection: `id`, and each field but a derived field. A field with `required: true` or with a
  * `default` is not null. A field with a read rule is optional: a user who fails the rule does not get it.
  */
@@ -1157,10 +1167,10 @@ export type ExpandPath<C extends CollectionHandle> = PathsOf<Depth3<Graph<C[type
 // ---- Filters of aggregates ----
 
 /**
- * The typed row of a collection in a filter: `id` and each field of the collection, as `FieldRef`s. It is the
- * argument of the functions of `compileFilter` and of the `where` of `ferrobaseAggregate`.
+ * The typed row of a collection in a filter: `id` and each field of the collection but a derived field, as
+ * `FieldRef`s. It is the argument of the functions of `compileFilter` and of the `where` of `ferrobaseAggregate`.
  */
-export type RowRefs<C extends CollectionHandle> = RowProxy<FieldsOf<C>>
+export type RowRefs<C extends CollectionHandle> = RowProxy<SentFieldsOf<C>>
 
 /**
  * The most nodes that the server takes in a client filter (`MAX_NODES` in ferrobase-data). A field, a value and a

@@ -760,6 +760,25 @@ fn a_backfill_of_the_wrong_type_is_an_error() {
     );
 }
 
+/// One backfill value would give every row the same document. Task 6 of plan 2d-3 gives each row its own document
+/// id and removes this refusal.
+#[test]
+fn a_new_yjs_field_cannot_be_backfilled() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "body": {{"type": "yjs", "required": true, "protectedKeys": []}}"#), "");
+    let conn = database(&old, NOTE_ROWS);
+    assert_eq!(needed(&conn, &new, &[]), ["--backfill notes.body=<value>"]);
+    assert_eq!(
+        error(&conn, &new, &["--backfill notes.body=06E31000000000000000000000"]),
+        "--backfill notes.body=\"06E31000000000000000000000\" does not fit the field: a yjs field cannot be backfilled: each row needs its own document id"
+    );
+    // The twin: a new required text field takes the same backfill.
+    let text_field = notes(&format!(r#"{TITLE}, "body": {{"type": "text", "required": true}}"#), "");
+    let m = migration(&conn, &text_field, &["--backfill notes.body=06E31000000000000000000000"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &text_field);
+}
+
 #[test]
 fn two_decisions_for_one_path_are_an_error() {
     let old = notes(r#""title": {"type": "text", "required": false}"#, "");

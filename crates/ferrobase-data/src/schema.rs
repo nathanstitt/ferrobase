@@ -429,12 +429,6 @@ pub struct Collection {
 }
 
 impl Collection {
-    /// True when any field has a read rule.
-    #[must_use]
-    pub fn has_field_read_rules(&self) -> bool {
-        self.fields.values().any(|field| field.read.is_some())
-    }
-
     /// True when a user can get a row of the collection without some of its fields: a field has a read rule, or a
     /// field is `derived`. When false, every user who may read a row may read all of it, and `project` returns the
     /// row as it is (with only its fields and `_version`).
@@ -1337,6 +1331,10 @@ fn yjs_problem(name: &str, field: &Field, fields: &BTreeMap<String, Field>) -> O
     }
     if let Some(key) = options.protected_keys.iter().find(|key| key.is_empty() || key.len() > MAX_YJS_NAME_BYTES) {
         return Some(format!("the protected key \"{key}\" must have 1 to {MAX_YJS_NAME_BYTES} bytes"));
+    }
+    let mut seen = BTreeSet::new();
+    if let Some(key) = options.protected_keys.iter().find(|key| !seen.insert(key.as_str())) {
+        return Some(format!("the protected key \"{key}\" is given twice"));
     }
     let text = options.text.as_ref()?;
     let root = text.from.root();

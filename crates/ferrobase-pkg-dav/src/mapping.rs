@@ -197,6 +197,10 @@ fn first_fault(def: &Collection, want: &[(FieldWant, Option<&str>)]) -> Option<(
             let kinds: Vec<&str> = field.kinds.iter().map(|kind| kind.name()).collect();
             return Some((field.key, format!("names the field {column} of type {}, not {}", found.field_type.name(), kinds.join(" or "))));
         }
+        // DAV reads and writes the field as the user, and no user reads or writes a derived field (spec 10.1).
+        if found.derived {
+            return Some((field.key, format!("names the field {column}, which is derived: no user reads or writes it")));
+        }
     }
     let (scope, Some(column)) = want.first()? else { return None };
     if !leads_index(def, column) {
@@ -826,5 +830,16 @@ mod tests {
             check_fields(&items_with(("name", FieldType::Text)), &[(FieldWant { required: true, ..MODIFIED }, None)]).unwrap_err(),
             "modified: is missing"
         );
+    }
+
+    #[test]
+    fn a_derived_text_field_cannot_be_the_name() {
+        let want = [(PARENT, Some("parent")), (NAME, Some("name"))];
+        let mut items = items_with(("name", FieldType::Text));
+        assert_eq!(check_fields(&items, &want), Ok(()), "the twin: a plain text field");
+        if let Some(name) = items.fields.get_mut("name") {
+            name.derived = true;
+        }
+        assert_eq!(check_fields(&items, &want).unwrap_err(), "name: names the field name, which is derived: no user reads or writes it");
     }
 }

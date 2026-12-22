@@ -14,6 +14,7 @@ import {
     file,
     type InferInsert,
     type InferRow,
+    type RowRefs,
     gt,
     gte,
     inList,
@@ -38,6 +39,8 @@ import {
     yjs,
 } from '../src/schema.ts'
 import { FerrobaseError } from '../src/protocol.ts'
+import type { GroupField } from '../src/aggregate.ts'
+import type { SearchOrderField } from '../src/search.ts'
 
 /** The read rule of a private field of `users`: the user, or a manager (spec 1c, section 5.1). */
 const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in: ['$managerRoles'] } } }] }
@@ -1175,6 +1178,10 @@ describe('the yjs field type and derived text fields (format 7, spec 10.1)', () 
         const schema = defineSchema({ docs: docs() })
         expectTypeOf<InferRow<typeof schema.docs>>().toEqualTypeOf<{ id: string; title: string; body: string }>()
         expectTypeOf<InferInsert<typeof schema.docs>>().toEqualTypeOf<{ id: string; title: string; body?: string }>()
+        // A filter, an order of a search and a group of an aggregate cannot name the derived field (the server refuses it).
+        expectTypeOf<keyof RowRefs<typeof schema.docs>>().toEqualTypeOf<'id' | 'title' | 'body'>()
+        expectTypeOf<SearchOrderField<typeof schema.docs>>().toEqualTypeOf<'id' | 'title' | 'body'>()
+        expectTypeOf<GroupField<typeof schema.docs>>().toEqualTypeOf<'id' | 'title' | 'body'>()
         // @ts-expect-error: an extractor names its kind, text, xmlFragment or map
         yjs({ text: { field: 'body_text', from: 'html:x' } })
     })
@@ -1200,6 +1207,7 @@ describe('the yjs field type and derived text fields (format 7, spec 10.1)', () 
             [build({ body: yjs({ protectedKeys: Array.from({ length: 33 }, (_, i) => `k${i}`) }) }), /the field "body": a yjs field has at most 32 protected keys/],
             [build({ body: yjs({ protectedKeys: [''] }) }), /the protected key "" must have 1 to 64 bytes/],
             [build({ body: yjs({ protectedKeys: ['é'.repeat(33)] }) }), /the protected key "é+" must have 1 to 64 bytes/],
+            [build({ body: yjs({ protectedKeys: ['a', 'b', 'a'] }) }), /the field "body": the protected key "a" is given twice/],
             [build({ body: toText('map:'), body_text: derived }), /the root "" of the extractor must have 1 to 64 bytes/],
             [build({ body: toText(`text:${'r'.repeat(65)}`), body_text: derived }), /the root "r+" of the extractor must have 1 to 64 bytes/],
             [build({ body: toText('html:x'), body_text: derived }), /the extractor "html:x" is not text:<root>, xmlFragment:<root> or map:<root>/],
