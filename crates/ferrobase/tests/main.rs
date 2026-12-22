@@ -106,6 +106,7 @@ mod mail_smtp;
 mod mailproto;
 mod mailproto_extract;
 mod mailproto_migration;
+mod mailproto_reads;
 mod mailproto_search;
 mod memory_check;
 mod migrate;

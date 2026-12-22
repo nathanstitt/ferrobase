@@ -68,6 +68,10 @@ pub struct Answer {
     pub status: u16,
     /// The `Content-Type`.
     pub content_type: String,
+    /// The `Content-Security-Policy` (empty when the answer has none).
+    pub csp: String,
+    /// The `X-Content-Type-Options` (empty when the answer has none).
+    pub content_type_options: String,
     /// The body.
     pub body: String,
 }
@@ -238,9 +242,14 @@ impl MailServer {
     /// `user` (an id of [`MailServer::make_user`]) with the test route `POST /api/mailproto/_test/deliver/{user}` (an
     /// inbound copy; the route sends the id to the extraction job); gives the id of the message.
     pub fn deliver_fixture(&self, user: &str, fixture: &str) -> String {
+        self.deliver_fixture_as(user, fixture, "accept")
+    }
+
+    /// [`MailServer::deliver_fixture`] with the verdict `verdict` (for example `virus`) on the copy.
+    pub fn deliver_fixture_as(&self, user: &str, fixture: &str, verdict: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-pkg-mailproto/tests/fixtures").join(fixture);
         let raw = std::fs::read(&path).unwrap_or_else(|error| panic!("the fixture {}: {error}", path.display()));
-        let url = format!("{}/api/mailproto/_test/deliver/{user}", self.url());
+        let url = format!("{}/api/mailproto/_test/deliver/{user}?verdict={verdict}", self.url());
         let answer = answer_of(ureq::post(&url).timeout(HANG_GUARD).send_bytes(&raw), &url);
         assert_eq!(answer.status, 200, "{}", answer.body);
         let messages = answer.json()["messages"].as_array().cloned().unwrap_or_default();
@@ -316,8 +325,10 @@ fn answer_of(result: Result<ureq::Response, ureq::Error>, what: &str) -> Answer 
         Err(error) => panic!("{what}: {error}"),
     };
     let status = response.status();
-    let content_type = response.header("content-type").unwrap_or("").to_string();
-    Answer { status, content_type, body: response.into_string().unwrap() }
+    let header = |name: &str| response.header(name).unwrap_or("").to_string();
+    let (content_type, csp, content_type_options) =
+        (header("content-type"), header("content-security-policy"), header("x-content-type-options"));
+    Answer { status, content_type, csp, content_type_options, body: response.into_string().unwrap() }
 }
 
 /// The output of `step` in a runtime of its own; `HANG_GUARD` is a failure.

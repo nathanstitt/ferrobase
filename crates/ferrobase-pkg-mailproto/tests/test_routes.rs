@@ -133,3 +133,31 @@ async fn extracted_is_for_loopback_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, serde_json::json!({ "done": 0 }));
 }
+
+/// T3: the query `verdict=virus` stores the copy with that verdict; a value that is no verdict is 400 and stores
+/// nothing. From a peer that is not loopback, a bad verdict and a path that does not decode are the same 404 as each
+/// other request: the route reads its path and its query only after the peer check. The twin is the virus copy.
+#[tokio::test]
+async fn deliver_takes_a_verdict() {
+    let fx = fixture().await;
+    let path = format!("/api/mailproto/_test/deliver/{}", fx.bob);
+    for (target, peer) in [
+        (format!("{path}?verdict=nope"), "192.0.2.7:4000"),
+        ("/api/mailproto/_test/deliver/%FF".to_string(), "192.0.2.7:4000"),
+        ("/api/mailproto/_test/deliver/%FF".to_string(), "127.0.0.1:4000"),
+    ] {
+        let (status, body) = fx.call("POST", &target, fixture_bytes("plain.eml"), Some(peer)).await;
+        assert_eq!((status, &body["error"]["code"]), (StatusCode::NOT_FOUND, &serde_json::json!("not_found")), "{target}: {body}");
+    }
+    let bad = format!("{path}?verdict=nope");
+    let (status, body) = fx.call("POST", &bad, fixture_bytes("plain.eml"), Some("127.0.0.1:4000")).await;
+    assert_eq!((status, &body["error"]["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("mail_bad_verdict")), "{body}");
+    assert_eq!(fx.messages(), Vec::<String>::new(), "a refused request stores nothing");
+
+    let virus = format!("{path}?verdict=virus");
+    let (status, body) = fx.call("POST", &virus, fixture_bytes("plain.eml"), Some("127.0.0.1:4000")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["messages"][0].as_str().expect("an id").to_string();
+    let stored = fx.h.system().get(MESSAGES, &id).expect("the read").expect("the row");
+    assert_eq!(stored.get("verdict"), Some(&text("virus")));
+}
