@@ -83,6 +83,7 @@ const NATIVE_LOOP: &str = "const a = []\na.length = 2 ** 30\nglobalThis.a = a\n"
 fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
     const NAME: &str = "a_load_in_a_native_loop_past_the_limit_abandons_the_thread";
     if in_child(NAME) {
+        // This test proves the host's abandon path only; each_native_loop_of_the_engine_has_its_known_class proves that a native join ignores the interrupt.
         ferrobase_js::time_interrupts_off_for_tests(true);
         let counts = EngineCounts::new();
         let result = start_counted(&bundle(&format!("{NATIVE_LOOP}a.join('')\n")), &short_limit(), &counts);
@@ -99,6 +100,7 @@ fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
 fn dropping_a_runtime_that_does_not_answer_abandons_its_thread() {
     const NAME: &str = "dropping_a_runtime_that_does_not_answer_abandons_its_thread";
     if in_child(NAME) {
+        // This test proves the host's abandon path only; each_native_loop_of_the_engine_has_its_known_class proves that a native join ignores the interrupt.
         ferrobase_js::time_interrupts_off_for_tests(true);
         let counts = EngineCounts::new();
         let (runtime, _) = start_counted(&bundle(NATIVE_LOOP), &short_limit(), &counts).unwrap();

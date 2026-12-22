@@ -822,6 +822,11 @@ fn a_type_change_to_or_from_yjs_is_refused() {
     assert_eq!(m.files_on_up.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step drops the documents of: notes/notes.body"]);
     // The down adds the field again with a new document for each row.
     assert_eq!(m.files_on_down.iter().map(FileStep::line).collect::<Vec<_>>(), ["-- This step makes the documents of: notes/notes.body"]);
+    let file = render(&m);
+    let down_part = &file[file.find("-- down\n").expect("down")..];
+    assert!(down_part.contains("-- In this step each row gets a new, empty document: notes/notes.body\n"), "{file}");
+    assert!(!file[..file.len() - down_part.len()].contains("new, empty document"), "{file}");
+    assert_eq!(parse(&file).expect("parse").down_files, m.files_on_down, "the comment is no step");
 }
 
 #[test]

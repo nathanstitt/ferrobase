@@ -32,6 +32,8 @@
 //!   of: ` is a file step of its section ([`crate::FileStep`]); `render` writes them after the loss lines. `parse`
 //!   refuses such a line of the wrong form, one outside the two sections, one between the lines of a statement, and a
 //!   line that is nearly a step (indented, another case, other spaces), as it refuses a near marker.
+//! - A down that makes documents again (a yjs field that the up dropped) has the comment line
+//!   `-- In this step each row gets a new, empty document: ` before its steps: the old documents do not come back.
 use crate::{
     file_steps::FileStep,
     generate::{Down, Migration},
@@ -46,6 +48,7 @@ const UP: &str = "-- up";
 const DOWN: &str = "-- down";
 const LOSES: &str = "-- This step loses the data of: ";
 const READS_JSON: &str = "-- This step reads text that is valid JSON as JSON, not as a string: ";
+const NEW_DOCUMENTS: &str = "-- In this step each row gets a new, empty document: ";
 
 /// The statements of a migration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +207,18 @@ pub fn render(migration: &Migration) -> String {
             loses(&mut out, &migration.loses_on_down);
             if !migration.reads_json_on_down.is_empty() {
                 out.push_str(&format!("{READS_JSON}{}\n", comment_text(&migration.reads_json_on_down.join(", "))));
+            }
+            // A down that adds a yjs field again cannot bring back the documents that the up dropped.
+            let new_documents: Vec<String> = migration
+                .files_on_down
+                .iter()
+                .filter_map(|step| match step {
+                    FileStep::Documents(field) => Some(field.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !new_documents.is_empty() {
+                out.push_str(&format!("{NEW_DOCUMENTS}{}\n", comment_text(&new_documents.join(", "))));
             }
             steps(&mut out, &migration.files_on_down);
             for statement in statements {
