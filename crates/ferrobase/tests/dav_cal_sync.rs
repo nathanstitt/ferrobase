@@ -46,9 +46,14 @@ fn object(user: &str, calendar: &str, name: &str) -> String {
 
 /// A `sync-collection` REPORT of `path` with `token` (none: a first sync) for `getetag` and `calendar-data`.
 fn report(client: &DavClient, path: &str, token: Option<&str>) -> DavAnswer {
+    report_props(client, path, token, "<D:getetag/><C:calendar-data/>")
+}
+
+/// A `sync-collection` REPORT of `path` with `token` (none: a first sync) for the inner XML `props` of `D:prop`.
+fn report_props(client: &DavClient, path: &str, token: Option<&str>, props: &str) -> DavAnswer {
     let token = token.map_or_else(|| "<D:sync-token/>".to_string(), |token| format!("<D:sync-token>{token}</D:sync-token>"));
     let body = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection {NAMESPACES}>{token}<D:sync-level>1</D:sync-level><D:prop><D:getetag/><C:calendar-data/></D:prop></D:sync-collection>"#
+        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection {NAMESPACES} xmlns:X="urn:example:n1">{token}<D:sync-level>1</D:sync-level><D:prop>{props}</D:prop></D:sync-collection>"#
     );
     client.send("REPORT", path, &[("Content-Type", "application/xml"), ("Depth", "0")], body.as_bytes())
 }
@@ -390,17 +395,23 @@ fn new_calendar(dav: &DavApp, key: &str) -> String {
 
 /// One web write (one commit) of `count` events of `calendar_id`, with the ids `<prefix>-<n>`: their DAV names.
 fn insert_events(dav: &DavApp, calendar_id: &str, prefix: &str, count: usize) -> Vec<String> {
+    let keys: Vec<String> = (0..count).map(|index| format!("{prefix}-{index}")).collect();
+    insert_keyed(dav, calendar_id, &keys)
+}
+
+/// One web write (one commit) of one event of `calendar_id` for each key of `keys` (its id is `test_id(key)`): their
+/// DAV names.
+fn insert_keyed(dav: &DavApp, calendar_id: &str, keys: &[String]) -> Vec<String> {
     let mut ops = Vec::new();
     let mut names = Vec::new();
-    for index in 0..count {
-        let key = format!("{prefix}-{index}");
+    for (index, key) in keys.iter().enumerate() {
         let start = 1_784_116_800_000_i64 + i64::try_from(index).unwrap() * 3_600_000;
         let row = json!({
-            "id": test_id(&key), "calendar": calendar_id, "ical_uid": format!("{key}@example.test"), "kind": "VEVENT",
+            "id": test_id(key), "calendar": calendar_id, "ical_uid": format!("{key}@example.test"), "kind": "VEVENT",
             "title": format!("Event {key}"), "start": start, "ends": start + 1_800_000, "all_day": false,
         });
         ops.push(json!({ "op": "insert", "collection": "calendar/events", "row": row }));
-        names.push(format!("{}.ics", test_id(&key)));
+        names.push(format!("{}.ics", test_id(key)));
     }
     web_write(dav, &dav.seeded.ann, Value::Array(ops));
     names
@@ -422,7 +433,8 @@ fn short_forms(answer: &DavAnswer) -> BTreeSet<String> {
 
 /// I1 (S16; RFC 6578 3.6): with `maxAnswerBytes` of a few KiB, four commits of three events come in answers that each
 /// end at a whole commit, with the 507 for the request URI and a token; the next sync continues from it. Each event
-/// comes one time, with its `calendar-data`, and no answer passes the bound.
+/// comes one time, with its `calendar-data`, and no answer passes the bound. The ids fall against the commit order (the
+/// first commit has the largest ids), so a read in id order cannot end on a whole commit.
 #[test]
 fn a_cut_answer_ends_on_a_commit_and_continues() {
     let dav = DavApp::start_with(&[SMALL_ANSWER]);
@@ -431,7 +443,9 @@ fn a_cut_answer_ends_on_a_commit_and_continues() {
     let id = new_calendar(&dav, "i1-cal");
     let path = calendar(&ann, &id);
     let (_, mut token) = sync(&client, &path, None);
-    let commits: Vec<Vec<String>> = (0..4).map(|commit| insert_events(&dav, &id, &format!("i1-{commit}"), 3)).collect();
+    let mut keys: Vec<String> = (0..12).map(|index| format!("i1-{index}")).collect();
+    keys.sort_by_key(|key| std::cmp::Reverse(test_id(key)));
+    let commits: Vec<Vec<String>> = keys.chunks(3).map(|commit| insert_keyed(&dav, &id, commit)).collect();
     let mut seen: Vec<String> = Vec::new();
     let mut cuts = 0;
     for round in 0..8 {
@@ -505,6 +519,60 @@ fn a_first_sync_over_the_bound_has_a_token() {
     assert!(!is_cut(&answer, &path), "{}", shown(&answer));
     let members = responses_with_status(&answer);
     assert_eq!(members.len(), names.len(), "{}", shown(&answer));
+    assert!(!short_forms(&answer).is_empty(), "{}", shown(&answer));
+    let (members, _) = sync(&client, &path, Some(&token_of(&answer.xml())));
+    assert!(members.is_empty(), "{members:?}");
+}
+
+/// N1 (S16; ruling T9c-A): a member past the bound with no cut point has only its href, `getetag` (200) and a 404
+/// `calendar-data`: no other asked property. A sync that asks 60 unknown properties for one commit of 20 events stays
+/// within the bound plus a short response for each event. The twin: the events within the bound list the 404 names.
+#[test]
+fn the_short_form_has_no_other_property() {
+    let dav = DavApp::start_with(&[SMALL_ANSWER]);
+    let client = dav.client(ANN);
+    let ann = dav.seeded.ann.clone();
+    let id = new_calendar(&dav, "n1-cal");
+    let path = calendar(&ann, &id);
+    let (_, token) = sync(&client, &path, None);
+    let names = insert_events(&dav, &id, "n1", 20);
+    let unknown: String = (0..60).map(|index| format!("<X:unknown-property-number-{index:02}/>")).collect();
+    let answer = report_props(&client, &path, Some(&token), &format!("<D:getetag/><C:calendar-data/>{unknown}"));
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    let short = short_forms(&answer);
+    assert!(!short.is_empty(), "{}", shown(&answer));
+    assert!(answer.body.len() <= 6144 + names.len() * 600, "{} bytes: {}", answer.body.len(), shown(&answer));
+    for block in response_blocks(&answer) {
+        let in_short = short.iter().any(|href| block.contains(&format!("<D:href>{href}</D:href>")));
+        assert_eq!(block.contains("unknown-property-number-00"), !in_short, "{block}");
+    }
+    assert_eq!(responses_with_status(&answer).len(), names.len(), "{}", shown(&answer));
+}
+
+/// An SQL-only migration of the calendar package (static text): 20 events with `_seq` 0 in the calendar named `n3-cal`.
+const RAW_EVENTS: &str = "-- ferrobase migration, format 1\n-- up\n\
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20) INSERT INTO calendar_events (id, all_day, calendar, ends, ical_uid, kind, start, title) SELECT printf('01N3RAW%019d', i), 0, c.id, 1784116800000 + i * 3600000 + 1800000, printf('n3-%d@example.test', i), 'VEVENT', 1784116800000 + i * 3600000, printf('Raw event %d', i) FROM n, calendar_calendars AS c WHERE c.name = 'n3-cal';\n\
+-- down\nDELETE FROM calendar_events WHERE id LIKE '01N3RAW%';\n";
+
+/// N3 (T9c-A; item A): after a raw change (an SQL-only migration) raises the horizon of the events, a first sync whose
+/// rows are below the horizon and larger than `maxAnswerBytes` is 207 with each row and a token (no cut point, so no
+/// 507): the rows past the bound have a 404 `calendar-data`. The next sync with the token has no member.
+#[test]
+fn a_first_sync_below_a_raised_horizon_has_a_token() {
+    let dav = DavApp::start();
+    let ann = dav.seeded.ann.clone();
+    let id = new_calendar(&dav, "n3-cal");
+    let path = calendar(&ann, &id);
+    sync(&dav.client(ANN), &path, None);
+    let before = events_horizon(&dav);
+    std::fs::write(dav.app.path().join("packages/calendar/migrations/0002_raw.sql"), RAW_EVENTS).unwrap();
+    let dav = dav.restart(&[("FERROBASE_PKG_DAV_MAX_ANSWER_BYTES", "6144")]);
+    let client = dav.client(ANN);
+    assert!(events_horizon(&dav) > before, "the raw change raised the horizon");
+    let answer = report(&client, &path, None);
+    assert_eq!(answer.status, 207, "{}", shown(&answer));
+    assert!(!is_cut(&answer, &path), "{}", shown(&answer));
+    assert_eq!(responses_with_status(&answer).len(), 20, "{}", shown(&answer));
     assert!(!short_forms(&answer).is_empty(), "{}", shown(&answer));
     let (members, _) = sync(&client, &path, Some(&token_of(&answer.xml())));
     assert!(members.is_empty(), "{members:?}");

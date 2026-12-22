@@ -517,7 +517,7 @@ enum Place {
 /// with the gone members kept apart until the end (a name that a changed member has is not gone). A commit is never
 /// split. Past the byte bound the answer goes back to its last cut point (the end of a whole commit at or above the
 /// horizon, so its token is valid); with no cut point the commit is answered whole, and each member past the bound has
-/// its short form (`getetag` and a 404 `calendar-data`).
+/// its short form (only `getetag` and a 404 `calendar-data`, see [`short_form`]).
 struct Answer {
     body: String,
     /// The most bytes of the responses: `maxAnswerBytes` less [`TAIL_BYTES`].
@@ -581,16 +581,21 @@ impl Answer {
     }
 }
 
-/// The propstats of a member past the bound with no cut point (ruling T9c-A): its `calendar-data` moves to a 404
-/// propstat, and the other properties keep their status. The client gets the text with `calendar-multiget`.
-fn short_form(mut propstats: Vec<PropStat>) -> Vec<PropStat> {
-    let data_name = PropName::new(NS_CALDAV, "calendar-data");
-    for propstat in &mut propstats {
-        propstat.props.retain(|(name, _)| *name != data_name);
+/// The propstats of a member past the bound with no cut point (ruling T9c-A; S16): its `getetag` (200) when it was asked,
+/// and a fixed 404 `calendar-data` when that was asked (`wants_data`). Each other property is left out, so the response
+/// has a small fixed size. The client gets the text with `calendar-multiget`.
+fn short_form(propstats: Vec<PropStat>, wants_data: bool) -> Vec<PropStat> {
+    let etag_name = PropName::dav("getetag");
+    let etag = propstats
+        .into_iter()
+        .filter(|propstat| propstat.status == 200)
+        .flat_map(|propstat| propstat.props)
+        .find(|(name, _)| *name == etag_name);
+    let mut short: Vec<PropStat> = etag.into_iter().map(|prop| PropStat { status: 200, props: vec![prop], error: None }).collect();
+    if wants_data {
+        short.push(PropStat { status: 404, props: vec![(PropName::new(NS_CALDAV, "calendar-data"), PropValue::Empty)], error: None });
     }
-    propstats.retain(|propstat| !propstat.props.is_empty());
-    propstats.push(PropStat { status: 404, props: vec![(data_name, PropValue::Empty)], error: None });
-    propstats
+    short
 }
 
 /// The gone members that an answer sends (spec 17.2): none in a first sync (the client knows no member); else each gone
@@ -623,9 +628,10 @@ fn token_of(read: &Read, scope: &SyncScope, seq: u64) -> SyncToken {
 ///    The body is one buffer within `maxAnswerBytes`. Past it, the answer goes back to the end of the last whole commit
 ///    at or above the horizon, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. With no
 ///    such commit (the first commit of a token sync, or the rows of a first sync up to the first commit at or above the
-///    horizon), the commits are answered whole and each member past the bound has `getetag` and a 404 `calendar-data`
-///    (ruling T9c-A): the token covers them, and the client gets their texts by `calendar-multiget`. So each answer
-///    makes progress; its short forms are bounded by the 1000 changes of a page or by `maxTreeItems`.
+///    horizon), the commits are answered whole and each member past the bound has only its href, `getetag` and a 404
+///    `calendar-data` (ruling T9c-A), with no other asked property: the token covers them, and the client gets their
+///    texts by `calendar-multiget`. So each answer makes progress; its short forms are a few hundred bytes each, at most
+///    1000 (a page) or `maxTreeItems` of them.
 /// 5. A row that left the calendar at or below the token of a cut answer and came back above it is not gone in that
 ///    answer: the next sync gives it as changed.
 /// 6. `row_propstats` takes nothing from the expansion budget here: a sync has no filter, and its `calendar-data` is the
@@ -702,9 +708,7 @@ pub(crate) async fn calendar_sync(
                     match (answer.place(part.len()), response) {
                         (Place::Fits, _) => {}
                         (Place::Cut, _) => break 'commits,
-                        (Place::Over, MsResponse::Props { href, propstats }) if wants_data => {
-                            part = response_of(href, short_form(propstats));
-                        }
+                        (Place::Over, MsResponse::Props { href, propstats }) => part = response_of(href, short_form(propstats, wants_data)),
                         (Place::Over, _) => {}
                     }
                     answer.member(id.clone(), (name, false), &part);
@@ -867,21 +871,34 @@ mod tests {
         assert_eq!(answer.body, "<ms>");
     }
 
-    /// The short form keeps the other properties and gives `calendar-data` a 404 propstat.
+    /// The short form keeps only `getetag` (200) and gives `calendar-data` a 404 propstat when it was asked: each other
+    /// property (large values too) and the 404 names leave.
     #[test]
     fn the_short_form_has_a_404_calendar_data() {
         let data = PropName::new(NS_CALDAV, "calendar-data");
         let etag = PropName::dav("getetag");
-        let propstats = vec![PropStat {
-            status: 200,
-            props: vec![(etag.clone(), PropValue::Text("\"e\"".to_string())), (data.clone(), PropValue::Text("TEXT".to_string()))],
-            error: None,
-        }];
-        let short = short_form(propstats);
+        let propstats = || {
+            vec![
+                PropStat {
+                    status: 200,
+                    props: vec![
+                        (PropName::dav("displayname"), PropValue::Text("x".repeat(4096))),
+                        (etag.clone(), PropValue::Text("\"e\"".to_string())),
+                        (PropName::new("urn:example", "dead"), PropValue::Text("y".repeat(4096))),
+                        (data.clone(), PropValue::Text("TEXT".to_string())),
+                    ],
+                    error: None,
+                },
+                PropStat { status: 404, props: vec![(PropName::new("urn:example", "unknown"), PropValue::Empty)], error: None },
+            ]
+        };
+        let short = short_form(propstats(), true);
         assert_eq!(short.len(), 2);
         assert_eq!((short[0].status, short[0].props.len()), (200, 1));
         assert_eq!(short[0].props[0].0, etag);
-        assert_eq!((short[1].status, short[1].props[0].0.clone()), (404, data));
+        assert_eq!((short[1].status, short[1].props.len(), short[1].props[0].0.clone()), (404, 1, data.clone()));
+        let no_data = short_form(propstats(), false);
+        assert_eq!((no_data.len(), no_data[0].props.len(), no_data[0].props[0].0.clone()), (1, 1, etag.clone()));
     }
 
     /// No gone member in a first sync; else each gone name once, and none that a changed member has.

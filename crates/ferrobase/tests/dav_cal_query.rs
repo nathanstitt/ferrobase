@@ -407,3 +407,21 @@ fn calendar_data_keeps_cr() {
     assert_eq!(data.map(String::into_bytes), Some(get.body.clone()), "the calendar-data is the GET text");
     assert_eq!(etag.as_deref(), get.header("etag"), "the ETag is the GET ETag");
 }
+
+/// N2 (P6; S16): with `maxAnswerBytes` 1024, a query of all the events of `Work` with `calendar-data` is 507
+/// `number-of-matches-within-limits`; the twin, the seeded to-do of its May day with `getetag` only, is 207 within the
+/// bound.
+#[test]
+fn the_answer_bound_is_a_setting() {
+    let dav = DavApp::start_with(&["pkg.dav.maxAnswerBytes=1024"]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = calendar(ann, &seeded.work);
+    let all = query(&client, &path, "<D:getetag/><C:calendar-data/>", &in_range("VEVENT", "20000101T000000Z", "21000101T000000Z"));
+    assert_eq!(all.status, 507, "{}", shown(&all));
+    assert!(all.xml().contains("number-of-matches-within-limits"), "{}", shown(&all));
+    let may = query(&client, &path, "<D:getetag/>", &in_range("VTODO", "20260515T000000Z", "20260516T000000Z"));
+    assert_eq!(may.status, 207, "{}", shown(&may));
+    assert_eq!(hrefs(&may), set(ann, &seeded.work, &["work-todo.ics"]), "{}", shown(&may));
+    assert!(may.body.len() <= 1024, "{} bytes", may.body.len());
+}

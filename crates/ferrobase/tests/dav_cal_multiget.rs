@@ -314,3 +314,21 @@ fn the_answer_bound_is_507() {
         assert_eq!(response_blocks(&six).len(), 6, "{}", hrefs[1]);
     }
 }
+
+/// N2 (P6; S16): with `maxAnswerBytes` 1024, a multiget that names `work-todo.ics` five times with `calendar-data` is 507
+/// `number-of-matches-within-limits`; the twin, one href with `getetag` only, is 207 within the bound.
+#[test]
+fn the_answer_bound_is_a_setting() {
+    let dav = DavApp::start_with(&["pkg.dav.maxAnswerBytes=1024"]);
+    let seeded = &dav.seeded;
+    let (ann, client) = (&seeded.ann, dav.client(ANN));
+    let path = calendar(ann, &seeded.work);
+    let five = vec![object(ann, &seeded.work, "work-todo.ics"); 5];
+    let over = multiget(&client, &path, "<D:getetag/><C:calendar-data/>", &five);
+    assert_eq!(over.status, 507, "{}", shown(&over));
+    assert!(over.xml().contains("number-of-matches-within-limits"), "{}", shown(&over));
+    let one = multiget(&client, &path, "<D:getetag/>", &five[..1]);
+    assert_eq!(one.status, 207, "{}", shown(&one));
+    assert_eq!(response_blocks(&one).len(), 1, "{}", shown(&one));
+    assert!(one.body.len() <= 1024, "{} bytes", one.body.len());
+}
