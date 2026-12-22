@@ -12,4 +12,5 @@ mod reconcile;
 mod route;
 mod rules;
 mod schema;
+mod seed;
 mod test_routes;

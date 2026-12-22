@@ -237,7 +237,7 @@ fn duplicate_of(store: Store<'_>, mailbox: &str, message_id: Option<&str>, blob:
 }
 
 /// Whether `subject` has a reply or forward prefix or a list tag at its front: its thread key is not the whole subject.
-fn has_prefix(subject: &str) -> bool {
+pub(crate) fn has_prefix(subject: &str) -> bool {
     let whole = subject.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     thread_key(subject) != whole
 }
@@ -312,7 +312,13 @@ fn run_extra(tx: &rusqlite::Transaction<'_>, extra: &[PrivateWrite]) -> Result<(
 }
 
 /// The index row of a copy (spec 9.4).
-fn message_row(blob: &FileRecord, parsed: &ParsedMessage, target: &CopyTarget, meta: &CopyMeta, thread: &str) -> Result<Row, DataError> {
+pub(crate) fn message_row(
+    blob: &FileRecord,
+    parsed: &ParsedMessage,
+    target: &CopyTarget,
+    meta: &CopyMeta,
+    thread: &str,
+) -> Result<Row, DataError> {
     let parts = serde_json::to_value(&parsed.parts).map_err(|error| DataError::Storage(error.to_string()))?;
     let score = if meta.score.is_finite() { Value::Real(meta.score) } else { Value::Null };
     Ok(row_of(vec![
@@ -349,7 +355,7 @@ fn message_row(blob: &FileRecord, parsed: &ParsedMessage, target: &CopyTarget, m
 }
 
 /// The size of a blob as a row value (a blob is far below `i64::MAX` bytes).
-fn size_of(blob: &FileRecord) -> i64 {
+pub(crate) fn size_of(blob: &FileRecord) -> i64 {
     i64::try_from(blob.size).unwrap_or(i64::MAX)
 }
 
@@ -364,29 +370,75 @@ fn thread_ops(
 ) -> Result<(String, DataOp), DataError> {
     let Some(row) = thread else {
         let thread_id = store.ids.new_id()?;
-        let row = row_of(vec![
-            ("id", Value::Text(thread_id.clone())),
-            ("mailbox", Value::Text(target.mailbox.clone())),
-            ("subject", Value::Text(parsed.thread_key.clone())),
-            ("snippet", Value::Text(parsed.snippet.clone())),
-            ("latest_at", Value::Int(meta.received_at)),
-            ("message_count", Value::Int(1)),
-            ("has_attachments", Value::Bool(parsed.has_attachments)),
-            ("participants", Value::Text(participants("", [parsed.from_address.as_str()]))),
-        ]);
+        let row = new_thread_row(&thread_id, &target.mailbox, parsed, meta.received_at);
         return Ok((thread_id, DataOp::Insert { collection: THREADS.to_string(), row }));
     };
     let thread_id = text(row, "id").unwrap_or_default().to_string();
+    let set = thread_update(row, parsed, meta.received_at);
+    Ok((thread_id.clone(), DataOp::Update { collection: THREADS.to_string(), id: thread_id, set, version: version_of(row)? }))
+}
+
+/// The row `id` of a new thread in `mailbox` whose first message is `parsed`, received at `received_at`. The seed makes
+/// it too.
+pub(crate) fn new_thread_row(id: &str, mailbox: &str, parsed: &ParsedMessage, received_at: i64) -> Row {
+    row_of(vec![
+        ("id", Value::Text(id.to_string())),
+        ("mailbox", Value::Text(mailbox.to_string())),
+        ("subject", Value::Text(parsed.thread_key.clone())),
+        ("snippet", Value::Text(parsed.snippet.clone())),
+        ("latest_at", Value::Int(received_at)),
+        ("message_count", Value::Int(1)),
+        ("has_attachments", Value::Bool(parsed.has_attachments)),
+        ("participants", Value::Text(participants("", [parsed.from_address.as_str()]))),
+    ])
+}
+
+/// The fields of the thread row `row` that change when the message `parsed`, received at `received_at`, joins it. The
+/// seed uses it too.
+pub(crate) fn thread_update(row: &Row, parsed: &ParsedMessage, received_at: i64) -> Row {
     let attachments = parsed.has_attachments || row.get("has_attachments") == Some(&Value::Bool(true));
     let mut set = row_of(vec![
         ("message_count", Value::Int(int(row, "message_count").unwrap_or(0).saturating_add(1))),
         ("has_attachments", Value::Bool(attachments)),
         ("participants", Value::Text(participants(text(row, "participants").unwrap_or_default(), [parsed.from_address.as_str()]))),
     ]);
-    if int(row, "latest_at").is_none_or(|latest| meta.received_at >= latest) {
-        set.extend(row_of(vec![("latest_at", Value::Int(meta.received_at)), ("snippet", Value::Text(parsed.snippet.clone()))]));
+    if int(row, "latest_at").is_none_or(|latest| received_at >= latest) {
+        set.extend(row_of(vec![("latest_at", Value::Int(received_at)), ("snippet", Value::Text(parsed.snippet.clone()))]));
     }
-    Ok((thread_id.clone(), DataOp::Update { collection: THREADS.to_string(), id: thread_id, set, version: version_of(row)? }))
+    set
+}
+
+/// The fields of the state row `id` of one user for one copy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateFields<'a> {
+    /// The id of the state row.
+    pub(crate) id: &'a str,
+    /// The id of the message.
+    pub(crate) message: &'a str,
+    /// The id of the mailbox of the copy.
+    pub(crate) mailbox: &'a str,
+    /// The id of the thread of the copy.
+    pub(crate) thread: &'a str,
+    /// The id of the folder of the row.
+    pub(crate) folder: &'a str,
+    /// The time of the receipt.
+    pub(crate) received_at: i64,
+}
+
+/// The state row of `state` for the copy of `fields`. The seed makes it too.
+pub(crate) fn state_row(fields: StateFields<'_>, state: &StateTarget) -> Row {
+    row_of(vec![
+        ("id", Value::Text(fields.id.to_string())),
+        ("message", Value::Text(fields.message.to_string())),
+        ("user", Value::Text(state.user.clone())),
+        ("mailbox", Value::Text(fields.mailbox.to_string())),
+        ("thread", Value::Text(fields.thread.to_string())),
+        ("folder", Value::Text(fields.folder.to_string())),
+        ("user_mailbox", Value::Text(format!("{}:{}", state.user, fields.mailbox))),
+        ("seen", Value::Bool(state.seen)),
+        ("flagged", Value::Bool(state.flagged)),
+        ("received_at", Value::Int(fields.received_at)),
+    ])
 }
 
 /// The answer of one try of a copy or a delete: `None` when the write was `Stale`.
@@ -440,21 +492,10 @@ fn try_copy(
     for state in &target.users {
         let Some(ids) = folders.get(&state.user) else { continue };
         let folder = special_id(ids, state.folder);
-        ops.push(DataOp::Insert {
-            collection: STATES.to_string(),
-            row: row_of(vec![
-                ("id", Value::Text(store.ids.new_id()?)),
-                ("message", Value::Text(meta.id.clone())),
-                ("user", Value::Text(state.user.clone())),
-                ("mailbox", Value::Text(target.mailbox.clone())),
-                ("thread", Value::Text(thread_id.clone())),
-                ("folder", Value::Text(folder.to_string())),
-                ("user_mailbox", Value::Text(format!("{}:{}", state.user, target.mailbox))),
-                ("seen", Value::Bool(state.seen)),
-                ("flagged", Value::Bool(state.flagged)),
-                ("received_at", Value::Int(meta.received_at)),
-            ]),
-        });
+        let id = store.ids.new_id()?;
+        let fields =
+            StateFields { id: &id, message: &meta.id, mailbox: &target.mailbox, thread: &thread_id, folder, received_at: meta.received_at };
+        ops.push(DataOp::Insert { collection: STATES.to_string(), row: state_row(fields, state) });
         let mut summary = Summary::default();
         if thread.is_some() {
             for stored in find_all(store.data, STATES, Expr::And(vec![eq("user", &state.user), eq("thread", &thread_id)]))? {

@@ -17,6 +17,7 @@ pub mod reconcile;
 pub mod registries;
 pub mod route;
 mod rows;
+pub mod seed;
 pub mod settings;
 pub mod store;
 #[cfg(feature = "test-support")]
@@ -338,9 +339,9 @@ impl RustPackage for Mail {
         })
     }
 
-    /// The seed of spec 28.6 is Task 14; until then it writes nothing.
-    fn seed(&self, _cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {
-        Some(Box::pin(async { Ok(()) }))
+    /// The seed of spec 28.6 ([`seed::run`]).
+    fn seed(&self, cx: SeedContext) -> Option<PackageFuture<'static, Result<(), PackageError>>> {
+        Some(Box::pin(seed::run(cx)))
     }
 
     /// The host name of the mail server, when the setting has a value that is a DNS name (the start refuses another).

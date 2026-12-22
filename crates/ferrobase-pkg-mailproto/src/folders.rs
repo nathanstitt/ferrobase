@@ -34,7 +34,7 @@ pub struct SpecialIds {
 const NAME_TRIES: usize = 8;
 
 /// The name of a new special folder.
-fn name_of(special: SpecialFolder) -> &'static str {
+pub(crate) fn name_of(special: SpecialFolder) -> &'static str {
     match special {
         SpecialFolder::Inbox => "Inbox",
         SpecialFolder::Sent => "Sent",
@@ -75,8 +75,13 @@ fn complete(found: &Found) -> Option<SpecialIds> {
 
 /// The insert of the special folder `special` with the name `name`, with an id of `ids`.
 fn insert(ids: &dyn RowIds, user: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Result<DataOp, DataError> {
-    let row: Row = [
-        ("id", Value::Text(ids.new_id()?)),
+    Ok(DataOp::Insert { collection: FOLDERS.to_string(), row: special_folder_row(&ids.new_id()?, user, mailbox, special, name) })
+}
+
+/// The row `id` of the special folder `special` of `user` in `mailbox`, with the name `name`. The seed makes it too.
+pub(crate) fn special_folder_row(id: &str, user: &str, mailbox: &str, special: SpecialFolder, name: &str) -> Row {
+    [
+        ("id", Value::Text(id.to_string())),
         ("user", Value::Text(user.to_string())),
         ("mailbox", Value::Text(mailbox.to_string())),
         ("name", Value::Text(name.to_string())),
@@ -84,8 +89,7 @@ fn insert(ids: &dyn RowIds, user: &str, mailbox: &str, special: SpecialFolder, n
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value))
-    .collect();
-    Ok(DataOp::Insert { collection: FOLDERS.to_string(), row })
+    .collect()
 }
 
 /// The specials of `found` that are missing.

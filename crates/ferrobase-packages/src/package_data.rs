@@ -644,6 +644,12 @@ fn id_row(id: &str) -> Row {
 pub struct PackageFiles(pub(crate) Arc<Files>);
 
 impl PackageFiles {
+    /// The handle of the files service `files`: the seed run gives it to the context of a seed (plan mail-2, ruling 32).
+    #[must_use]
+    pub fn new(files: Arc<Files>) -> PackageFiles {
+        PackageFiles(files)
+    }
+
     /// Stores an upload with the limit `min(limit, files.maxUploadMb)` (ruling 12): the caller gives the `maxBytes` of its
     /// field as `limit`. The new file is unattached until a row names it.
     ///

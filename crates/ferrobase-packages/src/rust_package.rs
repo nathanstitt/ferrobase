@@ -396,6 +396,8 @@ pub struct SeedContext {
     run: SeedRunInfo,
     seed: Arc<SeedSource>,
     services: Arc<dyn SeedServices>,
+    /// The files service of the run (plan mail-2, ruling 32): `None` until the run gives it with [`SeedContext::with_files`].
+    files: Option<PackageFiles>,
     /// Set by the run when the seed ends.
     ended: Arc<AtomicBool>,
     /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
@@ -434,8 +436,21 @@ impl SeedContext {
     ) -> (SeedContext, SeedEnd) {
         let ended = Arc::new(AtomicBool::new(false));
         let (live, receiver) = mpsc::channel();
-        let cx = SeedContext { package, db, database, run, seed, services, ended: ended.clone(), _live: live };
+        let cx = SeedContext { package, db, database, run, seed, services, files: None, ended: ended.clone(), _live: live };
         (cx, SeedEnd { ended, live: receiver })
+    }
+
+    /// The context with the files service of the run (plan mail-2, ruling 32).
+    #[must_use]
+    pub fn with_files(self, files: PackageFiles) -> SeedContext {
+        SeedContext { files: Some(files), ..self }
+    }
+
+    /// The files service of the run; `None` when the run gave none. A seed that stores files treats `None` as a failure,
+    /// not as a skip.
+    #[must_use]
+    pub fn files(&self) -> Option<&PackageFiles> {
+        self.files.as_ref()
     }
 
     /// True after the seed ended: a blocking work stops and drops its clone.

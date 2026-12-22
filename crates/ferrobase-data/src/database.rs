@@ -6508,7 +6508,8 @@ impl Database {
     /// of `scope` pushed around it, then the mark with the run `run`. A row that exists and that (package, `env`) does not own is
     /// refused with `seed_row_not_seeded` and the transaction rolls back, so a row that a user made, or that another package or
     /// environment seeded, is never written; a crash leaves no row with no mark. The check and the mark are static
-    /// statements on `_seeded`. After `work`, the row `id` must exist. A put that leaves the values of the row as they
+    /// statements on `_seeded`. After `work`, the row `id` must exist; each `file` field that `work` set to a new file id
+    /// gets its reference, with the checks of a record write except the owner check. A put that leaves the values of the row as they
     /// were changes only the mark: no new version, no new number and no commit event (the T5 ruling, as for `ctx.put`).
     /// Blocking: call it on a blocking thread.
     ///
@@ -6547,7 +6548,8 @@ impl Database {
                 return Err(WriteError::UnknownCollection(name));
             };
             // The engine's own read of the row; the layer of the scope is not pushed yet, so it judges only `work`.
-            let exists = read_row(tx, &name, spec, &id)?.is_some();
+            let old = read_row(tx, &name, spec, &id)?;
+            let exists = old.is_some();
             let owned = crate::seeded::owned_on(tx, &package, &env, &name.to_string(), id.as_str()).map_err(write_storage)?;
             if exists && !owned {
                 return Err(WriteError::SeedPut {
@@ -6557,12 +6559,17 @@ impl Database {
             }
             let value = scope.write_in(tx, |tx| work(tx, exists))?;
             // The mark names the row `id`: a work that left no such row (it wrote another id, or nothing) is refused.
-            if read_row(tx, &name, spec, &id)?.is_none() {
+            let Some(new) = read_row(tx, &name, spec, &id)? else {
                 return Err(WriteError::SeedPut {
                     code: "seed_put_no_row",
                     message: format!("the work of the seed put of {name} wrote no row with the id {id}"),
                 });
-            }
+            };
+            // A `file` field that `work` set gets its reference as a record write gives it (plan mail-2, ruling 32): the
+            // statements of `work` cannot write `_file_refs`, and the commit refuses a file field with no reference. The
+            // authority is full (the seed is a job of the operator), so the owner of the file is not checked; the other
+            // checks of the attach run (the file exists, no row holds it, the size and the type of the field).
+            crate::files::refs::attach_new(tx, &Authority::Full, &name, spec, &new, old.as_ref())?;
             crate::seeded::mark_on(tx, &package, &env, &name.to_string(), id.as_str(), run).map_err(write_storage)?;
             Ok(value)
         })?;

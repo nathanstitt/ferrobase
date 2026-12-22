@@ -100,16 +100,27 @@ pub(crate) fn thread_state_op(
         }
         (None, 0, _) | (None, _, None) => None,
         (None, _, Some(ids)) => {
-            let mut row = summary.fields(&specials);
-            row.extend(row_of(vec![
-                ("id", Value::Text(ids.new_id()?)),
-                ("thread", Value::Text(thread.to_string())),
-                ("user", Value::Text(user.to_string())),
-                ("mailbox", Value::Text(mailbox.to_string())),
-            ]));
-            Some(DataOp::Insert { collection, row })
+            Some(DataOp::Insert { collection, row: thread_state_row(&ids.new_id()?, (thread, user, mailbox), summary, &specials) })
         }
     })
+}
+
+/// The new `thread_states` row `id` of `user` in `thread` of `mailbox` with the fields of `summary`; `specials` gives the
+/// special of each folder of the summary. The seed makes it too.
+pub(crate) fn thread_state_row(
+    id: &str,
+    (thread, user, mailbox): (&str, &str, &str),
+    summary: &Summary,
+    specials: &BTreeMap<String, SpecialFolder>,
+) -> Row {
+    let mut row = summary.fields(specials);
+    row.extend(row_of(vec![
+        ("id", Value::Text(id.to_string())),
+        ("thread", Value::Text(thread.to_string())),
+        ("user", Value::Text(user.to_string())),
+        ("mailbox", Value::Text(mailbox.to_string())),
+    ]));
+    row
 }
 
 /// The writes of one try for `pairs`: each summary computed again from the stored state rows.

@@ -108,6 +108,7 @@ mod mailproto_extract;
 mod mailproto_migration;
 mod mailproto_reads;
 mod mailproto_search;
+mod mailproto_seed;
 mod memory_check;
 mod migrate;
 mod migrate_peers;

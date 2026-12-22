@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ferrobase_data::Value;
+use ferrobase_data::{Row, Value};
 use ferrobase_packages::package_data::{DataError, DataOp, PackageData};
 use ferrobase_packages::rust_package::PackageError;
 use tokio::sync::{Mutex, watch};
@@ -125,6 +125,58 @@ pub fn email_name(email: Option<&str>, username: Option<&str>, taken: &dyn Fn(&s
 #[must_use]
 pub fn is_email_name(name: &str) -> bool {
     name_part(name).as_deref() == Some(name) && !RESERVED_NAMES.contains(&name)
+}
+
+/// The row of the new personal mailbox `id` of `user`, with the email name `name` and the display name of the user. The
+/// reconciler and the seed make it.
+pub(crate) fn personal_mailbox_row(id: &str, user: &str, name: &str, display_name: Option<&str>) -> Row {
+    row_of(vec![
+        ("id", Value::Text(id.to_string())),
+        ("kind", Value::Text("personal".to_string())),
+        ("owner", Value::Text(user.to_string())),
+        ("name", Value::Text(name.to_string())),
+        ("display_name", display_name.map_or(Value::Null, |text| Value::Text(text.to_string()))),
+    ])
+}
+
+/// The `owner` member row `id` of `user` in `mailbox`. The reconciler and the seed make it.
+pub(crate) fn owner_member_row(id: &str, mailbox: &str, user: &str) -> Row {
+    member_row(id, mailbox, MemberTarget::User(user), MemberRole::Owner)
+}
+
+/// Who a member row names: a user or a core group.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MemberTarget<'a> {
+    /// A user, by id.
+    User(&'a str),
+    /// A core group, by id.
+    Group(&'a str),
+}
+
+/// The member row `id` of `who` in `mailbox` with `role`.
+pub(crate) fn member_row(id: &str, mailbox: &str, who: MemberTarget<'_>, role: MemberRole) -> Row {
+    let (user, group) = match who {
+        MemberTarget::User(user) => (Value::Text(user.to_string()), Value::Null),
+        MemberTarget::Group(group) => (Value::Null, Value::Text(group.to_string())),
+    };
+    row_of(vec![
+        ("id", Value::Text(id.to_string())),
+        ("mailbox", Value::Text(mailbox.to_string())),
+        ("user", user),
+        ("group_id", group),
+        ("role", Value::Text(role.as_str().to_string())),
+    ])
+}
+
+/// The new profile row `id` of `user`, with the email name `name` and the inbox `mailbox`. The reconciler and the seed
+/// make it.
+pub(crate) fn profile_row(id: &str, user: &str, name: &str, mailbox: &str) -> Row {
+    row_of(vec![
+        ("id", Value::Text(id.to_string())),
+        ("user", Value::Text(user.to_string())),
+        ("email_name", Value::Text(name.to_string())),
+        ("inbox", Value::Text(mailbox.to_string())),
+    ])
 }
 
 /// The run state of an instance (a field of [`MailInstance`]): see the module text.
@@ -418,25 +470,10 @@ impl World {
             Some(mailbox) => mailbox,
             None => {
                 let mailbox = ids.new_id().map_err(code)?;
-                ops.push(DataOp::Insert {
-                    collection: MAILBOXES.to_string(),
-                    row: row_of(vec![
-                        ("id", Value::Text(mailbox.clone())),
-                        ("kind", Value::Text("personal".to_string())),
-                        ("owner", Value::Text(user_id.clone())),
-                        ("name", Value::Text(name.clone())),
-                        ("display_name", user.name.clone().map_or(Value::Null, Value::Text)),
-                    ]),
-                });
-                ops.push(DataOp::Insert {
-                    collection: MEMBERS.to_string(),
-                    row: row_of(vec![
-                        ("id", Value::Text(ids.new_id().map_err(code)?)),
-                        ("mailbox", Value::Text(mailbox.clone())),
-                        ("user", Value::Text(user_id.clone())),
-                        ("role", Value::Text(MemberRole::Owner.as_str().to_string())),
-                    ]),
-                });
+                let row = personal_mailbox_row(&mailbox, &user_id, &name, user.name.as_deref());
+                ops.push(DataOp::Insert { collection: MAILBOXES.to_string(), row });
+                let row = owner_member_row(&ids.new_id().map_err(code)?, &mailbox, &user_id);
+                ops.push(DataOp::Insert { collection: MEMBERS.to_string(), row });
                 mailbox
             }
         };
@@ -453,15 +490,8 @@ impl World {
                 version: profile.version,
             });
         } else {
-            ops.push(DataOp::Insert {
-                collection: PROFILES.to_string(),
-                row: row_of(vec![
-                    ("id", Value::Text(ids.new_id().map_err(code)?)),
-                    ("user", Value::Text(user_id.clone())),
-                    ("email_name", Value::Text(name.clone())),
-                    ("inbox", Value::Text(mailbox.clone())),
-                ]),
-            });
+            let row = profile_row(&ids.new_id().map_err(code)?, &user_id, &name, &mailbox);
+            ops.push(DataOp::Insert { collection: PROFILES.to_string(), row });
         }
         let new_mailbox = !self.personal.contains_key(&user_id);
         let written = data.batch(ops).map_err(code)?;

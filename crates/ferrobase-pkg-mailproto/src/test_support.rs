@@ -14,15 +14,17 @@ use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TEST_PUBLIC_URL, 
 use ferrobase_convert::service::{BackgroundGate, Convert, ConvertSettings, WorkerCommand};
 use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
+use ferrobase_data::seed::SeedSource;
 use ferrobase_data::{
     Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
 };
+use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed};
 use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
 use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
-use ferrobase_packages::rust_package::{PackageContext, PoolSource};
+use ferrobase_packages::rust_package::{PackageContext, PoolSource, SeedContext, SeedEnd};
 use zeroize::Zeroizing;
 
 use crate::DECL;
@@ -309,6 +311,67 @@ impl MailHarness {
         self.cx.system().expect("the data parts")
     }
 
+    /// Makes the core group `name` (1 to 8 bytes) with each of `users` as a member, with full authority. Gives the id of
+    /// the group, `test_id(name)`; the member rows have the ids `test_id("<name>-<index>")`.
+    ///
+    /// # Panics
+    /// When a write fails: this is a test helper.
+    pub fn make_group(&self, name: &str, users: &[&str]) -> String {
+        let id = ferrobase_data::test_id(name);
+        let text = |value: &str| Value::Text(value.to_string());
+        let groups = CollectionName::parse("user_groups").expect("the groups collection");
+        let row: Row = [("id".to_string(), text(&id)), ("name".to_string(), text(name))].into_iter().collect();
+        let mut ops = vec![Op::Insert { collection: groups, row }];
+        for (index, user) in users.iter().enumerate() {
+            let members = CollectionName::parse("group_members").expect("the group members collection");
+            let member = ferrobase_data::test_id(&format!("{name}-{index}"));
+            let row: Row = [("id", text(&member)), ("group_id", text(&id)), ("user", text(user))]
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect();
+            ops.push(Op::Insert { collection: members, row });
+        }
+        self.database().write_as(&Authority::Full, ops).expect("the group is written");
+        id
+    }
+
+    /// A context of the seed of the package for the environment `env`, in a new run of `_seed_runs`, with the seed clock
+    /// at [`SEED_START_MS`]; it has the files service of the harness when `with_files` is true (as the seed run gives it).
+    /// Its calls block.
+    ///
+    /// # Panics
+    /// When the run cannot start: this is a test helper.
+    #[must_use]
+    pub fn seed_context(&self, env: &str, with_files: bool) -> (SeedContext, SeedEnd) {
+        self.seed_context_at(env, SEED_START_MS, with_files)
+    }
+
+    /// As [`MailHarness::seed_context`], with the seed clock at `start_ms`: an in-place run has a clock of the system, so
+    /// a second run starts at another time.
+    ///
+    /// # Panics
+    /// When the run cannot start: this is a test helper.
+    #[must_use]
+    pub fn seed_context_at(&self, env: &str, start_ms: i64, with_files: bool) -> (SeedContext, SeedEnd) {
+        let database = self.database().clone();
+        let run = database.begin_seed_run(env).expect("the seed run starts");
+        let package = PackageName::parse(DECL.name).expect("the package name");
+        let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
+        let scope = PackageScope {
+            package: package.clone(),
+            private_tables: DECL.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect(),
+            access,
+        };
+        let info = SeedRunInfo { env: SeedEnv::parse(env).expect("the environment"), run };
+        let source = Arc::new(SeedSource::new(start_ms, env));
+        let (cx, end) =
+            SeedContext::new(package, PackageDb::new(database.clone(), scope), database, info, source, Arc::new(NoSeedServices));
+        match self.cx.files() {
+            Some(files) if with_files => (cx.with_files(files), end),
+            _ => (cx, end),
+        }
+    }
+
     /// Makes each later read of the database fail, as a read that a stop round stopped: a handle then gets `Busy` for
     /// each read. A test of the path of a database fault (spec 11.1: `451 4.3.0`).
     pub fn break_reads(&self) {
@@ -318,6 +381,39 @@ impl MailHarness {
 
 /// The reads that [`MailHarness::break_reads`] makes fail: more than one test makes.
 const BROKEN_READS: usize = 4096;
+
+/// The start of the seed clock of [`MailHarness::seed_context`] (ms).
+pub const SEED_START_MS: i64 = 1_798_000_000_000;
+
+/// The services of a seed context of the harness: the seed of the package uses none of them.
+struct NoSeedServices;
+
+impl SeedServices for NoSeedServices {
+    fn create_user(&self, _package: PackageName, _run: SeedRunInfo, _args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>> {
+        Box::pin(async { Err(SeedServiceError::new("unavailable", "the harness has no seed users")) })
+    }
+
+    fn user(&self, _email: String) -> SeedFuture<Result<Option<SeedUser>, SeedServiceError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn users(
+        &self,
+        _seeded: Option<bool>,
+        _after: Option<String>,
+        _limit: u16,
+    ) -> SeedFuture<Result<Vec<SeedUserListed>, SeedServiceError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete_user(&self, _package: PackageName, _run: SeedRunInfo, _email: String) -> SeedFuture<Result<bool, SeedServiceError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn asset(&self, _package: PackageName, _path: String) -> SeedFuture<Result<bytes::Bytes, SeedServiceError>> {
+        Box::pin(async { Err(SeedServiceError::new("not_found", "the harness has no seed assets")) })
+    }
+}
 
 /// The name of the JS package of [`MailHarness::with_registry`].
 const REGISTRY_APP: &str = "crm";
