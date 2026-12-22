@@ -438,6 +438,15 @@ fn private_tempdir() -> tempfile::TempDir {
 fn raw_sql_cannot_write_the_username_of_a_user() {
     let dir = private_tempdir();
     let (db, changes) = open(dir.path());
+    // Auth (a system write, in the scope) gives mallory the username `mal` in both tables, as an auth insert does.
+    let mallory = id("mallory");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute("UPDATE users SET username = 'mal' WHERE id = ?1", [&mallory])?;
+        tx.execute("UPDATE _credentials SET username = 'mal' WHERE user = ?1", [&mallory])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("auth sets the username");
+    changes.lock().expect("lock").clear();
     let rename =
         server_sql(&db, "UPDATE users SET username = 'ann2' WHERE id = ?", &[&id("mallory")]).expect_err("raw SQL that sets the username");
     assert!(rename.contains("auth guard") && rename.contains("users.username"), "{rename}");
@@ -448,7 +457,7 @@ fn raw_sql_cannot_write_the_username_of_a_user() {
     let user = id("mallory");
     let name: Option<String> =
         db.auth_read(move |c| c.query_row("SELECT username FROM users WHERE id = ?1", [user], |r| r.get(0))).expect("read");
-    assert_eq!(name, None, "the username stays");
+    assert_eq!(name.as_deref(), Some("mal"), "the username stays");
     assert_eq!(given(&changes), []);
     server_sql(&db, "UPDATE users SET name = 'M' WHERE id = ?", &[&id("mallory")]).expect("raw SQL that sets the name");
 }

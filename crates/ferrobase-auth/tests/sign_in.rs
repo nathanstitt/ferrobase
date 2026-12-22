@@ -211,6 +211,10 @@ async fn server_code_cannot_move_a_username() {
         .sql(origin(), "UPDATE users SET username = 'ann2' WHERE id = ?", &[SqlValue::Text(a.id.clone())])
         .expect_err("server code renames A");
     assert!(rename.message.contains("users.username"), "{}", rename.message);
+    let user = a.id.clone();
+    let name: Option<String> =
+        auth.database().auth_read(move |c| c.query_row("SELECT username FROM users WHERE id = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(name.as_deref(), Some("ann"), "the username of A stays");
     let b = test_id("fix b user");
     let insert = auth
         .database()
