@@ -206,6 +206,7 @@ fn needs_worklets_takes_a_package_that_ships_worklets() {
         assert!(!needs_worklets_for_tests(&id, "'worklet'"), "{id}");
     }
     assert!(!needs_worklets_for_tests("/a/node_modules/lib/data.json", "worklet"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/lib/index.d.ts", "export declare function f(): void; // worklet"));
 }
 
 /// A small Flow component spec, in the form of React Native's own.

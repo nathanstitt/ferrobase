@@ -500,10 +500,10 @@ const NO_WORKLETS: &[&str] = &[
 /// ship worklets in source (react-native-gesture-handler's hooks): One's `shouldTransformWorklets` sends every package
 /// to the pass. The words are the transform's own detection, not One's coarser list (a bare `onChange` would send
 /// most of `node_modules` through an SWC reprint for nothing): the transform marks no function in a text with none
-/// of them.
+/// of them. A declaration file (`.d.ts`) holds types only, so it is not a script.
 pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
     let id = id.replace('\\', "/");
-    let is_script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| id.ends_with(ext));
+    let is_script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| id.ends_with(ext)) && !id.ends_with(".d.ts");
     is_script
         && !NO_WORKLETS.iter().any(|package| id.contains(package))
         && (code.contains("worklet")
