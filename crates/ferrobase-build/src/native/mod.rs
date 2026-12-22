@@ -5,8 +5,9 @@
 //! (`crate::react_compiler`; not on a module that the build reads as Flow), as in the web build. Then
 //! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
-//! run-time path for most core components), then strips Flow types from React Native's source, or
-//! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
+//! run-time path for most core components), then strips Flow types from React Native's source, then
+//! runs the Reanimated worklets transform (only when the app has `react-native-worklets`; on app code and
+//! on each package that ships worklets, not on React, React Native or a Flow spec), and it
 //! lowers block scoping in the final chunk (`render_chunk`), because Hermes
 //! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
 //! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `packages/<p>/server/`, and a
@@ -31,6 +32,7 @@ use rolldown::{
 use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::extension;
 use crate::client_packages::{ClientRefusal, check_client_packages};
 use crate::depfix;
@@ -359,6 +361,8 @@ struct NativePlugin {
     link_scan: Option<Arc<link_set::LinkScan>>,
     /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
     one_copy: crate::sources::OneCopyRoots,
+    /// The npm packages that One absorbs and the app does not list, each with the entry file of One's copy.
+    absorbed: AbsorbedAliases,
 }
 
 impl NativePlugin {
@@ -598,6 +602,41 @@ impl NativePlugin {
             }
         }
     }
+
+    /// The resolution of the import of `args`, a package that One absorbs, to `target`, the entry file of One's copy.
+    /// The build chose the file, so the request resolves from the app's `package.json` and every rule judges the import
+    /// as written from there (R6). A target that does not resolve fails the build: no fall back to the npm copy.
+    async fn absorbed_target(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+        target: &Path,
+    ) -> HookResolveIdReturn {
+        let origin = self.app.join("package.json").display().to_string();
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&target.display().to_string(), Some(&origin), Some(options)).await? {
+            Ok(resolved) => {
+                // As the web hook: the dev graph gets the edge before the checks. An edge to a refused target only
+                // causes a rebuild when that file changes.
+                self.record(importer, args.specifier, resolved.id.as_str());
+                if self.is_server_file(resolved.id.as_str()) {
+                    return Err(self.refuse(importer, args.specifier));
+                }
+                self.check_target(&origin, args.specifier, resolved.id.as_str())?;
+                if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, resolved.id.as_str()) {
+                    return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
+                }
+                Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)))
+            }
+            Err(error) => {
+                let shown = display(&self.app, Path::new(importer));
+                let reason = format!("One absorbs this package and its copy {} does not resolve ({error})", path_from(&self.app, target));
+                let key = format!("{shown}\0{}", args.specifier);
+                Err(self.fail(key, BuildError::UnsupportedImport { importer: shown, import: args.specifier.to_string(), reason }))
+            }
+        }
+    }
 }
 
 impl Plugin for NativePlugin {
@@ -651,6 +690,11 @@ impl Plugin for NativePlugin {
                 args.specifier
             );
             return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
+        }
+        // One's Metro resolver sends an absorbed name that the app does not list to One's own copy, for every importer
+        // (`buildOneMetroResolverOverrides.ts:72-75`); One's autolinking leaves the npm package's native code out.
+        if let Some(target) = self.absorbed.target(args.specifier) {
+            return self.absorbed_target(ctx, importer, args, target).await;
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
         let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
@@ -817,7 +861,7 @@ impl Plugin for NativePlugin {
     /// The analysis of One's iOS link set on the source as it is (`link_set`), then One's dependency patches
     /// (`crate::depfix`), then the env checks of app code (as on the web), then
     /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
-    /// the Flow strip or else the worklets transform.
+    /// the Flow strip, then the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
         // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
@@ -968,6 +1012,8 @@ struct NativeInputs<'a> {
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
     uniwind: Option<&'a Uniwind>,
+    /// The npm packages that One absorbs and the app does not list (`AbsorbedAliases::of_app`).
+    absorbed: &'a AbsorbedAliases,
     css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     resolutions: &'a Arc<Mutex<ResolutionLog>>,
@@ -1033,6 +1079,7 @@ fn plugin(
         react_compiler: step,
         link_scan,
         one_copy: crate::sources::OneCopyRoots::default(),
+        absorbed: inputs.absorbed.clone(),
     })
 }
 
@@ -1123,29 +1170,44 @@ pub(crate) fn module_transforms(
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
     let flow = is_flow_module(id, code);
-    let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
+    let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
         return Ok(None);
     }
     native_transforms(&file(), code, is_spec, flow, worklets).map(Some)
 }
 
-/// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip or else the
+/// Whether the module `id` gets the worklets pass (when the app has `react-native-worklets`): the gate
+/// (`swc::needs_worklets`), but never for a Flow spec, which One returns unchanged. A Flow file that is not a
+/// spec gets the pass after the strip, as in One.
+fn needs_worklets(id: &str, code: &str, is_spec: bool, flow: bool) -> bool {
+    swc::needs_worklets(id, code) && !(is_spec && flow)
+}
+
+/// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip, then the
 /// worklets transform (with the plugin version). A Flow spec gets the codegen and the strip in one
-/// pass (`swc::codegen_and_strip_flow`). `file` is the module as the app shows it.
-fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<String, BuildError> {
+/// pass (`swc::codegen_and_strip_flow`) and no worklets transform. After the strip, the worklets step reads
+/// a `.js` Flow file as ES and JSX: no types are left. `file` is the module as the app shows it.
+pub(crate) fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<String, BuildError> {
     match (is_spec, flow, worklets) {
         (true, true, _) => swc::codegen_and_strip_flow(file, code),
         (true, false, None) => swc::codegen(file, code),
         (true, false, Some(version)) => swc::worklets(file, &swc::codegen(file, code)?, version),
-        (false, true, _) => swc::strip_flow(file, code),
+        (false, true, Some(version)) => swc::worklets(file, &swc::strip_flow(file, code)?, version),
+        (false, true, None) => swc::strip_flow(file, code),
         (false, false, Some(version)) => swc::worklets(file, code, version),
         (false, false, None) => Ok(code.to_string()),
     }
 }
 
 /// [`native_transforms`] with the map of the steps (dev mode with maps, stage 3). The text is the same.
-fn native_transforms_mapped(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<Stepped, BuildError> {
+pub(crate) fn native_transforms_mapped(
+    file: &str,
+    code: &str,
+    is_spec: bool,
+    flow: bool,
+    worklets: Option<&str>,
+) -> Result<Stepped, BuildError> {
     match (is_spec, flow, worklets) {
         (true, true, _) => swc::codegen_and_strip_flow_mapped(file, code),
         (true, false, None) => swc::codegen_mapped(file, code),
@@ -1154,7 +1216,12 @@ fn native_transforms_mapped(file: &str, code: &str, is_spec: bool, flow: bool, w
             let worklets = swc::worklets_mapped(file, &spec.code, version)?;
             Ok(Stepped { map: maps::join(spec.map.as_ref(), worklets.map.as_ref()), code: worklets.code })
         }
-        (false, true, _) => swc::strip_flow_mapped(file, code),
+        (false, true, Some(version)) => {
+            let strip = swc::strip_flow_mapped(file, code)?;
+            let worklets = swc::worklets_mapped(file, &strip.code, version)?;
+            Ok(Stepped { map: maps::join(strip.map.as_ref(), worklets.map.as_ref()), code: worklets.code })
+        }
+        (false, true, None) => swc::strip_flow_mapped(file, code),
         (false, false, Some(version)) => swc::worklets_mapped(file, code, version),
         (false, false, None) => Ok(Stepped { code: code.to_string(), map: None }),
     }
@@ -1178,7 +1245,7 @@ fn source_transforms_mapped(
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
     let is_spec = swc::is_codegen_spec(id, code);
     let flow = is_flow_module(id, code);
-    let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
+    let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
         return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
     }
@@ -1444,6 +1511,7 @@ pub(crate) async fn bundle_native(
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
     let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client)?));
     let worklets_version = worklets_version(app)?;
+    let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;
     // One's files of the iOS link set are read before the bundle, so a bad file fails first.
     let link_files = match options.platform {
@@ -1464,6 +1532,7 @@ pub(crate) async fn bundle_native(
         defines: &defines,
         worklets_version: worklets_version.as_deref(),
         uniwind: uniwind.as_ref(),
+        absorbed: &absorbed,
         css_entries: &css_entries,
         styles: &styles,
         resolutions: &resolutions,

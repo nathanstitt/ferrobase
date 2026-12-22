@@ -367,7 +367,10 @@ impl AuthSettings {
                 return Err(AuthError::new(
                     "invalid_request",
                     400,
-                    "the public URL (http.publicUrl) is not set: give --public-url <url>, or set FERROBASE_HTTP_PUBLIC_URL",
+                    // Not every command has the flag (`seed` has none): the message names the setting first.
+                    "the public URL (the setting http.publicUrl) is not set: set FERROBASE_HTTP_PUBLIC_URL, or publicUrl in \
+                     the [http] section of the configuration file; serve and the commands that have the flag also take \
+                     --public-url <url>",
                 ));
             }
         };

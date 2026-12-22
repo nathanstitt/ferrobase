@@ -45,6 +45,7 @@ mod stamp;
 mod trace;
 mod tx;
 pub mod uninstall;
+mod users_fields;
 mod wire;
 mod write_key;
 
@@ -77,8 +78,8 @@ pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, M
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{
-    BUILTIN_PACKAGE, CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker, UserId,
-    first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
+    APP_PACKAGE, BUILTIN_PACKAGE, CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker,
+    UserId, first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
 };
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
@@ -112,5 +113,6 @@ pub use session::{
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
+pub use users_fields::{MergedUsers, merge_user_fields};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};

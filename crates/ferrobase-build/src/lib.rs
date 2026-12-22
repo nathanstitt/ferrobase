@@ -1,5 +1,6 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
+mod absorbed;
 mod assets;
 mod client_packages;
 #[cfg(feature = "test-support")]
@@ -78,7 +79,9 @@ pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
-pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
+pub use schema_bundle::{
+    USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,
+};
 pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
     build_server_bundle_with_files, has_data_steps, server_entry,
@@ -390,7 +393,7 @@ pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
 
 /// The text of one SWC step of the native build in its production form and in the form that also gives a map (fact N6),
 /// for the tests of the crate: `step` is `flow-strip`, `codegen` (with the Flow strip for a Flow spec, as the build
-/// does), or `worklets` (with `worklets_version`).
+/// does), `worklets` (with `worklets_version`), or `flow-worklets` (the Flow strip, then the worklets transform).
 ///
 /// # Errors
 ///
@@ -405,6 +408,11 @@ pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_ve
         }
         "codegen" => Ok((swc::codegen(id, code)?, swc::codegen_mapped(id, code)?.code)),
         "worklets" => Ok((swc::worklets(id, code, worklets_version)?, swc::worklets_mapped(id, code, worklets_version)?.code)),
+        // The Flow strip, then the worklets transform, as the build runs them on a Flow file that is not a spec.
+        "flow-worklets" => Ok((
+            native::native_transforms(id, code, false, true, Some(worklets_version))?,
+            native::native_transforms_mapped(id, code, false, true, Some(worklets_version))?.code,
+        )),
         other => Err(BuildError::NativeTransform { step: "test", file: id.to_string(), reason: format!("no step {other}") }),
     }
 }

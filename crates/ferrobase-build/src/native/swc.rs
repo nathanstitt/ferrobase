@@ -31,6 +31,7 @@ use swc_ecma_transforms_base::{
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use super::maps::{self, Stepped};
+use super::worklet_sites;
 use crate::error::BuildError;
 use crate::react_compiler::{Insertion, Insertions};
 
@@ -482,18 +483,33 @@ fn strip_types(unresolved: Mark, top_level: Mark) -> impl Pass {
     swc_ecma_transforms_typescript::typescript(config, unresolved, top_level)
 }
 
-/// Whether the native build runs the worklets transform on a module: a script of the app, or of
-/// `react-native-reanimated` or `react-native-worklets` (they ship source that the transform must
-/// see), that names worklets or one of the two packages. Other packages ship transformed code.
+/// The packages that never get the worklets pass, as One's `shouldTransformWorklets` (`@vxrn/compiler`) has them:
+/// React and React Native hold no worklets. One's Vite artifacts (`react-native-prebuilt`, `.vxrn/react-native`) do
+/// not occur here.
+const NO_WORKLETS: &[&str] = &[
+    "/node_modules/react/",
+    "/node_modules/react-dom/",
+    "/node_modules/react-native/",
+    "/node_modules/@react-native/",
+    "/node_modules/react-native-web/",
+];
+
+/// Whether the native build runs the worklets transform on a module: a script (`.ts .tsx .js .jsx .mjs .cjs`) of the
+/// app or of any package but React and React Native ([`NO_WORKLETS`]), whose text names worklets or one of the two
+/// worklets packages, or has the words of an auto-worklet position ([`worklet_sites::may_have_sites`]). A package can
+/// ship worklets in source (react-native-gesture-handler's hooks): One's `shouldTransformWorklets` sends every package
+/// to the pass. The words are the transform's own detection, not One's coarser list (a bare `onChange` would send
+/// most of `node_modules` through an SWC reprint for nothing): the transform marks no function in a text with none
+/// of them. A declaration file (`.d.ts`) holds types only, so it is not a script.
 pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
     let id = id.replace('\\', "/");
-    let is_source = [".ts", ".tsx", ".js", ".jsx"].iter().any(|ext| id.ends_with(ext));
-    let in_other_package = id.contains("/node_modules/")
-        && !id.contains("/node_modules/react-native-reanimated/")
-        && !id.contains("/node_modules/react-native-worklets/");
-    is_source
-        && !in_other_package
-        && (code.contains("worklet") || code.contains("react-native-reanimated") || code.contains("react-native-worklets"))
+    let is_script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| id.ends_with(ext)) && !id.ends_with(".d.ts");
+    is_script
+        && !NO_WORKLETS.iter().any(|package| id.contains(package))
+        && (code.contains("worklet")
+            || code.contains("react-native-reanimated")
+            || code.contains("react-native-worklets")
+            || worklet_sites::may_have_sites(code))
 }
 
 /// Runs the Reanimated worklets transform (`swc_react_native_worklets`, a Rust port of the official
@@ -580,7 +596,7 @@ pub(crate) fn worklet_directives(file: &str, id: &str, code: &str) -> Result<Opt
                 if is_ts {
                     strip_types(unresolved, top_level).process(&mut read);
                 }
-                Ok(super::worklet_sites::directive_edits(&read, &parsed, source.start_pos))
+                Ok(worklet_sites::directive_edits(&read, &parsed, source.start_pos))
             })
         })
     })?;

@@ -5,7 +5,7 @@ use crate::common;
 
 use std::path::Path;
 
-use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, manifest::write_manifest, start_app};
+use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, manifest::write_manifest, start_app, start_app_with, token_for};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
@@ -957,6 +957,425 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     let notes = read_notes(server.port(), data.path()).await;
     let values: Vec<(&str, i64)> = notes.iter().map(|row| (row["id"].as_str().unwrap(), row["n"].as_i64().unwrap())).collect();
     assert_eq!(values, [(test_id("n1").as_str(), 1_000_000_000_000_000), (test_id("n2").as_str(), 0)]);
+}
+
+// ---- users.ts ----
+
+/// Writes `<app>/users.ts`: the import of the builder, then `body`.
+fn write_users_ts(app: &Path, body: &str) {
+    let text = format!("import {{ and, extendUsers, text, userOrManager }} from '@ferrobase/client/schema'\n{body}");
+    std::fs::write(app.join("users.ts"), text).unwrap();
+}
+
+/// The packages of the ledger of the data directory, in the order of their rows.
+fn ledger_packages(data: &Path) -> Vec<String> {
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    let mut statement = conn.prepare("SELECT package FROM _migrations ORDER BY rowid").unwrap();
+    statement.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The tracer of the extra fields of `users`: `users.ts` declares a field, `generate --package app` writes the app's
+/// migration, the start runs it, and a client reads the field of another user.
+#[tokio::test]
+async fn an_extra_users_field_from_users_ts_to_a_client_read() {
+    let app = example_copy();
+    write_users_ts(
+        app.path(),
+        "export default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and() } } })\n",
+    );
+    let written = migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]);
+    written.assert_code(0);
+    assert_eq!(written.stdout, "migrations/0001_nickname.sql\n");
+    let file = std::fs::read_to_string(app.path().join("migrations/0001_nickname.sql")).unwrap();
+    let (up, down) = file.split_once("-- down").unwrap_or_else(|| panic!("no down section: {file}"));
+    assert!(up.contains(r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT;"#), "{file}");
+    assert!(down.contains(r#"ALTER TABLE "users" DROP COLUMN "nickname";"#), "{file}");
+
+    let data = ferrobase_testlog::private_tempdir();
+    let server = start_app(app.path(), data.path());
+    token_for(data.path(), "alice");
+    drop(server);
+    // Test setup: no client can write a field of `users` before the update rule of the extra fields (Task 2), so the value
+    // is written into the database while no server runs.
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
+    assert_eq!(conn.execute("UPDATE users SET nickname = 'Al' WHERE id = ?1", [test_id("alice")]).unwrap(), 1);
+    drop(conn);
+    let server = start_app(app.path(), data.path());
+    let (mut bob, _) = connect_as(server.port(), data.path(), "bob", None).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    let rows = loop {
+        let message = bob.next().await;
+        if message["t"] == "snapshot" {
+            break message["rows"].as_array().unwrap().clone();
+        }
+    };
+    let alice = rows.iter().find(|row| row["id"] == test_id("alice")).unwrap_or_else(|| panic!("no alice: {rows:?}"));
+    assert_eq!(alice["nickname"], "Al", "{alice}");
+    drop((bob, server));
+
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
+    status.assert_code(0);
+    let value = status.json();
+    let packages = value["packages"].as_array().unwrap();
+    let entry = packages.iter().find(|entry| entry["package"] == "app").unwrap_or_else(|| panic!("no app: {value}"));
+    let applied: Vec<&str> = entry["applied"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+    assert_eq!(applied, ["0001_nickname.sql"], "{value}");
+    assert_eq!(entry["pending"], json!([]), "{value}");
+
+    // The run order of a fresh data directory: core, then the app, then the packages.
+    let ledger = ledger_packages(data.path());
+    let app_row = ledger.iter().position(|package| package == "app").unwrap_or_else(|| panic!("{ledger:?}"));
+    assert!(ledger[..app_row].iter().all(|package| package == "ferrobase"), "{ledger:?}");
+    assert!(ledger[..app_row].iter().any(|package| package == "ferrobase"), "{ledger:?}");
+    assert!(ledger[app_row + 1..].iter().all(|package| package != "ferrobase" && package != "app"), "{ledger:?}");
+    assert!(ledger.len() > app_row + 1, "{ledger:?}");
+}
+
+/// `migrate check` and the start refuse a `users.ts` that the builder or the server merge refuses, and name the file
+/// and the field; a refused start writes no database.
+#[test]
+fn generate_and_serve_refuse_users_ts_problems() {
+    let cases = [
+        ("nickname", "export default extendUsers({ fields: { nickname: text() }, fieldRules: {} })\n"),
+        ("nickname", "export default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: undefined } } })\n"),
+        ("email", "export default extendUsers({ fields: { email: text() }, fieldRules: { email: { read: userOrManager } } })\n"),
+        (
+            "level",
+            "export default extendUsers({ fields: { level: text({ required: true }) }, fieldRules: { level: { read: () => and() } } })\n",
+        ),
+        (
+            "friend",
+            "import { relation } from '@ferrobase/client/schema'\nexport default extendUsers({ fields: { friend: relation('users') }, fieldRules: { friend: { read: () => and() } } })\n",
+        ),
+    ];
+    for (field, body) in cases {
+        let app = example_copy();
+        write_users_ts(app.path(), body);
+        let checked = migrate("check", app.path(), &[]);
+        checked.assert_code(1);
+        assert!(checked.stderr.contains("users.ts") && checked.stderr.contains(&format!("\"{field}\"")), "{field}: {}", checked.stderr);
+        if field == "email" {
+            let data = ferrobase_testlog::private_tempdir();
+            let refused = exit_output(&mut common::serve_command(app.path(), data.path()));
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("users.ts") && stderr.contains("\"email\""), "{stderr}");
+            assert!(!data.path().join("db/data.sqlite").exists(), "a refused start writes no database");
+        }
+    }
+}
+
+/// A client writes its own extra field through the sync path of a server (the auth guard is on) and another client sees
+/// the change; a write of a built-in field of `users` is refused.
+#[tokio::test]
+async fn a_client_writes_its_nickname_and_not_its_role() {
+    let app = example_copy();
+    write_users_ts(
+        app.path(),
+        "import { eq, user } from '@ferrobase/client/schema'\nexport default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and(), write: (row) => eq(row.id, user.id) } } })\n",
+    );
+    migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
+    let data = ferrobase_testlog::private_tempdir();
+    let server = start_app_with(app.path(), data.path(), &["--set", "auth.roles=admin,member,guest", "--set", "auth.managerRoles=admin"]);
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
+    let (mut bob, _) = connect_as(server.port(), data.path(), "bob", None).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    loop {
+        if bob.next().await["t"] == "snapshot" {
+            break;
+        }
+    }
+    let alice_id = test_id("alice");
+    let set = |set: Value| json!([{"op": "update", "collection": "users", "id": alice_id, "set": set}]);
+    let written = alice.write("w1", set(json!({"nickname": "Al"}))).await;
+    assert_eq!(written["ok"], true, "{written}");
+    let change = loop {
+        let message = bob.next().await;
+        if message["t"] == "change" && message["row"]["id"] == alice_id {
+            break message;
+        }
+    };
+    assert_eq!(change["row"]["nickname"], "Al", "{change}");
+    let refused = alice.write("w2", set(json!({"role": "admin"}))).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "rule_denied", "{refused}");
+}
+
+/// The marker of the manager roles is only for `users.ts`: a package schema with it is refused.
+#[test]
+fn a_package_schema_with_the_manager_marker_is_refused() {
+    let app = example_copy();
+    let path = app.path().join("packages/notes/schema.ts");
+    let schema = std::fs::read_to_string(&path).unwrap();
+    let delete = "delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')),";
+    assert!(schema.contains(delete), "{schema}");
+    let schema = schema.replacen("import { and,", "import { inList, and,", 1).replacen(
+        delete,
+        "delete: (note) => or(eq(note.owner, user.id), inList(user.role, ['$managerRoles'])),",
+        1,
+    );
+    std::fs::write(&path, schema).unwrap();
+    let checked = migrate("check", app.path(), &[]);
+    checked.assert_code(1);
+    assert!(checked.stderr.contains("only for users.ts"), "{}", checked.stderr);
+}
+
+/// A `users.ts` with the one extra field `nickname`, which each user reads.
+const NICKNAME: &str = "export default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and() } } })\n";
+
+/// Writes `users.ts` with `nickname` and the app's migration of it, `migrations/0001_nickname.sql`.
+fn app_with_nickname() -> tempfile::TempDir {
+    let app = example_copy();
+    write_users_ts(app.path(), NICKNAME);
+    migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
+    app
+}
+
+/// The names of the columns of `users` in the database of `data`.
+fn users_columns(data: &Path) -> Vec<String> {
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('users') ORDER BY name").unwrap();
+    statement.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The rows of the ledger of `data` as (package, name, checksum), in the order of their rows.
+fn ledger_rows(data: &Path) -> Vec<(String, String, String)> {
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    let mut statement = conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY rowid").unwrap();
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// The names of the entries of the JSON of `migrate status`, in order.
+fn listed_packages(status: &Value) -> Vec<String> {
+    status["packages"].as_array().unwrap().iter().map(|entry| entry["package"].as_str().unwrap().to_string()).collect()
+}
+
+/// `migrate check` compares the table `users` with `users.ts`, and names the command of the app's migration.
+#[test]
+fn check_names_the_app_command_for_a_new_users_field() {
+    let app = example_copy();
+    // Asked for by name, the app is named also when it has no `users.ts` and no file.
+    let empty = migrate("check", app.path(), &["--package", "app"]);
+    empty.assert_code(0);
+    assert_eq!(empty.stdout, "the migrations match the schema: app\n");
+    write_users_ts(app.path(), NICKNAME);
+    let checked = migrate("check", app.path(), &[]);
+    checked.assert_code(1);
+    assert!(checked.stderr.contains("the table users has no column nickname"), "{}", checked.stderr);
+    assert!(checked.stderr.contains("--package app"), "{}", checked.stderr);
+    let only_app = migrate("check", app.path(), &["--package", "app", "--json"]);
+    only_app.assert_code(1);
+    assert_eq!(only_app.json()["packages"][0]["package"], "app", "{}", only_app.stdout);
+    migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
+    migrate("check", app.path(), &[]).assert_code(0);
+    migrate("check", app.path(), &["--package", "app"]).assert_code(0);
+}
+
+/// A data directory made before `users.ts`: the start names the app's command, not a binary that does not match.
+#[test]
+fn serve_names_the_app_command_when_users_ts_has_a_field_with_no_file() {
+    let app = example_copy();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    write_users_ts(app.path(), NICKNAME);
+    let refused = exit_output(&mut common::serve_command(app.path(), data.path()));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--package app"), "{stderr}");
+    assert!(!stderr.contains("the core tables do not match"), "{stderr}");
+}
+
+/// A removed extra field needs `--allow-drop`; the file drops the column and its down adds it back. A type change is
+/// refused.
+#[test]
+fn a_removed_users_field_needs_allow_drop() {
+    let app = example_copy();
+    let both = "export default extendUsers({ fields: { nickname: text(), title: text() }, fieldRules: { nickname: { read: () => and() }, title: { read: () => and() } } })\n";
+    write_users_ts(app.path(), both);
+    migrate("generate", app.path(), &["--package", "app", "--name", "fields"]).assert_code(0);
+    write_users_ts(app.path(), "export default extendUsers({ fields: { title: text() }, fieldRules: { title: { read: () => and() } } })\n");
+    let refused = migrate("generate", app.path(), &["--package", "app", "--name", "drop"]);
+    refused.assert_code(3);
+    assert!(refused.stderr.contains("--allow-drop users.nickname"), "{}", refused.stderr);
+    assert!(!app.path().join("migrations/0002_drop.sql").exists(), "no file was written");
+    let written = migrate("generate", app.path(), &["--package", "app", "--name", "drop", "--allow-drop", "users.nickname"]);
+    written.assert_code(0);
+    assert_eq!(written.stdout, "migrations/0002_drop.sql\n");
+    let file = std::fs::read_to_string(app.path().join("migrations/0002_drop.sql")).unwrap();
+    let (up, down) = file.split_once("-- down").unwrap_or_else(|| panic!("no down section: {file}"));
+    assert!(up.contains(r#"ALTER TABLE "users" DROP COLUMN "nickname";"#), "{file}");
+    assert!(down.contains(r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT"#), "{file}");
+    migrate("check", app.path(), &[]).assert_code(0);
+
+    // Both files run on a real database; the down of the drop adds the column back with its old definition.
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let columns = users_columns(data.path());
+    assert!(columns.contains(&"title".to_string()) && !columns.contains(&"nickname".to_string()), "{columns:?}");
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "app", "--to", "0001_fields"]);
+    down.assert_code(0);
+    assert_eq!(down.stdout, "reversed app/0002_drop.sql\n");
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let nickname: String =
+        conn.query_row("SELECT type FROM pragma_table_info('users') WHERE name = 'nickname'", [], |row| row.get(0)).unwrap();
+    assert_eq!(nickname, "TEXT");
+    drop(conn);
+
+    write_users_ts(
+        app.path(),
+        "import { int } from '@ferrobase/client/schema'\nexport default extendUsers({ fields: { title: int() }, fieldRules: { title: { read: () => and() } } })\n",
+    );
+    let changed = migrate("generate", app.path(), &["--package", "app", "--name", "retype"]);
+    changed.assert_code(1);
+    assert!(changed.stderr.contains("drop the field and add a new one"), "{}", changed.stderr);
+}
+
+/// The drop of an extra column that `ALTER TABLE ADD COLUMN` cannot add back (here a hand-written file gave it an
+/// `ON CONFLICT` clause): the generated file has no down section and says why, and `migrate down` of it is refused and
+/// changes nothing. Every column that `generate --package app` writes can be added back, so only a
+/// hand-written column comes here.
+#[test]
+fn the_drop_of_a_column_that_cannot_be_added_back_has_no_down() {
+    let app = app_with_nickname();
+    std::fs::write(
+        app.path().join("migrations/0002_badge.sql"),
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"users\" ADD COLUMN \"badge\" TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'none';\n\
+         -- down\nALTER TABLE \"users\" DROP COLUMN \"badge\";\n",
+    )
+    .unwrap();
+    let written = migrate("generate", app.path(), &["--package", "app", "--name", "drop_badge", "--allow-drop", "users.badge", "--json"]);
+    written.assert_code(0);
+    let value = written.json();
+    assert_eq!((&value["path"], &value["down"]), (&json!("migrations/0003_drop_badge.sql"), &json!("omitted")), "{value}");
+    let reason = value["downOmittedReason"].as_str().unwrap_or_else(|| panic!("no reason: {value}"));
+    assert!(reason.contains("users.badge") && reason.contains("cannot be added back"), "{reason}");
+    assert_eq!(value["losesOnUp"], json!(["users.badge"]), "{value}");
+    let file = std::fs::read_to_string(app.path().join("migrations/0003_drop_badge.sql")).unwrap();
+    assert!(!file.lines().any(|line| line == "-- down"), "{file}");
+    assert!(file.contains("-- This migration has no down section: ") && file.contains("cannot be added back"), "{file}");
+    assert!(file.contains(r#"ALTER TABLE "users" DROP COLUMN "badge";"#), "{file}");
+    migrate("check", app.path(), &[]).assert_code(0);
+
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let columns = users_columns(data.path());
+    assert!(!columns.contains(&"badge".to_string()) && columns.contains(&"nickname".to_string()), "{columns:?}");
+    let ledger = ledger_rows(data.path());
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "app", "--to", "0002_badge"]);
+    down.assert_code(1);
+    let expected =
+        "package app: the migration 0003_drop_badge.sql has no \"-- down\" section, so it cannot be reversed; nothing was changed";
+    assert!(down.stderr.contains(expected), "{}", down.stderr);
+    assert_eq!(users_columns(data.path()), columns, "the refused down changed users");
+    assert_eq!(ledger_rows(data.path()), ledger, "the refused down changed the ledger");
+}
+
+/// `migrate down --package app` on a data directory that a server made drops the column and keeps the auth triggers on
+/// `users`; the next start applies the file again.
+#[test]
+fn down_of_an_app_field_keeps_the_auth_triggers() {
+    let app = app_with_nickname();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let triggers = |data: &Path| -> Vec<String> {
+        let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+        let mut statement =
+            conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users' ORDER BY name").unwrap();
+        let names: Vec<String> = statement.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        names.into_iter().filter(|name| ferrobase_auth::schema::PRIVATE_OBJECTS.contains(&name.as_str())).collect()
+    };
+    // The private triggers on `users` are those whose names start with `users_`; each of them is there.
+    let mut expected: Vec<String> =
+        ferrobase_auth::schema::PRIVATE_OBJECTS.iter().filter(|name| name.starts_with("users_")).map(ToString::to_string).collect();
+    expected.sort();
+    assert!(!expected.is_empty());
+    let before = triggers(data.path());
+    assert_eq!(before, expected, "the server made each auth trigger on users");
+    assert!(users_columns(data.path()).contains(&"nickname".to_string()));
+
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "app", "--to", "none"]);
+    down.assert_code(0);
+    assert_eq!(down.stdout, "reversed app/0001_nickname.sql\n");
+    assert_eq!(triggers(data.path()), expected, "the auth triggers on users are kept");
+    let columns = users_columns(data.path());
+    assert!(!columns.contains(&"nickname".to_string()) && columns.contains(&"role".to_string()), "{columns:?}");
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    let entry = status["packages"].as_array().unwrap().iter().find(|entry| entry["package"] == "app").cloned();
+    let entry = entry.unwrap_or_else(|| panic!("no app: {status}"));
+    assert_eq!(entry["pending"], json!(["0001_nickname.sql"]), "{status}");
+
+    drop(start_app(app.path(), data.path()));
+    assert!(users_columns(data.path()).contains(&"nickname".to_string()), "the next start applied the file again");
+}
+
+/// `migrate status` lists the app only when it has a file or a ledger row, as the second entry.
+#[test]
+fn status_lists_app_only_when_it_has_files_or_rows() {
+    let app = example_copy();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
+    status.assert_code(0);
+    let value = status.json();
+    assert_eq!(value["order"], json!(["ferrobase", "dav", "drive", "notes"]), "{value}");
+    assert_eq!(listed_packages(&value), ["ferrobase", "dav", "drive", "notes"]);
+
+    write_users_ts(app.path(), NICKNAME);
+    migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
+    let value = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(value["order"], json!(["ferrobase", "app", "dav", "drive", "notes"]), "{value}");
+    assert_eq!(listed_packages(&value), ["ferrobase", "app", "dav", "drive", "notes"]);
+}
+
+/// An app with no `users.ts` (and an empty `migrations/`) has the schema version of the unchanged example and no ledger
+/// row of the app.
+#[tokio::test]
+async fn an_app_with_no_users_ts_keeps_its_schema_version() {
+    let mut versions = Vec::new();
+    for empty_migrations in [false, true] {
+        let app = example_copy();
+        if empty_migrations {
+            std::fs::create_dir(app.path().join("migrations")).unwrap();
+        }
+        let data = ferrobase_testlog::private_tempdir();
+        let server = start_app(app.path(), data.path());
+        let (_client, ready) = connect_as(server.port(), data.path(), "alice", None).await;
+        versions.push(ready["schemaVersion"].as_str().unwrap_or_else(|| panic!("no schemaVersion: {ready}")).to_string());
+        drop(server);
+        assert!(!ledger_packages(data.path()).contains(&"app".to_string()), "no ledger row of the app");
+    }
+    assert_eq!(versions[0], versions[1]);
+}
+
+/// A data directory with app rows started with an app that has no app files (a restore into another app) is refused,
+/// with the columns of `users` and the ledger as they were.
+#[test]
+fn a_restore_with_app_rows_and_no_app_files_is_refused() {
+    let app = app_with_nickname();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let ledger = ledger_rows(data.path());
+    assert!(ledger.iter().any(|(package, name, _)| package == "app" && name == "0001_nickname.sql"), "{ledger:?}");
+    std::fs::remove_file(app.path().join("users.ts")).unwrap();
+    std::fs::remove_dir_all(app.path().join("migrations")).unwrap();
+    let refused = exit_output(&mut common::serve_command(app.path(), data.path()));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("package app") && stderr.contains("0001_nickname.sql") && stderr.contains("file is gone"), "{stderr}");
+    assert!(users_columns(data.path()).contains(&"nickname".to_string()));
+    assert_eq!(ledger_rows(data.path()), ledger, "the ledger is unchanged");
+}
+
+/// The ledger rows of the app do not make `down` of a package refuse with `package_required_by`: the app requires no
+/// package.
+#[test]
+fn down_of_a_package_with_app_rows_is_not_refused_as_required() {
+    let app = app_with_nickname();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_app(app.path(), data.path()));
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
+    down.assert_code(0);
+    assert!(down.stdout.contains("reversed notes/0001_init.sql"), "{}", down.stdout);
 }
 
 // ---- schema print ----

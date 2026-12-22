@@ -1,62 +1,35 @@
 import { c as _c } from "react/compiler-runtime";
-import { useEffect } from 'react';
-import { View } from 'react-native';
-import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
-export default function Second() {
-  const $ = _c(7);
-  const width = useSharedValue(40);
+// G42: One's <Tabs> reads the safe area insets of One's copy of react-native-safe-area-context
+// (e2e-native/maestro/safe-area.yaml). The tab titles are the names that the flow taps.
+import { Tabs } from 'one';
+export default function SafeAreaTabsLayout() {
+  const $ = _c(3);
   let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
+      headerShown: false
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
   let t1;
-  if ($[0] !== width) {
-    t0 = () => {
-      width.value = withTiming(200, {
-        duration: 600
-      });
-    };
-    t1 = [width];
-    $[0] = width;
-    $[1] = t0;
-    $[2] = t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <Tabs.Screen name="index" options={{
+      title: "First tab"
+    }} />;
+    $[1] = t1;
   } else {
-    t0 = $[1];
-    t1 = $[2];
+    t1 = $[1];
   }
-  useEffect(t0, t1);
-  const style = useAnimatedStyle(() => {
-    "worklet";
-
-    return {
-      width: width.value
-    };
-  });
   let t2;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center"
-    };
-    $[3] = t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Tabs screenOptions={t0}>{t1}<Tabs.Screen name="second" options={{
+        title: "Second tab"
+      }} /></Tabs>;
+    $[2] = t2;
   } else {
-    t2 = $[3];
+    t2 = $[2];
   }
-  let t3;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
-      height: 40,
-      backgroundColor: "teal"
-    };
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  let t4;
-  if ($[5] !== style) {
-    t4 = <View nativeID="MARKER_SECOND" style={t2}><Animated.View testID="second-box" style={[t3, style]} /></View>;
-    $[5] = style;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  return t4;
+  return t2;
 }

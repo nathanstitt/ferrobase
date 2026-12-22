@@ -8,6 +8,7 @@ import {
     enumOf,
     eq,
     exists,
+    extendUsers,
     ferrobaseSchema,
     ferrobaseTables,
     type FieldRef,
@@ -18,6 +19,7 @@ import {
     int,
     isNull,
     isSchema,
+    isUsersExtension,
     json,
     lt,
     lte,
@@ -33,6 +35,7 @@ import {
     session,
     text,
     user,
+    userOrManager,
 } from '../src/schema.ts'
 import { FerrobaseError } from '../src/protocol.ts'
 
@@ -1135,5 +1138,74 @@ describe('session values in rules (spec 1c, section 22a)', () => {
         expect(thrown instanceof FerrobaseError && thrown.code === 'unsupported_expression').toBe(true)
         expect(String(thrown)).toMatch(/session\.kind/)
         expect(compileFilter(handle, (row) => eq(row.kind, 'x'))).toEqual({ eq: [{ field: 'kind' }, { value: 'x' }] })
+    })
+})
+
+describe('extendUsers', () => {
+    const nickname = () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and() } } })
+
+    it('compiles only the extra fields of users, with no rule, index or search', () => {
+        const result = nickname()
+        expect(Object.keys(result.compiled.collections)).toEqual(['users'])
+        expect(result.compiled).toEqual({
+            formatVersion: 6,
+            collections: {
+                users: {
+                    fields: { nickname: { type: 'text', required: false, read: {} } },
+                    indexes: [],
+                    rules: { read: null, create: null, update: null, delete: null },
+                },
+            },
+        })
+        expect(Object.isFrozen(result)).toBe(true)
+    })
+
+    it('compiles a read rule of userOrManager as the built-in private fields have it', () => {
+        const result = extendUsers({ fields: { level: int({ default: 0 }) }, fieldRules: { level: { read: userOrManager } } })
+        expect(result.compiled.collections.users?.fields.level?.read).toEqual(PRIVATE)
+    })
+
+    it('is a users extension and not a schema', () => {
+        const result = nickname()
+        expect(isUsersExtension(result)).toBe(true)
+        expect(isUsersExtension(defineSchema({}))).toBe(false)
+        expect(isUsersExtension({ ...result })).toBe(false)
+        expect(isSchema(result)).toBe(false)
+    })
+
+    it('gives a handle of users with the built-in fields and the extra fields', () => {
+        const result = nickname()
+        expect(result.users.name).toBe('users')
+        const fields = result.users.compiled.fields
+        expect(new Set(Object.keys(fields))).toEqual(new Set([...Object.keys(ferrobaseSchema.users.compiled.fields), 'nickname']))
+        expect(fields.nickname).toEqual({ type: 'text', required: false, read: {} })
+        expect(result.users.compiled.rules).toEqual(ferrobaseSchema.users.compiled.rules)
+    })
+
+    it('refuses each extension that the server refuses, naming the field', () => {
+        const read = { read: () => and() }
+        const cases: [string, () => unknown][] = [
+            ['nickname', () => extendUsers({ fields: { nickname: text() }, fieldRules: {} })],
+            ['nickname', () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: undefined } } })],
+            ['email', () => extendUsers({ fields: { email: text() }, fieldRules: { email: read } })],
+            ['role', () => extendUsers({ fields: { role: text() }, fieldRules: { role: read } })],
+            ['id', () => extendUsers({ fields: { id: text() }, fieldRules: { id: read } })],
+            ['friend', () => extendUsers({ fields: { friend: relation('users') }, fieldRules: { friend: read } })],
+            ['code', () => extendUsers({ fields: { code: text({ unique: true }) }, fieldRules: { code: read } })],
+            ['level', () => extendUsers({ fields: { level: int({ required: true }) }, fieldRules: { level: read } })],
+            ['photo', () => extendUsers({ fields: { photo: file({ required: true }) }, fieldRules: { photo: read } })],
+            ['ghost', () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: read, ghost: read } as never })],
+            ['nickname', () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: read }, search: { fields: ['nickname'] } } as never)],
+        ]
+        for (const [field, make] of cases) {
+            expect(make, field).toThrow(new RegExp(`"${field}"`))
+        }
+        expect(() => extendUsers({ fields: {}, fieldRules: {} })).toThrow(/no field/)
+        // A search with no fields names no field.
+        for (const search of [{}, { fields: [] }, null]) {
+            const make = () => extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: read }, search } as never)
+            expect(make).toThrow(/users has no search index; remove the option search/)
+            expect(make).not.toThrow(/undefined/)
+        }
     })
 })

@@ -46,13 +46,14 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    app_users::check_app_section,
     compare::{Difference, compare},
     ddl::wanted_shape,
     file::{FileError, down_loss_entries, down_section, parse, parse_down},
     file_steps::FileStep,
     lex,
     read::{ShapeError, read_shape},
-    shape::ObjectKind,
+    shape::{ObjectKind, USERS_TABLE},
 };
 
 const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, down TEXT, down_step TEXT, data_step INTEGER NOT NULL CHECK (data_step IN (0, 1)), PRIMARY KEY (package, name)) STRICT";
@@ -331,6 +332,12 @@ impl fmt::Display for Violation {
     }
 }
 
+/// The path of a migration file below the app directory: `migrations/<file>` for the app, else
+/// `packages/<package>/migrations/<file>`.
+fn file_path(package: &PackageName, file: &str) -> String {
+    if package.is_app() { format!("migrations/{file}") } else { format!("packages/{package}/migrations/{file}") }
+}
+
 fn violations_text(violations: &[Violation], total: usize) -> String {
     let mut text = violations.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     if total > violations.len() {
@@ -487,7 +494,7 @@ pub enum RunError {
         source: rusqlite::Error,
     },
     /// A package's migration changed, dropped, or added an index or a trigger to a table of core.
-    #[error("the migration packages/{package}/migrations/{file} changes the core table {table}; a package cannot change core tables")]
+    #[error("the migration {} changes the core table {table}; a package cannot change core tables", file_path(.package, .file))]
     CoreTableChanged {
         /// The package.
         package: PackageName,
@@ -496,9 +503,30 @@ pub enum RunError {
         /// The core table.
         table: String,
     },
+    /// An app file holds a statement other than an add or a drop of an own column of `users`, has a data step, or changed
+    /// another object of the database.
+    #[error("the migration migrations/{file} of the app: {reason}; an app file may only add or drop its own columns of users")]
+    AppFileRefused {
+        /// The file name.
+        file: String,
+        /// Why it is refused.
+        reason: String,
+    },
+    /// A built-in file removed columns of `users` that no built-in file makes: the extra fields of the app.
+    #[error(
+        "the built-in migration {file} removes the app columns {} of users; this ferrobase binary cannot run on this data directory",
+        .columns.join(", ")
+    )]
+    AppColumnsLost {
+        /// The file name.
+        file: String,
+        /// The lost columns, in name order.
+        columns: Vec<String>,
+    },
     /// A package's migration changed, dropped, or added an index or a trigger to a table of another package.
     #[error(
-        "migration_foreign_table: the migration packages/{package}/migrations/{file} changes the table {table} of the package {owner}; a package changes only its own tables"
+        "migration_foreign_table: the migration {} changes the table {table} of the package {owner}; a package changes only its own tables",
+        file_path(.package, .file)
     )]
     ForeignTableChanged {
         /// The package of the file.
@@ -512,7 +540,8 @@ pub enum RunError {
     },
     /// A package's migration made, changed or dropped an object whose name is not the package's own.
     #[error(
-        "migration_object_name: the migration packages/{package}/migrations/{file} makes, changes or drops the object {object}; a package migration may use only names that start with {package}_ (a name that starts with `_` is private to core and to Rust packages)"
+        "migration_object_name: the migration {} makes, changes or drops the object {object}; a package migration may use only names that start with {package}_ (a name that starts with `_` is private to core and to Rust packages)",
+        file_path(.package, .file)
     )]
     ObjectNotOwned {
         /// The package of the file.
@@ -524,7 +553,8 @@ pub enum RunError {
     },
     /// The migration of a Rust package made, changed or dropped a private table that the package does not declare.
     #[error(
-        "migration_private_table: the migration packages/{package}/migrations/{file} makes the private table {table}, which the package does not declare; add it to private_tables"
+        "migration_private_table: the migration {} makes the private table {table}, which the package does not declare; add it to private_tables",
+        file_path(.package, .file)
     )]
     PrivateTableUndeclared {
         /// The package of the file.
@@ -536,7 +566,8 @@ pub enum RunError {
     },
     /// A package's migration made a TEMP table, view, trigger or index.
     #[error(
-        "migration_temp_object: the migration packages/{package}/migrations/{file} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection"
+        "migration_temp_object: the migration {} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection",
+        file_path(.package, .file)
     )]
     TempObject {
         /// The package of the file.
@@ -723,6 +754,8 @@ impl RunError {
             RunError::UnknownTarget { .. } => "unknown_target",
             RunError::Sql { .. } => "sql",
             RunError::CoreTableChanged { .. } => "core_table_changed",
+            RunError::AppFileRefused { .. } => "app_file_refused",
+            RunError::AppColumnsLost { .. } => "app_columns_lost",
             RunError::ForeignTableChanged { .. } => "foreign_table_changed",
             RunError::ObjectNotOwned { .. } => "object_not_owned",
             RunError::PrivateTableUndeclared { .. } => "private_table_undeclared",
@@ -953,11 +986,13 @@ fn stored_down(package: &PackageName, file: &MigrationFile) -> Result<Option<Str
     down_section(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
 }
 
-/// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
-/// caller's, because only the caller knows the dependencies of the packages.
+/// Core first, then the app (its files add the extra fields of `users`, which a package file may read), then the packages
+/// in the order that the caller gives: a stable partition, no sort. The order is the caller's, because only the caller
+/// knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_builtin());
-    core.into_iter().chain(others).collect()
+    let (core, rest): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_builtin());
+    let (app, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|migrations| migrations.package.is_app());
+    core.into_iter().chain(app).chain(others).collect()
 }
 
 fn now_ms() -> i64 {
@@ -1048,13 +1083,22 @@ impl Work {
     }
 }
 
-/// The names of the tables that core's files make, run alone in a scratch in-memory database. Empty
-/// when `packages` has no core.
-fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunError> {
+/// What the built-in files make, run alone in a scratch in-memory database.
+struct Core {
+    /// The names of the tables.
+    tables: BTreeSet<String>,
+    /// The lower-case columns of `users` that any built-in file makes (also one that a later file drops): each other
+    /// column of `users` is an extra field of the app.
+    users_columns: BTreeSet<String>,
+}
+
+/// The [`Core`] of the built-in files of `packages`; `None` when `packages` has no built-in set.
+fn builtin_core(packages: &[PackageMigrations]) -> Result<Option<Core>, RunError> {
     let Some(core) = packages.iter().find(|migrations| migrations.package.is_builtin()) else {
-        return Ok(BTreeSet::new());
+        return Ok(None);
     };
     let scratch = ferrobase_data::connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
+    let mut users_columns = BTreeSet::new();
     for file in &core.files {
         for statement in parsed(&core.package, file)?.up {
             scratch.execute_batch(&statement).map_err(|source| RunError::Sql {
@@ -1063,13 +1107,53 @@ fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunEr
                 source,
             })?;
         }
+        users_columns.extend(users_columns_of(&scratch)?);
     }
-    Ok(read_shape(&scratch).map_err(RunError::CoreShape)?.tables.into_keys().collect())
+    let tables = read_shape(&scratch).map_err(RunError::CoreShape)?.tables.into_keys().collect();
+    Ok(Some(Core { tables, users_columns }))
+}
+
+/// The lower-case column names of `users`; none when the table does not exist.
+fn users_columns_of(conn: &Connection) -> Result<BTreeSet<String>, RunError> {
+    conn.prepare("SELECT name FROM pragma_table_info(?1)")
+        .and_then(|mut statement| {
+            statement.query_map([USERS_TABLE], |row| row.get::<_, String>(0)).and_then(|rows| {
+                rows.map(|name| name.map(|name| name.to_ascii_lowercase())).collect::<rusqlite::Result<BTreeSet<String>>>()
+            })
+        })
+        .map_err(step("read the columns of users"))
+}
+
+/// Refuses an app file that the checks of [`crate::app_users`] refuse: a data step, or a statement that is no add or drop
+/// of an own column of `users`. It runs before the migration transaction opens. The built-in set is needed to know the
+/// built-in columns, so an app file with no built-in set is refused.
+fn refuse_app_work(work: &[Work], core: Option<&Core>) -> Result<(), RunError> {
+    for item in work.iter().filter(|item| item.package.is_app()) {
+        if item.data_step.is_some() {
+            return Err(app_data_step_refused(&item.name));
+        }
+        let Some(core) = core else {
+            return Err(RunError::AppFileRefused {
+                file: item.name.clone(),
+                reason: "the built-in migrations are needed to check it".to_string(),
+            });
+        };
+        check_app_section(&item.name, &item.statements, &core.users_columns)?;
+    }
+    Ok(())
+}
+
+/// The refusal of an app file with a data step: an app file only adds or drops columns of `users`. The down paths give it
+/// before their own data-step checks (`NeedsDataStep`, `Irreversible`), so that an app file never reaches them.
+fn app_data_step_refused(file: &str) -> RunError {
+    RunError::AppFileRefused { file: file.to_string(), reason: "it has a data step".to_string() }
 }
 
 /// One object of `sqlite_schema`: a table, an index, a trigger or a view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SchemaRow {
+    /// `table`, `index`, `trigger` or `view`.
+    kind: String,
     name: String,
     /// The table that the object is on (its own name for a table, a view and a virtual table).
     table: String,
@@ -1089,33 +1173,41 @@ fn snapshot(conn: &Connection) -> Result<Snapshot, RunError> {
     for (temp, sql) in
         [(false, "SELECT type, name, tbl_name, sql FROM sqlite_schema"), (true, "SELECT type, name, tbl_name, sql FROM sqlite_temp_schema")]
     {
-        let rows: Vec<(String, SchemaRow)> = conn
+        let rows: Vec<SchemaRow> = conn
             .prepare(sql)
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |r| Ok((r.get(0)?, SchemaRow { name: r.get(1)?, table: r.get(2)?, sql: r.get(3)?, temp })))?
+                    .query_map([], |r| Ok(SchemaRow { kind: r.get(0)?, name: r.get(1)?, table: r.get(2)?, sql: r.get(3)?, temp }))?
                     .collect()
             })
             .map_err(step("read the objects of the database"))?;
-        for (kind, row) in rows {
+        for row in rows {
             let schema = if temp { "temp " } else { "" };
-            all.insert((format!("{schema}{kind}"), row.name.to_ascii_lowercase()), row);
+            all.insert((format!("{schema}{}", row.kind), row.name.to_ascii_lowercase()), row);
         }
     }
     Ok(all)
 }
 
-/// The objects that differ between two snapshots, each with `true` when it is new.
-fn changed_rows<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Vec<(&'a SchemaRow, bool)> {
-    let mut changed: Vec<(&SchemaRow, bool)> = Vec::new();
+/// How an object differs between two snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Added,
+    Changed,
+    Removed,
+}
+
+/// The objects that differ between two snapshots: a new or a changed object as it is after, a removed one as it was.
+fn changed_rows<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Vec<(&'a SchemaRow, Change)> {
+    let mut changed: Vec<(&SchemaRow, Change)> = Vec::new();
     for (key, row) in after {
         match before.get(key) {
-            None => changed.push((row, true)),
-            Some(old) if old != row => changed.push((row, false)),
+            None => changed.push((row, Change::Added)),
+            Some(old) if old != row => changed.push((row, Change::Changed)),
             Some(_) => {}
         }
     }
-    changed.extend(before.iter().filter(|(key, _)| !after.contains_key(*key)).map(|(_, row)| (row, false)));
+    changed.extend(before.iter().filter(|(key, _)| !after.contains_key(*key)).map(|(_, row)| (row, Change::Removed)));
     changed
 }
 
@@ -1147,8 +1239,18 @@ fn first_violation(
     run: &BTreeSet<PackageName>,
     core: &BTreeSet<String>,
     private_tables: Option<&BTreeSet<String>>,
-    changed: &[(&SchemaRow, bool)],
+    changed: &[(&SchemaRow, Change)],
 ) -> Option<RunError> {
+    // An app file adds and drops the extra fields of `users.ts`: it changes the table row of `users` and nothing else.
+    if package.is_app() {
+        let other = changed.iter().find(|(row, change)| {
+            !(*change == Change::Changed && !row.temp && row.kind == "table" && plain_name(&row.name) == USERS_TABLE)
+        });
+        return other.map(|(row, _)| RunError::AppFileRefused {
+            file: file.to_string(),
+            reason: format!("it changes the {} {}, not only the table users", row.kind, row.name),
+        });
+    }
     let foreign = |table: &str, owner: PackageName| RunError::ForeignTableChanged {
         package: package.clone(),
         file: file.to_string(),
@@ -1158,8 +1260,9 @@ fn first_violation(
     let not_owned =
         |object: &str| RunError::ObjectNotOwned { package: package.clone(), file: file.to_string(), object: object.to_string() };
     let own_prefix = format!("{package}_");
-    for (row, added) in changed {
-        if row.temp && *added {
+    for (row, change) in changed {
+        let added = *change == Change::Added;
+        if row.temp && added {
             return Some(RunError::TempObject { package: package.clone(), file: file.to_string(), object: row.name.clone() });
         }
         let name = plain_name(&row.name);
@@ -1199,7 +1302,7 @@ fn first_violation(
                 table: (*object).clone(),
             });
         }
-        if *added && !stem.starts_with(&own_prefix) {
+        if added && !stem.starts_with(&own_prefix) {
             return Some(not_owned(&name));
         }
     }
@@ -1298,19 +1401,20 @@ impl WriteGuard {
 
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
 /// transaction with the foreign-key procedure. A package file (not core's) is held to these rules: it changes no
-/// table of core (`core_tables`) or of another package of `run`, makes, changes or drops no `_` table, makes only
-/// objects with names of its own package, and writes no rows of another package.
+/// table of core (`builtin_core`) or of another package of `run`, makes, changes or drops no `_` table, makes only
+/// objects with names of its own package, and writes no rows of another package. An app file changes only the table
+/// `users`, and a built-in file that runs up keeps each app column of `users`.
 fn run_files(
     conn: &Connection,
     work: &[Work],
-    core_tables: &BTreeSet<String>,
+    core: Option<&Core>,
     run: &BTreeSet<PackageName>,
     steps: &mut dyn DataStep,
 ) -> Result<(), RunError> {
     let files: Vec<Applied> = work.iter().map(Work::applied).collect();
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
-        run_items(conn, work, core_tables, run, steps)?;
+        run_items(conn, work, core, run, steps)?;
         // A file that runs down (`down`): the raise is inside the migration transaction, not after its commit.
         raise_after_downs(conn, work.iter().any(|item| !item.up))?;
         replace_id_after_steps(conn, work.iter().any(|item| item.data_step.is_some()))
@@ -1322,12 +1426,13 @@ fn run_files(
 fn run_items(
     conn: &Connection,
     work: &[Work],
-    core_tables: &BTreeSet<String>,
+    core_set: Option<&Core>,
     run: &BTreeSet<PackageName>,
     steps: &mut dyn DataStep,
 ) -> Result<(), RunError> {
     let applied_at = now_ms();
-    let core: BTreeSet<String> = core_tables.iter().map(|table| table.to_ascii_lowercase()).collect();
+    let core: BTreeSet<String> = core_set.iter().flat_map(|core| &core.tables).map(|table| table.to_ascii_lowercase()).collect();
+    let builtin_columns = core_set.map(|core| &core.users_columns);
     // The objects of the database before the next package file. Core's files come first and are not checked, so
     // it is read before the first package file; the objects after a file are the objects before the next one.
     let mut before: Option<Snapshot> = None;
@@ -1341,12 +1446,27 @@ fn run_items(
             let guard = held.then(|| WriteGuard::install(&item.package, run, true));
             item.run_step(conn, steps, Direction::Down, guard.as_ref())?;
         }
+        // The extra fields of the app before a built-in file that runs up: the columns of `users` that no built-in file
+        // makes. A built-in file that drops or rebuilds `users` must keep them.
+        let app_columns: BTreeSet<String> = match builtin_columns {
+            Some(builtin) if item.up && item.package.is_builtin() => {
+                users_columns_of(conn)?.into_iter().filter(|column| !builtin.contains(column)).collect()
+            }
+            _ => BTreeSet::new(),
+        };
         let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
         for statement in &item.statements {
             // Each statement of a package file has the guard: it refuses a pragma, and a statement that writes rows
             // refuses the rows of a table that the package does not own.
             let _guard = held.then(|| WriteGuard::install(&item.package, run, writes_rows(statement)));
             conn.execute_batch(statement).map_err(failed)?;
+        }
+        if !app_columns.is_empty() {
+            let now = users_columns_of(conn)?;
+            let columns: Vec<String> = app_columns.difference(&now).cloned().collect();
+            if !columns.is_empty() {
+                return Err(RunError::AppColumnsLost { file: item.name.clone(), columns });
+            }
         }
         // The references of files follow a rename or a drop of their field in this same transaction. Each step is
         // checked against the tables that the SQL of the section left first: a step that does not fit fails it all.
@@ -1494,6 +1614,10 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         }
     }
     span.record("pending", work.len());
+    // The built-in files run alone in a scratch database: their tables hold the package files, and their columns of
+    // `users` hold the app files and the built-in files that run after an app file.
+    let core = if work.is_empty() { None } else { builtin_core(packages)? };
+    refuse_app_work(&work, core.as_ref())?;
     let mut skipped = SkipDataSteps;
     let steps: &mut dyn DataStep = match steps {
         Some(steps) => steps,
@@ -1505,11 +1629,11 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
         }
     };
     if !work.is_empty() {
-        let core_tables = if work.iter().any(|item| !item.package.is_builtin()) { core_tables(packages)? } else { BTreeSet::new() };
-        // Every package that the caller gives, also one with nothing pending: its tables are in the database.
+        // Every package that the caller gives, also one with nothing pending: its tables are in the database. The app owns
+        // no table, so it is never an owner (`app_passwords` would be its table by name).
         let run: BTreeSet<PackageName> =
-            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_builtin()).collect();
-        run_files(conn, &work, &core_tables, &run, steps)?;
+            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_builtin() && !name.is_app()).collect();
+        run_files(conn, &work, core.as_ref(), &run, steps)?;
     }
     for item in &work {
         tracing::debug!(package = %item.package, name = %item.name, "migration applied");
@@ -1598,6 +1722,9 @@ fn down_inner(
         let statements =
             parsed.down.ok_or_else(|| RunError::NoDown { package: package.package.clone(), file: checked.file.name.clone() })?;
         let data_step = checked.file.data.as_ref().map(|_| checked.file.data_name());
+        if package.package.is_app() && data_step.is_some() {
+            return Err(app_data_step_refused(&checked.file.name));
+        }
         if let Some(file) = &data_step {
             let stem = checked.file.stem();
             match &steps {
@@ -1621,20 +1748,26 @@ fn down_inner(
             stored_step: None,
         });
     }
+    let core = match core {
+        Some(core) if !work.is_empty() => builtin_core(std::slice::from_ref(core))?,
+        _ => None,
+    };
+    refuse_app_work(&work, core.as_ref())?;
     let mut skipped = SkipDataSteps;
     let steps: &mut dyn DataStep = match steps {
         Some(steps) => steps,
         None => &mut skipped,
     };
     if !work.is_empty() {
-        // The packages that can own a table are those with an applied migration, and the package itself.
-        let run: BTreeSet<PackageName> =
-            ledger.keys().filter_map(|name| PackageName::parse(name).ok()).chain(std::iter::once(package.package.clone())).collect();
-        let core_tables = match core {
-            Some(core) => core_tables(std::slice::from_ref(core))?,
-            None => BTreeSet::new(),
-        };
-        run_files(conn, &work, &core_tables, &run, steps)?;
+        // The packages that can own a table are those with an applied migration, and the package itself. The app owns no
+        // table (`PackageName::parse` refuses `app`, a reserved name).
+        let run: BTreeSet<PackageName> = ledger
+            .keys()
+            .filter_map(|name| PackageName::parse(name).ok())
+            .chain(std::iter::once(package.package.clone()))
+            .filter(|name| !name.is_app())
+            .collect();
+        run_files(conn, &work, core.as_ref(), &run, steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.iter().map(Work::applied).collect())
@@ -1709,14 +1842,10 @@ pub fn run_operation(
             return Err(RunError::PlanStale);
         }
         // Every refusal comes from `plan_operation`, before the first statement runs.
-        let planned = plan_operation(work, &current)?;
+        let core = builtin_core(std::slice::from_ref(core))?;
+        let planned = plan_operation(work, &current, core.as_ref())?;
         files = planned.downs.iter().chain(&planned.ups).map(Work::applied).collect();
-        let core_tables = if planned.downs.iter().chain(&planned.ups).any(|item| !item.package.is_builtin()) {
-            core_tables(std::slice::from_ref(core))?
-        } else {
-            BTreeSet::new()
-        };
-        run_items(conn, &planned.downs, &core_tables, &planned.run, steps)?;
+        run_items(conn, &planned.downs, core.as_ref(), &planned.run, steps)?;
         raise_after_downs(conn, !planned.downs.is_empty())?;
         for package in &work.uninstall {
             let names = leftover_objects(conn, package)?;
@@ -1725,7 +1854,7 @@ pub fn run_operation(
             }
         }
         also_before_ups(conn).map_err(RunError::Also)?;
-        run_items(conn, &planned.ups, &core_tables, &planned.run, steps)?;
+        run_items(conn, &planned.ups, core.as_ref(), &planned.run, steps)?;
         replace_id_after_steps(conn, planned.downs.iter().chain(&planned.ups).any(|item| item.data_step.is_some()))?;
         also_after_ups(conn).map_err(RunError::Also)?;
         Ok(OperationRun { downs: planned.downs.iter().map(Work::applied).collect(), ups: planned.ups.iter().map(Work::applied).collect() })
@@ -1751,8 +1880,9 @@ fn find_entry<'a>(current: &'a [LedgerEntry], package: &PackageName, target: &st
     current.iter().find(|row| row.package == package.as_str() && (row.name == target || row.name.strip_suffix(".sql") == Some(target)))
 }
 
-/// Reads the downs from the ledger rows and the ups against the ledger that is left after the downs. Writes nothing.
-fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<Planned, RunError> {
+/// Reads the downs from the ledger rows and the ups against the ledger that is left after the downs, and checks each app
+/// file against `core` (see [`refuse_app_work`]). Writes nothing.
+fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry], core: Option<&Core>) -> Result<Planned, RunError> {
     let mut resolved: Vec<(&Down, Vec<&LedgerEntry>)> = Vec::new();
     for down in &work.downs {
         let mut rows = Vec::new();
@@ -1790,6 +1920,9 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<P
             let section = row.down.as_deref().ok_or_else(|| RunError::NoDown { package: package.clone(), file: row.name.clone() })?;
             let (statements, file_steps) =
                 parse_down(section).map_err(|source| RunError::Parse { package: package.clone(), file: row.name.clone(), source })?;
+            if package.is_app() && row.data_step {
+                return Err(app_data_step_refused(&row.name));
+            }
             let runs_step = row.data_step && !down.sql_only;
             if runs_step && row.down_step.is_none() {
                 return Err(RunError::Irreversible { package, name: row.name.clone() });
@@ -1840,8 +1973,10 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<P
         .filter_map(|row| PackageName::parse(&row.package).ok())
         .chain(work.ups.iter().map(|migrations| migrations.package.clone()))
         .chain(work.downs.iter().map(|down| down.package.clone()))
-        .filter(|package| !package.is_builtin())
+        .filter(|package| !package.is_builtin() && !package.is_app())
         .collect();
+    refuse_app_work(&downs, core)?;
+    refuse_app_work(&ups, core)?;
     Ok(Planned { downs, ups, run })
 }
 
@@ -2139,12 +2274,17 @@ pub struct ShapeMismatch {
 }
 
 impl ShapeMismatch {
-    /// The packages that have a difference, core first, then by name. A table of no installed
-    /// package adds none.
+    /// The packages that have a difference: the built-in package first, then the app, then the packages by name. A
+    /// table of no installed package adds none.
     #[must_use]
     pub fn packages(&self) -> Vec<&PackageName> {
-        let set: BTreeSet<(bool, &PackageName)> =
-            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_builtin(), package)).collect();
+        let rank = |package: &PackageName| match (package.is_builtin(), package.is_app()) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        let set: BTreeSet<(u8, &PackageName)> =
+            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (rank(package), package)).collect();
         set.into_iter().map(|(_, package)| package).collect()
     }
 }
@@ -2202,8 +2342,25 @@ fn table_of(difference: &Difference) -> &str {
     }
 }
 
+/// The package of a difference (see [`Mismatch::package`]): the app for a column of `users` that is no built-in field
+/// (an extra field of `users.ts`, or a column that the schema does not declare: every built-in column is declared),
+/// else the package of its table.
+fn package_of(schema: &Schema, difference: &Difference) -> Option<PackageName> {
+    let app_column = match difference {
+        Difference::ColumnMissing { table, column } | Difference::ColumnChanged { table, column, .. } => {
+            table == USERS_TABLE && schema.app_user_fields().contains(column)
+        }
+        Difference::ColumnExtra { table, .. } => table == USERS_TABLE,
+        _ => false,
+    };
+    if app_column {
+        return Some(PackageName::app());
+    }
+    package_of_table(schema, table_of(difference))
+}
+
 /// The package of a table name (see [`Mismatch::package`]).
-fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
+fn package_of_table(schema: &Schema, table: &str) -> Option<PackageName> {
     if let Some(name) = schema.collections.keys().find(|name| name.table() == table) {
         return Some(name.package().cloned().unwrap_or_else(PackageName::builtin));
     }
@@ -2248,8 +2405,7 @@ pub fn check_shape(
     if differences.is_empty() {
         return Ok(());
     }
-    let differences =
-        differences.into_iter().map(|difference| Mismatch { package: package_of(schema, table_of(&difference)), difference }).collect();
+    let differences = differences.into_iter().map(|difference| Mismatch { package: package_of(schema, &difference), difference }).collect();
     Err(ShapeCheckError::Mismatch(ShapeMismatch { differences }))
 }
 
@@ -2272,6 +2428,66 @@ mod tests {
         assert_eq!(foreign_keys(&conn).unwrap(), 1);
         let rows: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "rolled back");
+    }
+
+    fn schema_row(kind: &str, name: &str, table: &str, temp: bool) -> SchemaRow {
+        SchemaRow { kind: kind.to_string(), name: name.to_string(), table: table.to_string(), sql: Some(String::new()), temp }
+    }
+
+    /// The second layer of ruling 7: after its statements, an app file may only have changed the table row of `users`.
+    /// The statement check stops every such SQL first, so this calls `first_violation` with made-up changes.
+    #[test]
+    fn an_app_file_may_only_change_the_table_row_of_users() {
+        let app = PackageName::app();
+        let check = |row: &SchemaRow, change: Change| {
+            first_violation((&app, "0001_x.sql"), &BTreeSet::new(), &BTreeSet::from(["users".to_string()]), None, &[(row, change)])
+        };
+        let refused = [
+            (schema_row("index", "ix_users:nickname", "users", false), Change::Added),
+            (schema_row("table", "users", "users", false), Change::Removed),
+            (schema_row("table", "users", "users", false), Change::Added),
+            (schema_row("table", "users", "users", true), Change::Changed),
+            (schema_row("view", "users", "users", false), Change::Changed),
+            (schema_row("trigger", "users", "users", false), Change::Changed),
+            (schema_row("table", "u2", "u2", false), Change::Added),
+        ];
+        for (row, change) in &refused {
+            let error = check(row, *change);
+            assert!(matches!(error, Some(RunError::AppFileRefused { .. })), "{row:?} {change:?}: {error:?}");
+        }
+        let users = schema_row("table", "Users", "Users", false);
+        assert!(check(&users, Change::Changed).is_none());
+    }
+
+    /// Ruling 16: the built-in package first, then the app, then the packages by name (`ab` sorts before `app`).
+    #[test]
+    fn the_packages_of_a_mismatch_are_builtin_then_app_then_the_packages() {
+        let mismatch =
+            |package: PackageName| Mismatch { package: Some(package), difference: Difference::TableMissing { table: "t".into() } };
+        let parse = |name: &str| PackageName::parse(name).unwrap();
+        let shape = ShapeMismatch {
+            differences: vec![
+                mismatch(parse("crm")),
+                mismatch(PackageName::app()),
+                mismatch(parse("ab")),
+                mismatch(PackageName::builtin()),
+            ],
+        };
+        let names: Vec<&str> = shape.packages().into_iter().map(PackageName::as_str).collect();
+        assert_eq!(names, ["ferrobase", "app", "ab", "crm"]);
+    }
+
+    /// A message names the file of the app by its path below the app directory, `migrations/<file>`.
+    #[test]
+    fn a_message_names_the_app_file_by_its_path() {
+        let error = |package: PackageName| RunError::CoreTableChanged { package, file: "0001_x.sql".into(), table: "users".into() };
+        assert!(
+            error(PackageName::app()).to_string().contains("the migration migrations/0001_x.sql changes"),
+            "{}",
+            error(PackageName::app())
+        );
+        let notes = error(PackageName::parse("notes").unwrap());
+        assert!(notes.to_string().contains("the migration packages/notes/migrations/0001_x.sql changes"), "{notes}");
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //!
 //! [`up`] and [`down`] run the migration files of the packages and keep the `_migrations` ledger;
 //! [`check_shape`] compares the tables of a database with a schema at start-up.
+mod app_users;
 mod compare;
 mod ddl;
 mod decisions;
@@ -31,7 +32,7 @@ pub use ddl::{
 pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
 pub use file::{FORMAT, FileError, ParsedMigration, down_section, parse, parse_down, render};
 pub use file_steps::{FileField, FileStep};
-pub use generate::{Down, GenerateError, Migration, generate, generate_part};
+pub use generate::{Down, GenerateError, Migration, generate, generate_app_users, generate_part};
 pub use read::{ShapeError, read_shape};
 // `Down` of `run` is exported as `LedgerDown`: `Down` is already the section of a generated migration.
 pub use run::Down as LedgerDown;
