@@ -167,7 +167,12 @@ impl Fx {
 
     /// The number of state rows of `user` in `support` (static SQL with bound values).
     fn state_count(&self, user: &str) -> i64 {
-        let values = [user.to_string(), self.support.clone()];
+        self.state_count_in(user, &self.support)
+    }
+
+    /// The number of state rows of `user` in `mailbox` (static SQL with bound values).
+    fn state_count_in(&self, user: &str, mailbox: &str) -> i64 {
+        let values = [user.to_string(), mailbox.to_string()];
         let count = self.h.database().with_writer(move |conn| {
             conn.query_row("SELECT count(*) FROM mailproto_states WHERE user = ?1 AND mailbox = ?2", values, |row| row.get::<_, i64>(0))
         });
@@ -208,17 +213,23 @@ impl Fx {
 
     /// `count` inbound messages of `support` with no state row, one thread. The rows are fixtures, written in one batch.
     async fn fill(&self, count: usize) {
+        self.fill_in(&self.support, "fill", count).await;
+    }
+
+    /// `count` inbound messages of `mailbox` with no state row, in one thread; the ids start with `name` (at most 8
+    /// bytes). The rows are fixtures, written in one batch.
+    async fn fill_in(&self, mailbox: &str, name: &str, count: usize) {
         let files = self.h.cx().files().expect("the files service");
         let raw = b"Subject: x\r\n\r\nbody\r\n";
         let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(raw)), LIMIT).await.expect("the blob");
-        let thread = test_id("t-fill");
+        let thread = test_id(&format!("t-{name}"));
         let mut ops =
-            vec![DataOp::Insert { collection: THREADS.to_string(), row: row(&[("id", text(&thread)), ("mailbox", text(&self.support))]) }];
+            vec![DataOp::Insert { collection: THREADS.to_string(), row: row(&[("id", text(&thread)), ("mailbox", text(mailbox))]) }];
         for number in 0..count {
             let copy = if number == 0 { blob.clone() } else { files.duplicate(&blob).expect("a copy of the blob") };
             let fields = [
-                ("id", text(&test_id(&format!("fill{number}")))),
-                ("mailbox", text(&self.support)),
+                ("id", text(&test_id(&format!("{name}{number}")))),
+                ("mailbox", text(mailbox)),
                 ("thread", text(&thread)),
                 ("raw", text(&copy.id)),
                 ("direction", text("in")),
@@ -470,6 +481,38 @@ async fn a_follow_batch_backfills() {
     let counts = started.wait_cursor(FollowTask::Backfill, seq).await;
     assert_eq!(fx.state_count(&fx.dan), 0, "dan's rows are gone");
     assert!(counts.backfill.full_passes > before.backfill.full_passes, "a deleted row gives a full pass: {counts:?}");
+    assert_eq!(fx.state_count(&fx.bob), 3, "bob keeps his rows");
+    started.stop().await;
+}
+
+/// F4b (fix round 1; spec 15.5; security T8a): a manager moves dan's `group_members` row from `team` to `crew` through
+/// `as_user`. A follow batch gives the new row only, so the update gives a full pass: dan loses his `support` rows (of
+/// `team`) and gets the rows of `sales` (of `crew`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_member_row_loses_the_old_rows() {
+    let fx = fixture().await;
+    fx.fill(3).await;
+    let (crew, sales) = (test_id("crew"), test_id("box-sales"));
+    let collection = CollectionName::parse("user_groups").expect("a core collection");
+    fx.core_write(Op::Insert { collection, row: row(&[("id", text(&crew)), ("name", text("crew"))]) });
+    fx.insert(MAILBOXES, &[("id", text(&sales)), ("kind", text("shared")), ("name", text("sales"))]);
+    fx.insert(
+        MEMBERS,
+        &[("id", text(&test_id("crew-sales"))), ("mailbox", text(&sales)), ("group_id", text(&crew)), ("role", text("member"))],
+    );
+    fx.fill_in(&sales, "sale", 2).await;
+    let started = fx.start().await;
+
+    let manager = fx.h.as_user(&fx.ann);
+    let member = [("id", text(&fx.team_dan)), ("group_id", text(&fx.team)), ("user", text(&fx.dan))];
+    manager.insert("group_members", row(&member)).expect("the manager adds dan to team");
+    started.wait_cursor(FollowTask::Backfill, fx.seq_of(Table::GroupMembers, &fx.team_dan)).await;
+    assert_eq!((fx.state_count(&fx.dan), fx.state_count_in(&fx.dan, &sales)), (3, 0), "the twin: dan has the rows of team only");
+
+    manager.update("group_members", &fx.team_dan, row(&[("group_id", text(&crew))]), None).expect("the manager moves dan to crew");
+    started.wait_cursor(FollowTask::Backfill, fx.seq_of(Table::GroupMembers, &fx.team_dan)).await;
+    assert_eq!(fx.state_count(&fx.dan), 0, "dan has no row of support after the move");
+    assert_eq!(fx.state_count_in(&fx.dan, &sales), 2, "dan has the rows of sales");
     assert_eq!(fx.state_count(&fx.bob), 3, "bob keeps his rows");
     started.stop().await;
 }

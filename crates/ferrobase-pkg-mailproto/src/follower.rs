@@ -372,8 +372,10 @@ fn backfill_batch(inst: &MailInstance, batch: &ChangeBatch, after: u64, stopped:
     let mut mailboxes = BTreeSet::new();
     let mut groups = BTreeSet::new();
     for change in changes_in(batch, after, &[MEMBERS, GROUP_MEMBERS]) {
-        let Some(row) = &change.row else {
-            // Ruling 45: a delete gives no old row, so the mailbox that the user left is not known.
+        // Ruling 45: a delete gives no old row, so the mailbox that the user left is not known. An update (a version
+        // above 1) gives no old row either: it can move the row to another user, group or mailbox, and the old user must
+        // lose the rows of the old mailbox (security T8a). The batch does not tell which fields changed.
+        let Some(row) = change.row.as_ref().filter(|row| !is_update(row)) else {
             return full_pass_blocking(inst, FollowTask::Backfill, stopped);
         };
         let (set, field) = if change.collection.to_string() == MEMBERS { (&mut mailboxes, "mailbox") } else { (&mut groups, "group_id") };
@@ -399,6 +401,12 @@ fn backfill_batch(inst: &MailInstance, batch: &ChangeBatch, after: u64, stopped:
     }
     cursor_set(inst.cx.db(), FollowTask::Backfill.cursor_name(), batch.through)?;
     Ok(Step::Done { cursor: batch.through, full: false })
+}
+
+/// Whether the row of a follow change was updated after its insert: an insert writes `_version` 1, and each update adds
+/// 1. A row with no version counts as updated, so it gets the full pass.
+fn is_update(row: &ferrobase_data::Row) -> bool {
+    !matches!(row.get("_version"), Some(ferrobase_data::Value::Int(1)))
 }
 
 /// The ids of the mailboxes with a member row of the group `group`.
