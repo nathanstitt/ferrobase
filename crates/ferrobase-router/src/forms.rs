@@ -22,6 +22,10 @@ use crate::{
 /// The `PATH` of each child (ruling 38).
 pub const CHILD_PATH: &str = "/usr/bin:/bin";
 
+/// The `TZ` of each child (R-9-UTC): server JS runs on UTC. A `ferrobase` that already has `TZ=UTC` skips its re-exec
+/// to UTC.
+pub const CHILD_TZ: &str = "UTC";
+
 /// A text that `Debug` does not show: a Sentry DSN or a value of the env of a child.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -295,6 +299,7 @@ pub fn child_spec(form: &SpawnForm, layout: &Layout, ids: &UidMap) -> Result<Chi
         }
     };
     env.push(("PATH".into(), CHILD_PATH.into()));
+    env.push(("TZ".into(), CHILD_TZ.into()));
     Ok(ChildSpec { program: layout.ferrobase_bin.clone(), args, env, uid, cwd })
 }
 

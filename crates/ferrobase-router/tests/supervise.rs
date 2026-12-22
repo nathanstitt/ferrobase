@@ -310,7 +310,7 @@ async fn u2_the_child_env_and_the_tmp_after_the_exit() {
     let [form] = forms.as_slice() else { panic!("one form: {forms:?}") };
     let layout = Layout { root: world.root.clone(), ferrobase_bin: world.bin.clone(), has_cgroup: false };
     let spec = child_spec(form, &layout, &direct_ids()).unwrap();
-    let want: BTreeSet<String> = ["HOME", "TMPDIR", "PATH", "FERROBASE_LOG_SENTRY_DSN"].into_iter().map(str::to_string).collect();
+    let want: BTreeSet<String> = ["HOME", "TMPDIR", "PATH", "TZ", "FERROBASE_LOG_SENTRY_DSN"].into_iter().map(str::to_string).collect();
     assert_eq!(env_names(&spec), want);
     let (run, pid_file, dirs) = world.shard_paths(&handle);
     assert_eq!(env_value(&spec, "HOME"), dirs.join("home").to_string_lossy());
@@ -327,19 +327,19 @@ async fn u2_the_child_env_and_the_tmp_after_the_exit() {
     assert!(!run.exists() && !pid_file.exists());
 }
 
-/// U2 (the twin of the DSN): with no DSN in `router.toml`, the child gets `HOME`, `TMPDIR` and `PATH` only.
+/// U2 (the twin of the DSN): with no DSN in `router.toml`, the child gets `HOME`, `TMPDIR`, `PATH` and `TZ` only.
 #[tokio::test]
-async fn u2_with_no_dsn_the_env_is_three_names() {
+async fn u2_with_no_dsn_the_env_is_four_names() {
     let world = World::start(Setup::new(Mode::Direct, Some(&living()))).await;
     let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
     let layout = Layout { root: world.root.clone(), ferrobase_bin: world.bin.clone(), has_cgroup: false };
     let spec = child_spec(&world.shards.sent_forms()[0], &layout, &direct_ids()).unwrap();
-    let want: BTreeSet<String> = ["HOME", "TMPDIR", "PATH"].into_iter().map(str::to_string).collect();
+    let want: BTreeSet<String> = ["HOME", "TMPDIR", "PATH", "TZ"].into_iter().map(str::to_string).collect();
     assert_eq!(env_names(&spec), want);
     kill(handle.pid);
 }
 
-/// U2b: the real child has only the three names in `/proc/<pid>/environ`; its stdin is `/dev/null`, its stdout and
+/// U2b: the real child has only the four names in `/proc/<pid>/environ` (`TZ` is `UTC`); its stdin is `/dev/null`, its stdout and
 /// stderr are pipes, and no descriptor of it is the lock of the root that the router holds.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -348,12 +348,14 @@ async fn u2b_the_real_child_env_and_descriptors() {
     let lock = RootLock::take(&Root::check(&world.root, PrivMode::Direct).unwrap()).unwrap();
     let handle = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap();
     let environ = std::fs::read(format!("/proc/{}/environ", handle.pid)).unwrap();
-    let names: BTreeSet<String> = environ
+    let entries: Vec<String> = environ
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
-        .map(|entry| String::from_utf8_lossy(entry).split('=').next().unwrap().to_string())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
         .collect();
-    assert_eq!(names, ["HOME", "PATH", "TMPDIR"].into_iter().map(str::to_string).collect::<BTreeSet<_>>());
+    let names: BTreeSet<String> = entries.iter().map(|entry| entry.split('=').next().unwrap().to_string()).collect();
+    assert_eq!(names, ["HOME", "PATH", "TMPDIR", "TZ"].into_iter().map(str::to_string).collect::<BTreeSet<_>>());
+    assert!(entries.iter().any(|entry| entry == "TZ=UTC"), "{entries:?}");
     let link = |fd: &str| std::fs::read_link(format!("/proc/{}/fd/{fd}", handle.pid)).unwrap().to_string_lossy().into_owned();
     assert_eq!(link("0"), "/dev/null");
     assert!(link("1").starts_with("pipe:") && link("2").starts_with("pipe:"), "{} {}", link("1"), link("2"));

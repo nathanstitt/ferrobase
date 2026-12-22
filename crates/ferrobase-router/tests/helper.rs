@@ -494,6 +494,7 @@ fn h5_the_shard_form() {
             ("HOME", &home),
             ("TMPDIR", &tmp),
             ("PATH", "/usr/bin:/bin"),
+            ("TZ", "UTC"),
             ("FERROBASE_LOG_SENTRY_DSN", "https://key@sentry.example/1")
         ])
     );
@@ -597,7 +598,7 @@ fn h5_the_build_form() {
     );
     assert_eq!(
         env_of(&spec),
-        pairs(&[("HOME", "/srv/root/orgs/acme/tmp"), ("TMPDIR", "/srv/root/orgs/acme/tmp"), ("PATH", "/usr/bin:/bin")])
+        pairs(&[("HOME", "/srv/root/orgs/acme/tmp"), ("TMPDIR", "/srv/root/orgs/acme/tmp"), ("PATH", "/usr/bin:/bin"), ("TZ", "UTC")])
     );
     assert_eq!(spec.uid, Some((100_002, 100_002)));
 
@@ -675,6 +676,7 @@ fn h5_the_package_form() {
             ("HOME", "/srv/root/orgs/acme/tmp"),
             ("TMPDIR", "/srv/root/orgs/acme/tmp"),
             ("PATH", "/usr/bin:/bin"),
+            ("TZ", "UTC"),
             ("FERROBASE_PACKAGES_NPM_REGISTRY", "https://npm.example"),
         ])
     );
@@ -1850,6 +1852,36 @@ async fn h16_one_interface() {
     assert_eq!(from_helper, from_direct);
     assert_eq!(direct.list_builds().await.unwrap(), helper.list_builds().await.unwrap());
     assert_eq!(direct.signal(ferrobase_router::privileged::ChildId(77), Sig::Term).await, Err(PrivError::Code(Code::NotOwned)));
+}
+
+/// R-9-UTC: a shard and a build child run with `TZ=UTC`, through the helper and in `Direct` mode: the `ferrobase` main
+/// then skips its re-exec to UTC. The fake child prints its `TZ`.
+#[tokio::test]
+async fn tz_each_child_runs_on_utc() {
+    let running = Running::start(Some("echo \"TZ=${TZ-unset}\""), |config, _| config).await;
+    let (uid, _) = own_ids();
+    let client = HelperClient::connect_as(&running.root, &test_fields(&running.bin), Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    let helper = Privileged::Helper(client);
+    let parent = private_dir();
+    let direct_root = parent.path().join("root");
+    for root in [&running.root, &direct_root] {
+        std::fs::create_dir_all(root.join("orgs/a/data")).unwrap();
+        std::fs::create_dir_all(root.join("orgs/a/tmp")).unwrap();
+        for dir in ["home", "tmp"] {
+            std::fs::create_dir_all(root.join("shards").join(SHARD).join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("run").join(SHARD).join("7")).unwrap();
+    }
+    std::fs::create_dir_all(direct_root.join("builds")).unwrap();
+    std::fs::set_permissions(&direct_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let direct = Privileged::Direct(Direct::with(&direct_root, &running.bin, None, Arc::new(running.clock.clone())).unwrap());
+    let utc = vec![ChildLine::Line { stream: Stream::Stdout, text: "TZ=UTC".into() }];
+    for form in [shard_form(SHARD, Some(2)), build_form("a", Some(1))] {
+        let (lines, _) = collect(helper.spawn(form.clone()).await.unwrap()).await;
+        assert_eq!(lines, utc, "the helper: {form:?}");
+        let (lines, _) = collect(direct.spawn(form.clone()).await.unwrap()).await;
+        assert_eq!(lines, utc, "Direct: {form:?}");
+    }
 }
 
 /// K2 (Task 8 re-review): a reconnect between the `Spawn` and the use of its `Spawned` ends the session of the child.
