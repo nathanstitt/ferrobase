@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
-    BundleError, Bytecode, Cancel, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions, NativeTask,
-    Platform, build_native, head_line,
+    BundleError, Bytecode, Cancel, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions,
+    NativeTask, Platform, build_native, head_line,
 };
 use native_app::{App, fixture, options};
 use rquickjs::CatchResultExt;
@@ -694,8 +694,10 @@ async fn an_asset_import_that_failed_records_its_scale_names() {
     let found = errors(&task);
     assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
     let assets = app.root.join("assets");
-    let expected: BTreeSet<PathBuf> =
-        ["fresh.png", "fresh@1x.png", "fresh@1.5x.png", "fresh@2x.png", "fresh@3x.png", "fresh@4x.png"].iter().map(|name| assets.join(name)).collect();
+    let expected: BTreeSet<PathBuf> = ["fresh.png", "fresh@1x.png", "fresh@1.5x.png", "fresh@2x.png", "fresh@3x.png", "fresh@4x.png"]
+        .iter()
+        .map(|name| assets.join(name))
+        .collect();
     let paths = missing_paths(&dev.missing());
     assert!(expected.is_subset(&paths), "{:#?}", expected.difference(&paths).collect::<Vec<_>>());
     dev.close().await.unwrap();

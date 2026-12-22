@@ -267,13 +267,12 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
     let mut bases = Vec::new();
     if specifier.starts_with('.') {
         bases.push(importer.parent().unwrap_or(app).join(specifier));
-    } else if let Some(tsconfig) = tsconfig {
-        if let Some((alias, tried)) = tsconfig.matched_alias(specifier) {
+    } else {
+        let (alias, alias_bases) = alias_bases(app, tsconfig, specifier);
+        if let Some((alias, tried)) = alias {
             line.push_str(&format!("; the tsconfig alias \"{alias}\" maps it to {} and no file exists there", tried.join(", ")));
-            bases.extend(tried.iter().map(|p| app.join(p)));
-        } else if let Some(candidate) = tsconfig.base_url_candidate(specifier) {
-            bases.push(app.join(&candidate));
         }
+        bases = alias_bases;
     }
     let native = native_files(app, &bases);
     if !native.is_empty() {
@@ -283,6 +282,64 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
         ));
     }
     line
+}
+
+/// For a specifier that is not relative: the tsconfig alias that matches it with the paths that it tried (relative to
+/// `app`), and the paths that the alias or else the `baseUrl` maps it to (absolute).
+fn alias_bases(app: &Path, tsconfig: Option<&Tsconfig>, specifier: &str) -> (Option<(String, Vec<String>)>, Vec<PathBuf>) {
+    let Some(tsconfig) = tsconfig else { return (None, Vec::new()) };
+    if let Some((alias, tried)) = tsconfig.matched_alias(specifier) {
+        let bases = tried.iter().map(|p| app.join(p)).collect();
+        return (Some((alias, tried)), bases);
+    }
+    (None, tsconfig.base_url_candidate(specifier).map(|candidate| app.join(candidate)).into_iter().collect())
+}
+
+/// The nearest directory above `file` with a `package.json` file: the package scope of `file`, where Node reads the
+/// `imports` of a `#` specifier. A stat only: no file is read.
+fn package_scope(file: &Path) -> Option<PathBuf> {
+    file.ancestors().skip(1).find(|dir| dir.join("package.json").is_file()).map(Path::to_path_buf)
+}
+
+/// The paths and roots of plan nb-g40, R2 for the import `specifier` of app code in `importer` (canonical) that did
+/// not resolve, by the resolver's own `options` (`PluginContext::resolver`), as `(paths, roots)`:
+/// - a relative specifier, a tsconfig alias (each target that it tried) and the `baseUrl` candidate: the
+///   [`missing_paths`] of each, inside the project roots (the app and the importer's package scope, R4);
+/// - a `#imports` name: the root is the importer's package scope, the path its `package.json` (an `imports` edit);
+/// - a bare name of a package whose canonical root is below no `node_modules` (a linked package or a companion root,
+///   which the watcher sees): the root is that package root, the path its `package.json` (an `exports` edit). A
+///   package below `node_modules` gives nothing: that directory is not watched.
+pub(crate) fn failed_import_reads(
+    app: &Path,
+    tsconfig: Option<&Tsconfig>,
+    importer: &Path,
+    specifier: &str,
+    options: &OxcOptions,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let scope = package_scope(importer);
+    let project: Vec<PathBuf> = std::iter::once(app.to_path_buf()).chain(scope.clone()).collect();
+    if specifier.starts_with('#') {
+        return scope.map(|root| (vec![root.join("package.json")], vec![root])).unwrap_or_default();
+    }
+    let mut paths = Vec::new();
+    let mut roots = Vec::new();
+    if let Some(base) = relative_base(importer, specifier) {
+        paths.extend(missing_paths(&base, &project, options));
+        return (paths, roots);
+    }
+    let (_, bases) = alias_bases(app, tsconfig, specifier);
+    for base in bases {
+        paths.extend(missing_paths(&base, &project, options));
+    }
+    if let Some(name) = crate::sources::package_name(specifier) {
+        let from = importer.parent().unwrap_or(app);
+        let root = crate::sources::named_package_root(from, name).or_else(|| crate::sources::named_package_root(app, name));
+        if let Some(root) = root.filter(|root| !root.components().any(|part| part.as_os_str() == "node_modules")) {
+            paths.push(root.join("package.json"));
+            roots.push(root);
+        }
+    }
+    (paths, roots)
 }
 
 /// The most bytes of a `package.json` that [`missing_paths`] reads: a larger file is not read.
@@ -431,13 +488,11 @@ struct MissingImport {
 /// (a package root, R2). At most [`MISSING_IMPORTS_CAP`] pairs: a further pair records nothing and logs one `warn`
 /// for the life of the record.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 3 of plan nb-g40 records the failed imports of each engine in it"))]
 pub(crate) struct MissingImports {
     pairs: BTreeMap<(String, String), MissingImport>,
     warned: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 3 of plan nb-g40 records the failed imports of each engine in it"))]
 impl MissingImports {
     /// The import `specifier` of `importer` failed: a Create of one of `paths`, or of a file below one of `roots`, can
     /// repair it. It replaces the last record of the same pair. A pair with no path and no root records nothing.
@@ -483,24 +538,18 @@ impl MissingImports {
         self.pairs.clear();
     }
 
-    /// The exact paths of every pair.
-    pub(crate) fn paths(&self) -> BTreeSet<PathBuf> {
-        self.pairs.values().flat_map(|record| record.paths.iter().cloned()).collect()
-    }
-
-    /// The roots of every pair.
-    pub(crate) fn roots(&self) -> BTreeSet<PathBuf> {
-        self.pairs.values().flat_map(|record| record.roots.iter().cloned()).collect()
-    }
-
-    /// The importers whose failed import a Create of `path` (a file or a directory) can repair: an exact path of the
-    /// pair is `path` or below it (a directory moved in), or a root of the pair is at or below `path`, or holds it.
-    pub(crate) fn importers_of(&self, path: &Path) -> BTreeSet<String> {
-        let repairs = |record: &MissingImport| {
-            record.paths.iter().any(|exact| exact.starts_with(path))
-                || record.roots.iter().any(|root| root.starts_with(path) || path.starts_with(root))
-        };
-        self.pairs.iter().filter(|(_, record)| repairs(record)).map(|((importer, _), _)| importer.clone()).collect()
+    /// The paths and roots of every pair, each with its importers.
+    pub(crate) fn set(&self) -> MissingSet {
+        let mut set = MissingSet::default();
+        for ((importer, _), record) in &self.pairs {
+            for path in &record.paths {
+                set.paths.entry(path.clone()).or_default().insert(importer.clone());
+            }
+            for root in &record.roots {
+                set.roots.entry(root.clone()).or_default().insert(importer.clone());
+            }
+        }
+        set
     }
 }
 
@@ -713,6 +762,21 @@ mod tests {
         assert_eq!((record.paths(), record.roots()), (BTreeSet::from([path("y.tsx")]), BTreeSet::new()));
         record.clear();
         assert_eq!(record.paths(), BTreeSet::new());
+    }
+
+    /// The views of [`MissingImports::set`] that the record tests read.
+    impl MissingImports {
+        fn paths(&self) -> BTreeSet<PathBuf> {
+            self.set().paths.into_keys().collect()
+        }
+
+        fn roots(&self) -> BTreeSet<PathBuf> {
+            self.set().roots.into_keys().collect()
+        }
+
+        fn importers_of(&self, path: &Path) -> BTreeSet<String> {
+            self.set().importers_of(path)
+        }
     }
 
     /// Plan nb-g40, Task 2 (R3): at most 1 024 pairs; a further pair records nothing and logs one `warn` for the life

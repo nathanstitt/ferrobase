@@ -43,7 +43,7 @@ use crate::packages_module::{FileRefusal, Step as PackagesStep};
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
 };
-use crate::resolve::{Tsconfig, explain_unresolved};
+use crate::resolve::{MissingImports, Tsconfig, explain_unresolved, failed_import_reads, relative_base};
 use crate::routes::{EntryRefusal, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
@@ -263,6 +263,9 @@ struct Findings {
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// In dev mode, what each import resolved to: the importer search of a missing export reads it (`dev::exports`).
     resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the record of the failed imports of app code (plan nb-g40, R3), as the web build's
+    /// (`web::PluginState::missing`).
+    missing: Arc<Mutex<MissingImports>>,
     /// In dev mode, the id of each module whose last parse had a top-level `await` (Rolldown's flag of the module). The
     /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
     /// value is the text that Rolldown parsed, where the error finds the place of the first `await` as production does.
@@ -318,6 +321,8 @@ struct NativePlugin {
     assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
     /// In dev mode, what each import resolved to ([`Findings::resolved`]).
     resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, what each failed import of app code would read ([`Findings::missing`]).
+    missing: Arc<Mutex<MissingImports>>,
     /// In dev mode, the modules with a top-level `await` and their parsed text ([`Findings::top_level_await`]).
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
     /// The app's server code by canonical path (`crate::server_module::ServerCode`).
@@ -363,7 +368,8 @@ struct NativePlugin {
 }
 
 impl NativePlugin {
-    /// In dev mode, records that `specifier` of `importer` resolved to the module `id` (as the web plugin does).
+    /// In dev mode, records that `specifier` of `importer` resolved to the module `id` (as the web plugin does): a record
+    /// of its failure goes.
     fn record(&self, importer: &str, specifier: &str, id: &str) {
         if matches!(self.mode, NativeMode::Dev { .. }) {
             self.resolved
@@ -372,7 +378,26 @@ impl NativePlugin {
                 .entry(importer.to_string())
                 .or_default()
                 .insert(specifier.to_string(), id.to_string());
+            self.missing.lock().unwrap_or_else(PoisonError::into_inner).resolved(importer, specifier);
         }
+    }
+
+    /// In dev mode, records what the failed import `specifier` of `importer` (app code) would read (plan nb-g40, R2), as
+    /// the web plugin does, and for an asset also each scale name that Metro's `resolveAsset` tries beside it.
+    fn record_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str) {
+        if !matches!(self.mode, NativeMode::Dev { .. }) {
+            return;
+        }
+        let resolver = ctx.resolver().clone_default_resolver();
+        let (mut paths, roots) = failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options());
+        // Only a base that the project-root check of `failed_import_reads` kept (it is the first of its paths).
+        if asset_file_name(specifier).is_some()
+            && let Some(base) = relative_base(Path::new(importer), specifier)
+            && paths.contains(&base)
+        {
+            paths.extend(assets::scale_candidates(&base));
+        }
+        self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(importer, specifier, paths, roots);
     }
 
     /// Records `error` under `key` and gives the error for the hook to return.
@@ -735,6 +760,7 @@ impl Plugin for NativePlugin {
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !self.is_client_code(importer) => Ok(None),
             Err(_) => {
+                self.record_failure(ctx, importer, args.specifier);
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
                 let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
                 let file = named.unwrap_or_else(|| crate::resolve::relative(&self.app, Path::new(importer)));
@@ -821,6 +847,11 @@ impl Plugin for NativePlugin {
     /// the Flow strip, then the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
+        // The module is read again, so its imports are resolved again after this hook: a failed one that is gone leaves
+        // the record (plan nb-g40, R3). `resolved` keeps its entries, as before.
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            self.missing.lock().unwrap_or_else(PoisonError::into_inner).forget(args.id);
+        }
         // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
         let rewritten = self.link_scan.as_ref().and_then(|scan| scan.module(args.id, args.code));
         let source = rewritten.as_deref().unwrap_or(args.code);
@@ -1017,6 +1048,7 @@ fn plugin(
         loaded: findings.loaded.clone(),
         assets: findings.assets.clone(),
         resolved: findings.resolved.clone(),
+        missing: findings.missing.clone(),
         top_level_await: findings.top_level_await.clone(),
         server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
         entry_code: inputs.entry_code.clone(),

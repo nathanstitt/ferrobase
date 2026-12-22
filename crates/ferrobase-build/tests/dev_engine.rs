@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{Diagnostic, MissingSet};
 use ferrobase_build::dev::{
     ChangeKind, ClientUpdate, DevOptions, DevOutput, DevWeb, FileChange, LazyChunk, LazyError, OBSERVER, PageChange, Patch, Task,
 };
+use ferrobase_build::{Diagnostic, MissingSet};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()

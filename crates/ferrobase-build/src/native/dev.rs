@@ -34,7 +34,7 @@ use super::{
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
-    joined, lock, page_change, sort_warning, with_delivery,
+    forget_deleted, joined, lock, page_change, sort_warning, with_delivery,
 };
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines, js_string};
@@ -387,7 +387,7 @@ impl DevNative {
     /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3), as `DevWeb::missing`.
     #[must_use]
     pub fn missing(&self) -> crate::MissingSet {
-        crate::MissingSet::default()
+        lock(&self.core.findings.missing).set()
     }
 
     /// How many times the lowering step ran for a whole chunk (for a test).
@@ -581,6 +581,7 @@ impl Core {
     async fn change(&self, changes: &[FileChange]) -> NativeTask {
         let _turn = self.turn.lock().await;
         self.begin().await;
+        forget_deleted(&self.findings.missing, changes);
         // After `begin`: the record of used assets and the module infos are of the last task, which has ended.
         let changes = &self.with_asset_modules(changes);
         let changed: FxIndexMap<PathBuf, WatcherChangeKind> = changes
@@ -698,6 +699,8 @@ impl Core {
         let help_warnings = entry.as_ref().map(|entry| entry.help_warnings.clone()).unwrap_or_default();
         let _turn = self.turn.lock().await;
         self.begin().await;
+        // The full build resolves each import again: a failed one records itself again.
+        lock(&self.findings.missing).clear();
         if let Some(entry) = entry {
             *lock(&self.entry) = entry;
         }

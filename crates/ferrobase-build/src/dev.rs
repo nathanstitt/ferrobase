@@ -544,7 +544,7 @@ impl DevWeb {
     /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3).
     #[must_use]
     pub fn missing(&self) -> crate::MissingSet {
-        crate::MissingSet::default()
+        lock(&self.core.state.missing).set()
     }
 
     /// Whether the build prepares React Fast Refresh (the option of the start).
@@ -773,6 +773,7 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
+        forget_deleted(&self.state.missing, changes);
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
@@ -874,6 +875,8 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
+        // The full build resolves each import again: a failed one records itself again.
+        lock(&self.state.missing).clear();
         *lock(&self.state.routes) = state;
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
@@ -1365,6 +1368,14 @@ impl exports::Graph for EngineGraph<'_> {
 
     fn resolved(&self, importer: &str, specifier: &str) -> Option<String> {
         lock(self.resolved).get(importer).and_then(|imports| imports.get(specifier).cloned())
+    }
+}
+
+/// Plan nb-g40, R3: the failed imports of each importer that `changes` delete leave the record of the engine.
+pub(crate) fn forget_deleted(missing: &Mutex<crate::resolve::MissingImports>, changes: &[FileChange]) {
+    let mut missing = lock(missing);
+    for change in changes.iter().filter(|change| change.kind == ChangeKind::Delete) {
+        missing.forget(&change.path.to_string_lossy());
     }
 }
 

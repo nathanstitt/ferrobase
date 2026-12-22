@@ -34,7 +34,7 @@ use crate::public::copy_public;
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
 };
-use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
+use crate::resolve::{MissingImports, Tsconfig, explain_unresolved, failed_import_reads, web_resolve_options};
 use crate::routes::{EntryRefusal, RouteKind, RouteMounts, RouteScan, chunk_name, route_table_files, route_table_module, scan_routes_with};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::tailwind::{self, TAILWIND_VERSION, check_version};
@@ -165,6 +165,8 @@ pub(crate) struct OneEntryPlugin {
     mode: Mode,
     /// In dev mode, what each import resolved to (see [`Resolutions`]).
     resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, what each failed import of app code would read ([`PluginState::missing`]).
+    missing: Arc<Mutex<MissingImports>>,
     /// In dev mode, the ids of the modules that the `load` hook saw since the dev build last took the set.
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// The package roots of the app, for the source test of React Compiler (`react_compiler::is_source`), which also
@@ -223,7 +225,7 @@ pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 pub(crate) const NO_IMPORTER: &str = "(no importer)";
 
 impl OneEntryPlugin {
-    /// In dev mode, records that `specifier` of `importer` resolved to the module `id`.
+    /// In dev mode, records that `specifier` of `importer` resolved to the module `id`: a record of its failure goes.
     fn record(&self, importer: &str, specifier: &str, id: &str) {
         if matches!(self.mode, Mode::Dev { .. }) {
             self.resolved
@@ -232,6 +234,16 @@ impl OneEntryPlugin {
                 .entry(importer.to_string())
                 .or_default()
                 .insert(specifier.to_string(), id.to_string());
+            self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).resolved(importer, specifier);
+        }
+    }
+
+    /// In dev mode, records what the failed import `specifier` of `importer` (app code) would read (plan nb-g40, R2).
+    fn record_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str) {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            let resolver = ctx.resolver().clone_default_resolver();
+            let (paths, roots) = failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options());
+            self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(importer, specifier, paths, roots);
         }
     }
 
@@ -677,6 +689,7 @@ impl Plugin for OneEntryPlugin {
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !app_code => Ok(None),
             Err(_) => {
+                self.record_failure(ctx, importer, args.specifier);
                 let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
                 let named =
                     self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
@@ -782,6 +795,7 @@ impl Plugin for OneEntryPlugin {
         // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
         if matches!(self.mode, Mode::Dev { .. }) {
             self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(args.id);
+            self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forget(args.id);
         }
         let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
             Ok(patched) => patched,
@@ -1295,6 +1309,10 @@ pub(crate) struct PluginState {
     pub(crate) routes: Arc<Mutex<RouteState>>,
     pub(crate) transformed: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the record of the failed imports of app code (plan nb-g40, R3): a failed resolve inserts its pair, a
+    /// good one and a read of the importer again remove it, and the dev build removes the pairs of a deleted importer
+    /// and clears it at a full build.
+    pub(crate) missing: Arc<Mutex<MissingImports>>,
     pub(crate) loaded: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -1312,6 +1330,7 @@ impl PluginState {
             routes: Arc::new(Mutex::new(routes)),
             transformed: Arc::default(),
             resolved: Arc::default(),
+            missing: Arc::default(),
             loaded: Arc::default(),
         }
     }
@@ -1378,6 +1397,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         react_compiler: step,
         mode: inputs.mode,
         resolved: state.resolved.clone(),
+        missing: state.missing.clone(),
         loaded: state.loaded.clone(),
         sources: source_packages(app, &watch.client_packages())?,
         refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
