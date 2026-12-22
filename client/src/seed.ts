@@ -1,6 +1,10 @@
 // The types of a seed (plan 4d): `packages/<p>/seed.ts` default-exports a function of the `SeedContext`.
-// The imports of `ferrobase:server` are types only, so this module has no import at run time.
+// The imports of `ferrobase:server` are types only. The one import at run time is `./seed-clock.js`, a pure module with no
+// import of its own, so a seed bundle, a browser and a Node test can all load this module.
 import type { db, files, log } from 'ferrobase:server'
+
+export { at, dayAt } from './seed-clock.js'
+export type { DaySpec, SeedAnchor, SeedInterval } from './seed-clock.js'
 
 /** The fields of `ctx.users.create`. Another field is refused with `invalid_request`. */
 export interface SeedUserInput {
