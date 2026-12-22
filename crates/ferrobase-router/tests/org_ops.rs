@@ -1785,6 +1785,153 @@ async fn g20_operations_and_refused_opens_are_events() {
     assert_eq!(kinds, ["refused", "operation_ended", "open", "close", "operation_started", "refused"]);
 }
 
+/// The count of `ferrobase build` commands that ran in the router of `parent` (the wrapper writes each command line).
+fn builds_run(parent: &Path) -> usize {
+    std::fs::read_to_string(parent.join("gates/args")).unwrap_or_default().lines().filter(|line| line.starts_with("build ")).count()
+}
+
+/// The stored stamp of the build of `slug` (`orgs.inputs_hash`).
+async fn stamp(world: &World, slug: &str) -> Option<String> {
+    world.store.org_by_slug(slug).await.unwrap().unwrap().inputs_hash
+}
+
+/// The org env source `control/orgs/<slug>.env` with `text`.
+fn org_env(world: &World, slug: &str, text: &str) {
+    let dir = world.root.join("control/orgs");
+    if !dir.exists() {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    private_file(&dir.join(format!("{slug}.env")), text);
+}
+
+/// The route of the demo package that G21's change of the app directory adds.
+const STAMP_ROUTE: &str = "/api/demo/stamp";
+
+/// G21 (spec gaps, item 1; ruling 10, R-11-1): an open with no change of the inputs runs no build (the twin). A plan
+/// change with no `--now` says that it applies at the next open; the next open builds, and the new value is live: the
+/// open sends the `set` of the new plan (the plan `bucketed` gives the backup prefix, R-11-3).
+#[tokio::test]
+async fn g21_a_plan_change_rebuilds_at_the_next_open() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    let (built, old) = (builds_run(world.parent.path()), stamp(&world, "acme").await);
+    world.lifecycle.close("acme").await.unwrap();
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 404, "the org opens");
+    assert_eq!(builds_run(world.parent.path()), built, "no change: no build");
+
+    let answer = world.run(AdminOp::OrgPlan { slug: "acme".into(), plan: "bucketed".into(), now: false }).await.unwrap();
+    assert!(answer["note"].as_str().is_some_and(|note| note.contains("applies at the next open")), "{answer}");
+    assert_eq!(builds_run(world.parent.path()), built, "the plan change itself builds nothing");
+    assert!(world.lifecycle.close("acme").await.unwrap(), "the org was open");
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 404, "the org opens");
+    assert_eq!(builds_run(world.parent.path()), built + 1, "the next open built");
+    assert_ne!(stamp(&world, "acme").await, old);
+    let id = world.store.org_by_slug("acme").await.unwrap().unwrap().id;
+    assert_eq!(set_json(&world.root, "acme").get("backup.s3.prefix"), Some(&Value::String(id)), "the new plan is live");
+}
+
+/// G21: a change of an env source rebuilds at the next open. While the build runs, a request that stops waiting gets
+/// `Starting` (ruling 12); the open goes on, and the new value is live: the line is in the org's `operator.env`, and the
+/// shard opens the new build, whose public env (`FERROBASE_PUBLIC_*`, in the inputs of the build) it checks.
+#[tokio::test]
+async fn g21_an_env_change_rebuilds_at_the_next_open() {
+    use std::io::Write as _;
+
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    let (built, old) = (builds_run(world.parent.path()), stamp(&world, "acme").await);
+    world.lifecycle.close("acme").await.unwrap();
+    org_env(&world, "acme", "FERROBASE_PUBLIC_STAMP=v2\n");
+    let mut hold = fifo(&world.gates.join("hold-build"));
+    let started = fifo(&world.gates.join("build-started"));
+    let mut started = tokio::io::BufReader::new(pipe::Receiver::from_file(started).unwrap());
+    let lifecycle = world.lifecycle.clone();
+    let get = ferrobase_spawn::spawn(async move { lifecycle.get("acme").await.map(|request| request.slug().to_string()) });
+    let mut line = String::new();
+    tokio::time::timeout(HANG_GUARD, started.read_line(&mut line)).await.expect("the build started").unwrap();
+    assert_eq!(world.lifecycle.get_within("acme", Duration::ZERO).await.unwrap_err(), GetError::Starting);
+    writeln!(hold, "go").unwrap();
+    let opened = tokio::time::timeout(HANG_GUARD, get).await.expect("the open ended").unwrap();
+    assert_eq!(opened.as_deref(), Ok("acme"));
+    assert_eq!(builds_run(world.parent.path()), built + 1);
+    assert_ne!(stamp(&world, "acme").await, old);
+    let env = std::fs::read_to_string(world.root.join("orgs/acme/runtime/operator.env")).unwrap();
+    assert!(env.contains("FERROBASE_PUBLIC_STAMP=v2"), "{env}");
+}
+
+/// G21: a change of the app directory rebuilds at the next open. The router does not hash the app directory: the shard
+/// compares the inputs of the build with the org's app (`prebuilt_mismatch`), and the router builds and opens again
+/// once. The new value is live: the new route answers.
+#[tokio::test]
+async fn g21_an_app_change_rebuilds_at_the_next_open() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    let built = builds_run(world.parent.path());
+    world.lifecycle.close("acme").await.unwrap();
+    let server = world.parent.path().join("fixture/app/packages/demo/server/index.ts");
+    let mut code = std::fs::read_to_string(&server).unwrap();
+    code.push_str("\nroutes.get('/stamp', async () => new Response('v2'), { public: true })\n");
+    std::fs::write(&server, code).unwrap();
+    let (status, body) = world.http("acme", "GET", STAMP_ROUTE, None).await;
+    assert_eq!((status, dechunk(&body).as_str()), (200, "v2"), "the new route is live");
+    assert_eq!(builds_run(world.parent.path()), built + 1);
+}
+
+/// G21: a change of the binary rebuilds at the first open after the restart of the router, not at the start (R-11-1:
+/// lazy). The new binary is the wrapper with one more line.
+#[test]
+fn g21_a_binary_change_rebuilds_at_the_next_open() {
+    let parent = Arc::new(private_dir());
+    let first = runtime();
+    let old = first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        world.create("acme", "basic").await;
+        tokio::time::timeout(HANG_GUARD, world.shards.stop_all(Duration::from_secs(30))).await.expect("the shards stopped");
+        stamp(&world, "acme").await
+    });
+    drop(first);
+    wait_stopped_children(parent.path());
+    let bin = parent.path().join("ferrobase");
+    let text = std::fs::read_to_string(&bin).unwrap();
+    std::fs::write(&bin, text.replacen('\n', "\n# the new binary\n", 1)).unwrap();
+    let built = builds_run(parent.path());
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        assert_eq!(builds_run(parent.path()), built, "the start builds nothing");
+        assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 404, "the org opens");
+        assert_eq!(builds_run(parent.path()), built + 1, "the first open built");
+        assert_ne!(stamp(&world, "acme").await, old);
+    });
+}
+
+/// G21: a failed build at the open gives `Unavailable`, with its code in the `error` line and in the `refused` event;
+/// the old build is not used. The next request in the retry time starts no build. After the retry time, with the
+/// cause gone, the open builds and passes.
+#[tokio::test]
+async fn g21_a_failed_build_gives_unavailable_with_its_code() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    let built = builds_run(world.parent.path());
+    world.lifecycle.close("acme").await.unwrap();
+    org_env(&world, "acme", "FERROBASE_PUBLIC_STAMP=v2\n");
+    world.gate("fail-build");
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    assert_eq!(builds_run(world.parent.path()), built + 1);
+    let lines: Vec<_> = capture.all().into_iter().filter(|event| event.field("code") == Some("compile_error")).collect();
+    assert!(lines.iter().any(|event| event.level == tracing::Level::ERROR), "an error line with the code");
+    let refused: Vec<_> = events_from(&world, "acme", 0).await.into_iter().filter(|(kind, _)| kind == "refused").collect();
+    assert_eq!(refused, [("refused".to_string(), Some("build_failed:compile_error".to_string()))]);
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    assert_eq!(builds_run(world.parent.path()), built + 1, "no new build in the retry time");
+    std::fs::remove_file(world.gates.join("fail-build")).unwrap();
+    world.clock.advance(ferrobase_router::lifecycle::BUILD_RETRY);
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 404, "the org opens");
+    assert_eq!(builds_run(world.parent.path()), built + 2);
+}
+
 /// The `set.json` of the org `slug`.
 fn set_json(root: &Path, slug: &str) -> serde_json::Map<String, Value> {
     serde_json::from_str(&std::fs::read_to_string(root.join("orgs").join(slug).join("runtime/set.json")).unwrap()).unwrap()

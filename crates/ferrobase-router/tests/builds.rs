@@ -383,7 +383,8 @@ async fn b1_b2_a_real_build_lands_read_only_and_a_second_org_reuses_it() {
     assert_eq!(row.build_key.as_deref(), Some(key.as_str()));
     let plan = world.settings.plans["basic"].clone();
     let hash = ferrobase_router::org_files::OrgFiles::hash(&row, &plan, &world.settings).unwrap();
-    assert_eq!(row.inputs_hash.as_deref(), Some(hash.0.as_str()), "the store holds the hash of the org files of the build");
+    let stamp = ferrobase_router::builds::build_stamp(&hash, &sha256_file(&world.settings.ferrobase_bin).unwrap());
+    assert_eq!(row.inputs_hash.as_deref(), Some(stamp.as_str()), "the store holds the stamp of the org files and the binary");
 
     // B2: the same packages and files: the same key, one directory.
     let again = world.build("beta").await.unwrap();

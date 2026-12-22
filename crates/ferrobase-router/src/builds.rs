@@ -22,6 +22,7 @@ use std::{
 };
 
 use ferrobase_sync::time::Timer;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
     forms::SpawnForm,
     lines::{ChildLine, Stream},
     org_files::{OrgFiles, OrgFilesContents, OrgFilesError, OrgFilesHash},
-    privileged::{ChildId, Code, PrivError, Privileged},
+    privileged::{ChildId, Code, PrivError, Privileged, sha256_file},
     settings::RouterSettings,
     store::{OrgRow, Store, StoreError},
     supervise::Shards,
@@ -138,6 +139,14 @@ pub enum BuildError {
     /// The sweep deletes the build now: it cannot be used.
     #[error("the sweep deletes the build")]
     Deleting,
+    /// The `ferrobase` binary cannot be read for its hash at the start.
+    #[error("the ferrobase binary {path} cannot be read: {source}")]
+    Binary {
+        /// The path of the binary.
+        path: std::path::PathBuf,
+        /// The error of the read.
+        source: std::io::Error,
+    },
 }
 
 impl BuildError {
@@ -153,8 +162,23 @@ impl BuildError {
             BuildError::Store(_) => "store",
             BuildError::NoSlot => "no_slot",
             BuildError::Deleting => "deleting",
+            BuildError::Binary { .. } => "binary",
         }
     }
+}
+
+/// The stamp of a build (ruling 10, R-11-1): the lower hex SHA-256 of the hash of the org files `files` and the
+/// SHA-256 `binary_sha256` of the `ferrobase` binary. The store keeps it with the build (`orgs.inputs_hash`); an open
+/// whose stamp differs builds first. A change of the app directory is not in it: the shard checks the inputs of the
+/// build against the app (`prebuilt_mismatch`), and the open then builds once.
+#[must_use]
+pub fn build_stamp(files: &OrgFilesHash, binary_sha256: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"files:");
+    hasher.update(files.0.as_bytes());
+    hasher.update(b"\nbinary:");
+    hasher.update(binary_sha256.as_bytes());
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What the builds hold under their lock. The time since which a build is unnamed is in the store (`unnamed_builds`),
@@ -196,6 +220,8 @@ struct Inner {
     /// The sweep, the seal of a build and each write of `orgs.build_key` hold it: a key that a seal or a write names is
     /// never deleted by a sweep at the same time.
     sweep: tokio::sync::Mutex<()>,
+    /// The SHA-256 of the `ferrobase` binary at the start, in lower hex (a part of each build stamp).
+    binary_sha256: String,
     #[cfg(feature = "test-support")]
     events: tokio::sync::broadcast::Sender<BuildEvent>,
     /// A gate that the sweep waits on before each delete (a test seam).
@@ -350,11 +376,12 @@ impl Drop for BuildInUse {
 
 impl Builds {
     /// The builds of the router of `settings`, after the start clean-up: each `builds/tmp-<n>/` (a build that a crash
-    /// left) is deleted.
+    /// left) is deleted. It reads the hash of the `ferrobase` binary once ([`Builds::binary_sha256`]). It builds no
+    /// org: the first open of an org whose inputs changed builds it (R-11-1).
     ///
     /// # Errors
     ///
-    /// A [`BuildError::Privileged`] of the list or a delete.
+    /// A [`BuildError::Privileged`] of the list or a delete, [`BuildError::Binary`].
     pub async fn start(
         settings: Arc<RouterSettings>,
         privileged: Arc<Privileged>,
@@ -362,6 +389,12 @@ impl Builds {
         store: Store,
         timer: Arc<dyn Timer>,
     ) -> Result<Builds, BuildError> {
+        let bin = settings.ferrobase_bin.clone();
+        let binary_sha256 = ferrobase_spawn::spawn_blocking(move || sha256_file(&bin))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|read| read)
+            .map_err(|source| BuildError::Binary { path: settings.ferrobase_bin.clone(), source })?;
         for name in privileged.list_builds().await? {
             if let BuildName::Tmp(_) = name {
                 tracing::info!(build = %name.dir_name(), "the start deletes a build that did not end");
@@ -378,6 +411,7 @@ impl Builds {
             jobs,
             state: Mutex::new(State { next_n: 1, ..State::default() }),
             sweep: tokio::sync::Mutex::new(()),
+            binary_sha256,
             #[cfg(feature = "test-support")]
             events: tokio::sync::broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
@@ -386,9 +420,21 @@ impl Builds {
         Ok(Builds { inner: Arc::new(inner) })
     }
 
+    /// The SHA-256 of the `ferrobase` binary at the start, in lower hex.
+    #[must_use]
+    pub fn binary_sha256(&self) -> &str {
+        &self.inner.binary_sha256
+    }
+
+    /// The stamp of a build with the org files of the hash `files` and the binary of this start ([`build_stamp`]).
+    #[must_use]
+    pub fn stamp(&self, files: &OrgFilesHash) -> String {
+        build_stamp(files, &self.inner.binary_sha256)
+    }
+
     /// Builds the package set of the org `row` with the app directory `app_dir` (`app_dirs[row.app]`): writes the org
-    /// files, runs `ferrobase build --data` in a place of the pool, seals the output, and records the key and the hash
-    /// of the org files in the store. The caller holds the org lock.
+    /// files, runs `ferrobase build --data` in a place of the pool, seals the output, and records the key and the stamp
+    /// ([`Builds::stamp`] of the org files) in the store. The caller holds the org lock.
     ///
     /// # Errors
     ///
@@ -456,7 +502,7 @@ impl Builds {
         let sealed = sealed?;
         back?;
         let old = row.build_key.as_deref().and_then(BuildKey::parse);
-        inner.store.set_build(&row.slug, sealed.key.as_str(), &hash.0).await?;
+        inner.store.set_build(&row.slug, sealed.key.as_str(), &self.stamp(hash)).await?;
         // The build is named now. The old build is unnamed only when no other org names it: else its `keepDays` would
         // run from this time and not from the time that its last org leaves it (fix round 3). A failed record only
         // moves a delete later: the next sweep records what it sees.

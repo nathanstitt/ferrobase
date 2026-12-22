@@ -19,7 +19,7 @@ use std::{
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
     admin::{Admin, AdminOp},
-    builds::{BuildEvent, Builds},
+    builds::{BuildEvent, Builds, build_stamp},
     child::{KILL_AFTER, Sig},
     forms::SpawnForm,
     helper::{self, HelperConfig, checks::HelloFields, wire::Request},
@@ -273,7 +273,12 @@ impl World {
         self.store.set_status(slug, OrgStatus::Active).await.unwrap();
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
         let hash = OrgFiles::hash(&row, &self.settings.plans[plan], &self.settings).unwrap();
-        self.store.set_build(slug, &key_for(n), &hash.0).await.unwrap();
+        self.store.set_build(slug, &key_for(n), &self.stamp(&hash)).await.unwrap();
+    }
+
+    /// The build stamp of the org files of the hash `hash` with the binary of this world.
+    fn stamp(&self, hash: &ferrobase_router::org_files::OrgFilesHash) -> String {
+        build_stamp(hash, &sha256_file(&self.settings.ferrobase_bin).unwrap())
     }
 
     /// The template of the next fakes.
@@ -780,23 +785,19 @@ async fn p11_at_most_1000_requests_wait_in_all() {
 // ---------------------------------------------------------------------------------------------------------------------
 // P12 no valid build.
 
-/// P12 (checklist 55): an org with no build, and an org whose build is older than its org files, are `Unavailable`;
-/// neither starts a shard or a build. The twin: an org with a valid build opens.
+/// P12 (checklist 55): an org with no build is `Unavailable`; it starts no shard and no build. The twin: an org with a
+/// valid build opens. An org whose build is older than its inputs builds at its open (R-11-1, `org_ops` G21).
 #[tokio::test]
-async fn p12_an_org_with_no_valid_build_is_unavailable_and_starts_no_build() {
+async fn p12_an_org_with_no_build_is_unavailable_and_starts_no_build() {
     let world = World::start(Mode::Direct, "cap = 3\n", false).await;
     let mut builds = world.builds.events();
     let new = NewOrg { slug: "none".into(), plan: "shared".into(), app: "one".into(), hidden: false };
     world.store.create_org(new, world.clock.now_ms()).await.unwrap();
     world.store.set_status("none", OrgStatus::Active).await.unwrap();
-    world.ready("old", "shared", 2).await;
-    world.store.set_build("old", &key_for(2), &"0".repeat(64)).await.unwrap();
-    for slug in ["none", "old"] {
-        assert_eq!(world.get(slug).await.unwrap_err(), GetError::Unavailable { retry_after: RETRY_AFTER }, "{slug}");
-    }
+    assert_eq!(world.get("none").await.unwrap_err(), GetError::Unavailable { retry_after: RETRY_AFTER });
     assert_eq!(world.started(), 0, "no shard");
     assert!(world.shards.sent_forms().is_empty(), "no shard and no build");
-    assert!(!world.root.join("orgs/old/runtime").exists(), "a stale build writes no org file (M5)");
+    assert!(!world.root.join("orgs/none/runtime").exists(), "no org file");
     assert!(matches!(builds.try_recv(), Err(broadcast::error::TryRecvError::Empty)), "no build event");
     world.ready("good", "shared", 3).await;
     assert_eq!(world.get("good").await.unwrap().slug(), "good");
@@ -894,7 +895,7 @@ async fn p14_the_hooks_close_the_org_and_give_its_directory_back() {
     let row = world.store.org_by_slug("c").await.unwrap().unwrap();
     assert_eq!(row.plan, "bigger");
     let hash = OrgFiles::hash(&row, &world.settings.plans["bigger"], &world.settings).unwrap();
-    assert_eq!(row.inputs_hash.as_deref(), Some(hash.0.as_str()), "the build has the new org files");
+    assert_eq!(row.inputs_hash, Some(world.stamp(&hash)), "the build has the new org files");
     let opens: Vec<_> = shard.fake.state().opens.iter().filter(|open| open.org == "c").cloned().collect();
     assert_eq!(opens.len(), 2, "opened again");
     assert_eq!(opens[1].set.get("files.maxUploadMb").map(String::as_str), Some("50"), "with the new plan");

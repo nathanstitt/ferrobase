@@ -19,7 +19,7 @@ use std::{
 
 use ferrobase_router::{
     admin::AdminHooks as _,
-    builds::Builds,
+    builds::{Builds, build_stamp},
     child::{KILL_AFTER, RunEvent},
     front::Front,
     helper::{self, GiveFault, HelperConfig, checks::HelloFields, wire::Request},
@@ -291,7 +291,8 @@ impl World {
         self.store.set_status(slug, OrgStatus::Active).await.unwrap();
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
         let hash = OrgFiles::hash(&row, &self.settings.plans[plan], &self.settings).unwrap();
-        self.store.set_build(slug, &key_for(n), &hash.0).await.unwrap();
+        let stamp = build_stamp(&hash, &sha256_file(&self.settings.ferrobase_bin).unwrap());
+        self.store.set_build(slug, &key_for(n), &stamp).await.unwrap();
     }
 
     /// The `i`th shard that started (from 0), after it started.

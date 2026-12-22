@@ -125,6 +125,7 @@ async fn lifecycle_child() {
     let builds =
         Builds::start(Arc::clone(&settings), Arc::clone(&privileged), shards.clone(), store.clone(), Arc::clone(&timer)).await.unwrap();
     let placement = Placement::new(&settings, shards.clone(), [1; 32], Arc::clone(&timer));
+    let stamps = builds.clone();
     let lifecycle = Lifecycle::new(Arc::clone(&settings), store.clone(), placement, builds, privileged, shards, timer);
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await.unwrap() {
@@ -137,7 +138,7 @@ async fn lifecycle_child() {
                 store.set_status(slug, OrgStatus::Active).await.unwrap();
                 let row = store.org_by_slug(slug).await.unwrap().unwrap();
                 let hash = OrgFiles::hash(&row, &settings.plans[plan], &settings).unwrap();
-                store.set_build(slug, &format!("{n:064x}-{n:016x}"), &hash.0).await.unwrap();
+                store.set_build(slug, &format!("{n:064x}-{n:016x}"), &stamps.stamp(&hash)).await.unwrap();
                 serde_json::json!({ "made": slug })
             }
             &["get", slug] => {

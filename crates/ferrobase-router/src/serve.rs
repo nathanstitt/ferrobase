@@ -22,7 +22,7 @@ use crate::{
     lock::{LockError, RootLock},
     packages::OrgOps,
     place::{Placement, binary_key},
-    privileged::{PrivError, Privileged, sha256_file},
+    privileged::{PrivError, Privileged},
     root::{Root, RootError},
     settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
@@ -177,12 +177,13 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     }
     let shards = Shards::new(&settings, Arc::clone(&privileged), Arc::clone(&timer))?;
     let store = Store::open(&root)?;
-    // The shard key holds the hash of the binary as the router reads it at its start (ruling 8).
-    let binary_error = |source: std::io::Error| ServeError::Binary { path: settings.ferrobase_bin.clone(), source };
-    let hex = sha256_file(&settings.ferrobase_bin).map_err(binary_error)?;
-    let binary = binary_key(&hex).ok_or_else(|| binary_error(std::io::Error::other("the hash is not 64 lower hex digits")))?;
     let settings = Arc::new(settings);
     let builds = Builds::start(Arc::clone(&settings), Arc::clone(&privileged), shards.clone(), store.clone(), Arc::clone(&timer)).await?;
+    // The shard key holds the hash of the binary as the router reads it at its start (ruling 8); the builds read it.
+    let binary = binary_key(builds.binary_sha256()).ok_or_else(|| ServeError::Binary {
+        path: settings.ferrobase_bin.clone(),
+        source: std::io::Error::other("the hash is not 64 lower hex digits"),
+    })?;
     let placement = Placement::new(&settings, shards.clone(), binary, Arc::clone(&timer));
     let lifecycle = Lifecycle::new(
         Arc::clone(&settings),

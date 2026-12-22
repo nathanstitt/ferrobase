@@ -21,12 +21,12 @@ use std::{
 
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
-    builds::Builds,
+    builds::{Builds, build_stamp},
     front::{Front, NOT_FOUND_PAGE, body::Inbound, caps::Caps, pages::STARTING_PAGE},
     lifecycle::{Lifecycle, RouteState},
     org_files::OrgFiles,
     place::Placement,
-    privileged::{Direct, Privileged},
+    privileged::{Direct, Privileged, sha256_file},
     root::Root,
     settings::{PrivMode, RouterSettings},
     store::{NewOrg, OrgStatus, Store},
@@ -151,7 +151,8 @@ impl World {
         self.store.set_status(slug, OrgStatus::Active).await.unwrap();
         let row = self.store.org_by_slug(slug).await.unwrap().unwrap();
         let hash = OrgFiles::hash(&row, &self.settings.plans["shared"], &self.settings).unwrap();
-        self.store.set_build(slug, &key_for(n), &hash.0).await.unwrap();
+        let stamp = build_stamp(&hash, &sha256_file(&self.settings.ferrobase_bin).unwrap());
+        self.store.set_build(slug, &key_for(n), &stamp).await.unwrap();
     }
 
     /// Makes the org row `slug` (`provisioning`).

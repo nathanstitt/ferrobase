@@ -12,8 +12,12 @@
 //! request tries again. The open, in order:
 //!
 //! 1. The org must be `active`, not hidden and not purged; else it is [`GetError::Unknown`].
-//! 2. Its build must be valid: the org row names a build key, and the hash of the org files is the hash of that build.
-//!    A request never starts a build (checklist 55): else the org is [`GetError::Unavailable`].
+//! 2. The org row must name a build key; else the org is [`GetError::Unavailable`]. When the stamp of the org files and
+//!    the binary is not the stamp of that build (a change of the plan, of an env source or of the binary), the open
+//!    builds first, under the org lock, in the pool of the builds (ruling 10, R-11-1). When the shard refuses the build
+//!    later (`prebuilt_mismatch`: the app directory changed), the open builds once and tries again. A failed build is
+//!    [`GetError::Unavailable`], and no new build of the same inputs starts for [`BUILD_RETRY`]. A request that waits
+//!    for the build gets [`GetError::Starting`] after its wait (ruling 12).
 //! 3. A shard that still holds the org after a close that failed must close it first (checklist 4).
 //! 4. The router writes `set.json` and `operator.env` (no env source, or a source with a wrong mode: no open and one
 //!    `error` line, checklist 47).
@@ -31,8 +35,9 @@
 //! The close, the park and the plan change run on their own task, and the caller waits for it: a caller that goes away
 //! (an admin client that disconnects) does not stop them half way.
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -47,8 +52,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use crate::{
     admin::{AdminHooks, HookError, HookFuture},
     build_key::BuildKey,
-    builds::{BuildInUse, Builds},
-    org_files::{ENV_FILE, OrgFiles, OrgFilesContents, OrgFilesError, runtime_dir},
+    builds::{BuildError, BuildInUse, Builds},
+    org_files::{ENV_FILE, OrgFiles, OrgFilesContents, runtime_dir},
     place::{PlaceError, Placement},
     privileged::{PrivError, Privileged},
     settings::RouterSettings,
@@ -68,6 +73,10 @@ pub const MAX_WAITING_PER_ORG: usize = 100;
 
 /// The most requests that wait for an open in all (ruling 11).
 pub const MAX_WAITING: usize = 1000;
+
+/// The time after a failed build at an open in which an open of the org with the same inputs starts no new build
+/// (R-11-1): a request each second to an org whose build fails does not start a build each second.
+pub const BUILD_RETRY: Duration = Duration::from_secs(600);
 
 /// The codes of an open that move the org to another shard.
 const FULL_CODES: [&str; 2] = ["shard_full", "memory_full"];
@@ -97,18 +106,30 @@ const REFUSED_BACK_OFF: &str = "back_off";
 /// The reason of a refused open: the store cannot be read.
 const REFUSED_STORE: &str = "store";
 
+/// The reason of a refused open: the org files cannot be made or written.
+const REFUSED_ORG_FILES: &str = "org_files";
+
 /// A refused open: the reason of its event (ruling 23) and the answer of the caller.
 struct Refusal {
-    reason: &'static str,
+    reason: Cow<'static, str>,
     error: GetError,
 }
 
 impl Refusal {
     /// A refusal with `reason` and the answer [`GetError::Unavailable`] with [`RETRY_AFTER`].
     fn new(reason: &'static str) -> Refusal {
-        Refusal { reason, error: unavailable() }
+        Refusal { reason: Cow::Borrowed(reason), error: unavailable() }
+    }
+
+    /// The refusal of a failed build with the code `code`: the reason `build_failed:<code>` (a code is lower case
+    /// letters and `_` only, `builds::failure_code`).
+    fn build_failed(code: &str) -> Refusal {
+        Refusal { reason: Cow::Owned(format!("build_failed:{code}")), error: unavailable() }
     }
 }
+
+/// The code of an open whose build has other inputs than the org (the shard checks them; ruling 2b of part 9-1).
+const PREBUILT_MISMATCH: &str = "prebuilt_mismatch";
 
 /// Why a request does not reach an open org.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -311,7 +332,20 @@ struct EntryState {
     /// The time of the start of the last request on the router's timer, in ms (the idle close, ruling 15).
     last_request_ms: i64,
     /// The reason of the last `refused` event since the last open (ruling 23): the same reason again writes no row.
-    last_refusal: Option<&'static str>,
+    last_refusal: Option<String>,
+    /// The last failed build at an open (R-11-1): an open with the same stamp in [`BUILD_RETRY`] starts no build.
+    failed_build: Option<FailedBuild>,
+}
+
+/// A failed build at an open (R-11-1).
+#[derive(Debug, Clone)]
+struct FailedBuild {
+    /// The stamp of the inputs that the build had.
+    stamp: String,
+    /// The code of the failure.
+    code: String,
+    /// Its time on the router's timer, in ms.
+    at: i64,
 }
 
 /// One org of the lifecycle.
@@ -369,6 +403,8 @@ enum Tried {
     Next,
     /// The open failed with the reason of its `refused` event (ruling 23); the caller gets [`GetError::Unavailable`].
     Failed(&'static str),
+    /// The shard refused the build: it has other inputs than the org (`prebuilt_mismatch`). The org left the shard.
+    Stale,
 }
 
 /// What the lifecycle shares.
@@ -1069,6 +1105,7 @@ impl Inner {
                     requests: 0,
                     last_request_ms: i64::MIN,
                     last_refusal: None,
+                    failed_build: None,
                 }),
                 changed: watch::channel(0).0,
                 waiting: watch::channel(0).0,
@@ -1121,13 +1158,13 @@ impl Inner {
 
     /// Records the refused open of the org `id` of `entry` with `reason` (ruling 23), once until the reason changes or
     /// the org opens: a client that tries an org each second does not write a row each second.
-    async fn refused(&self, entry: &Entry, id: &str, reason: &'static str) {
+    async fn refused(&self, entry: &Entry, id: &str, reason: &str) {
         {
             let mut state = entry.state();
-            if state.last_refusal == Some(reason) {
+            if state.last_refusal.as_deref() == Some(reason) {
                 return;
             }
-            state.last_refusal = Some(reason);
+            state.last_refusal = Some(reason.to_string());
         }
         self.event(id, REFUSED_EVENT, Some(reason)).await;
     }
@@ -1155,17 +1192,18 @@ impl Inner {
                 return Err(unavailable());
             }
         };
-        match self.open_row(slug, opener, &row).await {
+        match self.open_row(entry, opener, &row).await {
             Ok(open) => Ok(open),
             Err(Refusal { reason, error }) => {
-                self.refused(entry, &row.id, reason).await;
+                self.refused(entry, &row.id, &reason).await;
                 Err(error)
             }
         }
     }
 
     /// The open of the org `row` after its row was read: [`Inner::open_locked`] records each refusal as an event.
-    async fn open_row(&self, slug: &str, opener: Opener, row: &OrgRow) -> Result<OpenParts, Refusal> {
+    async fn open_row(&self, entry: &Entry, opener: Opener, row: &OrgRow) -> Result<OpenParts, Refusal> {
+        let slug = entry.slug.as_str();
         if opener != Opener::OwnOperation {
             match self.store.has_open_operation(&row.id).await {
                 Ok(false) => {}
@@ -1184,43 +1222,72 @@ impl Inner {
             tracing::error!(org = %slug, plan = %row.plan, app = %row.app, "router.toml has no plan or no app of the org; it does not open");
             return Err(Refusal::new("no_plan_or_app"));
         };
-        let Some(key) = row.build_key.as_deref().and_then(BuildKey::parse) else {
-            tracing::warn!(org = %slug, "the org has no valid build; a request does not start one, so it does not open");
+        if row.build_key.as_deref().and_then(BuildKey::parse).is_none() {
+            tracing::warn!(org = %slug, "the org has no valid build; it does not open");
             return Err(Refusal::new("no_build"));
-        };
+        }
         // A back-off also stops the close of a shard that refused it (M6): no new close with its drain at each request.
         if let Some(left) = self.placement.backing_off(slug) {
             tracing::info!(org = %slug, retry_after_ms = left.as_millis(), "the org backs off; it does not open now");
             return Err(Refusal {
-                reason: REFUSED_BACK_OFF,
+                reason: REFUSED_BACK_OFF.into(),
                 error: GetError::Unavailable { retry_after: left.max(Duration::from_secs(1)) },
             });
         }
-        self.free_holder(slug).await.map_err(|error| Refusal { reason: "held", error })?;
-        let contents = self.write_files(row, plan.clone()).await.map_err(|error| Refusal { reason: "org_files", error })?;
-        let _place = self.open_place(slug).await;
-        let build = self.builds.in_use(&key).map_err(|error| {
-            tracing::warn!(org = %slug, build = %key, error = %error, "the build of the org is deleted now; it does not open");
-            Refusal::new("build_deleted")
-        })?;
-        let body = OpenBody {
-            org: slug.to_string(),
-            app_dir: app_dir.clone(),
-            data: self.org_dir(slug).join("data"),
-            prebuilt: self.settings.root.join("builds").join(key.as_str()),
-            set: contents.set,
-            env_file: runtime_dir(&self.settings.root, slug).join(ENV_FILE),
-        };
+        self.free_holder(slug).await.map_err(|error| Refusal { reason: "held".into(), error })?;
+        let contents = self.files_now(row, plan).await?;
+        let stamp = self.builds.stamp(&OrgFiles::hash_contents(&contents));
+        // Ruling 10, R-11-1: a change of the plan, of an env source or of the binary since the build gives another
+        // stamp; the open builds first, under the org lock and in the pool of the builds, so the old build is never
+        // used with the new inputs. The build writes the org files.
+        let (mut row, mut rebuilt) = (row.clone(), false);
+        if row.inputs_hash.as_deref() != Some(stamp.as_str()) {
+            tracing::info!(org = %slug, "the plan, an env source or the binary changed since the build of the org; it builds before the open");
+            row = self.rebuild(entry, &row, app_dir, &stamp).await?;
+            rebuilt = true;
+        }
+        self.write_files(&row, &contents).await?;
+        let mut stale = false;
+        let mut nexts = 0;
         // Each `full` answer marks one more shard full; a new shard counts against `shards.max`, so the tries end.
-        for _ in 0..=self.settings.shards.max {
-            let handle = self.placement.shard_for(row, plan).await.map_err(|error| self.place_error(slug, &error))?;
+        while nexts <= self.settings.shards.max {
+            // A change of the app directory: the shard refused the build once (R-11-1). The build runs with no place of
+            // the opens, as the first one.
+            if stale {
+                tracing::info!(org = %slug, "the app directory changed since the build of the org; it builds before the open");
+                row = self.rebuild(entry, &row, app_dir, &stamp).await?;
+                (stale, rebuilt) = (false, true);
+            }
+            let _place = self.open_place(slug).await;
+            let Some(key) = row.build_key.as_deref().and_then(BuildKey::parse) else {
+                tracing::error!(org = %slug, "the org has no valid build after its build; it does not open");
+                return Err(Refusal::new("no_build"));
+            };
+            let build = self.builds.in_use(&key).map_err(|error| {
+                tracing::warn!(org = %slug, build = %key, error = %error, "the build of the org is deleted now; it does not open");
+                Refusal::new("build_deleted")
+            })?;
+            let body = OpenBody {
+                org: slug.to_string(),
+                app_dir: app_dir.clone(),
+                data: self.org_dir(slug).join("data"),
+                prebuilt: self.settings.root.join("builds").join(key.as_str()),
+                set: contents.set.clone(),
+                env_file: runtime_dir(&self.settings.root, slug).join(ENV_FILE),
+            };
+            let handle = self.placement.shard_for(&row, plan).await.map_err(|error| self.place_error(slug, &error))?;
             match self.try_open(&handle, &body).await {
                 Tried::Opened => {
                     self.placement.opened(slug);
                     self.event(&row.id, "open", Some(&handle.name)).await;
                     return Ok(OpenParts { id: row.id.clone(), handle, build });
                 }
-                Tried::Next => {}
+                Tried::Next => nexts += 1,
+                Tried::Stale if !rebuilt => stale = true,
+                Tried::Stale => {
+                    tracing::error!(org = %slug, "the shard refused the new build of the org (prebuilt_mismatch); it does not open");
+                    return Err(Refusal::new(PREBUILT_MISMATCH));
+                }
                 Tried::Failed(reason) => return Err(Refusal::new(reason)),
             }
         }
@@ -1228,39 +1295,78 @@ impl Inner {
         Err(Refusal::new("no_room"))
     }
 
+    /// Builds the org `row` with the stamp `stamp` at its open (R-11-1), and gives its row with the new build. A failed
+    /// build is recorded in `entry`: an open with the same stamp in [`BUILD_RETRY`] starts no build and is refused with
+    /// the same code. A build that could not start (busy, no slot) is not recorded.
+    async fn rebuild(&self, entry: &Entry, row: &OrgRow, app_dir: &Path, stamp: &str) -> Result<OrgRow, Refusal> {
+        let slug = row.slug.as_str();
+        let now = self.timer.now_ms();
+        let retry_ms = i64::try_from(BUILD_RETRY.as_millis()).unwrap_or(i64::MAX);
+        let recent = entry.state().failed_build.clone().filter(|failed| failed.stamp == stamp && now < failed.at.saturating_add(retry_ms));
+        if let Some(failed) = recent {
+            tracing::info!(org = %slug, code = %failed.code, "the last build of these inputs failed; no new build before its retry time");
+            return Err(Refusal::build_failed(&failed.code));
+        }
+        match self.builds.build_for(row, app_dir).await {
+            Ok(key) => {
+                entry.state().failed_build = None;
+                tracing::info!(org = %slug, build = %key, "the org is built for its open");
+                match self.store.org_by_slug(slug).await {
+                    Ok(Some(row)) => Ok(row),
+                    Ok(None) => Err(Refusal::new(REFUSED_STORE)),
+                    Err(error) => {
+                        tracing::error!(org = %slug, error = %error, "the store cannot read an org after its build");
+                        Err(Refusal::new(REFUSED_STORE))
+                    }
+                }
+            }
+            Err(error) => {
+                let code = error.code().to_string();
+                tracing::error!(org = %slug, code = %code, error = %error, "the build of the org at its open failed; it does not open");
+                if matches!(error, BuildError::Failed { .. }) {
+                    entry.state().failed_build = Some(FailedBuild { stamp: stamp.to_string(), code: code.clone(), at: now });
+                }
+                Err(Refusal::build_failed(&code))
+            }
+        }
+    }
+
     /// The directory `orgs/<slug>/`.
     fn org_dir(&self, slug: &str) -> PathBuf {
         self.settings.root.join("orgs").join(slug)
     }
 
-    /// Checks that the build of the org has the hash of its org files, then writes the files only when the files on
-    /// disk differ (M5): an outside request writes nothing to the disk when nothing changed, and a stale build writes
-    /// nothing.
-    async fn write_files(&self, row: &OrgRow, plan: crate::settings::PlanSettings) -> Result<OrgFilesContents, GetError> {
-        let (owned, settings) = (row.clone(), Arc::clone(&self.settings));
-        let expected = row.inputs_hash.clone();
-        let written = ferrobase_spawn::spawn_blocking(move || -> Result<Option<OrgFilesContents>, OrgFilesError> {
-            let contents = OrgFiles::contents(&owned, &plan, &settings)?;
-            if expected.as_deref() != Some(OrgFiles::hash_contents(&contents).0.as_str()) {
-                return Ok(None);
+    /// The org files of `row` of the plan `plan` now, with no write.
+    async fn files_now(&self, row: &OrgRow, plan: &crate::settings::PlanSettings) -> Result<OrgFilesContents, Refusal> {
+        let (owned, plan, settings) = (row.clone(), plan.clone(), Arc::clone(&self.settings));
+        let read = ferrobase_spawn::spawn_blocking(move || OrgFiles::contents(&owned, &plan, &settings)).await;
+        match read {
+            Ok(Ok(contents)) => Ok(contents),
+            Ok(Err(error)) => {
+                tracing::error!(org = %row.slug, error = %error, "the org files cannot be made; the org does not open");
+                Err(Refusal::new(REFUSED_ORG_FILES))
             }
-            OrgFiles::write_if_changed(&owned, &settings, &contents)?;
-            Ok(Some(contents))
-        })
-        .await;
+            Err(error) => {
+                tracing::error!(org = %row.slug, error = %error, "the read of the org files stopped; the org does not open");
+                Err(Refusal::new(REFUSED_ORG_FILES))
+            }
+        }
+    }
+
+    /// Writes the org files `contents` of `row` only when the files on disk differ (M5): an outside request writes
+    /// nothing to the disk when nothing changed.
+    async fn write_files(&self, row: &OrgRow, contents: &OrgFilesContents) -> Result<(), Refusal> {
+        let (owned, contents, settings) = (row.clone(), contents.clone(), Arc::clone(&self.settings));
+        let written = ferrobase_spawn::spawn_blocking(move || OrgFiles::write_if_changed(&owned, &settings, &contents)).await;
         match written {
-            Ok(Ok(Some(contents))) => Ok(contents),
-            Ok(Ok(None)) => {
-                tracing::warn!(org = %row.slug, "the build of the org is older than its org files; a request does not start a build, so it does not open");
-                Err(unavailable())
-            }
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => {
                 tracing::error!(org = %row.slug, error = %error, "the org files cannot be written; the org does not open");
-                Err(unavailable())
+                Err(Refusal::new(REFUSED_ORG_FILES))
             }
             Err(error) => {
                 tracing::error!(org = %row.slug, error = %error, "the write of the org files stopped; the org does not open");
-                Err(unavailable())
+                Err(Refusal::new(REFUSED_ORG_FILES))
             }
         }
     }
@@ -1281,7 +1387,7 @@ impl Inner {
             PlaceError::BackOff { retry_after } => {
                 tracing::info!(org = %slug, retry_after_ms = retry_after.as_millis(), "the org backs off; it does not open now");
                 Refusal {
-                    reason: REFUSED_BACK_OFF,
+                    reason: REFUSED_BACK_OFF.into(),
                     error: GetError::Unavailable { retry_after: (*retry_after).max(Duration::from_secs(1)) },
                 }
             }
@@ -1369,6 +1475,12 @@ impl Inner {
                 let _ = self.give_back_logged(slug, handle).await;
                 self.placement.open_failed(slug, generation);
                 Tried::Failed(OPEN_FAILED)
+            }
+            // The app directory changed since the build (R-11-1): no back-off, the caller builds once and tries again.
+            Some(PREBUILT_MISMATCH) => {
+                tracing::info!(org = %slug, shard = %handle.name, "the build of the org has other inputs than its app now");
+                self.leave(slug, handle).await;
+                Tried::Stale
             }
             Some(code) => {
                 tracing::error!(org = %slug, shard = %handle.name, code, "the shard refused the open of the org");
