@@ -2,12 +2,13 @@
 //! lowering step, its errors and its stub of React Native's HMR client (spec 8 of part 5e).
 use crate::native_app;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
-    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions, NativeTask,
+    BundleError, Bytecode, Cancel, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions, NativeTask,
     Platform, build_native, head_line,
 };
 use native_app::{App, fixture, options};
@@ -626,6 +627,77 @@ async fn a_deleted_class_file_that_is_no_module_makes_the_style_module_again() {
     std::fs::remove_file(&classes).unwrap();
     let task = dev.change(&[change(classes, ChangeKind::Delete)]).await;
     assert!(!output(Platform::Ios, &task).chunk.contains("7919357"), "the style module keeps the class of the deleted file");
+    dev.close().await.unwrap();
+}
+
+/// The paths of a set of failed imports (`DevNative::missing`), as a set.
+fn missing_paths(missing: &MissingSet) -> BTreeSet<PathBuf> {
+    missing.paths.keys().cloned().collect()
+}
+
+/// Writes `app/index.tsx` as `home` with an import of `freshValue` from `specifier` and a use of it; returns its path.
+fn home_importing(app: &App, home: &str, specifier: &str) -> PathBuf {
+    app.write(
+        "app/index.tsx",
+        format!("import {{ freshValue }} from '{specifier}'\n{home}\n(globalThis as Record<string, unknown>).freshValue = freshValue\n"),
+    )
+}
+
+/// Plan nb-g40, Task 3 (R2, R3): a failed relative import of app code records each path that would resolve it, by the
+/// resolver's own options (with the platform extensions); a good build after the new file leaves no record. A read of
+/// the importer again drops its record (the `transform` hook): a failed import of another name, then none.
+#[tokio::test]
+async fn a_failed_import_records_the_paths_that_would_resolve_it() {
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    output(Platform::Ios, &task);
+    let home = app.read("app/index.tsx");
+    let index = home_importing(&app, &home, "../lib/fresh-value");
+    let task = dev.change(&[update(index.clone())]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    let lib = app.root.join("lib");
+    let paths = missing_paths(&missing);
+    let names = ["fresh-value.ts", "fresh-value.tsx", "fresh-value.ios.ts", "fresh-value.native.ts"];
+    for name in names.into_iter().chain(["fresh-value/index.ts", "fresh-value/package.json"]) {
+        assert!(paths.contains(&lib.join(name)), "{name}: {paths:#?}");
+    }
+    assert!(!paths.contains(&lib.join("platform.native.ts")), "{paths:#?}");
+    assert_eq!(missing.paths.get(&lib.join("fresh-value.ts")), Some(&BTreeSet::from([index.display().to_string()])));
+
+    let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!(dev.missing(), MissingSet::default());
+
+    home_importing(&app, &home, "../lib/other-value");
+    let task = dev.change(&[update(index.clone())]).await;
+    errors(&task);
+    assert!(missing_paths(&dev.missing()).contains(&lib.join("other-value.ts")), "{:#?}", dev.missing());
+    app.write("app/index.tsx", &home);
+    let task = dev.change(&[update(index)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!(dev.missing(), MissingSet::default(), "the read of the importer again kept its record");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 3 (R2): a failed import of an asset records the plain name and each scale name that Metro's
+/// `resolveAsset` tries (`assetResolutions`: 1, 1.5, 2, 3, 4).
+#[tokio::test]
+async fn an_asset_import_that_failed_records_its_scale_names() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let index = app.write("app/index.tsx", format!("import fresh from '../assets/fresh.png'\n{home}\nexport const freshAsset = fresh\n"));
+    let task = dev.change(&[update(index)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let assets = app.root.join("assets");
+    let expected: BTreeSet<PathBuf> =
+        ["fresh.png", "fresh@1x.png", "fresh@1.5x.png", "fresh@2x.png", "fresh@3x.png", "fresh@4x.png"].iter().map(|name| assets.join(name)).collect();
+    let paths = missing_paths(&dev.missing());
+    assert!(expected.is_subset(&paths), "{:#?}", expected.difference(&paths).collect::<Vec<_>>());
     dev.close().await.unwrap();
 }
 

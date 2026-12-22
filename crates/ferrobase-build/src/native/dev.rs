@@ -384,6 +384,12 @@ impl DevNative {
             .collect()
     }
 
+    /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3), as `DevWeb::missing`.
+    #[must_use]
+    pub fn missing(&self) -> crate::MissingSet {
+        crate::MissingSet::default()
+    }
+
     /// How many times the lowering step ran for a whole chunk (for a test).
     #[cfg(feature = "test-support")]
     #[must_use]

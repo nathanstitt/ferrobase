@@ -391,6 +391,34 @@ fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// What the failed imports of app code of one dev engine would read (plan nb-g40, R2): the exact paths that would
+/// resolve one, and the directories below which a new file can resolve one, each with the importers (module ids) of
+/// those imports. The session passes a change of a file that is no module of the engine only when it is in this set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MissingSet {
+    /// Each exact path, with the importers of the failed imports that it would resolve.
+    pub paths: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Each root (a package root of a bare subpath or of a `#imports` name), with the importers of its failed imports.
+    pub roots: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+impl MissingSet {
+    /// Whether no failed import is recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.roots.is_empty()
+    }
+
+    /// The importers whose failed import a Create of `path` (a file or a directory) can repair: an exact path is `path`
+    /// or below it (a directory moved in), or a root is at or below `path`, or holds it (R4).
+    #[must_use]
+    pub fn importers_of(&self, path: &Path) -> BTreeSet<String> {
+        let exact = self.paths.iter().filter(|(exact, _)| exact.starts_with(path));
+        let roots = self.roots.iter().filter(|(root, _)| root.starts_with(path) || path.starts_with(root));
+        exact.chain(roots).flat_map(|(_, importers)| importers.iter().cloned()).collect()
+    }
+}
+
 /// The paths and roots that one failed import would be repaired by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MissingImport {

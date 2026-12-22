@@ -1,8 +1,9 @@
 //! `DevWeb`, the web engine of `ferrobase dev` (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, sections 9 and
 //! 10): its tasks, its clients, the observer client that says what a page would get, and its lazy compiles.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::Diagnostic;
+use ferrobase_build::{Diagnostic, MissingSet};
 use ferrobase_build::dev::{
     ChangeKind, ClientUpdate, DevOptions, DevOutput, DevWeb, FileChange, LazyChunk, LazyError, OBSERVER, PageChange, Patch, Task,
 };
@@ -157,16 +158,7 @@ async fn a_syntax_error_then_its_fix() {
 /// Makes `node_modules` of `app` a directory of links to each entry of the example's, with a copy of the package
 /// `name` in place of its link, and returns the directory of the copy.
 fn own_package(app: &App, name: &str) -> PathBuf {
-    let modules = app.root.join("node_modules");
-    let example = std::fs::read_link(&modules).unwrap();
-    std::fs::remove_file(&modules).unwrap();
-    std::fs::create_dir(&modules).unwrap();
-    for entry in std::fs::read_dir(&example).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name() != name {
-            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
-        }
-    }
+    let (modules, example) = modules_of_links(app, name);
     let package = example.join(name).canonicalize().unwrap();
     for entry in walkdir::WalkDir::new(&package).into_iter().filter_map(Result::ok) {
         let target = modules.join(name).join(entry.path().strip_prefix(&package).unwrap());
@@ -177,6 +169,22 @@ fn own_package(app: &App, name: &str) -> PathBuf {
         }
     }
     modules.join(name)
+}
+
+/// Makes `node_modules` of `app` a directory of links to each entry of the example's but `except`; returns it and the
+/// example's `node_modules`.
+fn modules_of_links(app: &App, except: &str) -> (PathBuf, PathBuf) {
+    let modules = app.root.join("node_modules");
+    let example = std::fs::read_link(&modules).unwrap();
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(&example).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != except {
+            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+        }
+    }
+    (modules, example)
 }
 
 /// No page is connected: the task gives no update, and `page_change` is what a page would get, from the observer
@@ -997,4 +1005,94 @@ fn the_native_only_files_are_the_source_files_of_a_native_platform() {
     for path in ["lib/platform.ts", "lib/platform.web.ts", "native.ts", "a.native.css", "lib/native/a.ts", "ios.android", "a.native"] {
         assert!(!DevWeb::native_only(Path::new(path)), "{path}");
     }
+}
+
+/// The paths of a set of failed imports (`DevWeb::missing`), as a set.
+fn missing_paths(missing: &MissingSet) -> BTreeSet<PathBuf> {
+    missing.paths.keys().cloned().collect()
+}
+
+/// The roots of a set of failed imports, as a set.
+fn missing_roots(missing: &MissingSet) -> BTreeSet<PathBuf> {
+    missing.roots.keys().cloned().collect()
+}
+
+/// Writes `app/notes/index.tsx` with an import of `name` from `specifier` and a use of it; returns its path.
+fn notes_importing(app: &App, name: &str, specifier: &str) -> PathBuf {
+    let notes = app.read("app/notes/index.tsx");
+    app.write("app/notes/index.tsx", format!("import {{ {name} }} from '{specifier}'\n{notes}\nexport const usesFresh = () => {name}\n"))
+}
+
+/// Plan nb-g40, Task 3 (R2, R3): a failed relative import of app code records each path that would resolve it, by the
+/// resolver's own options; a good build after the new file leaves no record.
+#[tokio::test]
+async fn a_failed_import_records_the_paths_that_would_resolve_it() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    let task = dev.change(&[change(notes.clone(), ChangeKind::Update)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    let lib = app.root.join("lib");
+    let paths = missing_paths(&missing);
+    for name in ["fresh-value.ts", "fresh-value.tsx", "fresh-value/index.ts", "fresh-value/package.json"] {
+        assert!(paths.contains(&lib.join(name)), "{name}: {paths:#?}");
+    }
+    assert!(!paths.contains(&lib.join("shared.tsx")), "{paths:#?}");
+    let importers = BTreeSet::from([notes.display().to_string()]);
+    assert_eq!(missing.paths.get(&lib.join("fresh-value.ts")), Some(&importers));
+    assert_eq!(missing_roots(&missing), BTreeSet::new());
+
+    let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    output(&task);
+    assert_eq!(dev.missing(), MissingSet::default());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 3 (R2): a failed import of a bare subpath of a linked package (a directory outside
+/// `node_modules`, linked into it) records the package's canonical root and its `package.json`.
+#[tokio::test]
+async fn a_failed_import_of_a_bare_subpath_of_a_linked_package_records_its_root() {
+    let app = App::new();
+    let (modules, _) = modules_of_links(&app, "@x");
+    app.write("linked-x/package.json", "{ \"name\": \"@x/linked\", \"version\": \"0.0.0\" }\n");
+    app.write("linked-x/sub/old.ts", "export const old = 1\n");
+    std::fs::create_dir(modules.join("@x")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("linked-x"), modules.join("@x/linked")).unwrap();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "fresh", "@x/linked/sub/new");
+    let task = dev.change(&[change(notes.clone(), ChangeKind::Update)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    let root = app.root.join("linked-x");
+    assert_eq!(missing_roots(&missing), BTreeSet::from([root.clone()]));
+    assert_eq!(missing.roots.get(&root), Some(&BTreeSet::from([notes.display().to_string()])));
+    assert!(missing_paths(&missing).contains(&root.join("package.json")), "{:#?}", missing.paths);
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 3 (R2): a failed `#imports` import records the importer's package root and its `package.json`.
+#[tokio::test]
+async fn a_failed_hash_import_records_the_package_root() {
+    let app = App::new();
+    let manifest = app.read("package.json").replacen('{', "{\n    \"imports\": { \"#x/*\": \"./lib/x/*.ts\" },", 1);
+    app.write("package.json", manifest);
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "fresh", "#x/fresh");
+    let task = dev.change(&[change(notes.clone(), ChangeKind::Update)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    assert_eq!(missing_roots(&missing), BTreeSet::from([app.root.clone()]));
+    assert!(missing_paths(&missing).contains(&app.root.join("package.json")), "{:#?}", missing.paths);
+    dev.close().await.unwrap();
 }

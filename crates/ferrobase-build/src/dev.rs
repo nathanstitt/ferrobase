@@ -541,6 +541,12 @@ impl DevWeb {
             .collect()
     }
 
+    /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3).
+    #[must_use]
+    pub fn missing(&self) -> crate::MissingSet {
+        crate::MissingSet::default()
+    }
+
     /// Whether the build prepares React Fast Refresh (the option of the start).
     #[must_use]
     pub fn fast_refresh(&self) -> bool {
