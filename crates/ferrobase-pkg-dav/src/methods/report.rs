@@ -1,6 +1,7 @@
 //! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12). The file home and the root
 //! folder of an entry are not one scope, so they do not support it (403 `supported-report`), and no other report of a
-//! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2).
+//! file resource exists in dav-2. A `Depth` other than `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
+//! goes to [`crate::caldav::query`].
 
 use axum::body::Body;
 use axum::http::HeaderMap;
@@ -13,6 +14,7 @@ use crate::path::{DavPath, Href};
 use crate::props::prop_values;
 use crate::resolve::{Resource, text_of};
 use crate::sync::{SyncMember, SyncScope, sync_collection};
+use crate::xml::names::NS_CALDAV;
 use crate::xml::read::{PropRequest, RequestBody};
 use crate::xml::write::{MsResponse, Multistatus};
 
@@ -37,6 +39,12 @@ fn check_depth(headers: &HeaderMap) -> Result<(), DavError> {
 pub async fn report(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, root, path, resource, .. } = *target;
     let request = xml_body(state, body).await?;
+    if let Some(RequestBody::Other { root: name, raw }) = &request
+        && name.ns == NS_CALDAV
+        && name.local == "calendar-query"
+    {
+        return crate::caldav::query::calendar_query(target, headers, raw).await;
+    }
     let Some(RequestBody::SyncCollection { token, level, limit, props }) = request else {
         return Err(match request {
             None => DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" },

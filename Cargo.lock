@@ -1753,6 +1753,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "proptest",
+ "quick-xml 0.42.0",
  "rcgen",
  "reqwest",
  "rolldown",

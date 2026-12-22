@@ -61,6 +61,7 @@ mod dav_cal_collections;
 mod dav_cal_example;
 mod dav_cal_get;
 mod dav_cal_put;
+mod dav_cal_query;
 mod dav_copymove;
 mod dav_example;
 mod dav_files;

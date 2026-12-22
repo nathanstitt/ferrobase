@@ -424,7 +424,7 @@ impl Live<'_> {
 
 /// True when `error` is about the text of one object only: a failed or refusing hook, a row that is gone (404) or too
 /// large (507). Each other error (a stopped read, a fault) is of the whole request.
-fn no_text_of_one(error: &DavError) -> bool {
+pub(crate) fn no_text_of_one(error: &DavError) -> bool {
     matches!(error, DavError::HookFailed { .. } | DavError::HookRefused { .. } | DavError::Status { status: 404 | 507, .. })
 }
 
@@ -467,6 +467,22 @@ pub async fn prop_values(
     resource: &Resource,
     request: &PropRequest,
     walker: &mut Walker,
+) -> Result<Vec<PropStat>, DavError> {
+    prop_values_with(target, path, resource, request, walker, None).await
+}
+
+/// [`prop_values`], with the ETag and the length of the text of a calendar object that the caller already made (`known`):
+/// a REPORT that has the text of each object does not make it again for `getetag` and `getcontentlength`.
+///
+/// # Errors
+/// As [`prop_values`].
+pub(crate) async fn prop_values_with(
+    target: &Target<'_>,
+    path: &DavPath,
+    resource: &Resource,
+    request: &PropRequest,
+    walker: &mut Walker,
+    known: Option<(String, usize)>,
 ) -> Result<Vec<PropStat>, DavError> {
     let Target { state, user, mapping, root, .. } = *target;
     let view = match resource {
@@ -514,6 +530,7 @@ pub async fn prop_values(
     let dav = crate::xml::names::NS_DAV;
     let wants_text = matches!(request, PropRequest::AllProp { .. }) || names_it(dav, "getetag") || names_it(dav, "getcontentlength");
     let object = match resource {
+        Resource::CalObject(..) if wants_text && known.is_some() => known,
         // A text that this one object cannot give (a failed or refusing `read` hook, S33; a row that went away or is
         // too large since the listing) leaves the two properties out (404), not the answer of the other members; each
         // of these has its own log line. A stopped read or a fault of the storage (503, 500) fails the request.

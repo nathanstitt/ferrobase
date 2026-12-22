@@ -193,16 +193,44 @@ fn write_response(out: &mut String, response: &MsResponse) {
     out.push_str("</D:response>");
 }
 
+/// The prolog and the start tag of a multistatus.
+fn open_multistatus() -> String {
+    let mut out = String::from(PROLOG);
+    out.push_str("<D:multistatus");
+    for (prefix, ns) in PREFIXES {
+        let _ = write!(out, " xmlns:{prefix}=\"{ns}\"");
+    }
+    out.push('>');
+    out
+}
+
+/// The XML of one response, so that a writer of a long answer can count its bytes as it goes (plan dav-3, P6).
+pub(crate) fn response_xml(response: &MsResponse) -> String {
+    let mut out = String::new();
+    write_response(&mut out, response);
+    out
+}
+
+/// The 207 response of a multistatus whose responses are the XML `parts` (each from [`response_xml`]).
+pub(crate) fn multistatus_of_parts(parts: &str) -> Response {
+    let mut out = open_multistatus();
+    out.push_str(parts);
+    out.push_str("</D:multistatus>");
+    multistatus_response(out.into_bytes())
+}
+
+fn multistatus_response(bytes: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::MULTI_STATUS;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_CONTENT_TYPE));
+    response
+}
+
 impl Multistatus {
     /// The bytes of the body.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = String::from(PROLOG);
-        out.push_str("<D:multistatus");
-        for (prefix, ns) in PREFIXES {
-            let _ = write!(out, " xmlns:{prefix}=\"{ns}\"");
-        }
-        out.push('>');
+        let mut out = open_multistatus();
         for response in &self.responses {
             write_response(&mut out, response);
         }
@@ -216,9 +244,6 @@ impl Multistatus {
     /// The 207 response with the body.
     #[must_use]
     pub fn to_response(&self) -> Response {
-        let mut response = Response::new(Body::from(self.to_bytes()));
-        *response.status_mut() = StatusCode::MULTI_STATUS;
-        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(XML_CONTENT_TYPE));
-        response
+        multistatus_response(self.to_bytes())
     }
 }
