@@ -87,6 +87,32 @@ pub fn app_key(package_json: &Value, key: AppKey) -> Result<Option<&Value>, NotA
     Ok(section(package_json)?.and_then(|keys| keys.get(key.name())))
 }
 
+/// The value of the dotted `key` below `ferrobase` in `package_json` (`seed.clock` is `ferrobase.seed.clock`), when its
+/// first part is a key of the list and the value is there and is not null. A first part that is not in the list, or a
+/// `ferrobase` that is not an object, gives `None`: the start refuses both.
+#[must_use]
+pub(crate) fn app_value<'a>(package_json: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut parts = key.split('.');
+    let top = AppKey::from_name(parts.next()?)?;
+    below(app_key(package_json, top).ok()??, parts)
+}
+
+/// The value of the dotted `key` below `ferrobase` in `package_json`, also below a top key that is not in the list.
+/// Only for a refusal: the layers refuse a secret, a deployment value or a key of the shard in `package.json` wherever
+/// it is, with a text that names the key. A read takes [`app_value`] or [`app_key`].
+#[must_use]
+pub(crate) fn value_to_refuse<'a>(package_json: &'a Value, key: &str) -> Option<&'a Value> {
+    below(section(package_json).ok()??.get(key.split('.').next()?)?, key.split('.').skip(1))
+}
+
+/// The value at the `parts` below `at`, when it is there and is not null.
+fn below<'a, 'p>(mut at: &'a Value, parts: impl Iterator<Item = &'p str>) -> Option<&'a Value> {
+    for part in parts {
+        at = at.get(part)?;
+    }
+    (!at.is_null()).then_some(at)
+}
+
 /// The first key of `ferrobase` in `package_json` that is not in [`AppKey::ALL`], or `None`.
 ///
 /// # Errors
@@ -102,7 +128,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{AppKey, NotAnObject, app_key, unknown_app_key};
+    use super::{AppKey, NotAnObject, app_key, app_value, unknown_app_key, value_to_refuse};
 
     #[test]
     fn each_name_gives_its_key() {
@@ -130,5 +156,18 @@ mod tests {
         assert_eq!(unknown_app_key(&json!({ "ferrobase": { "auth": {} } })), Ok(None));
         assert_eq!(app_key(&json!({ "ferrobase": [] }), AppKey::Auth), Err(NotAnObject));
         assert_eq!(unknown_app_key(&json!({ "ferrobase": "x" })), Err(NotAnObject));
+    }
+
+    #[test]
+    fn a_value_is_read_only_below_a_key_of_the_list_and_refused_below_any_key() {
+        let package = json!({ "ferrobase": { "seed": { "clock": "today", "env": null }, "zzz": { "x": 1 } } });
+        assert_eq!(app_value(&package, "seed.clock"), Some(&json!("today")));
+        assert_eq!(app_value(&package, "seed.env"), None, "a null is not a value");
+        assert_eq!(app_value(&package, "zzz.x"), None);
+        assert_eq!(value_to_refuse(&package, "zzz.x"), Some(&json!(1)));
+        assert_eq!(value_to_refuse(&package, "seed.clock"), Some(&json!("today")));
+        assert_eq!(value_to_refuse(&package, "seed.env"), None);
+        assert_eq!(app_value(&json!({ "ferrobase": 1 }), "seed.clock"), None);
+        assert_eq!(value_to_refuse(&json!({ "ferrobase": 1 }), "seed.clock"), None);
     }
 }
