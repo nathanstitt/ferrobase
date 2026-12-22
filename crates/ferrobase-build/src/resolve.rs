@@ -319,8 +319,8 @@ impl AliasEntries {
         kind: rolldown_common::ImportKind,
     ) -> Result<Option<(String, PathBuf)>, BuildError> {
         let Some((lexical, package)) = alias_package(&self.app, target) else { return Ok(None) };
-        let Some(json) = std::fs::read_to_string(package.join("package.json"))
-            .ok()
+        // The guards of a read in a resolve hook (no link, no FIFO, a size cap), with the package as the only root.
+        let Some(json) = read_package_json(&package.join("package.json"), std::slice::from_ref(&package))
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         else {
             return Ok(None);
@@ -535,7 +535,7 @@ pub(crate) fn failed_import_reads(
     (paths, roots)
 }
 
-/// The most bytes of a `package.json` that [`missing_paths`] reads: a larger file is not read.
+/// The most bytes of a `package.json` that [`missing_paths`] and [`AliasEntries`] read: a larger file is not read.
 const PACKAGE_JSON_CAP: u64 = 1 << 20;
 
 /// The most (importer, specifier) pairs that one [`MissingImports`] keeps (plan nb-g40, R3).
@@ -1288,5 +1288,23 @@ mod tests {
             }
             other => panic!("the exports file outside the package was taken: {other:?}"),
         }
+    }
+
+    /// The `package.json` of an aliased package is read with the guards of [`read_package_json`]: a `package.json`
+    /// that is a link is not read, so the alias result stands.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_alias_does_not_read_a_package_json_that_is_a_link() {
+        let (_dir, app) = alias_app(DUAL_ALIASES);
+        let package = app.join("node_modules/fx-dual");
+        dual_package(&package, DUAL);
+        std::fs::rename(package.join("package.json"), app.join("fx-dual.json")).unwrap();
+        std::os::unix::fs::symlink(app.join("fx-dual.json"), package.join("package.json")).unwrap();
+        assert_eq!(entry(&app, "fx-dual", rolldown_common::ImportKind::Import), None);
+        // Twin: the same file in place is read.
+        std::fs::remove_file(package.join("package.json")).unwrap();
+        std::fs::rename(app.join("fx-dual.json"), package.join("package.json")).unwrap();
+        let package = package.canonicalize().unwrap();
+        assert_eq!(entry(&app, "fx-dual", rolldown_common::ImportKind::Import), Some(("fx-dual".to_string(), package.join("esm.js"))));
     }
 }
