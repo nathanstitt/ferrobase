@@ -281,6 +281,11 @@ struct Probe {
     joins: Arc<tokio::sync::RwLock<()>>,
     /// The `hello`s that wait at that gate now.
     at_join: AtomicUsize,
+    /// Each client text or binary frame takes a read guard between its read (from the socket or from the queue of
+    /// frames) and its handling; `Hub::hold_frame_handles` holds the write guard.
+    frames: Arc<tokio::sync::RwLock<()>>,
+    /// The client frames that wait at that gate now.
+    at_frame: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -297,6 +302,17 @@ async fn wait_at_join(hub: &Hub) {
     hub.slots.changed();
     drop(probe.joins.read().await);
     probe.at_join.fetch_sub(1, Ordering::SeqCst);
+    hub.slots.changed();
+}
+
+/// Waits while a test holds the gate of the frames (`Hub::hold_frame_handles`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_frame(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    probe.at_frame.fetch_add(1, Ordering::SeqCst);
+    hub.slots.changed();
+    drop(probe.frames.read().await);
+    probe.at_frame.fetch_sub(1, Ordering::SeqCst);
     hub.slots.changed();
 }
 
@@ -997,6 +1013,21 @@ impl Hub {
     #[must_use]
     pub fn hellos_at_join(&self) -> usize {
         self.slots.probe.at_join.load(Ordering::SeqCst)
+    }
+
+    /// Makes each client text or binary frame wait between its read (from the socket or from the queue of frames) and
+    /// its handling, until the guard is dropped. A test hook: a revoke in that gap must still refuse the frame.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_frame_handles(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.frames.clone().write_owned().await
+    }
+
+    /// The client frames that wait at the gate of [`Hub::hold_frame_handles`] now. A test reading; [`Hub::until`] sees
+    /// each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn frames_at_handle(&self) -> usize {
+        self.slots.probe.at_frame.load(Ordering::SeqCst)
     }
 
     /// The connection tasks that wait at the gate of [`Hub::hold_closes`] now: each has sent its close frame. A test
@@ -5253,6 +5284,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         let queued_work = if let Some(commit) = connection.next_queued_commit() {
             Some(connection.handle_commit(commit).await)
         } else if let Some(frame) = connection.next_queued_frame() {
+            #[cfg(feature = "test-support")]
+            wait_at_frame(&connection.hub).await;
             Some(match frame {
                 QueuedFrame::Text(text) => connection.on_text(&text).await,
                 QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
@@ -5339,6 +5372,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
+                #[cfg(feature = "test-support")]
+                if matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_)))) {
+                    wait_at_frame(&connection.hub).await;
+                }
                 match frame {
                     None | Some(Ok(Message::Close(_))) => break,
                     Some(Err(failure)) => {
