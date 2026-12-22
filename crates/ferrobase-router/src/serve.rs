@@ -210,6 +210,9 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
     ops.resume(admin.resume_purges()).await;
+    // B2: a restore that fails later (for example while the root helper is lost) is tried again with no restart.
+    let admin = Arc::new(admin);
+    let restores = admin.start_restore_retry().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = admin::bind(&root)?;
@@ -227,7 +230,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     stdout.flush()?;
     drop(stdout);
     tokio::select! {
-        () = admin::serve(listener, Arc::new(admin)) => {}
+        () = admin::serve(listener, Arc::clone(&admin)) => {}
         () = front.serve(http) => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
@@ -235,6 +238,7 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     tracing::info!("the router stops");
     // No park and no stop of an empty shard runs during the stop.
     drop(sweep);
+    drop(restores);
     stop(&front, &shards, &placement, &*timer).await;
     std::fs::remove_file(&socket)?;
     if let Some(delivery) = log {

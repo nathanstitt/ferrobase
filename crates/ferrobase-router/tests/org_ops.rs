@@ -1259,6 +1259,51 @@ fn g14_a_failed_restore_keeps_the_org_closed_until_a_restore_ends() {
     });
 }
 
+/// G14 (B1): a second operation over an operation that a failed restore left open is refused with 409
+/// `operation_open`: it does not copy the data that was not restored and does not open the org. The twin: the first
+/// operation of the org passed.
+#[tokio::test]
+async fn g14_a_second_operation_over_a_failed_restore_is_refused() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+    world.gate("fail-build");
+    world.ops.fail_next_restore();
+    let error = world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
+    assert_eq!(error.code, "operation_failed", "{error}");
+    std::fs::remove_file(world.gates.join("fail-build")).unwrap();
+    let open = world.store.open_operations().await.unwrap();
+    assert_eq!(open.len(), 1, "the operation stays open");
+    let error = world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
+    assert_eq!((error.code, error.status), ("operation_open", 409), "{error}");
+    let still = world.store.open_operations().await.unwrap();
+    assert_eq!(still.iter().map(|op| op.id).collect::<Vec<_>>(), vec![open[0].id], "no second operation starts");
+    assert!(!pre_op_dir(&world.root, "acme", open[0].id + 1).exists(), "no second copy");
+    assert_eq!(world.hello("acme").await, "503", "the org stays closed");
+}
+
+/// G14 (B2): a restore that failed is tried again with no restart of the router: the retry restores the copy and the
+/// old build, ends the operation, and the org opens with its old data. The twin: before the retry the org stays closed.
+#[tokio::test]
+async fn g14_the_retry_restores_a_failed_restore_with_no_restart() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+    world.gate("fail-build");
+    world.ops.fail_next_restore();
+    let error = world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
+    assert_eq!(error.code, "operation_failed", "{error}");
+    std::fs::remove_file(world.gates.join("fail-build")).unwrap();
+    assert_eq!(world.hello("acme").await, "503", "the org stays closed before the retry");
+    let tried = tokio::time::timeout(HANG_GUARD, world.admin.retry_restores()).await.expect("the retry ended");
+    assert_eq!(tried, ["acme".to_string()]);
+    assert!(world.store.open_operations().await.unwrap().is_empty(), "the operation ended");
+    let operations = world.operations("acme").await;
+    assert_eq!(operations.last().unwrap(), &("upgrade".to_string(), OPERATION_RESTORED.to_string()), "{operations:?}");
+    assert_eq!(world.hello("acme").await, "extra 1.0.0");
+    assert!(tokio::time::timeout(HANG_GUARD, world.admin.retry_restores()).await.expect("the retry ended").is_empty());
+}
+
 /// G6 (ruling 20): a router that stops between the command and the build restores the org at its next start.
 #[test]
 fn g6_a_stop_between_the_command_and_the_build_restores_at_the_start() {

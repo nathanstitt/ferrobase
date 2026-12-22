@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_sync::time::Timer;
+use ferrobase_sync::time::{Every, Timer, TimerError, every};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -41,10 +41,14 @@ use tokio::{
 };
 
 use crate::{
+    packages::OPERATION_RESTORING,
     root::Root,
     settings::RouterSettings,
-    store::{EventRow, NewOrg, OrgChange, OrgRow, OrgStatus, Store, StoreError},
+    store::{EventRow, NewOrg, OperationRow, OrgChange, OrgRow, OrgStatus, Store, StoreError},
 };
+
+/// The time between two tries of the restores that failed (B2): the time of the idle sweep.
+pub const RESTORE_RETRY_EVERY: Duration = crate::idle::SWEEP_EVERY;
 
 /// The path of the admin socket below the root (ruling 3).
 pub const ADMIN_SOCKET: &str = "control/admin.sock";
@@ -331,6 +335,12 @@ pub trait AdminHooks: Send + Sync {
     fn on_shard_list(&self) -> OpFuture<'_> {
         Box::pin(std::future::ready(Err(AdminError::not_ready("shard list"))))
     }
+    /// The next try of the restore of `operation` of `org` (B2): an earlier restore failed and left it
+    /// [`OPERATION_RESTORING`], and no op holds the slug now. By default nothing.
+    fn on_retry_restore<'a>(&'a self, org: &'a OrgRow, operation: &'a OperationRow) -> HookFuture<'a> {
+        let _ = (org, operation);
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// The hooks of this part: each does nothing.
@@ -462,6 +472,56 @@ impl Admin {
         Some(SlugLock { locks: Arc::clone(&self.locks), slug: slug.to_owned(), guard: Some(guard?) })
     }
 
+    /// B2: tries again the restore of each operation that a failed restore left [`OPERATION_RESTORING`], when no op
+    /// holds the lock of its slug (an operation that runs holds it, so it is never touched). Gives the slugs that it
+    /// tried. A failure has one `error` line, and the next try comes after [`RESTORE_RETRY_EVERY`].
+    pub async fn retry_restores(&self) -> Vec<String> {
+        let operations = match self.store.open_operations().await {
+            Ok(operations) => operations,
+            Err(error) => {
+                tracing::error!(error = %error, "the store cannot read the operations with no end; no failed restore is tried again");
+                return Vec::new();
+            }
+        };
+        let restoring: Vec<OperationRow> = operations.into_iter().filter(|operation| operation.state == OPERATION_RESTORING).collect();
+        if restoring.is_empty() {
+            return Vec::new();
+        }
+        let orgs = match self.store.orgs().await {
+            Ok(orgs) => orgs,
+            Err(error) => {
+                tracing::error!(error = %error, "the store cannot read the orgs; no failed restore is tried again");
+                return Vec::new();
+            }
+        };
+        let mut tried = Vec::new();
+        for operation in restoring {
+            let Some(org) = orgs.iter().find(|org| org.id == operation.org) else { continue };
+            let Some(_lock) = self.try_lock_slug(&org.slug) else { continue };
+            if let Err(error) = self.hooks.on_retry_restore(org, &operation).await {
+                tracing::error!(org = %org.slug, operation = operation.id, error = %error, "the next try of a failed restore failed");
+            }
+            tried.push(org.slug.clone());
+        }
+        tried
+    }
+
+    /// Runs [`Admin::retry_restores`] every [`RESTORE_RETRY_EVERY`] on the timer, until the drop of the returned
+    /// [`Every`].
+    ///
+    /// # Errors
+    ///
+    /// None in practice: the period is not 0.
+    pub fn start_restore_retry(self: &Arc<Self>) -> Result<Every, TimerError> {
+        let admin = Arc::clone(self);
+        every("restore retry", Arc::clone(&self.timer), RESTORE_RETRY_EVERY, move || {
+            let admin = Arc::clone(&admin);
+            Box::pin(async move {
+                admin.retry_restores().await;
+            })
+        })
+    }
+
     /// The slugs of the orgs whose purge a restart cut: the router goes on with each (Task 9).
     #[must_use]
     pub fn resume_purges(&self) -> &[String] {
@@ -517,7 +577,9 @@ impl Admin {
                     return Err(AdminError::new("confirm_mismatch", 400, "org purge needs --confirm with the slug of the org"));
                 }
                 let _lock = self.lock_slug(&slug).await;
-                let org = self.move_status(&slug, "org purge", &[OrgStatus::Archived], OrgStatus::Purging, "purging").await?;
+                // B3: a purge that a failed hook cut stays `purging`, and a second `org purge` runs it again.
+                let from = [OrgStatus::Archived, OrgStatus::Purging];
+                let org = self.move_status(&slug, "org purge", &from, OrgStatus::Purging, "purging").await?;
                 hooked(self.hooks.on_purge(&org).await)?;
                 Ok(json!({ "org": org_view(&org), "note": PURGE_NOTE }))
             }

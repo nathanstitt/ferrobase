@@ -347,6 +347,14 @@ impl AdminHooks for OrgOps {
         Box::pin(async move { task.await.map_err(|error| HookError(format!("the purge stopped: {error}")))? })
     }
 
+    fn on_retry_restore<'a>(&'a self, org: &'a OrgRow, operation: &'a OperationRow) -> HookFuture<'a> {
+        Box::pin(async move {
+            // The restore has its own lines; a failure keeps the operation open for the next try.
+            self.resume_one(org, operation).await;
+            Ok(())
+        })
+    }
+
     fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
         self.inner.lifecycle.on_plan_now(org)
     }
@@ -523,6 +531,15 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
     let hold = inner.lifecycle.hold(&org.slug).await;
     hold.close().await.map_err(|error| AdminError::new("unavailable", 503, format!("the org cannot close: {error}")))?;
     let row = inner.store.org_by_slug(&org.slug).await?.ok_or_else(|| AdminError::new("unknown_org", 404, "the org has no row"))?;
+    // B1: an operation whose restore failed holds data that was not restored. A copy of that data, and its open, would
+    // let a later restore put the old copy over new writes.
+    if inner.store.has_open_operation(&row.id).await? {
+        return Err(AdminError::new(
+            "operation_open",
+            409,
+            "an operation of the org has no end (its restore failed); the org stays closed until a restore ends",
+        ));
+    }
     let old = OldBuild::of(&row);
     let id = inner.store.start_operation_with(&row.id, command_name(&op.command), inner.timer.now_ms(), &old.detail()).await?;
     let copied = {

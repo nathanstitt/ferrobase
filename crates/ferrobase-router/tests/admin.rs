@@ -13,7 +13,7 @@ use ferrobase_router::{
     admin::{self, ADMIN_SOCKET, Admin, AdminHooks, AdminOp, HookFuture, MAX_BODY, REQUEST_TIME, allowed},
     root::Root,
     settings::{PrivMode, RouterSettings},
-    store::{NewOrg, OrgRow, OrgStatus, STORE_FILE, Store},
+    store::{NewOrg, OperationRow, OrgRow, OrgStatus, STORE_FILE, Store},
 };
 use ferrobase_sync::test_support::{HANG_GUARD, TestClock};
 use serde_json::{Value, json};
@@ -396,7 +396,6 @@ async fn a3_purge_needs_archived_and_the_confirm() {
     cli_ok(&root, &["org", "purge", "gone", "--confirm", "gone"]).await;
     assert_eq!(fixture.row("gone").await.status, OrgStatus::Purging);
     assert_eq!(fixture.hooks.calls(), [("on_purge", "gone".to_owned(), OrgStatus::Purging)]);
-    cli_refused(&root, &["org", "purge", "gone", "--confirm", "gone"], "bad_status").await;
     fixture.store.set_purged("kept").await.unwrap();
     cli_refused(&root, &["org", "purge", "kept", "--confirm", "kept"], "bad_status").await;
     assert_eq!(fixture.hooks.calls().len(), 1);
@@ -410,6 +409,60 @@ async fn a3_purge_needs_archived_and_the_confirm() {
     let after =
         Admin::start(fixture.store.clone(), &settings, Arc::new(Recording::default()), Arc::new(fixture.clock.clone())).await.unwrap();
     assert!(after.resume_purges().is_empty(), "no org is purging");
+}
+
+/// A hook of the test whose first `on_purge` fails; each other call records and passes.
+#[derive(Default)]
+struct PurgeFailsOnce {
+    record: Recording,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl AdminHooks for PurgeFailsOnce {
+    fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_suspend", org)
+    }
+
+    fn on_delete<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_delete", org)
+    }
+
+    fn on_purge<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        let recorded = self.record.record("on_purge", org);
+        if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return recorded;
+        }
+        Box::pin(std::future::ready(Err(admin::HookError("a test fault".to_owned()))))
+    }
+
+    fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_plan_now", org)
+    }
+}
+
+/// A3 (B3): a purge that a failed hook cut stays `purging`, and a second `org purge` runs it again (it is not
+/// `bad_status`). The twin: an `active` org is still refused.
+#[tokio::test]
+async fn a3_a_purge_that_a_failed_hook_cut_runs_again() {
+    let fixture = Fixture::new().await;
+    fixture.org("gone", OrgStatus::Archived).await;
+    fixture.org("live", OrgStatus::Active).await;
+    let settings = RouterSettings::load(fixture.root.path()).unwrap();
+    let hooks = Arc::new(PurgeFailsOnce::default());
+    let admin = Admin::start(fixture.store.clone(), &settings, hooks.clone(), Arc::new(fixture.clock.clone())).await.unwrap();
+    let purge = |slug: &str| AdminOp::OrgPurge { slug: slug.to_owned(), confirm: slug.to_owned() };
+    let error = admin.run(purge("gone")).await.unwrap_err();
+    assert_eq!(error.code, "hook_failed", "{error}");
+    assert_eq!(fixture.row("gone").await.status, OrgStatus::Purging);
+    let again = admin.run(purge("gone")).await;
+    assert!(again.is_ok(), "a second purge runs: {again:?}");
+    assert_eq!(fixture.row("gone").await.status, OrgStatus::Purging);
+    assert_eq!(
+        hooks.record.calls(),
+        [("on_purge", "gone".to_owned(), OrgStatus::Purging), ("on_purge", "gone".to_owned(), OrgStatus::Purging)]
+    );
+    let error = admin.run(purge("live")).await.unwrap_err();
+    assert_eq!(error.code, "bad_status", "{error}");
 }
 
 /// The text of an HTTP request to the admin socket with the body `body`.
@@ -603,6 +656,10 @@ impl AdminHooks for Gated {
         self.record.record("on_purge", org)
     }
 
+    fn on_retry_restore<'a>(&'a self, org: &'a OrgRow, _operation: &'a OperationRow) -> HookFuture<'a> {
+        self.record.record("on_retry_restore", org)
+    }
+
     fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
         let recorded = self.record.record("on_plan_now", org);
         Box::pin(async move {
@@ -657,4 +714,34 @@ async fn a6_a_hook_runs_under_the_lock_of_its_slug() {
         ]
     );
     assert!(!admin.slug_locked("acme") && !admin.slug_locked("beta"), "each lock is free at the end");
+}
+
+/// B2: the retry of the failed restores calls `on_retry_restore` for each `restoring` operation whose slug no op
+/// holds. While an op holds the slug (the gate of `on_plan_now`), the retry does not touch it; an operation in another
+/// state is not tried. After the op ends, the retry tries it.
+#[tokio::test]
+async fn a6_the_retry_of_a_failed_restore_waits_for_the_op_on_its_slug() {
+    let fixture = Fixture::new().await;
+    let acme = fixture.org("acme", OrgStatus::Active).await;
+    let beta = fixture.org("beta", OrgStatus::Active).await;
+    let restoring = fixture.store.start_operation(&acme.id, "upgrade", 10).await.unwrap();
+    fixture.store.set_operation_state(restoring, "restoring").await.unwrap();
+    fixture.store.start_operation(&beta.id, "install", 10).await.unwrap();
+    let settings = RouterSettings::load(fixture.root.path()).unwrap();
+    let hooks = Arc::new(Gated::default());
+    let admin = Arc::new(Admin::start(fixture.store.clone(), &settings, hooks.clone(), Arc::new(fixture.clock.clone())).await.unwrap());
+    let plan = ferrobase_spawn::spawn({
+        let admin = Arc::clone(&admin);
+        async move { admin.run(AdminOp::OrgPlan { slug: "acme".to_owned(), plan: "large".to_owned(), now: true }).await }
+    });
+    tokio::time::timeout(HANG_GUARD, hooks.entered.notified()).await.expect("on_plan_now runs");
+    assert!(tokio::time::timeout(HANG_GUARD, admin.retry_restores()).await.expect("the retry ends").is_empty());
+    assert!(!hooks.record.calls().iter().any(|(hook, ..)| *hook == "on_retry_restore"), "a held slug is not touched");
+    hooks.gate.add_permits(1);
+    tokio::time::timeout(HANG_GUARD, plan).await.expect("the plan op ends").unwrap().unwrap();
+    let tried = tokio::time::timeout(HANG_GUARD, admin.retry_restores()).await.expect("the retry ends");
+    assert_eq!(tried, ["acme".to_owned()]);
+    let retries: Vec<_> = hooks.record.calls().into_iter().filter(|(hook, ..)| *hook == "on_retry_restore").collect();
+    assert_eq!(retries, [("on_retry_restore", "acme".to_owned(), OrgStatus::Active)]);
+    assert!(!admin.slug_locked("acme"), "the lock is free at the end");
 }

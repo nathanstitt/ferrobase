@@ -5421,7 +5421,7 @@ sudo -u ferrobase-router ferrobase-router --root /srv/ferrobase-router org list
 | `org suspend <slug>`, `org resume <slug>` | Closes the org, and keeps it closed until the resume. |
 | `org hide <slug>`, `org unhide <slug>` | A hidden org (a drill org) gets the 404 page, also for its operator. |
 | `org delete <slug>` | Archives the org and closes it. Its directory stays until the purge. |
-| `org purge <slug> --confirm <slug>` | Deletes the directory of an archived org, with its local backups (`<data>/backups/local`), its pre-op copies and `control/orgs/<slug>.env`. |
+| `org purge <slug> --confirm <slug>` | Deletes the directory of an archived org, with its local backups (`<data>/backups/local`), its pre-op copies and `control/orgs/<slug>.env`. When a purge stops half way, the org stays `purging`, and the same command runs it again. |
 | `org plan <slug> <plan> [--now]` | Gives the org another plan. |
 | `org package <slug> <command> …` | A package operation (see "Package operations"). |
 | `org events <slug>` | The events of the org: the changes of the admin ops (for example `suspended`, `hidden`, `plan`); `open`, `close`, `park` and `crash`; `operation_started` and `operation_ended` of a package operation (`{"id","op","state"}`); and `refused` with the reason of a refused open (for example `operation`, `no_build`, `back_off`, `shard_refused`). A `refused` row comes once for a reason until the org opens again. |
@@ -5492,7 +5492,7 @@ The org is offline for the operation:
 3. It gives the org directory to a job uid, runs `ferrobase package <command> … --data <org data> --json` with the `packages.*` values of the org as `FERROBASE_PACKAGES_*`, and gives the directory back.
 4. It builds the org and opens it.
 
-When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds.
+When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds. The router tries the restore again every 30 s, with no restart. While the operation is open, a new operation of the org gets `operation_open` (409).
 
 A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). Each value of the org files of 6 characters or more, and each `fb_` token, is replaced by `[redacted]`.
 
