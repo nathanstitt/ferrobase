@@ -533,6 +533,88 @@ The master spec says that after an upgrade the server refuses an old client. Par
 - The plan of an operator operation compares the native modules of the new set with the list of the current release. A new module is refused (`native_modules_changed`) unless the operator gives `--new-store-binary`. Then each phone with the old binary gets "update the app" (426, 5c).
 - An operation changes the bundle id and the update id of each platform. The OTA release of step 7 makes the new bundle the one that the server names.
 
+### 14.4 Imports between packages (plan 2026-12-22 package-imports)
+
+Ruling 17 is reversed (owner, 2026-12-21). A package can import the published modules of a peer, on the client and on the server. Research: `prep/package-imports.md` of the control folder. Spike: section 14.4.9.
+
+**14.4.1 Publish.** The manifest key `exports` maps a public entry to a module path of the package, with no extension:
+
+```ts
+exports: { 'lib/emoji/*': 'lib/emoji/*', 'ui/*': 'ui/*', forms: 'forms/index' }
+```
+
+- One map serves the client build and the server build, so a module that both need has one home.
+- A key and its value can each have one `*`. `*` matches one or more path segments. An exact key wins over a pattern; of two patterns, the longer text before `*` wins.
+- A target resolves to the file with its platform and source extensions (client: `.web`, `.native`, `.ios`, `.android`), then to `index` in a directory of that name. The file wins over the directory.
+- Only entries are public. An entry can import private files of its own package.
+- The `schema` of a package stays an implicit client entry, as today.
+- A target outside the package, an empty key, or more than one `*` is `manifest_exports`. A pattern that matches no file is no error; a missing target is an error at the import (`package_export_missing`).
+
+**14.4.2 The name.** An import names the peer by its npm name: `<npm name>/<entry>`.
+
+- The npm name of an installed package: the npm source of an npm package, or the `name` of the `package.json` of a local package. A local package that is imported by name needs a `package.json` with a `name`.
+- The npm name of an absent optional peer: `peerSources` of the importer. A `?optional` import of a peer with no `peerSources` entry is `package_import_unknown`, also when the peer is installed.
+- Two installed packages with one npm name are `package_name_taken`.
+- The build resolves the name by this map, never by `node_modules`. So an operator package, which has no link in `node_modules`, resolves too.
+- A package that imports itself by its own npm name reads any of its own files (no `exports` needed).
+
+**14.4.3 Who can import what.** In a client file and in a server file (seed and data steps too) of package B:
+
+| Import | Legal when | Else |
+|---|---|---|
+| `<A>/<entry>` | A is a required peer of B (a key of `peerVersions`, not in `optionalPeers`) | `package_not_a_peer`, or `package_import_optional` when A is optional |
+| `<C>/<entry>?optional` | C is in `optionalPeers` of B | `package_import_unknown` |
+| a relative path or a link into another package | never | `client_cross_package_import`, `server_cross_package_import` (as today) |
+
+- An entry that the map of the peer does not give is `package_export_missing`.
+- **Server: pure modules only.** On the server, the import closure of an imported entry must not reach `ferrobase:server`. Else the build fails with `package_import_not_pure`, which names the path from the entry to the module that imports `ferrobase:server`. So code of A never runs with the instance of A for a call of B, and a server export gives no rights of A to B.
+- A pure module of A that more than one package reaches is in a chunk `chunk-<hash>.js`, which has no package instance. A chunk `<package>_<hash>.js` still holds only modules that one package reaches.
+- The shell (app files outside `packages/`) imports installed packages as today. For `?optional` it uses section 14.4.5.
+
+**14.4.4 The optional import.**
+
+```ts
+import calendar from '@acme/calendar/api?optional'
+const useEvents = calendar ? calendar.useEvents : () => []
+```
+
+- Only a default import. The value is the namespace of the entry, or `undefined` when C is not installed. A named import, `import * as`, a re-export, or `import()` with `?optional` is `package_import_optional_form`.
+- Presence comes only from the set of installed packages. A C that is only in `node_modules` (a dev dependency) is absent.
+- C installed: the build makes the import `import * as calendar from '<file of C>'`, and replaces each presence test of the binding with `true`, so tree shaking keeps only the members in use (spike: a presence test on a namespace keeps all its exports).
+- C absent: the binding is `undefined`. Nothing of C is in the output.
+- Permitted uses of the binding: a member with a fixed name (`calendar.x`, `calendar?.x`), and a presence test (`calendar ? … : …`, `if (calendar)`, `!calendar`, `calendar && …`, `calendar || …`, a comparison with `undefined` or `null`). Any other use (`const { x } = calendar`, `calendar[name]`, an argument, a re-export, an assignment) is `package_import_optional_use`. The member names are then always known to the build.
+- **The member check.** For each member of an optional import, and of an `import * as` of a peer entry, a name that the entry does not export is `package_export_missing`, on web, native, dev and server. The build checks it itself, from the export list of the entry, because Rolldown gives only a warning and the second run with shims loses it (spike). An entry with CommonJS exports, or `export *` from CommonJS, is not checked.
+- Install or uninstall of C builds the client and server again (section 13.2). The value is constant for one bundle.
+
+**14.4.5 The shell.** The app declares the packages that the shell imports with `?optional` in its `package.json`:
+
+```json
+{ "ferrobase": { "optionalPackages": { "calendar": "@acme/calendar" } } }
+```
+
+- The key is the package name; the value is its npm name. A `?optional` import in the shell of an npm name that the list does not name is `package_import_unknown`, also when the package is installed. An installed package with another npm name than the list gives is `package_name_taken`.
+- The rules of 14.4.4 apply.
+
+**14.4.6 Types and tools.** `ferrobase types` writes, for each package with an `exports` peer or a `?optional` import, and for the shell:
+
+- `tsconfig.ferrobase.json` with `paths` for each peer entry, with explicit extensions (`"@acme/notes/ui/*": ["<dir>/ui/*.tsx", "<dir>/ui/*/index.tsx", …]`). The package's `tsconfig.json` loads it with `extends`. tsc, the editor, eslint `import-x` and vitest (`resolve.tsconfigPaths`) then find a peer with no link in `node_modules`.
+- For each `?optional` import of an installed C: `declare module '<import>' { const m: typeof import('<npm name>/<entry>') | undefined; export default m }`. For an absent C it writes no `typeof import` (with `skipLibCheck` a failed one becomes `any` in silence); B gives its own declaration, else a catch-all `declare module '*?optional'` with the type `unknown` makes each use an error.
+- `@ferrobase/client/vite` exports a vite plugin for unit tests that gives the same value as the build for `?optional` imports, from the installed set that `ferrobase types` writes.
+- Tools that need set-up: eslint-plugin-import needs `ignore: ['\\?optional$']`; biome `noUnresolvedImports` (off by default) reads `paths` only from `tsconfig.json` itself.
+
+**14.4.7 Dev.** A change of `exports`, of a `package.json` name, or of the package set is a full build. A change of a file of A updates the screens of B by Fast Refresh, as for any app file.
+
+**14.4.8 Versions.** A peer upgrade that removes an entry, a named export, or a member that a peer uses fails at step 3 (Build) of the operation, before the migration. Only the platforms that the operation builds are checked: without `--native`, an export that only native files use is not checked until the next native build.
+
+**14.4.9 Spike (2026-12-22).** Tools: TypeScript 5.9 and 7.1, vite 8.4, vitest 5.1, biome 2.6, eslint 10 with import-x 4.20. Rolldown 1.3.2.
+
+- tsc follows each entry of an array target in `package.json` `exports`; vite, Node and import-x take only the first. So the manifest map, not `package.json`, is the source, and the generated `paths` carry explicit extensions.
+- vite drops an unknown `?optional` query and gives the default export (`undefined`) of the file: silently wrong without the plugin.
+- `typeof import` of an absent module is `any` with no error under `skipLibCheck`.
+- Rolldown reports `IMPORT_IS_UNDEFINED` (a warning) for `ns.gone`, `ns?.gone`, `ns.gone()` and `ns?.gone?.()`; with shims it reports `SHIMMED_EXPORT`, which the build drops.
+- A presence test on a namespace keeps all exports of the module; a constant test keeps only the used ones.
+- Rolldown puts modules with the same set of reaching entries in one chunk, and does not merge a common chunk of two package entries into one of them. A pure module of A that only B reaches is inlined into `B.js`.
+
 ## 15. Seed data
 
 Changed by plan 4d, see section 26.
@@ -746,7 +828,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 14. Ruling: versions are SemVer 2.0 with no build metadata; ranges have npm's syntax and npm's pre-release rule, through `nodejs-semver` **[hard]** — packages come from npm, and developers know that syntax — the rules of a range are a public semantics.
 15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from a package named `mail` — operators write these names in files and env.
 16. Ruling: one Rolldown build of server code for the set, one module for each package, shared chunks for npm modules, and `ferrobase:server/<package>` by a resolve hook — the package of each call comes from the module, never from JS text; shared npm code is loaded once — a bug in the resolve hook would give a call the wrong package; tests cover each primitive.
-17. Ruling: a package file cannot import a file of another package, on the server and on the client — packages meet through collections, registries and RPC; an import would make a peer a build dependency — a shared helper must go in an npm module.
+17. Ruling (reversed by the owner 2026-12-21; see section 14.4): a package file can import a published entry of a peer by the peer's npm name, on the client and on the server (pure modules only on the server); any other file of another package stays refused — a shared module needs one home, and an npm module is no editable clone — a peer is a build dependency, so an upgrade of A can be refused until B changes.
 18. Ruling: hooks of one kind on one collection run in package order: owner first, then dependency order, then name order — deterministic and predictable — a dependant cannot run before the owner.
 19. Ruling: only Rust declares registries in sub-project 4; a Rust package's registry names start with `<package>.` — 3c ruling 3; a typo is a load error — JS packages cannot make extension points for each other yet.
 20. Ruling: `One` stays "one entry for each package" — 3c defined it so — a consumer that needs one in all needs a new cardinality.
