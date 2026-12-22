@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::{
     AuthError, AuthResult,
     account::check_name,
+    app_link::{AppPage, open_url},
     events::{EventFields, Source, record_in},
     http::address::limit_key,
     manage::Refusal,
@@ -85,16 +86,18 @@ fn not_found() -> AuthError {
 }
 
 impl SetupSlot {
-    /// A new setup token when `required`, with its line: the link of `auth.urls.setup`, else the bare token.
+    /// A new setup token when `required`, with its line: the page of the hand-off to the app when `auth.app.*` is set,
+    /// else the link of `auth.urls.setup`, else the bare token.
     pub(crate) fn new(required: bool, settings: &AuthSettings) -> AuthResult<SetupSlot> {
         if !required {
             return Ok(SetupSlot::default());
         }
         let mut token = Zeroizing::new(String::from(SETUP_PREFIX));
         token.push_str(&BASE64URL_NOPAD.encode(Zeroizing::new(random::bytes::<16>()?).as_slice()));
-        let shown = match &settings.urls.setup {
-            Some(template) => Zeroizing::new(template.fill(&token)),
-            None => token.clone(),
+        let shown = match (&settings.app, &settings.urls.setup) {
+            (Some(_), _) => Zeroizing::new(open_url(&settings.public_origin(), AppPage::Setup, &token)),
+            (None, Some(template)) => Zeroizing::new(template.fill(&token)),
+            (None, None) => token.clone(),
         };
         let line = Zeroizing::new(format!("{SETUP_LINE_PREFIX}{}", shown.as_str()));
         Ok(SetupSlot(Mutex::new(Some(SetupToken { hash: random::sha256(&token), line: Some(line) }))))
