@@ -360,7 +360,7 @@ The idle limit and the frame limit of a listener connection run on the clock of 
 
 ### Seeds
 
-`packages/<name>/seed.ts` makes the users and the rows of a test. It imports `defineSeed` from `@ferrobase/client/seed`, which gives the types of `ctx` (`env`, `id`, `newId`, `put`, `db`, `users`, `files`, `assets`, `log`):
+`packages/<name>/seed.ts` makes the users and the rows of a test. It imports `defineSeed` from `@ferrobase/client/seed`, which gives the types of `ctx` (`env`, `clock`, `id`, `newId`, `put`, `db`, `users`, `files`, `assets`, `log`):
 
 ```ts
 import { defineSeed } from '@ferrobase/client/seed'
@@ -372,6 +372,18 @@ export default defineSeed(async (ctx) => {
 ```
 
 `startServer({ app, env })` passes `env` as `--env` (without it: the setting `seed.env`, else `test`). An app that has a seed starts with the seeded rows of that environment, which the server restores from a snapshot after the first start. The ids are the same at each run and on each machine, so a test can write them as literals.
+
+A seed writes its dates relative to the anchor day of the run with `ctx.clock` (`day`, `utcOffsetMinutes`, `at(interval, day?)`, `dayAt(spec)`). `@ferrobase/client/seed` also exports `at(interval, anchor)` and `dayAt(spec, anchor)` and the types `SeedAnchor`, `SeedInterval` and `DaySpec`. They have no Node import, so a test in Node, a browser test and a seed can all import them. `server.seed` is `{ day, startMs, utcOffsetMinutes }` from the ready line (`undefined` when the app has no seed), and it fits `SeedAnchor`, so a test computes the value that the seed wrote:
+
+```ts
+import { at, dayAt } from '@ferrobase/client/seed'
+
+if (server.seed === undefined) throw new Error('the app has no seed')
+expect(task.due).toBe(at('+1d10m', server.seed))
+expect(task.start).toBe(dayAt({ months: -3, day: 1 }, server.seed))
+```
+
+In Node, a bad interval or spec throws `RangeError`, and a wrong type throws `TypeError`. In a seed, `ctx.clock` throws `invalid_seed_date`. See "Seed dates" in the main README for the interval grammar and the forms of `spec`.
 
 `server.signInAs(email)` gives `{ id, token, fetch }` for a user that exists, with no password. It is for tests that run in Node. A native e2e test signs in with the password of the seed through the sign-in screen of the app. See "Seed data" in the main README.
 

@@ -111,7 +111,7 @@ Trees: **[108]** = `/Users/nas/code/ferrobase-seed-clock` (branch `seed-clock-da
 - [ ] Red: an app fixture whose seed puts a row with `due: ctx.clock.at('+1d10m')`, `start: ctx.clock.dayAt({ months: -3, day: 1 })` and `anchor: ctx.clock.day`. Run 1 with `seed.clock=2026-03-15`, offset 60; run 2 in place with `2026-04-02`, offset 60: the row has the new values and a new `_version`; run 3 with the same clock as run 2: no new `_version`. A run with offset -300 moves `due` by 6 h and leaves the day fields. Each expected value comes from `at`/`dayAt` semantics written as literal numbers in the test.
 - [ ] Red: a real-binary test (test-server of a fixture app with `FERROBASE_SEED_CLOCK=2027-02-28`, offset 330) reads the seeded row and asserts `row.due === at('+1d10m', server.seed)` and `row.start === dayAt({ months: -3, day: 1 }, server.seed)`, with `at`/`dayAt` from `../src/seed.ts` (the fixture seed itself imports `@ferrobase/client/seed`, which proves the bundle path).
 - [ ] Fix whatever the red tests find (expected: nothing beyond Tasks 1-3; ruling 15).
-- [ ] Mutation: make `runSeed` read the anchor from the first run only (cache) → rerun test fails.
+- [ ] Mutations: (a) in `in_place`, use a stale anchor (`day_text(SEED_EPOCH_MS)`, offset 0) → the rerun test and the op test fail; (b) `sameFields` always false → the rerun test fails at "the same clock changes nothing". A cache of the anchor in `runSeed` is not a usable mutation: each run starts a new seed pool, so no QuickJS module state lives longer than one run, and the mutant is equivalent.
 - [ ] Commit.
 
 ## Task 5: docs
