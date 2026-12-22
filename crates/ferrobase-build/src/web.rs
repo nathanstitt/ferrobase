@@ -20,6 +20,7 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::client_packages::{ClientOwners, ClientPackage, ClientRefusal, check_client_packages};
 use crate::css;
@@ -153,6 +154,8 @@ pub(crate) struct OneEntryPlugin {
     refused: Arc<Mutex<Vec<(String, String)>>>,
     /// The app's tsconfig, for the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
+    alias_entries: Option<crate::resolve::AliasEntries>,
     /// One line for each import of app code that did not resolve.
     unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     /// The names that the define list gives a value.
@@ -177,6 +180,8 @@ pub(crate) struct OneEntryPlugin {
     refresh_runtime: Option<PathBuf>,
     /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
     one_copy: crate::sources::OneCopyRoots,
+    /// The packages that One absorbs and the app does not list, each with the web entry of One's copy.
+    absorbed: AbsorbedAliases,
 }
 
 impl OneEntryPlugin {
@@ -310,6 +315,39 @@ impl OneEntryPlugin {
         anyhow::anyhow!(message)
     }
 
+    /// G47: the bare specifier and the resolution of the `exports` file of a tsconfig alias to a package directory
+    /// (`resolve::AliasEntries`), resolved from `origin`, when it is not the file `resolved` that the alias gave. `None`
+    /// keeps `resolved`.
+    async fn alias_entry(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        origin: &str,
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<(String, ResolvedId)>, anyhow::Error> {
+        let (Some(entries), Some(tsconfig)) = (&self.alias_entries, &self.tsconfig) else { return Ok(None) };
+        if importer.starts_with('\0') || resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        let key = || format!("{}\0{}", display_name(&self.app, Path::new(importer)), args.specifier);
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), importer, args.specifier, args.kind) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(self.record_error(key(), error)),
+        };
+        if Path::new(resolved.id.as_str()).canonicalize().is_ok_and(|current| current == file) {
+            return Ok(None);
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&file.to_string_lossy(), Some(origin), Some(options)).await? {
+            Ok(entry) => Ok(Some((bare, entry))),
+            Err(_) => {
+                Err(self.unsupported(importer, args.specifier, &format!("the package entry {bare} of the tsconfig alias does not resolve")))
+            }
+        }
+    }
+
     /// The imports of style and asset files that this version refuses, from the specifier alone.
     fn check_specifier(&self, importer: &str, specifier: &str) -> Result<(), anyhow::Error> {
         let (path, query) = split_query(specifier);
@@ -380,6 +418,45 @@ impl OneEntryPlugin {
                 display(&self.app, Path::new(&target))
             )),
         }
+    }
+
+    /// The resolution of the import of `args`, a package that One absorbs, to `target`, the web entry of One's copy.
+    /// The build chose the file, so the request resolves from the app's `package.json` and every rule judges the import
+    /// as written from there, as a one-copy import (R6). A target that does not resolve fails the build: no fall back to
+    /// the npm copy.
+    async fn absorbed_target(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+        target: &Path,
+    ) -> HookResolveIdReturn {
+        let origin = self.app.join("package.json").display().to_string();
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let resolved = match ctx.resolve(&target.display().to_string(), Some(&origin), Some(options)).await? {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let reason = format!("One absorbs this package and its copy {} does not resolve ({error})", path_from(&self.app, target));
+                return Err(self.unsupported(importer, args.specifier, &reason));
+            }
+        };
+        let id = resolved.id.as_str();
+        // As the main path: the dev graph gets the edge before the checks, so a failed check keeps it.
+        self.record(importer, args.specifier, id);
+        if self.is_server_file(id) {
+            return Err(self.refuse(importer, args.specifier));
+        }
+        if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, id) {
+            let key = format!("{}\0{}", display_name(&self.app, Path::new(importer)), args.specifier);
+            return Err(self.record_error(key, error));
+        }
+        if !importer.starts_with('\0') && self.client_rule(importer, args.specifier, id)?.is_none() {
+            let (file, _) = split_query(id);
+            let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(args.specifier));
+            check_script(&self.app, Path::new(&origin), args.specifier, by_alias, Path::new(file))
+                .map_err(|refusal| self.refused_file(importer, args.specifier, refusal))?;
+        }
+        Ok(Some(with_facts(&resolved, id.to_string())))
     }
 
     /// Records an import of a file that the read rule refuses (`crate::sources`) and makes the hook fail.
@@ -587,6 +664,25 @@ impl Plugin for OneEntryPlugin {
         "ferrobase:one-entry".into()
     }
 
+    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build. The
+    /// files of the one-copy backstop start empty at each scan (Rolldown runs `build_start` for a partial scan too), so
+    /// that it holds no file of a package as it was before a change. Its roots live on (`OneCopyRoots::clear_roots`).
+    async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        self.one_copy.clear_files();
+        Ok(())
+    }
+
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
+    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
+    }
+
     /// The entry; the route files that the entry imports, by their path relative to the app; and the
     /// refusal of server code: `ferrobase:server`, a file under `packages/<p>/server/`, or a package's `server.*`,
     /// imported by any module.
@@ -622,6 +718,11 @@ impl Plugin for OneEntryPlugin {
         if let Some(label) = crate::sources::virtual_importer(importer) {
             return Err(self.unsupported(label, args.specifier, crate::sources::VIRTUAL_IMPORTER_REASON));
         }
+        // One aliases an absorbed name that the app does not list to its own copy on the web too, for every importer: in
+        // its Vite config (`one.ts:366-376`) and in `one build` (`build.ts:1504`).
+        if let Some(target) = self.absorbed.target(args.specifier) {
+            return self.absorbed_target(ctx, importer, args, target).await;
+        }
         if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
             self.record(importer, args.specifier, &output.id);
             return Ok(Some(output));
@@ -651,12 +752,30 @@ impl Plugin for OneEntryPlugin {
             let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
             resolution = ctx.resolve(specifier, Some(&origin), Some(options)).await?;
         }
-        // The plugin gives each result that it resolved from the app itself.
-        let from_app = (retry || one_copy.is_some()) && resolution.is_ok();
+        // G47: a tsconfig alias to a package directory takes the package's `exports` file (`resolve::AliasEntries`), which
+        // the checks below judge with the alias as written and the one-copy backstop by the package's bare specifier.
+        let mut entry_specifier = None;
+        if let Ok(resolved) = &resolution
+            && !url_form
+        {
+            let origin = if retry {
+                self.app.join("package.json").display().to_string()
+            } else {
+                one_copy.clone().unwrap_or_else(|| importer.to_string())
+            };
+            if let Some((bare, entry)) = self.alias_entry(ctx, importer, &origin, args, resolved).await? {
+                resolution = Ok(entry);
+                entry_specifier = Some(bare);
+            }
+        }
+        // The plugin gives each result that it resolved from the app itself, and each package entry of an alias.
+        let resolved_from_app = (retry || one_copy.is_some()) && resolution.is_ok();
+        let from_app = resolved_from_app || (entry_specifier.is_some() && resolution.is_ok());
         if let Ok(resolved) = &resolution {
             self.record(importer, args.specifier, resolved.id.as_str());
-            let origin = if from_app { self.app.join("package.json").display().to_string() } else { importer.to_string() };
-            if let Err(error) = self.one_copy.check(&self.app, importer, &origin, specifier, resolved.id.as_str()) {
+            let origin = if resolved_from_app { self.app.join("package.json").display().to_string() } else { importer.to_string() };
+            let copy_specifier = entry_specifier.as_deref().unwrap_or(specifier);
+            if let Err(error) = self.one_copy.check(&self.app, importer, &origin, copy_specifier, resolved.id.as_str()) {
                 let message = error.to_string();
                 let key = format!("{}\0{specifier}", display_name(&self.app, Path::new(importer)));
                 self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
@@ -881,7 +1000,7 @@ impl Plugin for OneEntryPlugin {
     /// each route file in route order, each file once, at its first place. A file that no walk reached
     /// (a dynamic import of a module that is no route) follows, sorted by path. A file that no static or dynamic
     /// import reaches is not in the list: in an incremental build of dev mode, a file whose import was removed.
-    async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
+    async fn build_end(&self, ctx: &PluginContext, args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
         let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
         let mut order: Vec<String> = Vec::new();
@@ -911,11 +1030,16 @@ impl Plugin for OneEntryPlugin {
         }
         order.extend(css.into_iter().filter(|id| !seen.contains(id) && reachable.contains(id)));
         *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
+        // A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+        // output. `PluginState::take_error` gives the error (it judges the same files).
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
         Ok(())
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
+        HookUsage::BuildStart | HookUsage::WatchChange | HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
     }
 }
 
@@ -1223,6 +1347,8 @@ pub(crate) struct BuildInputs<'a> {
     pub(crate) tsconfig: Option<&'a Tsconfig>,
     pub(crate) public: &'a PublicEnv,
     pub(crate) uniwind: Option<&'a Uniwind>,
+    /// The packages that One absorbs and the app does not list, read once for the build.
+    pub(crate) absorbed: &'a AbsorbedAliases,
     pub(crate) react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
     pub(crate) cache: Option<&'a Arc<Cache>>,
@@ -1339,6 +1465,8 @@ pub(crate) struct PluginState {
     /// and clears it at a full build.
     pub(crate) missing: Arc<Mutex<MissingImports>>,
     pub(crate) loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// The one-copy backstop of the plugin (a clone shares its maps): `take_error` judges its files.
+    pub(crate) one_copy: crate::sources::OneCopyRoots,
 }
 
 impl PluginState {
@@ -1357,6 +1485,7 @@ impl PluginState {
             resolved: Arc::default(),
             missing: Arc::default(),
             loaded: Arc::default(),
+            one_copy: crate::sources::OneCopyRoots::default(),
         }
     }
 
@@ -1371,6 +1500,11 @@ impl PluginState {
         let mut unsupported = std::mem::take(&mut *self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         unsupported.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some((_, error)) = unsupported.into_iter().next() {
+            return Some(error);
+        }
+        // The files of one-copy packages, judged when the build or the dev compile has ended (a lazy compile and an HMR
+        // stage run no `build_end`).
+        if let Err(error) = self.one_copy.report() {
             return Some(error);
         }
         if let Some(error) = self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error() {
@@ -1416,6 +1550,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         unsupported: state.unsupported.clone(),
         refused: state.refused.clone(),
         tsconfig: tsconfig.cloned(),
+        alias_entries: tsconfig.map(|_| crate::resolve::AliasEntries::new(app, rolldown_common::Platform::Browser, web_resolve_options())),
         unresolved: state.unresolved.clone(),
         defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode())),
         env_report: state.env_report.clone(),
@@ -1426,7 +1561,8 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         loaded: state.loaded.clone(),
         sources: source_packages(app, &watch.client_packages())?,
         refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
-        one_copy: crate::sources::OneCopyRoots::default(),
+        one_copy: state.one_copy.clone(),
+        absorbed: inputs.absorbed.clone(),
     })
 }
 
@@ -1620,6 +1756,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
     collected.warnings.extend(vite_config_warning(app));
     let uniwind = Uniwind::detect(app)?;
+    let absorbed = AbsorbedAliases::of_app(app, Side::Web)?;
     // The build writes into these directories, beside the destinations; a failure deletes them.
     let stage = destination.stage()?;
     let maps_stage = maps_destination.as_ref().map(Destination::stage).transpose()?;
@@ -1640,6 +1777,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         tsconfig: tsconfig.as_ref(),
         public: &public,
         uniwind: uniwind.as_ref(),
+        absorbed: &absorbed,
         react_compiler,
         cache: cache.as_ref(),
         watch,

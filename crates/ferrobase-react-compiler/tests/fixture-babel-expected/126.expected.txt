@@ -1,86 +1,122 @@
 import { c as _c } from "react/compiler-runtime";
-import { navigation, type NavigationEntry } from '@ferrobase/client/packages';
 import packages from 'ferrobase:packages';
+import type { ClientPackageEntry, PackageSettingsScreen } from 'ferrobase:packages';
 import { Link } from 'one';
-import type { ComponentType } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
-// The type of a settings component of a package: the shell renders it as a React component.
-declare module 'ferrobase:packages' {
-  interface ClientTypes {
-    settingsComponent: ComponentType;
-  }
-}
-
-// The nav entries of the packages that mount routes; an entry with no mount has no page to open.
-const entries = navigation(packages).filter((entry): entry is NavigationEntry & {
-  href: string;
-} => entry.href !== null);
-function PackageLink(t0) {
+// The packages that have settings screens, each under its nav label (or its name when it has no nav entry).
+const withSettings = packages.filter(entry => entry.settings.length > 0);
+function ScreenLink(t0) {
   const $ = _c(6);
+  const {
+    name,
+    screen
+  } = t0;
+  const t1 = `/settings/${name}/${screen.id}`;
+  const t2 = `settings-link-${name}-${screen.id}`;
+  let t3;
+  if ($[0] !== screen.label) {
+    t3 = <Text>{screen.label}</Text>;
+    $[0] = screen.label;
+    $[1] = t3;
+  } else {
+    t3 = $[1];
+  }
+  let t4;
+  if ($[2] !== t1 || $[3] !== t2 || $[4] !== t3) {
+    t4 = <Link href={t1} testID={t2} style={styles.link}>{t3}</Link>;
+    $[2] = t1;
+    $[3] = t2;
+    $[4] = t3;
+    $[5] = t4;
+  } else {
+    t4 = $[5];
+  }
+  return t4;
+}
+function PackageSettings(t0) {
+  const $ = _c(11);
   const {
     entry
   } = t0;
-  const t1 = `nav-${entry.package}`;
-  let t2;
-  if ($[0] !== entry.label) {
-    t2 = <Text>{entry.label}</Text>;
-    $[0] = entry.label;
-    $[1] = t2;
+  let t1;
+  if ($[0] !== entry.name || $[1] !== entry.settings) {
+    let t2;
+    if ($[3] !== entry.name) {
+      t2 = screen => <ScreenLink key={screen.id} name={entry.name} screen={screen} />;
+      $[3] = entry.name;
+      $[4] = t2;
+    } else {
+      t2 = $[4];
+    }
+    t1 = entry.settings.map(t2);
+    $[0] = entry.name;
+    $[1] = entry.settings;
+    $[2] = t1;
   } else {
-    t2 = $[1];
+    t1 = $[2];
   }
-  let t3;
-  if ($[2] !== entry.href || $[3] !== t1 || $[4] !== t2) {
-    t3 = <Link href={entry.href} testID={t1} style={styles.link}>{t2}</Link>;
-    $[2] = entry.href;
-    $[3] = t1;
-    $[4] = t2;
+  const links = t1;
+  const t2 = `settings-package-${entry.name}`;
+  const t3 = entry.nav?.label ?? entry.name;
+  let t4;
+  if ($[5] !== t3) {
+    t4 = <Text style={styles.subheading}>{t3}</Text>;
     $[5] = t3;
+    $[6] = t4;
   } else {
-    t3 = $[5];
+    t4 = $[6];
   }
-  return t3;
+  let t5;
+  if ($[7] !== links || $[8] !== t2 || $[9] !== t4) {
+    t5 = <View style={styles.group} testID={t2}>{t4}{links}</View>;
+    $[7] = links;
+    $[8] = t2;
+    $[9] = t4;
+    $[10] = t5;
+  } else {
+    t5 = $[10];
+  }
+  return t5;
 }
-
-/** The nav bar of the signed-in pages: one link for each package with a nav entry, then the settings and the help. */
-export function PackageNav() {
-  const $ = _c(3);
+export default function SettingsIndex() {
+  const $ = _c(2);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = entries.map(_temp);
+    t0 = withSettings.map(_temp);
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const links = t0;
+  const groups = t0;
   let t1;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <Link href="/settings" testID="nav-settings" style={styles.link}><Text>Settings</Text></Link>;
+    t1 = <View style={styles.screen}><Text style={styles.heading}>Settings</Text>{groups}</View>;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <View style={styles.bar} testID="package-nav">{links}{t1}<Link href="/help" testID="nav-help" style={styles.link}><Text>Help</Text></Link></View>;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  return t2;
+  return t1;
 }
 function _temp(entry) {
-  return <PackageLink key={entry.package} entry={entry} />;
+  return <PackageSettings key={entry.name} entry={entry} />;
 }
 const styles = StyleSheet.create({
-  bar: {
-    flexDirection: 'row',
-    gap: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderColor: '#ddd'
+  screen: {
+    padding: 16,
+    gap: 8,
+    maxWidth: 640
+  },
+  heading: {
+    fontSize: 24,
+    fontWeight: '600'
+  },
+  subheading: {
+    fontSize: 18,
+    fontWeight: '600'
+  },
+  group: {
+    gap: 4
   },
   link: {
     paddingVertical: 4

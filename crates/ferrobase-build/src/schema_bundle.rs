@@ -57,13 +57,23 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
 
-/// The entry: it checks that the default export of `schema.ts` was made by `defineSchema`, and its
-/// own default export, the compiled schema, is the value of the script. Paths enter the code as JSON
-/// string literals.
-fn entry_code(file: &Path, name: &str) -> String {
-    let message = json_string(&format!("{name}: the default export must be the result of defineSchema(...) from {BUILDER}"));
+/// The file of the app that declares the extra fields of `users`.
+pub const USERS_FILE: &str = "users.ts";
+
+/// The check of the default export of a package's `schema.ts`, and its message.
+const SCHEMA_CHECK: (&str, &str) = ("isSchema", "the default export must be the result of defineSchema(...) from @ferrobase/client/schema");
+
+/// The check of the default export of `users.ts`, and its message.
+const USERS_CHECK: (&str, &str) =
+    ("isUsersExtension", "the default export must be the result of extendUsers(...) from @ferrobase/client/schema");
+
+/// The entry: it checks with the builder's function `check` that the default export of `file` is what the builder made,
+/// else it throws `<name>: <what>`; its own default export, the compiled schema, is the value of the script. Paths enter
+/// the code as JSON string literals.
+fn entry_code(file: &Path, name: &str, check: &str, what: &str) -> String {
+    let message = json_string(&format!("{name}: {what}"));
     format!(
-        "import schema from {}\nimport {{ isSchema }} from {}\nif (!isSchema(schema)) {{\n    throw new Error({message})\n}}\nexport default schema.compiled\n",
+        "import schema from {}\nimport {{ {check} }} from {}\nif (!{check}(schema)) {{\n    throw new Error({message})\n}}\nexport default schema.compiled\n",
         json_string(&file.display().to_string()),
         json_string(BUILDER),
     )
@@ -300,15 +310,16 @@ impl Plugin for SchemaPlugin {
 
 /// One line for a diagnostic. A missing export of the entry is a missing default export of
 /// `schema.ts`, or a builder without `isSchema`; the entry is not a file, so its own name would not help.
-fn explain(diagnostic: &BuildDiagnostic, app: &Path) -> String {
+fn explain(diagnostic: &BuildDiagnostic, app: &Path, check: &str) -> String {
     let line = describe(diagnostic, app);
     if diagnostic.kind().to_string() != "MISSING_EXPORT" || diagnostic.id().as_deref() != Some(ENTRY_RESOLVED) {
         return line;
     }
-    if line.contains("\"isSchema\"") {
-        return format!("{BUILDER} has no isSchema export: the @ferrobase/client package is older than this server");
+    if line.contains(&format!("\"{check}\"")) {
+        return format!("{BUILDER} has no {check} export: the @ferrobase/client package is older than this server");
     }
-    "the file has no default export: write `export default defineSchema({ ... })`".into()
+    let builder = if check == USERS_CHECK.0 { "extendUsers" } else { "defineSchema" };
+    format!("the file has no default export: write `export default {builder}({{ ... }})`")
 }
 
 /// One script from `<app>/packages/<package>/schema.ts`, for `ferrobase_js::evaluate_pure`. The value
@@ -355,7 +366,36 @@ async fn build_in_span(app: &Path, package: &str) -> (Result<String, BuildError>
     let package_dir = linked.canonicalize().unwrap_or(linked);
     let file = package_dir.join("schema.ts");
     // The builder is looked up from the app, never from the package: a `node_modules` of the package has no effect.
-    build_file(&app, package, &package_dir, &file, &app.join("schema.ts")).await
+    build_file(&app, package, &package_dir, &file, &app.join("schema.ts"), SCHEMA_CHECK).await
+}
+
+/// One script from `<app>/users.ts`, for `ferrobase_js::evaluate_pure`, and each file that the bundle read (as
+/// [`build_schema_bundle_with_files`]). The value of the script is the `compiled` property of the file's default
+/// export, which must be a result of `extendUsers`; when it is not, the script throws an error that names the file.
+///
+/// The app directory is the package directory of the bundle: `users.ts` may import `@ferrobase/client/schema` and files
+/// under the app directory, the rule of a package's `schema.ts`.
+///
+/// # Errors
+///
+/// As [`build_schema_bundle`].
+pub async fn build_users_bundle_with_files(app: &Path) -> (Result<String, BuildError>, Vec<PathBuf>) {
+    let span = tracing::info_span!("users_bundle", duration_ms = tracing::field::Empty, size = tracing::field::Empty);
+    let started = std::time::Instant::now();
+    let (result, files) = async {
+        let app = match app.canonicalize() {
+            Ok(app) => app,
+            Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
+        };
+        build_file(&app, "app", &app, &app.join(USERS_FILE), &app.join("schema.ts"), USERS_CHECK).await
+    }
+    .instrument(span.clone())
+    .await;
+    span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    if let Ok(bundle) = &result {
+        span.record("size", bundle.len());
+    }
+    (result, files)
 }
 
 /// One script from the schema file `file`, which is outside an app: `@ferrobase/client/schema` is
@@ -371,22 +411,37 @@ pub async fn build_schema_bundle_at(file: &Path, resolve_root: &Path) -> Result<
     let file = file.canonicalize().map_err(io("read", file.to_path_buf()))?;
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let label = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    build_file(&root, &label, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await.0
+    build_file(&root, &label, &dir, &file, &root.join("schema.ts"), SCHEMA_CHECK)
+        .instrument(tracing::info_span!("schema_bundle_at"))
+        .await
+        .0
 }
 
 /// The bundle of `file`, which may import files of `package_dir` (canonical; `label` is the name of the package in
-/// errors), and the files that it read (also when it failed); the builder is resolved from `resolve_from`.
+/// errors), and the files that it read (also when it failed); the builder is resolved from `resolve_from`. `check` is
+/// the builder's function that the entry calls on the default export, and the message when it is false.
 async fn build_file(
     app: &Path,
     label: &str,
     package_dir: &Path,
     file: &Path,
     resolve_from: &Path,
+    check: (&str, &str),
 ) -> (Result<String, BuildError>, Vec<PathBuf>) {
     let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = bundle_file(app, label, package_dir, file, resolve_from, &reads, &mut watched).await;
+    let builder = Builder { resolve_from, check };
+    let result = bundle_file(app, label, package_dir, file, builder, &reads, &mut watched).await;
     (result, read_files(app, &reads, &watched))
+}
+
+/// How the entry of a bundle finds and checks the builder.
+#[derive(Clone, Copy)]
+struct Builder<'a> {
+    /// The file that the builder is resolved from.
+    resolve_from: &'a Path,
+    /// The builder's function that the entry calls on the default export, and the message when it is false.
+    check: (&'a str, &'a str),
 }
 
 /// The bundle of `build_file`. The plugin records what it read in `reads`, and `watched` gets the files that Rolldown
@@ -396,7 +451,7 @@ async fn bundle_file(
     label: &str,
     package_dir: &Path,
     linked_file: &Path,
-    resolve_from: &Path,
+    builder: Builder<'_>,
     reads: &Arc<Reads>,
     watched: &mut Vec<String>,
 ) -> Result<String, BuildError> {
@@ -408,17 +463,19 @@ async fn bundle_file(
         return Err(failure(vec!["the file does not exist".into()]));
     }
     // The file that is read is the one that its links lead to, and it lies in the package.
-    let file = canonical_in_package(linked_file, &package_dir, label, "schema.ts")?;
+    let file_name = linked_file.file_name().map_or_else(|| "schema.ts".to_string(), |name| name.to_string_lossy().into_owned());
+    let file = canonical_in_package(linked_file, &package_dir, label, &file_name)?;
     let out = out_dir()?;
     let options = bundler_options(&app, out.path(), "schema", ENTRY);
     let refused = Arc::new(Mutex::new(Vec::new()));
     let outside = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (check, what) = builder.check;
     let plugin = SchemaPlugin {
         app: app.clone(),
-        entry_code: entry_code(&file, &name),
+        entry_code: entry_code(&file, &name, check, what),
         package: package_dir,
         file,
-        resolve_from: resolve_from.to_path_buf(),
+        resolve_from: builder.resolve_from.to_path_buf(),
         builder_dir: Mutex::new(None),
         refused: refused.clone(),
         outside: outside.clone(),
@@ -437,14 +494,14 @@ async fn bundle_file(
             if let Some(file) = first_outside(&outside) {
                 return Err(BuildError::PackageFileOutside { package: label.to_string(), file });
             }
-            return Err(failure(errors.into_vec().iter().map(|d| explain(d, &app)).collect()));
+            return Err(failure(errors.into_vec().iter().map(|d| explain(d, &app, check)).collect()));
         }
     };
     let fatal: Vec<String> = output
         .warnings
         .iter()
         .filter(|w| matches!(w.kind().to_string().as_str(), "UNRESOLVED_IMPORT" | "MISSING_EXPORT"))
-        .map(|w| explain(w, &app))
+        .map(|w| explain(w, &app, check))
         .collect();
     if !fatal.is_empty() {
         return Err(failure(fatal));

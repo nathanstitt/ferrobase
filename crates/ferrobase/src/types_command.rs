@@ -221,24 +221,44 @@ fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
 fn peer_import(app: &App, owner: &PackageName, peer: &PackageName, from_sub: &str, to_sub: &str, beside: String) -> String {
     let find = |name: &PackageName| app.packages.iter().find(|package| &package.name == name);
     let (Some(from), Some(to)) = (find(owner), find(peer)) else { return beside };
-    let in_packages = |package: &Package| package.origin == Origin::App && package.npm().is_none();
     if in_packages(from) && in_packages(to) {
         return beside;
     }
     let Ok(root) = std::path::absolute(&app.dir) else { return beside };
-    let location = |package: &Package| -> Option<PathBuf> {
-        if in_packages(package) {
-            return Some(root.join("packages").join(package.name.as_str()));
-        }
-        if let (Some(npm), Origin::App) = (package.npm(), package.origin) {
-            let mut dir = root.join("node_modules");
-            dir.extend(npm.path_parts());
-            return Some(dir);
-        }
-        std::path::absolute(package.local_dir()?).ok()
-    };
-    let (Some(from), Some(to)) = (location(from), location(to)) else { return beside };
+    let (Some(from), Some(to)) = (location(&root, from), location(&root, to)) else { return beside };
     relative_path(&from.join(from_sub), &to.join(to_sub)).unwrap_or(beside)
+}
+
+/// The import path of the app's `users.ts` in the generated files of `owner` (ruling 15 of plan app-user-fields):
+/// `../../../users` for a package of `packages/` (and for a package whose place is not known), else the relative path
+/// from the owner's `server` directory to `<app>/users`, found as in [`schema_import`].
+fn users_import(app: &App, owner: &PackageName) -> String {
+    let beside = "../../../users".to_string();
+    let Some(from) = app.packages.iter().find(|package| &package.name == owner) else { return beside };
+    if in_packages(from) {
+        return beside;
+    }
+    let Ok(root) = std::path::absolute(&app.dir) else { return beside };
+    let Some(from) = location(&root, from) else { return beside };
+    relative_path(&from.join("server"), &root.join("users")).unwrap_or(beside)
+}
+
+/// True when `package` is a directory of `<app>/packages/`.
+fn in_packages(package: &Package) -> bool {
+    package.origin == Origin::App && package.npm().is_none()
+}
+
+/// The directory of `package` in the app whose absolute directory is `root` (see [`schema_import`]).
+fn location(root: &Path, package: &Package) -> Option<PathBuf> {
+    if in_packages(package) {
+        return Some(root.join("packages").join(package.name.as_str()));
+    }
+    if let (Some(npm), Origin::App) = (package.npm(), package.origin) {
+        let mut dir = root.join("node_modules");
+        dir.extend(npm.path_parts());
+        return Some(dir);
+    }
+    std::path::absolute(package.local_dir()?).ok()
 }
 
 /// The path from the directory `from` to `to`, both absolute, with `/` between the parts: `..` for each part of `from`
@@ -306,7 +326,12 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     for peer in &packages {
         env.push_str(&format!("import type {} from {}\n", binding(peer), quote(&schema_import(app, package, peer))));
     }
-    if packages.is_empty() {
+    // Ruling 15 of plan app-user-fields: a package binding has no capital letter, so `appUsers` never collides with one.
+    let extended = !app.schema.app_user_fields().is_empty();
+    if extended {
+        env.push_str(&format!("import type appUsers from {}\n", quote(&users_import(app, package))));
+    }
+    if packages.is_empty() && !extended {
         // A module, as with imports: the block below then adds to the declarations, and does not declare them again.
         env.push_str("export {}\n");
     }
@@ -319,6 +344,9 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
             env.push_str(&format!("        {package}: typeof {}\n", binding(package)));
         }
         env.push_str("    }\n");
+    }
+    if extended {
+        env.push_str("    interface AppUsers {\n        users: (typeof appUsers)['users']\n    }\n");
     }
     env.push_str("}\n");
     // Ruling 13 of plan dav-1c: the registries of a Rust peer, in the order of the peers. Each text is checked by
@@ -698,6 +726,83 @@ mod tests {
             "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),\n";
         assert!(generated.fields.contains(&format!("{users}}} as unknown")), "{}", generated.fields);
         assert!(!generated.env.contains("/nowhere") && !generated.fields.contains("/nowhere"));
+    }
+
+    /// Ruling 15: an app with `users.ts` gets its non-json extra fields after the built-in ones, and the handle of
+    /// `users.ts` in `ferrobase:server`.
+    #[test]
+    fn an_app_with_users_ts_gets_its_users_fields_and_handle() {
+        const EXTENSION: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"nickname":{"type":"text","required":false,"read":{}},"metadata":{"type":"json","required":false,"read":{}}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let (compiled, extra) = crate::core_package::compiled_schema_with_users(&[], Some(EXTENSION)).unwrap();
+        assert_eq!(extra, BTreeSet::from(["nickname".to_string(), "metadata".to_string()]));
+        let app = App {
+            dir: PathBuf::from("/nowhere"),
+            schema: crate::core_package::schema_with_users(&[], Some(EXTENSION)).unwrap(),
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), compiled)],
+            rust: Default::default(),
+        };
+        assert_eq!(app.schema.app_user_fields(), &extra);
+        let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();
+        let users = "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'nickname']),\n";
+        assert!(generated.fields.contains(users), "{}", generated.fields);
+        assert!(generated.env.contains("import type appUsers from '../../../users'\n"), "{}", generated.env);
+        // The import makes the file a module: no `export {}` beside it.
+        assert!(!generated.env.contains("export {}"), "{}", generated.env);
+        assert!(
+            generated.env.contains("    interface AppUsers {\n        users: (typeof appUsers)['users']\n    }\n"),
+            "{}",
+            generated.env
+        );
+    }
+
+    /// A JS package `name` of `origin` whose directory is `dir`.
+    fn js_package(name: &str, origin: Origin, dir: &str) -> Package {
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+        let manifest = CompiledManifest {
+            format_version: MANIFEST_FORMAT,
+            kind: PackageKind::Js,
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: "a test package".to_string(),
+            peer_versions: [("ferrobase".to_string(), "*".to_string())].into(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+            schema: None,
+            migrations: None,
+            server: None,
+            seed: None,
+            config: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            capabilities: Capabilities::default(),
+            client: ClientParts::default(),
+            native_modules: Vec::new(),
+        };
+        Package {
+            name: PackageName::parse(name).unwrap(),
+            source: crate::app::PackageSource::Local { dir: PathBuf::from(dir) },
+            manifest,
+            origin,
+            grants: ferrobase_data::grants::Grants::default(),
+        }
+    }
+
+    /// The path to `<app>/users`: `../../../users` from `packages/<p>/server`, and the relative path from the `server`
+    /// directory of a local package outside `<app>/packages`.
+    #[test]
+    fn the_users_import_of_a_package_inside_and_outside_packages() {
+        let app = App {
+            dir: PathBuf::from("/srv/app"),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: vec![
+                js_package("notes", Origin::App, "/srv/app/packages/notes"),
+                js_package("crm", Origin::Operator, "/srv/ops/crm"),
+            ],
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+        };
+        assert_eq!(users_import(&app, &PackageName::parse("notes").unwrap()), "../../../users");
+        assert_eq!(users_import(&app, &PackageName::parse("crm").unwrap()), "../../../app/users");
     }
 
     /// A package named `core` gets its own collection `core/things` once and each built-in collection once: the name

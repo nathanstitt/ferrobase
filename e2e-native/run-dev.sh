@@ -110,6 +110,10 @@ echo "== tools"
 MAESTRO=$(command -v maestro || true)
 [ -n "$MAESTRO" ] || MAESTRO="$HOME/.maestro/bin/maestro"
 [ -x "$MAESTRO" ] || fail_setup "Maestro not found (on PATH or in ~/.maestro/bin)"
+# Maestro talks only to $DEVICE (lib/maestro.sh): on iOS in a sandbox that refuses the adb and emulator ports.
+# shellcheck source=lib/maestro.sh
+source "$HERE/lib/maestro.sh"
+[ "$PLATFORM" != ios ] || [ -x /usr/bin/sandbox-exec ] || fail_setup "no /usr/bin/sandbox-exec (Maestro runs in a sandbox on iOS)"
 [ -n "${JAVA_HOME:-}" ] || fail_setup "set JAVA_HOME to a JDK 17 (Maestro)"
 export JAVA_HOME
 command -v jq > /dev/null || fail_setup "jq not found"
@@ -309,7 +313,7 @@ maestro() {
     # MAESTRO_DRIVER_STARTUP_TIMEOUT is the hang guard of Maestro's own wait for its XCTest driver, and nothing more: it
     # only fails a driver that hangs ("iOS driver not ready in time"). It is no tolerance for a loaded host, and no flow
     # waits on it.
-    if (cd "$D" && env MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 "$MAESTRO" --device "$DEVICE" test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
+    if (cd "$D" && MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 maestro_on_device test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
         -e STEP="$step" "$HERE/maestro/$file") > "$D/maestro-$step.log" 2>&1; then
         record ok "$label"
     else
@@ -662,6 +666,5 @@ for flow in "${FLOWS[@]}"; do
 done
 
 echo "$PLATFORM: $PASSED checks ok, $FAILED failed" | tee -a "$RESULT"
-# An explicit exit: else the status would be that of the last command of the EXIT trap.
-if [ "$FAILED" = 0 ]; then exit 0; fi
-exit 1
+# The status of the script is that of its last command: the EXIT trap does not change it.
+[ "$FAILED" = 0 ]

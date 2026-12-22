@@ -198,6 +198,8 @@ swc_ecma_transforms_base = { version = "=49.0.1", features = ["inline-helpers"] 
 swc_ecma_transforms_typescript = "=55.0.4"
 swc_ecma_transforms_compat = "=57.0.3"
 swc_ecma_visit = "=29.0.0"
+# The lowering of async functions and async generators for Hermes (G39): the version that the compat crates above already use.
+swc_ecma_transformer = "=21.0.2"
 # Dev TLS (part 5e, stage 5): the development CA and the server certificate of `ferrobase dev`. The crypto provider
 # is `ring` (no `aws-lc-rs`). `x509-parser` reads a certificate; `rustls-webpki` verifies a chain in tests. The HTTPS
 # listener of `dev --tls` uses `rustls` and `tokio-rustls`, with TLS 1.2 and 1.3 only. `ring` =0.17.14 comes through

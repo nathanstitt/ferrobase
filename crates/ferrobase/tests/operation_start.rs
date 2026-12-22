@@ -812,6 +812,48 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     assert_eq!(app_passwords(fixture.data()), ["app_passwords", "app_passwords_revoke"], "the table and its revoke trigger");
 }
 
+/// A start that changes the package set (a new package) with a pending app file: the start runs the operation, the
+/// app file runs in it (in the hold, after `install` set the auth guard), and the plan names no package `app`.
+#[test]
+fn an_app_file_and_a_new_package_in_one_start() {
+    let fixture = Fixture::new().started();
+    std::fs::write(
+        fixture.app().join("users.ts"),
+        "import { and, extendUsers, text } from '@ferrobase/client/schema'\n\
+         export default extendUsers({ fields: { nickname: text() }, fieldRules: { nickname: { read: () => and() } } })\n",
+    )
+    .unwrap();
+    let generated = Run::of(&mut ferrobase(&[
+        "migrate",
+        "generate",
+        "--app",
+        fixture.app().to_str().unwrap(),
+        "--package",
+        "app",
+        "--name",
+        "nickname",
+    ]));
+    assert_eq!(generated.code, Some(0), "{}", generated.stderr);
+    fixture.add_package("more", "more");
+    let serving = fixture.serve(&[], &[]);
+    assert_eq!(get(&serving.url("/api/more/hello")), (200, b"more 1.0.0".to_vec()));
+    drop(serving);
+    assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
+    let plan = strings(&database(fixture.data()), "SELECT plan FROM _package_ops ORDER BY rowid DESC LIMIT 1", []);
+    let plan: Value = serde_json::from_str(&plan[0][0]).unwrap();
+    let changes = plan["changes"].to_string();
+    assert!(changes.contains("more") && !changes.contains("\"app\""), "the plan installs more and no package app: {plan}");
+    let order: Vec<&str> = plan["order"].as_array().unwrap_or_else(|| panic!("{plan}")).iter().filter_map(Value::as_str).collect();
+    assert!(order.contains(&"more") && !order.contains(&"app"), "{plan}");
+    assert!(plan["up"].as_array().unwrap().contains(&json!(["app", "0001_nickname"])), "the app file runs up: {plan}");
+    assert_eq!(plan["down"], json!([]), "{plan}");
+    let ledger = strings(&database(fixture.data()), "SELECT package, name FROM _migrations WHERE package IN ('app', 'more')", []);
+    assert!(ledger.contains(&vec!["app".to_string(), "0001_nickname.sql".to_string()]), "{ledger:?}");
+    assert!(ledger.iter().any(|row| row[0] == "more"), "{ledger:?}");
+    let columns = strings(&database(fixture.data()), "SELECT name FROM pragma_table_info('users')", []);
+    assert!(columns.contains(&vec!["nickname".to_string()]), "{columns:?}");
+}
+
 /// A data directory that an older Ferrobase made (its built-in package was named `core`) stops the start with
 /// `ledger_old_builtin_name` and changes no byte. The app set is unchanged, so the start takes the `after_open` path.
 #[test]

@@ -178,6 +178,34 @@ struct TlsStart {
     ca_pem: String,
 }
 
+/// A loopback listener, and the LAN listener on its port when there is a LAN address.
+type BoundPair = ((tokio::net::TcpListener, SocketAddr), Option<(tokio::net::TcpListener, SocketAddr)>);
+
+/// Binds 127.0.0.1 on `port` (0: a free port) and, with `lan`, that address on the same port. A bind that fails is a start
+/// failure that names its address. With a port that is given, the LAN address binds first: the LAN address is the one
+/// that the developer chose, so a LAN address in use is named as the failure, also when 127.0.0.1 has the port in use
+/// too. With port 0 the loopback listener binds first, as the LAN listener takes the port that it got.
+async fn bind_with_lan(port: u16, lan: Option<std::net::IpAddr>) -> anyhow::Result<BoundPair> {
+    async fn bind(addr: SocketAddr) -> anyhow::Result<(tokio::net::TcpListener, SocketAddr)> {
+        let tcp = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("cannot listen on {addr}"))?;
+        let bound = tcp.local_addr().with_context(|| format!("the address of the listener on {addr}"))?;
+        Ok((tcp, bound))
+    }
+    let loopback = SocketAddr::from(([127, 0, 0, 1], port));
+    match lan {
+        Some(address) if port != 0 => {
+            let lan = bind(SocketAddr::new(address, port)).await?;
+            Ok((bind(loopback).await?, Some(lan)))
+        }
+        Some(address) => {
+            let loopback = bind(loopback).await?;
+            let lan = bind(SocketAddr::new(address, loopback.1.port())).await?;
+            Ok((loopback, Some(lan)))
+        }
+        None => Ok((bind(loopback).await?, None)),
+    }
+}
+
 /// Loads or makes the CA of this user, makes the server certificate in memory, and binds the HTTPS listeners on
 /// `port` (0: a free port; the LAN twin takes the port that the loopback twin got).
 async fn start_tls(port: u16, lan: Option<&lan::Lan>) -> anyhow::Result<TlsStart> {
@@ -185,17 +213,8 @@ async fn start_tls(port: u16, lan: Option<&lan::Lan>) -> anyhow::Result<TlsStart
     let dir = ca::ca_dir(|name| std::env::var(name).ok(), &home, cfg!(target_os = "macos"))?;
     let (ca, certificate) = tls::prepare(&dir, lan.map(|lan| lan.address), time::OffsetDateTime::now_utc())?;
     let config = tls::server_config(certificate).context("--tls: rustls refuses the server certificate")?;
-    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    let addr = tcp.local_addr().context("the address of the HTTPS listener")?;
-    let lan = match lan {
-        Some(lan) => {
-            let lan_addr = SocketAddr::new(lan.address, addr.port());
-            let tcp = tokio::net::TcpListener::bind(lan_addr).await.with_context(|| format!("cannot listen on {lan_addr}"))?;
-            Some((tcp, lan_addr))
-        }
-        None => None,
-    };
-    Ok(TlsStart { config, loopback: (tcp, addr), lan, ca_pem: ca.cert_pem().to_string() })
+    let (loopback, lan) = bind_with_lan(port, lan.map(|lan| lan.address)).await?;
+    Ok(TlsStart { config, loopback, lan, ca_pem: ca.cert_pem().to_string() })
 }
 
 /// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
@@ -287,20 +306,10 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let source: Box<dyn ChangeSource> = Box::new(watcher);
     #[cfg(feature = "test-support")]
     let (source, end_hook) = crate::test_hooks::dev_end_on_stdin(source);
-    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    let addr = tcp.local_addr().context("the address of the listener")?;
+    // The LAN listener binds one address of the machine, never `0.0.0.0`, on the port of the loopback listener.
+    let ((tcp, addr), lan_tcp) = bind_with_lan(port, lan.as_ref().map(|lan| lan.address)).await?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    // The LAN listener binds one address of the machine, never `0.0.0.0`, on the port of the loopback listener. A bind
-    // that fails is a start failure that names the address.
-    let lan_tcp = match &lan {
-        Some(lan) => {
-            let lan_addr = SocketAddr::new(lan.address, port);
-            let tcp = tokio::net::TcpListener::bind(lan_addr).await.with_context(|| format!("cannot listen on {lan_addr}"))?;
-            Some((tcp, lan_addr))
-        }
-        None => None,
-    };
     // The HTTPS twins of `--tls` (spec 14 of 5e): the CA, the server certificate in memory, and their sockets.
     let tls_start = match tls {
         Some(tls_port) => Some(start_tls(tls_port, lan.as_ref()).await?),

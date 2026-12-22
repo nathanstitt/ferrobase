@@ -1,5 +1,6 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
+mod absorbed;
 mod assets;
 mod client_packages;
 #[cfg(feature = "test-support")]
@@ -79,7 +80,9 @@ pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use resolve::MissingSet;
 pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
-pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
+pub use schema_bundle::{
+    USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,
+};
 pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
     build_server_bundle_with_files, has_data_steps, server_entry,
@@ -215,6 +218,17 @@ pub async fn uniwind_native_dev_module_for_tests(app: &std::path::Path, platform
 #[doc(hidden)]
 pub fn hermes_dev_check_for_tests(chunk: &str) -> Result<(), BuildError> {
     native::swc::hermes_dev_check(chunk, native::swc::HermesText::Chunk)
+}
+
+/// The Hermes bytecode step of the native build on the plain JavaScript `js`, with no cancel, for the tests of the
+/// compiler's error text.
+///
+/// # Errors
+///
+/// The errors of the step.
+#[doc(hidden)]
+pub async fn hermes_compile_for_tests(compiler: &HermesCompiler, js: &std::path::Path, out: &std::path::Path) -> Result<(), BuildError> {
+    native::hermes::compile(compiler, js, out, &Cancel::new()).await
 }
 
 /// The two style steps of the end of a native dev build, for a measurement: the time to make uniwind's native style

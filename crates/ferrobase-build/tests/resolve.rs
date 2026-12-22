@@ -556,8 +556,11 @@ fn count(files: &[(String, String)], needle: &str) -> usize {
     files.iter().map(|(_, code)| code.matches(needle).count()).sum()
 }
 
-/// The example's `tsconfig.json` maps `@tanstack/db` (for types) to its `node_modules`. The bundle
-/// must still hold one copy of it and one of React: a second copy breaks collections and hooks. With
+/// The bundle of the example must hold one copy of `@tanstack/db` and one of React: a second copy breaks
+/// collections and hooks. The example's `tsconfig.json` maps `@tanstack/db` to its `node_modules` directory: without it,
+/// the example's `tsc --noEmit` sees two declarations of its types and fails (G47). The bundle has one copy because
+/// the alias resolves as a bare import; that alias shape has its own test,
+/// `client_imports::a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import`. With
 /// React Compiler on, the bundle also holds React's `react/compiler-runtime`, which names React's internals
 /// one more time, and the compiled code uses the memo cache sentinel; the build with the compiler off has
 /// React and React DOM alone.

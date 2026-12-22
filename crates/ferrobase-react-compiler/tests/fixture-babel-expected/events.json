@@ -1270,6 +1270,26 @@
             ]
         }
     ],
+    "e2e-native/fixture/app/live.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                35,
+                1
+            ],
+            "name": "Count",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                40,
+                16
+            ],
+            "name": "LiveScreen",
+            "memoSlots": 2
+        }
+    ],
     "e2e-native/fixture/app/location.tsx": [
         {
             "kind": "compiled",
@@ -1456,6 +1476,61 @@
             ],
             "name": "QueueScreen",
             "memoSlots": 15
+        }
+    ],
+    "e2e-native/fixture/app/safe-area-tabs/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "SafeAreaTabsLayout",
+            "memoSlots": 3
+        }
+    ],
+    "e2e-native/fixture/app/safe-area-tabs/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "SafeAreaTabsFirst",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/safe-area-tabs/second.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "SafeAreaTabsSecond",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/safe-area/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "SafeAreaLayout",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/safe-area/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                11,
+                16
+            ],
+            "name": "SafeAreaStack",
+            "memoSlots": 5
         }
     ],
     "e2e-native/fixture/app/second.tsx": [

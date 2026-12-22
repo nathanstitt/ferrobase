@@ -7,11 +7,12 @@
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
 //! run-time path for most core components), then strips Flow types from React Native's source, then
 //! runs the Reanimated worklets transform (only when the app has `react-native-worklets`; on app code and
-//! on each package that ships worklets, not on React, React Native or a Flow spec), and it
-//! lowers block scoping in the final chunk (`render_chunk`), because Hermes
-//! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
-//! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `packages/<p>/server/`, and a
-//! package's `server.*` until the old hook path goes).
+//! on each package that ships worklets, not on React, React Native or a Flow spec), and in the final
+//! chunk (`render_chunk`) it lowers async functions and generators, because Hermes has no async
+//! generators, and block scoping, because Hermes gives a loop one binding for all its turns. The guards
+//! of the web build stay: the read rule (`crate::sources`), and the refusal of server code
+//! (`ferrobase:server`, a file under `packages/<p>/server/`, and a package's `server.*` until the old
+//! hook path goes).
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +33,7 @@ use rolldown::{
 use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
+use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::extension;
 use crate::client_packages::{ClientRefusal, check_client_packages};
 use crate::depfix;
@@ -270,6 +272,8 @@ struct Findings {
     /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
     /// value is the text that Rolldown parsed, where the error finds the place of the first `await` as production does.
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The one-copy backstop of the plugin (a clone shares its maps): `take_error` judges its files.
+    one_copy: crate::sources::OneCopyRoots,
 }
 
 impl Findings {
@@ -284,6 +288,11 @@ impl Findings {
         let mut errors = take(&self.errors);
         errors.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some((_, error)) = errors.into_iter().next() {
+            return Some(error);
+        }
+        // The files of one-copy packages, judged when the build or the dev task has ended (an HMR stage runs no
+        // `build_end`).
+        if let Err(error) = self.one_copy.report() {
             return Some(error);
         }
         if let Some(error) = self.env_report.lock().unwrap_or_else(PoisonError::into_inner).error() {
@@ -332,6 +341,8 @@ struct NativePlugin {
     entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
+    alias_entries: Option<crate::resolve::AliasEntries>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
     errors: Arc<Mutex<Vec<(String, BuildError)>>>,
     /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
@@ -365,6 +376,8 @@ struct NativePlugin {
     link_scan: Option<Arc<link_set::LinkScan>>,
     /// The roots of the packages of which the build has one copy (the backstop of the one-copy rule).
     one_copy: crate::sources::OneCopyRoots,
+    /// The npm packages that One absorbs and the app does not list, each with the entry file of One's copy.
+    absorbed: AbsorbedAliases,
 }
 
 impl NativePlugin {
@@ -601,6 +614,43 @@ impl NativePlugin {
         checked.map(|_| ()).map_err(|refusal| self.refused_file(importer, specifier, refusal))
     }
 
+    /// G47: the bare specifier and the resolution (from `origin`) of the `exports` file of a tsconfig alias to a package
+    /// directory (`resolve::AliasEntries`), when it is not the file `resolved` that the alias gave. `None` keeps
+    /// `resolved`.
+    async fn alias_entry(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        origin: &str,
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<(String, ResolvedId)>, anyhow::Error> {
+        let (Some(entries), Some(tsconfig)) = (&self.alias_entries, &self.tsconfig) else { return Ok(None) };
+        if importer.starts_with('\0') || resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        let key = || format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier);
+        let (bare, file) = match entries.package_entry(tsconfig, Path::new(origin), importer, args.specifier, args.kind) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(self.fail(key(), error)),
+        };
+        if Path::new(resolved.id.as_str()).canonicalize().is_ok_and(|current| current == file) {
+            return Ok(None);
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let Ok(entry) = ctx.resolve(&file.to_string_lossy(), Some(origin), Some(options)).await? else {
+            let reason = format!("the package entry {bare} of the tsconfig alias does not resolve");
+            let error = BuildError::UnsupportedImport {
+                importer: display(&self.app, Path::new(importer)),
+                import: args.specifier.to_string(),
+                reason,
+            };
+            return Err(self.fail(key(), error));
+        };
+        Ok(Some((bare, entry)))
+    }
+
     /// uniwind's resolver rules (`uniwind::native_resolve`) for the request of `args`, which resolved to `resolved`:
     /// the resolution of uniwind's component module when the rules redirect the request, else `None`. With no uniwind,
     /// nothing changes. Each redirected and each kept request is recorded.
@@ -648,11 +698,65 @@ impl NativePlugin {
             }
         }
     }
+
+    /// The resolution of the import of `args`, a package that One absorbs, to `target`, the entry file of One's copy.
+    /// The build chose the file, so the request resolves from the app's `package.json` and every rule judges the import
+    /// as written from there (R6). A target that does not resolve fails the build: no fall back to the npm copy.
+    async fn absorbed_target(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+        target: &Path,
+    ) -> HookResolveIdReturn {
+        let origin = self.app.join("package.json").display().to_string();
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&target.display().to_string(), Some(&origin), Some(options)).await? {
+            Ok(resolved) => {
+                // As the web hook: the dev graph gets the edge before the checks. An edge to a refused target only
+                // causes a rebuild when that file changes.
+                self.record(importer, args.specifier, resolved.id.as_str());
+                if self.is_server_file(resolved.id.as_str()) {
+                    return Err(self.refuse(importer, args.specifier));
+                }
+                self.check_target(&origin, args.specifier, resolved.id.as_str())?;
+                if let Err(error) = self.one_copy.check(&self.app, importer, &origin, args.specifier, resolved.id.as_str()) {
+                    return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
+                }
+                Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)))
+            }
+            Err(error) => {
+                let shown = display(&self.app, Path::new(importer));
+                let reason = format!("One absorbs this package and its copy {} does not resolve ({error})", path_from(&self.app, target));
+                let key = format!("{shown}\0{}", args.specifier);
+                Err(self.fail(key, BuildError::UnsupportedImport { importer: shown, import: args.specifier.to_string(), reason }))
+            }
+        }
+    }
 }
 
 impl Plugin for NativePlugin {
     fn name(&self) -> Cow<'static, str> {
         "ferrobase:one-entry-native".into()
+    }
+
+    /// A dev session's build sees each package as it is now (`resolve::AliasEntries::clear_cache`): a full build. The
+    /// files of the one-copy backstop start empty at each scan (Rolldown runs `build_start` for a partial scan too), so
+    /// that it holds no file of a package as it was before a change. Its roots live on (`OneCopyRoots::clear_roots`).
+    async fn build_start(&self, _ctx: &PluginContext, _args: &rolldown::plugin::HookBuildStartArgs<'_>) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        self.one_copy.clear_files();
+        Ok(())
+    }
+
+    /// As `build_start`, for each task of a dev session after a change (an HMR task runs no `build_start`).
+    async fn watch_change(&self, _ctx: &PluginContext, _path: &str, _event: rolldown_common::WatcherChangeKind) -> HookNoopReturn {
+        if let Some(entries) = &self.alias_entries {
+            entries.clear_cache();
+        }
+        Ok(())
     }
 
     /// The entry; the route files that it imports, by their path relative to the app; the refusal of
@@ -701,6 +805,11 @@ impl Plugin for NativePlugin {
                 args.specifier
             );
             return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
+        }
+        // One's Metro resolver sends an absorbed name that the app does not list to One's own copy, for every importer
+        // (`buildOneMetroResolverOverrides.ts:72-75`); One's autolinking leaves the npm package's native code out.
+        if let Some(target) = self.absorbed.target(args.specifier) {
+            return self.absorbed_target(ctx, importer, args, target).await;
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
         let uniwind_pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
@@ -755,12 +864,24 @@ impl Plugin for NativePlugin {
             Ok(resolved) => {
                 // An import that One's member rewrite wrote is the build's, not the app's.
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
+                let app_origin = self.app.join("package.json").display().to_string();
+                let copy_origin = if from_app { app_origin.as_str() } else { origin };
+                // G47: an alias to a package directory takes the package's `exports` file, which the steps below judge as
+                // the alias's result (the read rule with the alias as written, the backstop by the bare specifier).
+                let entry = if rewrite { None } else { self.alias_entry(ctx, importer, copy_origin, args, &resolved).await? };
+                let (resolved, copy_specifier, own_entry) = match entry {
+                    Some((bare, entry)) => {
+                        if self.is_server_file(entry.id.as_str()) {
+                            return Err(self.refuse(importer, args.specifier));
+                        }
+                        (entry, bare, true)
+                    }
+                    None => (resolved, args.specifier.to_string(), false),
+                };
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
-                let app_origin = self.app.join("package.json").display().to_string();
-                let copy_origin = if from_app { app_origin.as_str() } else { origin };
-                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, args.specifier, resolved.id.as_str()) {
+                if let Err(error) = self.one_copy.check(&self.app, importer, copy_origin, &copy_specifier, resolved.id.as_str()) {
                     return Err(self.fail(format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier), error));
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
@@ -768,8 +889,8 @@ impl Plugin for NativePlugin {
                     return Ok(Some(redirected));
                 }
                 self.record(importer, args.specifier, resolved.id.as_str());
-                // Rolldown would resolve the request again from the importer, not from the app.
-                Ok((pinned || from_app).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+                // Rolldown would resolve the request again from the importer, not from the app (nor the alias's entry).
+                Ok((pinned || from_app || own_entry).then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
             Err(error) if uniwind_pinned && !self.is_client_code(importer) => Err(self.fail(
                 format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
@@ -945,7 +1066,8 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
-    /// Lowers block scoping in the one chunk of a production build: Hermes gives a loop one binding for all its turns.
+    /// Lowers async functions and generators (Hermes has no async generators) and block scoping (Hermes gives a loop
+    /// one binding for all its turns) in the one chunk of a production build (`swc::lower_block_scoping`).
     /// A dev build does not lower here: the dev engine lowers the chunk at a bundle request and each patch when it is
     /// made (`dev::lower`).
     async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {
@@ -972,13 +1094,25 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
+    /// A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+    /// output. `Findings::take_error` gives the error (it judges the same files).
+    async fn build_end(&self, _ctx: &PluginContext, args: Option<&rolldown::plugin::HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId
+        HookUsage::BuildStart
+            | HookUsage::WatchChange
+            | HookUsage::ResolveId
             | HookUsage::Load
             | HookUsage::Transform
             | HookUsage::RenderChunk
             | HookUsage::ModuleParsed
             | HookUsage::GenerateBundle
+            | HookUsage::BuildEnd
     }
 }
 
@@ -1024,6 +1158,8 @@ struct NativeInputs<'a> {
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
     uniwind: Option<&'a Uniwind>,
+    /// The npm packages that One absorbs and the app does not list (`AbsorbedAliases::of_app`).
+    absorbed: &'a AbsorbedAliases,
     css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     resolutions: &'a Arc<Mutex<ResolutionLog>>,
@@ -1077,6 +1213,13 @@ fn plugin(
         server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
+        alias_entries: inputs.tsconfig.map(|_| {
+            crate::resolve::AliasEntries::new(
+                app,
+                rolldown_common::Platform::Neutral,
+                resolve::native_resolve_options(inputs.options.platform, app),
+            )
+        }),
         errors: findings.errors.clone(),
         refused: findings.refused.clone(),
         unresolved: findings.unresolved.clone(),
@@ -1089,7 +1232,8 @@ fn plugin(
         resolutions: inputs.resolutions.clone(),
         react_compiler: step,
         link_scan,
-        one_copy: crate::sources::OneCopyRoots::default(),
+        one_copy: findings.one_copy.clone(),
+        absorbed: inputs.absorbed.clone(),
     })
 }
 
@@ -1521,6 +1665,7 @@ pub(crate) async fn bundle_native(
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
     let entry_code = Arc::new(Mutex::new(NativeEntry::of(app, &scan, NativeMode::Production, &client)?));
     let worklets_version = worklets_version(app)?;
+    let absorbed = AbsorbedAliases::of_app(app, Side::Native)?;
     let uniwind = Uniwind::detect(app)?;
     // One's files of the iOS link set are read before the bundle, so a bad file fails first.
     let link_files = match options.platform {
@@ -1541,6 +1686,7 @@ pub(crate) async fn bundle_native(
         defines: &defines,
         worklets_version: worklets_version.as_deref(),
         uniwind: uniwind.as_ref(),
+        absorbed: &absorbed,
         css_entries: &css_entries,
         styles: &styles,
         resolutions: &resolutions,

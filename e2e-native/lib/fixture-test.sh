@@ -20,7 +20,7 @@ check() { # check <name> <0 when good>
     fi
 }
 
-# shellcheck source=fixture.sh
+# shellcheck source=SCRIPTDIR/fixture.sh
 source "$HERE/fixture.sh" || { echo "  FAIL lib/fixture.sh does not load"; exit 1; }
 
 REPO="$WORK/repo"
@@ -81,9 +81,8 @@ git -C "$FIX" checkout -- app/dev.tsx
 
 # A route that no marker names is not removed: the reset refuses.
 echo "mine" > "$FIX/app/extra.tsx"
-fixture_reset "$FIX" > /dev/null 2>&1
-STATUS=$?
-check "a route with no marker makes the reset fail" "$([ "$STATUS" != 0 ] && echo 0 || echo 1)"
+if fixture_reset "$FIX" > /dev/null 2>&1; then status=1; else status=0; fi
+check "a route with no marker makes the reset fail" "$status"
 check "and the file stays" "$([ -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
 rm -f "$FIX/app/extra.tsx"
 
@@ -105,9 +104,8 @@ git -C "$FIX" checkout -- lib/dev-helper.ts
 fixture_mark "$FIX" lib/dev-helper.ts
 echo "runner edit" > "$FIX/lib/dev-helper.ts"
 fixture_record "$FIX" lib/dev-helper.ts
-fixture_reset "$FIX" > /dev/null 2>&1
-STATUS=$?
-check "a recorded edit that nobody changed is restored" "$([ "$STATUS" = 0 ] && [ "$(cat "$FIX/lib/dev-helper.ts")" = "original lib/dev-helper.ts" ] && echo 0 || echo 1)"
+if fixture_reset "$FIX" > /dev/null 2>&1 && [ "$(cat "$FIX/lib/dev-helper.ts")" = "original lib/dev-helper.ts" ]; then status=0; else status=1; fi
+check "a recorded edit that nobody changed is restored" "$status"
 
 # The runner marks, edits, restores, and unmarks: the next reset has nothing to do.
 fixture_mark "$FIX" app/dev.tsx
