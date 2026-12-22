@@ -954,6 +954,9 @@ export class Filing {
             }
         }
         const receipt = Promise.all(pass.receipts).then(() => undefined)
+        // Only `settleWaiters` gives it on, and only to a waiter that is ready: with none, a store receipt that a
+        // cleanup rejects must not be an unhandled rejection. A waiter still gets the rejection.
+        receipt.catch(() => undefined)
         for (const set of pass.dirty) {
             if (set.disposed) {
                 continue
