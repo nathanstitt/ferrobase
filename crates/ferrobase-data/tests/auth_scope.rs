@@ -157,11 +157,14 @@ fn a_change_of_role_reaches_on_user_changes_on_each_path() {
     let alice = id("alice");
     let role = |n: i64| UserChange { n, user: alice.clone(), kind: "role".into() };
     // Raw SQL: the trigger's insert passes the guard, and the writer gives the new row after the closure. Raw SQL makes
-    // no commit: the change reaches auth through the table only.
+    // no commit of its rows (fix A: its raise is one commit with no change): the change reaches auth through the table
+    // only.
     let commits = seen.commits().len();
     raw(&db, "UPDATE users SET role = 'admin'").unwrap();
     assert_eq!(seen.user_changes(), [role(1)]);
-    assert_eq!(seen.commits().len(), commits);
+    let after = seen.commits();
+    assert_eq!(after.len(), commits + 1, "the raise");
+    assert!(after.last().is_some_and(|commit| commit.changes.is_empty()), "the raise names no row");
     // A system write: only its own new row is given.
     let set = auth_fixture::row(&[("role", auth_fixture::text("owner"))]);
     db.system_write(vec![ferrobase_data::Op::Update { collection: auth_fixture::users(), id: alice.clone().into(), set }], |_| Ok(()))

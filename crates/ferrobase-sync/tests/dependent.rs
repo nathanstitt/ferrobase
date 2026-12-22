@@ -589,6 +589,8 @@ async fn a_visible_row_that_does_not_convert_closes_the_connection_and_the_next_
         .with_writer(|conn| conn.execute("UPDATE notes_notes SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]))
         .unwrap()
         .unwrap();
+    // Fix A: the raw change raised the number; its commit has no change, so the client gets only its marker.
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": server.database.seq().unwrap()}));
     // A change of membership makes a full query, which reads n1.
     commit(&server, &carol(), json!([member(&test_id("a2"), &test_id("p2"), &test_id("alice"))]));
     assert_eq!(client.read_until_closed().await, 0);

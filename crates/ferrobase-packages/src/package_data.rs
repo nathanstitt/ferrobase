@@ -706,7 +706,8 @@ impl PackageChanges {
     /// The live rows of one scope that changed after `after`, in the order of their sequence numbers (ruling 19), with
     /// the sequence number of the database when the read began. A page never splits one commit: when `limit` ends inside
     /// the rows of one commit, the page holds all of them, so it can pass `limit` by the rows of that commit. `None` reads
-    /// from the start, and also lists the rows with `_seq` 0 (written by raw SQL, with no number).
+    /// from the start, and also lists the rows with `_seq` 0 (written by raw SQL, with no number). With `most`, the page
+    /// has at most `most` + 1 rows in all (`Database::scope_changes`): more than `most` rows means the scope is over it.
     ///
     /// # Errors
     /// `Address`, `Validation` (an unknown collection or column), `Busy`, `Storage`.
@@ -717,9 +718,10 @@ impl PackageChanges {
         scope: &str,
         after: Option<u64>,
         limit: usize,
+        most: Option<usize>,
     ) -> Result<ScopeChanges, DataError> {
         let collection = self.reach.address(collection)?;
-        self.reach.parts.database.scope_changes(&collection, scope_column, &RowId::from(scope), after, limit).map_err(query_error)
+        self.reach.parts.database.scope_changes(&collection, scope_column, &RowId::from(scope), after, limit, most).map_err(query_error)
     }
 
     /// The rows that left one scope after `after` (ruling 19), in the order of their sequence numbers. A page never splits

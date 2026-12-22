@@ -859,7 +859,11 @@ fn an_update_of_the_id_is_refused_in_any_table() {
         assert!(error.message.to_ascii_lowercase().contains("\"id\""), "{text}: {}", error.message);
     }
     assert_eq!(dump(&fx.db), before);
-    assert_eq!(fx.commits().len(), 1);
+    // The open's commit, and the raise of the closure that made `extra` (fix A: one commit with no change); the refused
+    // updates make none.
+    let commits = fx.commits();
+    assert_eq!(commits.len(), 2);
+    assert!(commits[1].changes.is_empty(), "the raise names no row");
 }
 
 /// Final review of 3a, item 7: `VACUUM` is refused by its keyword. SQLite asks the authorizer nothing about it, and

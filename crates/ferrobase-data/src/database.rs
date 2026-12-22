@@ -3157,8 +3157,9 @@ fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<Option<u6
 }
 
 /// Marks changes that have no `_seq` (raw SQL of a `with_writer` closure, an operation, a down step, an uninstall, a
-/// restore by another tool): moves the sequence number up by 1 with no commit, and raises the horizon and each horizon of
-/// `_horizons` to the new number (`raise_horizon`). Gives the new `_meta.seq` (the value of the commit watch). A cursor
+/// restore by another tool): moves the sequence number up by 1 with no stamp on a row, and raises the horizon and each
+/// horizon of `_horizons` to the new number (`raise_horizon`). Gives the new `_meta.seq` (the value of the commit watch;
+/// the writer then gives `on_commit` a commit of that number with no change, `publish_raised`). A cursor
 /// at the old number or below is then refused (a delta, a follow, a DAV token), so its client reads in full and sees
 /// the changes; without the move up, a cursor at the current number would be at the horizon, and get an empty delta.
 ///
@@ -4122,13 +4123,22 @@ fn closure_status<R>(
     }
 }
 
-/// After a closure that moved `_meta.seq` (a raise of `end_closure`, or one that the closure made itself), the commit
-/// watch takes the new number, so that it stays equal to `_meta.seq` as at open, and each follow that waits wakes and
-/// meets the new horizon. Runs on the writer thread, after the commit of the raise and before the next command.
-fn wake_raised(commit_wake: &tokio::sync::watch::Sender<u64>, moved: Option<u64>) {
-    if let Some(seq) = moved {
-        commit_wake.send_replace(seq);
+/// After a closure that moved `_meta.seq` (a raise of `end_closure`, or one that the closure made itself), `on_commit`
+/// gets a commit of the new number with no change, and the commit watch takes the number. So each number that a write
+/// can answer (a write with no net change answers the current number) is the number of a commit that each sync session
+/// gets as a `commit` frame, and a client that waits for it settles. The watch stays equal to `_meta.seq` as at open, and
+/// each follow that waits wakes and meets the new horizon. Runs on the writer thread, after the commit of the raise and
+/// before the next command.
+///
+/// The commit has no change: the rows that the closure changed keep their old `_seq`, and no listener can name them. A
+/// cursor below the new horizon is refused, so a client that connects again reads them in full.
+fn publish_raised(on_commit: &(dyn Fn(Arc<Commit>) + Send), commit_wake: &tokio::sync::watch::Sender<u64>, moved: Option<u64>) {
+    let Some(seq) = moved else { return };
+    let commit = Arc::new(Commit { seq, changes: Vec::new(), origin: plain_origin(None), generation: None });
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
+        tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
+    commit_wake.send_replace(seq);
 }
 
 /// What the trim keeps, and for how long (`Options`).
@@ -4621,7 +4631,7 @@ fn writer_loop(
                     }
                     // The closure may have made or changed tables, also when it panicked after that.
                     ClosureEnd::Ran { ran, raised, moved } => {
-                        wake_raised(&commit_wake, moved);
+                        publish_raised(&*on_commit, &commit_wake, moved);
                         closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
                     }
                 };
@@ -4664,9 +4674,10 @@ fn writer_loop(
                         stamp = served.stamp.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         // The commit watch wakes each follow that waits, so that it sees the new schema (fix round 2 of
                         // mail-1b Task 6). The operation made no commit: the watch keeps its number, or takes the new
-                        // `_meta.seq` when the work raised (a row change, a down, an uninstall).
+                        // `_meta.seq` when the work raised (a row change, a down, an uninstall), with a commit of that
+                        // number with no change.
                         commit_wake.send_modify(|_| {});
-                        wake_raised(&commit_wake, moved);
+                        publish_raised(&*on_commit, &commit_wake, moved);
                         // On the writer thread, before the next command: no command sees the old values after it.
                         match std::panic::catch_unwind(AssertUnwindSafe(swap)) {
                             Ok(()) => raised,
@@ -4682,7 +4693,7 @@ fn writer_loop(
                     // The work gave `Err` (its transaction rolled back) or panicked: nothing is installed and the swap
                     // does not run. A work that changed a row and then panicked still raised.
                     ClosureEnd::Ran { ran, raised, moved } => {
-                        wake_raised(&commit_wake, moved);
+                        publish_raised(&*on_commit, &commit_wake, moved);
                         closure_status(ran, raised, load_columns(&conn, &schema), &mut columns)
                     }
                 };
@@ -5401,30 +5412,45 @@ fn scope_rows(conn: &Connection, text: &str, params: &[Scalar]) -> Result<(Vec<(
     Ok((rows, statement.get_status(rusqlite::StatementStatus::FullscanStep)))
 }
 
-/// The live rows of one scope after `after` (all of them with `None`), with `newest`, on `conn` (a reader's transaction):
-/// `newest` is read first, so that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the
-/// steps of full table scan.
+/// One page of a scope read (`Database::scope_changes`).
+#[derive(Clone, Copy)]
+pub(crate) struct ScopePage {
+    /// The rows above this number; `None` for all of them, also the rows with `_seq` 0.
+    pub(crate) after: Option<u64>,
+    /// The rows of the page before the rest of its last commit.
+    pub(crate) limit: usize,
+    /// When set, the page has at most `most` + 1 rows in all, also when the rest of the last commit has more: a caller
+    /// that gets more than `most` rows knows that the page was cut.
+    pub(crate) most: Option<usize>,
+}
+
+/// The live rows of one scope after `page.after`, with `newest`, on `conn` (a reader's transaction): `newest` is read
+/// first, so that it fixes the snapshot of the rows (`Database::scope_changes`). The second value is the steps of full
+/// table scan.
 pub(crate) fn scope_changes_on(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
     column: &str,
     scope: &RowId,
-    after: Option<u64>,
-    limit: usize,
+    page: ScopePage,
 ) -> Result<(ScopeChanges, i32), QueryError> {
+    let ScopePage { after, limit, most } = page;
     let condition = scope_condition(schema, collection, column, scope)?;
     let (text, params) = scope_statement(&condition, after, limit)?;
     let newest = read_seq(conn)?;
     let (mut rows, scans) = scope_rows(conn, &text, &params)?;
-    // A full page may end inside one commit: the rest of that commit's rows follow, so that `after` = the last number loses none.
-    if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit).cloned() {
+    // A full page may end inside one commit: the rest of that commit's rows follow, so that `after` = the last number loses
+    // none. The rest has a bound: the rows that raw SQL wrote all have `_seq` 0, so one number can hold each row of a scope.
+    let rest = most.map_or(usize::MAX, |most| most.saturating_add(1).saturating_sub(rows.len()));
+    if let Some((last_id, last_seq)) = rows.last().filter(|_| rows.len() >= limit && rest > 0).cloned() {
         let Condition { source, sql, params, .. } = &condition;
         let mut values = params.clone();
         values.push(Scalar::Int(i64::try_from(last_seq).map_err(storage)?));
         values.push(Scalar::Text(last_id.to_string()));
+        values.push(sql_limit(rest));
         let text = format!(
-            "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" = ? AND {ROW_ALIAS}.\"id\" > ? ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY"
+            "SELECT {ROW_ALIAS}.\"id\", {ROW_ALIAS}.\"_seq\" FROM {source} WHERE {sql} AND {ROW_ALIAS}.\"_seq\" = ? AND {ROW_ALIAS}.\"id\" > ? ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?"
         );
         rows.extend(scope_rows(conn, &text, &values)?.0);
     }
@@ -6795,10 +6821,11 @@ impl Database {
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns
     /// its result. For the migration runner and set-up; not for serving clients.
     ///
-    /// Change capture is off while `work` runs: its writes make no commit, get no `_seq`, do not reach
-    /// `on_commit`, and leave nothing for the next commit. After a change of a row of a collection, the
-    /// sequence number moves up by 1 with no commit and the horizon follows it ([`raise_unstamped`]), so
-    /// each older cursor gets a full read and not an empty delta; the commit watch takes the new number.
+    /// Change capture is off while `work` runs: its writes make no commit of their rows, get no `_seq`, and
+    /// leave nothing for the next commit. After a change of a row of a collection, the sequence number
+    /// moves up by 1 and the horizon follows it ([`raise_unstamped`]), so each older cursor gets a full
+    /// read and not an empty delta; `on_commit` gets a commit of the new number with no change (so each sync
+    /// session gets a `commit` frame of it), and the commit watch takes the number.
     /// A closure that changes no such row moves neither. Afterwards, also when
     /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
     /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
