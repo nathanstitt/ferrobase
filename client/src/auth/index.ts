@@ -396,6 +396,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
         if (before !== null && before !== answer.user.id) {
             generation += 1
             userChangedAt = generation
+            // An impersonation is of the user before: its token must not go to a connection of the new user.
+            acting.drop()
         }
         access = { token: answer.accessToken, expiresAt: answer.expiresAt }
         store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
@@ -468,8 +470,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     // A call gets a token of the session in which it began, or null: after a sign-in of another user or a sign-out while
     // it waited (also for a renewal that another call began), the token would be of another session (review of Task 17).
-    async function renew(): Promise<string | null> {
-        const began = generation
+    // `began` is the generation at the start of the call: a retry after `token_expired` passes it, as the user can change
+    // while the first request is on the network.
+    async function renew(began = generation): Promise<string | null> {
         const token = await renewShared()
         return began === generation ? token : null
     }
@@ -516,7 +519,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return await route({ ...request, bearer: token })
         } catch (error) {
             if (!(error instanceof FerrobaseError) || error.code !== 'token_expired') throw error
-            const next = await renew()
+            const next = await renew(began)
             if (next === null) throw userChangedAt > began ? noToken(began) : error
             return route({ ...request, bearer: next })
         }
@@ -732,7 +735,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (response.status !== 401 || (await errorCodeOf(response)) !== 'token_expired') {
                 return response
             }
-            const next = await renew()
+            const next = await renew(began)
             if (next !== null) return send(next)
             if (userChangedAt > began) throw noToken(began)
             return response
@@ -817,7 +820,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
             }
             // After a refused `hello` the token in memory is no good: a refresh makes a new one.
             if (reason === 'refused') {
-                return refresh()
+                // As `renew`: a token of another session than the one of this call is not given.
+                const began = generation
+                return refresh().then((token) => (began === generation ? token : null))
             }
             // A live token in memory comes at once, so that the socket opens at once.
             return liveToken() ?? accessToken()
