@@ -1,0 +1,8 @@
+//! The integration tests of `ferrobase-router`: one test binary, with one module for each test file. Run one file with
+//! `cargo test -p ferrobase-router --test integration <file>::`.
+
+// The helpers that the test files share.
+mod common;
+mod outside_core;
+mod root_uid;
+mod settings;

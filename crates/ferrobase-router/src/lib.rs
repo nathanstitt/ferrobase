@@ -1,0 +1,11 @@
+//! The router of many orgs (plan 9-2): it keeps the orgs in its own control database, places each org on a shard
+//! process (`ferrobase shard`), opens and parks orgs, and sends each request to the shard of its org.
+//!
+//! The router is outside the core: no core crate depends on it, it does not depend on the crate `ferrobase`, and no
+//! core source names it (`tests/outside_core.rs`, ruling 2). It talks to a shard only through the types of
+//! `ferrobase-shard-protocol`.
+
+pub mod keys;
+pub mod private_temp;
+pub mod root;
+pub mod settings;

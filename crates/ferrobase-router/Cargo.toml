@@ -1,0 +1,50 @@
+[package]
+name = "ferrobase-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autotests = false
+publish = false
+description = "The router of many orgs: it places each org on a shard process, opens and parks orgs, and sends each request to the shard of its org (plan 9-2). It is outside the core: no core crate depends on it."
+
+[[bin]]
+name = "ferrobase-router"
+path = "src/main.rs"
+
+[features]
+# The test seams of the router (plan 9-2, ruling 41): a test can give the uids that `Root::check` compares with.
+# Production cannot select them: no flag and no setting turns them on.
+test-support = []
+
+[dependencies]
+clap.workspace = true
+# The org name rule (ruling 24), also for the names of plans and apps.
+ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
+ipnet.workspace = true
+serde.workspace = true
+# `private_temp.rs`: each temporary directory of production code, with mode 0700.
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+# `user`: the effective uid and the passwd lookup of the uid checks (ruling 26). Safe functions only: the workspace's
+# `unsafe_code = "forbid"` holds.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["user"] }
+
+[dev-dependencies]
+# The test seams of the crate (ruling 41), as `crates/ferrobase/Cargo.toml` does for its own.
+ferrobase-router = { path = ".", features = ["test-support"] }
+# `tests/settings.rs`: the `warn` of the uid checks.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+# `tests/outside_core.rs`: the output of `cargo metadata`.
+serde_json.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

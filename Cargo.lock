@@ -2220,6 +2220,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-router"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "ferrobase-router",
+ "ferrobase-shard-protocol",
+ "ferrobase-testlog",
+ "ipnet",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "ferrobase-s3"
 version = "0.0.1"
 dependencies = [
@@ -2251,6 +2269,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-shard-protocol"
+version = "0.0.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "ferrobase-spawn"
 version = "0.0.1"
 dependencies = [
@@ -2259,13 +2284,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "ferrobase-shard-protocol"
-version = "0.0.1"
-dependencies = [
- "serde",
 ]
 
 [[package]]
