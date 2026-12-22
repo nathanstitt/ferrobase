@@ -39,6 +39,7 @@ function heldAuth() {
     const respond = (path: string, response: Response) => {
         const resolve = held.get(`/api/auth/${path}`)
         if (resolve === undefined) throw new Error(`no request of ${path}`)
+        held.delete(`/api/auth/${path}`)
         resolve(response)
     }
     return { auth, held, respond }
@@ -101,6 +102,55 @@ describe('the token of a hello', () => {
         respond('refresh', noRefreshToken())
         expect(await token).toBe(SESSION.accessToken)
     })
+
+    it('is none when the user signed out while the refresh ran', async () => {
+        const { auth, held, respond } = heldAuth()
+        const signedIn = auth.signIn('alice', 'password')
+        respond('sign-in', answer(200, SESSION))
+        await signedIn
+        const link = authLinkOf(auth)
+        if (link === undefined) throw new Error('createAuth gave no link')
+        // After a refused `hello` the token in memory is no good: the source starts a refresh.
+        const token = link.tokenFor('refused')
+        await settle(() => held.has('/api/auth/refresh'))
+        // The server call of the sign-out stays held: the state is `signingOut` while the refresh ends.
+        const signedOut = auth.signOut()
+        await settle(() => held.has('/api/auth/sign-out'))
+        respond('refresh', noRefreshToken())
+        expect(await token).toBeNull()
+        respond('sign-out', answer(200, {}))
+        await signedOut
+    })
+})
+
+describe('a connection of one user while another user signs in', () => {
+    const SESSION_OF_B = { ...SESSION, accessToken: 'token-of-b', user: { id: 'U2' }, session: { id: 'S2' } }
+
+    it('opens no socket with the token of the other user', async () => {
+        const { auth, held, respond } = heldAuth()
+        const signedInA = auth.signIn('alice', 'password')
+        respond('sign-in', answer(200, SESSION))
+        await signedInA
+        const { sockets, factory } = socketFactory()
+        const made = connect({ url: 'ws://auth.test/ws', auth, webSocketFactory: factory })
+        await settle(() => sockets.length > 0)
+        expect(sockets.length).toBe(1)
+        const first = sockets[0]
+        first?.fireOpen()
+        // The server refuses the token of A (close 4002): the connection asks for a new one, and a refresh starts.
+        first?.fireClose(4002)
+        await settle(() => held.has('/api/auth/refresh'))
+        const signedInB = auth.signIn('bob', 'password')
+        await settle(() => held.has('/api/auth/sign-in'))
+        respond('sign-in', answer(200, SESSION_OF_B))
+        await signedInB
+        respond('refresh', noRefreshToken())
+        await settle(() => sockets.length > 1)
+        expect(sockets.length).toBe(1)
+        const hellos = sockets.flatMap((socket) => socket.sent.map((text) => JSON.parse(text) as { t: string; token?: string }))
+        expect(hellos.filter((frame) => frame.t === 'hello').map((frame) => frame.token)).toEqual([SESSION.accessToken])
+        made.close()
+    })
 })
 
 describe('the wait of a connection for a sign-in', () => {
@@ -141,6 +191,42 @@ describe('the wait of a connection for a sign-in', () => {
         for (const listener of listeners) listener()
         first.answer?.(null)
         await settle(() => sockets.length > 0)
+        expect(sockets.length).toBe(1)
+        made.close()
+    })
+
+    // A source that gives no token while the state is `signedIn`, at each request: the connection tries again at once one
+    // time only, then waits for the next change of the state.
+    it('does not try again and again while the source gives no token in signedIn', async () => {
+        const listeners = new Set<() => void>()
+        const asked = { count: 0, token: null as string | null }
+        const auth = {
+            state: 'signedIn',
+            user: { id: 'U1' },
+            lastUserId: null,
+            attach() {},
+            onSignOut: () => () => {},
+            subscribe(listener: () => void) {
+                listeners.add(listener)
+                return () => listeners.delete(listener)
+            },
+            accessToken(): Promise<string | null> {
+                asked.count += 1
+                // A connection that loops would keep the process busy for ever: from the 10th request on, no answer.
+                if (asked.count >= 10) return new Promise(() => {})
+                return Promise.resolve(asked.token)
+            },
+        } as unknown as Auth
+        const { sockets, factory } = socketFactory()
+        const made = connect({ url: 'ws://auth.test/ws', auth, webSocketFactory: factory })
+        await settle(() => asked.count > 2)
+        expect(asked.count).toBe(2)
+        expect(sockets.length).toBe(0)
+        // The next change of the state: the source has a token now.
+        asked.token = 'token-of-the-sign-in'
+        for (const listener of listeners) listener()
+        await settle(() => sockets.length > 0)
+        expect(asked.count).toBe(3)
         expect(sockets.length).toBe(1)
         made.close()
     })
