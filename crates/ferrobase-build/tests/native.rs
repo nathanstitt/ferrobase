@@ -774,6 +774,10 @@ async fn fixture_bundle_builds_for_each_platform() {
         // is checked on the installed file below.
         assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // G41: the list probes of app/native-views.tsx (e2e-native/maestro/native-views.yaml).
+        for probe in ["\"flatlist\"", "\"sectionlist\""] {
+            assert!(code.contains(probe), "{name}: the probe {probe} is not in the bundle");
+        }
         // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
         assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
         // Task 19: the fixture uses `@ferrobase/client/updates`, and the core of the client module is in the bundle.
