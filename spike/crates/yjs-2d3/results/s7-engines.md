@@ -1,6 +1,6 @@
-# S7 engines: yrs (vendored 0.28.2 + local changes) and y-octo 0.5.0
+# S7 engines: yrs (vendored 0.28.2 + local changes 1-4) and y-octo 0.5.0 (spike copy with patches (a) and (b), spike/vendor/README.md)
 
-Made by `cargo run --release --manifest-path spike/Cargo.toml -p yjs-2d3 -- engines` (release build, macos). Each row is `pass`, `FAIL: <reason>` or `not run`.
+Made by `cargo run --release --manifest-path spike/Cargo.toml -p yjs-2d3 -- engines` (release build, macos). Each row is `pass`, `FAIL: <reason>` or `not run`. Commit: c59a48e561769e2749a843ff58e93594616d1b22.
 
 ## K1-K10 (record_tests.rs ported), fixed client ids
 
@@ -16,7 +16,7 @@ Columns: the server engine with peers of the same engine, then across (server of
 | K6 a bad update is invalid_update and changes nothing | pass | pass | pass | pass |
 | K9 the restore prototype converges on two peers | pass | pass | pass | pass |
 | K9 order equals JavaScript Yjs (XABC; the restore is made by the peer engine) | FAIL: order (JavaScript Yjs gives XABC): got "ABCX", want "XABC" | pass | pass | FAIL: order (JavaScript Yjs gives XABC): got "ABCX", want "XABC" |
-| K7 a number in a format and an embed stays a number (JS bytes) | pass | FAIL: the encoded state holds the private number token of serde_json | FAIL: delta: got "[{\"attrs\":{\"fontSize\":12,\"ratio\":{\"$serde_json::private::Number\":\"1.5\"}},\"insert\":\"ab\"},{\"attrs\":{},\"embed\":{\"width\":3}}]", want "[{\"attrs\":{\"fontSize\":12,\"ratio\":1.5},\"insert\":\"ab\"},{\"attrs\":{},\"embed\":{\"width\":3}}]" | FAIL: the encoded state holds the private number token of serde_json |
+| K7 a number in a format and an embed stays a number (JS bytes) | pass | pass | pass | pass |
 | K10 an awareness leave removes the state; a stale leave does not | pass | pass | n/a | n/a |
 | UTF-16: insert, format and remove at offsets after 😀 (2 units); the other engine reads the same | pass | pass | pass | pass |
 | Cross: yrs and octo peers converge; two servers in other orders agree; each full state loads in the other | pass | pass | - | - |
@@ -27,14 +27,14 @@ Want: 32 and 128 levels apply and read back at the same depth; 129 and 100,000 a
 
 | Case | Engine | Child exit | Result | Depth read | Decode µs | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
-| depth:100000 | yrs | exit 0 | invalid_update | - | 19 | pass |
-| depth:100000 | octo | exit 0 | invalid_update | - | 30 | pass |
-| depth:32 | yrs | exit 0 | ok | 32 | 29 | pass |
-| depth:32 | octo | exit 0 | ok | 32 | 40 | pass |
-| depth:128 | yrs | exit 0 | ok | 128 | 43 | pass |
-| depth:128 | octo | exit 0 | ok | 128 | 50 | pass |
-| depth:129 | yrs | exit 0 | invalid_update | - | 17 | pass |
-| depth:129 | octo | exit 0 | invalid_update | - | 27 | pass |
+| depth:100000 | yrs | exit 0 | invalid_update | - | 20 | pass |
+| depth:100000 | octo | exit 0 | invalid_update | - | 44 | pass |
+| depth:32 | yrs | exit 0 | ok | 32 | 36 | pass |
+| depth:32 | octo | exit 0 | ok | 32 | 44 | pass |
+| depth:128 | yrs | exit 0 | ok | 128 | 46 | pass |
+| depth:128 | octo | exit 0 | ok | 128 | 53 | pass |
+| depth:129 | yrs | exit 0 | invalid_update | - | 22 | pass |
+| depth:129 | octo | exit 0 | invalid_update | - | 44 | pass |
 
 ## K11: a small update with a huge count, in a child process
 
@@ -42,30 +42,33 @@ Want: `invalid_update` (twin: ok) and a peak below 64 MiB. `octo` applies with `
 
 | Case | Engine | Bytes | Child exit | Result | Decode µs | Peak before KiB | Peak KiB | Children max KiB | Parent ms | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| any_map_2_26 | yrs | 17 | exit 0 | invalid_update | 7651 | 2288 | 133616 | 133616 | 9 | FAIL: peak 133616 KiB >= 64 MiB |
-| any_map_2_26 | octo | 17 | exit 0 | invalid_update | 25 | 2288 | 2576 | 133616 | 2 | pass |
-| any_map_2_26 | octo-plain | 17 | exit 0 | invalid_update | 16 | 2288 | 2624 | 133616 | 1 | pass |
-| any_array_2_31 | yrs | 18 | exit 0 | invalid_update | 157 | 2304 | 2576 | 133616 | 2 | pass |
-| any_array_2_31 | octo | 18 | exit 0 | invalid_update | 23 | 2304 | 2576 | 133616 | 1 | pass |
-| any_array_2_31 | octo-plain | 18 | exit 0 | invalid_update | 17 | 2304 | 2624 | 133616 | 1 | pass |
-| any_nested_maps_4x2_26 | yrs | 41 | exit 0 | invalid_update | 37753 | 2304 | 526976 | 526976 | 39 | FAIL: peak 526976 KiB >= 64 MiB |
-| any_nested_maps_4x2_26 | octo | 41 | exit 0 | invalid_update | 23 | 2304 | 2576 | 526976 | 2 | pass |
-| any_nested_maps_4x2_26 | octo-plain | 41 | exit 0 | invalid_update | 19 | 2304 | 2624 | 526976 | 1 | pass |
-| content_any_2_31 | yrs | 16 | exit 0 | invalid_update | 136 | 2288 | 2544 | 526976 | 1 | pass |
-| content_any_2_31 | octo | 16 | exit 0 | invalid_update | 20 | 2272 | 2544 | 526976 | 1 | pass |
-| content_any_2_31 | octo-plain | 16 | exit 0 | invalid_update | 15 | 2288 | 2608 | 526976 | 1 | pass |
-| content_json_2_30 | yrs | 16 | exit 0 | invalid_update | 85 | 2288 | 2544 | 526976 | 1 | pass |
-| content_json_2_30 | octo | 16 | exit 0 | invalid_update | 13 | 2288 | 2560 | 526976 | 1 | pass |
-| content_json_2_30 | octo-plain | 16 | exit 0 | invalid_update | 15 | 2272 | 2592 | 526976 | 1 | pass |
-| update_clients_2_26 | yrs | 4 | exit 0 | invalid_update | 7851 | 2288 | 133552 | 526976 | 9 | FAIL: peak 133552 KiB >= 64 MiB |
-| update_clients_2_26 | octo | 4 | exit 0 | invalid_update | 19 | 2288 | 2544 | 526976 | 2 | pass |
-| update_clients_2_26 | octo-plain | 4 | exit 0 | invalid_update | 14 | 2288 | 2592 | 526976 | 1 | pass |
-| update_blocks_2_31 | yrs | 8 | exit 0 | invalid_update | 142 | 2288 | 2528 | 526976 | 1 | pass |
-| update_blocks_2_31 | octo | 8 | exit 0 | invalid_update | 16 | 2288 | 2544 | 526976 | 1 | pass |
-| update_blocks_2_31 | octo-plain | 8 | exit 0 | invalid_update | 17 | 2288 | 2592 | 526976 | 1 | pass |
-| twin_map_3 | yrs | 23 | exit 0 | ok | 42 | 2304 | 2736 | 526976 | 1 | pass |
-| twin_map_3 | octo | 23 | exit 0 | ok | 41 | 2304 | 2880 | 526976 | 1 | pass |
-| twin_map_3 | octo-plain | 23 | exit 0 | ok | 36 | 2304 | 2880 | 526976 | 1 | pass |
+| any_map_2_26 | yrs | 17 | exit 0 | invalid_update | 12 | 6288 | 6496 | 10384 | 2 | pass |
+| any_map_2_26 | octo | 17 | exit 0 | invalid_update | 18 | 6288 | 6592 | 10384 | 2 | pass |
+| any_map_2_26 | octo-plain | 17 | exit 0 | invalid_update | 24 | 6288 | 6624 | 10384 | 3 | pass |
+| any_array_2_31 | yrs | 18 | exit 0 | invalid_update | 14 | 6320 | 6528 | 10384 | 2 | pass |
+| any_array_2_31 | octo | 18 | exit 0 | invalid_update | 19 | 6320 | 6608 | 10384 | 2 | pass |
+| any_array_2_31 | octo-plain | 18 | exit 0 | invalid_update | 24 | 6320 | 6640 | 10384 | 2 | pass |
+| any_nested_maps_4x2_26 | yrs | 41 | exit 0 | invalid_update | 18 | 6320 | 6528 | 10384 | 2 | pass |
+| any_nested_maps_4x2_26 | octo | 41 | exit 0 | invalid_update | 22 | 6320 | 6608 | 10384 | 3 | pass |
+| any_nested_maps_4x2_26 | octo-plain | 41 | exit 0 | invalid_update | 20 | 6320 | 6640 | 10384 | 2 | pass |
+| any_nested_maps_128x2_26_at_size_limit | yrs | 262144 | exit 0 | invalid_update | 3052 | 7136 | 44288 | 44288 | 6 | pass |
+| any_nested_maps_128x2_26_at_size_limit | octo | 262144 | exit 0 | invalid_update | 25 | 7136 | 7424 | 44288 | 3 | pass |
+| any_nested_maps_128x2_26_at_size_limit | octo-plain | 262144 | exit 0 | invalid_update | 20 | 7136 | 7456 | 44288 | 2 | pass |
+| content_any_2_31 | yrs | 16 | exit 0 | invalid_update | 16 | 6288 | 6496 | 44288 | 2 | pass |
+| content_any_2_31 | octo | 16 | exit 0 | invalid_update | 19 | 6288 | 6576 | 44288 | 3 | pass |
+| content_any_2_31 | octo-plain | 16 | exit 0 | invalid_update | 24 | 6288 | 6624 | 44288 | 3 | pass |
+| content_json_2_30 | yrs | 16 | exit 0 | invalid_update | 14 | 6288 | 6480 | 44288 | 2 | pass |
+| content_json_2_30 | octo | 16 | exit 0 | invalid_update | 20 | 6288 | 6576 | 44288 | 2 | pass |
+| content_json_2_30 | octo-plain | 16 | exit 0 | invalid_update | 21 | 6288 | 6624 | 44288 | 2 | pass |
+| update_clients_2_26 | yrs | 4 | exit 0 | invalid_update | 8 | 6288 | 6416 | 44288 | 2 | pass |
+| update_clients_2_26 | octo | 4 | exit 0 | invalid_update | 17 | 6288 | 6544 | 44288 | 3 | pass |
+| update_clients_2_26 | octo-plain | 4 | exit 0 | invalid_update | 20 | 6288 | 6608 | 44288 | 3 | pass |
+| update_blocks_2_31 | yrs | 8 | exit 0 | invalid_update | 10 | 6288 | 6432 | 44288 | 2 | pass |
+| update_blocks_2_31 | octo | 8 | exit 0 | invalid_update | 19 | 6288 | 6544 | 44288 | 2 | pass |
+| update_blocks_2_31 | octo-plain | 8 | exit 0 | invalid_update | 19 | 6272 | 6592 | 44288 | 2 | pass |
+| twin_map_3 | yrs | 23 | exit 0 | ok | 39 | 6320 | 6784 | 44288 | 2 | pass |
+| twin_map_3 | octo | 23 | exit 0 | ok | 43 | 6320 | 6864 | 44288 | 3 | pass |
+| twin_map_3 | octo-plain | 23 | exit 0 | ok | 34 | 6320 | 6880 | 44288 | 3 | pass |
 
 ## tinycld client updates (fixtures/, JavaScript yjs 13.6.33 and @tiptap/y-tiptap 3.0.9)
 
@@ -77,14 +80,14 @@ Each fixture holds the updates of each local transaction of two clients (V1, `do
 | text client full state (encodeStateAsUpdate) | yrs | pass |
 | text merge of the client updates | yrs | pass |
 | text encode, then load again in the same engine | yrs | pass |
-| text encode, then load in octo | yrs | FAIL: in the other engine: prosemirror differs at char 447: got `tStyle":{"fontSize":{"$serde_json::private::Number":"12.5"}}` want `tStyle":{"fontSize":12.5}},"insert":"size"},{"attrs":{},"ins` |
-| text XML string equals Yjs toString() (info) | yrs | FAIL: differs for prosemirror at char 9: got `<heading textAlign="center" level="2">Quarterly plan ✓ 😀</he` want `<heading level="2" textAlign="center">Quarterly plan ✓ 😀</he` |
-| text client updates one by one | octo | FAIL: after the updates: prosemirror differs at char 447: got `tStyle":{"fontSize":{"$serde_json::private::Number":"12.5"}}` want `tStyle":{"fontSize":12.5}},"insert":"size"},{"attrs":{},"ins` |
-| text client full state (encodeStateAsUpdate) | octo | FAIL: loaded: prosemirror differs at char 447: got `tStyle":{"fontSize":{"$serde_json::private::Number":"12.5"}}` want `tStyle":{"fontSize":12.5}},"insert":"size"},{"attrs":{},"ins` |
-| text merge of the client updates | octo | FAIL: merged: prosemirror differs at char 447: got `tStyle":{"fontSize":{"$serde_json::private::Number":"12.5"}}` want `tStyle":{"fontSize":12.5}},"insert":"size"},{"attrs":{},"ins` |
-| text encode, then load again in the same engine | octo | FAIL: reloaded: prosemirror differs at char 447: got `tStyle":{"fontSize":{"$serde_json::private::Number":"12.5"}}` want `tStyle":{"fontSize":12.5}},"insert":"size"},{"attrs":{},"ins` |
+| text encode, then load in octo | yrs | pass |
+| text XML string equals Yjs toString() (info) | yrs | FAIL: differs for prosemirror at char 272: got `.</paragraph><bulletList><listItem><paragraph>two<hardBreak>` want `.</paragraph><bulletlist><listitem><paragraph>two<hardbreak>` |
+| text client updates one by one | octo | pass |
+| text client full state (encodeStateAsUpdate) | octo | pass |
+| text merge of the client updates | octo | pass |
+| text encode, then load again in the same engine | octo | pass |
 | text encode, then load in yrs | octo | pass |
-| text XML string equals Yjs toString() (info) | octo | FAIL: differs for prosemirror at char 230: got `textStyle fontSize="[object Object]">size</textStyle>.</para` want `textStyle fontSize="12.5">size</textStyle>.</paragraph><bull` |
+| text XML string equals Yjs toString() (info) | octo | pass |
 | calc client updates one by one | yrs | pass |
 | calc client full state (encodeStateAsUpdate) | yrs | pass |
 | calc merge of the client updates | yrs | pass |
@@ -112,7 +115,13 @@ Each fixture holds the updates of each local transaction of two clients (V1, `do
 | text V2 state (encodeStateAsUpdateV2) is refused, not misread | yrs | FAIL: the V2 bytes (633 bytes) applied as V1 with no error: state vector {}, pending true, full state 27 bytes, prosemirror read 2 chars |
 | text V2 state (encodeStateAsUpdateV2) is refused, not misread | octo | pass |
 | an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back | yrs | pass |
-| an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back | octo | FAIL: apply: invalid_update |
+| an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back | octo | pass |
+| an `Any` float32 of 2^40 (tag 124: JavaScript Yjs writes 2^40 so) in a map value reads back | yrs | pass |
+| an `Any` float32 of 2^40 (tag 124: JavaScript Yjs writes 2^40 so) in a map value reads back | octo | FAIL: map m: got "{\"k\":1099511600000}", want "{\"k\":1099511627776}" |
+| an update whose item has a value (not a type) as its parent: applied in full as Yjs does, or refused with no partial change | yrs | FAIL: refused (invalid_update), but the document keeps a part of the update |
+| an update whose item has a value (not a type) as its parent: applied in full as Yjs does, or refused with no partial change | octo | pass |
+| an update whose last item has its two origins in two different lists: refused with no partial change (or applied) | yrs | pass |
+| an update whose last item has its two origins in two different lists: refused with no partial change (or applied) | octo | pass |
 | boards awareness join then leave (JS y-protocols bytes) | yrs | pass |
 | boards awareness join then leave (JS y-protocols bytes) | octo | pass |
 
@@ -122,23 +131,21 @@ Each fixture holds the updates of each local transaction of two clients (V1, `do
 | --- | --- | --- | --- | --- | --- | --- |
 | boards | octo | ok | - | equal | no | pass |
 | calc | octo | ok | - | equal | no | pass |
-| text | octo | differs | prosemirror | equal | no | FAIL: differs |
+| text | octo | ok | - | equal | no | pass |
 | boards | yrs | ok | - | equal | no | pass |
 | calc | yrs | ok | - | equal | no | pass |
 | text | yrs | ok | - | equal | no | pass |
 
 ## Summary
 
-16 rows fail, by cause:
+5 rows fail, by cause:
 
 - 2 row(s): K9: the restore made by a yrs peer gives the order ABCX; JavaScript gives XABC (both converge). Rows: K9 order equals JavaScript Yjs (XABC; the restore is made by the peer engine) (yrs); K9 order equals JavaScript Yjs (XABC; the restore is made by the peer engine) (octo server, yrs peers).
-- 8 row(s): y-octo with serde_json `arbitrary_precision` (on in this workspace): a float in a format or an embed becomes a map. Rows: K7 (octo); K7 (yrs server, octo peers); K7 (octo server, yrs peers); text encode, then load in octo (yrs); text client updates one by one (octo); text client full state (encodeStateAsUpdate) (octo); text merge of the client updates (octo); text encode, then load again in the same engine (octo).
-- 3 row(s): K11: the peak memory of the child is 64 MiB or more. Rows: K11 any_map_2_26 (yrs); K11 any_nested_maps_4x2_26 (yrs); K11 update_clients_2_26 (yrs).
 - 1 row(s): V2 bytes apply as V1 with no error (kept as pending), not refused. Rows: text V2 state (encodeStateAsUpdateV2) is refused, not misread (yrs).
-- 1 row(s): y-octo reads an `Any` varInt (tag 125) as i32 (y-octo any.rs:179, y-octo-core varint.rs:73): a 41-bit value, as the tinycld Go server writes a millisecond time, is `invalid_update` (S5 row 3). Rows: an `Any` integer of 2^40 (tag 125, a 41-bit varInt) in a map value applies and reads back (octo).
-- 1 row(s): other (see the row). Rows: JavaScript read of text (octo).
+- 1 row(s): y-octo's `Serialize` of `Any::Float32` writes the shortest float32 text, so a large float32 (2^40 as Yjs writes it) reads back rounded through serde (the encoded bytes keep the value). Rows: an `Any` float32 of 2^40 (tag 124: JavaScript Yjs writes 2^40 so) in a map value reads back (octo).
+- 1 row(s): an update that decodes but fails during integration: refused, and a part of it stays in the document. Rows: an update whose item has a value (not a type) as its parent: applied in full as Yjs does, or refused with no partial change (yrs).
 
-2 information rows are not `pass` (search reads the canonical tree, not the XML string): text XML string equals Yjs toString() (info) (yrs); text XML string equals Yjs toString() (info) (octo).
+1 information rows are not `pass` (search reads the canonical tree, not the XML string): text XML string equals Yjs toString() (info) (yrs).
 
 ## API fit: the plan's server needs against each engine's public API
 
@@ -146,13 +153,14 @@ Each engine is graded by its own public API. The column "Wrapper work" lists wha
 for yrs, a change to `ferrobase-yjs` (`crates/ferrobase-yjs/src/doc.rs`, which today gives apply, encode, state
 vector, pending, load and merge only); for y-octo, a new wrapper crate with the same functions (the spike's `Octo`
 in `engine.rs` is a prototype of it). Paths: yrs = `vendor/yrs/src/` (0.28.2 + local changes); y-octo =
-`y-octo-0.5.0/src/` (crates.io 0.5.0, with `y-octo-core` 0.2.0). "run" = exercised by the checks above. In the
+`y-octo-0.5.0/src/` (crates.io 0.5.0, with `y-octo-core` 0.2.0; the spike builds the copies of `spike/vendor/` with
+the spike patches (a) and (b), `spike/vendor/README.md`). "run" = exercised by the checks above. In the
 spike both engines read through a copy of the full state (`Yrs::reader`, `Octo::reader` in `engine.rs`), so a read
 never types a root of the server document.
 
 | Need | yrs | y-octo | Wrapper work |
 | --- | --- | --- | --- |
-| Apply update V1 | yes: `Update::decode_v1` + `TransactionMut::apply_update`, through `YDoc::apply` (doc.rs:110), run | yes: `Doc::apply_update_from_binary_v1_with_origin_and_limits` (doc/document/mod.rs:594) with `ReadLimits`, run. On an integration error the structs already applied stay committed (doc comment of `apply_update_from_binary_v1`, doc/document/mod.rs:538-542); K6 (decode errors) changed nothing | yrs: none. y-octo: new wrapper (size check, limits, catch and poison, error codes) |
+| Apply update V1 | yes: `Update::decode_v1` + `TransactionMut::apply_update`, through `YDoc::apply` (doc.rs:110), run | yes: `Doc::apply_update_from_binary_v1_with_origin_and_limits` (doc/document/mod.rs:594) with `ReadLimits`, run. On an integration error the structs already applied stay committed (doc comment of `apply_update_from_binary_v1`, doc/document/mod.rs:538-542); K6 (decode errors) changed nothing. The spike's `Octo::apply` poisons the document when the update decodes but the apply fails (the split-origins row), so a partial apply is never read; no cost on success. yrs: `TransactionMut::apply_update` also keeps a part of an update that it refuses (the value-parent row, which JavaScript and y-octo apply in full); `YDoc` poisons only on a panic | yrs: `YDoc::apply` needs the same poison on an error after the decode. y-octo: new wrapper (size check, limits, catch and poison, poison after an integration error, error codes) |
 | State vector | yes: `ReadTxn::state_vector`, through `YDoc::state_vector` (doc.rs:142), run | yes: `Doc::get_state_vector` (doc/document/mod.rs:1615) + `StateVector::encode_v1`, run | yrs: none. y-octo: new wrapper |
 | Diff from a state vector, pending kept | yes: `encode_state_as_update_v1(&sv)`, through `YDoc::encode_diff` (doc.rs:131), run (K1, K9) | yes: `Doc::encode_state_as_update_v1` (doc/document/mod.rs:1533), run (K1, K9); K2 shows the full state keeps the pending update (same function, empty state vector) | yrs: none. y-octo: new wrapper |
 | Full-state encode | yes, through `YDoc::encode_state`, run | yes: `Doc::encode_update_v1` (doc/document/mod.rs:1529), run | yrs: none. y-octo: new wrapper |
@@ -165,8 +173,10 @@ never types a root of the server document.
 | Awareness | yes: `yrs::sync::Awareness` (`apply_update`, `state`), run (K10, JS bytes) | yes: `Awareness` (doc/awareness.rs:145 `apply_update_v1`, `get_states`, `encode_update`), run (K10, JS bytes). Remote states for the local id are never stored (doc/awareness.rs doc); the server has no local state | none in the document wrapper (awareness is not part of `YDoc`) |
 | Snapshots | not needed: the spec stores a full encoded state, never a `yrs::Snapshot` (docs/specs/2026-12-17-sync-2d-design.md:410, ruling 22 at :982) | not needed; y-octo has `revert_update_v1` (doc/document/mod.rs:1775), not a Yjs snapshot | none |
 | Update V2 | has V2 (`decode_v2`, `merge_updates_v2`); not needed (tinycld sends V1). The V1 decode accepts V2 bytes with no error (fixture row): it does not fail closed | V1 only ("Update V2 encoding and decoding" is in development, README); refuses V2 bytes, run | yrs: a V2 refusal, if wanted, is new wrapper code. y-octo: none |
-| Bounds on decode (counts, depth, sizes) | depth only (local change 2 of vendor/yrs); counts reserve before reading (K11: 130-515 MiB from 4-41 bytes) | `ReadLimits` (doc/read/limits.rs: input bytes, structs, clients, entries, depth 128, content bytes) and an integration step budget; preallocation capped by `HASHMAP_SAFE_CAPACITY` (doc/codec/update.rs:452-597); also on the plain apply path | yrs: count bounds need a change in `vendor/yrs` (the decoder), not in the wrapper. y-octo: pass `ReadLimits` |
-| Numbers in formats and embeds (JSON text) with the workspace's `serde_json/arbitrary_precision` | yes after local change 1 of vendor/yrs (K7) | no: `Any`'s `Deserialize` (doc/codec/any.rs:640 `visit_map`) keeps the private number map of `arbitrary_precision`; a float in a format or embed reads as `{"$serde_json::private::Number": "1.5"}` and is written back so (K7, text fixture, JS check). Without the feature serde_json calls `visit_f64` (doc/codec/any.rs:591) and the value is `Any::Float64`: from source, and from a scratch build without the feature (task-1b-report.md; not in the spike) | yrs: none. y-octo: a fix in y-octo's `Any` (as local change 1 of yrs), or a workspace without `arbitrary_precision` |
+| Bounds on decode (counts, depth, sizes) | depth (local change 2 of vendor/yrs) and a count reservation capped by the remaining input (local change 4; K11 green, at most 44 MiB at the 262,144-byte update limit; it grows with the input size and the depth) | `ReadLimits` (doc/read/limits.rs: input bytes, structs, clients, entries, depth 128, content bytes) and an integration step budget; preallocation capped by `HASHMAP_SAFE_CAPACITY` (doc/codec/update.rs:452-597); also on the plain apply path | yrs: done in `vendor/yrs` (change 4); the caller keeps its size limit on each input. y-octo: pass `ReadLimits` |
+| Numbers in formats and embeds (JSON text) with the workspace's `serde_json/arbitrary_precision` | yes after local change 1 of vendor/yrs (K7) | yes after spike patch (b) (`visit_map` of `Any`'s `Deserialize`, doc/codec/any.rs); unpatched 0.5.0 keeps the private number map and writes it back (K7, text fixture, JS check: red before the patch). Unpatched, without the feature, `visit_i64` gives `Any::BigInt64` (tag 122, a JavaScript BigInt) for a negative integer (from source, not run) | yrs: none. y-octo: patch (b) in the vendored copy |
+| `Any` integers above 32 bits (lib0 tag 125, 53 bits) | yes (i64) | yes after spike patch (a) (y-octo-core `decode_any_scalar`, y-octo `Any::read`): `Any::Float64`, written back as tag 123; unpatched 0.5.0 refuses them (`varint_too_large`, S5 row 3) | y-octo: patch (a) in the vendored copies |
+| A large `Any` float32 (tag 124) read through serde | yes (yrs reads a float32 into an f64) | no: `Serialize` of `Any::Float32` (doc/codec/any.rs, `serialize_f32`) writes the shortest float32 text, so 2^40 reads back as 1099511600000 (float32 row). The encoded bytes keep the value | y-octo: a third change (serialize a float32 as an f64), or no serde read of values |
 | Panic boundary | `YDoc` catches and poisons (`crates/ferrobase-yjs/src/doc.rs`) | y-octo marks a document poisoned after a panic inside `transact_mut` (doc/document/mod.rs:1109); the spike's `Octo` catches and poisons (engine.rs) | yrs: none. y-octo: new wrapper |
 | Unsafe | 72 lines with `unsafe` in `vendor/yrs/src` (VENDORED.md) | `#![forbid(unsafe_code)]` in y-octo (lib.rs:1) and y-octo-core (lib.rs:2); 0 lines with `unsafe` | none |
 
