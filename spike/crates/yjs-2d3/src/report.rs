@@ -93,7 +93,8 @@ pub fn commit() -> String {
     }
     let dir = env!("CARGO_MANIFEST_DIR");
     let head = run("git", &["-C", dir, "rev-parse", "HEAD"]).unwrap_or_else(|| "unknown (no git)".into());
-    let dirty = run("git", &["-C", dir, "status", "--porcelain", "--", "."]).is_some_and(|t| !t.is_empty());
+    // The result files that a run writes are not code: they do not make the commit "uncommitted".
+    let dirty = run("git", &["-C", dir, "status", "--porcelain", "--", ".", ":!results"]).is_some_and(|t| !t.is_empty());
     if dirty { format!("{head} + the uncommitted spike changes of this commit") } else { head }
 }
 
@@ -155,8 +156,9 @@ pub fn write_part(spike: &str, part: &str, text: &str) -> Result<PathBuf, String
     Ok(path)
 }
 
-/// Joins the parts of `spike` into `results/<spike>.md`: `intro`, the verdict table, then each part.
-pub fn assemble(spike: &str, intro: &str) -> Result<PathBuf, String> {
+/// Joins the parts of `spike` into `results/<spike>.md`: `intro`, the verdict table (with the rows that `summarize`
+/// makes from the texts of all the parts), then each part.
+pub fn assemble(spike: &str, intro: &str, summarize: impl Fn(&[String]) -> Vec<String>) -> Result<PathBuf, String> {
     let dir = results_dir().join("parts");
     let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| format!("read {}: {}", dir.display(), e.kind()))?
@@ -170,8 +172,14 @@ pub fn assemble(spike: &str, intro: &str) -> Result<PathBuf, String> {
     let mut rows: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     let mut engines: Vec<String> = Vec::new();
     let mut bodies = String::new();
+    let mut texts = Vec::new();
     for name in &names {
-        let text = std::fs::read_to_string(name).map_err(|e| format!("read {}: {}", name.display(), e.kind()))?;
+        texts.push(std::fs::read_to_string(name).map_err(|e| format!("read {}: {}", name.display(), e.kind()))?);
+    }
+    // The summary rows are `VERDICT` lines: they go into the table only. The other lines of a part go into the bodies.
+    let summary = summarize(&texts);
+    let parts = texts.iter().map(|text| (text.as_str(), true));
+    for (text, is_part) in parts.chain(summary.iter().map(|row| (row.as_str(), false))) {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("VERDICT\t") {
                 let mut fields = rest.splitn(3, '\t');
@@ -181,12 +189,14 @@ pub fn assemble(spike: &str, intro: &str) -> Result<PathBuf, String> {
                     }
                     rows.entry(row.to_string()).or_default().entry(engine.to_string()).or_default().push(value.to_string());
                 }
-            } else {
+            } else if is_part {
                 bodies.push_str(line);
                 bodies.push('\n');
             }
         }
-        bodies.push('\n');
+        if is_part {
+            bodies.push('\n');
+        }
     }
     let mut out =
         format!("{intro}\n\n## Summary (a column per engine)\n\n| | {} |\n|---|{}\n", engines.join(" | "), "---|".repeat(engines.len()));

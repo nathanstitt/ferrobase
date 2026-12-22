@@ -25,7 +25,8 @@ nix = { version = "=0.30.1", default-features = false, features = ["resource", "
 # place that may open a connection, clippy.toml); rusqlite of the same version for the queries; the checkpoint state
 # is base64 (Go's `base64.StdEncoding`).
 ferrobase-data = { path = "../../../crates/ferrobase-data" }
-rusqlite = "=0.37.0"
+# `hooks`: S4 times the WAL checkpoints of the writer connection (`store::watch_wal`); ferrobase-data has it on too.
+rusqlite = { version = "=0.37.0", features = ["hooks"] }
 base64 = "=0.22.1"
 # The error type inside y-octo's `JwstCodecError::UpdateInvalid` (the version y-octo 0.5.0 uses), so that S5 can map the
 # variant of a decode error to our own code.

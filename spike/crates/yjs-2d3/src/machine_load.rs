@@ -11,15 +11,47 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BUILD_PROCESSES: [&str; 4] = ["cargo", "rustc", "clippy-driver", "rustdoc"];
 
-/// One sample: the 1-minute load average and the other build processes (by name).
+/// One sample: the 1-minute load average and the other build processes (by name), its time, and the stall totals of
+/// Linux pressure stall information.
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
     pub load1: Option<f64>,
     pub builds: BTreeMap<String, u32>,
+    pub at: Option<Instant>,
+    pub pressure: Option<Pressure>,
+}
+
+/// The `total=` values (microseconds of stall since boot) of `/proc/pressure/cpu`, `io` and `memory` (Linux 4.20+ with
+/// PSI on). A file that is missing gives 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    pub cpu_some: u64,
+    pub io_some: u64,
+    pub io_full: u64,
+    pub memory_some: u64,
+}
+
+/// `some` and `full` totals of one pressure file.
+fn pressure_totals(resource: &str) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?;
+    let total = |kind: &str| {
+        text.lines()
+            .find(|l| l.starts_with(kind))
+            .and_then(|l| l.split_whitespace().find_map(|f| f.strip_prefix("total=")))
+            .and_then(|v| v.parse().ok())
+    };
+    Some((total("some").unwrap_or(0), total("full").unwrap_or(0)))
+}
+
+fn pressure() -> Option<Pressure> {
+    let (cpu_some, _) = pressure_totals("cpu")?;
+    let (io_some, io_full) = pressure_totals("io").unwrap_or_default();
+    let (memory_some, _) = pressure_totals("memory").unwrap_or_default();
+    Some(Pressure { cpu_some, io_some, io_full, memory_some })
 }
 
 impl Sample {
@@ -83,8 +115,10 @@ fn other_builds() -> Option<BTreeMap<String, u32>> {
 }
 
 pub fn sample() -> Sample {
+    let at = Some(Instant::now());
+    let pressure = pressure();
     let builds = other_builds().unwrap_or_else(|| BTreeMap::from([("(ps failed)".to_string(), 1)]));
-    Sample { load1: load1(), builds }
+    Sample { load1: load1(), builds, at, pressure }
 }
 
 /// With `YJS_2D3_REQUIRE_IDLE=1`: refuses to start a timed part while another build runs.

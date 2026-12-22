@@ -8,8 +8,8 @@
 //!   yjs-2d3 s1 compact-split                             (S1 mutation check: a deliberate split compaction)
 //!   yjs-2d3 s1-child <op> <db dir> <k>                   (a child process of `s1`)
 //!   yjs-2d3 s2                                           (S2: backup copy, restore and power loss, both engines)
-//!   yjs-2d3 s3 <yrs|octo> [--smoke]                      (S3: a 5 MB import into a 17 MB document under typing)
-//!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>] [--smoke]      (S4: mixed load on the writer)
+//!   yjs-2d3 s3 <yrs|octo> [--round <1|2|3>] [--smoke]    (S3: a 5 MB import into a 17 MB document under typing)
+//!   yjs-2d3 s4 <yrs|octo> [--run <1|2|3>] [--smoke]      (S4: mixed load on the writer, with the stall analysis)
 //!   yjs-2d3 s6 <yrs|octo> [--smoke]                      (S6: synchronous=NORMAL against FULL)
 //!   yjs-2d3 report <s1|s2|s3|s4|s6>                      (joins the part files into results/<spike>.md)
 //!
@@ -31,6 +31,7 @@ mod peer;
 mod report;
 mod room;
 mod scratch;
+mod stalls;
 mod store;
 mod tinycld;
 
@@ -40,10 +41,21 @@ use std::process::ExitCode;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: yjs-2d3 engines [--node-modules <dir>] [--node <path>] [--out <file>] | yjs-2d3 child <engine> <case> | yjs-2d3 s5 <pb_data> [--out <file>]\n\
-         | yjs-2d3 s1 <append|compact|apply|version|notified|compact-split> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> [--smoke]\n\
+         | yjs-2d3 s1 <append|compact|apply|version|notified|compact-split> | yjs-2d3 s2 | yjs-2d3 s3 <yrs|octo> [--round <n>] [--smoke]\n\
          | yjs-2d3 s4 <yrs|octo> [--run <n>] [--smoke] | yjs-2d3 s6 <yrs|octo> [--smoke] | yjs-2d3 report <s1|s2|s3|s4|s6>"
     );
     ExitCode::from(2)
+}
+
+/// The runs of `s3 <engine> [--round <n>]` and `s4 <engine> [--run <n>]`: one (1, 2 or 3) with the flag, all three
+/// without it (one in a smoke run).
+fn runs_of(args: &[String], flag: &str) -> Option<Vec<u32>> {
+    match &args[1..] {
+        [_] if report::smoke() => Some(vec![1]),
+        [_] => Some(vec![1, 2, 3]),
+        [_, given, n] if given == flag => n.parse().ok().filter(|n| (1..=3).contains(n)).map(|n| vec![n]),
+        _ => None,
+    }
 }
 
 fn main() -> ExitCode {
@@ -96,22 +108,14 @@ fn main() -> ExitCode {
             _ => usage(),
         },
         Some("s2") if args.len() == 1 => backup::run(),
-        Some("s3") => match arg(1) {
-            Some(engine) if args.len() == 2 => load::run_s3(engine),
+        Some("s3") => match (arg(1), runs_of(&args, "--round")) {
+            (Some(engine), Some(rounds)) => load::run_s3(engine, &rounds),
             _ => usage(),
         },
-        Some("s4") => {
-            let runs: Option<Vec<u32>> = match &args[1..] {
-                [_] if report::smoke() => Some(vec![1]),
-                [_] => Some(vec![1, 2, 3]),
-                [_, flag, n] if flag == "--run" => n.parse().ok().filter(|n| (1..=3).contains(n)).map(|n| vec![n]),
-                _ => None,
-            };
-            match (arg(1), runs) {
-                (Some(engine), Some(runs)) => load::run_s4(engine, &runs),
-                _ => usage(),
-            }
-        }
+        Some("s4") => match (arg(1), runs_of(&args, "--run")) {
+            (Some(engine), Some(runs)) => load::run_s4(engine, &runs),
+            _ => usage(),
+        },
         Some("s6") => match arg(1) {
             Some(engine) if args.len() == 2 => load::run_s6(engine),
             _ => usage(),

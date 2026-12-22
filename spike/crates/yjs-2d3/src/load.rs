@@ -43,6 +43,7 @@ use crate::machine_load::{self, Record, Sampler};
 use crate::report::{self, Stats, mib, micros, ms, ms_of};
 use crate::room::{Job, Room, RoomEngine, WriterStats, YjsWriter, submit_raw};
 use crate::scratch::Scratch;
+use crate::stalls::{self, Append, CompactionTimes, RowWrite, Timeline};
 use crate::store::{self, Appended, Batch};
 
 /// The cells of the 17 MB state.
@@ -52,6 +53,8 @@ const CELL_TEXT: usize = 320;
 const BATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// The text of a typing batch, so that its update is about 200 bytes (the update adds 21 bytes to the text).
 const TYPED_TEXT: usize = 179;
+/// The largest latencies that each typing task keeps for the stall analysis.
+const TOP_PER_TASK: usize = 10;
 
 /// The fixed text of cell `index` of a client.
 fn cell_text(index: usize, salt: &str) -> String {
@@ -99,6 +102,10 @@ struct Typed {
     update_bytes: u64,
     sent: u64,
     errors: Vec<String>,
+    /// The wait for the room lock of each measured batch.
+    lock_waits: Vec<u64>,
+    /// The largest measured latencies of this task, with their times (S4 stall analysis).
+    top: Vec<Append>,
 }
 
 /// One typing task: a batch each 20 ms from `start + offset`, until `end`. A batch's latency counts when its tick is at
@@ -130,7 +137,7 @@ fn typing<E: Engine>(
             std::thread::sleep(tick - now);
         }
         let arrived = Instant::now();
-        let result = room.submit(writer, update);
+        let (result, lock_wait) = room.submit_timed(writer, update);
         let (latency, from_tick) = (micros(arrived.elapsed()), micros(tick.elapsed()));
         out.sent += 1;
         match result {
@@ -138,6 +145,8 @@ fn typing<E: Engine>(
                 if tick >= measure_from {
                     out.latencies.push(latency);
                     out.tick_latencies.push(from_tick);
+                    out.lock_waits.push(micros(lock_wait));
+                    stalls::keep_largest(&mut out.top, Append { arrived, latency, lock_wait: micros(lock_wait) }, TOP_PER_TASK);
                 }
             }
             other => {
@@ -226,7 +235,7 @@ fn import<E: Engine>(
     state.seq += 1;
     let (reply, answer) = mpsc::channel();
     writer
-        .send(Job::Append(Batch { document: room.id.clone(), data: update, expect_seq: Some(expect) }, reply))
+        .send(Job::Append(Batch { document: room.id.clone(), data: update, expect_seq: Some(expect) }, reply, Instant::now()))
         .map_err(|_| "the writer task is gone")?;
     drop(state);
     let released = Instant::now();
@@ -358,10 +367,23 @@ fn s3_run<E: RoomEngine>(scratch: &Scratch, base: &[u8], updates: Option<(&[u8],
     })
 }
 
-fn s3<E: RoomEngine>() -> Result<(), String> {
-    machine_load::require_idle(&format!("s3 {}", E::NAME))?;
-    let scratch = Scratch::new(&format!("s3-{}", E::NAME))?;
-    let mut text = report::part_header("S3", E::NAME, scratch.path());
+/// The name of a part of `runs` (a round of S3, a run of S4): `<engine>-<word>-<numbers>`.
+fn part_name(engine: &str, word: &str, runs: &[u32]) -> String {
+    format!("{engine}-{word}-{}", runs.iter().map(u32::to_string).collect::<Vec<_>>().join(""))
+}
+
+/// The prefix of the line that gives the numbers of one S3 round (or S4 run) to `report`, which joins them into the
+/// overall verdict: `S3RUN\t<machine>\t<engine>\t<round>\t<baseline max>\t<import max>\t<baseline count>\t<import
+/// count>\t<valid>\t<failed checks>` (microseconds; valid and checks 0 or 1+).
+const S3_RUN: &str = "S3RUN\t";
+/// `S4RUN\t<machine>\t<engine>\t<run>\t<p99>\t<max>\t<WAL max bytes>\t<valid>\t<failed checks>`.
+const S4_RUN: &str = "S4RUN\t";
+
+fn s3<E: RoomEngine>(rounds: &[u32]) -> Result<(), String> {
+    let part = part_name(E::NAME, "round", rounds);
+    machine_load::require_idle(&format!("s3 {part}"))?;
+    let scratch = Scratch::new(&format!("s3-{part}"))?;
+    let mut text = report::part_header("S3", &part, scratch.path());
     let started = Instant::now();
     let base = workbook_state(WORKBOOK_CELLS);
     let update = import_update(&base, 88, 0, IMPORT_CELLS, "import")?;
@@ -383,8 +405,10 @@ fn s3<E: RoomEngine>() -> Result<(), String> {
     let (mut base_count, mut import_count) = (0, 0);
     let mut base_min_max = u64::MAX;
     let (mut records, mut load_lines, mut round_lines) = (Vec::new(), Vec::new(), Vec::new());
-    for round in 1..=rounds(3) {
-        let mut round_base_max = 0;
+    let mut run_lines = Vec::new();
+    for &round in rounds {
+        let (mut round_base_max, mut round_base_count, mut round_valid) = (0, 0, true);
+        let mut round_checks = 0;
         for with_import in [false, true] {
             let label = if with_import { format!("import-{round}") } else { format!("baseline-{round}") };
             let run = s3_run::<E>(&scratch, &base, with_import.then_some((update.as_slice(), twin.as_slice())), &label)?;
@@ -422,7 +446,20 @@ fn s3<E: RoomEngine>() -> Result<(), String> {
                 base_max = base_max.max(run.stats.max);
                 base_min_max = base_min_max.min(run.stats.max);
                 round_base_max = run.stats.max;
+                round_base_count = run.stats.count;
                 base_count += run.stats.count;
+            }
+            round_valid &= run.record.not_valid().is_none();
+            round_checks += run.checks.len() + run.errors.len();
+            if with_import {
+                run_lines.push(format!(
+                    "{S3_RUN}{}\t{}\t{round}\t{round_base_max}\t{}\t{round_base_count}\t{}\t{}\t{round_checks}",
+                    report::machine_kind(),
+                    E::NAME,
+                    run.stats.max,
+                    run.stats.count,
+                    u8::from(round_valid)
+                ));
             }
             records.push(run.record.clone());
             if let Some(i) = &run.import {
@@ -479,26 +516,97 @@ fn s3<E: RoomEngine>() -> Result<(), String> {
     let record_refs: Vec<&Record> = records.iter().collect();
     // A failed check is a fail of the result, whatever the load: it is not hidden behind R5.
     let value = if all_checks.is_empty() { machine_load::gate(&record_refs, &verdict, &numbers) } else { verdict };
-    let imports = rounds(3);
+    let imports = rounds.len();
     text.push_str(&format!("\nWall time {:.0} s.\n\n", started.elapsed().as_secs_f64()));
-    text.push_str(&report::verdict("S3 largest append latency, import runs vs baseline + 70 ms", E::NAME, &value));
+    // The overall row (all the rounds of all the parts of an engine) is made by `yjs-2d3 report s3` from these lines.
+    for line in &run_lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&report::verdict(
+        &format!("S3 rounds {}: import max vs baseline max + 70 ms", rounds.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
+        E::NAME,
+        &value,
+    ));
     // The refusal is a check of the result, not of time: R5 does not change it.
     text.push_str(&report::verdict(
         "S3 stale expectSeq refused atomically (a result check, not timed)",
         E::NAME,
         &if all_checks.is_empty() { format!("pass ({imports} of {imports})") } else { "see checks".to_string() },
     ));
-    report::write_part("s3", E::NAME, &text)?;
+    report::write_part("s3", &part, &text)?;
     Ok(())
 }
 
-pub fn run_s3(engine: &str) -> ExitCode {
+pub fn run_s3(engine: &str, rounds: &[u32]) -> ExitCode {
     let result = match parse_engine(engine) {
-        Some(name) if name == Yrs::NAME => s3::<Yrs>(),
-        Some(_) => s3::<OctoLimited>(),
+        Some(name) if name == Yrs::NAME => s3::<Yrs>(rounds),
+        Some(_) => s3::<OctoLimited>(rounds),
         None => Err(format!("unknown engine {engine}")),
     };
     finish("s3", result)
+}
+
+/// The overall verdict rows of S3 and S4, from the `S3RUN` / `S4RUN` lines of all the parts: per machine and engine,
+/// S3 compares the largest import max with the largest baseline max + 70 ms over all the rounds; S4 takes the worst
+/// p99 and the largest WAL over all the runs. A round or run that is not valid (R5) makes the row "not valid", with the
+/// numbers as information; a failed check makes it FAIL.
+fn overall(spike: &str, texts: &[String]) -> Vec<String> {
+    // The numbers after the machine and the engine; the last two are always the validity and the failed checks.
+    let (prefix, count) = if spike == "s3" { (S3_RUN, 7) } else { (S4_RUN, 6) };
+    // (machine, engine) -> the fields of each line.
+    let mut groups: std::collections::BTreeMap<(String, String), Vec<Vec<u64>>> = std::collections::BTreeMap::new();
+    for line in texts.iter().flat_map(|t| t.lines()) {
+        let Some(rest) = line.strip_prefix(prefix) else { continue };
+        let fields: Vec<&str> = rest.split('\t').collect();
+        let numbers: Option<Vec<u64>> = fields.iter().skip(2).map(|f| f.parse().ok()).collect();
+        if let (Some(machine), Some(engine), Some(numbers)) = (fields.first(), fields.get(1), numbers)
+            && numbers.len() == count
+        {
+            groups.entry(((*machine).to_string(), (*engine).to_string())).or_default().push(numbers);
+        }
+    }
+    let mut rows = Vec::new();
+    for ((machine, engine), runs) in groups {
+        let mut ids: Vec<u64> = runs.iter().map(|r| r[0]).collect();
+        ids.sort_unstable();
+        let ids_text = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        let invalid = runs.iter().filter(|r| r[count - 2] == 0).count();
+        let checks: u64 = runs.iter().map(|r| r[count - 1]).sum();
+        let (row, numbers, verdict) = if spike == "s3" {
+            let base_max = runs.iter().map(|r| r[1]).max().unwrap_or(0);
+            let import_max = runs.iter().map(|r| r[2]).max().unwrap_or(0);
+            let enough = runs.iter().map(|r| r[3]).sum::<u64>() >= 10_000 && runs.iter().map(|r| r[4]).sum::<u64>() >= 10_000;
+            let numbers = format!("rounds {ids_text}: import max {}, baseline max {}", ms(import_max), ms(base_max));
+            let verdict = if !enough {
+                "no data (fewer than 10,000 appends)".to_string()
+            } else if import_max <= base_max + 70_000 {
+                format!("pass ({numbers} + 70 ms)")
+            } else {
+                format!("FAIL ({numbers} + 70 ms)")
+            };
+            ("S3 largest append latency, import runs vs baseline + 70 ms", numbers, verdict)
+        } else {
+            let p99 = runs.iter().map(|r| r[1]).max().unwrap_or(0);
+            let wal = runs.iter().map(|r| r[3]).max().unwrap_or(0);
+            let numbers = format!("runs {ids_text}: worst p99 {}; WAL max {}", ms(p99), mib(wal));
+            let verdict = if p99 <= 100_000 && wal < ferrobase_data::DEFAULT_WAL_CEILING {
+                format!("pass ({numbers}; p99 <= 100 ms, WAL < 256 MiB)")
+            } else {
+                format!("FAIL ({numbers})")
+            };
+            ("S4 worst p99 <= 100 ms and WAL < 256 MiB", numbers, verdict)
+        };
+        let value = if checks > 0 {
+            format!("FAIL (failed checks or errors: {checks}); {numbers}")
+        } else if invalid > 0 {
+            format!("not valid (R5: {invalid} of {} runs); numbers, information only: {numbers}", runs.len())
+        } else {
+            verdict
+        };
+        rows.push(format!("VERDICT\t{row} ({machine}, all parts)\t{engine}\t{value}"));
+    }
+    rows
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -563,6 +671,16 @@ struct Window {
     end: Instant,
 }
 
+/// What a row writer gives back: the measured latencies, the count sent, the row size, errors, and each write
+/// (warm-up included) with its time.
+struct RowsOut {
+    latencies: Vec<u64>,
+    sent: u64,
+    row_bytes: usize,
+    errors: Vec<String>,
+    writes: Vec<RowWrite>,
+}
+
 /// A row writer: one insert each `interval` from the start until the end of `window` into `collection`, with a body
 /// of `body_words`.
 fn row_writer(
@@ -572,15 +690,16 @@ fn row_writer(
     body_words: usize,
     first_id: u64,
     window: Window,
-) -> (Vec<u64>, u64, usize, Vec<String>) {
+    search: bool,
+) -> RowsOut {
     let Window { start, measure_from, end } = window;
     let user = User::server(UserId::from("01JZSPIKEUSER0000000000001"), "member".to_string());
-    let (mut latencies, mut sent, mut row_bytes, mut errors) = (Vec::new(), 0, 0, Vec::new());
+    let (mut latencies, mut sent, mut row_bytes, mut errors, mut writes) = (Vec::new(), 0, 0, Vec::new(), Vec::new());
     let mut n = 0_u64;
     loop {
         let tick = start + interval * u32::try_from(n).unwrap_or(u32::MAX);
         if tick >= end {
-            return (latencies, sent, row_bytes, errors);
+            return RowsOut { latencies, sent, row_bytes, errors, writes };
         }
         n += 1;
         let (title, body) = (words(n, 5), words(n + 3, body_words));
@@ -595,6 +714,7 @@ fn row_writer(
         }
         let arrived = Instant::now();
         let result = db.write(&user, vec![Op::Insert { collection: collection.clone(), row }]);
+        writes.push(RowWrite { started: arrived, took: micros(arrived.elapsed()), search });
         sent += 1;
         match result {
             Ok(_) if tick >= measure_from => latencies.push(micros(arrived.elapsed())),
@@ -631,6 +751,8 @@ struct LoadRun {
     search: Option<(Stats, u64, usize)>,
     wal_max: u64,
     wal_samples: Vec<u64>,
+    /// The stall analysis (`stalls.rs`).
+    stalls: String,
     rss: Vec<(String, String)>,
     compaction: Option<String>,
     writer: WriterStats,
@@ -666,6 +788,7 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         }
         None => None,
     };
+    let autocheckpoint = store::watch_wal(&db)?;
     let writer = YjsWriter::start(db.clone())?;
     // A log for the big room, so that its compaction prunes rows.
     if let Some(big) = &big {
@@ -693,11 +816,13 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
     if config.rows {
         let items = CollectionName::parse("spike/items").map_err(|e| format!("items: {e}"))?;
         let notes = CollectionName::parse("spike/notes").map_err(|e| format!("notes: {e}"))?;
-        for (collection, interval, body, first) in [(items, ROW_INTERVAL, 40, 0), (notes, SEARCH_INTERVAL, 160, 1_000_000_000)] {
+        for (collection, interval, body, first, search) in
+            [(items, ROW_INTERVAL, 40, 0, false), (notes, SEARCH_INTERVAL, 160, 1_000_000_000, true)]
+        {
             let db = db.clone();
             writers.push(
                 ferrobase_spawn::thread("s4-rows")
-                    .spawn(move || row_writer(&db, &collection, interval, body, first, Window { start, measure_from, end }))
+                    .spawn(move || row_writer(&db, &collection, interval, body, first, Window { start, measure_from, end }, search))
                     .map_err(|e| format!("start a row writer: {}", e.kind()))?,
             );
         }
@@ -711,7 +836,7 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
             .spawn(move || {
                 let mut samples = Vec::new();
                 while !stop.load(Ordering::Acquire) {
-                    samples.push(std::fs::metadata(&wal_path).map_or(0, |m| m.len()));
+                    samples.push((Instant::now(), std::fs::metadata(&wal_path).map_or(0, |m| m.len())));
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 samples
@@ -725,29 +850,36 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
             let at = measure_from + config.window / 2;
             Some(
                 ferrobase_spawn::thread("s4-compact")
-                    .spawn(move || -> Result<String, String> {
+                    .spawn(move || -> Result<(String, CompactionTimes), String> {
                         let now = Instant::now();
                         if at > now {
                             std::thread::sleep(at - now);
                         }
                         let (done, answer) = mpsc::channel();
                         let job: Box<dyn FnOnce(&Database) + Send> = Box::new(move |db| {
-                            let result = (|| -> Result<String, String> {
+                            let result = (|| -> Result<(String, CompactionTimes), String> {
                                 let started = Instant::now();
-                                let (state, seq) = {
+                                let (state, seq, locked) = {
                                     let state = big.lock()?;
-                                    (state.doc.encode_state().map_err(|e| format!("encode: {}", e.code()))?, state.seq)
+                                    let locked = Instant::now();
+                                    (state.doc.encode_state().map_err(|e| format!("encode: {}", e.code()))?, state.seq, locked)
                                 };
+                                let encoded_at = Instant::now();
                                 let encoded = started.elapsed();
                                 let bytes = state.len();
                                 let compacted = store::compact(db, &big.id, seq, state, None)?;
-                                Ok(format!(
-                                    "state {} bytes; encode {}; commit {}; pruned {} rows; log rows after {}",
-                                    bytes,
-                                    ms_of(encoded),
-                                    ms_of(started.elapsed() - encoded),
-                                    compacted.pruned_rows,
-                                    compacted.log_rows_after
+                                let times =
+                                    CompactionTimes { job_started: started, locked, encoded: encoded_at, committed: Instant::now() };
+                                Ok((
+                                    format!(
+                                        "state {} bytes; encode {}; commit {}; pruned {} rows; log rows after {}",
+                                        bytes,
+                                        ms_of(encoded),
+                                        ms_of(started.elapsed() - encoded),
+                                        compacted.pruned_rows,
+                                        compacted.log_rows_after
+                                    ),
+                                    times,
                                 ))
                             })();
                             let _ = done.send(result);
@@ -760,31 +892,53 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         }
         None => None,
     };
-    let (mut all, mut all_tick) = (Vec::new(), Vec::new());
+    let (mut all, mut all_tick, mut lock_waits, mut top) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut sent, mut update_bytes, mut errors) = (0, 0, Vec::new());
     for handle in typists {
         let typed = handle.join().map_err(|_| "a typing task panicked")?;
         all.extend(typed.latencies);
         all_tick.extend(typed.tick_latencies);
+        lock_waits.extend(typed.lock_waits);
+        top.extend(typed.top);
         sent += typed.sent;
         update_bytes += typed.update_bytes;
         errors.extend(typed.errors);
     }
     rss.push(("100 rooms after the load".to_string(), report::rss_text()));
-    let mut row_results = Vec::new();
+    let (mut row_results, mut row_writes) = (Vec::new(), Vec::new());
     for handle in writers {
-        let (latencies, count, bytes, row_errors) = handle.join().map_err(|_| "a row writer panicked")?;
-        errors.extend(row_errors);
-        row_results.push((Stats::of(&latencies), count, bytes));
+        let out = handle.join().map_err(|_| "a row writer panicked")?;
+        errors.extend(out.errors);
+        row_results.push((Stats::of(&out.latencies), out.sent, out.row_bytes));
+        row_writes.extend(out.writes);
     }
-    let compaction = match compaction {
-        Some(handle) => Some(handle.join().map_err(|_| "the compaction task panicked")?.unwrap_or_else(|e| format!("ERROR {e}"))),
-        None => None,
+    let (compaction, compaction_times) = match compaction {
+        Some(handle) => match handle.join().map_err(|_| "the compaction task panicked")? {
+            Ok((text, times)) => (Some(text), Some(times)),
+            Err(e) => (Some(format!("ERROR {e}")), None),
+        },
+        None => (None, None),
     };
     stop.store(true, Ordering::Release);
     let wal_samples = wal_sampler.join().map_err(|_| "the WAL sampler panicked")?;
     let record = sampler.stop()?;
     let writer_stats = writer.stop()?;
+    let (checkpoints, wal_commits, wal_largest_pages) = store::wal_events();
+    let stall_text = Timeline {
+        origin: measure_from,
+        transactions: &writer_stats.log,
+        appends: &top,
+        lock_waits: &Stats::of(&lock_waits),
+        rows: &row_writes,
+        checkpoints: &checkpoints,
+        wal_commits,
+        wal_largest_pages,
+        autocheckpoint,
+        compaction: compaction_times,
+        wal: &wal_samples,
+        samples: &record.samples,
+    }
+    .text();
     synchronous.push(("after the load".to_string(), store::synchronous(&db)?));
     let mut checks = Vec::new();
     for room in &rooms {
@@ -813,8 +967,9 @@ fn load_run<E: RoomEngine>(dir: &Path, config: &LoadConfig) -> Result<LoadRun, S
         errors,
         rows: row_results.next(),
         search: row_results.next(),
-        wal_max: wal_samples.iter().copied().max().unwrap_or(0),
-        wal_samples,
+        wal_max: wal_samples.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0),
+        wal_samples: wal_samples.into_iter().map(|(_, bytes)| bytes).collect(),
+        stalls: stall_text,
         rss,
         compaction,
         writer: writer_stats,
@@ -872,12 +1027,13 @@ fn describe(label: &str, run: &LoadRun) -> String {
     if !run.checks.is_empty() {
         text.push_str(&format!("- FAILED CHECKS: {}\n", run.checks.join("; ")));
     }
+    text.push_str(&run.stalls);
     text.push('\n');
     text
 }
 
 fn s4<E: RoomEngine>(runs: &[u32]) -> Result<(), String> {
-    let part = format!("{}-runs-{}", E::NAME, runs.iter().map(u32::to_string).collect::<Vec<_>>().join(""));
+    let part = part_name(E::NAME, "runs", runs);
     machine_load::require_idle(&format!("s4 {part}"))?;
     let scratch = Scratch::new(&format!("s4-{part}"))?;
     let mut text = report::part_header("S4", &part, scratch.path());
@@ -905,6 +1061,16 @@ fn s4<E: RoomEngine>(runs: &[u32]) -> Result<(), String> {
             E::NAME,
             &machine_load::gate(&[&result.record], &numbers, &numbers),
         ));
+        text.push_str(&format!(
+            "{S4_RUN}{}\t{}\t{run}\t{}\t{}\t{}\t{}\t{}\n",
+            report::machine_kind(),
+            E::NAME,
+            result.appends.p99,
+            result.appends.max,
+            result.wal_max,
+            u8::from(result.record.not_valid().is_none()),
+            result.checks.len() + result.errors.len() + usize::from(result.appends.count == 0)
+        ));
         records.push(result.record);
     }
     let numbers = format!("worst p99 {}; WAL max {}", ms(worst_p99), mib(wal_max));
@@ -920,7 +1086,12 @@ fn s4<E: RoomEngine>(runs: &[u32]) -> Result<(), String> {
         // A failed check is a fail of the result, whatever the load.
         format!("FAIL (checks or errors in {})", failed.join(", "))
     };
-    text.push_str(&report::verdict("S4 worst p99 <= 100 ms and WAL < 256 MiB", E::NAME, &value));
+    // The overall row (all the runs of all the parts of an engine) is made by `yjs-2d3 report s4` from the `S4RUN` lines.
+    text.push_str(&report::verdict(
+        &format!("S4 runs {}: worst p99 <= 100 ms and WAL < 256 MiB", runs.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
+        E::NAME,
+        &value,
+    ));
     report::write_part("s4", &part, &text)?;
     Ok(())
 }
@@ -1035,10 +1206,10 @@ pub fn report(spike: &str) -> ExitCode {
             "# S2: backup restore and power loss (spec section 20, row S2; controller ruling: power loss)\n\nPass when: the restored database loads; clients merge their diffs with no loss of their own edits. Cases 2 and 3 test the fixed server client id (ruling 9, prep note E4): a difference is a fail of ruling 9 and goes to the owner at Task 4."
         }
         "s3" => {
-            "# S3: an import under typing (spec section 20, row S3)\n\nPass when: no client append waits more than the batch window plus 50 ms beyond its baseline (here: the largest latency of the import runs is not more than the largest of the baseline runs plus 70 ms); `expectSeq` refuses a stale apply atomically.\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second (the load average and the other cargo/rustc processes); a run with another build process or a load average over half the cores is marked not valid, and its timed row gives no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid S3 numbers come from the Linux machine. The refusal of the stale twin is a check of the result, not of time, so R5 does not change it."
+            "# S3: an import under typing (spec section 20, row S3)\n\nPass when: no client append waits more than the batch window plus 50 ms beyond its baseline (here: the largest latency of the import runs is not more than the largest of the baseline runs plus 70 ms); `expectSeq` refuses a stale apply atomically.\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second (the load average and the other cargo/rustc processes); a run with another build process or a load average over half the cores is marked not valid, and its timed row gives no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid S3 numbers come from the Linux machine. The refusal of the stale twin is a check of the result, not of time, so R5 does not change it.\n\nFrom Task 4c each Linux part is one round of one engine (`--round n`), run in turn (yrs 1, octo 1, yrs 2, ...); the row \"S3 largest append latency ... (linux, all parts)\" is made by `yjs-2d3 report s3` from the `S3RUN` lines of all the parts."
         }
         "s4" => {
-            "# S4: writer latency under mixed load (spec section 20, row S4)\n\nPass when: p99 append latency <= 100 ms; the WAL size stays under the ceiling of `database.rs` (256 MiB).\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its rows give no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid numbers come from the Linux machine.\n\nNotes:\n- The WAL samples are the file size. With `journal_size_limit` = 256 MiB the file does not get smaller, so the samples are a high-water mark: they show the ceiling, not whether the checkpoints keep up.\n- The WAL never comes near the ceiling here, so S4 does not test that a Yjs-only commit does not start the stop round (checklist row 20): not tested.\n- The resident memory: the 100 rooms hold empty documents, so \"100 rooms\" does not measure risk 7 for large documents; only the one 17 MB room shows the size of a large room. \"database open, 0 rooms\" is a clean value in each Linux run (each run is its own process, `--run n`), but only in run 1 of a Mac `runs-123` part (runs 2 and 3 are in the same process).\n- The typing batch is about 200 bytes from the commit after 4d390595 (189 bytes before)."
+            "# S4: writer latency under mixed load (spec section 20, row S4)\n\nPass when: p99 append latency <= 100 ms; the WAL size stays under the ceiling of `database.rs` (256 MiB).\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its rows give no pass or fail. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also measured the latency from the scheduled tick, not from the arrival. Their numbers are information only. The valid numbers come from the Linux machine.\n\nNotes:\n- The WAL samples are the file size. With `journal_size_limit` = 256 MiB the file does not get smaller, so the samples are a high-water mark: they show the ceiling, not whether the checkpoints keep up.\n- The WAL never comes near the ceiling here, so S4 does not test that a Yjs-only commit does not start the stop round (checklist row 20): not tested.\n- The resident memory: the 100 rooms hold empty documents, so \"100 rooms\" does not measure risk 7 for large documents; only the one 17 MB room shows the size of a large room. \"database open, 0 rooms\" is a clean value in each Linux run (each run is its own process, `--run n`), but only in run 1 of a Mac `runs-123` part (runs 2 and 3 are in the same process).\n- The typing batch is about 200 bytes from the commit after 4d390595 (189 bytes before).\n- From Task 4c each Linux part is one run of one engine (`--run n`), run in turn; the row \"S4 worst p99 ... (linux, all parts)\" is made by `yjs-2d3 report s4` from the `S4RUN` lines. Each run has a stall analysis: the phases of each writer transaction, the WAL checkpoints (timed by a WAL hook that does SQLite's own auto-checkpoint), the compaction, the largest stalls with what ran then, and /proc/pressure each second."
         }
         "s6" => {
             "# S6: the cost of synchronous=FULL on the append path (spec section 20, row S6)\n\nPass when: a number for the owner; no change unless the owner decides. On macOS SQLite `FULL` uses `fsync`, which does not flush the disk cache: the Mac number is not the cost of power-loss safety. The ratio is computed from the time of each writer transaction (the commit), and also from the append latency from the arrival.\n\nR5: a timed run with another build on the machine is not valid. The parts record the load each second; a run with another build process or a load average over half the cores is marked not valid, and its row gives no ratio. The Mac parts of 2026-12-21 (commit 4d390595) ran while other lanes built on the Mac and are not valid (R5: other builds ran); they also had only the latency from the scheduled tick, which hides the commit time under the late wake-up of the threads. They give no usable ratio. The valid numbers come from the Linux machine."
@@ -1048,7 +1219,8 @@ pub fn report(spike: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match report::assemble(spike, intro) {
+    let summarize = |texts: &[String]| if matches!(spike, "s3" | "s4") { overall(spike, texts) } else { Vec::new() };
+    match report::assemble(spike, intro, summarize) {
         Ok(path) => {
             println!("{}", path.display());
             ExitCode::SUCCESS
@@ -1057,5 +1229,52 @@ pub fn report(spike: &str) -> ExitCode {
             eprintln!("report: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overall;
+
+    fn s3_line(engine: &str, round: u32, base: u64, import: u64, valid: u8, checks: u64) -> String {
+        format!("x\nS3RUN\tlinux\t{engine}\t{round}\t{base}\t{import}\t30000\t30000\t{valid}\t{checks}\n")
+    }
+
+    #[test]
+    fn s3_overall_takes_the_largest_of_all_rounds_per_engine() {
+        let texts = vec![
+            s3_line("yrs", 1, 10_000, 50_000, 1, 0),
+            s3_line("octo", 1, 10_000, 20_000, 1, 0),
+            s3_line("yrs", 2, 20_000, 95_000, 1, 0),
+        ];
+        let rows = overall("s3", &texts);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("\tocto\tpass"), "{rows:?}");
+        // yrs: import max 95 ms > baseline max 20 ms + 70 ms, although round 2 alone would pass against round 1's.
+        assert!(rows[1].contains("\tyrs\tFAIL (rounds 1,2: import max 95.000 ms, baseline max 20.000 ms"), "{rows:?}");
+    }
+
+    #[test]
+    fn an_invalid_round_gives_no_verdict_and_a_failed_check_fails() {
+        let invalid = overall("s3", &[s3_line("yrs", 1, 10_000, 20_000, 0, 0), s3_line("yrs", 2, 10_000, 20_000, 1, 0)]);
+        assert!(invalid[0].contains("\tyrs\tnot valid (R5: 1 of 2 runs)"), "{invalid:?}");
+        let failed = overall("s3", &[s3_line("yrs", 1, 10_000, 20_000, 0, 2)]);
+        assert!(failed[0].contains("\tyrs\tFAIL (failed checks or errors: 2)"), "{failed:?}");
+    }
+
+    #[test]
+    fn s4_overall_takes_the_worst_p99_and_wal() {
+        let texts = vec![
+            "S4RUN\tlinux\tyrs\t1\t40000\t300000\t1000\t1\t0\n".to_string(),
+            "S4RUN\tlinux\tyrs\t2\t120000\t600000\t2000\t1\t0\n".to_string(),
+        ];
+        let rows = overall("s4", &texts);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].starts_with(
+                "VERDICT\tS4 worst p99 <= 100 ms and WAL < 256 MiB (linux, all parts)\tyrs\tFAIL (runs 1,2: worst p99 120.000 ms"
+            ),
+            "{rows:?}"
+        );
     }
 }

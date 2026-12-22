@@ -15,6 +15,7 @@
 //! to itself at its k-th counted step, also inside a transaction (on the writer thread).
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use ferrobase_data::{Database, WriteError};
 use rusqlite::{OptionalExtension as _, params};
@@ -149,7 +150,25 @@ pub enum Appended {
 
 /// The append transaction of ruling 13: all `batches` in one transaction, in order.
 pub fn append(db: &Database, batches: Vec<Batch>, steps: Option<Arc<Steps>>) -> Result<Vec<Appended>, String> {
+    append_timed(db, batches, steps).map(|(results, _)| results)
+}
+
+/// The times of one append transaction (S4): the call of `system_write`, the start of the SQL on the writer thread of
+/// `ferrobase-data` (before it: the wait behind the other writes of that thread, the row and search writes), the end
+/// of the SQL, and the return (after the SQL: the commit, with the WAL write and any WAL checkpoint).
+#[derive(Debug, Clone, Copy)]
+pub struct AppendTimes {
+    pub called: Instant,
+    pub began: Instant,
+    pub sql_done: Instant,
+    pub returned: Instant,
+}
+
+/// [`append`] with the times of its phases.
+pub fn append_timed(db: &Database, batches: Vec<Batch>, steps: Option<Arc<Steps>>) -> Result<(Vec<Appended>, AppendTimes), String> {
+    let called = Instant::now();
     db.system_write(Vec::new(), move |tx| {
+        let began = Instant::now();
         let mut results = Vec::with_capacity(batches.len());
         for batch in batches {
             let seq: Option<i64> = tx
@@ -176,9 +195,9 @@ pub fn append(db: &Database, batches: Vec<Batch>, steps: Option<Arc<Steps>>) -> 
             step(steps.as_ref());
             results.push(Appended::Committed(next));
         }
-        Ok(results)
+        Ok((results, began, Instant::now()))
     })
-    .map(|(_, results)| results)
+    .map(|(_, (results, began, sql_done))| (results, AppendTimes { called, began, sql_done, returned: Instant::now() }))
     .map_err(|e| format!("append: {e}"))
 }
 
@@ -457,4 +476,66 @@ pub fn set_synchronous_full(db: &Database) -> Result<i64, String> {
     })
     .map_err(|e| format!("writer: {e}"))?
     .map_err(|e| format!("set synchronous: {e}"))
+}
+
+/// One WAL checkpoint that the commit of the writer connection ran (S4).
+#[derive(Debug, Clone, Copy)]
+pub struct WalCheckpoint {
+    pub started: Instant,
+    pub took: std::time::Duration,
+    /// The frames in the WAL after the commit that started it.
+    pub pages: i32,
+    /// `sqlite3_wal_checkpoint_v2`: frames in the log, and frames checkpointed (`None`: the checkpoint gave an error,
+    /// for example busy).
+    pub result: Option<(i32, i32)>,
+}
+
+/// The WAL events of the writer connection, from [`watch_wal`]: one process runs one S4 load at a time.
+static WAL_CHECKPOINTS: std::sync::Mutex<Vec<WalCheckpoint>> = std::sync::Mutex::new(Vec::new());
+static WAL_COMMITS: AtomicU64 = AtomicU64::new(0);
+static WAL_LARGEST_PAGES: AtomicU64 = AtomicU64::new(0);
+static WAL_AUTOCHECKPOINT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1000);
+
+/// The WAL hook of the writer connection: SQLite's own auto-checkpoint, timed. SQLite's auto-checkpoint is this
+/// same hook (`sqlite3WalDefaultHook`: a PASSIVE `sqlite3_wal_checkpoint` when the WAL has at least
+/// `wal_autocheckpoint` frames, its error ignored), so the writer does the same work as without it.
+fn wal_hook(wal: &rusqlite::hooks::Wal, pages: std::ffi::c_int) -> rusqlite::Result<()> {
+    WAL_COMMITS.fetch_add(1, Ordering::Relaxed);
+    WAL_LARGEST_PAGES.fetch_max(u64::try_from(pages).unwrap_or(0), Ordering::Relaxed);
+    let limit = WAL_AUTOCHECKPOINT.load(Ordering::Relaxed);
+    if limit > 0 && pages >= limit {
+        let started = Instant::now();
+        let result = wal.checkpoint_v2(rusqlite::hooks::CheckpointMode::PASSIVE).ok();
+        let event = WalCheckpoint { started, took: started.elapsed(), pages, result };
+        if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
+            events.push(event);
+        }
+    }
+    Ok(())
+}
+
+/// Puts [`wal_hook`] on the writer connection (through `with_writer`, before the load), with the
+/// `wal_autocheckpoint` that the connection has; clears the events of an earlier run. Gives that value.
+pub fn watch_wal(db: &Database) -> Result<i32, String> {
+    if let Ok(mut events) = WAL_CHECKPOINTS.lock() {
+        events.clear();
+    }
+    WAL_COMMITS.store(0, Ordering::Relaxed);
+    WAL_LARGEST_PAGES.store(0, Ordering::Relaxed);
+    let limit = db
+        .with_writer(|conn| -> rusqlite::Result<i32> {
+            let limit = conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+            WAL_AUTOCHECKPOINT.store(limit, Ordering::Relaxed);
+            conn.wal_hook(Some(wal_hook));
+            Ok(limit)
+        })
+        .map_err(|e| format!("writer: {e}"))?
+        .map_err(|e| format!("wal hook: {e}"))?;
+    Ok(limit)
+}
+
+/// The WAL events since [`watch_wal`]: the checkpoints, the commits that the hook saw, the largest WAL in frames.
+pub fn wal_events() -> (Vec<WalCheckpoint>, u64, u64) {
+    let events = WAL_CHECKPOINTS.lock().map(|e| e.clone()).unwrap_or_default();
+    (events, WAL_COMMITS.load(Ordering::Relaxed), WAL_LARGEST_PAGES.load(Ordering::Relaxed))
 }
