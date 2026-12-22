@@ -146,6 +146,8 @@ pub(crate) struct SeedRun<'a> {
     pub kind: RunKind<'a>,
     pub env: SeedEnv,
     pub start_ms: i64,
+    /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
+    pub utc_offset_minutes: i16,
     pub limit: Duration,
     /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
     /// the seed overrides of [`seed_pool_settings`] on top.
@@ -185,7 +187,8 @@ pub(crate) fn seed_pool_settings(base: PoolSettings, seed: Arc<SeedSource>, seri
 ///
 /// `seed_failed`, `seed_job_failed`, the errors of a start; the report of a failed in-place run is in the error text.
 pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
-    let SeedRun { inputs, kind, env, start_ms, limit, server_code, counts } = run;
+    let SeedRun { inputs, kind, env, start_ms, utc_offset_minutes, limit, server_code, counts } = run;
+    let terms = Terms { env, start_ms, utc_offset_minutes, limit };
     match kind {
         RunKind::Fresh(fresh_run) => {
             let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
@@ -196,10 +199,18 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, env, start_ms, limit).await
+            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, terms).await
         }
-        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, env, start_ms, limit).await,
+        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, terms).await,
     }
+}
+
+/// What a fresh run and an in-place run take from the `SeedRun`: the environment, the seed clock and the call limit.
+struct Terms {
+    env: SeedEnv,
+    start_ms: i64,
+    utc_offset_minutes: i16,
+    limit: Duration,
 }
 
 /// Runs `work`, which blocks (a start of the backend: migrations, a stop that waits, a pool that joins its threads), so that
@@ -231,11 +242,10 @@ async fn fresh(
     dir: &Path,
     auth_inputs: &AuthInputs,
     pool: FreshPool<'_>,
-    env: SeedEnv,
-    start_ms: i64,
-    limit: Duration,
+    terms: Terms,
 ) -> anyhow::Result<SeedReport> {
     let FreshPool { settings, counts } = pool;
+    let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
@@ -264,6 +274,7 @@ async fn fresh(
         jobs: started.jobs.clone(),
         clock: Some(source.clock()),
         env,
+        utc_offset_minutes,
         limit,
     };
     let report = drive.run().await;
@@ -281,10 +292,9 @@ async fn in_place(
     handles: LiveHandles,
     server_code: ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
-    env: SeedEnv,
-    start_ms: i64,
-    limit: Duration,
+    terms: Terms,
 ) -> anyhow::Result<SeedReport> {
+    let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
@@ -314,6 +324,7 @@ async fn in_place(
         jobs: handles.jobs.clone(),
         clock: None,
         env,
+        utc_offset_minutes,
         limit,
     };
     let report = drive.run().await;
@@ -336,6 +347,8 @@ struct Drive<'a> {
     /// The seed clock of a fresh run, which the drain moves; `None` in place.
     clock: Option<Arc<SeedClock>>,
     env: SeedEnv,
+    /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
+    utc_offset_minutes: i16,
     limit: Duration,
 }
 
@@ -368,6 +381,7 @@ impl Drive<'_> {
                     event = "seed_done",
                     env = %report.env,
                     run,
+                    utc_offset_minutes = self.utc_offset_minutes,
                     deleted = report.deleted,
                     kept = report.kept,
                     released = report.released,
@@ -1064,6 +1078,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
     });
     let start_ms = crate::seed_settings::seed_start_of(&layers, &registry)?.start_ms(system_now);
+    let utc_offset_minutes = crate::seed_settings::seed_utc_offset_of(&layers, &registry)?;
     // This command is one start: its backend pool and its seed pool share one value.
     let counts = ferrobase_js::EngineCounts::new();
     let report = if in_place {
@@ -1075,7 +1090,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
                 .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
         let server_code = settings.server_code.clone();
-        let run = SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code, counts };
+        let run =
+            SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, utc_offset_minutes, limit, server_code, counts };
         let report = run_seeds(run).await;
         let stopped = started.stop_until(Stop::Final, tokio::time::sleep(STOP_LIMIT)).await;
         let report = report?;
@@ -1092,7 +1108,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             mail: defaults.mail,
             push: defaults.push,
         }));
-        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit, server_code: settings.server_code.clone(), counts }).await?
+        let server_code = settings.server_code.clone();
+        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, utc_offset_minutes, limit, server_code, counts }).await?
     };
     Ok(serde_json::to_string(&report)?)
 }
