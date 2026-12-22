@@ -14,28 +14,30 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use y_octo::TypeIdentity;
+use y_octo::{StateVector, TypeIdentity};
 
 use crate::doc::{DocError, YDoc};
+use crate::server_id::{UpdateScan, scan_update};
 
 /// What an apply with roots found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppliedUpdate {
     /// The names of the root types that the update changed.
     pub roots: BTreeSet<String>,
-    /// True when the document holds pending structs or pending delete ranges after the apply: content whose roots
-    /// are not known. A room keeps no pending content (it refuses such an update and builds its document again), so
-    /// the pending content is from this update.
+    /// True when this apply left content of its own update pending (structs or delete ranges that wait for a missing
+    /// dependency): content whose roots are not known. Pending content that an earlier apply left does not count.
     pub pending: bool,
 }
 
 /// Applies `update` (as [`YDoc::apply`]) and returns the names of the root types that it changed (spec 11.2 step 3):
 /// each root that holds a changed type, also when the change is inside a nested type of the root. It also tells
-/// whether structs or delete ranges wait as pending after the apply.
+/// whether structs or delete ranges of this update wait as pending after the apply. It scans the update first
+/// ([`scan_update`] with the document's read limits).
 ///
 /// # Errors
-/// As [`YDoc::apply`].
+/// As [`scan_update`] and [`YDoc::apply`].
 pub fn apply_with_roots(doc: &YDoc, update: &[u8]) -> Result<AppliedUpdate, DocError> {
+    let scan = scan_update(update, doc.limits())?;
     doc.run(DocError::InvalidUpdate, |inner| {
         let roots: Arc<Mutex<BTreeSet<String>>> = Arc::default();
         let sink = Arc::clone(&roots);
@@ -54,8 +56,18 @@ pub fn apply_with_roots(doc: &YDoc, update: &[u8]) -> Result<AppliedUpdate, DocE
         drop(subscription);
         applied?;
         let roots = std::mem::take(&mut *roots.lock().unwrap_or_else(PoisonError::into_inner));
-        Ok(AppliedUpdate { roots, pending: inner.has_pending_updates() })
+        Ok(AppliedUpdate { roots, pending: left_pending(&scan, &inner.get_state_vector()) })
     })
+}
+
+/// True when content of `scan` is not in the document after its apply (`held`, the state vector after it). The structs
+/// of a client integrate in clock order, so a run of structs that ends past the clock of its client waits as pending;
+/// a delete range that ends past that clock waits as pending too. Content that an earlier apply left pending, and that
+/// this update does not hold, does not count.
+fn left_pending(scan: &UpdateScan, held: &StateVector) -> bool {
+    let clock = |client: u64| held.get(&client);
+    scan.groups.iter().any(|(client, _, end)| *end > clock(*client))
+        || scan.deletes.iter().any(|(client, ranges)| ranges.iter().any(|(start, length)| start.saturating_add(*length) > clock(*client)))
 }
 
 /// True when `roots` meets `protected`.

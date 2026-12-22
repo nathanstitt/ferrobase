@@ -1310,6 +1310,26 @@ fn a_pending_update_is_reported() {
     assert_eq!(held.roots, names(&["clientAuthors"]));
 }
 
+/// I2-R1: `pending` reports only the pending content that this apply added. The document holds pending content from an
+/// earlier apply (a struct after a missing clock); an honest update then gives no `pending` and names its root. Twin: a
+/// second update with its own gap, on the same document, gives `pending`.
+#[test]
+fn pending_is_only_what_this_apply_added() {
+    let b = peer(5);
+    let base = changes(&b, |doc| doc.get_or_create_map("clientAuthors")?.insert("1".to_string(), Value::Any(Any::True)));
+    let doc = ok(YDoc::load(SERVER_CLIENT_ID, Some(&base), &[]));
+    // The origin (6, 0) never comes: the struct stays pending.
+    assert!(ok(apply_with_roots(&doc, &wire(&[(9, 0, vec![after(8, (6, 0), &[1, 121])])], &[]))).pending);
+
+    let honest = changes(&b, |peer_doc| peer_doc.get_or_create_text("t")?.insert(0, "x"));
+    let result = ok(apply_with_roots(&doc, &honest));
+    assert!(!result.pending, "an honest update after earlier pending content");
+    assert_eq!(result.roots, names(&["t"]));
+
+    assert!(ok(apply_with_roots(&doc, &wire(&[(10, 0, vec![after(8, (7, 0), &[1, 121])])], &[]))).pending, "a new gap");
+    assert!(ok(apply_with_roots(&doc, &wire(&[], &[(7, vec![(0, 1)])]))).pending, "a delete of a missing clock");
+}
+
 /// I3: a connection introduces at most 8 awareness ids; the entries of more new ids are dropped (the lowest ids are
 /// kept). The twins: the connection still changes its own ids at the limit, and another connection introduces its own.
 #[test]
@@ -1339,12 +1359,15 @@ fn a_delete_end_past_the_u64_range_is_new() {
     assert!(!ok(has_new_deletes_of(&[0], &held, 7)));
 }
 
-/// The depth of the XML tree of C1.
-const DEPTH: u64 = 100_000;
+/// The depth of the XML tree of C1. The extraction runs on a thread with a stack of `SMALL_STACK`: the old recursive
+/// walk overflows that stack at this depth (fix round 2, M-b), so a small tree proves what a deep one did, in less time.
+const DEPTH: u64 = 5_000;
+
+/// The stack of the thread that reads the tree of C1: 128 KiB.
+const SMALL_STACK: usize = 128 * 1024;
 
 /// The levels of each update of the tree of C1. The engine charges the walk to the root of each new type (one step a
-/// level) to the integration step budget of the update, so one update of the whole tree is refused; a client can send
-/// the tree in many updates, each in the budget. The build takes about N^2 / 2 steps (most of the test's time).
+/// level) to the integration step budget of the update; a client can send a tree in many updates, each in the budget.
 const LEVELS_PER_UPDATE: u64 = 250;
 
 /// An XML fragment `prosemirror` with `DEPTH` nested elements and the text `deep` in the last one, as a list of
@@ -1369,8 +1392,9 @@ fn deep_xml() -> Vec<Vec<u8>> {
     updates
 }
 
-/// C1: an XML tree 100,000 levels deep does not overflow the stack. The text extraction walks it with no recursion and
-/// gives its text; the restore refuses it (it copies types to a depth of 128 only).
+/// C1: an XML tree 5,000 levels deep is read on a thread with a 128 KiB stack. The text extraction walks it with no
+/// recursion and gives its text (the small stack also shows that y-octo's `iter` and `to_delta` do not recurse by
+/// depth); the restore, on the main thread, refuses it (it copies types to a depth of 128 only).
 #[test]
 fn a_deep_xml_tree_is_read_with_no_recursion() {
     let tree = deep_xml();
@@ -1379,7 +1403,14 @@ fn a_deep_xml_tree_is_read_with_no_recursion() {
         assert!(scan(update).is_ok());
     }
     let doc = ok(YDoc::load(SERVER_CLIENT_ID + 1, None, &tree));
-    assert_eq!(ok(extract_text(&doc, &extractor("xmlFragment:prosemirror"))), "deep");
+    let text = std::thread::scope(|scope| {
+        let reader = ferrobase_spawn::thread("deep-xml")
+            .stack_size(SMALL_STACK)
+            .spawn_scoped(scope, || extract_text(&doc, &extractor("xmlFragment:prosemirror")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        reader.join().unwrap_or_else(|_| panic!("the reader thread panicked"))
+    });
+    assert_eq!(ok(text), "deep");
     assert!(matches!(restore_update(&YDoc::new(SERVER_CLIENT_ID), &doc), Err(DocError::InvalidUpdate)));
 }
 

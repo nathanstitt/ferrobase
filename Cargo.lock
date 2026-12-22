@@ -2402,6 +2402,7 @@ version = "0.0.1"
 dependencies = [
  "ahash 0.8.15",
  "ferrobase-data",
+ "ferrobase-spawn",
  "ferrobase-testlog",
  "nix 0.30.1",
  "serde_json",

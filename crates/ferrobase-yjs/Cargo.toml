@@ -30,6 +30,8 @@ serde_json.workspace = true
 sha2.workspace = true
 # The private (0700) temp directory of the reversed copy (tests/vendored.rs).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The small-stack thread of the deep XML test (C1): the workspace starts each thread through `ferrobase-spawn`.
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 
 # The peak memory of the child processes of K11 and K12 on macOS (tests/k11.rs): a safe wrapper of `getrusage`.
 # Linux reads `VmHWM` of /proc/self/status.
