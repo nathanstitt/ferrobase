@@ -1,7 +1,11 @@
-//! The HTTP routes of the package (spec 24): `POST /api/mailproto/reconcile` (spec 11.3, ruling 48), and the five
-//! declared top-level paths, which answer `404 {"error": {"code": "mailproto_not_served"}}` until mail-8 adds the client
-//! setup routes (ruling 62). The core gives the package only a request below a declared path, so each other path below
-//! `/mail/` goes to the app.
+//! The HTTP routes of the package (spec 24): `POST /api/mailproto/reconcile` (spec 11.3, ruling 48); the part, raw and
+//! HTML reads of a message (spec 10.3, 10.5); and the five declared top-level paths, which answer
+//! `404 {"error": {"code": "mailproto_not_served"}}` until mail-8 adds the client setup routes (ruling 62). The core gives
+//! the package only a request below a declared path, so each other path below `/mail/` goes to the app.
+
+pub(crate) mod decode;
+pub mod html;
+pub mod parts;
 
 use std::sync::Arc;
 
@@ -10,7 +14,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
+use axum::routing::{any, get, post};
 use ferrobase_js::ScopeNeed;
 use ferrobase_packages::package_auth::BearerRefusal;
 use serde_json::json;
@@ -21,7 +25,11 @@ use crate::reconcile::{ReconcileCount, ReconcileReason, reconcile};
 
 /// The routes of `inst`.
 pub fn routes(inst: Arc<MailInstance>) -> Router {
-    let mut router = Router::new().route("/api/mailproto/reconcile", post(reconcile_route));
+    let mut router = Router::new()
+        .route("/api/mailproto/reconcile", post(reconcile_route))
+        .route("/api/mailproto/messages/{id}/parts/{part}", get(parts::part_route))
+        .route("/api/mailproto/messages/{id}/raw", get(parts::raw_route))
+        .route("/api/mailproto/messages/{id}/html", get(html::html_route));
     for path in DECL.top_level_paths {
         router = router.route(path, any(not_served));
         // Core gives only the path itself of an exact path to the package (ruling 62); each other declared path also
@@ -94,7 +102,7 @@ fn count_body(count: ReconcileCount) -> serde_json::Value {
 
 /// The answer of a refusal of the bearer: its status and code, `WWW-Authenticate: Bearer` for a 401, `Retry-After` for a
 /// wait.
-fn refused(refusal: &BearerRefusal) -> Response {
+pub(crate) fn refused(refusal: &BearerRefusal) -> Response {
     let status = StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = (status, Json(json!({ "error": { "code": refusal.code(), "message": refusal.message() } }))).into_response();
     if let Some(seconds) = refusal.retry_after() {
@@ -104,4 +112,75 @@ fn refused(refusal: &BearerRefusal) -> Response {
         response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     response
+}
+
+/// A step of the HTML read that a test can wait on ([`HttpProbe::set_html_hook`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlStep {
+    /// The row has no cache of this sanitizer version; the read goes to the gate of the message next.
+    Miss,
+    /// The read holds the gate and builds the cache (on the blocking thread, before the parse).
+    Build,
+}
+
+/// The hook of [`HttpProbe::set_html_hook`].
+#[cfg(feature = "test-support")]
+pub type HtmlHook = Arc<dyn Fn(HtmlStep) + Send + Sync>;
+
+/// What the routes of one instance did with the files service (feature `test-support`): the range of each open, the
+/// number of blob streams dropped, and the hook of the HTML steps. One for each instance.
+#[cfg(feature = "test-support")]
+pub struct HttpProbe {
+    opens: std::sync::Mutex<Vec<Option<[u64; 2]>>>,
+    drops: tokio::sync::watch::Sender<usize>,
+    hook: std::sync::Mutex<Option<HtmlHook>>,
+}
+
+#[cfg(feature = "test-support")]
+impl Default for HttpProbe {
+    fn default() -> HttpProbe {
+        HttpProbe { opens: std::sync::Mutex::default(), drops: tokio::sync::watch::channel(0).0, hook: std::sync::Mutex::default() }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for HttpProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpProbe").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl HttpProbe {
+    /// The range (`[start, length]`) of each open of a blob, in order; `None` for a whole blob.
+    #[must_use]
+    pub fn opens(&self) -> Vec<Option<[u64; 2]>> {
+        self.opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The number of blob streams dropped; a test waits on a change.
+    #[must_use]
+    pub fn drops(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.drops.subscribe()
+    }
+
+    /// Sets the hook that gets each [`HtmlStep`].
+    pub fn set_html_hook(&self, hook: HtmlHook) {
+        *self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    pub(crate) fn opened(&self, range: Option<[u64; 2]>) {
+        self.opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(range);
+    }
+
+    pub(crate) fn dropped(&self) {
+        self.drops.send_modify(|drops| *drops = drops.saturating_add(1));
+    }
+
+    pub(crate) fn step(&self, step: HtmlStep) {
+        let hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(step);
+        }
+    }
 }

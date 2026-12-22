@@ -57,7 +57,11 @@ rusqlite.workspace = true
 hickory-resolver.workspace = true
 # The parse of a message into its index and part list (spec 10.2).
 mail-parser.workspace = true
+# The sanitizer of the HTML body (spec 10.5, ruling 18) and the text of an HTML body (ruling 20).
 ammonia.workspace = true
+# The answer body of a part, of a raw blob and of the HTML cache: the decoded chunks, one frame at a time, with the blob
+# stream dropped with the body (spec 10.3; security T10). In Cargo.lock already, through axum.
+http-body.workspace = true
 # The JSON form of a part list entry (spec 10.2).
 serde.workspace = true
 serde_json.workspace = true
@@ -80,6 +84,11 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 bytes.workspace = true
 # The thread with the default 2 MiB stack of the deep nesting test (tests/parse.rs).
 ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `ServiceExt::oneshot`: the tests of the part, raw and HTML routes send a request to the router with no listener
+# (tests/http.rs).
+tower.workspace = true
+# The frames of an answer body, one at a time (tests/http.rs).
+http-body.workspace = true
 
 [[test]]
 name = "integration"

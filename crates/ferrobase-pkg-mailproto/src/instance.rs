@@ -6,6 +6,7 @@
 //! member (spec 15.5), then computes each user's thread summaries again (spec 15.4). The follow of the changes is Task
 //! 8b; until then a change of the membership reaches the rows at the next start.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -46,6 +47,12 @@ pub struct MailInstance {
     pub(crate) reconcile: ReconcileGate,
     /// Wakes the hourly task, which then reads the database clock at once (a test moves the test clock, then wakes it).
     hourly_wake: tokio::sync::Notify,
+    /// The gate of the HTML cache build of each message that a read builds now: one build at a time for each message
+    /// (spec 10.5; security T10). An entry goes when its last holder ends.
+    html_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What the routes did with the files service (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    http_probe: Arc<crate::http::HttpProbe>,
 }
 
 /// The time between two hourly runs of the reconciler, on the database clock (ruling 29).
@@ -79,7 +86,51 @@ impl MailInstance {
             passes,
             reconcile: ReconcileGate::default(),
             hourly_wake: tokio::sync::Notify::new(),
+            html_gates: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            http_probe: Arc::default(),
         })
+    }
+
+    /// The gate of the HTML cache build of `message`. The caller gives it back with [`MailInstance::release_html_gate`].
+    pub(crate) fn html_gate(&self, message: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.html_gates.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(gates.entry(message.to_string()).or_default())
+    }
+
+    /// Gives back the gate of [`MailInstance::html_gate`]: the entry goes when no other read holds it.
+    pub(crate) fn release_html_gate(&self, message: &str, gate: Arc<tokio::sync::Mutex<()>>) {
+        let mut gates = self.html_gates.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and this caller hold it: no other read waits. A clone is made only under this lock.
+        if Arc::strong_count(&gate) <= 2 {
+            gates.remove(message);
+        }
+    }
+
+    /// Tells the probe of a step of the HTML read (feature `test-support`; else nothing).
+    pub(crate) fn http_step(&self, step: crate::http::HtmlStep) {
+        #[cfg(feature = "test-support")]
+        self.http_probe.step(step);
+        #[cfg(not(feature = "test-support"))]
+        let _ = step;
+    }
+
+    /// The call that the HTML build makes on its blocking thread before the parse (feature `test-support`: the
+    /// [`crate::http::HtmlStep::Build`] step; else nothing).
+    pub(crate) fn build_step(&self) -> impl Fn() + Send + 'static {
+        #[cfg(feature = "test-support")]
+        let probe = Arc::clone(&self.http_probe);
+        move || {
+            #[cfg(feature = "test-support")]
+            probe.step(crate::http::HtmlStep::Build);
+        }
+    }
+
+    /// What the routes of this instance did with the files service (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn http_probe(&self) -> &Arc<crate::http::HttpProbe> {
+        &self.http_probe
     }
 
     /// A new instance of `cx`: its settings are parsed and its DNS resolver is made.

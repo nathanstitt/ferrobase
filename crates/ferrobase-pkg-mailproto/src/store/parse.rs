@@ -10,6 +10,8 @@
 
 use mail_parser::{AddressList, Encoding, HeaderName, MessageParser, MessagePart, PartFlags, PartId, Source};
 
+use crate::http::html::html_text;
+
 /// The most nested containers (multiparts and messages) that the parser opens, the root message included. A deeper
 /// container is one leaf entry that covers its bytes. It is lower than the parser's default (64), so that a test can see
 /// that the package sets it.
@@ -563,78 +565,4 @@ fn calendar_part(part: MessagePart<'_>, max_bytes: usize) -> Option<CalendarPart
     };
     let method = cut_bytes(from_type.or_else(from_text)?.trim(), 64).to_ascii_uppercase();
     (!method.is_empty()).then_some(CalendarPart { method, ical })
-}
-
-/// The text of an HTML body: each tag is a space, the content of `script`, `style` and comments is dropped, the common
-/// character references are decoded, and white space is folded. Task 10 replaces it with `http::html::html_text`.
-fn html_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len().min(1 << 20));
-    let mut rest = html;
-    while let Some(at) = rest.find(['<', '&']) {
-        out.push_str(rest.get(..at).unwrap_or_default());
-        let from = rest.get(at..).unwrap_or_default();
-        rest = if from.starts_with('&') {
-            let (c, after) = reference(from);
-            out.push(c);
-            after
-        } else {
-            out.push(' ');
-            skip_tag(from)
-        };
-    }
-    out.push_str(rest);
-    fold_white_space(&out)
-}
-
-/// The text after the tag, comment or raw-text element that starts `from` (at its `<`).
-fn skip_tag(from: &str) -> &str {
-    if let Some(comment) = from.strip_prefix("<!--") {
-        return comment.find("-->").and_then(|end| comment.get(end.saturating_add(3)..)).unwrap_or_default();
-    }
-    let name: String =
-        from.get(1..).unwrap_or_default().chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-    let after = tag_end(from);
-    if name == "script" || name == "style" {
-        let close = format!("</{name}");
-        let end = after.as_bytes().windows(close.len()).position(|window| window.eq_ignore_ascii_case(close.as_bytes()));
-        return end.map_or("", |end| tag_end(after.get(end..).unwrap_or_default()));
-    }
-    after
-}
-
-/// The text after the `>` that ends the tag at the start of `from`; a quoted attribute value can hold `>`.
-fn tag_end(from: &str) -> &str {
-    let mut quote: Option<char> = None;
-    for (at, c) in from.char_indices() {
-        match (quote, c) {
-            (Some(open), _) if c == open => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '>') => return from.get(at.saturating_add(1)..).unwrap_or_default(),
-            (None, _) => {}
-        }
-    }
-    ""
-}
-
-/// The character of the character reference that starts `from` (at its `&`), and the text after it. A reference that is
-/// not known is kept as it is written. A control character becomes a space: it must not reach the index.
-fn reference(from: &str) -> (char, &str) {
-    const NAMED: [(&str, char); 6] = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&apos;", '\''), ("&nbsp;", ' ')];
-    for (name, text) in NAMED {
-        if from.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name)) {
-            return (text, from.get(name.len()..).unwrap_or_default());
-        }
-    }
-    let numeric = from.strip_prefix("&#").and_then(|number| {
-        let end = number.find(';').filter(|end| *end <= 8)?;
-        let digits = number.get(..end)?;
-        let code = match digits.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => digits.parse::<u32>().ok()?,
-        };
-        let c = char::from_u32(code).filter(|c| !c.is_control()).unwrap_or(' ');
-        Some((c, number.get(end.saturating_add(1)..).unwrap_or_default()))
-    });
-    numeric.unwrap_or(('&', from.get(1..).unwrap_or_default()))
 }

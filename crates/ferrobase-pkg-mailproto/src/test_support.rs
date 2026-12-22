@@ -10,13 +10,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ferrobase_auth::test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth};
+use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TEST_PUBLIC_URL, TestAuth};
 use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
     Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
 };
 use ferrobase_js::{PackageSecretError, PackageSecrets};
+use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_data::{DataParts, PackageData};
 use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
 use ferrobase_packages::rust_package::PackageContext;
@@ -35,6 +36,9 @@ const MARKER: &str = "\"$managerRoles\"";
 
 /// The line that starts the private part of each section of `0001_mail.sql`.
 pub const PRIVATE_MARK: &str = "-- mailproto: the private tables, written by hand (spec 9.3, rulings 5 and 40)\n";
+
+/// The password of each user of [`MailHarness::signed_user`].
+const SIGN_IN_PASSWORD: &str = "a-long-test-password-1";
 
 /// The most bytes of one upload in the harness.
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
@@ -146,7 +150,8 @@ impl MailHarness {
         )
         .with_seal(PackageSeal::new(package.clone(), service.clone(), database.clone(), scope))
         .with_mac(PackageMac::new(package.clone(), service.clone()))
-        .with_users(PackageUsers::new(package, service))
+        .with_users(PackageUsers::new(package, service.clone()))
+        .with_auth(PackageAuth::new(service))
         .with_follow(database.clone())
         .with_data(DataParts {
             database,
@@ -214,6 +219,19 @@ impl MailHarness {
         self.database().system_write(vec![Op::Insert { collection: users, row }], |_| Ok(())).expect("the user is written");
         self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), role.into());
         id
+    }
+
+    /// A user with `role` and a password, signed in: its id and the value of an `Authorization` header with its access
+    /// token (`Bearer <token>`). The sign-in goes to the auth server of the harness (a loopback port of the system).
+    ///
+    /// # Panics
+    /// When the write or the sign-in fails: this is a test helper.
+    pub async fn signed_user(&self, role: &str) -> (String, String) {
+        let new = NewTestUser { role: role.into(), password: Some(SIGN_IN_PASSWORD.into()), ..NewTestUser::default() };
+        let user = self.auth.make_user_with(new).await;
+        let signed = self.auth.sign_in(&user).await;
+        self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(user.id.clone(), role.into());
+        (user.id, format!("Bearer {}", signed.access_token))
     }
 
     /// A data handle of `user` (an id of [`MailHarness::make_user`]), as server code that acts as the user: the rules,

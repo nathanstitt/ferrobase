@@ -31,3 +31,4 @@ The signatures and the attachment bytes are not real:
 | `own-ar.eml` | Two `Authentication-Results` headers of `mx.example.test` (one folded, with a comment), one of `other.test` |
 | `dkim-signed.eml` | A `DKIM-Signature` header (folded) |
 | `smime-signed.eml` | `multipart/signed` with a preamble and a `application/pkcs7-signature` part |
+| `served.eml` | `multipart/mixed` (Task 10): a text part, an inline SVG with a script, an inline HTML part that is not the body, and a text attachment whose RFC 2231 name has CR, LF and NUL |
