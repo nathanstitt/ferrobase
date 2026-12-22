@@ -601,9 +601,34 @@ async fn a_package_imports_its_own_files_by_its_npm_name() {
             let imports = PackageImports::new(map, BTreeMap::new()).unwrap();
             let text = built_with(mode, root, vec![package(root, "core", false, &[])], imports).await;
             assert!(text.contains("MARKER_PARSE"), "{mode:?} linked {linked}");
-            assert!(text.contains("logo"), "{mode:?} linked {linked}: no URL of the asset");
+            assert_asset_url(mode, &text, "logo");
         }
     }
+}
+
+/// The value that a `?url` import of the PNG `<name>.png` gives in `mode`: on the web the hashed URL of the copied file
+/// (`"/assets/<name>-<16 hex>.png"`), on native the asset module that registers the file by its name.
+fn assert_asset_url(mode: Mode, text: &str, name: &str) {
+    match mode {
+        Mode::Web | Mode::DevWeb => assert!(hashed_url(text, name, "png"), "{mode:?}: no URL \"/assets/{name}-<hash>.png\""),
+        Mode::Native | Mode::DevNative => {
+            let registered = text.match_indices("registerAsset(").any(|(at, _)| {
+                let call = &text[at..text[at..].find("})").map_or(text.len(), |end| at + end)];
+                call.contains(&format!("name: \"{name}\"")) && call.contains("type: \"png\"")
+            });
+            assert!(registered, "{mode:?}: no asset {name}.png that registers itself");
+        }
+    }
+}
+
+/// Whether `text` holds the string `"/assets/<name>-<16 hex digits>.<extension>"`.
+fn hashed_url(text: &str, name: &str, extension: &str) -> bool {
+    let start = format!("\"/assets/{name}-");
+    text.match_indices(&start).any(|(at, _)| {
+        let rest = &text[at + start.len()..];
+        let hash = rest.get(..16).unwrap_or_default();
+        hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) && rest[16..].starts_with(&format!(".{extension}\""))
+    })
 }
 
 /// A PNG of one pixel.
@@ -614,7 +639,8 @@ const PNG: &[u8] = &[
     0x82,
 ];
 
-/// A `?url` query on an entry of a peer stays on the entry file (item 3 of the brief of Task 2).
+/// A `?url` query on an entry of a peer stays on the entry file (item 3 of the brief of Task 2): the import gives the URL
+/// of the asset.
 #[tokio::test]
 async fn the_url_of_an_asset_entry_of_a_peer() {
     for mode in WITH_DEV {
@@ -624,7 +650,53 @@ async fn the_url_of_an_asset_entry_of_a_peer() {
         std::fs::write(root.join("packages/notes/ui/badge.png"), PNG).unwrap();
         let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("badge", "@t/notes/ui/badge.png?url")]));
         let text = built_with(mode, root, client, imports).await;
-        assert!(text.contains("badge"), "{mode:?}: no URL of the asset");
+        assert_asset_url(mode, &text, "badge");
+    }
+}
+
+/// `?url` of a CSS entry of a peer: on the web the hashed URL of the copied file (with no query the file would be part of
+/// the stylesheet). Native has no stylesheet and no CSS URL: the import is refused there, as the same import of a file of
+/// the package's own is.
+#[tokio::test]
+async fn the_url_of_a_css_entry_of_a_peer() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "packages/notes/ui/theme.css", ".marker-theme { color: #000001 }\n");
+        write(root, "packages/extra/ui/own.css", ".marker-own { color: #000002 }\n");
+        let (client, imports) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("theme", "@t/notes/ui/theme.css?url")]));
+        match mode {
+            Mode::Web | Mode::DevWeb => {
+                let text = built_with(mode, root, client, imports).await;
+                assert!(hashed_url(&text, "theme", "css"), "{mode:?}: no URL \"/assets/theme-<hash>.css\"");
+            }
+            Mode::Native | Mode::DevNative => {
+                let errors = refused_with(mode, root, client.clone(), imports.clone(), "marker-theme").await;
+                assert_first(mode, &errors, "missing_export", &["packages/notes/ui/theme.css?url"]);
+                write(root, "packages/extra/routes/index.tsx", &route_of(&[("own", "../ui/own.css?url")]));
+                let errors = refused_with(mode, root, client, imports, "marker-own").await;
+                assert_first(mode, &errors, "missing_export", &["packages/extra/ui/own.css?url"]);
+            }
+        }
+    }
+}
+
+/// The queries of an entry other than `?url` of a CSS file or an asset are refused on each mode: `?raw` and `?inline` of
+/// an asset, and any query of a script.
+#[tokio::test]
+async fn the_other_queries_of_an_entry_are_refused() {
+    let imports = ["@t/notes/ui/badge.png?raw", "@t/notes/ui/badge.png?inline", "@t/notes/ui/card?url", "@t/notes/ui/card?raw"];
+    for mode in WITH_DEV {
+        for import in imports {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            std::fs::create_dir_all(root.join("packages/notes/ui")).unwrap();
+            std::fs::write(root.join("packages/notes/ui/badge.png"), PNG).unwrap();
+            write(root, "packages/notes/ui/card.tsx", "export default 'MARKER_CARD'\n");
+            let (client, map) = peers(root, json!({"./ui/*": "./ui/*"}), &route_of(&[("x", import)]));
+            let errors = refused_with(mode, root, client, map, "MARKER_CARD").await;
+            assert_first(mode, &errors, "unsupported_import", &["packages/extra/routes/index.tsx", import]);
+        }
     }
 }
 

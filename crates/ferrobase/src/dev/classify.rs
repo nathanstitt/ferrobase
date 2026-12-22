@@ -226,16 +226,21 @@ fn client_effect(layout: &Layout, package: &str, rest: &[&str], kind: ChangeKind
 const SOURCE_EXTENSIONS: [&str; 5] = ["tsx", "ts", "jsx", "js", "mjs"];
 
 /// Whether `file` (a path below the package directory, folded) can be the file of the `exports` target `target`
-/// (spec 14.4.7): a target with a source extension by the full path with no platform part; one with none by the path with
-/// no extension and no platform part, or that path with no `/index`. A `*` of the target matches one or more bytes.
+/// (spec 14.4.7): for a target with a source extension, the named file itself, or a platform file of its stem with any
+/// source extension (ruling 3: the platform file wins over the named file); for one with none, the path with no extension
+/// and no platform part, or that path with no `/index`. A `*` of the target matches one or more bytes.
 fn export_matches(file: &str, target: &str) -> bool {
     let target = fold(target.trim_start_matches("./"));
-    let Some((stem, extension)) = file.rsplit_once('.').filter(|(_, extension)| SOURCE_EXTENSIONS.contains(extension)) else {
+    let Some((stem, _)) = file.rsplit_once('.').filter(|(_, extension)| SOURCE_EXTENSIONS.contains(extension)) else {
         return false;
     };
-    let plain = ["web", "native", "ios", "android"].iter().find_map(|platform| stem.strip_suffix(&format!(".{platform}"))).unwrap_or(stem);
-    if SOURCE_EXTENSIONS.iter().any(|known| target.ends_with(&format!(".{known}"))) {
-        return pattern_matches(&target, &format!("{plain}.{extension}"));
+    let platform_stem = ["web", "native", "ios", "android"].iter().find_map(|platform| stem.strip_suffix(&format!(".{platform}")));
+    let plain = platform_stem.unwrap_or(stem);
+    if let Some(target_stem) = SOURCE_EXTENSIONS.iter().find_map(|known| target.strip_suffix(&format!(".{known}"))) {
+        return match platform_stem {
+            Some(plain) => pattern_matches(target_stem, plain),
+            None => pattern_matches(&target, file),
+        };
     }
     pattern_matches(&target, plain) || plain.strip_suffix("/index").is_some_and(|directory| pattern_matches(&target, directory))
 }
@@ -565,6 +570,11 @@ mod tests {
             ("packages/notes/forms/index.ts", Delete, "routes web style"),
             ("packages/notes/lib/y.ts", Create, "routes web style"),
             ("packages/notes/lib/y.native.ts", Create, "routes web style"),
+            // A platform file of the stem wins over the named file, with any source extension (ruling 3).
+            ("packages/notes/lib/y.web.tsx", Create, "routes web style"),
+            ("packages/notes/lib/y.ios.tsx", Delete, "routes web style"),
+            // No platform file and another extension: no file of the target.
+            ("packages/notes/lib/y.tsx", Create, "web style"),
             ("packages/notes/lib/y.css", Create, "web"),
             ("packages/notes/private/y.ts", Create, "web style"),
             ("packages/notes/ui/x.tsx", Update, "web style"),
