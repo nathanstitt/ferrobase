@@ -7,6 +7,7 @@
 # `ferrobase-testlog`, which is below it). `tokio::task::Builder::spawn` is not listed: it is in Tokio only with the cfg
 # `tokio_unstable`, so clippy cannot find it. A `collect()` or an `extend()` of futures into a `JoinSet` (its
 # `FromIterator` and `Extend`) spawns too; those are trait methods of std, so a path cannot ban them: do not use them.
+# `with_subscriber` sets the dispatch only in `poll`, so the future drops its spans under another default (fix I).
 disallowed-methods = [
     { path = "rusqlite::Connection::open", reason = "open connections with ferrobase_data::connection" },
     { path = "rusqlite::Connection::open_with_flags", reason = "open connections with ferrobase_data::connection" },
@@ -35,4 +36,5 @@ disallowed-methods = [
     { path = "std::thread::Builder::spawn", reason = "use ferrobase_log::thread (ferrobase_spawn::thread), which keeps the app's log span" },
     { path = "std::thread::Builder::spawn_scoped", reason = "use ferrobase_log::thread (ferrobase_spawn::thread), which keeps the app's log span" },
     { path = "std::thread::Scope::spawn", reason = "use ferrobase_log::spawn_scoped (ferrobase_spawn::spawn_scoped), which keeps the app's log span" },
+    { path = "tracing::instrument::WithSubscriber::with_subscriber", reason = "use ferrobase_spawn::dispatched: it also drops the future in the dispatch" },
 ]

@@ -1931,6 +1931,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-migrate",
  "ferrobase-spawn",
+ "ferrobase-testlog",
  "getrandom 0.3.4",
  "infer",
  "percent-encoding",
@@ -2252,7 +2253,6 @@ name = "ferrobase-spawn"
 version = "0.0.1"
 dependencies = [
  "ferrobase-testlog",
- "futures-util",
  "tempfile",
  "tokio",
  "tracing",
