@@ -405,7 +405,8 @@ pub(crate) fn relative_base(importer: &Path, specifier: &str) -> Option<PathBuf>
 ///   extension.
 ///
 /// Nothing for a `base` outside each of `roots` (the canonical project roots: the app root, the importer's package
-/// root), and nothing for a `main_fields` entry that names a path outside them. The `package.json` is read only by [`read_package_json`]; its path is in the list also when it is not read.
+/// root), and nothing for a `main_fields` entry that names a path outside them. The `package.json` is read only by
+/// [`read_package_json`]; its path is in the list also when it is not read.
 pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions) -> Vec<PathBuf> {
     let base = normalize(base);
     if !roots.iter().any(|root| base.starts_with(root)) {
