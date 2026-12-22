@@ -16,7 +16,7 @@ use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::dnssec::Proof;
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 
 use crate::MailSettings;
 
@@ -75,6 +75,9 @@ pub struct TlsaAnswer {
 }
 
 /// The DNS lookups of the package. An `Ok` answer has 1 to [`MAX_RECORDS`] records; no record is [`DnsError::NoRecords`].
+///
+/// A name is ASCII: an internationalized name is given in its punycode form (`xn--…`). A name that is not ASCII gives
+/// `Failed("bad_name")`.
 pub trait Dns: Send + Sync + 'static {
     /// The MX records of `name`.
     fn mx(&self, name: &str) -> DnsFuture<'_, Vec<MxRecord>>;
@@ -104,6 +107,16 @@ fn answer_name(name: &str) -> String {
 fn capped<T>(items: impl Iterator<Item = T>) -> Result<Vec<T>, DnsError> {
     let items: Vec<T> = items.take(MAX_RECORDS).collect();
     if items.is_empty() { Err(DnsError::NoRecords) } else { Ok(items) }
+}
+
+/// All the items, or `Failed("too_many")` when there are more than [`MAX_RECORDS`]: a TXT answer is not cut, because a
+/// cut can drop the one record that counts (`v=spf1`, `v=DMARC1`). No item is [`DnsError::NoRecords`].
+fn all_or_refused<T>(items: impl Iterator<Item = T>) -> Result<Vec<T>, DnsError> {
+    let items: Vec<T> = items.take(MAX_RECORDS + 1).collect();
+    if items.len() > MAX_RECORDS {
+        return Err(DnsError::Failed("too_many".to_string()));
+    }
+    capped(items.into_iter())
 }
 
 /// The resolver of production: `hickory-resolver` on Tokio.
@@ -166,7 +179,7 @@ impl HickoryDns {
 /// The absolute name of a query: the search domains of the system configuration are never added.
 fn absolute(name: &str) -> Result<Name, DnsError> {
     let name = normal_name(name);
-    if name.is_empty() {
+    if name.is_empty() || !name.is_ascii() {
         return Err(DnsError::Failed("bad_name".to_string()));
     }
     Name::from_ascii(format!("{name}.")).map_err(|_| DnsError::Failed("bad_name".to_string()))
@@ -227,7 +240,7 @@ impl Dns for HickoryDns {
         let name = absolute(name);
         Box::pin(async move {
             let lookup = self.lookup(name, RecordType::TXT).await?;
-            capped(lookup.answers().iter().filter_map(|record| match &record.data {
+            all_or_refused(lookup.answers().iter().filter_map(|record| match &record.data {
                 RData::TXT(txt) => Some(txt.txt_data.iter().map(|part| String::from_utf8_lossy(part)).collect::<String>()),
                 _ => None,
             }))
@@ -249,13 +262,13 @@ impl Dns for HickoryDns {
         Box::pin(async move {
             let lookup = self.lookup(name, RecordType::TLSA).await?;
             let found = capped(lookup.answers().iter().filter_map(|record| match &record.data {
-                RData::TLSA(tlsa) => Some((record.proof, tlsa)),
+                RData::TLSA(tlsa) => Some(tlsa),
                 _ => None,
             }))?;
-            let secure = self.dane && found.iter().all(|(proof, _)| *proof == Proof::Secure);
+            let secure = tlsa_secure(self.dane, lookup.answers());
             let records = found
                 .into_iter()
-                .map(|(_, tlsa)| TlsaRecord {
+                .map(|tlsa| TlsaRecord {
                     usage: u8::from(tlsa.cert_usage),
                     selector: u8::from(tlsa.selector),
                     matching: u8::from(tlsa.matching),
@@ -265,6 +278,14 @@ impl Dns for HickoryDns {
             Ok(TlsaAnswer { records, secure })
         })
     }
+}
+
+/// Whether a TLSA answer is secure for DANE (RFC 7672, section 2.2.3): DNSSEC validation is on, the answer has a TLSA
+/// record, and each record of the answer (the CNAME steps of the chain too) is `Secure`. An RRSIG record has no proof of
+/// its own and is not counted.
+fn tlsa_secure(dane: bool, answers: &[Record]) -> bool {
+    dane && answers.iter().any(|record| record.record_type() == RecordType::TLSA)
+        && answers.iter().filter(|record| record.record_type() != RecordType::RRSIG).all(|record| record.proof == Proof::Secure)
 }
 
 /// The resolver of the package: the fake table of `FERROBASE_TEST_MAILPROTO_NET` under the feature `test-support` when
@@ -298,6 +319,7 @@ pub(crate) fn dns_of(settings: &MailSettings) -> Result<Arc<dyn Dns>, DnsError> 
 mod tests {
     use std::collections::BTreeMap;
 
+    use hickory_resolver::proto::rr::rdata;
     use serde_json::json;
 
     use super::*;
@@ -317,6 +339,45 @@ mod tests {
             assert!(dns_of(&settings).is_ok(), "dane {dane}");
         }
     }
+
+    fn name(text: &str) -> Name {
+        Name::from_ascii(text).expect("a name")
+    }
+
+    fn with_proof(mut record: Record, proof: Proof) -> Record {
+        record.proof = proof;
+        record
+    }
+
+    /// A CNAME step from the TLSA name to `_25._tcp.mx.other.test`.
+    fn cname(proof: Proof) -> Record {
+        let data = RData::CNAME(rdata::CNAME(name("_25._tcp.mx.other.test.")));
+        with_proof(Record::from_rdata(name("_25._tcp.mx.example.test."), 300, data), proof)
+    }
+
+    fn tlsa(proof: Proof) -> Record {
+        let data = RData::TLSA(rdata::TLSA::new(3.into(), 1.into(), 1.into(), vec![0x0a]));
+        with_proof(Record::from_rdata(name("_25._tcp.mx.other.test."), 300, data), proof)
+    }
+
+    /// The signature of the TLSA set: an RRSIG has no proof of its own.
+    fn rrsig() -> Record {
+        with_proof(Record::update0(name("_25._tcp.mx.other.test."), 300, RecordType::RRSIG), Proof::Insecure)
+    }
+
+    /// N5 (DANE, RFC 7672 2.2.3): a TLSA answer is secure only when each step of the chain is secure. An insecure CNAME
+    /// in front of a secure TLSA set is not secure; with DANE off nothing is secure; an empty answer is not secure. The
+    /// twin: a secure CNAME and a secure TLSA set, with its RRSIG, are secure.
+    #[test]
+    fn a_tlsa_answer_is_secure_only_when_each_step_is() {
+        assert!(!tlsa_secure(true, &[cname(Proof::Insecure), tlsa(Proof::Secure), rrsig()]), "an insecure CNAME");
+        assert!(!tlsa_secure(true, &[cname(Proof::Secure), tlsa(Proof::Insecure)]), "an insecure TLSA set");
+        assert!(!tlsa_secure(true, &[]), "an empty answer");
+        assert!(!tlsa_secure(true, &[cname(Proof::Secure)]), "no TLSA record");
+        assert!(!tlsa_secure(false, &[cname(Proof::Secure), tlsa(Proof::Secure)]), "DANE off");
+        assert!(tlsa_secure(true, &[cname(Proof::Secure), tlsa(Proof::Secure), rrsig()]), "each step secure");
+        assert!(tlsa_secure(true, &[tlsa(Proof::Secure)]), "a secure TLSA set");
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -330,7 +391,7 @@ mod fake {
 
     use serde_json::Value;
 
-    use super::{Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, answer_name, capped, normal_name};
+    use super::{Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, all_or_refused, answer_name, capped, normal_name};
 
     /// One answer of the table.
     #[derive(Debug, Clone)]
@@ -399,6 +460,9 @@ mod fake {
         /// The answer of `name` for `kind`, and the query in the list.
         fn answer(&self, kind: &'static str, name: String) -> Result<Answer, DnsError> {
             self.queries.lock().unwrap_or_else(PoisonError::into_inner).push((kind.to_string(), name.clone()));
+            if !name.is_ascii() {
+                return Err(DnsError::Failed("bad_name".to_string()));
+            }
             if let Some(error) = self.fails.get(&name) {
                 return Err(error.clone());
             }
@@ -479,7 +543,8 @@ mod fake {
     impl FakeDns {
         fn lookup<T>(&self, kind: &'static str, name: String, pick: impl FnOnce(Answer) -> Option<Vec<T>>) -> Result<Vec<T>, DnsError> {
             let answer = self.answer(kind, name)?;
-            capped(pick(answer).into_iter().flatten())
+            let found = pick(answer).into_iter().flatten();
+            if kind == "txt" { all_or_refused(found) } else { capped(found) }
         }
     }
 

@@ -99,6 +99,23 @@ fn a_bad_table_is_refused() {
     assert!(FakeDns::from_json(&table()).is_ok(), "the table of N1 loads");
 }
 
+/// N1b: a TXT answer with more than `MAX_RECORDS` records is refused (`too_many`): a cut could drop the `v=spf1` record.
+/// The twin: `MAX_RECORDS` TXT records pass. A name that is not ASCII is `bad_name` (names are punycode); the twin is
+/// its punycode form, which the table answers.
+#[tokio::test]
+async fn too_many_txt_records_and_names_that_are_not_ascii_are_refused() {
+    let texts = |count: usize| (0..count).map(|n| format!("t{n}")).collect::<Vec<_>>();
+    let dns = FakeDns::from_json(&json!({
+        "txt": { "many.test": texts(MAX_RECORDS + 1), "full.test": texts(MAX_RECORDS) },
+        "a": { "xn--exmple-cua.test": ["192.0.2.1"] },
+    }))
+    .expect("the table");
+    assert_eq!(dns.txt("many.test").await, Err(DnsError::Failed("too_many".to_string())));
+    assert_eq!(dns.txt("full.test").await.map(|found| found.len()), Ok(MAX_RECORDS), "the limit passes");
+    assert_eq!(dns.a("exämple.test").await, Err(DnsError::Failed("bad_name".to_string())));
+    assert_eq!(dns.a("xn--exmple-cua.test").await, Ok(vec![Ipv4Addr::new(192, 0, 2, 1)]), "the punycode form");
+}
+
 /// N2: a query name is the same in each case and with or without the last dot; a name of the table is too.
 #[tokio::test]
 async fn names_are_case_insensitive_and_absolute() {
