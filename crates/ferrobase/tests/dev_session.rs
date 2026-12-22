@@ -1556,6 +1556,75 @@ async fn a_help_edit_rebuilds_the_module() {
     h.stop().await;
 }
 
+// Client slots in dev (plan 2026-12-22 client-slots, G32, Task 6).
+
+/// `shelf` declares the slot `shelf.cards` and gives it the entries `{entries}` (a JS value).
+fn slots_manifest(entries: &str) -> String {
+    format!(
+        "export default {{ name: 'shelf', version: '1.0.0', description: 'Test package shelf', peerVersions: {{ ferrobase: '*' }}, client: {{ routes: 'routes', slotTypes: {{ cards: 'slots/types#Card' }}, slots: {{ 'shelf.cards': {entries} }} }} }}\n"
+    )
+}
+
+/// A slot entry whose text is `marker`.
+fn slot_entry(marker: &str) -> String {
+    format!("export default function Card() {{\n    return <p>{marker}</p>\n}}\n")
+}
+
+/// A shell page that reads the slot `shelf.cards` and loads each entry.
+const SLOTS_PAGE: &str = "import { slot } from 'ferrobase:packages'\nexport default function Slots() {\n    return slot('shelf.cards').map((e) => e.load())\n}\n";
+
+/// A session with Fast Refresh on the fixture of [`client_added`], where `shelf` gives the entry `slots/one` to its slot
+/// `shelf.cards`, has the file `slots/two` that no slot names, and `app/packages.tsx` reads the slot.
+async fn start_with_slots() -> Harness {
+    let manifest = slots_manifest("'slots/one'");
+    let (one, two) = (slot_entry("SLOT_ONE"), slot_entry("SLOT_TWO"));
+    let mut added: Vec<(&str, &str)> =
+        client_added().into_iter().filter(|(path, _)| !matches!(*path, "packages/shelf/manifest.ts" | "app/packages.tsx")).collect();
+    added.extend([
+        ("packages/shelf/manifest.ts", manifest.as_str()),
+        ("packages/shelf/slots/types.ts", "export type Card = () => unknown\n"),
+        ("packages/shelf/slots/one.tsx", one.as_str()),
+        ("packages/shelf/slots/two.tsx", two.as_str()),
+        ("app/packages.tsx", SLOTS_PAGE),
+    ]);
+    web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await)
+}
+
+/// Spec 14.5: an edit of a slot entry file is a Fast Refresh (no full build), and a new page reads the new text.
+#[tokio::test]
+async fn a_slot_entry_edit_is_a_fast_refresh() {
+    let mut h = start_with_slots().await;
+    let before = packages_text(&mut h).await;
+    assert!(before.contains("SLOT_ONE") && !before.contains("SLOT_TWO"), "{before}");
+    h.send_one(h.write("packages/shelf/slots/one.tsx", &slot_entry("SLOT_ONE_CHANGED")));
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["packages/shelf/slots/one.tsx".to_string()][..], Action::Refresh));
+    let after = packages_text(&mut h).await;
+    assert!(after.contains("SLOT_ONE_CHANGED"), "{after}");
+    h.stop().await;
+}
+
+/// Spec 14.5: a manifest change of `client.slots` is a full build, and the slot has the new list. A manifest that names an
+/// entry file before it exists fails with `slot_entry_missing`; the file that comes then is a full build that resolves it.
+#[tokio::test]
+async fn a_slots_change_rebuilds_and_a_new_entry_file_resolves() {
+    let mut h = start_with_slots().await;
+    h.send_one(h.write("packages/shelf/manifest.ts", &slots_manifest("['slots/one', 'slots/two']")));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let text = packages_text(&mut h).await;
+    assert!(text.contains("SLOT_ONE") && text.contains("SLOT_TWO"), "{text}");
+
+    h.send_one(h.write("packages/shelf/manifest.ts", &slots_manifest("['slots/one', 'slots/three']")));
+    let codes: std::collections::BTreeSet<String> =
+        failed(h.event().await).iter().map(|error| error["code"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(codes, std::collections::BTreeSet::from(["slot_entry_missing".to_string()]));
+    h.send_one(h.write("packages/shelf/slots/three.tsx", &slot_entry("SLOT_THREE")));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let text = packages_text(&mut h).await;
+    assert!(text.contains("SLOT_ONE") && text.contains("SLOT_THREE") && !text.contains("SLOT_TWO"), "{text}");
+    h.stop().await;
+}
+
 /// The app's React in `dir/node_modules`: a package in a directory of its own has no `node_modules` above it, and React
 /// Compiler wants the one copy of React that the app has (a package makes `react` a peer dependency and installs it).
 fn give_react(dir: &Path) {

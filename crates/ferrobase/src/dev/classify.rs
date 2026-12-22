@@ -21,7 +21,8 @@ pub struct ClientDirs {
     pub routes: Option<String>,
     /// `client.help`, relative to the package directory.
     pub help: Option<String>,
-    /// Each settings `component` (a module path in the package, no extension).
+    /// Each settings `component` and each slot entry `module` (a module path in the package, no extension): a lazy import
+    /// that a file which comes or goes resolves again.
     pub components: Vec<String>,
 }
 
@@ -189,7 +190,8 @@ pub fn classify(layout: &Layout, change: &FileChange) -> Classes {
 }
 
 /// What a path of a client package adds to its classes (ruling 16): a route file that comes or goes, any change below the
-/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component that comes or goes.
+/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component or a slot entry that comes
+/// or goes.
 #[derive(Debug, Clone, Copy, Default)]
 struct ClientEffect {
     routes: bool,
