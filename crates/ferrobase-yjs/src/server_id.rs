@@ -56,21 +56,29 @@ pub struct UpdateScan {
 }
 
 impl UpdateScan {
-    /// The number of delete ranges of all clients. The apply weight of ruling 32 counts each at 16 bytes (fix round 3,
-    /// M3), so an update of many delete ranges and few structs does not weigh near 0.
+    /// The number of delete ranges of all clients. The apply weight of ruling 32 counts each at 48 bytes (fix rounds 3
+    /// and 4, M3 and M-a: the scan and the delete set of the decode), so an update of many delete ranges and few structs
+    /// does not weigh near 0.
     #[must_use]
     pub fn delete_ranges(&self) -> u64 {
         self.deletes.iter().map(|(_, ranges)| u64::try_from(ranges.len()).unwrap_or(u64::MAX)).fold(0, u64::saturating_add)
     }
 }
 
-/// An update with its own scan. Only [`ScannedUpdate::new`] makes one, from the bytes, so the scan that
-/// [`apply_with_roots`](crate::apply_with_roots) reads is always the scan of the bytes that it applies:
+/// An update with its own scan. Outside the crate only [`YDoc::scan`](crate::YDoc::scan) makes one, from the bytes and
+/// with the document's own read limits, so the scan that [`apply_with_roots`](crate::apply_with_roots) reads is always
+/// the scan of the bytes that it applies, under the limits of the document:
 ///
 /// ```compile_fail
 /// use ferrobase_yjs::{ScannedUpdate, UpdateScan};
 /// // The fields are private: a scan of another update cannot be put with these bytes.
 /// let mixed = ScannedUpdate { update: &[0, 0], scan: UpdateScan::default() };
+/// ```
+///
+/// ```compile_fail
+/// use ferrobase_yjs::{PRODUCTION_READ_LIMITS, ScannedUpdate};
+/// // `new` is private to the crate: no caller scans with limits other than the document's (fix round 4, M-b).
+/// let scanned = ScannedUpdate::new(&[0, 0], &PRODUCTION_READ_LIMITS);
 /// ```
 #[derive(Debug, Clone)]
 pub struct ScannedUpdate<'a> {
@@ -83,7 +91,7 @@ impl<'a> ScannedUpdate<'a> {
     ///
     /// # Errors
     /// As [`scan_update`].
-    pub fn new(update: &'a [u8], limits: &ReadLimits) -> Result<ScannedUpdate<'a>, DocError> {
+    pub(crate) fn new(update: &'a [u8], limits: &ReadLimits) -> Result<ScannedUpdate<'a>, DocError> {
         Ok(ScannedUpdate { update, scan: scan_update(update, limits)? })
     }
 

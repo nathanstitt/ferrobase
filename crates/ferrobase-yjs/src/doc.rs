@@ -33,6 +33,7 @@ use std::sync::{Mutex, PoisonError};
 use y_octo::{Doc, DocOptions, Origin, StateVector, Update};
 
 use crate::limits::{PRODUCTION_READ_LIMITS, ReadLimits};
+use crate::server_id::ScannedUpdate;
 
 /// The update of a restore of the room (ruling 31 (g)). Only `restore_update` makes one; its field is private, so no
 /// caller passes the bytes of a client or of server code to [`YDoc::apply_server_edit`].
@@ -145,6 +146,15 @@ impl YDoc {
     /// The read limits of the document.
     pub(crate) fn limits(&self) -> &ReadLimits {
         &self.limits
+    }
+
+    /// Scans `update` with the document's own read limits ([`scan_update`](crate::scan_update)), for
+    /// [`apply_with_roots`](crate::apply_with_roots) and the checks of the room (Task 7 fix round 4, M-b).
+    ///
+    /// # Errors
+    /// As [`scan_update`](crate::scan_update).
+    pub fn scan<'a>(&self, update: &'a [u8]) -> Result<ScannedUpdate<'a>, DocError> {
+        ScannedUpdate::new(update, &self.limits)
     }
 
     /// Sets the poison: each later call gives [`DocError::Poisoned`].
