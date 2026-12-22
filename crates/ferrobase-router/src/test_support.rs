@@ -1,7 +1,7 @@
 //! The test seams of the router (feature `test-support`; plan 9-2, rulings 33 and 54): [`FakeShard`], an in-process
 //! server on the three sockets of a shard, for the tests of the router's logic. Only test files make a `TestClock`.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     convert::Infallible,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -60,13 +60,84 @@ pub struct FakeState {
     pub events: BTreeMap<String, Vec<OrgEvent>>,
     /// When set, each answer of the config socket has a body of this many bytes of JSON text.
     pub answer_bytes: Option<usize>,
+    /// The HTTP socket: the request line (`GET /x HTTP/1.1`) of each request that came, in order.
+    pub http_requests: Vec<String>,
+    /// The answers of the next requests of the HTTP socket, in order, in place of the echo.
+    pub http_next: VecDeque<HttpScript>,
+    /// When set, each request of the HTTP socket waits for one permit of this gate after it was recorded.
+    pub http_gate: Option<Arc<Semaphore>>,
+    /// When set, `/download` sends its first chunk, and then waits for one permit of this gate.
+    pub download_gate: Option<Arc<Semaphore>>,
 }
 
-/// The counts of the opens and the closes that came, for a test that waits for one.
+/// A scripted answer of the HTTP socket of a [`FakeShard`].
+#[derive(Debug, Clone)]
+pub struct HttpScript {
+    /// The status.
+    pub status: u16,
+    /// The body.
+    pub body: String,
+    /// When true, the fake reads the whole request body before it answers.
+    pub read_body: bool,
+}
+
+/// The counts of what came, for a test that waits for one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Came {
     opens: usize,
     closes: usize,
+    /// Connections that the HTTP socket accepted.
+    http_accepts: usize,
+    /// Connections of the HTTP socket that ended.
+    http_closed: usize,
+    /// Requests of the HTTP socket.
+    http_requests: usize,
+    /// Uploads whose first body byte came.
+    uploads_started: usize,
+    /// Upgraded sockets whose client side ended.
+    sockets_ended: usize,
+}
+
+/// The size of each chunk of `/download`.
+const CHUNK: usize = 64 * 1024;
+
+/// The body of an answer of the HTTP socket: the chunks of a channel, with a known size or none.
+pub struct ChannelBody {
+    chunks: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    size: Option<u64>,
+}
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        self.chunks.poll_recv(context).map(|chunk| chunk.map(|chunk| chunk.map(hyper::body::Frame::data)))
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.size.map_or_else(hyper::body::SizeHint::default, hyper::body::SizeHint::with_exact)
+    }
+}
+
+/// A body of `chunks`, which a task sends; `size`: the length that the head gives.
+fn channel_body(size: Option<u64>) -> (tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>, ChannelBody) {
+    let (sender, chunks) = tokio::sync::mpsc::channel(4);
+    (sender, ChannelBody { chunks, size })
+}
+
+/// A body of `bytes` at once.
+fn full_body(bytes: impl Into<Bytes>) -> ChannelBody {
+    let bytes: Bytes = bytes.into();
+    let (sender, body) = channel_body(Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+    if !bytes.is_empty() {
+        // The channel has room for one chunk.
+        let _ = sender.try_send(Ok(bytes));
+    }
+    body
 }
 
 /// What the server of a [`FakeShard`] shares.
@@ -76,12 +147,17 @@ struct Shared {
 }
 
 /// An in-process server on the three socket paths of a shard. The config socket serves the routes of the shard from
-/// [`FakeState`]; the HTTP and listener sockets are bound and take no connection. The drop stops it.
+/// [`FakeState`]. The HTTP socket echoes each request (its line, its headers in order, its body and its trailers as
+/// JSON), with the answer headers `Ferrobase-Org: shard`, `Connection: x-hop`, `X-Hop: 1`, `Keep-Alive: timeout=5`
+/// and `X-App: kept`; it also serves `/upload` (it counts the body), `/download?bytes=<n>` (a body of `n` bytes in
+/// chunks), `/cut` (a `Content-Length` of 100 and 10 bytes, then the end of the connection) and an upgrade (it echoes
+/// the bytes of the socket, and ends the socket after bytes that hold `bye`). The listener socket is bound and takes no
+/// connection. The drop stops it.
 pub struct FakeShard {
     config: PathBuf,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
-    _http: UnixListener,
+    http_task: tokio::task::JoinHandle<()>,
     _listen: UnixListener,
 }
 
@@ -94,6 +170,7 @@ impl std::fmt::Debug for FakeShard {
 impl Drop for FakeShard {
     fn drop(&mut self) {
         self.task.abort();
+        self.http_task.abort();
     }
 }
 
@@ -140,7 +217,42 @@ impl FakeShard {
                 });
             }
         });
-        Ok(FakeShard { config: config.to_path_buf(), shared, task, _http: UnixListener::bind(http)?, _listen: UnixListener::bind(listen)? })
+        let http_task = serve_http(UnixListener::bind(http)?, Arc::clone(&shared));
+        Ok(FakeShard { config: config.to_path_buf(), shared, task, http_task, _listen: UnixListener::bind(listen)? })
+    }
+
+    /// Ends when the count that `pick` reads reaches at least `n`.
+    async fn came(&self, n: usize, pick: fn(&Came) -> usize) {
+        let mut came = self.shared.came.subscribe();
+        // The sender lives as long as `self`.
+        let _ = came.wait_for(|came| pick(came) >= n).await;
+    }
+
+    /// The counts of the HTTP socket now: the connections that it accepted and the connections that ended.
+    #[must_use]
+    pub fn http_connections(&self) -> (usize, usize) {
+        let came = *self.shared.came.borrow();
+        (came.http_accepts, came.http_closed)
+    }
+
+    /// Ends when at least `n` connections of the HTTP socket ended.
+    pub async fn http_closed_came(&self, n: usize) {
+        self.came(n, |came| came.http_closed).await;
+    }
+
+    /// Ends when at least `n` requests of the HTTP socket came (each is in `http_requests` then).
+    pub async fn http_requests_came(&self, n: usize) {
+        self.came(n, |came| came.http_requests).await;
+    }
+
+    /// Ends when the first body byte of at least `n` uploads came.
+    pub async fn uploads_started(&self, n: usize) {
+        self.came(n, |came| came.uploads_started).await;
+    }
+
+    /// Ends when the client side of at least `n` upgraded sockets ended.
+    pub async fn sockets_ended(&self, n: usize) {
+        self.came(n, |came| came.sockets_ended).await;
     }
 
     /// The path of the config socket.
@@ -323,5 +435,151 @@ async fn answer(request: Request<Incoming>, shared: Arc<Shared>, timer: Arc<dyn 
             }
         }
         _ => refused(404, "not_found", bytes),
+    }
+}
+
+/// Accepts on the HTTP socket until the task is aborted; each connection is served on its own task and counted.
+fn serve_http(listener: UnixListener, shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    ferrobase_spawn::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            shared.came.send_modify(|came| came.http_accepts += 1);
+            let served = Arc::clone(&shared);
+            let service = service_fn(move |request: Request<Incoming>| http_answer(request, Arc::clone(&served)));
+            let shared = Arc::clone(&shared);
+            ferrobase_spawn::spawn(async move {
+                let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
+                shared.came.send_modify(|came| came.http_closed += 1);
+            });
+        }
+    })
+}
+
+/// An answer of the HTTP socket with `status` and `body`.
+fn http_response(status: u16, body: ChannelBody) -> Response<ChannelBody> {
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response
+}
+
+/// The pairs of a header map, in order, as text.
+fn header_pairs(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
+    headers.iter().map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect()
+}
+
+/// The answer of one request of the HTTP socket.
+async fn http_answer(mut request: Request<Incoming>, shared: Arc<Shared>) -> Result<Response<ChannelBody>, std::io::Error> {
+    let line = format!("{} {} {:?}", request.method(), request.uri(), request.version());
+    let (script, gate, download_gate) = {
+        let mut state = lock(&shared);
+        state.http_requests.push(line.clone());
+        (state.http_next.pop_front(), state.http_gate.clone(), state.download_gate.clone())
+    };
+    shared.came.send_modify(|came| came.http_requests += 1);
+    pass(gate).await;
+    if let Some(script) = script {
+        if script.read_body {
+            let _ = request.into_body().collect().await;
+        }
+        return Ok(http_response(script.status, full_body(script.body)));
+    }
+    if request.headers().contains_key(hyper::header::UPGRADE) {
+        let upgrade = hyper::upgrade::on(&mut request);
+        ferrobase_spawn::spawn(echo_socket(upgrade, shared));
+        let mut response = http_response(101, full_body(Bytes::new()));
+        response.headers_mut().insert(hyper::header::UPGRADE, hyper::header::HeaderValue::from_static("websocket"));
+        response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("upgrade"));
+        return Ok(response);
+    }
+    let path = request.uri().path().to_string();
+    match path.as_str() {
+        "/upload" => Ok(http_response(200, full_body(upload(request.into_body(), &shared).await?.to_string()))),
+        "/download" => {
+            let bytes = request.uri().query().and_then(|query| query.strip_prefix("bytes=")).and_then(|n| n.parse::<usize>().ok());
+            Ok(http_response(200, download(bytes.unwrap_or(0), download_gate)))
+        }
+        "/cut" => {
+            let (sender, body) = channel_body(Some(100));
+            ferrobase_spawn::spawn(async move {
+                let _ = sender.send(Ok(Bytes::from_static(b"0123456789"))).await;
+                let _ = sender.send(Err(std::io::Error::other("the fake shard cuts the answer"))).await;
+            });
+            Ok(http_response(200, body))
+        }
+        _ => {
+            let headers = header_pairs(request.headers());
+            let collected = request.into_body().collect().await.map_err(std::io::Error::other)?;
+            let trailers = collected.trailers().map(header_pairs).unwrap_or_default();
+            let body = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
+            let echo = serde_json::json!({ "line": line, "headers": headers, "body": body, "trailers": trailers });
+            let mut response = http_response(200, full_body(serde_json::to_vec(&echo).unwrap_or_default()));
+            for (name, value) in
+                [("ferrobase-org", "shard"), ("connection", "x-hop"), ("x-hop", "1"), ("keep-alive", "timeout=5"), ("x-app", "kept")]
+            {
+                response.headers_mut().append(name, hyper::header::HeaderValue::from_static(value));
+            }
+            Ok(response)
+        }
+    }
+}
+
+/// Reads an upload to its end, and gives its length; the first body byte is counted in `uploads_started`.
+async fn upload(mut body: Incoming, shared: &Shared) -> Result<usize, std::io::Error> {
+    let mut length = 0;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(std::io::Error::other)?;
+        if let Some(data) = frame.data_ref() {
+            if length == 0 && !data.is_empty() {
+                shared.came.send_modify(|came| came.uploads_started += 1);
+            }
+            length += data.len();
+        }
+    }
+    Ok(length)
+}
+
+/// A body of `bytes` bytes in chunks of [`CHUNK`]; after the first chunk it waits for one permit of `gate`.
+fn download(bytes: usize, gate: Option<Arc<Semaphore>>) -> ChannelBody {
+    let (sender, body) = channel_body(Some(u64::try_from(bytes).unwrap_or(u64::MAX)));
+    ferrobase_spawn::spawn(async move {
+        let mut left = bytes;
+        let mut first = true;
+        while left > 0 {
+            let size = left.min(CHUNK);
+            if sender.send(Ok(Bytes::from(vec![b'd'; size]))).await.is_err() {
+                return;
+            }
+            left -= size;
+            if std::mem::take(&mut first) {
+                pass(gate.clone()).await;
+            }
+        }
+    });
+    body
+}
+
+/// Echoes the bytes of an upgraded socket; bytes that hold `bye` end it from this side. The end of the client side is
+/// counted in `sockets_ended`.
+async fn echo_socket(upgrade: hyper::upgrade::OnUpgrade, shared: Arc<Shared>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let Ok(upgraded) = upgrade.await else { return };
+    let mut io = TokioIo::new(upgraded);
+    let mut buffer = vec![0_u8; 4096];
+    loop {
+        match io.read(&mut buffer).await {
+            Ok(0) | Err(_) => {
+                shared.came.send_modify(|came| came.sockets_ended += 1);
+                return;
+            }
+            Ok(count) => {
+                let bytes = &buffer[..count];
+                if io.write_all(bytes).await.is_err() {
+                    return;
+                }
+                if bytes.windows(3).any(|window| window == b"bye") {
+                    let _ = io.shutdown().await;
+                    return;
+                }
+            }
+        }
     }
 }

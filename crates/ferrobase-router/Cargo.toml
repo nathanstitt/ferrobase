@@ -18,7 +18,12 @@ path = "src/main.rs"
 test-support = []
 
 [dependencies]
+# `front`: the service of each connection of the front (an axum fallback, as the shard's HTTP socket serves).
+axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
+# `front`: the HTTP/1.1 loop of a public connection, with the head, progress and linger limits (checklist 26).
+ferrobase-tls = { path = "../ferrobase-tls" }
 # `admin.rs`: the HTTP/1.1 of the admin socket, server and client (ruling 32). The features are in the lock already.
 hyper = { workspace = true, features = ["server", "client", "http1"] }
 hyper-util.workspace = true

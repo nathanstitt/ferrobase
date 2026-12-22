@@ -39,6 +39,12 @@ pub const DEFAULT_IDLE_STOP_MINUTES: u64 = 10;
 /// The default of `shards.maxOpens`: the most opens that run at one time (ruling 11).
 pub const DEFAULT_MAX_OPENS: usize = 4;
 
+/// The default of `router.http.maxConnections`: the most open connections of the front in all (checklist 26).
+pub const DEFAULT_HTTP_MAX_CONNECTIONS: usize = 10_000;
+
+/// The default of `router.http.maxConnectionsPerAddress`: the most open connections of one client address.
+pub const DEFAULT_HTTP_MAX_PER_ADDRESS: usize = 256;
+
 /// The default of `shards.poolPerShard`: the most idle connections to the HTTP socket of one shard (ruling 14).
 pub const DEFAULT_POOL_PER_SHARD: usize = 32;
 
@@ -231,6 +237,11 @@ pub struct RouterSettings {
     pub http_bind: SocketAddr,
     /// `router.http.trustedProxy`: the ranges of the TLS proxies in front of the router. Empty: only loopback.
     pub trusted_proxy: Vec<IpNet>,
+    /// `router.http.maxConnections`: the most open connections of the front in all (checklist 26).
+    pub http_max_connections: usize,
+    /// `router.http.maxConnectionsPerAddress`: the most open connections of one client address (checklist 26). For a
+    /// trusted proxy, the requests and sockets of each client address that it gives count, not its connections.
+    pub http_max_per_address: usize,
     /// `router.apexRedirect`: the URL that the base domain itself redirects to.
     pub apex_redirect: Option<String>,
     /// `plans.<name>`: the plans.
@@ -416,6 +427,14 @@ impl RouterSettings {
             public_port: router.public_port,
             http_bind: router.http.bind,
             trusted_proxy,
+            http_max_connections: positive(
+                "router.http.maxConnections",
+                router.http.max_connections.unwrap_or(DEFAULT_HTTP_MAX_CONNECTIONS),
+            )?,
+            http_max_per_address: positive(
+                "router.http.maxConnectionsPerAddress",
+                router.http.max_connections_per_address.unwrap_or(DEFAULT_HTTP_MAX_PER_ADDRESS),
+            )?,
             apex_redirect: router.apex_redirect,
             plans,
             shards,
@@ -524,6 +543,8 @@ struct FileHttp {
     bind: SocketAddr,
     #[serde(default)]
     trusted_proxy: Vec<String>,
+    max_connections: Option<usize>,
+    max_connections_per_address: Option<usize>,
 }
 
 /// A table `[plans.<name>]`.

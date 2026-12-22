@@ -2231,6 +2231,8 @@ dependencies = [
 name = "ferrobase-router"
 version = "0.0.1"
 dependencies = [
+ "axum",
+ "bytes",
  "clap",
  "ferrobase-data",
  "ferrobase-router",
@@ -2238,6 +2240,7 @@ dependencies = [
  "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
+ "ferrobase-tls",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper",

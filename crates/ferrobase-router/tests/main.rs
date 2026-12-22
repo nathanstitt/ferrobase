@@ -5,6 +5,7 @@ mod admin;
 mod builds;
 // The helpers that the test files share.
 mod common;
+mod front;
 mod helper;
 mod open;
 mod org_files;

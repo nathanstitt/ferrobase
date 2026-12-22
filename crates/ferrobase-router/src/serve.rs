@@ -1,7 +1,7 @@
 //! `ferrobase-router serve --root <dir>` (plan 9-2): the start of the router. This part reads and checks the settings
 //! and the root, takes the lock of the root, reaps leftover shards, opens the store, and serves the admin socket until
 //! SIGTERM or SIGINT; then it stops each shard. The hooks of the admin ops are the [`Lifecycle`] of the orgs (ruling
-//! 51). The later tasks add the front.
+//! 51). The HTTP front ([`Front`]) serves `router.http.bind`.
 use std::{io::Write as _, path::Path, sync::Arc};
 
 use ferrobase_sync::time::{SystemTimer, Timer};
@@ -11,6 +11,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::{
     admin::{self, ADMIN_SOCKET, Admin},
     builds::{BuildError, Builds},
+    front::Front,
     lifecycle::Lifecycle,
     lock::{LockError, RootLock},
     place::{Placement, binary_key},
@@ -60,8 +61,9 @@ pub enum ServeError {
 
 /// Runs the router of `root` until SIGTERM or SIGINT. The order of the start (checklist 7): the lock of the root, then
 /// the reap of leftover shards (in `Helper` mode the helper runs it before it answers `Hello`), then the bind of the
-/// admin socket and the first accept. After the bind it writes one line to stdout:
-/// `{"event":"ready","adminSocket":"<path>","reaped":[<pid>…]}`. At the stop it stops each shard, removes the socket
+/// admin socket and of the front, and the first accept. After the binds it writes one line to stdout:
+/// `{"event":"ready","adminSocket":"<path>","httpAddress":"<address of the front>","reaped":[<pid>…]}`. At the stop it
+/// stops the front and each shard, removes the socket
 /// file, and unlocks the root.
 ///
 /// # Errors
@@ -99,6 +101,7 @@ pub async fn run(root: &Path) -> Result<(), ServeError> {
         shards.clone(),
         Arc::clone(&timer),
     );
+    let front = Front::new(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer));
     // The close of suspend and delete and the rebuild of `org plan --now` run under the org lock (ruling 51).
     let admin = Admin::start(store, &settings, Arc::new(lifecycle), Arc::clone(&timer)).await?;
     for slug in admin.resume_purges() {
@@ -107,17 +110,26 @@ pub async fn run(root: &Path) -> Result<(), ServeError> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = admin::bind(&root)?;
+    let http = tokio::net::TcpListener::bind(settings.http_bind).await?;
+    let http_address = http.local_addr()?;
     let socket = root.path().join(ADMIN_SOCKET);
-    let ready = json!({ "event": "ready", "adminSocket": socket.to_string_lossy(), "reaped": reaped });
+    let ready = json!({
+        "event": "ready",
+        "adminSocket": socket.to_string_lossy(),
+        "httpAddress": http_address.to_string(),
+        "reaped": reaped,
+    });
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{ready}")?;
     stdout.flush()?;
     drop(stdout);
     tokio::select! {
         () = admin::serve(listener, Arc::new(admin)) => {}
+        () = front.serve(http) => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
+    front.stop();
     shards.stop_all(STOP_GRACE).await;
     std::fs::remove_file(&socket)?;
     drop(lock);

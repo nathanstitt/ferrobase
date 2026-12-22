@@ -13,6 +13,7 @@ pub mod child;
 mod engine;
 pub mod fds;
 pub mod forms;
+pub mod front;
 pub mod fsat;
 pub mod helper;
 pub mod keys;
