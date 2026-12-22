@@ -1134,8 +1134,7 @@ async fn a_file_that_no_module_uses_gives_no_native_build_and_a_new_file_for_a_f
 async fn a_new_module_with_a_syntax_error_then_its_fix_builds_on_native() {
     let mut h = ios().await;
     let home = h.read("app/index.tsx");
-    let importing =
-        format!("import {{ broken }} from '../lib/broken'\n{home}\n(globalThis as Record<string, unknown>).broken = broken\n");
+    let importing = format!("import {{ broken }} from '../lib/broken'\n{home}\n(globalThis as Record<string, unknown>).broken = broken\n");
     let broken = h.write("lib/broken.ts", "export const broken = (\n");
     let importer = h.write("app/index.tsx", &importing);
     h.send(vec![vec![broken, importer]]);
