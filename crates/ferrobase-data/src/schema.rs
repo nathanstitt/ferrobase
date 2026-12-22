@@ -631,6 +631,9 @@ pub struct Schema {
     /// The peers of each package whose schema was read; `validate` lets a collection name only a collection of its
     /// own package, of core, or of a required peer. A package with no entry has no peers.
     peers: BTreeMap<PackageName, Peers>,
+    /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
+    /// that are not built-in.
+    app_user_fields: BTreeSet<String>,
 }
 
 /// Why a schema was refused.
@@ -1372,7 +1375,19 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]) })
+        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]), app_user_fields: BTreeSet::new() })
+    }
+
+    /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
+    #[must_use]
+    pub fn app_user_fields(&self) -> &BTreeSet<String> {
+        &self.app_user_fields
+    }
+
+    /// Records the extra fields of `users` (see [`crate::merge_user_fields`]); the loader of the app calls it after the
+    /// merge of `users.ts`.
+    pub fn set_app_user_fields(&mut self, fields: BTreeSet<String>) {
+        self.app_user_fields = fields;
     }
 
     /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this

@@ -45,9 +45,15 @@ pub(crate) async fn compiled_schemas_with_files(
     read: &mut BTreeSet<PathBuf>,
     manager_roles: &[String],
 ) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
-    let invalid = "the core schema compiled into ferrobase is not valid";
-    let core = crate::core_package::compiled_schema(manager_roles).context(invalid)?;
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).context(invalid)?;
+    let extension = users_extension(app, read).await?;
+    let invalid = match extension {
+        Some(_) => format!("{} is not valid with the core schema", ferrobase_build::USERS_FILE),
+        None => "the core schema compiled into ferrobase is not valid".to_string(),
+    };
+    let (core, user_fields) =
+        crate::core_package::compiled_schema_with_users(manager_roles, extension.as_deref()).with_context(|| invalid.clone())?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).with_context(|| invalid.clone())?;
+    schema.set_app_user_fields(user_fields);
     let mut texts = vec![(PackageName::builtin(), core)];
     for package in packages {
         let (compiled, file) = match (package.local_dir(), package.rust()) {
@@ -110,6 +116,29 @@ async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet
         duration_us = tracing::field::Empty,
         size = tracing::field::Empty
     );
+    evaluate_bundle(bundle, span, file).await
+}
+
+/// The compiled extension of `users` that `<app>/users.ts` gives, or `None` when the app has no such file. `read` gets
+/// the files that the bundle read, also when it fails.
+async fn users_extension(app: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Option<String>> {
+    let file = ferrobase_build::USERS_FILE;
+    if !app.join(file).is_file() {
+        return Ok(None);
+    }
+    let (bundle, files) = ferrobase_build::build_users_bundle_with_files(app).await;
+    read.extend(files);
+    let span = tracing::info_span!(
+        "schema_evaluation",
+        package = ferrobase_data::APP_PACKAGE,
+        duration_us = tracing::field::Empty,
+        size = tracing::field::Empty
+    );
+    evaluate_bundle(bundle?, span, file).await.map(Some)
+}
+
+/// Evaluates a schema bundle in the pure context; `file` names it in the error.
+async fn evaluate_bundle(bundle: String, span: tracing::Span, file: &str) -> anyhow::Result<String> {
     // QuickJS blocks for up to the load limit; keep it off the async worker threads. The span lives on that thread,
     // so it closes when the evaluation ends: a build that a limit stopped drops its wait, not the evaluation.
     let result = ferrobase_log::spawn_blocking(move || {

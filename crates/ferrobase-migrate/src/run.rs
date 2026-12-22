@@ -953,11 +953,13 @@ fn stored_down(package: &PackageName, file: &MigrationFile) -> Result<Option<Str
     down_section(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
 }
 
-/// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
-/// caller's, because only the caller knows the dependencies of the packages.
+/// Core first, then the app (its files add the extra fields of `users`, which a package file may read), then the packages
+/// in the order that the caller gives: a stable partition, no sort. The order is the caller's, because only the caller
+/// knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_builtin());
-    core.into_iter().chain(others).collect()
+    let (core, rest): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_builtin());
+    let (app, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|migrations| migrations.package.is_app());
+    core.into_iter().chain(app).chain(others).collect()
 }
 
 fn now_ms() -> i64 {
@@ -1167,6 +1169,10 @@ fn first_violation(
             continue;
         }
         let table = subject(&row.table);
+        // An app file changes the table `users` itself: it adds and drops the extra fields of `users.ts`.
+        if package.is_app() && table == "users" && name == "users" {
+            continue;
+        }
         if core.contains(&table) {
             return Some(RunError::CoreTableChanged { package: package.clone(), file: file.to_string(), table });
         }
@@ -1506,9 +1512,10 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
     };
     if !work.is_empty() {
         let core_tables = if work.iter().any(|item| !item.package.is_builtin()) { core_tables(packages)? } else { BTreeSet::new() };
-        // Every package that the caller gives, also one with nothing pending: its tables are in the database.
+        // Every package that the caller gives, also one with nothing pending: its tables are in the database. The app owns
+        // no table, so it is never an owner (`app_passwords` would be its table by name).
         let run: BTreeSet<PackageName> =
-            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_builtin()).collect();
+            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_builtin() && !name.is_app()).collect();
         run_files(conn, &work, &core_tables, &run, steps)?;
     }
     for item in &work {
@@ -1627,9 +1634,14 @@ fn down_inner(
         None => &mut skipped,
     };
     if !work.is_empty() {
-        // The packages that can own a table are those with an applied migration, and the package itself.
-        let run: BTreeSet<PackageName> =
-            ledger.keys().filter_map(|name| PackageName::parse(name).ok()).chain(std::iter::once(package.package.clone())).collect();
+        // The packages that can own a table are those with an applied migration, and the package itself. The app owns no
+        // table (`PackageName::parse` refuses `app`, a reserved name).
+        let run: BTreeSet<PackageName> = ledger
+            .keys()
+            .filter_map(|name| PackageName::parse(name).ok())
+            .chain(std::iter::once(package.package.clone()))
+            .filter(|name| !name.is_app())
+            .collect();
         let core_tables = match core {
             Some(core) => core_tables(std::slice::from_ref(core))?,
             None => BTreeSet::new(),
@@ -1840,7 +1852,7 @@ fn plan_operation(work: &OperationWork<'_>, current: &[LedgerEntry]) -> Result<P
         .filter_map(|row| PackageName::parse(&row.package).ok())
         .chain(work.ups.iter().map(|migrations| migrations.package.clone()))
         .chain(work.downs.iter().map(|down| down.package.clone()))
-        .filter(|package| !package.is_builtin())
+        .filter(|package| !package.is_builtin() && !package.is_app())
         .collect();
     Ok(Planned { downs, ups, run })
 }

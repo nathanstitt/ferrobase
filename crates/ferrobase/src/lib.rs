@@ -4,6 +4,7 @@
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 pub mod app;
+mod app_users;
 pub mod auth_command;
 mod backend;
 pub mod backup_command;

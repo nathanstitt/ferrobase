@@ -6,6 +6,8 @@
 //! and asserts that it equals the checked-in file. The core migrations are checked in and checked
 //! against the generator step by step: each file after the first is what the generator writes from the
 //! shape that the files before it make. A released file is history and is never written again.
+use std::collections::BTreeSet;
+
 use ferrobase_data::{PackageName, Schema, SchemaError};
 use ferrobase_migrate::{MigrationFile, PackageMigrations};
 use serde_json::Value;
@@ -37,6 +39,21 @@ pub const MANAGER_ROLES_MARKER: &str = "$managerRoles";
 /// As [`fill_manager_roles`]; a test keeps the embedded schema right.
 pub fn compiled_schema(manager_roles: &[String]) -> Result<String, SchemaError> {
     fill_manager_roles(COMPILED_SCHEMA, manager_roles)
+}
+
+/// As [`compiled_schema`], with the extra fields of `users` of `extension` (the compiled schema that the app's
+/// `users.ts` gives) appended to `users` before the roles are filled in, and the names of those fields. With no
+/// extension, the text of [`compiled_schema`] and no field.
+///
+/// # Errors
+///
+/// As [`compiled_schema`]; an extension that [`ferrobase_data::merge_user_fields`] refuses.
+pub fn compiled_schema_with_users(manager_roles: &[String], extension: Option<&str>) -> Result<(String, BTreeSet<String>), SchemaError> {
+    let Some(extension) = extension else {
+        return Ok((compiled_schema(manager_roles)?, BTreeSet::new()));
+    };
+    let merged = ferrobase_data::merge_user_fields(COMPILED_SCHEMA, extension)?;
+    Ok((fill_manager_roles(&merged.compiled, manager_roles)?, merged.fields))
 }
 
 /// `text` (a compiled core schema) with each list `{"_user": {"role": {"_in": ["$managerRoles"]}}}` replaced by
@@ -117,6 +134,19 @@ fn marker_at(json: &Value, path: &mut Vec<String>) -> Option<Vec<String>> {
 /// one right.
 pub fn schema(manager_roles: &[String]) -> Result<Schema, SchemaError> {
     Schema::from_compiled(&PackageName::builtin(), &compiled_schema(manager_roles)?)
+}
+
+/// As [`schema`], with the extra fields of `users` of `extension` (see [`compiled_schema_with_users`]); the schema knows
+/// them as its [`Schema::app_user_fields`].
+///
+/// # Errors
+///
+/// As [`compiled_schema_with_users`], and a merged schema that is not valid.
+pub fn schema_with_users(manager_roles: &[String], extension: Option<&str>) -> Result<Schema, SchemaError> {
+    let (compiled, fields) = compiled_schema_with_users(manager_roles, extension)?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &compiled)?;
+    schema.set_app_user_fields(fields);
+    Ok(schema)
 }
 
 /// The core migrations, for the runner.

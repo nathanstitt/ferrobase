@@ -26,11 +26,11 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{BUILTIN_PACKAGE, PackageName, Schema, connection, table_owner};
+use ferrobase_data::{APP_PACKAGE, BUILTIN_PACKAGE, PackageName, Schema, connection, table_owner};
 use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, SkipDataSteps, compare, down_in,
-    generate_part, read_shape, render, up_with, wanted_shape,
+    generate_app_users, generate_part, read_shape, render, up_with, wanted_shape,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -167,11 +167,19 @@ fn migrations_of(package: &Package) -> anyhow::Result<PackageMigrations> {
     crate::backend::package_migrations(package)
 }
 
-/// The migrations of every package of the app, in dependency order. `generate` and `check` run all of them, as `serve`
-/// does, so that a relation to a table of a peer finds the table, and a file that changes a table of another package of
-/// the app is refused here as it is at the start.
-fn all_migrations(packages: &[Package]) -> anyhow::Result<Vec<PackageMigrations>> {
-    packages.iter().map(migrations_of).collect()
+/// The migrations of the app itself (`<app>/migrations`), then of every package of the app, in dependency order.
+/// `generate` and `check` run all of them, as `serve` does, so that a relation to a table of a peer finds the table, and
+/// a file that changes a table of another package of the app is refused here as it is at the start.
+fn all_migrations(app: &Path, packages: &[Package]) -> anyhow::Result<Vec<PackageMigrations>> {
+    std::iter::once(crate::app_users::app_migrations(app)).chain(packages.iter().map(migrations_of)).collect()
+}
+
+/// The table `users` of a shape alone: the part of the app's migrations.
+fn users_part(shape: &Shape) -> Shape {
+    Shape {
+        tables: shape.tables.iter().filter(|(name, _)| *name == "users").map(|(n, t)| (n.clone(), t.clone())).collect(),
+        objects: Vec::new(),
+    }
 }
 
 /// The database that core's migrations and the migration files of every package of the app make, in memory.
@@ -197,7 +205,7 @@ impl Current {
         Ok(current)
     }
 
-    /// Runs the files of the packages that are not applied yet: core, then the packages in the order given.
+    /// Runs the files of the packages that are not applied yet: core, then the app, then the packages in the order given.
     fn apply(&mut self, packages: &[PackageMigrations]) -> anyhow::Result<()> {
         let mut all = vec![core_package::migrations()];
         all.extend_from_slice(packages);
@@ -221,6 +229,17 @@ impl Current {
             .filter(|object| !self.core.objects.contains(object) && !is_core(&object.table) && !is_peer(&object.table))
             .collect();
         Ok(Shape { tables, objects })
+    }
+
+    /// The part of `owner` of the current shape and of the shape that `schema` wants: for the app the table `users`,
+    /// else the package's part.
+    fn parts(&self, schema: &Schema, owner: &PackageName) -> anyhow::Result<(Shape, Shape)> {
+        if owner.is_app() {
+            let now = read_shape(&self.conn).context("cannot read the tables that the migrations make")?;
+            let wanted = wanted_shape(schema).context("cannot make the tables that the schema wants")?;
+            return Ok((users_part(&now), users_part(&wanted)));
+        }
+        Ok((self.part(schema, owner)?, wanted_part(schema, owner)?))
     }
 }
 
@@ -273,15 +292,28 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     let decisions = args.flags.decisions()?;
     let rust = crate::rust_packages::compiled_in()?;
     refuse_core(&args.package)?;
-    refuse_rust(&args.package, &rust)?;
+    // `--package app` is the app's own migrations: the extra fields of `users` that `users.ts` declares.
+    let app_owned = args.package == APP_PACKAGE;
+    if !app_owned {
+        refuse_rust(&args.package, &rust)?;
+    }
     let packages = base_set(&args.app, &mut BTreeSet::new(), &rust).await?;
-    let package = find_package(&packages, &args.app, &args.package)?;
+    let (owner, migrations, dir, relative_dir) = if app_owned {
+        (PackageName::app(), crate::app_users::app_migrations(&args.app)?, Some(args.app.as_path()), "migrations".to_string())
+    } else {
+        let package = find_package(&packages, &args.app, &args.package)?;
+        (package.name.clone(), migrations_of(package)?, package.local_dir(), format!("packages/{}/migrations", package.name))
+    };
     let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
-    let all = all_migrations(&packages)?;
-    let migrations = migrations_of(package)?;
+    let all = all_migrations(&args.app, &packages)?;
     let mut current = Current::build(owners(&packages), &all)?;
-    let part = current.part(&schema, &package.name)?;
-    let migration = match generate_part(&part, &schema, &package.name, &decisions) {
+    let generated = if app_owned {
+        let now = read_shape(&current.conn).context("cannot read the tables that the migrations make")?;
+        generate_app_users(&now, &schema, &decisions)
+    } else {
+        generate_part(&current.part(&schema, &owner)?, &schema, &owner, &decisions)
+    };
+    let migration = match generated {
         Ok(None) => {
             let stdout = if args.json { document(&json!({"status": "no_changes"})) } else { "no changes\n".to_string() };
             return Ok(Outcome::success(stdout));
@@ -293,18 +325,18 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     let text = render(&migration);
     let number = migrations.files.len() + 1;
     if number > 9999 {
-        bail!("package {}: a package has at most 9999 migrations", package.name);
+        bail!("package {owner}: a package has at most 9999 migrations");
     }
     let file_name = format!("{number:04}_{}.sql", args.name);
-    let path = format!("packages/{}/migrations/{file_name}", package.name);
+    let path = format!("{relative_dir}/{file_name}");
 
     // The new file must give the tables that the schema wants, through the real runner, before it is
     // written: a defect of the generator must never leave a file that makes `serve` refuse to start.
     let mut with_new = migrations.clone();
     with_new.files.push(MigrationFile::new(file_name.clone(), text.as_bytes()));
     let with_new_all: Vec<PackageMigrations> =
-        all.iter().map(|item| if item.package == package.name { with_new.clone() } else { item.clone() }).collect();
-    verify(&mut current, &with_new_all, &schema, &package.name).with_context(|| {
+        all.iter().map(|item| if item.package == owner { with_new.clone() } else { item.clone() }).collect();
+    verify(&mut current, &with_new_all, &schema, &owner).with_context(|| {
         format!(
             "internal error: the migration that ferrobase generated for {path} does not make the tables that the schema wants, so it was not written. This is a bug of ferrobase: please report it with the change of the schema"
         )
@@ -319,7 +351,7 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
             text
         }
     } else {
-        let dir = package.local_dir().with_context(|| format!("the package {} has no directory", package.name))?;
+        let dir = dir.with_context(|| format!("the package {owner} has no directory"))?;
         write_new(&dir.join("migrations"), &file_name, &text)?;
         if args.json { document(&written_json(&migration, &path, "written")) } else { format!("{path}\n") }
     };
@@ -356,7 +388,8 @@ fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
 /// tables that the schema wants.
 fn verify(current: &mut Current, packages: &[PackageMigrations], schema: &Schema, package: &PackageName) -> anyhow::Result<()> {
     current.apply(packages)?;
-    let differences = compare(&current.part(schema, package)?, &wanted_part(schema, package)?);
+    let (now, wanted) = current.parts(schema, package)?;
+    let differences = compare(&now, &wanted);
     if !differences.is_empty() {
         let lines: Vec<String> = differences.iter().map(ToString::to_string).collect();
         bail!("after the migration: {}", lines.join("; "));
@@ -462,7 +495,7 @@ pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Res
     };
     let schema = crate::schema::compiled_schemas(app, &packages, &[]).await?.0;
     let mut differing = Vec::new();
-    let current = Current::build(owners(&packages), &all_migrations(&packages)?)?;
+    let current = Current::build(owners(&packages), &all_migrations(app, &packages)?)?;
     for package in listed.iter().copied() {
         let differences = compare(&current.part(&schema, &package.name)?, &wanted_part(&schema, &package.name)?);
         if !differences.is_empty() {
@@ -521,7 +554,7 @@ fn rfc3339(conn: &Connection, ms: i64) -> anyhow::Result<String> {
 /// with a bad name.
 pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outcome> {
     let file = database_file(data)?;
-    let mut all = vec![core_package::migrations()];
+    let mut all = vec![core_package::migrations(), crate::app_users::app_migrations(app)?];
     // A set that fails its check still has migrations to list: the errors are shown, and the packages are in name order.
     let rust = crate::rust_packages::compiled_in()?;
     let (order, errors) = match base_set(app, &mut BTreeSet::new(), &rust).await {
@@ -547,6 +580,14 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
     let conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {} to read", file.display()))?;
     let statuses = ferrobase_migrate::status(&conn, &all)?;
+    // The app is listed only when it has a file or a ledger row: an app with no `users.ts` has the output of before.
+    let app_listed = statuses.iter().any(|status| status.package.is_app() && !(status.applied.is_empty() && status.pending.is_empty()));
+    let order = order.map(|mut order| {
+        if app_listed {
+            order.insert(1, APP_PACKAGE.to_string());
+        }
+        order
+    });
     let mut packages_json = Vec::new();
     let mut text = match &order {
         Some(order) => format!("order: {}\n", order.join(", ")),
@@ -556,6 +597,9 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
         let _ = writeln!(text, "error: {error}");
     }
     for (status, migrations) in statuses.iter().zip(&all) {
+        if status.package.is_app() && !app_listed {
+            continue;
+        }
         let _ = writeln!(text, "{}", status.package);
         let mut applied = Vec::new();
         for item in &status.applied {
