@@ -389,7 +389,8 @@ impl NativePlugin {
             return;
         }
         let resolver = ctx.resolver().clone_default_resolver();
-        let (mut paths, roots) = failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options());
+        let (mut paths, roots) =
+            failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options(), None);
         // Only a base that the project-root check of `failed_import_reads` kept (it is the first of its paths).
         if asset_file_name(specifier).is_some()
             && let Some(base) = relative_base(Path::new(importer), specifier)

@@ -1096,3 +1096,117 @@ async fn a_failed_hash_import_records_the_package_root() {
     assert!(missing_paths(&missing).contains(&app.root.join("package.json")), "{:#?}", missing.paths);
     dev.close().await.unwrap();
 }
+
+/// The importers of each recorded path and root of `missing`, as a set.
+fn missing_importers(missing: &MissingSet) -> BTreeSet<String> {
+    missing.paths.values().chain(missing.roots.values()).flatten().cloned().collect()
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a read of the importer again (the `transform` hook) drops the pairs of its
+/// imports that are gone: a failed import of another name replaces the first.
+#[tokio::test]
+async fn a_read_of_the_importer_again_drops_its_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    let notes = notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    errors(&dev.change(&[update(notes.clone())]).await);
+    let lib = app.root.join("lib");
+    assert!(missing_paths(&dev.missing()).contains(&lib.join("fresh-value.ts")), "{:#?}", dev.missing());
+    app.write("app/notes/index.tsx", format!("import {{ otherValue }} from '../../lib/other-value'\n{original}\nexport const usesOther = () => otherValue\n"));
+    errors(&dev.change(&[update(notes)]).await);
+    let paths = missing_paths(&dev.missing());
+    assert!(paths.contains(&lib.join("other-value.ts")) && !paths.contains(&lib.join("fresh-value.ts")), "{paths:#?}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a `Delete` of an importer drops its pairs, and a `Delete` of a directory
+/// drops the pairs of each importer below it.
+#[tokio::test]
+async fn a_deleted_importer_or_its_directory_drops_its_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    let lib = app.root.join("lib");
+    for (importer, deleted) in [("lib/broken.ts", "lib/broken.ts"), ("lib/sub/broken.ts", "lib/sub")] {
+        let broken = app.write(importer, "import { freshValue } from './fresh-value'\nexport const broken = () => freshValue\n");
+        app.write("app/notes/index.tsx", &original);
+        let notes = notes_importing(&app, "broken", &format!("../../{}", importer.trim_end_matches(".ts")));
+        errors(&dev.change(&[update(notes)]).await);
+        let fresh = broken.parent().unwrap().join("fresh-value.ts");
+        assert_eq!(dev.missing().paths.get(&fresh), Some(&BTreeSet::from([broken.display().to_string()])), "{importer}");
+        let deleted = app.root.join(deleted);
+        if deleted.is_dir() {
+            std::fs::remove_dir_all(&deleted).unwrap();
+        } else {
+            std::fs::remove_file(&deleted).unwrap();
+        }
+        dev.change(&[change(deleted.clone(), ChangeKind::Delete)]).await;
+        let missing = dev.missing();
+        assert!(!missing_importers(&missing).contains(&broken.display().to_string()), "{importer}: {missing:#?}");
+        assert!(!missing_paths(&missing).contains(&fresh), "{importer}: {missing:#?}");
+    }
+    assert!(!lib.join("sub").exists());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a full build clears the record; it records again only what it resolves.
+#[tokio::test]
+async fn a_full_build_clears_the_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    errors(&dev.change(&[update(app.root.join("app/notes/index.tsx"))]).await);
+    assert!(!dev.missing().is_empty());
+    // The fix reaches the engine by the full build only.
+    app.write("app/notes/index.tsx", &original);
+    dev.full_build().await.unwrap();
+    assert_eq!(dev.missing(), MissingSet::default());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): the pairs of an importer that leaves the graph (its importer drops the import)
+/// go with the task that drops it, not at the next full build: they do not count against the cap.
+#[tokio::test]
+async fn an_importer_that_leaves_the_graph_leaves_the_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    let broken = app.write("lib/broken.ts", "import { freshValue } from './fresh-value'\nexport const broken = () => freshValue\n");
+    let notes = notes_importing(&app, "broken", "../../lib/broken");
+    errors(&dev.change(&[update(notes.clone())]).await);
+    let fresh = app.root.join("lib/fresh-value.ts");
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&BTreeSet::from([broken.display().to_string()])));
+    app.write("app/notes/index.tsx", &original);
+    output(&dev.change(&[update(notes)]).await);
+    assert_eq!(dev.missing(), MissingSet::default(), "the pairs of an importer that left the graph stayed");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a failed import of a lazy route that the page asked for stays in the record
+/// after a good task of another module, so that the new file can still repair it.
+#[tokio::test]
+async fn a_failed_lazy_compile_keeps_its_record_after_another_good_task() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    assert!(dev.lazy(&app.id_of("app/notes/index.tsx"), "c1").await.is_err(), "the lazy compile of the broken route built");
+    let fresh = app.root.join("lib/fresh-value.ts");
+    let importers = BTreeSet::from([notes.display().to_string()]);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
+    let index = app.write("app/index.tsx", home_page(&app, "MARKER_HOME_AFTER_LAZY"));
+    output(&dev.change(&[update(index)]).await);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
+    dev.close().await.unwrap();
+}

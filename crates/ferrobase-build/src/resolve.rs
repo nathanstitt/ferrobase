@@ -315,6 +315,7 @@ pub(crate) fn failed_import_reads(
     importer: &Path,
     specifier: &str,
     options: &OxcOptions,
+    _owner: Option<&Path>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let scope = package_scope(importer);
     let project: Vec<PathBuf> = std::iter::once(app.to_path_buf()).chain(scope.clone()).collect();
@@ -532,6 +533,9 @@ impl MissingImports {
     pub(crate) fn forget(&mut self, importer: &str) {
         self.pairs.retain(|(of, _), _| of != importer);
     }
+
+    /// `dir` (a file or a directory) was deleted: the record of each importer at or below it goes.
+    pub(crate) fn forget_below(&mut self, _dir: &Path) {}
 
     /// No failed import is left (a full build, a new engine).
     pub(crate) fn clear(&mut self) {
@@ -762,6 +766,74 @@ mod tests {
         assert_eq!((record.paths(), record.roots()), (BTreeSet::from([path("y.tsx")]), BTreeSet::new()));
         record.clear();
         assert_eq!(record.paths(), BTreeSet::new());
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R3): a `Delete` of a directory drops the pairs of each importer at or below it
+    /// (also an importer id with a query), and no pair of a file whose name only starts with the directory's.
+    #[test]
+    fn a_deleted_directory_drops_the_pairs_of_its_importers() {
+        let mut record = MissingImports::default();
+        let path = |name: &str| PathBuf::from("/app").join(name);
+        record.insert("/app/lib/sub/a.ts", "./x", [path("lib/sub/x.ts")], []);
+        record.insert("/app/lib/sub/deep/b.ts?raw", "./y", [path("lib/sub/deep/y.ts")], []);
+        record.insert("/app/lib/subway.ts", "./z", [path("lib/z.ts")], []);
+        record.insert("/app/lib/c.ts", "./w", [path("lib/w.ts")], []);
+        record.forget_below(&path("lib/sub"));
+        assert_eq!(record.paths(), BTreeSet::from([path("lib/z.ts"), path("lib/w.ts")]));
+        record.forget_below(&path("lib/c.ts"));
+        assert_eq!(record.paths(), BTreeSet::from([path("lib/z.ts")]), "a file is at or below itself");
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R4): the package scope of an importer is searched no higher than the project
+    /// roots (the app and the importer's own package), so a `package.json` above them gives no root.
+    #[test]
+    fn the_package_scope_stops_at_the_project_roots() {
+        let (_dir, root) = project();
+        write(&root.join("package.json"), "{}");
+        let app = root.join("site");
+        let importer = app.join("app/index.tsx");
+        write(&importer, "");
+        let reads = |importer: &Path, owner: Option<&Path>| failed_import_reads(&app, None, importer, "#x/fresh", &options(), owner);
+        assert_eq!(reads(&importer, None), (Vec::new(), Vec::new()), "a package.json above the app");
+        let linked = root.join("linked");
+        let file = linked.join("src/a.ts");
+        write(&file, "");
+        assert_eq!(reads(&file, Some(&linked)), (Vec::new(), Vec::new()), "a package.json above the importer's package");
+        write(&linked.join("package.json"), "{}");
+        assert_eq!(reads(&file, Some(&linked)), (vec![linked.join("package.json")], vec![linked.clone()]));
+        assert_eq!(reads(&file, None), (Vec::new(), Vec::new()), "an importer outside the app with no package");
+        write(&app.join("package.json"), "{}");
+        assert_eq!(reads(&importer, None), (vec![app.join("package.json")], vec![app.clone()]));
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R2): the paths of a failed import have no query: the resolve used the path
+    /// without it (`x.css?url`), for an alias as for a relative import.
+    #[test]
+    fn the_paths_of_a_failed_import_have_no_query() {
+        let (_dir, root) = project();
+        write(&root.join("tsconfig.json"), r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./*"] } } }"#);
+        let tsconfig = Tsconfig::load(&root).unwrap();
+        let importer = root.join("app/index.tsx");
+        for specifier in ["@/lib/x.css?url", "../lib/x.css?url"] {
+            let (paths, _) = failed_import_reads(&root, tsconfig.as_ref(), &importer, specifier, &options(), None);
+            assert!(paths.contains(&root.join("lib/x.css")), "{specifier}: {paths:#?}");
+            assert!(paths.iter().all(|path| !path.to_string_lossy().contains('?')), "{specifier}: {paths:#?}");
+        }
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R2): an absolute specifier records the paths that would resolve it, inside the
+    /// project roots only.
+    #[test]
+    fn an_absolute_failed_import_records_its_paths() {
+        let (_dir, root) = project();
+        let importer = root.join("app/index.tsx");
+        let absolute = root.join("lib/fresh");
+        let (paths, roots) = failed_import_reads(&root, None, &importer, &absolute.to_string_lossy(), &options(), None);
+        let paths: BTreeSet<PathBuf> = paths.into_iter().collect();
+        assert!(paths_in(&root.join("lib"), &["fresh", "fresh.ts", "fresh.tsx", "fresh/index.ts"]).is_subset(&paths), "{paths:#?}");
+        assert_eq!(roots, Vec::<PathBuf>::new());
+        let (paths, _) = failed_import_reads(&root, None, &importer, "/elsewhere/fresh", &options(), None);
+        assert_eq!(paths, Vec::<PathBuf>::new());
     }
 
     /// The views of [`MissingImports::set`] that the record tests read.

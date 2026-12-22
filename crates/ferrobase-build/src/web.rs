@@ -242,7 +242,8 @@ impl OneEntryPlugin {
     fn record_failure(&self, ctx: &PluginContext, importer: &str, specifier: &str) {
         if matches!(self.mode, Mode::Dev { .. }) {
             let resolver = ctx.resolver().clone_default_resolver();
-            let (paths, roots) = failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options());
+            let (paths, roots) =
+                failed_import_reads(&self.app, self.tsconfig.as_ref(), Path::new(importer), specifier, resolver.options(), None);
             self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(importer, specifier, paths, roots);
         }
     }

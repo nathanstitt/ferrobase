@@ -703,6 +703,49 @@ async fn an_asset_import_that_failed_records_its_scale_names() {
     dev.close().await.unwrap();
 }
 
+/// Plan nb-g40, fix round of Task 3 (R2): a failed import of an asset by its absolute path records the plain name and
+/// each scale name, as a relative one does.
+#[tokio::test]
+async fn an_absolute_asset_import_that_failed_records_its_scale_names() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let assets = app.root.join("assets");
+    let absolute = assets.join("fresh.png");
+    let index =
+        app.write("app/index.tsx", format!("import fresh from '{}'\n{home}\nexport const freshAsset = fresh\n", absolute.display()));
+    let task = dev.change(&[update(index)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let expected: BTreeSet<PathBuf> = ["fresh.png", "fresh@1x.png", "fresh@1.5x.png", "fresh@2x.png", "fresh@3x.png", "fresh@4x.png"]
+        .iter()
+        .map(|name| assets.join(name))
+        .collect();
+    let paths = missing_paths(&dev.missing());
+    assert!(expected.is_subset(&paths), "{:#?}", expected.difference(&paths).collect::<Vec<_>>());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): the pairs of an importer that leaves the graph (its importer drops the import)
+/// go with the task that drops it, not at the next full build.
+#[tokio::test]
+async fn an_importer_that_leaves_the_graph_leaves_the_record() {
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    output(Platform::Ios, &task);
+    let home = app.read("app/index.tsx");
+    let broken =
+        app.write("lib/broken.ts", "import { freshValue as fresh } from './fresh-value'\nexport const freshValue = () => fresh\n");
+    let index = home_importing(&app, &home, "../lib/broken");
+    errors(&dev.change(&[update(index.clone())]).await);
+    let fresh = app.root.join("lib/fresh-value.ts");
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&BTreeSet::from([broken.display().to_string()])));
+    app.write("app/index.tsx", &home);
+    output(Platform::Ios, &dev.change(&[update(index)]).await);
+    assert_eq!(dev.missing(), MissingSet::default(), "the pairs of an importer that left the graph stayed");
+    dev.close().await.unwrap();
+}
+
 /// The lib modules of the missing-export tests: `lib/y.ts` lacks `nope`; `lib/a.ts` imports it; the home page uses
 /// `lib/a.ts`.
 fn with_a_missing_export(app: &App) {

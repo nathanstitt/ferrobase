@@ -563,6 +563,59 @@ async fn a_dev_native_full_build_reads_the_module_again() {
     dev.close().await.unwrap();
 }
 
+/// The settings component files of `notes` in `dir` that a failed resolve of `settings/none` records, of `missing`.
+fn none_paths(dir: &Path, missing: &ferrobase_build::MissingSet, names: &[&str]) -> Vec<String> {
+    names.iter().filter(|name| !missing.paths.contains_key(&dir.join(name))).map(|name| (*name).to_string()).collect()
+}
+
+/// Plan nb-g40, fix round of Task 3 (R2): a settings component that a manifest names and that resolves to no file is a
+/// failed import that records the paths that would resolve it, on the native dev engine.
+#[tokio::test]
+async fn a_dev_native_missing_component_records_its_paths() {
+    let fixture = native_app();
+    let dir = fixture.root.join("packages/notes");
+    write_notes(&dir);
+    let mut package = notes(&dir);
+    package.settings[0].component = "settings/none".into();
+    let watch = CompileWatch::default().with_client_packages(vec![package]);
+    let (dev, first) =
+        DevNative::start(&fixture.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+    let Err(errors) = &first.build else { panic!("the start built") };
+    assert_first(errors, "settings_component_missing", &["notes", "general", "settings/none"]);
+    let absent = none_paths(&dir, &dev.missing(), &["settings/none.tsx", "settings/none.ios.tsx", "settings/none.native.tsx"]);
+    assert!(absent.is_empty(), "{absent:?}: {:#?}", dev.missing());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R2): the same on the web dev engine, where the page asks for the component lazily.
+#[tokio::test]
+async fn a_dev_web_missing_component_records_its_paths() {
+    let fixture = web_app();
+    let dir = fixture.root.join("packages/notes");
+    write_notes(&dir);
+    let mut package = notes(&dir);
+    package.settings[0].component = "settings/none".into();
+    let watch = CompileWatch::default().with_client_packages(vec![package]);
+    let (dev, _) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    dev.register_client("c1").await;
+    let mut failed = Vec::new();
+    match dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await {
+        Ok(home) => {
+            for id in lazy_ids_of(&home.code) {
+                if let Err(LazyError::Failed(errors)) = dev.lazy(&id, "c1").await {
+                    failed.extend(errors);
+                }
+            }
+        }
+        Err(LazyError::Failed(errors)) => failed.extend(errors),
+        Err(LazyError::Unknown) => panic!("the home route is unknown"),
+    }
+    assert_first(&failed, "settings_component_missing", &["notes", "general", "settings/none"]);
+    let absent = none_paths(&dir, &dev.missing(), &["settings/none.tsx", "settings/none.web.tsx"]);
+    assert!(absent.is_empty(), "{absent:?}: {:#?}", dev.missing());
+    dev.close().await.unwrap();
+}
+
 /// P8: a package that is a link to a directory outside the app serves its parts as P2 says.
 #[tokio::test]
 async fn a_linked_package_serves_its_parts() {
