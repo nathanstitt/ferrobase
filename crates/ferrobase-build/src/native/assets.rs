@@ -357,9 +357,16 @@ pub(crate) fn is_one_scale(file_name: &str) -> bool {
 /// Metro's `resolveAsset` when the plain file `target` does not exist: the first scaled file of
 /// `1, 1.5, 2, 3, 4` that does.
 pub(crate) fn scaled_file(target: &Path) -> Option<PathBuf> {
-    let name = target.file_name()?.to_str()?;
-    let (stem, ext) = name.rsplit_once('.')?;
-    RESOLUTIONS.iter().map(|scale| target.with_file_name(format!("{stem}@{scale}x.{ext}"))).find(|path| path.is_file())
+    scale_candidates(target).into_iter().find(|path| path.is_file())
+}
+
+/// The scaled files that Metro's `resolveAsset` tries for the plain file `target`, in its order (`RESOLUTIONS`):
+/// `<stem>@<scale>x.<ext>` beside it. Names only: no file is checked. Empty for a name with no extension.
+pub(crate) fn scale_candidates(target: &Path) -> Vec<PathBuf> {
+    let Some((stem, ext)) = target.file_name().and_then(|name| name.to_str()).and_then(|name| name.rsplit_once('.')) else {
+        return Vec::new();
+    };
+    RESOLUTIONS.iter().map(|scale| target.with_file_name(format!("{stem}@{scale}x.{ext}"))).collect()
 }
 
 /// Whether a create, edit or delete of `path` can change the module of `asset` for `platform` (plan nb-g40, R12): `path`
@@ -669,6 +676,14 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan nb-g40, Task 2: the scale names of a plain asset path are the names of `RESOLUTIONS`, in its order.
+    #[test]
+    fn the_scale_candidates_of_an_asset_are_the_names_of_each_resolution() {
+        let names: Vec<PathBuf> = ["1", "1.5", "2", "3", "4"].iter().map(|scale| PathBuf::from(format!("/a/fresh@{scale}x.png"))).collect();
+        assert_eq!(scale_candidates(Path::new("/a/fresh.png")), names);
+        assert_eq!(scale_candidates(Path::new("/a/fresh")), Vec::<PathBuf>::new());
+    }
 
     /// Plan nb-g40, R12: a file of an asset is a file in the directory of the import with the name and type of the
     /// asset, any scale, with or without the platform; the directory of a linked scale file does not count.

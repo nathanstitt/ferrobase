@@ -6,6 +6,7 @@
 //! once to check it (a parse error, a target outside the app), and explains an import that did not
 //! resolve (the importer, the alias that matched and the paths that it tried, a native-only file).
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -284,6 +285,197 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
     line
 }
 
+/// The most bytes of a `package.json` that [`missing_paths`] reads: a larger file is not read.
+const PACKAGE_JSON_CAP: u64 = 1 << 20;
+
+/// The most (importer, specifier) pairs that one [`MissingImports`] keeps (plan nb-g40, R3).
+pub(crate) const MISSING_IMPORTS_CAP: usize = 1024;
+
+/// The path that the relative import `specifier` of `importer` names, lexically normalized, as the resolver joins it:
+/// the part before a query (`?url`) or a hash. `None` for a specifier that is not relative (a package, an alias of a
+/// tsconfig, a `#imports` name) or an importer that is not an absolute path.
+pub(crate) fn relative_base(importer: &Path, specifier: &str) -> Option<PathBuf> {
+    let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == "..";
+    if !relative || !importer.is_absolute() {
+        return None;
+    }
+    Some(normalize(&importer.parent()?.join(specifier)))
+}
+
+/// Each path that would resolve an import to `base` (an absolute, lexically normalized path), by the resolver's own
+/// `options` (the bundle's: `PluginContext::resolver`), so that a Create of one of them can repair the import:
+/// - the path, and the path with each of `extensions`;
+/// - for a path whose extension has `extension_alias` entries (Rolldown's defaults: `.js` is also `.ts` and `.tsx`),
+///   the path with each alias in place of its extension;
+/// - as a directory: its `package.json`, each file that a `main_fields` entry of that file names (with each extension,
+///   and as a directory: each `main_files` name in it with each extension), and each `main_files` name with each
+///   extension.
+///
+/// Nothing for a `base` outside each of `roots` (the canonical project roots: the app root, the importer's package
+/// root). The `package.json` is read only by [`read_package_json`]; its path is in the list also when it is not read.
+pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions) -> Vec<PathBuf> {
+    let base = normalize(base);
+    if !roots.iter().any(|root| base.starts_with(root)) {
+        return Vec::new();
+    }
+    let with = |path: &Path, ext: &str| {
+        let mut text = path.as_os_str().to_owned();
+        text.push(ext);
+        PathBuf::from(text)
+    };
+    let with_each_extension = |path: &Path| -> Vec<PathBuf> {
+        std::iter::once(path.to_path_buf()).chain(options.extensions.iter().map(|ext| with(path, ext))).collect()
+    };
+    let mut paths = with_each_extension(&base);
+    if let Some(name) = base.file_name().map(|name| name.to_string_lossy().into_owned()) {
+        for (extension, aliases) in &options.extension_alias {
+            if let Some(stem) = name.strip_suffix(extension.as_str()) {
+                paths.extend(aliases.iter().map(|alias| base.with_file_name(format!("{stem}{alias}"))));
+            }
+        }
+    }
+    let manifest = base.join("package.json");
+    if let Some(text) = read_package_json(&manifest, roots)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for field in &options.main_fields {
+            if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
+                let main = normalize(&base.join(main));
+                paths.extend(with_each_extension(&main));
+                // A `main` that names a directory: the resolver reads its index file.
+                for main_file in &options.main_files {
+                    paths.extend(with_each_extension(&main.join(main_file)).into_iter().skip(1));
+                }
+            }
+        }
+    }
+    paths.push(manifest);
+    for main_file in &options.main_files {
+        paths.extend(with_each_extension(&base.join(main_file)).into_iter().skip(1));
+    }
+    paths
+}
+
+/// The text of the `package.json` at `path`, when it is safe to read in a resolve hook: `path` itself is a regular
+/// file (no link, no FIFO or device, which would block the thread), its canonical path is inside one of `roots`, and
+/// it has at most [`PACKAGE_JSON_CAP`] bytes (also when it grows after the check). `None` otherwise, or when it
+/// cannot be read as UTF-8.
+fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
+    use std::io::Read as _;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > PACKAGE_JSON_CAP {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A file that became a link or a FIFO after the check: the open fails, or does not wait for a writer.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&canonical).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(PACKAGE_JSON_CAP + 1).read_to_end(&mut bytes).ok()?;
+    if u64::try_from(bytes.len()).ok()? > PACKAGE_JSON_CAP {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The paths and roots that one failed import would be repaired by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MissingImport {
+    paths: BTreeSet<PathBuf>,
+    roots: BTreeSet<PathBuf>,
+}
+
+/// The record of one engine's failed imports of app code (plan nb-g40, R3): for each (importer, specifier) pair, the
+/// exact paths that would resolve it ([`missing_paths`]) and the directories below which a new file can resolve it
+/// (a package root, R2). At most [`MISSING_IMPORTS_CAP`] pairs: a further pair records nothing and logs one `warn`
+/// for the life of the record.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(test), expect(dead_code, reason = "Task 3 of plan nb-g40 records the failed imports of each engine in it"))]
+pub(crate) struct MissingImports {
+    pairs: BTreeMap<(String, String), MissingImport>,
+    warned: bool,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Task 3 of plan nb-g40 records the failed imports of each engine in it"))]
+impl MissingImports {
+    /// The import `specifier` of `importer` failed: a Create of one of `paths`, or of a file below one of `roots`, can
+    /// repair it. It replaces the last record of the same pair. A pair with no path and no root records nothing.
+    pub(crate) fn insert(
+        &mut self,
+        importer: &str,
+        specifier: &str,
+        paths: impl IntoIterator<Item = PathBuf>,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let record = MissingImport { paths: paths.into_iter().collect(), roots: roots.into_iter().collect() };
+        if record.paths.is_empty() && record.roots.is_empty() {
+            return;
+        }
+        let key = (importer.to_string(), specifier.to_string());
+        if !self.pairs.contains_key(&key) && self.pairs.len() >= MISSING_IMPORTS_CAP {
+            if !self.warned {
+                self.warned = true;
+                tracing::warn!(
+                    importer,
+                    specifier,
+                    cap = MISSING_IMPORTS_CAP,
+                    "the record of failed imports is full: a new file that repairs a further failed import needs an edit of its importer"
+                );
+            }
+            return;
+        }
+        self.pairs.insert(key, record);
+    }
+
+    /// The import `specifier` of `importer` resolved: its record goes.
+    pub(crate) fn resolved(&mut self, importer: &str, specifier: &str) {
+        self.pairs.remove(&(importer.to_string(), specifier.to_string()));
+    }
+
+    /// `importer` was read again or deleted: the record of each of its imports goes.
+    pub(crate) fn forget(&mut self, importer: &str) {
+        self.pairs.retain(|(of, _), _| of != importer);
+    }
+
+    /// No failed import is left (a full build, a new engine).
+    pub(crate) fn clear(&mut self) {
+        self.pairs.clear();
+    }
+
+    /// The exact paths of every pair.
+    pub(crate) fn paths(&self) -> BTreeSet<PathBuf> {
+        self.pairs.values().flat_map(|record| record.paths.iter().cloned()).collect()
+    }
+
+    /// The roots of every pair.
+    pub(crate) fn roots(&self) -> BTreeSet<PathBuf> {
+        self.pairs.values().flat_map(|record| record.roots.iter().cloned()).collect()
+    }
+
+    /// The importers whose failed import a Create of `path` (a file or a directory) can repair: an exact path of the
+    /// pair is `path` or below it (a directory moved in), or a root of the pair is at or below `path`, or holds it.
+    pub(crate) fn importers_of(&self, path: &Path) -> BTreeSet<String> {
+        let repairs = |record: &MissingImport| {
+            record.paths.iter().any(|exact| exact.starts_with(path))
+                || record.roots.iter().any(|root| root.starts_with(path) || path.starts_with(root))
+        };
+        self.pairs.iter().filter(|(_, record)| repairs(record)).map(|((importer, _), _)| importer.clone()).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +505,206 @@ mod tests {
         let source: BTreeSet<&str> = SOURCE_EXTENSIONS.iter().copied().collect();
         assert_eq!(plain, source);
         assert_eq!(web, source);
+    }
+
+    /// The bound of a test that would hang (as `HANG_GUARD` of `ferrobase_sync::test_support`): a failure, not a wait.
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Resolve options of the shape of Rolldown's: two extensions, `.js` also `.ts`, `main`, `index`.
+    fn options() -> OxcOptions {
+        OxcOptions {
+            extensions: vec![".ts".into(), ".tsx".into()],
+            extension_alias: vec![(".js".into(), vec![".ts".into(), ".js".into()])],
+            main_fields: vec!["main".into()],
+            main_files: vec!["index".into()],
+            ..OxcOptions::default()
+        }
+    }
+
+    /// A private directory and its canonical path.
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The paths of the import `specifier` of `<root>/app/index.tsx`, with `root` as the only root.
+    fn missing_of(root: &Path, specifier: &str) -> BTreeSet<PathBuf> {
+        relative_base(&root.join("app/index.tsx"), specifier)
+            .map(|base| missing_paths(&base, &[root.to_path_buf()], &options()))
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    fn paths_in(dir: &Path, names: &[&str]) -> BTreeSet<PathBuf> {
+        names.iter().map(|name| dir.join(name)).collect()
+    }
+
+    /// Plan nb-g40, Task 2: a relative import with a query names the file before the query, with each extension and
+    /// as a directory.
+    #[test]
+    fn the_paths_of_a_relative_import_drop_its_query() {
+        let (_dir, root) = project();
+        let expected =
+            paths_in(&root.join("app"), &["a.css", "a.css.ts", "a.css.tsx", "a.css/package.json", "a.css/index.ts", "a.css/index.tsx"]);
+        assert_eq!(missing_of(&root, "./a.css?url"), expected);
+    }
+
+    /// Plan nb-g40, Task 2: `extension_alias` gives the path with each alias in place of the extension.
+    #[test]
+    fn the_paths_of_a_relative_import_follow_the_extension_alias() {
+        let (_dir, root) = project();
+        let expected =
+            paths_in(&root.join("lib"), &["x.js", "x.js.ts", "x.js.tsx", "x.ts", "x.js/package.json", "x.js/index.ts", "x.js/index.tsx"]);
+        assert_eq!(missing_of(&root, "../lib/x.js"), expected);
+    }
+
+    /// Plan nb-g40, Task 2: the `main` of a directory's `package.json`, as a file and as a directory.
+    #[test]
+    fn the_paths_of_a_directory_follow_the_main_of_its_package_json() {
+        let (_dir, root) = project();
+        write(&root.join("app/dir/package.json"), r#"{ "main": "lib/main" }"#);
+        let expected = paths_in(
+            &root.join("app/dir"),
+            &[
+                "../dir",
+                "../dir.ts",
+                "../dir.tsx",
+                "package.json",
+                "lib/main",
+                "lib/main.ts",
+                "lib/main.tsx",
+                "lib/main/index.ts",
+                "lib/main/index.tsx",
+                "index.ts",
+                "index.tsx",
+            ],
+        );
+        let expected: BTreeSet<PathBuf> = expected.iter().map(|path| normalize(path)).collect();
+        assert_eq!(missing_of(&root, "./dir"), expected);
+    }
+
+    /// Plan nb-g40, Task 2: a bare name, a `#imports` name and an importer that is no absolute path give no base; a
+    /// base outside the roots gives nothing (R4).
+    #[test]
+    fn a_bare_name_or_a_base_outside_the_roots_gives_nothing() {
+        let (_dir, root) = project();
+        assert_eq!(relative_base(&root.join("app/index.tsx"), "react"), None);
+        assert_eq!(relative_base(&root.join("app/index.tsx"), "#x/fresh"), None);
+        assert_eq!(relative_base(Path::new("app/index.tsx"), "./x"), None);
+        let (_other, outside) = project();
+        assert_eq!(missing_paths(&outside.join("x"), std::slice::from_ref(&root), &options()), Vec::<PathBuf>::new());
+        assert_eq!(missing_of(&root, "../../x"), BTreeSet::new());
+    }
+
+    /// Plan nb-g40, Task 2 (security): a `package.json` that is a link (to a valid file outside the roots) is not
+    /// read; its path is still a path of the import.
+    #[test]
+    fn a_package_json_that_is_a_link_is_not_read() {
+        let (_dir, root) = project();
+        let (_other, outside) = project();
+        write(&outside.join("package.json"), r#"{ "main": "secret" }"#);
+        std::fs::create_dir_all(root.join("app/dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("package.json"), root.join("app/dir/package.json")).unwrap();
+        let paths = missing_of(&root, "./dir");
+        assert!(paths.contains(&root.join("app/dir/package.json")), "{paths:#?}");
+        assert!(!paths.contains(&root.join("app/dir/secret.ts")), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (security): a FIFO named `package.json` is not opened, so the call does not block.
+    #[test]
+    fn a_package_json_that_is_a_fifo_is_not_opened() {
+        let (_dir, root) = project();
+        std::fs::create_dir_all(root.join("app/dir")).unwrap();
+        let fifo = root.join("app/dir/package.json");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo {} failed", fifo.display());
+        let (send, receive) = std::sync::mpsc::channel();
+        let from = root.clone();
+        ferrobase_spawn::spawn_thread(move || send.send(missing_of(&from, "./dir")));
+        let paths = receive.recv_timeout(HANG_GUARD).expect("the call returns");
+        assert!(paths.contains(&fifo), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (security): a `package.json` whose canonical path is outside the roots (a parent directory
+    /// that is a link out) is not read.
+    #[test]
+    fn a_package_json_whose_canonical_path_is_outside_the_roots_is_not_read() {
+        let (_dir, root) = project();
+        let (_other, outside) = project();
+        write(&outside.join("pkg/package.json"), r#"{ "main": "secret" }"#);
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::os::unix::fs::symlink(outside.join("pkg"), root.join("app/linked")).unwrap();
+        let paths = missing_of(&root, "./linked");
+        assert!(paths.contains(&root.join("app/linked/package.json")), "{paths:#?}");
+        assert!(!paths.contains(&root.join("app/linked/secret.ts")), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (security): a `package.json` over 1 MiB is not read.
+    #[test]
+    fn a_package_json_over_the_cap_is_not_read() {
+        let (_dir, root) = project();
+        let pad = "x".repeat(1 << 20);
+        write(&root.join("app/big/package.json"), &format!(r#"{{ "main": "big", "pad": "{pad}" }}"#));
+        write(&root.join("app/small/package.json"), r#"{ "main": "small" }"#);
+        let paths = missing_of(&root, "./big");
+        assert!(paths.contains(&root.join("app/big/package.json")), "{paths:#?}");
+        assert!(!paths.contains(&root.join("app/big/big.ts")), "{paths:#?}");
+        assert!(missing_of(&root, "./small").contains(&root.join("app/small/small.ts")));
+    }
+
+    /// Plan nb-g40, Task 2 (R3): the record of failed imports by (importer, specifier) pair.
+    #[test]
+    fn the_record_of_failed_imports_keeps_each_pair_until_it_resolves_or_its_importer_goes() {
+        let mut record = MissingImports::default();
+        let path = |name: &str| PathBuf::from("/app").join(name);
+        record.insert("/app/a.ts", "./x", [path("x.ts"), path("x/index.ts")], []);
+        record.insert("/app/a.ts", "@l/p/sub", [path("linked/package.json")], [path("linked")]);
+        record.insert("/app/b.ts", "./y", [path("y.ts")], []);
+        record.insert("/app/c.ts", "./z", [], []);
+        assert_eq!(record.paths(), BTreeSet::from([path("x.ts"), path("x/index.ts"), path("linked/package.json"), path("y.ts")]));
+        assert_eq!(record.roots(), BTreeSet::from([path("linked")]));
+        let importers = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(record.importers_of(&path("x.ts")), importers(&["/app/a.ts"]));
+        assert_eq!(record.importers_of(&path("x")), importers(&["/app/a.ts"]), "a directory that holds an exact path");
+        assert_eq!(record.importers_of(&path("linked/sub/new.ts")), importers(&["/app/a.ts"]), "a file below a root");
+        assert_eq!(record.importers_of(Path::new("/app")), importers(&["/app/a.ts", "/app/b.ts"]), "a directory above");
+        assert_eq!(record.importers_of(&path("other.ts")), importers(&[]));
+
+        record.insert("/app/b.ts", "./y", [path("y.tsx")], []);
+        assert!(record.paths().contains(&path("y.tsx")) && !record.paths().contains(&path("y.ts")), "a new record replaces");
+        record.resolved("/app/a.ts", "./x");
+        assert_eq!(record.paths(), BTreeSet::from([path("linked/package.json"), path("y.tsx")]));
+        record.forget("/app/a.ts");
+        assert_eq!((record.paths(), record.roots()), (BTreeSet::from([path("y.tsx")]), BTreeSet::new()));
+        record.clear();
+        assert_eq!(record.paths(), BTreeSet::new());
+    }
+
+    /// Plan nb-g40, Task 2 (R3): at most 1 024 pairs; a further pair records nothing and logs one `warn` for the life
+    /// of the record. A pair already in the record can still be recorded again.
+    #[test]
+    fn the_record_of_failed_imports_keeps_at_most_its_cap() {
+        let path = |index: usize| PathBuf::from(format!("/app/f{index}.ts"));
+        let (log, record) = ferrobase_testlog::capture(|| {
+            let mut record = MissingImports::default();
+            for index in 0..MISSING_IMPORTS_CAP + 2 {
+                record.insert(&format!("/app/i{index}.ts"), "./f", [path(index)], []);
+            }
+            record.insert("/app/i0.ts", "./f", [path(9999)], []);
+            record
+        });
+        let paths = record.paths();
+        assert_eq!(paths.len(), MISSING_IMPORTS_CAP);
+        assert!(!paths.contains(&path(MISSING_IMPORTS_CAP)) && !paths.contains(&path(MISSING_IMPORTS_CAP + 1)));
+        assert!(paths.contains(&path(9999)) && !paths.contains(&path(0)), "the pair of /app/i0.ts is replaced");
+        let warns = log.events.iter().filter(|event| event.level == tracing::Level::WARN).count();
+        assert_eq!(warns, 1);
     }
 }

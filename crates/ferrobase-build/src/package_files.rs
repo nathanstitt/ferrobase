@@ -87,7 +87,8 @@ pub(crate) fn within(root: &Path, file: &Path) -> String {
 
 /// The one resolver of an import of a file of a package (or of the builder's directory) whose root is `root`
 /// (canonical). Only a relative import is allowed, and the file that it names must lie in `root` after its links are
-/// followed; a path that does not resolve is left to Rolldown, which reports it as an unresolved import.
+/// followed; a path that does not resolve is left to Rolldown, which reports it as an unresolved import. `reads` gets
+/// the paths that would resolve it, inside `app` (canonical) or `root`.
 ///
 /// # Errors
 /// The outer error is the resolver's own failure; the inner one is the refusal.
@@ -95,6 +96,7 @@ pub(crate) async fn resolve_in_root(
     ctx: &PluginContext,
     args: &HookResolveIdArgs<'_>,
     importer: &str,
+    app: &Path,
     root: &Path,
     reads: &Reads,
 ) -> anyhow::Result<Result<Option<HookResolveIdOutput>, Refusal>> {
@@ -105,7 +107,7 @@ pub(crate) async fn resolve_in_root(
     let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
     let Ok(resolved) = ctx.resolve(args.specifier, Some(importer), Some(options)).await? else {
         let resolver = ctx.resolver().clone_default_resolver();
-        reads.missing_import(Some(importer), args.specifier, resolver.options());
+        reads.missing_import(Some(importer), args.specifier, &[app.to_path_buf(), root.to_path_buf()], resolver.options());
         return Ok(Ok(None));
     };
     if Path::new(resolved.id.as_str()).starts_with(root) {

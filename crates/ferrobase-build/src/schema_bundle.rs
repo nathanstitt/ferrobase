@@ -110,60 +110,25 @@ impl Reads {
 
     /// The resolver found no file for the relative import `specifier` of `importer`: each path that would have
     /// resolved it, by the resolver's own `options` (the bundle's: [`PluginContext::resolver`]), so that a Create of
-    /// one of them builds the bundle again:
-    /// - the path, and the path with each of `extensions`;
-    /// - for a path whose extension has `extension_alias` entries (Rolldown's defaults: `.js` is also `.ts` and
-    ///   `.tsx`), the path with each alias in place of its extension;
-    /// - as a directory: its `package.json`, each file that a `main_fields` entry of that file names (with each
-    ///   extension, and as a directory: each `main_files` name in it with each extension), and each `main_files` name
-    ///   with each extension.
+    /// one of them builds the bundle again ([`crate::resolve::missing_paths`]). `roots` are the canonical project
+    /// roots (the app, the importer's package): a path outside them records nothing, and a `package.json` is read only
+    /// inside them.
     ///
     /// Nothing for a specifier that is not relative (a package, an alias of a tsconfig): the dev session builds again
     /// for each Create under `packages/` while the last load failed.
     ///
     /// [`PluginContext::resolver`]: rolldown::plugin::PluginContext::resolver
-    pub(crate) fn missing_import(&self, importer: Option<&str>, specifier: &str, options: &oxc_resolver::ResolveOptions) {
-        let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
-        let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == "..";
-        let Some(dir) = importer.map(Path::new).filter(|importer| relative && importer.is_absolute()).and_then(Path::parent) else {
+    pub(crate) fn missing_import(
+        &self,
+        importer: Option<&str>,
+        specifier: &str,
+        roots: &[PathBuf],
+        options: &oxc_resolver::ResolveOptions,
+    ) {
+        let Some(base) = importer.and_then(|importer| crate::resolve::relative_base(Path::new(importer), specifier)) else {
             return;
         };
-        let base = crate::sources::normalize(&dir.join(specifier));
-        let with = |path: &Path, ext: &str| {
-            let mut text = path.as_os_str().to_owned();
-            text.push(ext);
-            PathBuf::from(text)
-        };
-        let with_each_extension = |path: &Path| -> Vec<PathBuf> {
-            std::iter::once(path.to_path_buf()).chain(options.extensions.iter().map(|ext| with(path, ext))).collect()
-        };
-        let mut paths = with_each_extension(&base);
-        if let Some(name) = base.file_name().map(|name| name.to_string_lossy().into_owned()) {
-            for (extension, aliases) in &options.extension_alias {
-                if let Some(stem) = name.strip_suffix(extension.as_str()) {
-                    paths.extend(aliases.iter().map(|alias| base.with_file_name(format!("{stem}{alias}"))));
-                }
-            }
-        }
-        let manifest = base.join("package.json");
-        if let Ok(text) = std::fs::read_to_string(&manifest)
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-        {
-            for field in &options.main_fields {
-                if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
-                    let main = crate::sources::normalize(&base.join(main));
-                    paths.extend(with_each_extension(&main));
-                    // A `main` that names a directory: the resolver reads its index file.
-                    for main_file in &options.main_files {
-                        paths.extend(with_each_extension(&main.join(main_file)).into_iter().skip(1));
-                    }
-                }
-            }
-        }
-        paths.push(manifest);
-        for main_file in &options.main_files {
-            paths.extend(with_each_extension(&base.join(main_file)).into_iter().skip(1));
-        }
+        let paths = crate::resolve::missing_paths(&base, roots, options);
         self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(paths);
     }
 }
@@ -310,7 +275,7 @@ impl Plugin for SchemaPlugin {
         let Some(root) = self.root_of(Path::new(&importer)) else {
             return Err(self.refuse(&importer, args.specifier, ONLY));
         };
-        match resolve_in_root(ctx, args, &importer, &root, &self.reads).await? {
+        match resolve_in_root(ctx, args, &importer, &self.app, &root, &self.reads).await? {
             Ok(resolved) => Ok(resolved),
             Err(Refusal::Import { importer, import }) => Err(self.refuse(&importer, &import, ONLY)),
             Err(Refusal::Outside { file }) => {
