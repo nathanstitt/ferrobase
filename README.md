@@ -2381,7 +2381,7 @@ export default extendUsers({
     fields: { nickname: text(), level: int({ default: 1 }), avatar: file({ types: ['image/png'], maxBytes: 65536 }) },
     fieldRules: {
         nickname: { read: () => and(), write: (row) => eq(row.id, user.id) },
-        level: { read: userOrManager },
+        level: { read: userOrManager }, // no write: no client writes level
         avatar: { read: () => and(), write: userOrManager },
     },
 })
@@ -2401,6 +2401,7 @@ To remove an extra field, remove it from `users.ts` and run `migrate generate --
 - **A field with no write rule: no client can write it.** This is the opposite of a field of a normal collection. It applies also to a manager and to a superuser. Server code with full authority can write it.
 - A field whose read rule is `and()` is readable by each signed-in user, guests too. Use `userOrManager` (the user of the row, or a manager) or your own rule for a private field. A user who fails the read rule gets the row without the field, as with each field rule (see "Rules").
 - A client can update a row of `users` only when it is the user of the row, or a manager. Then the write rule of each changed field must pass. A write that changes a field of another user is refused by the row rule first, so a field rule never opens the row of another user.
+- A manager can write an extra field of each user, also of a user with an equal or higher role, when the write rule of the field lets managers write (`userOrManager`). There is no role comparison. When managers must not write a field, give it the write rule `eq(row.id, user.id)`, as `nickname` above.
 - **The manager default.** A manager is a user whose role is in `auth.managerRoles`. That setting is empty by default, so with the default `userOrManager` is true only for the user of the row.
 - A client never writes a built-in field of `users`. A write that changes a built-in field is refused whole with `rule_denied`, and no field of it changes. A client cannot insert or delete a user.
 - `exists` cannot read extra fields: `ferrobaseTables.users` has only the built-in fields.
@@ -2414,7 +2415,7 @@ To remove an extra field, remove it from `users.ts` and run `migrate generate --
 - a `fieldRules` key that is not an extra field;
 - a `users.ts` with no field.
 
-Each error names `users.ts` and the field. When a later version of Ferrobase adds a built-in field with the name of one of your extra fields, the start stops with an error that names `users.ts`. Rename the extra field.
+Each error names `users.ts`, and the field when one field is at fault. When a later version of Ferrobase adds a built-in field with the name of one of your extra fields, the start stops with an error that names `users.ts`. Rename the extra field.
 
 **A `file` field on `users`.** It works as a `file` field of any collection (see "Files"). When `migrate generate` drops a file field (`--allow-drop`), its up part frees the files of the field. Its down part adds an empty column back; the files do not come back. The down part of the migration that added a file field frees its files too.
 
