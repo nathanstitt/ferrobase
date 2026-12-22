@@ -18,6 +18,8 @@ thiserror.workspace = true
 # the step that waits on it (`sync`).
 tokio.workspace = true
 ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `app_key`: the build's keys of `ferrobase` in the app's package.json come from the one list.
+ferrobase-config = { path = "../ferrobase-config" }
 # `experimental`: the incremental build that the dev engine of web dev mode runs, and the in-process incremental
 # build of the tests (`Bundler::incremental_write`).
 rolldown = { workspace = true, features = ["experimental"] }

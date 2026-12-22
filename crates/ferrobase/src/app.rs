@@ -579,7 +579,8 @@ fn check_package_sources(dir: &Path, rust: &RustPackages) -> anyhow::Result<Name
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
     };
     let json: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", file.display()))?;
-    let Some(packages) = json.get("ferrobase").and_then(|ferrobase| ferrobase.get("packages")) else {
+    // A `ferrobase` that is not an object names no package here; the auth load of the start refuses it.
+    let Ok(Some(packages)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::Packages) else {
         return Ok(Named::default());
     };
     let refuse = |code: &'static str, package: &str, message: String| {
