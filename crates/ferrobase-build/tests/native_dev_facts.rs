@@ -476,6 +476,30 @@ async fn n2_a_sloppy_commonjs_package_runs_sloppy_in_the_hermes_vm() {
     dev.close().await.unwrap();
 }
 
+/// G41: a typed Flow field with no value is removed, as Babel's Flow strip removes it, so the class does not define it
+/// over the base class's property. Kept, the class transform defines it as `undefined`, and a property that the base
+/// class made not configurable (as `VirtualizedList`'s `state`) throws.
+#[tokio::test]
+async fn n2_a_typed_field_does_not_redefine_a_property_of_the_base_class() {
+    let package = |name: &str| format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\",\"main\":\"index.js\"}}");
+    let packages = [
+        ("lists/package.json", package("lists")),
+        (
+            "lists/index.js",
+            "// @flow\nclass Base { constructor() { let s = 1; Object.defineProperty(this, 'state', { get() { return s }, set(v) { s = v } }) } }\nexport class List extends Base { state: number; }\n"
+                .to_string(),
+        ),
+    ];
+    let packages: Vec<(&str, &str)> = packages.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let index = "import { List } from 'lists';\ntry { print('state=' + new List().state) } catch (e) { print('error ' + e) }\n";
+    let (_dir, root) = plain_app_with_packages(&packages, index);
+    let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n"));
+    assert_eq!(printed.trim_end(), "state=1");
+    dev.close().await.unwrap();
+}
+
 /// Review 7, item 2: a change that adds a top-level await to a module is refused when its patch is lowered, so no
 /// client gets a patch that `applyJs` would report as applied.
 #[tokio::test]
