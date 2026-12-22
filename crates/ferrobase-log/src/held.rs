@@ -14,6 +14,7 @@
 //!
 //! A target matches an entry when it starts with it, as in `EnvFilter`.
 
+use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing::{Level, Metadata, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
@@ -60,10 +61,31 @@ pub fn passes(meta: &Metadata<'_>) -> bool {
 
 /// The layer of the hold: the outermost layer of a subscriber. It refuses each span and event that [`passes`] refuses,
 /// before each other layer sees it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Hold;
+///
+/// Its level hint is the hint of the subscriber under it when it is built ([`Hold::over`]). The hold only refuses, so
+/// it must not raise the level of the subscriber (`LevelFilter::current()`, and the level of the `log` bridge that
+/// `init` sets from it). A layer with no hint (`None`) would raise it to `TRACE`: over per-layer filters,
+/// `tracing-subscriber` reads `None` as "no limit". `Layered` takes the higher of the two hints, so the hint of the
+/// layers under it at each moment still counts: a delivery that opens later at a lower level raises the level as before,
+/// and the hold hides no record that they ask for. A subscriber whose hint is `None` gives `None` here too.
+#[derive(Debug, Clone, Copy)]
+pub struct Hold {
+    hint: Option<LevelFilter>,
+}
+
+impl Hold {
+    /// The hold to put over the subscriber `inner`, with its level hint now.
+    #[must_use]
+    pub fn over<S: Subscriber>(inner: &S) -> Hold {
+        Hold { hint: inner.max_level_hint() }
+    }
+}
 
 impl<S: Subscriber> Layer<S> for Hold {
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.hint
+    }
+
     fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
         if passes(meta) { Interest::always() } else { Interest::never() }
     }

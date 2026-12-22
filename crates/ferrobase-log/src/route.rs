@@ -242,7 +242,9 @@ impl LogRoutes {
         });
         let routing = RoutingLayer { routes: Arc::clone(&routes) }.with_filter(RouteFilter { routes: Arc::clone(&routes) });
         // The hold is the outermost layer: a held record reaches none of the others (`crate::held`).
-        let dispatch = Dispatch::new(tracing_subscriber::registry().with(extra).with(routing).with(stderr).with(crate::held::Hold));
+        let inner = tracing_subscriber::registry().with(extra).with(routing).with(stderr);
+        let hold = crate::held::Hold::over(&inner);
+        let dispatch = Dispatch::new(inner.with(hold));
         LogRoutes { routes, dispatch }
     }
 
@@ -404,6 +406,8 @@ mod tests {
         let stderr = String::from_utf8_lossy(&stderr.0.lock().unwrap()).into_owned();
         for held in ["frame-marker", "foreign-trace-marker", "rustls-warn-marker", "native-foreign-trace-marker"] {
             assert!(!tested.contains(held), "{held} in the test layer: {tested}");
+            // The stderr layer here is at INFO, so this leg proves only the rustls WARN; the stderr leg at TRACE is
+            // `tungstenite_frames_are_held_at_every_filter` in `ferrobase`'s main.rs.
             assert!(!stderr.contains(held), "{held} on stderr: {stderr}");
             assert!(!rows.iter().any(|row| row == held), "{held} in the log database: {rows:?}");
         }
