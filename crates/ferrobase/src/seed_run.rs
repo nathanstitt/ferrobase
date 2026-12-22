@@ -601,8 +601,11 @@ impl Drive<'_> {
         let others = owners.iter().any(|(owner, owner_env)| owner != package || owner_env != env);
         let mut fate = if others { UserFate::Released } else { UserFate::Deleted };
         if !others {
+            // A true removal (core spec 6a): the state "deleted" first, then the purge of the row, in a second
+            // transaction, so a rerun can make the user again with the same id.
             let (auth, user) = (self.auth.clone(), id.to_string());
-            match blocking(move || ops::user_delete(&auth, &Actor::System, &user)).await? {
+            let removed = blocking(move || ops::user_delete(&auth, &Actor::System, &user).and_then(|()| ops::user_purge(&auth, &user)));
+            match removed.await? {
                 Ok(()) => {}
                 Err(error) if error.code == "not_found" => fate = UserFate::Gone,
                 Err(error) => {
@@ -903,7 +906,11 @@ async fn delete_user_of(
         ));
     }
     let to_delete = id.clone();
-    auth_blocking(auth, move |auth| ops::user_delete(auth, &Actor::System, &to_delete).map_err(|error| refusal(&error))).await?;
+    // A true removal (core spec 6a): the state "deleted", then the purge of the row in a second transaction.
+    auth_blocking(auth, move |auth| {
+        ops::user_delete(auth, &Actor::System, &to_delete).and_then(|()| ops::user_purge(auth, &to_delete)).map_err(|error| refusal(&error))
+    })
+    .await?;
     let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
     ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
         .await

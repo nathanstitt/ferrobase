@@ -370,7 +370,8 @@ async fn a_pending_owner_invite_can_go() {
     let (first, second, third) = (invite().await, invite().await, invite().await);
     let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": first.id}})).await;
     assert_eq!(deleted["ok"], true, "a pending owner invite is deleted: {deleted}");
-    assert_eq!(state(&auth, &first.id), None);
+    // The row stays in the state "deleted" (spec 6a): no role, disabled.
+    assert_eq!(state(&auth, &first.id), Some((String::new(), true)));
     let role = auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": second.id, "role": "member"}})).await;
     assert_eq!(role["ok"], true, "a pending owner invite gets another role: {role}");
     assert_eq!(disable(&auth, &third, REASON).await, Ok(true), "the last pending owner invite is disabled");

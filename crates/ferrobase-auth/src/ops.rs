@@ -873,9 +873,17 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
             let now = auth.timer.now_ms();
             auth.admin_write_step();
             let (refusal, first) = checked(auth, &actor, &id, Act::ResetPassword);
+            let kept = refusal.clone();
             let (_, ended) = auth
                 .db
                 .system_write_checked(first, Vec::new(), move |tx| {
+                    // A deleted user never gains a credential (spec 6a, Q2). The check is in the write: a delete after
+                    // the first read must not get the old address back into `_credentials`.
+                    let deleted: Option<bool> =
+                        tx.query_row("SELECT deleted FROM users WHERE id = ?1", [&id], |row| row.get(0)).optional()?;
+                    if deleted != Some(false) {
+                        return Err(kept.refuse(not_found()));
+                    }
                     tx.execute(
                         "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5) \
                          ON CONFLICT (user) DO UPDATE SET password = excluded.password, password_at = excluded.password_at",
@@ -975,15 +983,34 @@ impl Auth {
     }
 }
 
-/// `user.delete`: a system delete of the `users` row. The trigger takes the private rows and the refresh secrets; this
-/// op ends the sessions in the same transaction, so each access token of the user fails at once (spec 29a).
+/// `user.delete`: the state "deleted" of the `users` row (spec 6a). The row stays with its id and its name; it loses its
+/// power, its address and its sign-in name. The trigger `users_auth_change_deleted` takes the private rows and the
+/// refresh secrets; this op deletes the user's rows of `group_members` and `app_passwords` and ends the sessions in the
+/// same transaction, so each access token of the user fails at once (spec 29a).
 ///
 /// # Errors
 ///
-/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `storage`.
+/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `last_owner`, `storage`.
 pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
     let id = auth.resolve_user(user)?;
     user_delete_from(auth, actor, &id, &cli_source())
+}
+
+/// The fields of the state "deleted" (spec 6a): `deleted` and `disabled` true, no power (`superuser` false, `role` the
+/// empty text, which `check_role` never gives), and no address or sign-in name, so both are free at once (Q2).
+fn deleted_state() -> Row {
+    [
+        ("deleted", DataValue::Bool(true)),
+        ("disabled", DataValue::Bool(true)),
+        ("superuser", DataValue::Bool(false)),
+        ("role", DataValue::Text(String::new())),
+        ("email", DataValue::Null),
+        ("username", DataValue::Null),
+        ("email_verified", DataValue::Bool(false)),
+    ]
+    .into_iter()
+    .map(|(field, value)| (field.to_string(), value))
+    .collect()
 }
 
 /// [`user_delete`] of the user `id`, with the source of the request in the event (R44).
@@ -994,15 +1021,47 @@ pub(crate) fn user_delete_from(auth: &Auth, actor: &Actor, id: &str, source: &So
     auth.admin_write_step();
     let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
     let (refusal, first) = checked(auth, &actor, &target, Act::Delete);
+    let op = Op::Update { collection: users()?, id: id.to_string().into(), set: deleted_state() };
     let (_, ended) = auth
         .db
-        .system_write_checked(first, vec![Op::Delete { collection: users()?, id: id.to_string().into() }], move |tx| {
+        .system_write_checked(first, vec![op], move |tx| {
+            // In the write, so a membership or an app password that came after the first read goes too. The change
+            // capture takes both deletes, so subscribers get them; `app_passwords_revoke` revokes each secret.
+            tx.execute("DELETE FROM group_members WHERE user = ?1", [&target])?;
+            tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&target])?;
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "deleted", now)?;
             note_from(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}), &source)?;
             Ok(ended)
         })
         .map_err(|error| refusal.or(error, map_guard))?;
     auth.after_end(ended);
+    Ok(())
+}
+
+/// `not_deleted` (409): the purge of a row that is not deleted.
+fn not_deleted() -> AuthError {
+    AuthError::new("not_deleted", 409, "only a deleted user can be purged")
+}
+
+/// `user.purge` (spec 6a): removes the `users` row `id` in the auth scope, only when it is in the state "deleted". Only
+/// the seeds call it (a rerun makes the user again with the same id); no route, socket op or CLI command purges a user
+/// (Q4). The foreign keys of the app then act, and `users_auth_change_delete` finds no private row left.
+///
+/// # Errors
+///
+/// `not_found`, `not_deleted`, `storage`.
+pub fn user_purge(auth: &Auth, id: &str) -> AuthResult<()> {
+    let refusal = Refusal::default();
+    let first = {
+        let (kept, target) = (refusal.clone(), id.to_string());
+        move |tx: &Transaction<'_>| {
+            let deleted: Option<bool> = tx.query_row("SELECT deleted FROM users WHERE id = ?1", [&target], |row| row.get(0)).optional()?;
+            // No row: the delete op is `not_found` (`map_guard`).
+            if deleted == Some(false) { Err(kept.refuse(not_deleted())) } else { Ok(()) }
+        }
+    };
+    let op = Op::Delete { collection: users()?, id: id.to_string().into() };
+    auth.db.system_write_checked(first, vec![op], |_| Ok::<(), WriteError>(())).map_err(|error| refusal.or(error, map_guard))?;
     Ok(())
 }
 

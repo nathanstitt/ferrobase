@@ -199,7 +199,8 @@ async fn revoke_refresh_reuse() {
     assert_open(&mut scene, a2).await;
 }
 
-/// Spec 29a, a delete of the user (the control socket): each socket of A closes with 4003.
+/// Spec 29a, a delete of the user (the control socket): each socket of A closes with 4003; the sessions stay as ended
+/// rows, and the `users` row stays in the state "deleted" (spec 6a).
 #[tokio::test]
 async fn revoke_delete() {
     let mut scene = Scene::start(SettingsPatch::default()).await;
@@ -207,6 +208,16 @@ async fn revoke_delete() {
     assert_eq!(deleted["ok"], true, "{deleted}");
     assert_revoked(&mut scene, a1, 4003, true).await;
     assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_eq!(ended_rows(&scene.auth, &scene.a.id), 2, "the session rows stay, ended");
+    let id = scene.a.id.clone();
+    let state: (bool, bool) = scene
+        .auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT deleted, disabled FROM users WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .expect("the row stays");
+    assert_eq!(state, (true, true));
 }
 
 /// Spec 29a, the idle limit: the trim after 30 idle days ends A's sessions and closes their sockets with 4003. B
@@ -571,6 +582,63 @@ async fn hello_races_revoke() {
     }
     assert_eq!(readies + refusals + closes, 1000);
     println!("hello_races_revoke: {readies} ready then closed, {closes} closed, {refusals} refused");
+}
+
+/// Spec 6a and 28, [`hello_races_revoke`] with a user delete: runs of a `hello` and the delete of its user at the same
+/// time. After both return, the hub holds no connection of the session; a `ready` that came first is followed by the
+/// close 4003, and a refused `hello` closes with 4003. Each run has its own user: a delete is final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hello_races_a_user_delete() {
+    const RUNS: usize = 300;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let actor = Actor::Cli { uid: 0 };
+    let (mut readies, mut refusals, mut closes) = (0, 0, 0);
+    for _ in 0..RUNS {
+        let user = auth
+            .make_user_with(ferrobase_auth::test_support::NewTestUser {
+                password: None,
+                ..ferrobase_auth::test_support::NewTestUser::default()
+            })
+            .await;
+        let service = auth.auth().clone();
+        let (id, actor_now) = (user.id.clone(), actor.clone());
+        let answer = ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::session_token(&service, &actor_now, &id, false))
+            .await
+            .expect("the task ends")
+            .expect("a session");
+        let session = answer.session.id.clone();
+        let (service, id, actor_now) = (auth.auth().clone(), user.id.clone(), actor.clone());
+        // The socket is open before the race: only the `hello` and the delete race.
+        let mut client = Client::connect_raw(auth.port()).await;
+        let hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": answer.access_token});
+        let delete = ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &actor_now, &id));
+        let (first, deleted) = tokio::join!(
+            async {
+                client.send(hello).await;
+                client.next_or_close().await
+            },
+            delete
+        );
+        deleted.expect("the task ends").expect("the delete");
+        assert_eq!(auth.hub().session_connections(&session), 0, "a connection of the deleted user's session: {first:?}");
+        match first {
+            Ok(ready) if ready["t"] == "ready" => {
+                readies += 1;
+                assert_eq!(client.close_before_pong().await, Some(4003));
+            }
+            Ok(refused) => {
+                refusals += 1;
+                assert!(["session_ended", "user_disabled"].contains(&refused["code"].as_str().unwrap_or_default()), "{refused}");
+                assert_eq!(client.close_code().await, Some(4003));
+            }
+            Err(code) => {
+                closes += 1;
+                assert_eq!(code, Some(4003));
+            }
+        }
+    }
+    assert_eq!(readies + refusals + closes, RUNS);
+    println!("hello_races_a_user_delete: {readies} ready then closed, {closes} closed, {refusals} refused");
 }
 
 /// The gap that [`hello_races_revoke`] rarely hits, made sure with a gate: the `hello` read the live session, then an

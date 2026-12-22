@@ -764,14 +764,28 @@ async fn control_user_ops() {
     let listed = result(&listed)["events"].as_array().expect("events").clone();
     assert!(!listed.is_empty() && listed.len() <= 5, "{listed:?}");
 
-    // delete: the access token fails at once.
+    // delete: the access token fails at once; the row stays in the state "deleted" with its name and no address (spec
+    // 6a), and the address is free: `user.create` with it makes a new user.
     let last = auth.sign_in(&test_user).await;
     let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": id}})).await;
     assert_eq!(result(&deleted), &json!({}));
     let reply = auth.http().with_bearer(&last.access_token).get("/api/auth/me").await;
     assert_eq!(reply.json()["error"]["code"], "session_ended");
-    let gone = auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": id}})).await;
-    assert_eq!(error_code(&gone), "not_found");
+    let row_id = id.clone();
+    let row: (String, bool, bool, Option<String>) = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT name, deleted, disabled, email FROM users WHERE id = ?1", [row_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+        })
+        .expect("the row stays");
+    assert_eq!(row, ("Cli User".to_string(), true, true, None));
+    let again = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "cli.user@example.test", "role": "member", "password": password}}))
+        .await;
+    assert_eq!(result(&again)["created"], true, "{again}");
+    assert_ne!(result(&again)["user"]["id"], id.as_str());
 
     // The events, each with the actor `cli` and the uid.
     let events = auth.events();
