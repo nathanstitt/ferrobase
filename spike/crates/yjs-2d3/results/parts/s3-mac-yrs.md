@@ -35,7 +35,7 @@ Checks: none failed
 
 Wall time 393 s.
 
-Marked by hand in fix round 1 (controller ruling): this run is not valid under R5 (other lanes built on the Mac), and it measured the latency from the scheduled tick. The verdict below replaces "pass: max 43.917 ms <= baseline max 127.444 ms + 70 ms".
+Marked by hand in fix round 1 (controller ruling): this run is not valid under R5 (other lanes built on the Mac), and it measured the latency from the scheduled tick. The verdict below replaces "pass: max 43.917 ms <= baseline max 127.444 ms + 70 ms". The label of the stale-twin row below was also changed by hand, from "S3 stale expectSeq refused atomically (mac)" to "S3 stale expectSeq refused atomically (a result check, not timed) (mac)"; its value "pass (3 of 3)" is unchanged. No other row was changed.
 
 VERDICT	S3 largest append latency, import runs vs baseline + 70 ms (mac)	yrs	not valid (R5: other builds ran); numbers, information only: import max 43.917 ms, baseline max 127.444 ms (from the tick)
 VERDICT	S3 stale expectSeq refused atomically (a result check, not timed) (mac)	yrs	pass (3 of 3)

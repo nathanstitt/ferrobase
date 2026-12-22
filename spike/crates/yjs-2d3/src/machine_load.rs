@@ -6,7 +6,7 @@
 //! half the cores. The load average also counts the threads of the run itself.
 //!
 //! `YJS_2D3_REQUIRE_IDLE=1`: a timed part first checks that no other build process runs; if one runs, it prints `busy`
-//! and stops (exit 3) with no part file.
+//! and stops with no part file (exit 1, the same code as an error: the printed `busy` line tells them apart).
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;

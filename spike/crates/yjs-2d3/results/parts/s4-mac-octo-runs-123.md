@@ -61,7 +61,7 @@ VERDICT	S4 p99 / max append latency per run (mac)	octo	not valid (R5: other buil
 
 VERDICT	S4 p99 / max append latency per run (mac)	octo	not valid (R5: other builds ran); numbers, information only: run 3: 78.101 ms / 248.058 ms (from the tick)
 
-Marked by hand in fix round 1 (controller ruling): these runs are not valid under R5 (other lanes built on the Mac), and they measured the latency from the scheduled tick. The verdict below replaces "pass: worst p99 78.101 ms <= 100 ms; WAL max 19.79 MiB < 256 MiB".
+Marked by hand in fix round 1 (controller ruling): these runs are not valid under R5 (other lanes built on the Mac), and they measured the latency from the scheduled tick. The verdict below replaces "pass: worst p99 78.101 ms <= 100 ms; WAL max 19.79 MiB < 256 MiB". The three "S4 p99 / max append latency per run (mac)" rows above (one after each run) were also changed by hand: each got "not valid (R5: other builds ran); numbers, information only: " at the start and " (from the tick)" at the end. Their old values were "run 1: 23.366 ms / 195.810 ms", "run 2: 19.749 ms / 83.942 ms" and "run 3: 78.101 ms / 248.058 ms"; the numbers are unchanged. No other row was changed.
 
 VERDICT	S4 worst p99 <= 100 ms and WAL < 256 MiB (mac)	octo	not valid (R5: other builds ran); numbers, information only: worst p99 78.101 ms (from the tick); WAL max 19.79 MiB
 
