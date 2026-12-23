@@ -3231,6 +3231,9 @@ impl DevSession {
         match event {
             // A native client is registered with its engine by its bundle request (`DevNative::bundle_for`).
             ClientEvent::Joined { client, platform, fingerprint } if platform != ClientPlatform::Web => {
+                if let Some(native) = platform.native() {
+                    self.shared.native.stock.said_hello(native, &client);
+                }
                 self.native_client(client, platform, NativeState::Connected, fingerprint);
             }
             ClientEvent::Gone { client, platform, .. } if platform != ClientPlatform::Web => {

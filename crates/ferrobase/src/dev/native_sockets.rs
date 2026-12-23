@@ -4,7 +4,8 @@
 //! The binary opens `/message` (its packager connection) and `/hot` (the stock HMR client) when its JavaScript starts,
 //! and also when the bundle failed and the red screen shows (fact N1). Neither socket can carry the secret. The server
 //! reads and drops each frame of both. It sends one frame only: [`RELOAD_FRAME`] on `/message`, when a platform must
-//! reload and has no dev socket (ruling R13): the JavaScript of the bundle did not start, so no shell can reload.
+//! reload and has no dev socket (ruling R13): the JavaScript of the bundle did not start, so no shell can reload. An app
+//! that loaded a good bundle and did not say `hello` yet is in its start, and gets no reload frame (G81).
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -100,6 +101,9 @@ pub struct StockSockets {
     hot_open: watch::Sender<usize>,
     /// The app ids of the bundle requests, by platform (at most [`MAX_APPS`] for each).
     apps: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+    /// The apps that are in their start, by platform (at most [`MAX_APPS`] for each): the app id of a good bundle
+    /// answer (empty when the request named no app), and the client id of that bundle. See [`StockSockets::started`].
+    starting: Mutex<BTreeMap<&'static str, BTreeMap<String, String>>>,
     /// `true` when the session ended: each socket closes, and no new socket opens.
     closing: watch::Sender<bool>,
 }
@@ -151,6 +155,7 @@ impl StockSockets {
             message_open: watch::Sender::new(0),
             hot_open: watch::Sender::new(0),
             apps: Mutex::default(),
+            starting: Mutex::default(),
             closing: watch::Sender::new(false),
         })
     }
@@ -161,6 +166,7 @@ impl StockSockets {
         if *self.closing.borrow() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        self.new_start(&query);
         let (reload, on_reload) = mpsc::channel(1);
         let place = {
             let mut sockets = lock(&self.message);
@@ -218,13 +224,65 @@ impl StockSockets {
         }
     }
 
+    /// Records that the server answered a good bundle to the app `app` (`None`: the request named no app) of `platform`,
+    /// for the client `client`: the app is in its start (G81). Its JavaScript runs, and its dev socket is not open yet,
+    /// so a reload by `/message` would make React Native tear down the context in the middle of the start. A starting
+    /// app gets no reload by `/message`; its dev socket says `hello` with the old build and gets `reload` through
+    /// itself. The start ends at that `hello` ([`StockSockets::said_hello`]), at a new `/message` socket of the app (a
+    /// new start), or at an error answer to a bundle request of the app ([`StockSockets::bundle_failed`]). When
+    /// [`MAX_APPS`] apps of the platform are in their start, a new app is not recorded: it gets the reload by
+    /// `/message`, as before.
+    pub fn started(&self, platform: Platform, app: Option<&str>, client: &str) {
+        let app = app.unwrap_or_default();
+        if app.len() > MAX_APP_ID {
+            return;
+        }
+        let mut starting = lock(&self.starting);
+        let apps = starting.entry(platform.as_str()).or_default();
+        if apps.len() < MAX_APPS || apps.contains_key(app) {
+            apps.insert(app.to_string(), client.to_string());
+        }
+    }
+
+    /// Records that a bundle request of the app `app` of `platform` got an error answer: the app shows a red screen, so
+    /// it is not in its start, and it gets the reload by `/message` (ruling R13).
+    pub fn bundle_failed(&self, platform: Platform, app: Option<&str>) {
+        if let Some(apps) = lock(&self.starting).get_mut(platform.as_str()) {
+            apps.remove(app.unwrap_or_default());
+        }
+    }
+
+    /// Records that the dev socket of the client `client` of `platform` said `hello`: the start of its app ended.
+    pub fn said_hello(&self, platform: Platform, client: &str) {
+        if let Some(apps) = lock(&self.starting).get_mut(platform.as_str()) {
+            apps.retain(|_, started| started != client);
+        }
+    }
+
+    /// A new `/message` socket with the query `query` is a new start of its app: the app is no longer in the start of
+    /// its last bundle. A socket that names no app (iOS) ends the start of each app of its platform.
+    fn new_start(&self, query: &MessageQuery) {
+        let Some(platform) = query.platform else { return };
+        let mut starting = lock(&self.starting);
+        let Some(apps) = starting.get_mut(platform.as_str()) else { return };
+        match &query.app {
+            Some(app) => {
+                apps.remove(app);
+            }
+            None => apps.clear(),
+        }
+    }
+
     /// Sends [`RELOAD_FRAME`] to each `/message` socket of `platform` (and to each socket with no platform), of the app
-    /// when the socket names one. The count.
+    /// when the socket names one. A socket of an app in its start ([`StockSockets::started`]) gets none; a socket that
+    /// names no app gets none while an app of the platform is in its start. The count.
     pub fn reload(&self, platform: Platform) -> usize {
         let apps = lock(&self.apps).get(platform.as_str()).cloned().unwrap_or_default();
+        let starting = lock(&self.starting).get(platform.as_str()).cloned().unwrap_or_default();
         lock(&self.message)
             .values()
             .filter(|socket| socket.query.takes(platform, &apps))
+            .filter(|socket| socket.query.app.as_ref().map_or(starting.is_empty(), |app| !starting.contains_key(app)))
             // A full channel already has a reload that waits.
             .filter(|socket| !matches!(socket.reload.try_send(()), Err(mpsc::error::TrySendError::Closed(()))))
             .count()
@@ -347,7 +405,7 @@ mod tests {
         tungstenite::{Error, Message},
     };
 
-    use super::{MAX_STOCK_FRAME, MAX_STOCK_SOCKETS, MessageQuery, RELOAD_FRAME, StockSockets, code_frame};
+    use super::{MAX_APPS, MAX_STOCK_FRAME, MAX_STOCK_SOCKETS, MessageQuery, RELOAD_FRAME, StockSockets, code_frame};
     use crate::dev::frames::SourceLine;
 
     type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -526,6 +584,66 @@ mod tests {
         // Both reloads went to it: one frame or two (a second reload before the first went out changes nothing).
         let frames = until_end(&mut unknown).await;
         assert!(!frames.is_empty() && frames.len() <= 2 && frames.iter().all(|frame| frame == RELOAD_FRAME), "{frames:?}");
+    }
+
+    /// G81: an app in its start gets no reload by `/message`; the start ends at the `hello` of its client, at an error
+    /// answer to its bundle request, or at a new `/message` socket of the app.
+    #[tokio::test]
+    async fn an_app_in_its_start_gets_no_reload_by_message() {
+        const APP: &str = "org.ferrobase.e2e.fixture";
+        let sockets = StockSockets::new();
+        let port = serve(sockets.clone()).await;
+        sockets.bundle_asked(Platform::Android, APP);
+        let android = open(port, &format!("/message?app={APP}")).await.unwrap();
+        let ios = open(port, "/message?role=ios").await.unwrap();
+        sockets.until_message_sockets(2).await;
+        // A good bundle of each platform: no reload goes to either app.
+        sockets.started(Platform::Android, Some(APP), "client-a");
+        sockets.started(Platform::Ios, Some(APP), "client-i");
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        assert_eq!(sockets.reload(Platform::Ios), 0);
+        // A `hello` of another client, or of the client on another platform, ends no start.
+        sockets.said_hello(Platform::Android, "client-other");
+        sockets.said_hello(Platform::Ios, "client-a");
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        // The `hello` of the client ends the start.
+        sockets.said_hello(Platform::Android, "client-a");
+        assert_eq!(sockets.reload(Platform::Android), 1);
+        // An error answer after a good one (a new engine whose first build failed) ends the start.
+        assert_eq!(sockets.reload(Platform::Ios), 0);
+        sockets.bundle_failed(Platform::Ios, Some(APP));
+        assert_eq!(sockets.reload(Platform::Ios), 1);
+        // A new `/message` socket of the app is a new start: the start of the last bundle ended.
+        sockets.started(Platform::Android, Some(APP), "client-b");
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        let again = open(port, &format!("/message?app={APP}")).await.unwrap();
+        sockets.until_message_sockets(3).await;
+        assert_eq!(sockets.reload(Platform::Android), 2);
+        // A request with no `app=` holds the sockets that name no app, and not the sockets of an app.
+        sockets.started(Platform::Ios, None, "client-n");
+        sockets.started(Platform::Android, None, "client-n2");
+        assert_eq!(sockets.reload(Platform::Ios), 0);
+        assert_eq!(sockets.reload(Platform::Android), 2);
+        for mut socket in [android, ios, again] {
+            socket.close(None).await.unwrap();
+            let frames = until_end(&mut socket).await;
+            assert!(frames.iter().all(|frame| frame == RELOAD_FRAME), "{frames:?}");
+        }
+    }
+
+    #[test]
+    fn the_apps_in_their_start_are_at_most_16_for_each_platform() {
+        let sockets = StockSockets::new();
+        for index in 0..MAX_APPS + 4 {
+            sockets.started(Platform::Android, Some(&format!("app.{index}")), &format!("client-{index}"));
+        }
+        // The same app again takes no new place: its newest client replaces the old one.
+        sockets.started(Platform::Android, Some("app.0"), "client-new");
+        sockets.started(Platform::Android, Some(&"x".repeat(super::MAX_APP_ID + 1)), "client-long");
+        let starting = super::lock(&sockets.starting);
+        let apps = &starting[Platform::Android.as_str()];
+        assert_eq!(apps.len(), MAX_APPS);
+        assert_eq!(apps.get("app.0").map(String::as_str), Some("client-new"));
     }
 
     #[tokio::test]

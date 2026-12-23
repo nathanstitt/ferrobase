@@ -255,6 +255,8 @@ What the developer sees on the device (the rules of "What goes to the page" and 
 | A syntax error, then its fix | The red screen, then a hot update that removes it |
 | `--no-fast-refresh` | Each JavaScript change reloads the app |
 
+A change while the app starts (it loaded its bundle, and its JavaScript did not connect to the dev server yet) does not stop the start: the app reloads when it connects. If the JavaScript of a good bundle stops before it connects, start the app again.
+
 Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
 #### Stack traces on a phone

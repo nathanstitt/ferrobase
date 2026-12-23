@@ -393,9 +393,11 @@ impl NativeRoutes {
         };
         self.warn_production_values(client, query);
         // The app's native id (spec 16): a reload by `/message` goes to the sockets of the apps that asked.
+        let mut app = None;
         for pair in query.unwrap_or_default().split('&') {
-            if let Some(app) = pair.strip_prefix("app=") {
-                self.stock.bundle_asked(platform, app);
+            if let Some(value) = pair.strip_prefix("app=") {
+                self.stock.bundle_asked(platform, value);
+                app.get_or_insert_with(|| value.to_string());
             }
         }
         let started = Instant::now();
@@ -405,7 +407,7 @@ impl NativeRoutes {
         let answer = {
             let routes = self.clone();
             let sent = sent.clone();
-            async move { routes.bundle_answer(&gate, platform, &sent).await }
+            async move { routes.bundle_answer(&gate, platform, app.as_deref(), &sent).await }
         };
         let response = if is_multipart { self.multipart_answer(answer) } else { plain(answer.await) };
         let events = self.events.clone();
@@ -465,11 +467,12 @@ impl NativeRoutes {
     }
 
     /// The bundle of the last good build of the engine of `gate`, after the task that runs: the head line of a new
-    /// client, then the lowered text; else the JSON error with 500.
-    async fn bundle_answer(&self, gate: &NativeGate, platform: Platform, sent: &Sent) -> BundleAnswer {
-        let failed = |errors: &[Diagnostic]| BundleAnswer::Error {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            body: BundleErrorBody::build_failed(errors, &self.app),
+    /// client, then the lowered text; else the JSON error with 500. The app `app` of the request is in its start after
+    /// a good answer, and not after an error (G81, [`StockSockets::started`]).
+    async fn bundle_answer(&self, gate: &NativeGate, platform: Platform, app: Option<&str>, sent: &Sent) -> BundleAnswer {
+        let failed = |errors: &[Diagnostic]| {
+            self.stock.bundle_failed(platform, app);
+            BundleAnswer::Error { status: StatusCode::INTERNAL_SERVER_ERROR, body: BundleErrorBody::build_failed(errors, &self.app) }
         };
         // Review 15, item 3: the lock of the engine is held only to take a handle of the engine and its offset. A task
         // that runs holds the lock, so the request waits for its end; the lowering step runs after the lock is let go,
@@ -496,6 +499,7 @@ impl NativeRoutes {
         let head = head_line(&self.session, &numbered, platform, &client, self.secret.expose());
         let bytes = (head.len() + numbered.build_text.len()) as u64;
         *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(SentBundle { build: numbered.build, bytes, map: numbered.map.clone() });
+        self.stock.started(platform, app, &client);
         BundleAnswer::Code { head, text: numbered.build_text }
     }
 

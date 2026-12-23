@@ -835,6 +835,92 @@ async fn reload_goes_to_message_only_when_the_platform_has_no_dev_socket() {
     h.stop().await;
 }
 
+/// A new route file: a full build and a `reload` (the change of the report of G81).
+fn new_route(h: &Harness) -> ferrobase::dev::change::FileChange {
+    h.write("app/late.tsx", "export default function Late() {\n    return 'MARKER_LATE'\n}\n")
+}
+
+/// Reads the events up to the next `native` event of the state `state`.
+async fn until_native(h: &mut Harness, state: ferrobase::dev::events::NativeState) {
+    loop {
+        if matches!(h.event().await, Event::Native { state: found, .. } if found == state) {
+            return;
+        }
+    }
+}
+
+/// G81: the binary opens `/message` and loads a good bundle; its JavaScript starts, and the dev socket of the shell
+/// is not open yet. A change in that window gives no reload by `/message` (React Native would tear down the context
+/// in the middle of its start). The late dev socket says `hello` with the old build and gets `reload` through itself.
+async fn a_started_app_gets_no_reload_by_message(platform: Platform, message_query: &str) {
+    let mut h = Harness::start_native(&[platform], &[], |_| {}).await;
+    h.web_only = true;
+    let message = h.stock_socket(message_query).await;
+    h.stock.until_message_sockets(1).await;
+    let response = h.get_with(&format!("/index.bundle?platform={}&dev=true&minify=false&app={APP_ID}", platform.as_str()), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let head = head_of(&body(response).await);
+    h.send_one(new_route(&h));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { action: Action::Reload, .. })), "{events:?}");
+    let (_phone, first) = h.phone_hello(&head, head["build"].as_u64().unwrap()).await;
+    assert_eq!(first["t"], "reload", "the late dev socket of the old build got no reload: {first}");
+    assert_eq!(message.close_and_read().await, Vec::<String>::new(), "a starting app got a reload by /message");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_starting_android_app_gets_no_reload_by_message() {
+    a_started_app_gets_no_reload_by_message(Platform::Android, &android_message(APP_ID)).await;
+}
+
+#[tokio::test]
+async fn a_starting_ios_app_gets_no_reload_by_message() {
+    a_started_app_gets_no_reload_by_message(Platform::Ios, "/message?role=ios").await;
+}
+
+/// R13 stays: an app whose dev socket was open and closed (its JavaScript is gone) gets the reload by `/message`.
+#[tokio::test]
+async fn an_app_whose_dev_socket_closed_gets_the_reload_by_message() {
+    let mut h = ios().await;
+    let message = h.stock_socket("/message?role=ios").await;
+    h.stock.until_message_sockets(1).await;
+    let response = h.get_with(&format!("/index.bundle?platform=ios&dev=true&minify=false&app={APP_ID}"), None).await;
+    let head = head_of(&body(response).await);
+    let (phone, ready) = h.phone_hello(&head, head["build"].as_u64().unwrap()).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    phone.close().await;
+    until_native(&mut h, ferrobase::dev::events::NativeState::Gone).await;
+    h.send_one(new_route(&h));
+    h.engine_events(2).await;
+    assert_eq!(message.close_and_read().await, [RELOAD_FRAME], "an app with no JavaScript got no reload");
+    h.stop().await;
+}
+
+/// R13 stays: an app whose bundle request got the JSON error of a failed build (its red screen) gets the reload by
+/// `/message` when the fix comes. Its `/message` socket opened before the request, so no new socket marks a new start.
+/// (An engine serves its last good build after a failed task, so an error answer comes only from an engine with no
+/// good build; the unit tests of `native_sockets` cover an error answer after a good one.)
+#[tokio::test]
+async fn an_app_whose_bundle_request_failed_gets_the_reload_by_message() {
+    let mut h = Harness::start_native(&[Platform::Android], &[("app/index.tsx", BROKEN_HOME)], |_| {}).await;
+    h.web_only = true;
+    let first = h.engine_events(1).await;
+    assert!(matches!(first[..], [Event::Failed { platform: ClientPlatform::Android, .. }]), "{first:?}");
+    let message = h.stock_socket(&android_message(APP_ID)).await;
+    h.stock.until_message_sockets(1).await;
+    let bundle = format!("/index.bundle?platform=android&dev=true&minify=false&app={APP_ID}");
+    assert_eq!(h.get_with(&bundle, None).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let good = std::fs::read_to_string(repo().join("e2e-native/fixture/app/index.tsx")).unwrap();
+    h.send_one(h.write("app/index.tsx", &good));
+    let events = h.engine_events(2).await;
+    let android =
+        events.iter().any(|event| matches!(event, Event::Built { platform: ClientPlatform::Android, action: Action::Reload, .. }));
+    assert!(android, "{events:?}");
+    assert_eq!(message.close_and_read().await, [RELOAD_FRAME], "the red screen got no reload");
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn the_hot_socket_gets_no_frame() {
     let mut h = ios().await;
