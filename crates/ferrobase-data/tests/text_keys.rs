@@ -183,7 +183,7 @@ fn db_sql_can_call_fold_and_natural() {
         Database::open(&dir.path().join("data"), schema, Options { durability: ferrobase_data::Durability::Off, ..Options::default() })
             .unwrap();
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let origin = Origin { request_id: "text-keys".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("text-keys".into(), None);
     let rows =
         db.sql(origin, "SELECT fold(?) AS f, natural(?) AS n", &[SqlValue::Text("Straße".into()), SqlValue::Text("A-007".into())]).unwrap();
     assert_eq!(rows.len(), 1);

@@ -603,7 +603,7 @@ fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
         let pool = server.pool.clone();
         server.runtime.block_on(async move {
             let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Route)).await.expect("a place").expect("a place");
-            let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+            let origin = ferrobase_data::Origin::new(String::new(), None);
             let call = TopCall {
                 target: TopTarget::ChannelRule { index, of: ChannelRuleOf { channel: "notes.a".to_string(), rule: use_of } },
                 input: json!({ "user": { "id": test_id("alice"), "role": "member" }, "key": null }).to_string(),
@@ -678,6 +678,23 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
     let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
     let answer = answer.unwrap_or_else(|_| panic!("the call did not answer in {HANG_GUARD:?}"));
     assert_eq!(answer.map(|answer| answer.value), Ok(json!(test_id("bob"))));
+}
+
+/// A rule acts only for its user and is no route or rpc call: it has no `ctx.auth`, and the raw request `auth.events` is
+/// `unavailable_here` in it (the read of the audit log by managers, Task 4). The service is never called.
+#[test]
+fn a_rule_has_no_read_of_the_audit_log() {
+    let server = server(
+        "channels.define('notes.audit', { subscribe: async (ctx) => {
+    const answer = JSON.parse(await __test.request(JSON.stringify({ op: 'auth.events', h: 1 })))
+    return ctx.auth === undefined && answer.error !== undefined && answer.error.code === 'unavailable_here'
+} })
+",
+    );
+    let events = Arc::new(support::RecordingEvents::default());
+    server.pool.attach_auth_events(events.clone());
+    assert!(server.decides("notes.audit", RuleUse::Subscribe, None, "alice"));
+    assert!(events.calls().is_empty(), "a rule never reaches the service");
 }
 
 // Task 6: `channels.publish`.

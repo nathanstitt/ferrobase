@@ -1,0 +1,93 @@
+[package]
+name = "ferrobase-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autotests = false
+publish = false
+description = "The router of many orgs: it places each org on a shard process, opens and parks orgs, and sends each request to the shard of its org (plan 9-2). It is outside the core: no core crate depends on it."
+
+[[bin]]
+name = "ferrobase-router"
+path = "src/main.rs"
+
+[features]
+# The test seams of the router (plan 9-2, ruling 41): a test can give the uids that `Root::check` compares with.
+# Production cannot select them: no flag and no setting turns them on.
+test-support = []
+
+[dependencies]
+# `front`: the service of each connection of the front (an axum fallback, as the shard's HTTP socket serves).
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+# `front`: the HTTP/1.1 loop of a public connection, with the head, progress and linger limits (checklist 26).
+ferrobase-tls = { path = "../ferrobase-tls" }
+# `admin.rs`: the HTTP/1.1 of the admin socket, server and client (ruling 32). The features are in the lock already.
+hyper = { workspace = true, features = ["server", "client", "http1"] }
+hyper-util.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+# `admin.rs`: the limit of a request runs on a `Timer`, so a test moves it with its own clock (Global Constraints).
+ferrobase-sync = { path = "../ferrobase-sync" }
+# `store.rs`: the one module that opens SQLite (`ferrobase_data::connection`, ruling 4), and the ULID of an org id.
+ferrobase-data = { path = "../ferrobase-data" }
+# `serve`: the router's own log goes to stderr and to its log database `<root>/control/db/logs.sqlite` (ruling 23).
+ferrobase-log = { path = "../ferrobase-log" }
+# `store.rs`: the writer thread and the blocking reads of the control store.
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `store.rs`: the random part of an org id.
+getrandom.workspace = true
+# `backups.rs`: `CronSpec::next_after` of `backup.schedule` (ruling 22); `create.rs` and `packages.rs`: the
+# `FERROBASE_*` name of a key (`Registry::env_name`).
+ferrobase-config = { path = "../ferrobase-config" }
+# The org name rule (ruling 24), also for the names of plans and apps.
+ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
+ipnet.workspace = true
+# `store.rs`: the connections of the control store.
+rusqlite.workspace = true
+serde.workspace = true
+# `private_temp.rs`: each temporary directory of production code, with mode 0700.
+tempfile.workspace = true
+thiserror.workspace = true
+# `store.rs`: the answer of the writer thread to an async caller.
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+# `helper`: the log of the root helper goes to stderr only (journald), with no database (Task 3b).
+tracing-subscriber.workspace = true
+# `build_key.rs` and the `Hello` of the helper: the hash of the inputs of a build and of the `ferrobase` binary.
+sha2.workspace = true
+
+# `user`: the effective uid and the passwd lookup of the uid checks (ruling 26). `fs` and `dir`: the walk of the root
+# helper by descriptors (`openat`, `fstat`, `fstatat`, `fchown`, `fchownat`, `fchmod`, `mkdirat`, `renameat`,
+# `unlinkat`, `Dir::from_fd`, `umask`). `signal`: the signal to the process group of a child. `resource`: the
+# `RLIMIT_NOFILE` check of the start (checklist 42). Safe functions only: the workspace's `unsafe_code = "forbid"` holds.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["user", "fs", "dir", "signal", "resource"] }
+
+[dev-dependencies]
+# The test seams of the crate (ruling 41), as `crates/ferrobase/Cargo.toml` does for its own.
+ferrobase-router = { path = ".", features = ["test-support"] }
+# `tests/settings.rs`: the `warn` of the uid checks.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+# `tests/org_ops.rs` G1: the parts of the one-time link of a create.
+url.workspace = true
+# `tests/admin.rs`: the `TestClock` of the request limit and `HANG_GUARD` (a dev-dependency only, ruling 54: it pulls in
+# `ferrobase-js`).
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+# `tests/common`: `waitpid` of a child that the end of a runtime must kill (D3).
+nix = { version = "=0.30.1", default-features = false, features = ["process"] }
+# `tests/front.rs` F17: the head and idle limits of the front run on tokio's clock, which the test pauses.
+tokio = { workspace = true, features = ["test-util"] }
+# `tests/end_to_end.rs` E1-E3: the sync client of the core tests (a WebSocket with the protocol frames) through the front.
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true

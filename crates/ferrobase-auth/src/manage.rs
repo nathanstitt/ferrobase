@@ -1,4 +1,5 @@
-//! Who manages users (spec 6), and the reads of the admin routes R39 and R48 (spec 12.7). [`allow`] is the one check of
+//! Who manages users (spec 6), and the read of the admin route R39 (spec 12.7; R48 reads through
+//! [`events_read`](crate::events_read)). [`allow`] is the one check of
 //! an actor on a target; each op of [`ops`](crate::ops) calls it when the actor is a user, and the admin routes call it
 //! for the actor alone before they read a target.
 use std::sync::{Arc, Mutex, PoisonError};
@@ -6,11 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ferrobase_data::WriteError;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::{
     AuthError, AuthResult,
-    account::{EventView, EventsPage},
     service::{Actor, Auth},
     sessions::storage,
     settings::AuthSettings,
@@ -101,7 +100,7 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
     }
     let own = target.is_some_and(|target| target.id == id.as_str());
     let rank = settings.role_rank(role);
-    let manager = rank < settings.roles.len() && settings.manager_roles.iter().any(|each| each == role);
+    let manager = is_manager(settings, role);
     let below = |other: &str| settings.role_rank(other) > rank;
     let target_below = target.is_none_or(|target| !target.superuser && below(&target.role));
     let passes = match act {
@@ -115,6 +114,11 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
         }
     };
     if passes { Ok(()) } else { Err(forbidden()) }
+}
+
+/// The `manager` term of [`allow`] (spec 3, 6): `role` is in `auth.managerRoles` and in `auth.roles`.
+pub(crate) fn is_manager(settings: &AuthSettings, role: &str) -> bool {
+    settings.role_rank(role) < settings.roles.len() && settings.manager_roles.iter().any(|each| each == role)
 }
 
 /// The refusal of a check inside a write transaction: the check gives the writer an error, so that the batch rolls
@@ -362,45 +366,5 @@ impl Auth {
         users.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         let next = if more { users.last().map(|user| user.id.clone()) } else { None };
         Ok(UsersPage { users, next })
-    }
-
-    /// R48: a page of the events of each user, newest first, before the event id `before`, with the filters `user` and
-    /// `event`.
-    ///
-    /// # Errors
-    ///
-    /// `storage`.
-    pub fn admin_events(&self, user: Option<String>, event: Option<String>, before: Option<i64>, limit: u32) -> AuthResult<EventsPage> {
-        let before = before.unwrap_or(i64::MAX);
-        let limit = i64::from(limit.clamp(1, crate::account::EVENTS_PAGE));
-        let mut events: Vec<EventView> = self
-            .db
-            .auth_read(move |conn| {
-                conn.prepare(
-                    "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail, user FROM _auth_events \
-                     WHERE (?1 IS NULL OR user = ?1) AND (?2 IS NULL OR event = ?2) AND id < ?3 ORDER BY id DESC LIMIT ?4",
-                )?
-                .query_map(params![user, event, before, limit + 1], |row| {
-                    let detail: String = row.get(8)?;
-                    Ok(EventView {
-                        id: row.get(0)?,
-                        at: row.get(1)?,
-                        event: row.get(2)?,
-                        user: row.get(9)?,
-                        actor: row.get(3)?,
-                        session: row.get(4)?,
-                        api_token: row.get(5)?,
-                        ip: row.get(6)?,
-                        user_agent: row.get(7)?,
-                        detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
-                    })
-                })?
-                .collect()
-            })
-            .map_err(storage)?;
-        let more = i64::try_from(events.len()).unwrap_or(i64::MAX) > limit;
-        events.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        let next = if more { events.last().map(|event| event.id) } else { None };
-        Ok(EventsPage { events, next })
     }
 }

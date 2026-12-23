@@ -5,7 +5,10 @@
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 pub mod app;
 mod app_users;
+pub mod audit_settings;
+pub mod audit_trim;
 pub mod auth_command;
+pub mod auth_events_service;
 mod backend;
 pub mod backup_command;
 pub mod backup_service;
@@ -22,6 +25,7 @@ pub mod convert_bridge;
 pub mod convert_settings;
 pub mod core_package;
 pub mod data_command;
+pub mod data_http;
 pub mod dev;
 pub mod file_settings;
 pub mod files_command;
@@ -67,6 +71,7 @@ pub mod rust_packages;
 pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
+mod seat_code;
 pub mod seed_command;
 pub mod seed_run;
 pub mod seed_settings;
@@ -259,6 +264,8 @@ pub struct Settings {
     pub tls: tls_settings::TlsSettings,
     /// The convert service (`convert.*`).
     pub convert: ferrobase_convert::service::ConvertSettings,
+    /// The retention of the audit log (`audit.*`).
+    pub audit: audit_settings::AuditSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
     /// puts its own delivery here, from the `log_routes` of its embedding (`Instance::open`, plan 9-1, ruling 16).
@@ -1307,6 +1314,8 @@ struct Started {
     listeners: std::collections::BTreeMap<String, u16>,
     /// The JS listeners (plan 3c-2): they stop after the sync sockets and before the Rust packages.
     js_listeners: listener_service::JsListeners,
+    /// The call service that the hub has: the v1 data API uses the same one.
+    calls: Arc<dyn ferrobase_sync::calls::Calls>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1757,6 +1766,8 @@ async fn start(
         rust_channels,
         commit,
         channels,
+        // `serve` builds its call service below, on the live generation.
+        calls: _,
     } = backend::finish_backend(
         opened,
         &inputs,
@@ -1781,6 +1792,22 @@ async fn start(
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
     let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
     hub.attach_server_code(server_code.clone());
+    // After each replacement of the live generation (a reload, a grant change, an operation), the writer gets the audit
+    // entries of its pool (registry `ferrobase.audit`), with the number of the generation as the stamp: the writer ignores an
+    // install that an operation made old. The task ends with the live value. No `live.replace` runs before this line (the
+    // first is the write stamp below, and the reload and the operations start later), so the watch misses no change.
+    let live_pool: ferrobase_js::audit::CurrentPool = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || {
+            let current = live.upgrade()?.current();
+            Some((current.number, current.pool.clone()))
+        })
+    };
+    ferrobase_js::audit::follow(live_pool, live.replaced(), Arc::downgrade(&database))
+        .map_err(|error| anyhow::anyhow!("the follower of the audit entries did not start: {}", error.message))?;
+    // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
+    // `finish_backend`.
+    seat_code::attach_live(&database, server_code.clone(), &live);
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);
@@ -1799,7 +1826,8 @@ async fn start(
         .with_rust(rust_channels.clone())
         .with_code(server_code.clone()),
     ));
-    hub.attach_calls(Arc::new(
+    // The v1 data API calls the same functions (plan remote-cli-1, Task 13): one call service for the socket and HTTP.
+    let calls: Arc<dyn ferrobase_sync::calls::Calls> = Arc::new(
         calls_service::LiveCalls::new(
             calls_pool,
             Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
@@ -1807,7 +1835,8 @@ async fn start(
         )
         .with_rust(rust_functions.clone())
         .with_code(server_code),
-    ));
+    );
+    hub.attach_calls(calls.clone());
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());
     // A native client sends the update id of its bundle: the hub refuses an update that the store holds on a line whose
@@ -2145,6 +2174,7 @@ async fn start(
         rust: rust_running,
         listeners: listener_ports,
         js_listeners,
+        calls,
     })
 }
 

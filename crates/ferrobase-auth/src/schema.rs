@@ -119,7 +119,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS "_oauth_flows_code_hash" ON "_oauth_flows" ("c
 CREATE INDEX IF NOT EXISTS "_oauth_flows_expires_at" ON "_oauth_flows" ("expires_at");
 CREATE TABLE IF NOT EXISTS "_auth_events" (
     "id" INTEGER PRIMARY KEY, "at" INTEGER NOT NULL, "event" TEXT NOT NULL, "user" TEXT, "actor" TEXT, "session" TEXT,
-    "api_token" TEXT, "ip" TEXT NOT NULL, "user_agent" TEXT NOT NULL, "detail" TEXT NOT NULL
+    "api_token" TEXT, "ip" TEXT NOT NULL, "user_agent" TEXT NOT NULL, "detail" TEXT NOT NULL,
+    "subject_superuser" INTEGER NOT NULL CHECK ("subject_superuser" IN (0, 1)),
+    "impersonation" INTEGER NOT NULL CHECK ("impersonation" IN (0, 1))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS "_auth_events_user_at" ON "_auth_events" ("user", "at");
 CREATE INDEX IF NOT EXISTS "_auth_events_at" ON "_auth_events" ("at");
@@ -214,10 +216,17 @@ WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NE
  AND ferrobase_auth_scope() = 0
 BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
     ),
+    // A change of role and the loss of `superuser` change the trust in the account: on each path, in the commit of the
+    // change, each open mail token and the live OTP code of the user go (review 23, item 1; final review of 1c, item 5),
+    // so that a caller reads the effect after its own write. The change worker does the rest (sockets, impersonation).
     (
         "users_auth_change_role",
         r#"CREATE TRIGGER "users_auth_change_role" AFTER UPDATE OF "role" ON "users" WHEN OLD."role" IS NOT NEW."role"
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); END"#,
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role');
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+END"#,
     ),
     (
         // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
@@ -236,7 +245,11 @@ END"#,
     (
         "users_auth_change_superuser",
         r#"CREATE TRIGGER "users_auth_change_superuser" AFTER UPDATE OF "superuser" ON "users" WHEN OLD."superuser" = 1 AND NEW."superuser" = 0
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed'); END"#,
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed');
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+END"#,
     ),
     // The private rows of the user go too: the "cascade" of spec 5.2 (see the module documentation).
     (
@@ -416,6 +429,30 @@ pub fn install(db: &Database) -> AuthResult<()> {
         }
         drop(other);
         tx.execute_batch(TABLES)?;
+        // `CREATE TABLE IF NOT EXISTS` keeps a table of an older shape. The product has no upgrade path: such a table
+        // stops the start (the plan of the read by managers, ruling 6).
+        let marked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_auth_events') \
+             WHERE name = 'subject_superuser' AND type = 'INTEGER' AND \"notnull\" = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !marked {
+            return Err(WriteError::Storage(
+                "the table _auth_events has an older shape (no subject_superuser); start with a new data directory".into(),
+            ));
+        }
+        let impersonation: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_auth_events') \
+             WHERE name = 'impersonation' AND type = 'INTEGER' AND \"notnull\" = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !impersonation {
+            return Err(WriteError::Storage(
+                "the table _auth_events has an older shape (no impersonation); start with a new data directory".into(),
+            ));
+        }
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {
             // A database that is older than the table has none yet when `install` runs before the core migrations: at a

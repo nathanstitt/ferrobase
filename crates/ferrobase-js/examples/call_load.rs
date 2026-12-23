@@ -158,7 +158,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
     let call = TopCall {
         target: TopTarget::Job { package, name },
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
-        origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+        origin: Origin::new("call-load".to_string(), None),
         limit: Duration::from_secs(60),
         job: Some("load".to_string()),
         route: None,
@@ -220,7 +220,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         parent: None,
         target: CallTarget::Job { index },
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
-        origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+        origin: Origin::new("call-load".to_string(), None),
         deadline: Instant::now() + Duration::from_secs(3600),
         cpu: None,
         events: events.into(),

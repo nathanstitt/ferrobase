@@ -669,6 +669,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "push.apns.teamId" | "push.apns.keyId" | "push.apns.topic" => plain(Value::Null),
         "log.sqliteLevel" => plain(json!(level_name(log.sqlite_level))),
         "log.keepDays" => plain(json!(log.keep_days)),
+        "audit.keepDays" => plain(json!(crate::audit_settings::DEFAULT_KEEP_DAYS)),
+        "audit.maxPerRecord" => plain(json!(crate::audit_settings::DEFAULT_MAX_PER_RECORD)),
         "log.sentry.environment" => plain(json!(log.sentry_environment)),
         "log.sentry.sampleRate" => plain(json!(log.sentry_sample_rate)),
         "backup.schedule" => plain(json!(backup.schedule)),

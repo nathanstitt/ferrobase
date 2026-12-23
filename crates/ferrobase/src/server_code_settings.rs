@@ -280,7 +280,8 @@ impl ServerCodeSettings {
             // The guards read `guard` (one op), and `transaction` and `wall` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
-            // A Rust package of the server adds its declarations here later; the core declares none.
+            // Set after the app loads: the core registry `ferrobase.audit`, then the declarations of the Rust packages
+            // (`App::catalogue`).
             registries: ferrobase_js::Catalogue::empty(),
             // The binary sets it from the settings of the packages after the app loads (Task 5).
             package_config: Arc::default(),

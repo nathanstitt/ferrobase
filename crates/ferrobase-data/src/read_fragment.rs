@@ -35,7 +35,7 @@ use crate::{
     names::CollectionName,
     raw_sql::SqlValue,
     rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, cannot_be_null},
-    rule_sql::{Class, Context, class_of, compiles, exists_parts, exists_sql},
+    rule_sql::{Class, Context, audit_target_sql, class_of, compiles, exists_parts, exists_sql},
     scalar::{Scalar, User},
     schema::Schema,
 };
@@ -214,9 +214,7 @@ pub(crate) fn fragment(
     let condition = numbered(fold.row_rule(own.rules.read.as_ref())?.into_sql(), params)?;
     let sql = format!("(SELECT {} FROM main.\"{table}\" AS {ROW_ALIAS} WHERE {condition})", select.join(", "));
     let mut collections = BTreeSet::from([collection.clone()]);
-    if let Some(read) = &own.rules.read {
-        collections.extend(read.dependencies());
-    }
+    collections.extend(schema.read_dependencies(collection));
     let made = Fragment { sql, tables: fold.tables, collections };
     cache.by_collection.insert(collection.clone(), made.clone());
     Ok(made)
@@ -373,7 +371,17 @@ impl Fold<'_, '_> {
             RuleTree::And(items) => combine(items.iter().map(|item| self.tree(item)).collect::<Result<_, _>>()?, true),
             RuleTree::Or(items) => combine(items.iter().map(|item| self.tree(item)).collect::<Result<_, _>>()?, false),
             RuleTree::Not(inner) => self.tree(inner)?.not(),
+            RuleTree::AuditTarget => self.audit_target(),
         })
+    }
+
+    /// The `_auditTarget` of the read rule of `audit` (`compiles` allows it nowhere else), as the rule compiler writes it.
+    /// Its branches read `users` and each registered collection, its parent and the tables of their read rules: the
+    /// collections of [`Schema::read_dependencies`].
+    fn audit_target(&mut self) -> Part {
+        let schema = self.context.schema;
+        self.tables.extend(schema.read_dependencies(self.context.own_name).iter().map(CollectionName::table));
+        Part::Sql(audit_target_sql(&self.context, &mut self.next))
     }
 
     fn exists(&mut self, exists: &Exists) -> Result<Part, QueryError> {

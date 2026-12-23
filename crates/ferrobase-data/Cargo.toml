@@ -58,7 +58,8 @@ proptest.workspace = true
 tempfile.workspace = true
 # The probe of fact B3 (part 1e-2).
 percent-encoding.workspace = true
-# `trace`: a capture that records the spans that it closes (fix I).
+# `trace`: a capture that records the spans that it closes (fix I), and of the log events of the writer thread
+# (`tests/dry_run.rs`, test D4).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [[test]]

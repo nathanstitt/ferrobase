@@ -112,10 +112,16 @@ ferrobase-s3 = { path = "../ferrobase-s3" }
 ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# The wire types of the shard's sockets, exported again as `shard::protocol` (plan 9-2, ruling 24).
+ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 # The hidden `convert-worker` command (`main` runs it as its first step).
 ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.
 ferrobase-log = { path = "../ferrobase-log" }
+# `ferrobase remote`: the client of an app server over the network. The binary gives it the arguments after `remote`.
+ferrobase-remote = { path = "../ferrobase-remote" }
+# `shard` closes its inherited descriptors before its runtime (plan 9-2, ruling R-6-D1b).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 rusqlite.workspace = true
 # `--fetch-allow-cidr`: the type of the ranges of the flag.
 ipnet.workspace = true
@@ -219,9 +225,9 @@ rustls-webpki.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 
-# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
+# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`); a listener test reads `IPV6_V6ONLY` (`net`).
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["signal"] }
+nix = { version = "=0.30.1", default-features = false, features = ["signal", "net"] }
 
 [lints]
 workspace = true

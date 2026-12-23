@@ -221,6 +221,8 @@ async fn no_header_two_headers_or_an_unknown_org_is_421() {
         assert_eq!(twin.status, 200, "the twin before {what}: {twin:?}");
         let refused = conn.send("GET", &path, headers, None).await;
         assert_eq!((refused.status, refused.code()), (421, "misdirected"), "{what}: {refused:?}");
+        assert_eq!(refused.shard_answer, ["1"], "{what}: the shard marks its own answer (ruling R-7-1)");
+        assert!(twin.shard_answer.is_empty(), "the twin: an answer of the app has no mark: {twin:?}");
         for name in ["acme", "other", "Acme", "ACME", "beta"] {
             assert!(!refused.text.contains(name), "{what}: the answer names no org: {}", refused.text);
         }
@@ -239,7 +241,8 @@ async fn no_header_two_headers_or_an_unknown_org_is_421() {
     scene.stop().await;
 }
 
-/// H3 (ruling 18): the router of the org never sees the header, and each request has the peer `127.0.0.1:0`. The test
+/// H3 (ruling 18; plan 9-2, ruling R-7-1): the router of the org never sees the header, and each request has the peer
+/// `127.0.0.1:0`; the mark of an answer of the shard itself that the app sets does not leave the shard. The test
 /// route echoes the headers and the peer of its request; the twin is the other header of the request, which the route
 /// sees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -254,6 +257,10 @@ async fn the_header_is_removed_before_the_app() {
     assert_eq!(headers.get("x-other"), Some(&json!(["kept"])), "the twin: the route sees the other header: {echoed:?}");
     assert!(!headers.contains_key("ferrobase-org"), "the router of the org sees no org header: {echoed:?}");
     assert_eq!(echoed.body["peer"], "127.0.0.1:0", "{echoed:?}");
+    // The test route sets two values of the mark of an answer of the shard itself, as an app could (ruling R-7-1):
+    // `ferrobase-shard-answer: 1` twice. A `HeaderMap` keeps no case of a name, so two values of one name are the
+    // case to check. No value is left.
+    assert!(echoed.shard_answer.is_empty(), "the shard removes each value of the mark from an answer of the app: {echoed:?}");
     scene.stop().await;
 }
 
@@ -284,6 +291,7 @@ async fn a_closing_org_is_503() {
     let before = scene.report("acme");
     let refused = conn.send("GET", &path, &[("Ferrobase-Org", "acme")], None).await;
     assert_eq!((refused.status, refused.retry_after.as_deref(), refused.code()), (503, Some("1"), "closing"), "{refused:?}");
+    assert_eq!(refused.shard_answer, ["1"], "the shard marks its own answer (ruling R-7-1)");
     let after = scene.report("acme");
     for counter in ["requests", "requestNanos", "lastActivityMs"] {
         assert_eq!(after[counter], before[counter], "{counter}: the refusal moves no counter: {before} -> {after}");
