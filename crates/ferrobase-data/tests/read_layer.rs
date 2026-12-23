@@ -394,17 +394,25 @@ fn a_piece_never_joins_the_token_of_the_text_beside_it() {
 fn adjacent_text_pieces_never_join() {
     let dir = ferrobase_testlog::private_tempdir();
     let db = open(dir.path());
+    // Each case with the error that the two tokens give: the split word names a table `main.books_` that does not exist,
+    // and `X 'ab'` and `'a' 'b'` are syntax errors.
     let cases = [
         (
             "a table word split over two pieces",
             vec![text("SELECT count(*) AS c FROM main.books_"), text("notes, "), table("books/notes"), text(" AS x")],
+            "no such table: main.books_",
         ),
-        ("X and a string", vec![text("SELECT length(X"), text("'ab') AS n")]),
-        ("two strings", vec![text("SELECT 'a'"), text("'b' AS s")]),
+        ("X and a string", vec![text("SELECT length(X"), text("'ab') AS n")], "syntax error"),
+        ("two strings", vec![text("SELECT 'a'"), text("'b' AS s")], "syntax error"),
     ];
-    let joined: Vec<(&str, Vec<SqlRow>)> =
-        cases.iter().filter_map(|(what, pieces)| read(&db, pieces, &[]).ok().map(|rows| (*what, rows))).collect();
-    assert!(joined.is_empty(), "these joined into one token: {joined:?}");
+    let mut wrong = Vec::new();
+    for (what, pieces, expected) in &cases {
+        match read(&db, pieces, &[]) {
+            Err(failure) if failure.code == "storage" && failure.message.contains(expected) => {}
+            other => wrong.push((*what, format!("{other:?}"))),
+        }
+    }
+    assert!(wrong.is_empty(), "these did not give their error (a join gives rows): {wrong:?}");
 }
 
 /// The error of a statement that SQLite cannot prepare holds SQLite's message, never the made text: the fragment SQL

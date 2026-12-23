@@ -519,6 +519,62 @@ mod tests {
         Statement { text: text.into(), values: vec![], tables: BTreeSet::new(), collections: BTreeSet::new() }
     }
 
+    fn books_mine() -> CollectionName {
+        CollectionName::parse("books/mine").unwrap()
+    }
+
+    /// A `storage` cause of a fragment (it can hold the SQL of a grant read) never reaches the message; the other errors
+    /// keep their mapping.
+    #[test]
+    fn a_fragment_error_holds_no_rule() {
+        let cause = QueryError::Storage(r#"no such column: x in SELECT DISTINCT o0."g" FROM main."books_mine" WHERE owner = ?1"#.into());
+        let mapped = fragment_error(&books_mine(), &cause);
+        assert_eq!(mapped.code, "storage");
+        for part in ["SELECT", "books_mine", "owner", "no such column"] {
+            assert!(!mapped.message.contains(part), "{part}: {}", mapped.message);
+        }
+        for other in [QueryError::Stopped, QueryError::UnknownCollection(books_mine())] {
+            assert_eq!(fragment_error(&books_mine(), &other), DbError::from(&other));
+        }
+    }
+
+    /// End to end: the grant read of a rule whose `exists` table is gone fails at its prepare, and its cause names the
+    /// table of the rule; the mapped error holds none of it.
+    #[test]
+    fn a_failed_grant_read_holds_no_rule() {
+        let schema = Schema::from_compiled(
+            &crate::names::PackageName::parse("t").unwrap(),
+            r#"{
+                "formatVersion": 6,
+                "collections": {
+                    "items": {
+                        "fields": { "f": { "type": "int", "required": false } },
+                        "indexes": [],
+                        "rules": { "read": { "_exists": { "_collection": "extras", "_on": { "h": { "_field": "f" }, "owner": { "_user": "id" } } } } }
+                    },
+                    "extras": {
+                        "fields": { "h": { "type": "int", "required": false }, "owner": { "type": "text", "required": false } },
+                        "indexes": [], "rules": {}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
+        // Only the table of `items`: the table of the `exists` is gone.
+        conn.execute_batch(r#"CREATE TABLE "t_items" ("id" TEXT PRIMARY KEY NOT NULL, "f" INTEGER) STRICT;"#).unwrap();
+        let items = CollectionName::parse("t/items").unwrap();
+        let mut scope = ReadScope::new(crate::scalar::test_user("u1", "member"));
+        let failure = fragment(&conn, &schema, &items, &mut scope).unwrap_err();
+        let QueryError::Storage(cause) = &failure else { panic!("{failure:?}") };
+        assert!(cause.contains("t_extras"), "the cause names the table of the rule: {cause}");
+        let mapped = fragment_error(&items, &failure);
+        assert_eq!(mapped.code, "storage");
+        for part in ["SELECT", "t_extras", "owner", "\"h\""] {
+            assert!(!mapped.message.contains(part), "{part}: {}", mapped.message);
+        }
+    }
+
     /// `VACUUM` passes the read layer (`VACUUM INTO lower(…)` shows only an allowed function), so the read refuses it by
     /// its keyword.
     #[test]

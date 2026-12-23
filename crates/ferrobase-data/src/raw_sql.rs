@@ -790,7 +790,12 @@ pub(crate) fn message_detail(error: &rusqlite::Error) -> String {
     let message = match error {
         rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
         rusqlite::Error::SqliteFailure(failure, message) => message.clone().unwrap_or_else(|| failure.to_string()),
-        _ => "SQLite failed".to_string(),
+        // Only the name of the variant: the fields of another variant are not read here.
+        other => {
+            let debug = format!("{other:?}");
+            let variant = debug.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
+            format!("SQLite failed with the rusqlite error {variant}")
+        }
     };
     format!("{message}{}", sqlite_codes(error))
 }
@@ -1373,6 +1378,22 @@ mod tests {
             prepare_error(&failure(rusqlite::ffi::SQLITE_ERROR), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Refused(DbError { code: "storage", .. })
         ));
+    }
+
+    /// `message_detail` keeps SQLite's message and codes, never the statement or the offset; another rusqlite error is
+    /// named by its variant only.
+    #[test]
+    fn the_message_detail_holds_no_statement() {
+        let input = rusqlite::Error::SqlInputError {
+            error: rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            msg: "near \"FROM\": syntax error".into(),
+            sql: "SELECT FROM (SELECT r.\"owner\" FROM main.\"t\" AS r)".into(),
+            offset: 7,
+        };
+        assert_eq!(message_detail(&input), "near \"FROM\": syntax error (SQLite code 1, extended code 1)");
+        assert!(whole_detail(&input).contains("main.\"t\""), "raw SQL keeps the whole text");
+        let other = rusqlite::Error::InvalidColumnName("secret".into());
+        assert_eq!(message_detail(&other), "SQLite failed with the rusqlite error InvalidColumnName");
     }
 
     /// A reader connection is opened with `query_only`: a write that came to it by a defect of the routing still
