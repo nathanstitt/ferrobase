@@ -149,7 +149,50 @@ pub struct Clients {
     /// Set by a test: the task of each socket takes no frame from its queue while it is `true`.
     #[cfg(feature = "test-support")]
     frames_held: watch::Sender<bool>,
+    /// The lazy requests that wait for the `hello` of their client id ([`Clients::wait_for_page`]), by client id.
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "the hold of the next commit reads it"))]
+    held: watch::Sender<BTreeMap<String, Held>>,
+    /// Raised by a test: each lazy request that waits ends as at [`LAZY_HOLD_LIMIT`].
+    #[cfg(feature = "test-support")]
+    lazy_hold_fired: watch::Sender<u64>,
 }
+
+/// The lazy requests of one client id that wait for its `hello`.
+#[derive(Debug, Default)]
+#[expect(dead_code, reason = "the hold of the next commit makes and reads it")]
+struct Held {
+    /// The number of requests that wait.
+    count: usize,
+    /// A `hello` of the id was refused: the page reloads with another id, so each wait ends.
+    refused: bool,
+}
+
+/// What the wait of a lazy request for the `hello` of its client id gives ([`Clients::wait_for_page`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageWait {
+    /// The page of the id said `hello` and joined: its `Joined` is in the queue of the loop.
+    Joined,
+    /// A `hello` of the id was refused (another session or build, or a refused native or LAN `hello`): 404.
+    Refused,
+    /// No `hello` came within [`LAZY_HOLD_LIMIT`]: 404.
+    Limit,
+    /// No place to wait ([`MAX_HELD_LAZY`], [`MAX_HELD_LAZY_PER_PAGE`]): 404 at once.
+    Full,
+    /// The session ended ([`Clients::close_all`]): 503.
+    Closed,
+}
+
+/// The longest time that a lazy request waits for the `hello` of its client id. A reloaded page imports its first route
+/// before its socket says `hello`; a page whose `hello` does not come in this time gets 404.
+pub const LAZY_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The most lazy requests that wait for a `hello`, of all ids: the size of the lazy queue of the loop. Each one keeps a
+/// connection open; a request over the limit gets 404 at once.
+pub const MAX_HELD_LAZY: usize = 64;
+
+/// The most lazy requests of one client id that wait for its `hello`. A page asks for its layouts and its route before
+/// its `hello`: a few. A request over the limit gets 404 at once.
+pub const MAX_HELD_LAZY_PER_PAGE: usize = 8;
 
 /// The most events of the sockets that wait for the loop.
 pub const CLIENT_EVENTS: usize = 1024;
@@ -208,6 +251,9 @@ impl Clients {
             hello_fired: watch::Sender::new(0),
             #[cfg(feature = "test-support")]
             frames_held: watch::Sender::new(false),
+            held: watch::Sender::new(BTreeMap::new()),
+            #[cfg(feature = "test-support")]
+            lazy_hold_fired: watch::Sender::new(0),
         };
         (Arc::new(clients), receiver)
     }
@@ -339,6 +385,30 @@ impl Clients {
     pub async fn until_sockets(&self, count: usize) {
         // The sender lives as long as `self`, so the wait ends only by its condition.
         let _ = self.sockets.subscribe().wait_for(|open| *open == count).await;
+    }
+
+    /// What a lazy request of the client id `client` may do: [`PageWait::Joined`] when the page of the id said `hello`
+    /// and joined (the loop then judges the request), else [`PageWait::Full`]: 404, as before the hold.
+    ///
+    /// The next commit holds the request until the `hello` of the id: at most [`LAZY_HOLD_LIMIT`], at most
+    /// [`MAX_HELD_LAZY_PER_PAGE`] requests of one id and [`MAX_HELD_LAZY`] in all.
+    pub async fn wait_for_page(&self, client: &str) -> PageWait {
+        if self.lock_pages().contains_key(client) { PageWait::Joined } else { PageWait::Full }
+    }
+
+    /// Ends the wait of each lazy request that waits for a `hello` and began before this call, as the end of
+    /// [`LAZY_HOLD_LIMIT`] does. A test hook.
+    #[cfg(feature = "test-support")]
+    pub fn fire_lazy_hold_limit(&self) {
+        self.lazy_hold_fired.send_modify(|fired| *fired += 1);
+    }
+
+    /// Waits until `count` lazy requests wait for a `hello`. A test hook: the event of a request that began or ended
+    /// its wait.
+    #[cfg(feature = "test-support")]
+    pub async fn until_lazy_held(&self, count: usize) {
+        // The sender lives as long as `self`, so the wait ends only by its condition.
+        let _ = self.held.subscribe().wait_for(|held| held.values().map(|page| page.count).sum::<usize>() == count).await;
     }
 
     /// The handler of `GET /__ferrobase/dev/ws`: 403 for a request that `guard::check` refuses (with the `lists` of the
