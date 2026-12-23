@@ -849,3 +849,41 @@ async fn the_optional_server_refusals() {
         assert!(error.to_string().contains("packages/b/server/index.ts"), "{error}");
     }
 }
+
+/// Spec 14.4.4, the member check on the server: a member of an optional import, and of an `import * as` of a peer entry,
+/// that the entry does not export is `package_export_missing`; a member that it exports builds.
+#[tokio::test]
+async fn a_missing_member_on_the_server() {
+    let api = "export const used = (): string => 'MARKER_USED'\n";
+    for (member, builds) in [("used", true), ("gone", false)] {
+        let index = format!(
+            "import {{ hooks }} from 'ferrobase:server'\nimport c from '@t/c/api?optional'\nhooks.use(c ? c.{member}() : 'MARKER_NONE')\n"
+        );
+        let dir = app(&[("packages/b/server/index.ts", &index), ("packages/c/api.ts", api)]);
+        let imports = b_with_optional_c(dir.path(), true);
+        if builds {
+            assert!(!files_with(&built_imports(dir.path(), &["b"], &imports).await, "MARKER_USED").is_empty());
+            continue;
+        }
+        let error = refused_imports(dir.path(), &["b"], &imports).await;
+        assert_eq!(error.code(), "package_export_missing", "{error}");
+        let message = error.to_string();
+        for word in ["packages/b/server/index.ts", "@t/c/api?optional", "gone"] {
+            assert!(message.contains(word), "{word}: {message}");
+        }
+        assert_eq!(error.diagnostics()[0].line, Some(3), "{error}");
+    }
+
+    for (member, builds) in [("norm", true), ("gone", false)] {
+        let index =
+            format!("import {{ hooks }} from 'ferrobase:server'\nimport * as a from '@t/a/lib/norm'\nhooks.use(String(a.{member}))\n");
+        let dir = app(&[("packages/a/lib/norm.ts", NORM), ("packages/b/server/index.ts", &index)]);
+        if builds {
+            built_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+            continue;
+        }
+        let error = refused_imports(dir.path(), &["b"], &a_and_b(dir.path())).await;
+        assert_eq!(error.code(), "package_export_missing", "{error}");
+        assert!(error.to_string().contains("gone") && error.to_string().contains("@t/a/lib/norm"), "{error}");
+    }
+}

@@ -901,8 +901,11 @@ impl Core {
             })
             .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
             .collect();
-        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
+        let app_fails = !explained.unexplained.is_empty()
+            || !explained.peer_missing.is_empty()
+            || missing.iter().any(|d| !is_dependency_missing_export(d, app, &owners));
         if app_fails {
+            errors.extend(explained.peer_missing);
             errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             errors.extend(explained.unexplained);
             errors.extend(library_shims);
@@ -928,7 +931,7 @@ impl Core {
             return exports::Explained::default();
         }
         let graph = EngineGraph { engine: &self.engine, resolved: &self.findings.resolved };
-        exports::explain(&shims, &graph, &self.app, owners, &mut lock(&self.exports))
+        exports::explain(&shims, &graph, &self.app, owners, owners.imports(), &mut lock(&self.exports))
     }
 
     /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files

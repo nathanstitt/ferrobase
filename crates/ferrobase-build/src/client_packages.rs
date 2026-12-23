@@ -10,7 +10,7 @@ use crate::{
     error::{BuildError, CrossPackageImport, NativeModuleReason, PackageImportFacts, io},
     package_imports::{
         Importer, Judged, PackageImports, Side,
-        optional::{self, OptionalJudge},
+        optional::{self, MemberUse, OptionalJudge},
     },
     sources::{
         Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, normalize,
@@ -275,6 +275,9 @@ pub(crate) struct ByName {
     pub(crate) query: String,
     /// The judgement of the map.
     pub(crate) judged: Result<Judged, BuildError>,
+    /// Whether the entry is a file of the importer's own package (a self-import, ruling 7): its members are not checked,
+    /// as the member check is for the entries of peers (spec 14.4.4).
+    pub(crate) own: bool,
 }
 
 /// What the build calls a file of the app outside the packages in the error of a refused import.
@@ -464,7 +467,8 @@ impl ClientOwners {
         let canonical = Path::new(crate::web::split_query(importer).0).canonicalize().ok()?;
         let client_owner = self.owner_of(&canonical);
         let label = client_owner.map_or_else(|| display(&self.app, &canonical), |index| self.label(index, &canonical));
-        let judged = match self.imports.owner_of(&canonical) {
+        let importer_package = self.imports.owner_of(&canonical);
+        let judged = match importer_package {
             Some(package) => self.imports.judge(Importer::Package { package, label: &label }, bare, Side::Client)?,
             None => match client_owner {
                 Some(index) => Err(self.unknown_importer(index, &label, bare)?),
@@ -472,7 +476,8 @@ impl ClientOwners {
                 None => return None,
             },
         };
-        Some(ByName { label, query: query.to_string(), judged })
+        let own = matches!((&judged, importer_package), (Ok(Judged::Entry { package, .. }), Some(me)) if me.package().name == *package);
+        Some(ByName { label, query: query.to_string(), judged, own })
     }
 
     /// The refusal of an import by npm name in a file of the package at `index`, which the map does not know: `None` when
@@ -509,7 +514,18 @@ impl ClientOwners {
             return None;
         }
         let canonical = Path::new(crate::web::split_query(id).0).canonicalize().ok()?;
-        Some(self.owner_of(&canonical).map_or_else(|| display(&self.app, &canonical), |index| self.label(index, &canonical)))
+        Some(self.file_label(&canonical))
+    }
+
+    /// The name of the canonical file `canonical` in an error: [`Self::label`] for a file of a package, else its path
+    /// relative to the app.
+    pub(crate) fn file_label(&self, canonical: &Path) -> String {
+        self.owner_of(canonical).map_or_else(|| display(&self.app, canonical), |index| self.label(index, canonical))
+    }
+
+    /// The map of the imports between packages of the build.
+    pub(crate) fn imports(&self) -> &PackageImports {
+        &self.imports
     }
 
     /// Whether `id` is app code: under the app (no `node_modules` part) or under a package directory (no `node_modules`
@@ -554,7 +570,9 @@ impl<W: Fn(&mut dyn FnMut(&ClientOwners))> OptionalJudge for LentOwners<'_, W> {
 }
 
 /// The `?optional` step of the `transform` hook of a client build (ruling 10) on the module text `code` of `id`, with the
-/// owners of the build that `with` lends. `Ok(None)`: the module stays as it is. The step is for app code only.
+/// owners of the build that `with` lends: the new module text (`None`: the module stays as it is), and the members that
+/// the module uses of its optional imports and of its `import * as` of a package of the map, for the member check. The
+/// step is for app code only.
 ///
 /// # Errors
 ///
@@ -563,13 +581,14 @@ pub(crate) fn optional_step(
     with: &impl Fn(&mut dyn FnMut(&ClientOwners)),
     id: &str,
     code: &str,
-) -> Result<Option<String>, (String, BuildError)> {
+) -> Result<(Option<String>, Vec<MemberUse>), (String, BuildError)> {
     let mut label = None;
     with(&mut |owners| label = owners.optional_label(id, code));
-    let Some(label) = label else { return Ok(None) };
-    let Some(source_type) = crate::syntax::source_type(crate::web::split_query(id).0) else { return Ok(None) };
+    let Some(label) = label else { return Ok((None, Vec::new())) };
+    let Some(source_type) = crate::syntax::source_type(crate::web::split_query(id).0) else { return Ok((None, Vec::new())) };
     match optional::rewrite(source_type, &label, code, &LentOwners { with, importer: id }) {
-        Ok(rewritten) => Ok(rewritten.map(|rewritten| rewritten.code)),
+        Ok(Some(rewritten)) => Ok(((rewritten.code != code).then_some(rewritten.code), rewritten.members)),
+        Ok(None) => Ok((None, Vec::new())),
         Err(error) => Err((label, error)),
     }
 }

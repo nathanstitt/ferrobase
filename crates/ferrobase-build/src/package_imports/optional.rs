@@ -12,6 +12,9 @@
 //! `package_import_optional_use`. A `?optional` import that is not one default import is `package_import_optional_form`.
 //! A use is found through Oxc's scope analysis, so a parameter or a variable with the name of the binding is no use.
 //!
+//! The members that a module uses of each `?optional` binding, and of each `import * as n from '<a package of the
+//! map>/…'` (any other use of `n` is allowed), are returned for the member check (`super::exports_list`).
+//!
 //! No edit adds or removes a line: the positions of the lines that follow stay as they are (the `depfix` precedent).
 use oxc::{
     allocator::Allocator,
@@ -120,7 +123,7 @@ pub(crate) fn rewrite(
     for binding in &bindings {
         step.uses(scoping, nodes, binding, &mut edits, &mut members)?;
     }
-    if edits.is_empty() {
+    if edits.is_empty() && members.is_empty() {
         return Ok(None);
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.start));
@@ -144,6 +147,9 @@ struct Binding {
     name: String,
     specifier: String,
     installed: bool,
+    /// A `?optional` binding: each use must be a member or a presence test. Else the namespace of a plain import, whose
+    /// members only are recorded.
+    optional: bool,
 }
 
 /// How a reference uses a binding.
@@ -174,6 +180,19 @@ impl Step<'_> {
             return Ok(());
         }
         if !specifier.ends_with(QUERY) {
+            // `import * as n from '<a package of the map>/…'`: its members are recorded for the member check, and any
+            // other use of `n` is allowed.
+            let namespace = import.specifiers.iter().flatten().find_map(|specifier| match specifier {
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(namespace) => Some(namespace),
+                _ => None,
+            });
+            if let Some(namespace) = namespace
+                && crate::sources::package_name(specifier).is_some_and(|npm| self.judge.names_package(npm))
+                && let Some(symbol) = namespace.local.symbol_id.get()
+            {
+                let name = namespace.local.name.to_string();
+                bindings.push(Binding { symbol, name, specifier: specifier.to_string(), installed: true, optional: false });
+            }
             return Ok(());
         }
         let Some(presence) = self.judge.presence(specifier) else { return Ok(()) };
@@ -196,7 +215,7 @@ impl Step<'_> {
         } else {
             edits.push(self.blank(import.span, &format!("const {name} = undefined;")));
         }
-        bindings.push(Binding { symbol, name, specifier: specifier.to_string(), installed });
+        bindings.push(Binding { symbol, name, specifier: specifier.to_string(), installed, optional: true });
         Ok(())
     }
 
@@ -255,6 +274,7 @@ impl Step<'_> {
                 Use::Member(member) => {
                     members.push(MemberUse { binding: binding.name.clone(), specifier: binding.specifier.clone(), member, line, column });
                 }
+                _ if !binding.optional => {}
                 Use::Presence if binding.installed => edits.push(Edit { start: span.start, end: span.end, text: "true".into() }),
                 Use::Presence => {}
                 Use::Other(used) => {
@@ -540,6 +560,21 @@ mod tests {
         assert_eq!(error.code(), "unsupported_import");
         // A file with no `?optional` import and no type-only import of the map: nothing to change.
         assert_eq!(rewrite(ID, LABEL, "import { a } from '@t/cal/api'\nexport const b = a\n", &INSTALLED).unwrap(), None);
+    }
+
+    /// Spec 14.4.4, the member check: the members of an `import * as` of a package of the map are recorded, the text
+    /// stays, and any other use of the namespace is allowed.
+    #[test]
+    fn the_members_of_a_namespace_import_are_recorded() {
+        let code = "import * as n from '@t/cal/api'\nexport const a = n.a\nexport const all = String(n)\nexport const b = <n.B />\nexport const c = n?.c\n";
+        let rewritten = rewrite(ID, LABEL, code, &INSTALLED).unwrap().expect("the members");
+        assert_eq!(rewritten.code, code);
+        let members: Vec<(&str, &str, usize)> =
+            rewritten.members.iter().map(|used| (used.member.as_str(), used.specifier.as_str(), used.line)).collect();
+        assert_eq!(members, [("a", "@t/cal/api", 2), ("B", "@t/cal/api", 4), ("c", "@t/cal/api", 5)]);
+        // Not a package of the map, and a named import: nothing to record.
+        assert_eq!(rewrite(ID, LABEL, "import * as n from 'left-pad'\nexport const a = n.a\n", &INSTALLED).unwrap(), None);
+        assert_eq!(rewrite(ID, LABEL, "import { a } from '@t/cal/api'\nexport const b = a.x\n", &INSTALLED).unwrap(), None);
     }
 
     /// M2: a file with a `?optional` import that the step cannot parse is refused (no unchecked import gets through);

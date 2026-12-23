@@ -45,6 +45,8 @@ pub struct ExportMissing {
     pub entry: String,
     /// The member of the entry that the importer uses and the entry does not export; `None` for a missing entry.
     pub member: Option<String>,
+    /// The line and column of the use of the member, from 1; `None` for a missing entry.
+    pub at: Option<(usize, usize)>,
 }
 
 /// The facts of `BuildError::PackageImportOptionalForm` (boxed there).
@@ -1088,7 +1090,10 @@ impl BuildError {
             BuildError::PackageNotAPeer(found) | BuildError::PackageImportOptional(found) | BuildError::PackageImportUnknown(found) => {
                 vec![whole(Some(&found.importer))]
             }
-            BuildError::PackageExportMissing(found) => vec![whole(Some(&found.importer))],
+            BuildError::PackageExportMissing(found) => match found.at {
+                Some((line, column)) => vec![whole(Some(&found.importer)).at(line, column)],
+                None => vec![whole(Some(&found.importer))],
+            },
             BuildError::PackageImportOptionalForm(found) => vec![whole(Some(&found.importer)).at(found.line, found.column)],
             BuildError::PackageImportOptionalUse(found) => vec![whole(Some(&found.importer)).at(found.line, found.column)],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
@@ -1239,6 +1244,7 @@ mod tests {
                 peer: text(),
                 entry: text(),
                 member: None,
+                at: None,
             })),
             BuildError::PackageNpmNameTaken { npm: text(), first: text(), second: text() },
             BuildError::PackageImportNotPure { entry: text(), path: vec![text()] },

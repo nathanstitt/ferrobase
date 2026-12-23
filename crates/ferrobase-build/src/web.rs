@@ -181,6 +181,8 @@ pub(crate) struct OneEntryPlugin {
     one_copy: crate::sources::OneCopyRoots,
     /// The packages that One absorbs and the app does not list, each with the web entry of One's copy.
     absorbed: AbsorbedAliases,
+    /// The member check of the imports by npm name (spec 14.4.4): this build's own, as Rolldown gives only a warning.
+    members: crate::package_imports::MemberCheck,
 }
 
 impl OneEntryPlugin {
@@ -480,7 +482,7 @@ impl OneEntryPlugin {
     /// path: one module for a package that the app links. A refusal is recorded with the others.
     async fn entry_step(&self, ctx: &PluginContext, importer: &str, specifier: &str) -> Option<HookResolveIdReturn> {
         let by_name = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners.by_name(importer, specifier)?;
-        let ByName { label, query, judged } = by_name;
+        let ByName { label, query, judged, own } = by_name;
         let key = format!("{label}\0{specifier}");
         let (package, dir, targets) = match judged {
             Err(error) => return Some(Err(self.record_error(key, error))),
@@ -501,6 +503,9 @@ impl OneEntryPlugin {
         }
         if let Err(refusal) = crate::sources::check_package_file(&self.app, &dir, &canonical) {
             return Some(Err(self.refused_file_as(label, specifier, refusal)));
+        }
+        if !own && let Err(error) = self.members.check(importer, specifier, &label, &package, &canonical, &dir) {
+            return Some(Err(self.record_error(key, error)));
         }
         let ext = extension(&file);
         let url = query == "url" && (ext == "css" || is_asset_extension(&ext));
@@ -968,7 +973,10 @@ impl Plugin for OneEntryPlugin {
         let with =
             |answer: &mut dyn FnMut(&ClientOwners)| answer(&self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners);
         let patched = match crate::client_packages::optional_step(&with, args.id, patched.as_deref().unwrap_or(args.code)) {
-            Ok(optional) => optional.or(patched),
+            Ok((optional, members)) => {
+                self.members.transformed(args.id, members);
+                optional.or(patched)
+            }
             Err((key, error)) => return Err(self.record_error(key, error)),
         };
         let code = patched.as_deref().unwrap_or(args.code);
@@ -1579,6 +1587,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
         one_copy: state.one_copy.clone(),
         absorbed: inputs.absorbed.clone(),
+        members: crate::package_imports::MemberCheck::new(crate::resolve::WEB_EXTENSIONS),
     })
 }
 

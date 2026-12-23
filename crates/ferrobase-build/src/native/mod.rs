@@ -374,6 +374,8 @@ struct NativePlugin {
     one_copy: crate::sources::OneCopyRoots,
     /// The npm packages that One absorbs and the app does not list, each with the entry file of One's copy.
     absorbed: AbsorbedAliases,
+    /// The member check of the imports by npm name (spec 14.4.4): this build's own, as Rolldown gives only a warning.
+    members: crate::package_imports::MemberCheck,
 }
 
 impl NativePlugin {
@@ -423,7 +425,7 @@ impl NativePlugin {
     /// the canonical entry file with the platform files of this platform. `None`: the map does not judge the import.
     async fn entry_step(&self, ctx: &PluginContext, importer: &str, specifier: &str) -> Option<HookResolveIdReturn> {
         let by_name = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.by_name(importer, specifier)?;
-        let ByName { label, query, judged } = by_name;
+        let ByName { label, query, judged, own } = by_name;
         let key = format!("{label}\0{specifier}");
         let (package, dir, targets) = match judged {
             Err(error) => return Some(Err(self.fail(key, error))),
@@ -451,6 +453,9 @@ impl NativePlugin {
         }
         if let Err(refusal) = crate::sources::check_package_file(&self.app, &dir, &canonical) {
             return Some(Err(self.refused_file_as(label, specifier.to_string(), specifier, refusal)));
+        }
+        if !own && let Err(error) = self.members.check(importer, specifier, &label, &package, &canonical, &dir) {
+            return Some(Err(self.fail(key, error)));
         }
         let ext = crate::assets::extension(&file);
         let url = query == "url" && (ext == "css" || crate::assets::is_asset_extension(&ext));
@@ -1004,7 +1009,10 @@ impl Plugin for NativePlugin {
         // at most one of them changes a module.
         let with = |answer: &mut dyn FnMut(&ClientOwners)| answer(&self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners);
         let patched = match crate::client_packages::optional_step(&with, args.id, patched.as_deref().unwrap_or(source)) {
-            Ok(optional) => optional.or(patched),
+            Ok((optional, members)) => {
+                self.members.transformed(args.id, members);
+                optional.or(patched)
+            }
             Err((key, error)) => return Err(self.fail(key, error)),
         };
         let code = patched.as_deref().unwrap_or(source);
@@ -1236,6 +1244,7 @@ fn plugin(
         link_scan,
         one_copy: findings.one_copy.clone(),
         absorbed: inputs.absorbed.clone(),
+        members: crate::package_imports::MemberCheck::new(&resolve::extensions(inputs.options.platform)),
     })
 }
 

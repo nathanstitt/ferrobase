@@ -973,16 +973,7 @@ async fn a_jsx_member_of_an_optional_peer() {
         for installed in [true, false] {
             let fixture = app(mode);
             let root = &fixture.root;
-            if matches!(mode, Mode::Web | Mode::DevWeb) {
-                // The JSX runtimes: the web fixture has no React of its own.
-                fake_react(root, "APP");
-                write(
-                    root,
-                    "node_modules/react/package.json",
-                    "{\"name\": \"react\", \"version\": \"19.3.0\", \"exports\": {\".\": \"./index.js\", \"./jsx-runtime\": \"./jsx-runtime.js\", \"./jsx-dev-runtime\": \"./jsx-dev-runtime.js\", \"./compiler-runtime\": \"./compiler-runtime.js\"}}",
-                );
-                write(root, "node_modules/react/jsx-dev-runtime.js", "export const jsxDEV = 'MARKER_APP_JSX'\n");
-            }
+            jsx_runtimes(mode, root);
             let (client, imports) = optional_cal(root, route, installed, true, &[]);
             let text = built_with(mode, root, client, imports).await;
             assert_eq!(text.contains("MARKER_PICKER"), installed, "{mode:?}, installed {installed}");
@@ -1001,6 +992,157 @@ async fn a_type_only_import_needs_no_optional() {
         let text = built_with(mode, root, client, imports).await;
         assert!(text.contains("MARKER_TYPES"), "{mode:?}: no MARKER_TYPES");
         assert!(!text.contains("@t/cal") && !text.contains("MARKER_USED"), "{mode:?}: the peer is in the output");
+    }
+}
+
+/// The JSX runtimes of the web fixture, which has no React of its own (native has the real React).
+fn jsx_runtimes(mode: Mode, root: &Path) {
+    if matches!(mode, Mode::Web | Mode::DevWeb) {
+        fake_react(root, "APP");
+        write(
+            root,
+            "node_modules/react/package.json",
+            "{\"name\": \"react\", \"version\": \"19.3.0\", \"exports\": {\".\": \"./index.js\", \"./jsx-runtime\": \"./jsx-runtime.js\", \"./jsx-dev-runtime\": \"./jsx-dev-runtime.js\", \"./compiler-runtime\": \"./compiler-runtime.js\"}}",
+        );
+        write(root, "node_modules/react/jsx-dev-runtime.js", "export const jsxDEV = 'MARKER_APP_JSX'\n");
+    }
+}
+
+/// The first diagnostic must be `package_export_missing` for the member `member` of `import` in the route of `extra`, at
+/// line `line`.
+fn assert_member_missing(mode: Mode, errors: &[Diagnostic], import: &str, member: &str, line: usize) {
+    assert_first(mode, errors, "package_export_missing", &["packages/extra/routes/index.tsx", import, member]);
+    assert_eq!(errors[0].file.as_deref(), Some("packages/extra/routes/index.tsx"), "{mode:?}");
+    assert_eq!(errors[0].line, Some(line), "{mode:?}: {errors:#?}");
+}
+
+/// Spec 14.4.4, the member check: a member of an optional import that the entry does not export stops the build (Rolldown
+/// gives only a warning), on each mode.
+#[tokio::test]
+async fn a_missing_member_of_an_optional_import_stops_the_build() {
+    let route = "import cal from '@t/cal/api?optional'\nexport default function E() { return cal ? cal.gone() : 'MARKER_NONE' }\n";
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, imports) = optional_cal(root, route, true, true, &[]);
+        let errors = refused_with(mode, root, client, imports, "MARKER_USED").await;
+        assert_member_missing(mode, &errors, "@t/cal/api?optional", "gone", 2);
+        assert!(errors[0].message.contains("cal"), "{mode:?}: {}", errors[0].message);
+    }
+}
+
+/// The member check covers an `import * as` of a peer entry; a member that the entry exports builds.
+#[tokio::test]
+async fn a_missing_member_of_a_required_namespace_stops_the_build() {
+    for mode in WITH_DEV {
+        for (member, builds) in [("form", true), ("gone", false)] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "packages/notes/forms/index.ts", "export const form = 'MARKER_FORM'\n");
+            let route = format!(
+                "import * as n from '@t/notes/forms'\nexport default function E() {{ return String(n.{member}) + String(Object.keys(n)) }}\n"
+            );
+            let (client, imports) = peers(root, json!({"./forms": "./forms/index"}), &route);
+            if builds {
+                let text = built_with(mode, root, client, imports).await;
+                assert!(text.contains("MARKER_FORM"), "{mode:?}: no MARKER_FORM");
+                continue;
+            }
+            let errors = refused_with(mode, root, client, imports, "MARKER_FORM").await;
+            assert_member_missing(mode, &errors, "@t/notes/forms", "gone", 2);
+        }
+    }
+}
+
+/// The spike: in the second run with shims (a library with a missing export makes it, web.rs) Rolldown gives no
+/// diagnostic for the member, so the check must hold there too. The control, with a member that exists, builds.
+#[tokio::test]
+async fn the_check_holds_in_the_run_with_shims() {
+    for mode in WITH_DEV {
+        for (member, builds) in [("used", true), ("gone", false)] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            write(root, "node_modules/shimlib/package.json", "{\"name\": \"shimlib\", \"main\": \"index.js\"}");
+            write(root, "node_modules/shimlib/index.js", "import { nothere } from './dep.js'\nexport const lib = () => String(nothere)\n");
+            write(root, "node_modules/shimlib/dep.js", "export const other = 1\n");
+            let route = format!(
+                "import cal from '@t/cal/api?optional'\nimport {{ lib }} from 'shimlib'\nexport default function E() {{ return (cal ? cal.{member}() : 'MARKER_NONE') + lib() }}\n"
+            );
+            let (client, imports) = optional_cal(root, &route, true, true, &[]);
+            if builds {
+                let text = built_with(mode, root, client, imports).await;
+                assert!(text.contains("MARKER_USED"), "{mode:?}: no MARKER_USED");
+                continue;
+            }
+            let errors = refused_with(mode, root, client, imports, "MARKER_USED").await;
+            assert_member_missing(mode, &errors, "@t/cal/api?optional", "gone", 3);
+        }
+    }
+}
+
+/// Owner item 4: an entry with CommonJS exports has no known export list, so its members are not checked.
+#[tokio::test]
+async fn a_commonjs_entry_is_not_checked() {
+    let route = "import cal from '@t/cal/api?optional'\nexport default function E() { return cal ? String(cal.gone) : 'MARKER_NONE' }\n";
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, imports) = optional_cal(root, route, true, true, &[]);
+        std::fs::remove_file(root.join("packages/cal/api.ts")).unwrap();
+        write(root, "packages/cal/api.js", "module.exports = { used: () => 'MARKER_CJS_USED' }\n");
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_CJS_USED"), "{mode:?}: the CommonJS entry is not in the output");
+    }
+}
+
+/// Ruling 12: in dev, a later edit of the peer's entry that removes a member in use is `package_export_missing` (the dev
+/// build does not resolve the importer's imports again, so the check of the resolve step does not run).
+#[tokio::test]
+async fn a_dev_edit_that_removes_a_member_is_package_export_missing() {
+    for mode in [Mode::DevWeb, Mode::DevNative] {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, true, true, &[]);
+        let watch = CompileWatch::default().with_client_packages(client).with_package_imports(imports);
+        let api = root.join("packages/cal/api.ts");
+        let changes = [FileChange { path: api.clone(), kind: ChangeKind::Update }];
+        let without_used = "export const unused = () => 'MARKER_UNUSED'\nexport const Picker = () => 'MARKER_PICKER'\n";
+        let result = if mode == Mode::DevWeb {
+            let (dev, first) = DevWeb::start(root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+            first.build.unwrap_or_else(|errors| panic!("{mode:?}: the first build failed: {errors:#?}"));
+            dev.register_client("c1").await;
+            let id = dev.lazy_ids().into_iter().find(|id| id.contains("packages/extra")).expect("the lazy id of the route of extra");
+            let chunk = dev.lazy(&id, "c1").await.unwrap_or_else(|error| panic!("{mode:?}: {error:#?}"));
+            assert!(chunk.code.contains("MARKER_USED"), "{mode:?}: the route has no MARKER_USED");
+            dev.delivered(&chunk.file).await;
+            write(root, "packages/cal/api.ts", without_used);
+            let task = dev.change(&changes).await;
+            dev.close().await.unwrap();
+            task.build.map(|_| ())
+        } else {
+            let (dev, first) = DevNative::start(root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+            first.build.unwrap_or_else(|errors| panic!("{mode:?}: the first build failed: {errors:#?}"));
+            write(root, "packages/cal/api.ts", without_used);
+            let task = dev.change(&changes).await;
+            dev.close().await.unwrap();
+            task.build.map(|_| ())
+        };
+        let errors = result.err().unwrap_or_else(|| panic!("{mode:?}: the edit that removes `used` built"));
+        assert_member_missing(mode, &errors, "@t/cal/api?optional", "used", 2);
+    }
+}
+
+/// Ruling 10 and the member check: a JSX member of an optional import is a member, and a missing one stops the build.
+#[tokio::test]
+async fn a_missing_jsx_member_stops_the_build() {
+    let route = "import cal from '@t/cal/api?optional'\nexport default function E() { return cal ? <cal.Gone /> : null }\n";
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        jsx_runtimes(mode, root);
+        let (client, imports) = optional_cal(root, route, true, true, &[]);
+        let errors = refused_with(mode, root, client, imports, "MARKER_PICKER").await;
+        assert_member_missing(mode, &errors, "@t/cal/api?optional", "Gone", 2);
     }
 }
 

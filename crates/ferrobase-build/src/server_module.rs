@@ -541,7 +541,12 @@ struct ServerModulePlugin {
     generated: BTreeMap<String, String>,
     /// The map of the installed packages, for the imports by npm name (spec 14.4).
     imports: PackageImports,
+    /// The member check of the imports by npm name (spec 14.4.4): this build's own, as Rolldown gives only a warning.
+    members: crate::package_imports::MemberCheck,
 }
+
+/// The resolve extensions of the server build.
+const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
 
 /// The names that a relative import of the field module can end in: the file with no extension, or with the extension
 /// of the source or of its output (`tsc` maps `.js` to `.ts`).
@@ -744,6 +749,11 @@ impl ServerModulePlugin {
             return Err(self.refuse_with(label, specifier, missing()));
         }
         let canonical = check_package_file(&self.owners.app, &dir, &file).map_err(|refusal| self.refuse(importer, specifier, refusal))?;
+        if target_package != importer_package {
+            self.members
+                .check(importer, specifier, label, &package, &canonical, &dir)
+                .map_err(|error| self.refuse_with(label, specifier, error))?;
+        }
         let id = resolved.id.to_string();
         if target_package != importer_package {
             self.seen().entry_edges.insert((importer.to_string(), id.clone()), specifier.to_string());
@@ -969,11 +979,15 @@ impl Plugin for ServerModulePlugin {
         // The syntax of the server's own parse: `.js` with no JSX.
         let Ok(source_type) = SourceType::from_path(file) else { return Ok(None) };
         match optional::rewrite(source_type, &label, args.code, &judge) {
-            Ok(rewritten) => Ok(rewritten.map(|rewritten| HookTransformOutput {
-                code: Some(rewritten.code),
-                map: HookTransformOutputMap::Null,
-                ..Default::default()
-            })),
+            Ok(Some(rewritten)) => {
+                self.members.transformed(args.id, rewritten.members);
+                Ok((rewritten.code.as_str() != args.code.as_str()).then(|| HookTransformOutput {
+                    code: Some(rewritten.code),
+                    map: HookTransformOutputMap::Null,
+                    ..Default::default()
+                }))
+            }
+            Ok(None) => Ok(None),
             Err(error) => Err(self.refuse_with(&label, "?optional", error)),
         }
     }
@@ -1796,6 +1810,7 @@ async fn build_in_span(
         reads: reads.clone(),
         generated,
         imports: imports.clone(),
+        members: crate::package_imports::MemberCheck::new(&SERVER_EXTENSIONS),
     };
     let options = BundlerOptions {
         // Only the app's own tsconfig (as in the web build): none above the app, so that the bytes do not depend on
@@ -1832,7 +1847,7 @@ async fn build_in_span(
         }),
         define: Some([("process.env.NODE_ENV".to_string(), "\"production\"".to_string())].into_iter().collect()),
         resolve: Some(ResolveOptions {
-            extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
+            extensions: Some(SERVER_EXTENSIONS.map(String::from).to_vec()),
             // `browser` comes before `main`, and is a condition: the runtime has no Node built-ins, so the entry of a
             // package that has a browser build (`debug` reads `tty` in its Node entry, `nanoid` `node:crypto`) is the
             // one that can run here.

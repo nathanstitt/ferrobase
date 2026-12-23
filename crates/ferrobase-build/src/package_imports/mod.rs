@@ -1,6 +1,7 @@
 //! Imports between packages by npm name (spec 14.4, plan package-imports): the map of each installed package (its npm
 //! name, the `exports` of its `package.json`, its peers and `peerSources`) and the shell's `optionalPackages`, and the
 //! rule that judges one import by it before the `node_modules` resolution.
+pub(crate) mod exports_list;
 mod exports_map;
 pub(crate) mod optional;
 
@@ -9,8 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) use exports_list::MemberCheck;
 pub use exports_map::{ExportsError, PackageExports, parse_exports};
 pub(crate) use exports_map::{match_export, path_is_inside};
+use optional::MemberUse;
 use rolldown::plugin::{PluginContext, PluginContextResolveOptions};
 use rolldown_common::ResolvedId;
 
@@ -292,6 +295,7 @@ impl Ask<'_> {
             peer: peer.to_string(),
             entry: self.entry.to_string(),
             member: None,
+            at: None,
         }))
     }
 
@@ -353,15 +357,34 @@ pub(crate) fn platform_files<S: AsRef<str>>(extensions: &[S]) -> Vec<String> {
 
 /// The error of an import `specifier` of `label` whose entry of the package `package` resolves to no file of it.
 pub(crate) fn entry_missing(label: &str, specifier: &str, package: &str) -> BuildError {
-    let bare = specifier.strip_suffix("?optional").unwrap_or(specifier);
-    let rest = crate::sources::package_name(bare).map_or("", |npm| &bare[npm.len()..]);
     BuildError::PackageExportMissing(Box::new(ExportMissing {
         importer: label.to_string(),
         import: specifier.to_string(),
         peer: package.to_string(),
-        entry: if rest.is_empty() { ".".to_string() } else { format!(".{rest}") },
+        entry: entry_text(specifier),
         member: None,
+        at: None,
     }))
+}
+
+/// The error of the member `used` of the import `specifier` of `label`, which the entry of the package `package` does
+/// not export (spec 14.4.4, the member check).
+pub(crate) fn member_missing(label: &str, specifier: &str, package: &str, used: &MemberUse) -> BuildError {
+    BuildError::PackageExportMissing(Box::new(ExportMissing {
+        importer: label.to_string(),
+        import: specifier.to_string(),
+        peer: package.to_string(),
+        entry: entry_text(specifier),
+        member: Some(used.member.clone()),
+        at: Some((used.line, used.column)),
+    }))
+}
+
+/// The entry that an import by npm name asks for: `.` or `./…` (its query left out).
+fn entry_text(specifier: &str) -> String {
+    let bare = specifier.strip_suffix("?optional").unwrap_or(specifier);
+    let rest = crate::sources::package_name(bare).map_or("", |npm| &bare[npm.len()..]);
+    if rest.is_empty() { ".".to_string() } else { format!(".{rest}") }
 }
 
 /// The file of an entry (ruling 3): each target of `targets` in turn, relative to the canonical package directory
