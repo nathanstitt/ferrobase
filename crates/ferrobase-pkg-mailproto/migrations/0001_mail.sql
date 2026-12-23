@@ -144,7 +144,6 @@ CREATE INDEX "ix_mailproto_messages:mailbox,message_id" ON "mailproto_messages" 
 CREATE INDEX "ix_mailproto_messages:thread,date" ON "mailproto_messages" ("thread", "date");
 CREATE INDEX "ix_mailproto_messages:mailbox,received_at" ON "mailproto_messages" ("mailbox", "received_at");
 CREATE INDEX "ix_mailproto_messages:raw" ON "mailproto_messages" ("raw");
-CREATE INDEX "ix_mailproto_messages:direction,id" ON "mailproto_messages" ("direction", "id");
 CREATE INDEX "ix_mailproto_messages:_seq" ON "mailproto_messages" ("_seq");
 CREATE VIRTUAL TABLE "_mailproto_messages:fts" USING fts5(
     "subject", "from_address", "from_name", "to_text", "body_text", "attachment_text",
@@ -188,7 +187,6 @@ CREATE TABLE "mailproto_states" (
     "received_at" INTEGER NOT NULL CONSTRAINT "ck_mailproto_states_received_at" CHECK ("received_at" BETWEEN -8640000000000000 AND 8640000000000000),
     "seen" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_mailproto_states_seen" CHECK ("seen" IN (0, 1)),
     "thread" TEXT REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
-    "user" TEXT REFERENCES "users"("id") ON DELETE CASCADE,
     "_version" INTEGER NOT NULL DEFAULT 1,
     "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
@@ -196,7 +194,6 @@ CREATE UNIQUE INDEX "ix_mailproto_states:message" ON "mailproto_states" ("messag
 CREATE INDEX "ix_mailproto_states:folder,received_at" ON "mailproto_states" ("folder", "received_at");
 CREATE INDEX "ix_mailproto_states:mailbox,received_at" ON "mailproto_states" ("mailbox", "received_at");
 CREATE INDEX "ix_mailproto_states:thread" ON "mailproto_states" ("thread");
-CREATE INDEX "ix_mailproto_states:user" ON "mailproto_states" ("user");
 CREATE INDEX "ix_mailproto_states:_seq" ON "mailproto_states" ("_seq");
 CREATE TABLE "mailproto_thread_states" (
     "id" TEXT PRIMARY KEY NOT NULL,
@@ -265,8 +262,8 @@ CREATE TABLE "_mailproto_queue_rcpts" (
 ) STRICT;
 CREATE INDEX "_mailproto_queue_rcpts_status_next_at" ON "_mailproto_queue_rcpts" ("status", "next_at");
 CREATE INDEX "_mailproto_queue_rcpts_domain" ON "_mailproto_queue_rcpts" ("domain");
--- The IMAP UID maps of each mailbox (spec 18.4). The map keys: `<folder id>` for each real folder except Drafts;
--- `all:<mailbox>` and `starred:<mailbox>` (no drafts); `drafts:<mailbox>:<user>` (one for each author).
+-- The IMAP UID maps of each mailbox (spec 18.4). The map keys: `<folder id>` for each real folder, Drafts too (the
+-- members share it); `all:<mailbox>` and `starred:<mailbox>` (no drafts).
 CREATE TABLE "_mailproto_imap_folders" (
     "map" TEXT NOT NULL PRIMARY KEY,
     "mailbox" TEXT NOT NULL,

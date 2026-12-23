@@ -11,9 +11,8 @@ use crate::support;
 
 use std::time::Duration;
 
-use ferrobase_data::HookSession;
 use ferrobase_js::{CallError, PoolSettings};
-use support::{collect_events, in_child, job_result, pool_timed, run_child, seen, shared_settings, spawn_job, tokio_runtime};
+use support::{CallUntil, collect_events, in_child, job_result, pool_timed, run_child, seen, shared_settings, spawn_job, tokio_runtime};
 
 const NAME: &str = "a_native_loop_on_a_shared_thread_abandons_the_thread_and_answers_each_call";
 
@@ -76,7 +75,8 @@ const RELOAD: &str = "a_native_loop_in_the_reload_of_a_write_runtime_abandons_it
 /// set; a hook that reaches the memory limit makes the runtime again, and that load is stuck.
 ///
 /// The pool runs on a held timer. The hook ends by its memory limit; the test waits for the test event of the start of
-/// the reload (its end is set then), moves the timer past the load limit and the grace of the watchdog, and wakes it.
+/// the limits of the reload (they start with the entry module, and the end is set then), moves the timer past the wall
+/// backstop of the load and the grace of the watchdog, and wakes it.
 #[test]
 fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
     let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
@@ -100,12 +100,13 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
         let mut update = support::guard_at(1, support::note("n", "x"));
         update.operation = Some(ferrobase_data::Operation::Update);
-        let filled = lease.call(update, &mut support::MemoryTx::default(), support::far());
+        let filled = lease.call_until(update, &mut support::MemoryTx::default(), support::far());
         if filled == Err(ferrobase_data::HookError::OutOfMemory) {
             println!("hook out of memory");
         }
         pool.wait_for_write_reloads_for_tests(0, 1);
-        timer.advance(load_limit + ferrobase_js::THREAD_GRACE);
+        // The end that the watchdog reads is the wall backstop of the load: two times the load limit.
+        timer.advance(2 * load_limit + ferrobase_js::THREAD_GRACE);
         pool.wake_limits_for_tests();
         support::wait_for(&pool, |counts| counts.abandoned == 1);
         println!("abandoned {}", pool.counts().abandoned);
@@ -113,7 +114,7 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         drop(lease);
         let mut next = pool.lease().unwrap_or_else(|_| panic!("no write runtime after the abandonment"));
         let guard = support::guard_at(0, support::note("n", "x"));
-        if next.call(guard, &mut support::MemoryTx::default(), support::far()) == Ok(ferrobase_data::HookReply::Done) {
+        if next.call_until(guard, &mut support::MemoryTx::default(), support::far()) == Ok(ferrobase_data::HookReply::Done) {
             println!("next lease done");
         }
         return;

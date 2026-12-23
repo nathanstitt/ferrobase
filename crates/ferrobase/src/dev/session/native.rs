@@ -24,10 +24,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use ferrobase_build::{
-    BYTECODE_VERSION, BundleError, CompileWatch, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeTask, Platform,
-    ReactCompiler,
+    BYTECODE_VERSION, BundleError, CompileWatch, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeTask,
+    Platform, ReactCompiler, StyleInputs, StyleScan, UsedAssets,
     dev::{ChangeKind, ClientUpdate, FileChange, PageChange, payload_url},
-    head_line, process_environment, style_module_runs_first,
+    head_line, process_environment, stale_style_entries, style_module_runs_first,
 };
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc};
@@ -38,6 +38,7 @@ use crate::dev::classify::{Classes, LinkMap};
 use crate::dev::clients::{Clients, PageState};
 use crate::dev::events::{BuildState, CompilerCounts, Event, NativeReady, NativeState};
 use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
+use crate::dev::missing::{self, CaseRule};
 use crate::dev::multipart::{PROGRESS_INTERVAL, boundary, multipart};
 use crate::dev::native::{BundleAnswer, BundleErrorBody, STATUS_BODY, is_bundle_path, is_refused_path, plain, query_platform};
 use crate::dev::native_sockets::StockSockets;
@@ -115,6 +116,10 @@ pub(super) struct NativeEngine {
     first_good: bool,
     /// The module files of the engine after its last task (the merge of a batch reads them).
     modules: BTreeSet<PathBuf>,
+    /// What the failed imports of app code of the engine would read, after its last task (plan nb-g40, R2).
+    missing: MissingSet,
+    /// The assets that the entry reaches after the last task: a change of one of their files is work (R12).
+    asset_files: UsedAssets,
 }
 
 impl NativeEngine {
@@ -180,6 +185,19 @@ pub(super) fn gates(platforms: &[(ClientPlatform, Platform)]) -> NativeGates {
             .map(|(client, _)| (*client, Arc::new(NativeGate { state: tokio::sync::RwLock::new(GateState::default()) })))
             .collect(),
     )
+}
+
+/// Whether each native style module is still current (plan nb-g40, R6). The scan reads files and runs the class scan, so
+/// it runs on a blocking thread, with no lock of the engine held. A scan that did not end checked no entry (as before
+/// this rule: the dropped path is no work, and the task scans for itself), with a warning.
+async fn stale_entries(inputs: StyleInputs) -> StyleScan {
+    match ferrobase_log::spawn_blocking(move || stale_style_entries(&inputs)).await {
+        Ok(scan) => scan,
+        Err(error) => {
+            tracing::warn!(error = %error, "the check of the native style modules did not end");
+            StyleScan::default()
+        }
+    }
 }
 
 /// A new client id in the form of [`crate::dev::clients::is_client_id`]: 16 random bytes as lower case hex, with the
@@ -655,6 +673,8 @@ impl NativeWorker {
                 ever_good: false,
                 first_good: false,
                 modules: BTreeSet::new(),
+                missing: MissingSet::default(),
+                asset_files: UsedAssets::default(),
             };
             log_warnings(&task.warnings);
             if task.build.is_err() {
@@ -690,6 +710,8 @@ impl NativeWorker {
         state.offset = engine.offset;
         if let Some(dev) = &state.engine {
             engine.modules = dev.module_files();
+            engine.missing = dev.missing();
+            engine.asset_files = dev.asset_files();
             self.modules.lock().unwrap_or_else(PoisonError::into_inner).insert(platform, engine.modules.clone());
         }
         let build = engine.build();
@@ -699,7 +721,9 @@ impl NativeWorker {
     }
 
     /// The tasks of the native engines for one batch, in the order of spec 6. The classes of 5d decide the work: Config
-    /// makes a new engine, Routes is a full build, a Web or Style path is a change; Public and Server are no work.
+    /// makes a new engine, Routes is a full build, a Web or Style path is a change only when `missing::pick` keeps it (a
+    /// module, a file of a used asset, a missing path; plan nb-g40) or it makes a style module stale (R6); Public and
+    /// Server are no work.
     async fn native_work(
         &mut self,
         classified: &[(FileChange, Classes)],
@@ -714,22 +738,45 @@ impl NativeWorker {
             let gate = engine.gate.clone();
             let native = engine.platform;
             let modules = engine.modules.clone();
-            let changes: Vec<FileChange> = classified
-                .iter()
-                // A file of a package that comes from outside the app is a module under its path through the link or
-                // under its real path: the change goes under the id that the engine has.
-                .flat_map(|(change, c)| {
-                    links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
-                })
-                // A file of `public/` is also of the class Web (web code can import it), but no work of a native engine
-                // unless the engine's graph has it.
-                .filter(|(change, c)| {
-                    (c.web || c.style)
-                        && (!c.public || modules.contains(&change.path))
-                        && (change.kind != ChangeKind::Delete || modules.contains(&change.path))
-                })
-                .map(|(change, _)| change)
-                .collect();
+            let assets = engine.asset_files.clone();
+            // As on web (`missing::pick`, plan nb-g40, R1): the engine gets a module (under the id that it has, also
+            // through a link), a file of a used asset (a scale file, R12), or a path that a failed import would read;
+            // a file of `public/` too only then (R11). Any other path is no work: the engine would scan it as an entry.
+            let candidates: Vec<FileChange> =
+                classified.iter().filter(|(_, c)| c.web || c.style).map(|(change, _)| change.clone()).collect();
+            let picked =
+                missing::pick(&candidates, &modules, &|path: &Path| assets.holds(path), &engine.missing, links, CaseRule::default());
+            let mut changes = picked.kept.clone();
+            let drops = picked.drops_a_resolution();
+            let style_dropped = picked.dropped.iter().any(|dropped| classified.iter().any(|(change, c)| change == dropped && c.style));
+            let style_scan = if !picked.dropped.is_empty() {
+                let state = gate.state.read().await;
+                if drops && let Some(dev) = &state.engine {
+                    dev.note_dropped();
+                }
+                // R6: a dropped input of a native style module can change it: a path of the class Style, a stylesheet
+                // that Tailwind read for the module, or a file below a base of the module's own scan (the class Style
+                // knows only the web stylesheet, which a session with no web page has not made), in any form of the
+                // path (R5). The inputs are copied under the lock; the scan runs after it, off the worker thread, once
+                // for the batch: the task takes its result (`change_checked`) and does not scan again.
+                let inputs = state.engine.as_ref().map(DevNative::style_inputs);
+                drop(state);
+                let covered = |inputs: &StyleInputs| {
+                    picked.dropped.iter().any(|dropped| links.forms(&dropped.path).iter().any(|form| inputs.covers(form)))
+                };
+                match inputs {
+                    Some(inputs) if style_dropped || covered(&inputs) => Some(stale_entries(inputs).await),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let style_entries = style_scan.as_ref().map_or_default(StyleScan::stale);
+            for path in style_entries.iter().flat_map(|entry| links.module_paths(entry, &modules)) {
+                if !changes.iter().any(|change| change.path == path) {
+                    changes.push(FileChange { path, kind: ChangeKind::Update });
+                }
+            }
             if !classes.config && !classes.routes && changes.is_empty() {
                 done.push((platform, NativeWork::Nothing));
                 continue;
@@ -744,7 +791,10 @@ impl NativeWorker {
                         Ok(task) => NativeWork::Task(Box::new(task)),
                         Err(error) => NativeWork::Failed(error.diagnostics()),
                     },
-                    Some(dev) => NativeWork::Task(Box::new(dev.change(&changes).await)),
+                    Some(dev) => NativeWork::Task(Box::new(match style_scan {
+                        Some(scan) => dev.change_checked(&changes, scan).await,
+                        None => dev.change(&changes).await,
+                    })),
                     None => NativeWork::Failed(state.start_errors.clone()),
                 }
             };

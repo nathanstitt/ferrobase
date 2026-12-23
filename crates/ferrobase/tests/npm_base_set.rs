@@ -257,6 +257,47 @@ fn types_import_an_npm_peer_from_its_directory() {
     assert!(env.contains("notes2: typeof notes2"), "{env}");
 }
 
+/// The slot files import the type of a slot of an npm package from its directory in `node_modules`: the app file and the
+/// file of a local package that gives an entry. Nothing is written into `node_modules`.
+#[test]
+fn slot_types_import_an_npm_definer_from_its_directory() {
+    let app = app();
+    let notes2 = app.path().join(NOTES2);
+    let original = std::fs::read_to_string(notes2.join("manifest.ts")).unwrap();
+    let changed = original.replace(", demo: '^1'", "").replace(
+        "capabilities: { sql: true },",
+        "capabilities: { sql: true },\n    client: { slotTypes: { finders: 'lib/find#Finder' } },",
+    );
+    assert!(changed.contains("slotTypes") && !changed.contains("demo"), "the fixture manifest changed");
+    std::fs::write(notes2.join("manifest.ts"), changed).unwrap();
+    std::fs::create_dir_all(notes2.join("lib")).unwrap();
+    std::fs::write(notes2.join("lib/find.ts"), "export interface Finder {\n    find(): string\n}\n").unwrap();
+    let demo = app.path().join("packages/demo/manifest.ts");
+    let original = std::fs::read_to_string(&demo).unwrap();
+    let changed = original.replace(
+        "peerVersions: { ferrobase: '*' }",
+        "peerVersions: { ferrobase: '*', notes2: '^1' },\n    client: { slots: { 'notes2.finders': 'lib/f' } }",
+    );
+    assert_ne!(original, changed);
+    std::fs::write(&demo, changed).unwrap();
+    let before = files_below(&notes2);
+
+    let output = exit_output(&mut ferrobase(&["types", "--app", text(app.path())]));
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let import = |file: &Path| -> String {
+        let text = std::fs::read_to_string(file).unwrap();
+        let line = text.lines().find(|line| line.starts_with("import type { Finder as T0 } from ")).unwrap_or_else(|| panic!("{text}"));
+        line.split('\'').nth(1).unwrap().to_string()
+    };
+    let from_app = import(&app.path().join("ferrobase-slots.ts"));
+    assert_eq!(from_app, "./node_modules/@acme/ferrobase-notes2/lib/find.ts");
+    let demo_dir = app.path().join("packages/demo");
+    let from_demo = import(&demo_dir.join("ferrobase-slots.ts"));
+    assert_eq!(from_demo, "../../node_modules/@acme/ferrobase-notes2/lib/find.ts");
+    assert!(lexical_join(&demo_dir, &from_demo).is_file());
+    assert_eq!(files_below(&notes2), before, "a file was written into node_modules");
+}
+
 /// `dir` joined with the relative import `path`, with each `..` taken off the text (as TypeScript resolves an import
 /// from the importer's path), not by the file system (which goes to the parent of a link's target).
 fn lexical_join(dir: &Path, path: &str) -> PathBuf {

@@ -131,6 +131,8 @@ log_dump() {
 LOG_WAIT_PID=
 LOG_WAIT_AFTER=0
 log_wait_start() {
+    # The file exists before the wait below opens it (the redirect of a background job runs in the child).
+    : > "$1"
     xcrun simctl spawn "$DEVICE" log stream --style compact \
         --predicate "eventMessage CONTAINS \"[fixture\" OR eventMessage BEGINSWITH \"e2e-runner \" OR (process == \"launchd_sim\" AND eventMessage CONTAINS \"UIKitApplication:${APP_ID}[\")" \
         > "$1" 2> "$1.err" &
@@ -142,7 +144,7 @@ log_wait_start() {
 
 # log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
 # (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
-# hang guard ended the wait.
+# hang guard ended the wait, 5 when the log file is missing.
 log_wait_line() {
     python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
         > /dev/null 2> "$1.wait-err"

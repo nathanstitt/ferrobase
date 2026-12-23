@@ -296,6 +296,7 @@ impl LiveSeed {
             kind: RunKind::InPlace(handles),
             env: plan.env,
             start_ms: plan.start_ms,
+            utc_offset_minutes: plan.utc_offset_minutes,
             limit: plan.limit,
             server_code: self.server_code.clone(),
             counts: self.counts.clone(),

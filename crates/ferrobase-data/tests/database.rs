@@ -7,7 +7,7 @@ use std::{
 
 use ferrobase_data::{
     AggregateFn, AggregateQuery, Authority, Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Measure, Op,
-    Options, PackageName, QueryError, Row, Rules, Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
+    Options, PackageName, QueryError, Row, Rules, Scalar, Schema, Snapshot, TimeoutKind, User, Value, WriteError, test_id,
 };
 
 use crate::before;
@@ -543,7 +543,7 @@ fn an_empty_batch_returns_the_current_sequence_number_and_makes_no_commit() {
 fn a_hook_timeout_is_hook_timeout() {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open_recording(dir.path());
-    let slow = |_| Err(HookError::Timeout);
+    let slow = |_| Err(HookError::Timeout(TimeoutKind::Cpu));
     assert_eq!(hooked(&db, vec![insert(&test_id("n1"), "x", false, &test_id("alice"))], slow).unwrap_err().code(), "hook_timeout");
 }
 

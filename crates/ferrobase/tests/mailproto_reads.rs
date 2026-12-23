@@ -93,11 +93,11 @@ fn reads_follow_the_read_rule() {
     drop(s.server.stop());
 }
 
-/// HS1 and HS3 (shared-state plan S8; spec 11.3): `dan`, a `member` of bob's mailbox, gets for each read of bob's draft
-/// the 404 of a message that does not exist; `gus`, a guest with a `member` row, gets it for each read of each message of
-/// the mailbox. The twins: bob reads his draft, and dan reads the received message.
+/// HS1 and HS3 (shared-state plan S8; spec 11.3; owner decision: a draft is shared): `gus`, a guest with a `member` row,
+/// gets for each read of each message of the mailbox, the draft too, the 404 of a message that does not exist. The
+/// twins: `dan`, a `member` of bob's mailbox, and bob, the author, read the draft and the received message.
 #[test]
-fn a_draft_and_a_guest_member_read_nothing() {
+fn a_member_reads_the_draft_and_a_guest_reads_nothing() {
     let s = scene();
     let mailboxes = s.server.rows(&s.bob_session, "mailproto/mailboxes");
     assert_eq!(mailboxes.len(), 1, "bob reads his personal mailbox only: {mailboxes:?}");
@@ -110,20 +110,14 @@ fn a_draft_and_a_guest_member_read_nothing() {
     let missing = s.get("/api/mailproto/messages/nosuchmessage1/raw", &s.bob_session);
     assert_eq!(missing.status, 404, "{}", missing.body);
 
-    for (path, csp) in reads(&draft) {
-        for (name, session) in [("dan, another member", &s.dan), ("gus, a guest", &s.gus)] {
-            let refused = s.get(&path, session);
-            assert_eq!((refused.status, &refused.body), (missing.status, &missing.body), "{name}: {path}");
-            assert_secure(&refused, csp, &path);
-        }
-        let answer = s.get(&path, &s.bob_session);
-        assert_eq!(answer.status, 200, "bob, the author: {path}: {}", answer.body);
-    }
-    for (path, _) in reads(&received) {
+    for (path, csp) in reads(&draft).into_iter().chain(reads(&received)) {
         let refused = s.get(&path, &s.gus);
         assert_eq!((refused.status, &refused.body), (missing.status, &missing.body), "gus, a guest: {path}");
-        let answer = s.get(&path, &s.dan);
-        assert_eq!(answer.status, 200, "dan, a member: {path}: {}", answer.body);
+        assert_secure(&refused, csp, &path);
+        for (name, session) in [("dan, another member", &s.dan), ("bob, the author", &s.bob_session)] {
+            let answer = s.get(&path, session);
+            assert_eq!(answer.status, 200, "{name}: {path}: {}", answer.body);
+        }
     }
     drop(s.server.stop());
 }

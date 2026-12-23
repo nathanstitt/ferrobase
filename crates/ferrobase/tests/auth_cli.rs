@@ -201,9 +201,14 @@ fn cli_without_server() {
             .expect("alice");
         assert!(seq > 0, "the system write gave the row a _seq");
         assert!(disabled);
-        let tombstones: i64 =
-            db.query_row("SELECT count(*) FROM _tombstones WHERE id = ?1", [&bob_id], |row| row.get(0)).expect("the tombstones");
-        assert_eq!(tombstones, 1, "the delete left a tombstone");
+        // The delete keeps the row in the state "deleted" (spec 1c, section 6a), as a system write: a new `_seq`.
+        let deleted: (i64, bool, bool, Option<String>) = db
+            .query_row("SELECT _seq, deleted, disabled, email FROM users WHERE id = ?1", [&bob_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("bob stays");
+        assert!(deleted.0 > 0, "the system write gave the row a _seq");
+        assert_eq!((deleted.1, deleted.2, deleted.3), (true, true, None), "the delete is the state deleted");
         let actors: Vec<(String, Option<String>)> = db
             .prepare("SELECT event, actor FROM _auth_events ORDER BY id")
             .expect("events")

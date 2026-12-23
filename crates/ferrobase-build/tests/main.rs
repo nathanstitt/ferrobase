@@ -53,6 +53,7 @@ mod step_modules;
 mod tailwind;
 mod uniwind_native;
 mod updates_only;
+mod web_worklets;
 
 #[path = "support/generate_app.rs"]
 mod generate_app;

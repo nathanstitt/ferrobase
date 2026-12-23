@@ -883,7 +883,10 @@ impl Plugin for ServerModulePlugin {
             // relative import are watched, so that the file that fixes it builds the module again.
             Err(_) => {
                 let resolver = ctx.resolver().clone_default_resolver();
-                self.reads.missing_import(Some(importer), specifier, resolver.options());
+                let roots: Vec<PathBuf> = std::iter::once(self.owners.app.clone())
+                    .chain(importer_package.map(|index| self.owners.packages[index].dir.clone()))
+                    .collect();
+                self.reads.missing_import(Some(importer), specifier, &roots, resolver.options());
                 return Ok(None);
             }
         };

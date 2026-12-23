@@ -763,6 +763,10 @@ jobs:
             # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # Real react-native-web, Reanimated, worklets and gesture-handler for e2e/worklets.spec.ts (its fixture links
+            # this node_modules).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
             # macOS only (Linux has the image). Firefox and WebKit for the storage tests (playwright.storage.config.ts).
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             - run: pnpm exec playwright install chromium firefox webkit

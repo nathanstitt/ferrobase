@@ -411,8 +411,8 @@ export interface ConnectBase {
      * Called one time when the server closes the connection with 4005: the server changed (a package operation, or a
      * new build) and this client does not match it. The connection stops with the status `stale` and does not
      * reconnect. Left out, a page reloads itself, one time for each build (`sessionStorage['ferrobase:reloaded-for']`),
-     * and React Native does nothing: a native app passes a function that calls `checkUpdates()` of
-     * `@ferrobase/client/updates`.
+     * and React Native does nothing: a native app passes a function that calls `checkAfterStale()` of
+     * `@ferrobase/client/updates` (a check whose refused update gives the state "wait", not "update").
      */
     onStale?: () => void
     /** How long a write waits for the reconnect ({@link MAX_WRITE_WAIT_MS}). A test seam. */

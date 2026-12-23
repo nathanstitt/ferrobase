@@ -17,5 +17,7 @@ export default defineManifest({
         nav: { label: 'Notes', icon: 'notebook', order: 10 },
         settings: [{ id: 'general', label: 'General', component: 'settings/general' }],
         helpTokens: { 'notes-host': { setting: 'host' } },
+        // The slot `notes.cards`: other packages give cards that `routes/cards.tsx` shows.
+        slotTypes: { cards: 'lib/slots#NoteCard' },
     },
 })

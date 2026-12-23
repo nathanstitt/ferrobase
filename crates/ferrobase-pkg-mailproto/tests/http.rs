@@ -377,11 +377,12 @@ async fn access_is_the_row_rule() {
     assert_eq!(refusal(fx.get(&format!("/api/mailproto/messages/{id}/parts/9"), Some(&fx.bob_bearer)).await).await, missing);
 }
 
-/// HS1 and HS3 (shared-state plan S8; spec 11.3): `dan`, a `member` of bob's mailbox, gets the 404 of a message that does
-/// not exist for each read of bob's draft, before any open of a blob; `eve`, a guest with a `member` row, gets it for
-/// each read of each message of the mailbox. The twins: bob reads his draft, and dan reads the received message.
+/// HS1 and HS3 (shared-state plan S8; spec 11.3; owner decision: a draft is shared): `eve`, a guest with a `member` row,
+/// gets the 404 of a message that does not exist for each read of each message of the mailbox, the draft too, before
+/// any open of a blob. The twins: `dan`, a `member` of bob's mailbox, and bob, the author, read the draft and the
+/// received message.
 #[tokio::test]
-async fn a_draft_and_a_guest_member_read_nothing() {
+async fn a_member_reads_the_draft_and_a_guest_reads_nothing() {
     let fx = fixture().await;
     let (eve, eve_bearer) = fx.h.signed_user("guest").await;
     let system = fx.h.system();
@@ -401,19 +402,13 @@ async fn a_draft_and_a_guest_member_read_nothing() {
     let missing = refusal(fx.get("/api/mailproto/messages/nosuchmessage1/raw", Some(&fx.bob_bearer)).await).await;
     assert_eq!(missing.0, StatusCode::NOT_FOUND);
 
-    for path in paths(&draft) {
-        assert_eq!(refusal(fx.get(&path, Some(&fx.dan_bearer)).await).await, missing, "dan, another member: {path}");
-        assert_eq!(refusal(fx.get(&path, Some(&eve_bearer)).await).await, missing, "eve, a guest: {path}");
+    for path in paths(&draft).iter().chain(paths(&received).iter()) {
+        assert_eq!(refusal(fx.get(path, Some(&eve_bearer)).await).await, missing, "eve, a guest: {path}");
     }
-    for path in paths(&received) {
-        assert_eq!(refusal(fx.get(&path, Some(&eve_bearer)).await).await, missing, "eve, a guest: {path}");
-    }
-    assert!(fx.inst.http_probe().opens().is_empty(), "no blob was opened for dan or eve");
-    for path in paths(&draft) {
-        assert_eq!(fx.get(&path, Some(&fx.bob_bearer)).await.status(), StatusCode::OK, "bob, the author: {path}");
-    }
-    for path in paths(&received) {
-        assert_eq!(fx.get(&path, Some(&fx.dan_bearer)).await.status(), StatusCode::OK, "dan, a member: {path}");
+    assert!(fx.inst.http_probe().opens().is_empty(), "no blob was opened for eve");
+    for path in paths(&draft).iter().chain(paths(&received).iter()) {
+        assert_eq!(fx.get(path, Some(&fx.dan_bearer)).await.status(), StatusCode::OK, "dan, a member: {path}");
+        assert_eq!(fx.get(path, Some(&fx.bob_bearer)).await.status(), StatusCode::OK, "bob, the author: {path}");
     }
 }
 

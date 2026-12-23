@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use ferrobase_data::{Busy, HookError, HookSession, HookTimer, TxRequest};
+use ferrobase_data::{Busy, HookError, HookSession, HookTimer, TimeoutKind, TxRequest};
 use ferrobase_js::{EngineCounts, Lease, LoadError, Pool, PoolError, PoolSettings};
 use support::{
-    MemoryTx, before_create, call_on_thread, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings, pool_timed,
-    pool_with, seen, within_guard,
+    CallUntil, MemoryTx, before_create, call_on_thread, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings,
+    pool_timed, pool_with, seen, within_guard,
 };
 
 /// The message of a rejection, or a failure of the test.
@@ -27,7 +27,7 @@ fn rejected(result: Result<ferrobase_data::HookReply, HookError>) -> String {
 
 /// The count of a guard that rejects with `String(++count)`, on `lease`.
 fn count_on(lease: &mut Lease) -> String {
-    rejected(lease.call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far()))
+    rejected(lease.call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far()))
 }
 
 /// A bundle whose guard 0 rejects with its count, and whose guard 1 never ends.
@@ -206,7 +206,7 @@ fn a_recreated_runtime_has_fresh_state_and_the_next_call_works() {
     seen(&pool, "mark:loop");
     timer.advance(limit);
     let (timed_out, mut session, _) = within_guard(&running, "the end of the loop");
-    assert_eq!(timed_out, Err(HookError::Timeout));
+    assert_eq!(timed_out, Err(HookError::Timeout(TimeoutKind::Wall)));
     // The runtime thread serves its mailbox in order: this call runs after the end of the call that timed out, so on
     // the runtime that was made again.
     assert_eq!(count_on(&mut session), "1", "the module state of the runtime before the time-out is gone");
@@ -220,7 +220,7 @@ fn a_runtime_whose_thread_ended_is_started_again_at_the_next_lease() {
     // The first lease of a pool takes the first slot.
     let mut session = lease(&pool);
     pool.panic_runtime_for_tests(0);
-    let failed = session.call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
+    let failed = session.call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
     assert!(matches!(failed, Err(HookError::Failed(_))), "the call on a thread that ended gave {failed:?}");
     drop(session);
     let (first, second) = (lease_on_thread(&pool), lease_on_thread(&pool));
@@ -239,12 +239,12 @@ fn dropping_the_pool_stops_a_call_that_runs() {
     let mut session = lease(&pool);
     let call = on_thread(move || {
         let mut tx = MemoryTx::with_seen(seen);
-        session.call(before_create(note("n", "x")), &mut tx, far())
+        session.call_until(before_create(note("n", "x")), &mut tx, far())
     });
     assert_eq!(within_guard(&looping, "the start of the loop"), "mark:looping");
     drop(pool);
     let result = within_guard(&call, "the end of the call after the drop of the pool");
-    assert!(matches!(result, Err(HookError::Timeout | HookError::Failed(_))), "the call gave {result:?}");
+    assert!(matches!(result, Err(HookError::Timeout(_) | HookError::Failed(_))), "the call gave {result:?}");
     assert_eq!(counts.abandoned(), 0, "the drop abandoned a thread");
 }
 
@@ -268,7 +268,7 @@ fn a_floating_promise_makes_no_write_after_the_call_ended() {
     let (reply, requests) = {
         let mut lease = pool.lease().unwrap();
         let mut tx = MemoryTx::default();
-        let reply = lease.call(before_create(note("n1", "first")), &mut tx, far());
+        let reply = lease.call_until(before_create(note("n1", "first")), &mut tx, far());
         (reply, tx.requests())
     };
     assert!(reply.is_ok(), "{reply:?}");
@@ -279,7 +279,7 @@ fn a_floating_promise_makes_no_write_after_the_call_ended() {
     // A late request finds no server: the lease is gone, and the transaction (here the map) does not change. The
     // second call awaits its request, so its server sees the request of the second call only.
     let mut tx = MemoryTx::default();
-    pool.lease().unwrap().call(before_create(note("n2", "second")), &mut tx, far()).unwrap();
+    pool.lease().unwrap().call_until(before_create(note("n2", "second")), &mut tx, far()).unwrap();
     let seen: Vec<String> = tx.requests().iter().map(text_of).collect();
     assert_eq!(seen, ["wait:update:second"], "the second call saw a request of the first");
 }
@@ -343,11 +343,11 @@ fn a_panic_that_unwinds_through_a_call_cuts_the_call() {
     );
     let mut session = lease(&pool);
     let call = support::before_at(1, note("n", "a"));
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.call(call, &mut Panics, far())));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.call_until(call, &mut Panics, far())));
     assert!(caught.is_err(), "the panic of the server did not unwind through the call");
     drop(session);
     // A runtime that the call still holds makes this call end at the hang guard of the held wait.
-    let next = lease(&pool).call(guard_at(0, note("m", "b")), &mut MemoryTx::default(), far());
+    let next = lease(&pool).call_until(guard_at(0, note("m", "b")), &mut MemoryTx::default(), far());
     assert_eq!(next, Ok(ferrobase_data::HookReply::Done), "the next lease of the slot did not get its runtime");
     assert_eq!(pool.counts().write_recreations, 1, "the cut call did not make its runtime again");
 }

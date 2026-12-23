@@ -206,6 +206,11 @@ impl HookTimer for Ticking {
         let _ = self.ticks.lock().unwrap().send(());
         Instant::now()
     }
+
+    /// The real CPU clock, as `now` is the real clock.
+    fn thread_cpu(&self) -> Option<Duration> {
+        ferrobase_data::SystemTimer.thread_cpu()
+    }
 }
 
 #[test]

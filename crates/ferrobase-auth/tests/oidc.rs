@@ -892,6 +892,66 @@ fn credentials_of(auth: &TestAuth, user: &str) -> Option<(Option<String>, Option
         .expect("the read")
 }
 
+/// The counts of the `_credentials` and `_oauth_identities` rows of `user`.
+fn credential_rows(auth: &TestAuth, user: &str) -> (i64, i64) {
+    let id = user.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM _credentials WHERE user = ?1), (SELECT count(*) FROM _oauth_identities WHERE user = ?1)",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .expect("the read")
+}
+
+/// Spec 6a, Q2: a deleted user (a row with no address and no sign-in name) never gains a credential. The user's only
+/// method was a link of `gh`. After the delete: R12 and R34 `link` with the user's old access token are refused,
+/// `user.set_password` of the control socket is `not_found`, and the forced remove of `gh` (`providers.rs`, which makes
+/// a `_credentials` row for each user whose only method it was) does not count the user; none of them leaves a
+/// `_credentials` or `_oauth_identities` row of the user, and the row stays deleted. The twin: a live user whose only
+/// method was `gh` gets the row of the forced remove, with its mark.
+#[tokio::test]
+async fn a_deleted_user_never_gains_a_credential() {
+    let (auth, _provider, bearer) = admin(SettingsPatch::default()).await;
+    let body = json!({"kind": "github", "name": "gh", "clientId": "c", "clientSecret": "s", "enabled": true});
+    assert_eq!(put(&auth, &bearer, "gh", &body).await.status, 200);
+    let no_password = || ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() };
+    let (gone, live) = (auth.make_user_with(no_password()).await, auth.make_user_with(no_password()).await);
+    link(&auth, &[("https://github.com", "1", "gh", &gone.id), ("https://github.com", "2", "gh", &live.id)]);
+    let token = auth.control(&json!({"v": 1, "op": "session.token", "args": {"user": gone.id}})).await;
+    let access = token["result"]["accessToken"].as_str().unwrap_or_else(|| panic!("a token: {token}")).to_string();
+    let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": gone.id}})).await;
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(credential_rows(&auth, &gone.id), (0, 0), "the delete took the rows");
+    let old = auth.http().with_bearer(&access);
+    let change = old.post("/api/auth/password/change", &json!({"password": "a new long password of the user"})).await;
+    assert_eq!((change.status, code(&change).as_str()), (401, "session_ended"), "R12: {change:?}");
+    let (_, challenge) = ferrobase_auth::test_provider::pkce();
+    let start = old.post("/api/auth/oauth/start", &json!({"provider": "gh", "purpose": "link", "clientChallenge": challenge})).await;
+    assert_eq!((start.status, code(&start).as_str()), (401, "session_ended"), "R34 link: {start:?}");
+    let set = auth
+        .control(&json!({"v": 1, "op": "user.set_password", "args": {"user": gone.id, "password": "another long password of the user"}}))
+        .await;
+    assert_eq!(set["error"]["code"], "not_found", "user.set_password: {set}");
+    assert_eq!(credential_rows(&auth, &gone.id), (0, 0), "after R12, R34 and user.set_password");
+    let forced = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh", "force": true}})).await;
+    assert_eq!(forced["ok"], true, "{forced}");
+    assert_eq!(credential_rows(&auth, &gone.id), (0, 0), "after the forced remove");
+    let id = gone.id.clone();
+    let state: (bool, Option<String>, Option<String>) = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT deleted, email, username FROM users WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+        })
+        .expect("the row stays");
+    assert_eq!(state, (true, None, None));
+    assert!(credentials_of(&auth, &live.id).and_then(|row| row.2).is_some(), "the twin: the live user is marked");
+}
+
 /// Final wave of mail-1b, item R26(a): a forced remove makes the `_credentials` row of a user who has none. When the
 /// row of another user holds the user's email or username (data written outside the runtime), that
 /// field is not copied: the remove does not fail on the unique index, and the user is marked. The twin: with no such

@@ -1791,13 +1791,14 @@ mod tests {
         }
     }
 
-    /// A copy of the example app's packages (with their server code), with a link to its `node_modules` (the schema builder and
-    /// the filter module of the server code).
+    /// A copy of the example app's packages (with their server code) and of its `tsconfig.json` (the `tsconfig.json` of
+    /// `drive` extends it), with a link to its `node_modules` (the schema builder and the filter module of the server code).
     fn example_app() -> (tempfile::TempDir, PathBuf) {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
         let dir = ferrobase_testlog::private_tempdir();
         let app = dir.path().canonicalize().unwrap().join("app");
         copy_dir(&example.join("packages"), &app.join("packages"));
+        std::fs::copy(example.join("tsconfig.json"), app.join("tsconfig.json")).unwrap();
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
         (dir, app)
     }

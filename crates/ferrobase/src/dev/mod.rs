@@ -12,6 +12,7 @@ pub mod events;
 pub mod frames;
 pub mod guard;
 pub mod lan;
+pub mod missing;
 pub mod multipart;
 pub mod native;
 pub mod native_log;

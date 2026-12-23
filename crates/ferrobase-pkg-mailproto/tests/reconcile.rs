@@ -18,10 +18,13 @@ use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, te
 use ferrobase_packages::package_data::PackageData;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
-use ferrobase_pkg_mailproto::model::SpecialFolder;
+use ferrobase_pkg_mailproto::ids::ClockIds;
+use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::reconcile::{MAX_NAME_SUFFIX, NoFreeName, ReconcileCount, ReconcileReason, email_name, reconcile};
 use ferrobase_pkg_mailproto::route::{Recipient, resolve};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
+use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
+use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -35,6 +38,7 @@ const PROFILES: &str = "mailproto/profiles";
 const FOLDERS: &str = "mailproto/folders";
 const THREADS: &str = "mailproto/threads";
 const MESSAGES: &str = "mailproto/messages";
+const STATES: &str = "mailproto/states";
 
 const T0: i64 = 1_800_000_000_000;
 const LIMIT: u64 = 26_214_400;
@@ -385,9 +389,9 @@ async fn counters_are_repaired() {
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (150, 2));
 }
 
-/// C5 (ruling 10): the delete of the only owner user of a shared mailbox removes the owner row (cascade); the run writes
-/// one `warn` line `mail_shared_no_owner` with the id of the mailbox and no address. The twin: before the delete there is
-/// no such line.
+/// C5 (ruling 10; core spec 6a): the delete of the only owner user of a shared mailbox keeps the owner row (the user row
+/// stays in the state "deleted"), but a deleted owner is no owner: the run writes one `warn` line `mail_shared_no_owner`
+/// with the id of the mailbox and no address. The twin: before the delete there is no such line.
 #[tokio::test]
 async fn a_shared_mailbox_with_no_owner_is_logged() {
     let fx = fixture().await;
@@ -407,9 +411,8 @@ async fn a_shared_mailbox_with_no_owner_is_logged() {
     assert_eq!(count.profiles, 4, "{count:?}");
     assert!(log.events.iter().all(|event| event.field("event") != Some("mail_shared_no_owner")), "the twin: an owner");
 
-    let users = CollectionName::parse("users").expect("the users collection");
-    fx.core_write(Op::Delete { collection: users, id: dan.clone().into() });
-    assert!(fx.rows(MEMBERS, eq("mailbox", &support)).is_empty(), "the cascade removed the owner row");
+    fx.h.delete_user(&dan).await;
+    assert_eq!(fx.rows(MEMBERS, eq("mailbox", &support)).len(), 1, "the owner row of the deleted user stays");
     let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Hourly)).await;
     assert!(!log.events.is_empty(), "the capture holds the events of the run");
     let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_shared_no_owner")).collect();
@@ -420,6 +423,63 @@ async fn a_shared_mailbox_with_no_owner_is_logged() {
         let all = format!("{} {:?}", event.message, event.fields);
         assert!(!all.contains('@') && !all.contains("support@") && !all.contains("corp.test"), "no address in a line: {all}");
     }
+}
+
+/// The email name of the profile of `user`: `None` when it is null.
+fn email_name_of(fx: &Fx, user: &str) -> Option<String> {
+    let profiles = fx.rows(PROFILES, eq("user", user));
+    assert_eq!(profiles.len(), 1, "one profile of {user}: {profiles:?}");
+    match profiles[0].get("email_name") {
+        Some(Value::Text(name)) => Some(name.clone()),
+        Some(Value::Null) | None => None,
+        other => panic!("email_name is a text or null: {other:?}"),
+    }
+}
+
+/// C5c (core spec 6a, "a package that lists members reads `deleted`"): a deleted user is not a user of mail. After the
+/// delete of bob, one run removes the `rule` addresses of his personal mailbox and clears the email name of his profile,
+/// so the name is free at once: a new user `rob` with bob's old address, made before that run, gets the email name `bob`
+/// and `bob@a.test` in the same run. The profile, the personal mailbox and its owner row of bob stay (package rows
+/// that name the user stay), and no run makes them again. A user deleted before the first run (`zed`) gets no profile
+/// and no mailbox, and no run logs `mail_profile_failed`. The twin: before the delete, bob has his name and addresses.
+#[tokio::test]
+async fn a_deleted_user_gets_no_mail_and_frees_the_name() {
+    let fx = fixture().await;
+    let zed = fx.h.make_user_with("zed", "member", Some("zed@corp.test"), None);
+    fx.h.delete_user(&zed).await;
+    let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Start)).await;
+    assert!(log.events.iter().all(|event| event.field("event") != Some("mail_profile_failed")), "{:?}", log.events);
+    assert!(fx.rows(PROFILES, eq("user", &zed)).is_empty(), "a deleted user gets no profile");
+    assert!(fx.rows(MAILBOXES, eq("owner", &zed)).is_empty(), "a deleted user gets no mailbox");
+    let bob_box = fx.personal(&fx.bob);
+    let of_bob = |fx: &Fx| -> BTreeSet<(String, String)> {
+        fx.rule_addresses().into_iter().filter(|(_, _, mailbox)| *mailbox == bob_box).map(|(local, domain, _)| (local, domain)).collect()
+    };
+    let twin = BTreeSet::from([("bob".to_string(), fx.a.clone()), ("bob".to_string(), fx.b.clone())]);
+    assert_eq!(of_bob(&fx), twin, "the twin: bob is a user of mail");
+    assert_eq!(email_name_of(&fx, &fx.bob).as_deref(), Some("bob"), "the twin");
+
+    // The new user comes before the next run, so that one run frees the name and gives it (the addresses of bob are not
+    // taken, although the coverage step removes them only after the profile step).
+    fx.h.delete_user(&fx.bob).await;
+    let rob = fx.h.make_user_with("rob", "member", Some("bob@corp.test"), None);
+    let (log, count) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Hourly)).await;
+    assert!(log.events.iter().all(|event| event.field("event") != Some("mail_profile_failed")), "{:?}", log.events);
+    assert_eq!((count.profiles, count.mailboxes), (1, 1), "only rob gets a profile: {count:?}");
+    assert_eq!(of_bob(&fx), BTreeSet::new(), "no rule address of the deleted user");
+    assert_eq!(email_name_of(&fx, &fx.bob), None, "the email name of the deleted user is free");
+    assert_eq!(fx.personal(&fx.bob), bob_box, "the personal mailbox of the deleted user stays");
+    let owners = fx.rows(MEMBERS, Expr::And(vec![eq("mailbox", &bob_box), eq("user", &fx.bob), eq("role", "owner")]));
+    assert_eq!(owners.len(), 1, "the owner row stays");
+    assert_eq!(email_name_of(&fx, &rob).as_deref(), Some("bob"), "the freed name goes to the new user");
+    let rob_box = fx.personal(&rob);
+    match resolve(&fx.system(), &fx.settings, "bob@a.test") {
+        Ok(Recipient::Mailbox { mailbox, .. }) => assert_eq!(mailbox, rob_box, "bob@a.test reaches rob"),
+        other => panic!("bob@a.test: {other:?}"),
+    }
+    let again = fx.run(ReconcileReason::Hourly).await;
+    assert_eq!((again.profiles, again.mailboxes, again.added, again.removed, again.moved), (0, 0, 0, 0, 0), "{again:?}");
+    assert_eq!(email_name_of(&fx, &fx.bob), None, "no run gives the deleted user a name again");
 }
 
 /// C5b (ruling 10, option b): a guest's owner row still counts for the last-owner guard of the rules, so a shared
@@ -546,8 +606,9 @@ async fn wait_requests(inst: &MailInstance, count: u64) {
 }
 
 /// Fix 1 (security T9): a `Route` request that waits behind a run, with a `Changes` request before it in the queue, still
-/// gets the counter repair: the one more run repairs the counters because a `Route` request is in it. The twin is C4: a
-/// run with no `Route` request repairs nothing.
+/// gets the counter repair: the one more run repairs the counters because a `Route` request is in it. That run is the
+/// run of the `Changes` caller, which covers both requests: it repairs although its own caller asked for no repair, and
+/// the `Route` caller gets its answer. The twins: the first run (no `Route` request) repairs nothing, and so does C4.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_request_behind_a_run_repairs_the_counters() {
     let fx = fixture().await;
@@ -572,14 +633,76 @@ async fn a_route_request_behind_a_run_repairs_the_counters() {
     let route = spawn(ReconcileReason::Route);
     wait_requests(&fx.inst, 3).await;
     held.release.send(()).expect("the release");
-    for call in [first, changes] {
-        tokio::time::timeout(HANG_GUARD, call).await.expect("the call ends").expect("no panic").expect("the run");
-    }
+    let first = tokio::time::timeout(HANG_GUARD, first).await.expect("the first call ends").expect("no panic").expect("the run");
+    assert_eq!(first.counters, 0, "the twin: the first run had no Route request: {first:?}");
+    let changes = tokio::time::timeout(HANG_GUARD, changes).await.expect("the call ends").expect("no panic").expect("the run");
+    assert_eq!(changes.counters, 1, "the run of the Changes caller repairs the counters for the Route request: {changes:?}");
     let count = tokio::time::timeout(HANG_GUARD, route).await.expect("the call ends").expect("no panic").expect("the run");
-    assert_eq!(count.counters, 1, "{count:?}");
+    assert_eq!(count.counters, 1, "the Route caller gets the answer of that run: {count:?}");
     let mailbox = fx.system().get(MAILBOXES, &help).expect("the read").expect("the mailbox");
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0));
     assert_eq!(held.runs.load(Ordering::SeqCst), 2, "one more run for the two requests");
+}
+
+/// Drafts are shared by the members of a mailbox, so no run deletes a draft, also a draft of an author who left. The
+/// draft of bob, who left the shared mailbox, stays with its state row after a `Start` run and an `Hourly` run, its bytes
+/// stay in the counters, and ann, a writer of the mailbox, reads the message and its state row. The twin: before bob
+/// leaves, the same reads give the same rows.
+#[tokio::test]
+async fn the_draft_of_an_author_who_left_stays() {
+    let fx = fixture().await;
+    let support = test_id("box-drafts");
+    fx.insert(MAILBOXES, &[("id", text(&support)), ("kind", text("shared")), ("name", text("drafts"))]);
+    for (name, user, role) in [("ann", &fx.ann, "owner"), ("bob", &fx.bob, "member")] {
+        let id = test_id(&format!("dm-{name}"));
+        fx.insert(MEMBERS, &[("id", text(&id)), ("mailbox", text(&support)), ("user", text(user)), ("role", text(role))]);
+    }
+    fx.run(ReconcileReason::Start).await;
+
+    let raw = b"Message-ID: <d-bob@x>\r\nFrom: Bob <bob@corp.test>\r\nSubject: draft\r\n\r\nthe text\r\n";
+    let files = fx.h.cx().files().expect("the files service");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(raw)), LIMIT).await.expect("the blob");
+    let draft = test_id("d-bob");
+    let meta = CopyMeta {
+        id: draft.clone(),
+        direction: Direction::Draft,
+        verdict: Verdict::Accept,
+        score: 0.0,
+        reasons: Vec::new(),
+        auth: None,
+        envelope_from: None,
+        sent_by: Some(fx.bob.clone()),
+        received_at: T0,
+        quota: QuotaMode::Grace,
+    };
+    let target = CopyTarget {
+        mailbox: support.clone(),
+        delivered_to: None,
+        state: StateTarget { folder: SpecialFolder::Drafts, seen: true, flagged: false },
+    };
+    let (system, ids) = (fx.system(), ClockIds::new(fx.h.cx().clock()));
+    let store = Store { data: &system, files: &files, settings: &fx.settings, ids: &ids };
+    let limits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+    let outcome = store_copy(store, &blob, &parse_message(raw, &limits), &target, &meta, &[]).expect("the draft");
+    assert!(matches!(&outcome, CopyOutcome::Stored { message, .. } if *message == draft), "{outcome:?}");
+    let size = i64::try_from(blob.size).expect("a small blob");
+
+    let writer_reads = |label: &str| {
+        let ann = fx.h.as_user(&fx.ann);
+        assert!(ann.get(MESSAGES, &draft).expect("the read").is_some(), "{label}: ann reads the draft");
+        let states = ann.find(STATES, Some(&eq("message", &draft)), &[], None).expect("the states");
+        assert_eq!(states.len(), 1, "{label}: ann reads the state row of the draft");
+        let mailbox = fx.system().get(MAILBOXES, &support).expect("the read").expect("the mailbox");
+        assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size, 1), "{label}: the counters");
+    };
+    writer_reads("the twin, before bob leaves");
+
+    let member = fx.system().get(MEMBERS, &test_id("dm-bob")).expect("the read").expect("the member row of bob");
+    fx.system().delete(MEMBERS, &test_id("dm-bob"), Some(int_of(&member, "_version"))).expect("bob leaves");
+    fx.run(ReconcileReason::Start).await;
+    fx.run(ReconcileReason::Hourly).await;
+    assert!(fx.system().get(MESSAGES, &draft).expect("the read").is_some(), "the draft of bob stays");
+    writer_reads("after bob left and a Start and an Hourly run");
 }
 
 /// Fix 2: an `email_name` that a manager set to a reserved name or to a form that the generator never gives (`*`,

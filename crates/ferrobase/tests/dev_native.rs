@@ -934,3 +934,270 @@ async fn a_bundle_request_that_lowers_holds_no_native_task() {
     assert!(text.contains(MARKER));
     h.stop().await;
 }
+
+/// The next engine event (`built` or `failed`) of `platform`; the events before it are skipped.
+async fn engine_event_of(h: &mut Harness, platform: ClientPlatform) -> Event {
+    loop {
+        let event = h.event().await;
+        if matches!(&event, Event::Built { platform: of, .. } | Event::Failed { platform: of, .. } if *of == platform) {
+            return event;
+        }
+    }
+}
+
+/// Copies the fixture file `from` to `to` (bytes, so an image stays an image): the change is `Create` for a new file,
+/// else `Update`.
+fn copy_in(h: &Harness, from: &str, to: &str) -> ferrobase::dev::change::FileChange {
+    use ferrobase::dev::change::{ChangeKind, FileChange};
+    let path = h.path(to);
+    let kind = if path.exists() { ChangeKind::Update } else { ChangeKind::Create };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, std::fs::read(h.path(from)).unwrap()).unwrap();
+    FileChange { path, kind }
+}
+
+/// The `registerAsset` call of the test's asset `assets/scaled.png` in the iOS bundle, with no white space (the dev
+/// bundle is printed over many lines). The name is unique in the fixture, and the call must also name the directory.
+async fn registered_scaled(h: &Harness, built: &Event) -> String {
+    let Event::Built { build, .. } = built else { panic!("{built:?}") };
+    let (head, text) = h.bundle("ios").await;
+    assert_eq!(head["build"], *build, "the bundle is not of the last iOS build");
+    let calls: Vec<String> = text
+        .split("registerAsset(")
+        .skip(1)
+        .map(|call| call[..call.find("})").unwrap_or(call.len())].split_whitespace().collect())
+        .filter(|call: &String| call.contains("name:\"scaled\","))
+        .collect();
+    assert_eq!(calls.len(), 1, "the asset scaled is not registered once: {calls:?}");
+    assert!(calls[0].contains("httpServerLocation:\"/assets/assets\","), "{}", calls[0]);
+    calls[0].clone()
+}
+
+/// The value of `hash` of a `registerAsset` call with no white space.
+fn hash_of(call: &str) -> &str {
+    call.split("hash:\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no hash: {call}"))
+}
+
+/// Writes the asset `assets/scaled.png` with the scales 1 and 3 (copies of the fixture's `pixel` files, so the test owns
+/// each file of the asset) and the home page with an import of it, sent as one change; waits for the iOS `built` event.
+/// The `registerAsset` call of the asset.
+async fn import_scaled(h: &mut Harness) -> String {
+    copy_in(h, "assets/pixel.png", "assets/scaled.png");
+    copy_in(h, "assets/pixel@3x.png", "assets/scaled@3x.png");
+    let home = h.read("app/index.tsx");
+    h.send_one(
+        h.write("app/index.tsx", &format!("import scaled from '../assets/scaled.png'\n{home}\nexport const scaledAsset = scaled\n")),
+    );
+    let built = engine_event_of(h, ClientPlatform::Ios).await;
+    assert!(matches!(built, Event::Built { .. }), "{built:?}");
+    let call = registered_scaled(h, &built).await;
+    assert!(call.contains("scales:[1,3],"), "{call}");
+    call
+}
+
+/// Plan nb-g40, Task 1 (guard of R12): the scale files of an asset are no module ids, and the session passes an edit of
+/// one to the engine today, so the module of the asset is made again with the new hash.
+#[tokio::test]
+async fn today_an_edit_of_a_scale_file_of_a_used_asset_rebuilds() {
+    let mut h = ios().await;
+    let before = import_scaled(&mut h).await;
+    // The bytes of another image of the same type: a new hash.
+    let edited = copy_in(&h, "assets/pixel@2x.png", "assets/scaled@3x.png");
+    assert_eq!(edited.kind, ferrobase::dev::change::ChangeKind::Update);
+    h.send_one(edited);
+    let built = engine_event_of(&mut h, ClientPlatform::Ios).await;
+    match &built {
+        Event::Built { changed, .. } => assert_eq!(changed, &["assets/scaled@3x.png"]),
+        other => panic!("{other:?}"),
+    }
+    let after = registered_scaled(&h, &built).await;
+    assert!(after.contains("scales:[1,3],"), "{after}");
+    assert_ne!(hash_of(&before), hash_of(&after), "the bundle has the old hash of the asset");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 1 (guard of R12): a new scale file of a used asset is no module id, and the session passes it to
+/// the engine today, so the module of the asset registers the new scale.
+#[tokio::test]
+async fn today_a_new_scale_file_of_a_used_asset_rebuilds() {
+    let mut h = ios().await;
+    let before = import_scaled(&mut h).await;
+    let created = copy_in(&h, "assets/pixel@2x.png", "assets/scaled@2x.png");
+    assert_eq!(created.kind, ferrobase::dev::change::ChangeKind::Create);
+    h.send_one(created);
+    let built = engine_event_of(&mut h, ClientPlatform::Ios).await;
+    match &built {
+        Event::Built { changed, .. } => assert_eq!(changed, &["assets/scaled@2x.png"]),
+        other => panic!("{other:?}"),
+    }
+    let after = registered_scaled(&h, &built).await;
+    assert!(after.contains("scales:[1,2,3],"), "{after}");
+    assert_ne!(hash_of(&before), hash_of(&after), "the bundle has the old hash of the asset");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R12 at the session level): a scale file of a used asset is no module id; its `Delete` still
+/// reaches the engine, and the module of the asset no longer registers the scale.
+#[tokio::test]
+async fn a_deleted_scale_file_of_a_used_asset_rebuilds() {
+    let mut h = ios().await;
+    import_scaled(&mut h).await;
+    h.send_one(h.remove("assets/scaled@3x.png"));
+    let built = engine_event_of(&mut h, ClientPlatform::Ios).await;
+    match &built {
+        Event::Built { changed, .. } => assert_eq!(changed, &["assets/scaled@3x.png"]),
+        other => panic!("{other:?}"),
+    }
+    let after = registered_scaled(&h, &built).await;
+    assert!(after.contains("scales:[1],"), "{after}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 1 (guard of R11), red until Task 5: an import of a missing file under `public/` fails each engine;
+/// the new file repairs the iOS build.
+#[tokio::test]
+async fn a_missing_public_file_of_a_failed_load_rebuilds() {
+    let mut h = ios().await;
+    let home = h.read("app/index.tsx");
+    h.send_one(h.write("app/index.tsx", &format!("import fresh from '../public/fresh.png'\n{home}\nexport const freshAsset = fresh\n")));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:?}");
+    let created = copy_in(&h, "assets/pixel.png", "public/fresh.png");
+    assert_eq!(created.kind, ferrobase::dev::change::ChangeKind::Create);
+    h.send_one(created);
+    let built = engine_event_of(&mut h, ClientPlatform::Ios).await;
+    assert!(matches!(built, Event::Built { .. }), "{built:?}");
+    h.stop().await;
+}
+
+/// The `built` and `failed` events until the iOS `built` or `failed` event for which `last` is true (kept, last).
+async fn engine_events_until(h: &mut Harness, last: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let event = h.event().await;
+        if !matches!(event, Event::Built { .. } | Event::Failed { .. }) {
+            continue;
+        }
+        let ios =
+            matches!(&event, Event::Built { platform: ClientPlatform::Ios, .. } | Event::Failed { platform: ClientPlatform::Ios, .. });
+        let done = ios && last(&event);
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// Plan nb-g40, Task 5 (R1): a file that no module uses gives no failed build of an engine; a later edit builds, and a
+/// failed import is still repaired by the new file that it names.
+#[tokio::test]
+async fn a_file_that_no_module_uses_gives_no_native_build_and_a_new_file_for_a_failed_import_builds() {
+    let mut h = ios().await;
+    h.send_one(h.write("native-lab/notes.md", "# note\n\nplain text\n"));
+    // The web event of the notes batch first, so that the next change is a batch of its own.
+    let mut seen = Vec::new();
+    loop {
+        let event = h.event().await;
+        let web =
+            matches!(&event, Event::Built { platform: ClientPlatform::Web, .. } | Event::Failed { platform: ClientPlatform::Web, .. });
+        if matches!(event, Event::Built { .. } | Event::Failed { .. }) {
+            seen.push(event);
+        }
+        if web {
+            break;
+        }
+    }
+    h.send_one(change_home(&h, "MARKER_AFTER_NOTES"));
+    seen.extend(engine_events_until(&mut h, |event| matches!(event, Event::Built { changed, .. } if changed == &["app/index.tsx"])).await);
+    assert!(!seen.iter().any(|event| matches!(event, Event::Failed { .. })), "{seen:#?}");
+    let (_, bundle) = h.bundle("ios").await;
+    assert!(bundle.contains("MARKER_AFTER_NOTES"), "the iOS bundle has not the edit");
+
+    let home = h.read("app/index.tsx");
+    let importing = format!(
+        "import {{ freshValue }} from '../lib/fresh-value'\n{home}\n(globalThis as Record<string, unknown>).freshValue = freshValue\n"
+    );
+    h.send_one(h.write("app/index.tsx", &importing));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:#?}");
+    h.send_one(h.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n"));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { .. })), "{events:#?}");
+    let (_, bundle) = h.bundle("ios").await;
+    assert!(bundle.contains("MARKER_FRESH_VALUE"), "the iOS bundle has not the repair");
+    h.stop().await;
+}
+
+/// Plan nb-g40, final fix wave (R1): a new module with a syntax error enters the graph in a failed task; its fix is a
+/// change of a module of each engine, so the session does not drop it, and the repair reaches the bundle.
+#[tokio::test]
+async fn a_new_module_with_a_syntax_error_then_its_fix_builds_on_native() {
+    let mut h = ios().await;
+    let home = h.read("app/index.tsx");
+    let importing = format!("import {{ broken }} from '../lib/broken'\n{home}\n(globalThis as Record<string, unknown>).broken = broken\n");
+    let broken = h.write("lib/broken.ts", "export const broken = (\n");
+    let importer = h.write("app/index.tsx", &importing);
+    h.send(vec![vec![broken, importer]]);
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:#?}");
+    h.send_one(h.write("lib/broken.ts", "export const broken = 'MARKER_BROKEN_FIXED'\n"));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { .. })), "{events:#?}");
+    let (_, bundle) = h.bundle("ios").await;
+    assert!(bundle.contains("MARKER_BROKEN_FIXED"), "the iOS bundle has not the fix");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R6): a class in a file that no module uses is an input of the native style module (the class
+/// scan reads the file), so its `Create` and its `Delete` make the style module again; the file does not reach the
+/// engine as an entry. No module change follows, which would make the style module again and hide a miss.
+#[tokio::test]
+async fn a_class_in_a_file_that_no_module_uses_reaches_the_native_style_module() {
+    let mut h = ios().await;
+    let (_, before) = h.bundle("ios").await;
+    assert!(!before.contains("2468ac"), "the fixture has the test's color");
+    h.send_one(h.write("lib/classes.md", "<p class=\"bg-[#2468ac]\"></p>\n"));
+    let seen = engine_events_until(&mut h, |_| true).await;
+    assert!(!seen.iter().any(|event| matches!(event, Event::Failed { .. })), "{seen:#?}");
+    let (_, with_class) = h.bundle("ios").await;
+    assert!(with_class.contains("#2468ac"), "the style module has not the new class");
+    h.send_one(h.remove("lib/classes.md"));
+    let seen = engine_events_until(&mut h, |_| true).await;
+    assert!(!seen.iter().any(|event| matches!(event, Event::Failed { .. })), "{seen:#?}");
+    let (_, without) = h.bundle("ios").await;
+    assert!(!without.contains("2468ac"), "the style module keeps the removed class");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 fix round (R6): a stylesheet that Tailwind read for the native style module through `@import`,
+/// with a name that is no `.css` name (so the dev module has no `require` of it, and it is no module) and outside the
+/// class scan (the scan base is the entry's directory `styles/`), in a session with no web page. Its edit makes the
+/// style module again, and the phone gets an update whose patch has the new value.
+#[tokio::test]
+async fn an_imported_stylesheet_that_is_no_module_and_outside_the_scan_reaches_the_phone() {
+    let fixture = repo().join("e2e-native/fixture");
+    let css = std::fs::read_to_string(fixture.join("global.css")).unwrap();
+    let imports = "@import 'tailwindcss';\n@import 'uniwind';\n";
+    let theme = css.strip_prefix(imports).expect("the fixture's CSS entry changed").to_string();
+    assert!(theme.contains("--color-ink: #111827;"), "the fixture's theme changed");
+    let layout = std::fs::read_to_string(fixture.join("app/_layout.tsx")).unwrap();
+    assert!(layout.starts_with("import '../global.css'\n"), "the fixture's layout changed");
+    let layout = layout.replacen("import '../global.css'", "import '../styles/global.css'", 1);
+    let entry = format!("{imports}@import '../theme/tokens.pcss';\n");
+    let added = [("styles/global.css", entry.as_str()), ("theme/tokens.pcss", theme.as_str()), ("app/_layout.tsx", layout.as_str())];
+    let mut h = Harness::start_native(&[Platform::Ios], &added, |options| options.fast_refresh = true).await;
+    h.web_only = true;
+    let (mut phone, line, _) = h.phone("ios").await;
+    let secret = line["secret"].as_str().unwrap().to_string();
+    let (_, before) = h.bundle("ios").await;
+    assert!(!before.contains("2b4d6f"), "the fixture has the test's color");
+    h.send_one(h.write("theme/tokens.pcss", &theme.replacen("--color-ink: #111827;", "--color-ink: #2b4d6f;", 1)));
+    let (frame, _) = phone.next_of("update").await;
+    let url = frame["js"]["url"].as_str().unwrap_or_else(|| panic!("no js part: {frame}"));
+    let request = Request::get(url).header("x-ferrobase-dev-secret", &secret).body(Body::empty()).unwrap();
+    let response = h.request(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let code = body(response).await;
+    assert!(code.contains("#2b4d6f"), "the patch has not the new value:\n{code}");
+    h.stop().await;
+}

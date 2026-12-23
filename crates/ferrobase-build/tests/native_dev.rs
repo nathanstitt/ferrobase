@@ -2,13 +2,14 @@
 //! lowering step, its errors and its stub of React Native's HMR client (spec 8 of part 5e).
 use crate::native_app;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
-    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions, NativeTask,
-    Platform, build_native, head_line,
+    BundleError, Bytecode, Cancel, DevNative, Diagnostic, MissingSet, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions,
+    NativeTask, Platform, build_native, head_line, stale_style_entries,
 };
 use native_app::{App, fixture, options};
 use rquickjs::CatchResultExt;
@@ -474,6 +475,276 @@ async fn an_asset_of_a_changed_module_is_in_the_output() {
     dev.close().await.unwrap();
 }
 
+/// The asset registration of `assets/<name>.<type>` in `code`, with no white space (one registration only).
+fn registration(code: &str, name: &str) -> String {
+    let calls: Vec<String> = code
+        .split("registerAsset(")
+        .skip(1)
+        .map(|call| call[..call.find("})").unwrap_or(call.len())].split_whitespace().collect())
+        .filter(|call: &String| call.contains(&format!("name:\"{name}\",")) && call.contains("httpServerLocation:\"/assets/assets\","))
+        .collect();
+    assert_eq!(calls.len(), 1, "the asset {name} is not registered once: {calls:?}");
+    calls[0].clone()
+}
+
+/// Plan nb-g40, R12: a deleted scale file of a used asset makes the module of the asset again, so the next build
+/// registers the scales that are left.
+#[tokio::test]
+async fn an_asset_module_is_made_again_when_one_of_its_scale_files_is_deleted() {
+    let app = App::new();
+    for (from, to) in [("pixel.png", "scaled.png"), ("pixel@2x.png", "scaled@2x.png"), ("pixel@3x.png", "scaled@3x.png")] {
+        std::fs::copy(app.root.join("assets").join(from), app.root.join("assets").join(to)).unwrap();
+    }
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let changed =
+        app.write("app/index.tsx", format!("import scaled from '../assets/scaled.png'\n{home}\nexport const scaledAsset = scaled\n"));
+    let task = dev.change(&[update(changed)]).await;
+    let before = registration(&output(Platform::Ios, &task).chunk, "scaled");
+    assert!(before.contains("scales:[1,2,3],"), "{before}");
+    let deleted = app.root.join("assets/scaled@3x.png");
+    std::fs::remove_file(&deleted).unwrap();
+    let task = dev.change(&[change(deleted, ChangeKind::Delete)]).await;
+    let after = registration(&output(Platform::Ios, &task).chunk, "scaled");
+    assert!(after.contains("scales:[1,2],"), "{after}");
+    dev.close().await.unwrap();
+}
+
+/// An Android engine on `app`: Android keeps every scale of an asset (iOS keeps 1, 2 and 3 only).
+async fn start_android(app: &App) -> (DevNative, NativeTask) {
+    DevNative::start(&app.root, NativeDevOptions { fast_refresh: true, ..options(Platform::Android) }).await.unwrap()
+}
+
+/// Copies the fixture's `assets/<from>` to `assets/<to>` in `app`, as bytes.
+fn copy_asset(app: &App, from: &str, to: &str) -> PathBuf {
+    let path = app.root.join("assets").join(to);
+    std::fs::copy(app.root.join("assets").join(from), &path).unwrap();
+    path
+}
+
+/// Imports `assets/<name>.png` in the home page; the Android registration of the asset after that change.
+async fn import_on_android(app: &App, dev: &DevNative, name: &str) -> String {
+    let home = app.read("app/index.tsx");
+    let changed = app.write("app/index.tsx", format!("import asset from '../assets/{name}.png'\n{home}\nexport const usedAsset = asset\n"));
+    let task = dev.change(&[update(changed)]).await;
+    registration(&output(Platform::Android, &task).chunk, name)
+}
+
+/// Plan nb-g40, R12 (review item 1): the scale files of an asset are the files beside the import, also when one scale
+/// file is a link to a file in another directory, so a new scale file beside the import makes the module again.
+#[tokio::test]
+async fn a_new_scale_file_beside_an_import_whose_scale_is_a_link_makes_the_module_again() {
+    let app = App::new();
+    copy_asset(&app, "pixel.png", "linked.png");
+    std::fs::create_dir_all(app.root.join("shared")).unwrap();
+    std::fs::copy(app.root.join("assets/pixel@2x.png"), app.root.join("shared/small.png")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("shared/small.png"), app.root.join("assets/linked@0.75x.png")).unwrap();
+    let (dev, _) = start_android(&app).await;
+    let before = import_on_android(&app, &dev, "linked").await;
+    // The chunk is lowered: the scale 0.75 is printed as `.75`.
+    assert!(before.contains("scales:[.75,1],"), "{before}");
+    let created = copy_asset(&app, "pixel@2x.png", "linked@2x.png");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    let after = registration(&output(Platform::Android, &task).chunk, "linked");
+    assert!(after.contains("scales:[.75,1,2],"), "{after}");
+    // Re-review item 1: the watcher names an edit of the link's target by the target's own path (in `shared/`).
+    let target = app.root.join("shared/small.png");
+    std::fs::copy(app.root.join("assets/pixel@3x.png"), &target).unwrap();
+    let task = dev.change(&[update(target)]).await;
+    let edited = registration(&output(Platform::Android, &task).chunk, "linked");
+    assert!(edited.contains("scales:[.75,1,2],"), "{edited}");
+    assert_ne!(hash_in(&after), hash_in(&edited), "an edit of the link's target left the old hash");
+    dev.close().await.unwrap();
+}
+
+/// The value of `hash` of a registration with no white space.
+fn hash_in(call: &str) -> &str {
+    call.split("hash:\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no hash: {call}"))
+}
+
+/// Each asset registration of `assets/<name>.<type>` in `code`, with no white space.
+fn registrations(code: &str, name: &str) -> Vec<String> {
+    code.split("registerAsset(")
+        .skip(1)
+        .map(|call| call[..call.find("})").unwrap_or(call.len())].split_whitespace().collect::<String>())
+        .filter(|call| call.contains(&format!("name:\"{name}\",")) && call.contains("httpServerLocation:\"/assets/assets\","))
+        .collect()
+}
+
+/// Plan nb-g40, R12 (re-review item 2): a file can be a module and also a file of another asset. On iOS the import of
+/// `dual.png` takes `dual.ios.png`, which the app imports too; an edit of `dual.ios.png` makes both modules again.
+#[tokio::test]
+async fn an_edit_of_a_module_that_is_a_file_of_another_asset_makes_both_modules_again() {
+    let app = App::new();
+    copy_asset(&app, "pixel.png", "dual.png");
+    let platform_file = copy_asset(&app, "pixel@2x.png", "dual.ios.png");
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let changed = app.write(
+        "app/index.tsx",
+        format!("import dual from '../assets/dual.png'\nimport dualIos from '../assets/dual.ios.png'\n{home}\nexport const both = [dual, dualIos]\n"),
+    );
+    let task = dev.change(&[update(changed)]).await;
+    let before = registrations(&output(Platform::Ios, &task).chunk, "dual");
+    assert_eq!(before.len(), 2, "{before:?}");
+    std::fs::copy(app.root.join("assets/pixel@3x.png"), &platform_file).unwrap();
+    let task = dev.change(&[update(platform_file)]).await;
+    let after = registrations(&output(Platform::Ios, &task).chunk, "dual");
+    assert_eq!(after.len(), 2, "{after:?}");
+    for call in &after {
+        assert_ne!(hash_in(call), hash_in(&before[0]), "a module of the asset keeps the old hash: {after:?}");
+    }
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, R12 (review ruling 2): any `@<n>x` scale that the asset takes makes the module again, not only the
+/// scales of Metro's `assetResolutions`: a new `@0.75x` file (Android's `ldpi`).
+#[tokio::test]
+async fn a_new_scale_file_of_any_scale_makes_the_module_again() {
+    let app = App::new();
+    copy_asset(&app, "pixel.png", "anyscale.png");
+    copy_asset(&app, "pixel@3x.png", "anyscale@3x.png");
+    let (dev, _) = start_android(&app).await;
+    let before = import_on_android(&app, &dev, "anyscale").await;
+    assert!(before.contains("scales:[1,3],"), "{before}");
+    let created = copy_asset(&app, "pixel@2x.png", "anyscale@0.75x.png");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    let after = registration(&output(Platform::Android, &task).chunk, "anyscale");
+    assert!(after.contains("scales:[.75,1,3],"), "{after}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40 (review item 3): a deleted file below a class-scan directory of the style module, which is no module,
+/// gives a good build (the build after the HMR stage would scan the deleted path as an entry), and the style module is
+/// made again without the classes of the file.
+#[tokio::test]
+async fn a_deleted_class_file_that_is_no_module_makes_the_style_module_again() {
+    let app = App::new();
+    // A value that is in no other text of the chunk.
+    let classes = app.write("lib/unused-classes.tsx", "export const unused = 'pt-[7919357px]'\n");
+    let (dev, task) = start(&app).await;
+    assert!(output(Platform::Ios, &task).chunk.contains("7919357"), "the scan did not read lib/unused-classes.tsx");
+    std::fs::remove_file(&classes).unwrap();
+    let task = dev.change(&[change(classes, ChangeKind::Delete)]).await;
+    assert!(!output(Platform::Ios, &task).chunk.contains("7919357"), "the style module keeps the class of the deleted file");
+    dev.close().await.unwrap();
+}
+
+/// The paths of a set of failed imports (`DevNative::missing`), as a set.
+fn missing_paths(missing: &MissingSet) -> BTreeSet<PathBuf> {
+    missing.paths.keys().cloned().collect()
+}
+
+/// Writes `app/index.tsx` as `home` with an import of `freshValue` from `specifier` and a use of it; returns its path.
+fn home_importing(app: &App, home: &str, specifier: &str) -> PathBuf {
+    app.write(
+        "app/index.tsx",
+        format!("import {{ freshValue }} from '{specifier}'\n{home}\n(globalThis as Record<string, unknown>).freshValue = freshValue\n"),
+    )
+}
+
+/// Plan nb-g40, Task 3 (R2, R3): a failed relative import of app code records each path that would resolve it, by the
+/// resolver's own options (with the platform extensions); a good build after the new file leaves no record. A read of
+/// the importer again drops its record (the `transform` hook): a failed import of another name, then none.
+#[tokio::test]
+async fn a_failed_import_records_the_paths_that_would_resolve_it() {
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    output(Platform::Ios, &task);
+    let home = app.read("app/index.tsx");
+    let index = home_importing(&app, &home, "../lib/fresh-value");
+    let task = dev.change(&[update(index.clone())]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    let lib = app.root.join("lib");
+    let paths = missing_paths(&missing);
+    let names = ["fresh-value.ts", "fresh-value.tsx", "fresh-value.ios.ts", "fresh-value.native.ts"];
+    for name in names.into_iter().chain(["fresh-value/index.ts", "fresh-value/package.json"]) {
+        assert!(paths.contains(&lib.join(name)), "{name}: {paths:#?}");
+    }
+    assert!(!paths.contains(&lib.join("platform.native.ts")), "{paths:#?}");
+    assert_eq!(missing.paths.get(&lib.join("fresh-value.ts")), Some(&BTreeSet::from([index.display().to_string()])));
+
+    let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!(dev.missing(), MissingSet::default());
+
+    home_importing(&app, &home, "../lib/other-value");
+    let task = dev.change(&[update(index.clone())]).await;
+    errors(&task);
+    assert!(missing_paths(&dev.missing()).contains(&lib.join("other-value.ts")), "{:#?}", dev.missing());
+    app.write("app/index.tsx", &home);
+    let task = dev.change(&[update(index)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!(dev.missing(), MissingSet::default(), "the read of the importer again kept its record");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 3 (R2): a failed import of an asset records the plain name and each scale name that Metro's
+/// `resolveAsset` tries (`assetResolutions`: 1, 1.5, 2, 3, 4).
+#[tokio::test]
+async fn an_asset_import_that_failed_records_its_scale_names() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let index = app.write("app/index.tsx", format!("import fresh from '../assets/fresh.png'\n{home}\nexport const freshAsset = fresh\n"));
+    let task = dev.change(&[update(index)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let assets = app.root.join("assets");
+    let expected: BTreeSet<PathBuf> = ["fresh.png", "fresh@1x.png", "fresh@1.5x.png", "fresh@2x.png", "fresh@3x.png", "fresh@4x.png"]
+        .iter()
+        .map(|name| assets.join(name))
+        .collect();
+    let paths = missing_paths(&dev.missing());
+    assert!(expected.is_subset(&paths), "{:#?}", expected.difference(&paths).collect::<Vec<_>>());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R2): a failed import of an asset by its absolute path records the plain name and
+/// each scale name, as a relative one does.
+#[tokio::test]
+async fn an_absolute_asset_import_that_failed_records_its_scale_names() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let home = app.read("app/index.tsx");
+    let assets = app.root.join("assets");
+    let absolute = assets.join("fresh.png");
+    let index =
+        app.write("app/index.tsx", format!("import fresh from '{}'\n{home}\nexport const freshAsset = fresh\n", absolute.display()));
+    let task = dev.change(&[update(index)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let expected: BTreeSet<PathBuf> = ["fresh.png", "fresh@1x.png", "fresh@1.5x.png", "fresh@2x.png", "fresh@3x.png", "fresh@4x.png"]
+        .iter()
+        .map(|name| assets.join(name))
+        .collect();
+    let paths = missing_paths(&dev.missing());
+    assert!(expected.is_subset(&paths), "{:#?}", expected.difference(&paths).collect::<Vec<_>>());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): the pairs of an importer that leaves the graph (its importer drops the import)
+/// go with the task that drops it, not at the next full build.
+#[tokio::test]
+async fn an_importer_that_leaves_the_graph_leaves_the_record() {
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    output(Platform::Ios, &task);
+    let home = app.read("app/index.tsx");
+    let broken = app.write("lib/broken.ts", "import { freshValue as fresh } from './fresh-value'\nexport const freshValue = () => fresh\n");
+    let index = home_importing(&app, &home, "../lib/broken");
+    errors(&dev.change(&[update(index.clone())]).await);
+    let fresh = app.root.join("lib/fresh-value.ts");
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&BTreeSet::from([broken.display().to_string()])));
+    app.write("app/index.tsx", &home);
+    output(Platform::Ios, &dev.change(&[update(index)]).await);
+    assert_eq!(dev.missing(), MissingSet::default(), "the pairs of an importer that left the graph stayed");
+    dev.close().await.unwrap();
+}
+
 /// The lib modules of the missing-export tests: `lib/y.ts` lacks `nope`; `lib/a.ts` imports it; the home page uses
 /// `lib/a.ts`.
 fn with_a_missing_export(app: &App) {
@@ -670,6 +941,28 @@ async fn the_style_module_is_made_again_only_when_its_inputs_or_its_classes_chan
     let theme = app.write("theme.css", ".theme-probe {\n    color: blue;\n}\n");
     output(Platform::Ios, &dev.change(&[update(theme)]).await);
     assert_eq!(dev.style_runs(), 4, "an imported stylesheet");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 5 fix round (R6, one class scan for a batch): a task given the session's check of the style
+/// modules takes its result and does not scan again. The test counts the style runs: a check that said "current" before
+/// a new class keeps the style module (no second scan saw the class); a check that says "stale" makes it again.
+#[tokio::test]
+async fn a_checked_change_takes_the_check_and_does_not_scan_again() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    assert_eq!(dev.style_runs(), 1, "the first build");
+    let before = stale_style_entries(&dev.style_inputs());
+    assert!(before.stale().is_empty(), "{before:?}");
+    let text = app.read("app/styled.tsx");
+    let styled = app.write("app/styled.tsx", text.replace("h-24 w-24", "h-24 w-24 pt-[7417px]"));
+    output(Platform::Ios, &dev.change_checked(&[update(styled.clone())], before).await);
+    assert_eq!(dev.style_runs(), 1, "the task scanned again after the check said current");
+    let after = stale_style_entries(&dev.style_inputs());
+    assert_eq!(after.stale().len(), 1, "{after:?}");
+    output(Platform::Ios, &dev.change_checked(&[update(styled)], after).await);
+    assert_eq!(dev.style_runs(), 2, "a stale check did not make the style module again");
+    assert!(dev.style_module_for_tests().unwrap().contains("7417"), "the style module has no pt-[7417px]");
     dev.close().await.unwrap();
 }
 
