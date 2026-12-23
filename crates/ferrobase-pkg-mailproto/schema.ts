@@ -191,11 +191,20 @@ const members = collection({
         create: (row) => and(or(manager(), owner(row.mailbox)), exactlyOne(row.user, row.group_id)),
         // The last-owner guard (ruling 10). An update runs on the stored row and on the new row, and in an update an
         // `exists` on this collection leaves out the row itself: so another owner row of the mailbox must exist, before
-        // and after. The new-row check also stops a move of the row to a mailbox that the caller does not own.
+        // and after. The new-row check also stops a move of the row to a mailbox that the caller does not own. Another
+        // owner is a row of a group, or of a user who is not deleted: the owner row of a deleted user stays (core spec
+        // 6a), but that user can never act. [7]
         update: (row) =>
             and(
                 or(manager(), owner(row.mailbox)),
-                exists(members, (m) => and(eq(m.mailbox, row.mailbox), eq(m.role, 'owner'))),
+                or(
+                    exists(members, (m) => and(eq(m.mailbox, row.mailbox), eq(m.role, 'owner')), {
+                        through: [ferrobaseTables.user_groups, (g, m) => eq(g.id, m.group_id)],
+                    }),
+                    exists(members, (m) => and(eq(m.mailbox, row.mailbox), eq(m.role, 'owner')), {
+                        through: [ferrobaseTables.users, (u, m) => and(eq(u.id, m.user), eq(u.deleted, false))],
+                    })
+                ),
                 exactlyOne(row.user, row.group_id)
             ),
         // An owner row is changed to another role first (which needs another owner), then deleted.

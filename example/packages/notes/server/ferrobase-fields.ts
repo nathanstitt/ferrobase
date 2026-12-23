@@ -8,5 +8,5 @@ export const fields = {
     'notes/authors': fieldRefs('notes/authors', ['id', 'name', 'user', 'note_count']),
     'notes/notes': fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author']),
     user_groups: fieldRefs('user_groups', ['id', 'name', 'description']),
-    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),
 } as unknown as { readonly [A in Address]: Fields<A> }

@@ -517,7 +517,8 @@ fn the_trim_keeps_the_names_that_a_token_needs() {
 }
 
 /// T3 (Task 11 I3): a deleted user leaves rows in `_dav_props` and `_dav_sync_names`; the trim removes them. The twin:
-/// Ann's property of the same file stays.
+/// Ann's property of the same file stays. The delete keeps Bob's row in the state "deleted" (core spec 6a), so the trim
+/// takes a deleted row as gone, not only a row that is not there.
 #[test]
 fn the_trim_removes_the_rows_of_a_gone_user() {
     let dav = DavApp::start();
@@ -531,6 +532,9 @@ fn the_trim_removes_the_rows_of_a_gone_user() {
     sync_report(&bob, &bobs_shared, None);
     let deleted = common::auth_json(dav.data.path(), &["delete-user", "--user", &dav.seeded.bob], "");
     assert_eq!(deleted["ok"], true, "{deleted}");
+    let users = dav.sync_rows(&dav.seeded.ann, "users");
+    let bobs_row = users.iter().find(|row| row["id"] == dav.seeded.bob.as_str());
+    assert_eq!(bobs_row.map(|row| row["deleted"].clone()), Some(serde_json::Value::Bool(true)), "Bob's row stays as deleted: {users:?}");
     assert_eq!(trim(&dav), serde_json::json!({ "removed": 1, "names": 3 }));
     assert_eq!(colors(&ann, &anns_file).0.as_deref(), Some("blue"), "Ann's property stays");
 }

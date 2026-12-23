@@ -68,7 +68,8 @@ const stored: Rec<'notes/notes'> = {
 }
 const draft: New<'notes/notes'> = { title: 'Milk', private: false, owner: 'u1' }
 // `role` is a private field of `users` (1c): `Rec<'users'>` has it as optional, and this record has it, so it is a `User`.
-const person = { id: 'u1', _version: 1, name: 'Ann', role: 'member' } satisfies Rec<'users'>
+// `deleted` has no field rule (1c, section 6a), so `Rec<'users'>` has it as required.
+const person = { id: 'u1', _version: 1, name: 'Ann', role: 'member', deleted: false } satisfies Rec<'users'>
 const order: OrderBy<'notes/notes'> = [{ field: 'title', direction: 'asc' }, { field: 'id', direction: 'desc', nulls: 'last' }]
 const values: SqlValue[] = [null, true, 1, 'a', ['a', 'b'], { a: 1 }]
 

@@ -296,6 +296,26 @@ async fn the_seed_fills_the_app() {
     assert!(summaries.iter().all(|row| text_of(row, "folders") == "inbox"));
 }
 
+/// SD2b (core spec 6a): the seed treats a deleted user as it treats a guest. `dex`, deleted before the seed, gets no
+/// profile, no mailbox and no place in the shared mailbox; the roles of support are those of `the_seed_fills_the_app`.
+#[tokio::test]
+async fn a_deleted_user_gets_nothing_from_the_seed() {
+    let fx = Fx::new().await;
+    let dex = fx.h.make_user_with("dex", "member", Some("dex@example.test"), None);
+    fx.h.delete_user(&dex).await;
+    fx.seed_at(SEED_START_MS).await;
+    assert!(fx.rows("mailproto/profiles", eq("user", &dex)).is_empty(), "a deleted user gets no profile");
+    assert!(fx.rows("mailproto/mailboxes", eq("owner", &dex)).is_empty(), "a deleted user gets no mailbox");
+    assert!(fx.rows("mailproto/members", eq("user", &dex)).is_empty(), "a deleted user gets no member row");
+    let mailbox = text_of(&fx.support(), "id").to_string();
+    let expected = BTreeSet::from([
+        (format!("user:{}", fx.ann), "owner".to_string()),
+        (format!("user:{}", fx.bob), "member".to_string()),
+        (format!("user:{}", fx.cid), "reader".to_string()),
+    ]);
+    assert_eq!(fx.roles(&mailbox), expected, "support has the owner, the member and the reader of the twin");
+}
+
 /// Ruling 37: when the group `team` exists before the seed, it is the `member` of the shared mailbox. The state is
 /// shared, so the rows do not change with the members: one row for each message, and the owner writes the draft. The
 /// twin (no group: a user is the member) is `the_seed_fills_the_app`.

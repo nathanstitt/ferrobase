@@ -598,15 +598,47 @@
               ]
             },
             {
-              "_exists": {
-                "_collection": "members",
-                "_on": {
-                  "mailbox": {
-                    "_field": "mailbox"
-                  },
-                  "role": "owner"
+              "_or": [
+                {
+                  "_exists": {
+                    "_collection": "members",
+                    "_on": {
+                      "mailbox": {
+                        "_field": "mailbox"
+                      },
+                      "role": "owner"
+                    },
+                    "_through": {
+                      "_collection": "ferrobase/user_groups",
+                      "_on": {
+                        "id": {
+                          "_other": "group_id"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "_exists": {
+                    "_collection": "members",
+                    "_on": {
+                      "mailbox": {
+                        "_field": "mailbox"
+                      },
+                      "role": "owner"
+                    },
+                    "_through": {
+                      "_collection": "ferrobase/users",
+                      "_on": {
+                        "id": {
+                          "_other": "user"
+                        },
+                        "deleted": false
+                      }
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [

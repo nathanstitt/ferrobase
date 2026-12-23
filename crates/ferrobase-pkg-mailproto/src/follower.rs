@@ -410,7 +410,7 @@ fn full_pass_blocking(inst: &MailInstance, task: FollowTask, stopped: &dyn Fn() 
 /// review item 4). The paths that delete a state row are `delete_message` (the state goes by cascade, and the summary
 /// of its thread is computed again in its write and once more after its commit), the delete of a folder (only an empty folder, which holds no state),
 /// and the delete of a mailbox or a thread (its summaries go by cascade too). The delete of a user takes no state row
-/// (a message keeps its row; `sent_by` goes null). A new path that deletes a state row must keep this invariant.
+/// (the user row stays, core spec 6a), and nor does its purge (a message keeps its row; `sent_by` goes null). A new path that deletes a state row must keep this invariant.
 fn threads_batch(inst: &MailInstance, batch: &ChangeBatch, after: u64, stopped: &dyn Fn() -> bool) -> Result<Step, Failed> {
     let mut threads = BTreeSet::new();
     for change in changes_in(batch, after, &[STATES]) {

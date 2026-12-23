@@ -97,12 +97,6 @@ impl Fx {
         self.h.database().write_as(&Authority::Full, vec![Op::Insert { collection, row: row(fields) }]).expect("the core row");
     }
 
-    /// Deletes the core user `id` with full authority.
-    fn delete_user(&self, id: &str) {
-        let collection = CollectionName::parse("users").expect("the users collection");
-        self.h.database().write_as(&Authority::Full, vec![Op::Delete { collection, id: id.into() }]).expect("the user delete");
-    }
-
     /// Stores `bytes` as a file of the package and gives its id.
     async fn put_file(&self, bytes: &'static [u8]) -> String {
         let files = self.h.cx().files().expect("the files service");
@@ -417,6 +411,23 @@ async fn the_last_owner_is_kept() {
     passed(ann.update(MEMBERS, own, row(&[("role", text("member"))]), None), "ann is a member now");
     passed(ann.delete(MEMBERS, own, None), "ann leaves");
     assert!(fx.system().get(MEMBERS, own).expect("a read").is_none());
+}
+
+/// R6b (ruling 10; core spec 6a): the owner row of a deleted user stays, but it is no other owner for the last-owner
+/// guard: after the delete of `dan`, a second owner, `ann` cannot step down. The twin: a group owner row (`team`) is
+/// another owner, and then she can.
+#[tokio::test]
+async fn a_deleted_owner_is_no_other_owner() {
+    let fx = fixture().await;
+    let ann = fx.user(&fx.ann);
+    let own = &fx.member_ann;
+    let second = row(&[("id", text(&test_id("m-dan"))), ("mailbox", text(&fx.support)), ("user", text(&fx.dan)), ("role", text("owner"))]);
+    passed(ann.insert(MEMBERS, second), "ann adds dan as a second owner");
+    fx.h.delete_user(&fx.dan).await;
+    assert!(fx.system().get(MEMBERS, &test_id("m-dan")).expect("a read").is_some(), "the owner row of dan stays");
+    refused(ann.update(MEMBERS, own, row(&[("role", text("member"))]), None), "a deleted owner is no other owner");
+    passed(ann.update(MEMBERS, &test_id("m-team"), row(&[("role", text("owner"))]), None), "the group team is an owner");
+    passed(ann.update(MEMBERS, own, row(&[("role", text("member"))]), None), "the twin: a group owner row is another owner");
 }
 
 /// R7 (fact B5): no client inserts a message, a thread, a thread state, a delivery or a state row (no create rule), and
@@ -905,14 +916,14 @@ async fn a_draft_keeps_its_folder() {
     assert_eq!(stored(&fx, STATES, &fx.draft_state, "folder"), Some(text(&fx.drafts)));
 }
 
-/// D6: when the author's user row is deleted, the draft and its state row stay (`sent_by` goes null), and a writer
-/// still reads both and changes the state row.
+/// D6: when the author's user row is purged (as a seed does), the draft and its state row stay (`sent_by` goes null),
+/// and a writer still reads both and changes the state row.
 #[tokio::test]
-async fn a_draft_stays_when_its_author_is_deleted() {
+async fn a_draft_stays_when_its_author_is_purged() {
     let fx = fixture().await;
-    fx.delete_user(&fx.bob);
+    fx.h.purge_user(&fx.bob).await;
     let message = fx.system().get(MESSAGES, &fx.draft).expect("a read").expect("the draft stays");
-    assert_eq!(message.get("sent_by"), Some(&Value::Null), "the delete of the user cleared sent_by");
+    assert_eq!(message.get("sent_by"), Some(&Value::Null), "the purge of the user cleared sent_by");
     assert!(fx.system().get(STATES, &fx.draft_state).expect("a read").is_some(), "the state row stays");
     let ann = fx.user(&fx.ann);
     assert!(ann.get(MESSAGES, &fx.draft).expect("a read").is_some(), "ann reads the draft");
@@ -1160,7 +1171,7 @@ async fn each_rule_is_at_most_8_exists() {
         ("members.create", 3),
         ("members.delete", 3),
         ("members.read", 3),
-        ("members.update", 4),
+        ("members.update", 7),
         ("messages.read", 3),
         ("profiles.read", 0),
         ("profiles.update", 1),

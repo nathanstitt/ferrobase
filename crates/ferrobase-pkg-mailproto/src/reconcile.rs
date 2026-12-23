@@ -18,6 +18,12 @@
 //! addresses of the user on each domain whose coverage still has the user. When the coverage gives the same address to
 //! another user, the row moves to the mailbox of that user.
 //!
+//! A deleted user (core spec 6a) is no user of mail, as a guest is not: the reconciler makes no profile and no personal
+//! mailbox for the user, removes the `rule` addresses of the user, and does not count the user's owner row as an owner.
+//! It also clears the `email_name` of the user's profile and does not count the user's `rule` addresses as taken, so a
+//! new user can get the name at once. The profile, the personal mailbox, its owner row, its `manual` addresses and the
+//! mail stay: the rows of a package that name the user stay (a later core part hands them over or cleans them up).
+//!
 //! Each write is a `system()` write. The rows that the reconciler writes are derived from rows that were already
 //! validated: the users (the core collection), the profiles, the domains, their groups and the core group members. A
 //! `manual` row is never removed or changed (spec 11.3), except that the reconciler itself turns an old `rule` row into a
@@ -39,7 +45,7 @@ use crate::members::group_users;
 use crate::model::{MemberRole, SpecialFolder};
 use crate::rows::{
     ADDRESSES, DOMAIN_GROUPS, DOMAINS, FOLDERS, MAILBOXES, MEMBERS, MESSAGES, PROFILES, USERS, each_page, eq, every_row, field, find_all,
-    find_in, int, text,
+    find_in, int, no_mail_user, text,
 };
 use crate::store::deliver::{MAX_RETRIES, row_of, version_of};
 
@@ -84,9 +90,6 @@ pub const MAX_NAME_SUFFIX: usize = 1000;
 
 /// The local parts that a profile never gets: they get the mail of the domain (the catch-all) or of its admins.
 const RESERVED_NAMES: [&str; 3] = ["*", "postmaster", "abuse"];
-
-/// The core role of a guest.
-const GUEST: &str = "guest";
 
 /// The rows of message counts of one read: a message row holds its search text, so a large read holds much memory.
 const MESSAGE_READ: usize = 100;
@@ -343,7 +346,10 @@ fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileC
 /// A user of the `users` collection.
 struct UserInfo {
     id: String,
-    guest: bool,
+    /// A user of mail: not a guest and not deleted ([`no_mail_user`]).
+    mail: bool,
+    /// The user is deleted (core spec 6a): its email name is freed.
+    deleted: bool,
     name: Option<String>,
     email: Option<String>,
     username: Option<String>,
@@ -384,7 +390,8 @@ impl World {
             .filter_map(|row| {
                 Some(UserInfo {
                     id: text(row, "id")?.to_string(),
-                    guest: text(row, "role") == Some(GUEST),
+                    mail: !no_mail_user(row),
+                    deleted: row.get("deleted") == Some(&Value::Bool(true)),
                     name: text(row, "name").map(str::to_string),
                     email: text(row, "email").map(str::to_string),
                     username: text(row, "username").map(str::to_string),
@@ -422,16 +429,57 @@ impl World {
         Ok(World { users, profiles, personal, addresses })
     }
 
-    /// The names that a new profile cannot take: the email name of each profile and the local part of each address.
-    fn taken(&self) -> BTreeSet<String> {
-        let names = self.profiles.values().filter_map(|profile| profile.email_name.clone());
-        names.chain(self.addresses.keys().map(|(local, _)| local.clone())).collect()
+    /// The personal mailboxes of the deleted users.
+    fn deleted_mailboxes(&self) -> BTreeSet<&str> {
+        self.users.iter().filter(|user| user.deleted).filter_map(|user| self.personal.get(&user.id)).map(String::as_str).collect()
     }
 
-    /// Makes the profile and the personal mailbox of each user who is not a guest and has none. A failure of one user is
-    /// logged with its id, and the run goes on.
+    /// The addresses that hold their local part: each address but a `rule` address of the personal mailbox of a deleted
+    /// user, which the coverage step of this run removes before it adds an address.
+    fn holding(&self) -> impl Iterator<Item = (&(String, String), &Address)> {
+        let freed = self.deleted_mailboxes();
+        self.addresses
+            .iter()
+            .filter(move |(_, address)| !(address.rule && address.mailbox.as_deref().is_some_and(|mailbox| freed.contains(mailbox))))
+    }
+
+    /// The names that a new profile cannot take: the email name of each profile and the local part of each address that
+    /// holds it ([`World::holding`]).
+    fn taken(&self) -> BTreeSet<String> {
+        let names = self.profiles.values().filter_map(|profile| profile.email_name.clone());
+        names.chain(self.holding().map(|((local, _), _)| local.clone())).collect()
+    }
+
+    /// Clears the email name of the profile of each deleted user (core spec 6a), so a new user can take it at once. The
+    /// profile stays. A failure is logged with the id of the profile, and the name stays taken until a run clears it.
+    fn free_names(&mut self, data: &PackageData) {
+        for user in self.users.iter().filter(|user| user.deleted) {
+            let Some(profile) = self.profiles.get_mut(&user.id) else { continue };
+            if profile.email_name.is_none() {
+                continue;
+            }
+            match data.update(PROFILES, &profile.id, row_of(vec![("email_name", Value::Null)]), profile.version) {
+                Ok(written) => {
+                    profile.email_name = None;
+                    profile.version = int(&written, "_version");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "mail_name_free_failed",
+                        code = error.code(),
+                        id = profile.id.as_str(),
+                        "the email name of a deleted user stays"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Makes the profile and the personal mailbox of each user of mail ([`no_mail_user`]) who has none, after it frees
+    /// the email names of the deleted users. A failure of one user is logged with its id, and the run goes on.
     fn profiles(&mut self, data: &PackageData, ids: &dyn RowIds, count: &mut ReconcileCount) {
-        let users: Vec<usize> = (0..self.users.len()).filter(|index| !self.users[*index].guest).collect();
+        self.free_names(data);
+        let users: Vec<usize> = (0..self.users.len()).filter(|index| self.users[*index].mail).collect();
         let mut taken = self.taken();
         for index in users {
             let id = self.users[index].id.clone();
@@ -597,10 +645,10 @@ impl World {
     }
 
     /// The `rule` addresses that the coverage gives: (email name, domain id) to the personal mailbox of the user, for each
-    /// user who is not a guest and has a profile with an email name and a personal mailbox. Also the held pairs (personal
-    /// mailbox, domain id) whose `rule` rows stay as they are: for each user who is not a guest and whose profile has no
+    /// user of mail (not a guest, not deleted) who has a profile with an email name and a personal mailbox. Also the held
+    /// pairs (personal mailbox, domain id) whose `rule` rows stay as they are: for each user of mail whose profile has no
     /// email name or one that [`is_email_name`] refuses (logged with the id of the profile, never the name), each domain
-    /// whose coverage still has the user.
+    /// whose coverage still has the user. A guest or a deleted user is in neither, so its `rule` rows go.
     fn wanted(&self, data: &PackageData) -> Result<Wanted, DataError> {
         let domains: Vec<(String, String)> = find_all(data, DOMAINS, every_row())?
             .iter()
@@ -616,7 +664,7 @@ impl World {
         let in_groups = group_users(data, &groups)?;
         let mut wanted = BTreeMap::new();
         let mut held = BTreeSet::new();
-        for user in self.users.iter().filter(|user| !user.guest) {
+        for user in self.users.iter().filter(|user| user.mail) {
             let Some(mailbox) = self.personal.get(&user.id) else { continue };
             let Some(profile) = self.profiles.get(&user.id) else { continue };
             let name = match &profile.email_name {
@@ -659,14 +707,12 @@ impl World {
         Ok((wanted, held))
     }
 
-    /// True when `name` is the email name of the profile of another user than `user`, or the local part of an address of
-    /// another mailbox than `mailbox` (the personal mailbox of `user`, when it has one).
+    /// True when `name` is the email name of the profile of another user than `user`, or the local part of an address that
+    /// holds it ([`World::holding`]) of another mailbox than `mailbox` (the personal mailbox of `user`, when it has one).
     fn taken_by_other(&self, name: &str, user: &str, mailbox: Option<&str>) -> bool {
         let profile = self.profiles.iter().any(|(owner, profile)| owner != user && profile.email_name.as_deref() == Some(name));
-        let address = self
-            .addresses
-            .iter()
-            .any(|((local, _), address)| local == name && (mailbox.is_none() || address.mailbox.as_deref() != mailbox));
+        let address =
+            self.holding().any(|((local, _), address)| local == name && (mailbox.is_none() || address.mailbox.as_deref() != mailbox));
         profile || address
     }
 }
@@ -681,22 +727,23 @@ fn address_failed(error: &DataError, id: &str) {
 }
 
 /// Logs each shared mailbox with no owner (ruling 10): one `warn` line `mail_shared_no_owner` with the id of the mailbox,
-/// for each run. An owner is an `owner` member row of a group, or of a user who is not a guest. A cascade from a deleted
-/// user can remove the last owner row. A guest's owner row still counts for the last-owner guard of the rules, so a
-/// mailbox can have only guest owners: this line then tells a manager to act. The users of a group are not read: a group
-/// row counts as an owner.
+/// for each run. An owner is an `owner` member row of a group, or of a user of mail (not a guest, not deleted). The
+/// owner row of a deleted user stays (core spec 6a), and it counts neither here nor for the last-owner guard of the
+/// rules, so the last live owner cannot step down and this line names a mailbox whose only owners were deleted. A
+/// guest's owner row still counts for the last-owner guard of the rules, so a mailbox can have only guest owners: this
+/// line then tells a manager to act. The users of a group are not read: a group row counts as an owner.
 fn shared_with_no_owner(data: &PackageData) -> Result<(), DataError> {
     let rows = find_all(data, MEMBERS, eq("role", MemberRole::Owner.as_str()))?;
     let users: Vec<String> = rows.iter().filter_map(|row| text(row, "user")).map(str::to_string).collect();
-    let guests: BTreeSet<String> = find_in(data, USERS, "id", &users)?
+    let out: BTreeSet<String> = find_in(data, USERS, "id", &users)?
         .iter()
-        .filter(|row| text(row, "role") == Some(GUEST))
+        .filter(|row| no_mail_user(row))
         .filter_map(|row| text(row, "id"))
         .map(str::to_string)
         .collect();
     let owned: BTreeSet<String> = rows
         .iter()
-        .filter(|row| text(row, "user").is_none_or(|user| !guests.contains(user)))
+        .filter(|row| text(row, "user").is_none_or(|user| !out.contains(user)))
         .filter_map(|row| text(row, "mailbox"))
         .map(str::to_string)
         .collect();

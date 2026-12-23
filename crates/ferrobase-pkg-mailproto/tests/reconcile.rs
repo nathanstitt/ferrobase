@@ -389,9 +389,9 @@ async fn counters_are_repaired() {
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (150, 2));
 }
 
-/// C5 (ruling 10): the delete of the only owner user of a shared mailbox removes the owner row (cascade); the run writes
-/// one `warn` line `mail_shared_no_owner` with the id of the mailbox and no address. The twin: before the delete there is
-/// no such line.
+/// C5 (ruling 10; core spec 6a): the delete of the only owner user of a shared mailbox keeps the owner row (the user row
+/// stays in the state "deleted"), but a deleted owner is no owner: the run writes one `warn` line `mail_shared_no_owner`
+/// with the id of the mailbox and no address. The twin: before the delete there is no such line.
 #[tokio::test]
 async fn a_shared_mailbox_with_no_owner_is_logged() {
     let fx = fixture().await;
@@ -411,9 +411,8 @@ async fn a_shared_mailbox_with_no_owner_is_logged() {
     assert_eq!(count.profiles, 4, "{count:?}");
     assert!(log.events.iter().all(|event| event.field("event") != Some("mail_shared_no_owner")), "the twin: an owner");
 
-    let users = CollectionName::parse("users").expect("the users collection");
-    fx.core_write(Op::Delete { collection: users, id: dan.clone().into() });
-    assert!(fx.rows(MEMBERS, eq("mailbox", &support)).is_empty(), "the cascade removed the owner row");
+    fx.h.delete_user(&dan).await;
+    assert_eq!(fx.rows(MEMBERS, eq("mailbox", &support)).len(), 1, "the owner row of the deleted user stays");
     let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Hourly)).await;
     assert!(!log.events.is_empty(), "the capture holds the events of the run");
     let lines: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("mail_shared_no_owner")).collect();
@@ -424,6 +423,63 @@ async fn a_shared_mailbox_with_no_owner_is_logged() {
         let all = format!("{} {:?}", event.message, event.fields);
         assert!(!all.contains('@') && !all.contains("support@") && !all.contains("corp.test"), "no address in a line: {all}");
     }
+}
+
+/// The email name of the profile of `user`: `None` when it is null.
+fn email_name_of(fx: &Fx, user: &str) -> Option<String> {
+    let profiles = fx.rows(PROFILES, eq("user", user));
+    assert_eq!(profiles.len(), 1, "one profile of {user}: {profiles:?}");
+    match profiles[0].get("email_name") {
+        Some(Value::Text(name)) => Some(name.clone()),
+        Some(Value::Null) | None => None,
+        other => panic!("email_name is a text or null: {other:?}"),
+    }
+}
+
+/// C5c (core spec 6a, "a package that lists members reads `deleted`"): a deleted user is not a user of mail. After the
+/// delete of bob, one run removes the `rule` addresses of his personal mailbox and clears the email name of his profile,
+/// so the name is free at once: a new user `rob` with bob's old address, made before that run, gets the email name `bob`
+/// and `bob@a.test` in the same run. The profile, the personal mailbox and its owner row of bob stay (package rows
+/// that name the user stay), and no run makes them again. A user deleted before the first run (`zed`) gets no profile
+/// and no mailbox, and no run logs `mail_profile_failed`. The twin: before the delete, bob has his name and addresses.
+#[tokio::test]
+async fn a_deleted_user_gets_no_mail_and_frees_the_name() {
+    let fx = fixture().await;
+    let zed = fx.h.make_user_with("zed", "member", Some("zed@corp.test"), None);
+    fx.h.delete_user(&zed).await;
+    let (log, _) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Start)).await;
+    assert!(log.events.iter().all(|event| event.field("event") != Some("mail_profile_failed")), "{:?}", log.events);
+    assert!(fx.rows(PROFILES, eq("user", &zed)).is_empty(), "a deleted user gets no profile");
+    assert!(fx.rows(MAILBOXES, eq("owner", &zed)).is_empty(), "a deleted user gets no mailbox");
+    let bob_box = fx.personal(&fx.bob);
+    let of_bob = |fx: &Fx| -> BTreeSet<(String, String)> {
+        fx.rule_addresses().into_iter().filter(|(_, _, mailbox)| *mailbox == bob_box).map(|(local, domain, _)| (local, domain)).collect()
+    };
+    let twin = BTreeSet::from([("bob".to_string(), fx.a.clone()), ("bob".to_string(), fx.b.clone())]);
+    assert_eq!(of_bob(&fx), twin, "the twin: bob is a user of mail");
+    assert_eq!(email_name_of(&fx, &fx.bob).as_deref(), Some("bob"), "the twin");
+
+    // The new user comes before the next run, so that one run frees the name and gives it (the addresses of bob are not
+    // taken, although the coverage step removes them only after the profile step).
+    fx.h.delete_user(&fx.bob).await;
+    let rob = fx.h.make_user_with("rob", "member", Some("bob@corp.test"), None);
+    let (log, count) = ferrobase_testlog::capture_async(fx.run(ReconcileReason::Hourly)).await;
+    assert!(log.events.iter().all(|event| event.field("event") != Some("mail_profile_failed")), "{:?}", log.events);
+    assert_eq!((count.profiles, count.mailboxes), (1, 1), "only rob gets a profile: {count:?}");
+    assert_eq!(of_bob(&fx), BTreeSet::new(), "no rule address of the deleted user");
+    assert_eq!(email_name_of(&fx, &fx.bob), None, "the email name of the deleted user is free");
+    assert_eq!(fx.personal(&fx.bob), bob_box, "the personal mailbox of the deleted user stays");
+    let owners = fx.rows(MEMBERS, Expr::And(vec![eq("mailbox", &bob_box), eq("user", &fx.bob), eq("role", "owner")]));
+    assert_eq!(owners.len(), 1, "the owner row stays");
+    assert_eq!(email_name_of(&fx, &rob).as_deref(), Some("bob"), "the freed name goes to the new user");
+    let rob_box = fx.personal(&rob);
+    match resolve(&fx.system(), &fx.settings, "bob@a.test") {
+        Ok(Recipient::Mailbox { mailbox, .. }) => assert_eq!(mailbox, rob_box, "bob@a.test reaches rob"),
+        other => panic!("bob@a.test: {other:?}"),
+    }
+    let again = fx.run(ReconcileReason::Hourly).await;
+    assert_eq!((again.profiles, again.mailboxes, again.added, again.removed, again.moved), (0, 0, 0, 0, 0), "{again:?}");
+    assert_eq!(email_name_of(&fx, &fx.bob), None, "no run gives the deleted user a name again");
 }
 
 /// C5b (ruling 10, option b): a guest's owner row still counts for the last-owner guard of the rules, so a shared
