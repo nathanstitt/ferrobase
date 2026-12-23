@@ -56,7 +56,7 @@ fn auth(data: &Path, args: &[&str]) -> Output {
 }
 
 /// The JSON answer of `auth <args> --json`, and its stderr.
-fn auth_json(data: &Path, args: &[&str]) -> (Value, String) {
+fn auth_answer(data: &Path, args: &[&str]) -> (Value, String) {
     let mut all = args.to_vec();
     all.push("--json");
     let output = auth(data, &all);
@@ -167,11 +167,11 @@ fn the_direct_cli_warns_that_it_does_not_check_the_seat_rule() {
     let app = fixture_app();
     let data = data_dir();
     report_of(&seed(app.path(), data.path(), "test"));
-    let (made, stderr) = auth_json(data.path(), &ROOT);
+    let (made, stderr) = auth_answer(data.path(), &ROOT);
     assert_eq!(made["ok"], true, "{made}");
     assert_eq!(not_checked_lines(&stderr), 1, "{stderr}");
     // A second user with a password, so that the superuser flag can come and go (root is the last superuser).
-    let (made, stderr) = auth_json(data.path(), &["create-user", "--email", "sam@example.test", "--role", "guest", "--password-stdin"]);
+    let (made, stderr) = auth_answer(data.path(), &["create-user", "--email", "sam@example.test", "--role", "guest", "--password-stdin"]);
     assert_eq!(made["ok"], true, "{made}");
     assert_eq!(not_checked_lines(&stderr), 1, "{stderr}");
     let sam = made["result"]["user"]["id"].as_str().unwrap().to_string();
@@ -183,14 +183,14 @@ fn the_direct_cli_warns_that_it_does_not_check_the_seat_rule() {
         (vec!["enable", "--user", &sam], 1),
         (vec!["token", "--user", &sam], 0),
     ] {
-        let (answer, stderr) = auth_json(data.path(), &args);
+        let (answer, stderr) = auth_answer(data.path(), &args);
         assert_eq!(answer["ok"], true, "{args:?}: {answer}");
         assert_eq!(not_checked_lines(&stderr), lines, "{args:?}: {stderr}");
     }
     // Over the cap the direct CLI still writes: the line is the only sign.
     for name in ["bob", "cy", "dan"] {
         let email = format!("{name}@example.test");
-        let (answer, stderr) = auth_json(data.path(), &create_args(&email, "member", &[]));
+        let (answer, stderr) = auth_answer(data.path(), &create_args(&email, "member", &[]));
         assert_eq!(answer["ok"], true, "{answer}");
         assert_eq!(not_checked_lines(&stderr), 1, "{stderr}");
     }
@@ -202,27 +202,30 @@ fn the_direct_cli_warns_that_it_does_not_check_the_seat_rule() {
     std::fs::write(plain.path().join(SERVER), format!("{}{}", &server[..start], &server[end..])).unwrap();
     let plain_data = data_dir();
     report_of(&seed(plain.path(), plain_data.path(), "test"));
-    let (made, stderr) = auth_json(plain_data.path(), &ROOT);
+    let (made, stderr) = auth_answer(plain_data.path(), &ROOT);
     assert_eq!(made["ok"], true, "{made}");
     assert_eq!(not_checked_lines(&stderr), 0, "no seat rule, no line: {stderr}");
 }
 
 /// A seed run checks its users with the kind `seed`: under the cap a create passes, over it the run fails with the app's
-/// message.
+/// message and the user is not made. The run of `over` is on the database of a run of `test`, so the database stays to
+/// be read (a fresh run that fails leaves no database).
 #[test]
 fn a_seed_run_checks_its_users_with_the_kind_seed() {
     let app = fixture_app();
     let data = data_dir();
+    report_of(&seed(app.path(), data.path(), "test"));
     let output = seed(app.path(), data.path(), "over");
-    assert!(!output.status.success(), "a seed of one user too many fails");
-    let stderr = stderr_of(&output);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stderr.contains("no free seat for seed") || stdout.contains("no free seat for seed"),
-        "the run names the app's message: {stdout} {stderr}"
-    );
-    assert!(stderr.contains("seat_refused") || stdout.contains("seat_refused"), "{stdout} {stderr}");
-    assert!(!stderr.contains("for create") && !stdout.contains("for create"), "the kind is seed: {stdout} {stderr}");
+    assert_eq!(output.status.code(), Some(1), "a seed of one user too many fails: {}", stderr_of(&output));
+    let report: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("no JSON report: {}", String::from_utf8_lossy(&output.stdout)));
+    assert_eq!(report["status"], "error", "{report}");
+    let message = report["message"].as_str().unwrap_or_default();
+    assert!(message.contains("seat_refused: no free seat for seed"), "the app's message, with the kind seed: {report}");
+    let emails: BTreeSet<String> =
+        table(&db_of(data.path()), "users").into_iter().map(|row| row["email"].as_str().unwrap_or_default().to_string()).collect();
+    let want: BTreeSet<String> = ["ann", "bob", "cy"].map(|name| format!("{name}@example.test")).into_iter().collect();
+    assert_eq!(emails, want, "the users under the cap are made; dan is not");
 }
 
 /// The seat rule on a running server: R40 and R43 over the cap are `seat_refused` (402) with the app's message and write
@@ -233,11 +236,11 @@ fn the_seat_rule_of_a_running_server() {
     let app = fixture_app();
     let data = data_dir();
     report_of(&seed(app.path(), data.path(), "test"));
-    let (made, _) = auth_json(data.path(), &ROOT);
+    let (made, _) = auth_answer(data.path(), &ROOT);
     assert_eq!(made["ok"], true, "{made}");
     let root = made["result"]["user"]["id"].as_str().unwrap().to_string();
     let server = start_command(&mut serve_command(app.path(), data.path()));
-    let (token, _) = auth_json(data.path(), &["token", "--user", &root]);
+    let (token, _) = auth_answer(data.path(), &["token", "--user", &root]);
     let token = token["result"]["accessToken"].as_str().unwrap().to_string();
 
     // ann (the seed) and root take 2 of the 3 seats.

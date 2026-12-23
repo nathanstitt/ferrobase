@@ -1028,14 +1028,16 @@ fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
 async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobase_log::spawn::FileLock) -> anyhow::Result<Value> {
     // The direct path has no JS pool, so no seat rule runs here (ruling R8 of the seat plan): the operator, who holds the
     // data directory, is told. The mark is read before the open, with a read-only connection; a mark that cannot be read
-    // gives the line too.
-    if seat_granting(line) && crate::seat_code::marked(data).unwrap_or(true) {
-        eprintln!("{}", crate::seat_code::NOT_CHECKED);
-    }
+    // gives the line too. The line comes only after the open succeeded, so a refused open (`package_unavailable`) prints
+    // no line for an op that did not run.
+    let not_checked = seat_granting(line) && crate::seat_code::marked(data).unwrap_or(true);
     let (auth, user_changes) = match open_direct_parts(data, inputs).await? {
         Ok(opened) => opened,
         Err(answer) => return Ok(answer),
     };
+    if not_checked {
+        eprintln!("{}", crate::seat_code::NOT_CHECKED);
+    }
     let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
     // The changes of this command are handled before the database closes; a row that is still left goes at the next
