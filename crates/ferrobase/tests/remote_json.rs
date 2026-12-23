@@ -23,13 +23,14 @@ fn documents(output: &Output) -> Vec<Value> {
 #[derive(Default)]
 struct Checks {
     problems: Vec<String>,
-    labels: BTreeSet<String>,
+    /// Each case that ran: the label and the kind (`success`, `failure` or `usage`).
+    cases: BTreeSet<(String, &'static str)>,
 }
 
 impl Checks {
-    /// The one document of `output`, or a problem.
-    fn one(&mut self, label: &str, output: &Output) -> Option<Value> {
-        self.labels.insert(label.to_owned());
+    /// The one document of `output`, or a problem; the case `(label, kind)` is recorded.
+    fn one(&mut self, (label, kind): (&str, &'static str), output: &Output) -> Option<Value> {
+        self.cases.insert((label.to_owned(), kind));
         let found = documents(output);
         if found.len() == 1 && output.stdout.iter().filter(|byte| **byte == b'\n').count() == 1 {
             return found.into_iter().next();
@@ -44,7 +45,7 @@ impl Checks {
 
     /// A success: exit 0 and `"format": 1`. Gives the document.
     fn success(&mut self, label: &str, output: &Output) -> Value {
-        let doc = self.one(label, output).unwrap_or(Value::Null);
+        let doc = self.one((label, "success"), output).unwrap_or(Value::Null);
         if output.status.code() != Some(0) || doc["format"] != json!(1) {
             self.problems.push(format!("{label}: a success needs exit 0 and format 1: {:?} {doc}", output.status.code()));
         }
@@ -52,8 +53,18 @@ impl Checks {
     }
 
     /// A failure: the exit code `exit`, and an error document with the five keys and the code `code`.
-    fn failure(&mut self, label: &str, output: &Output, (exit, code): (i32, &str)) {
-        let Some(doc) = self.one(label, output) else { return };
+    fn failure(&mut self, label: &str, output: &Output, expected: (i32, &str)) {
+        self.error_case((label, "failure"), output, expected);
+    }
+
+    /// A usage error: exit 2 and the code `usage`.
+    fn usage(&mut self, label: &str, output: &Output) {
+        self.error_case((label, "usage"), output, (2, "usage"));
+    }
+
+    /// An error document of the case `(label, kind)` with the exit code `exit`, the five keys and the code `code`.
+    fn error_case(&mut self, (label, kind): (&str, &'static str), output: &Output, (exit, code): (i32, &str)) {
+        let Some(doc) = self.one((label, kind), output) else { return };
         let keys: BTreeSet<&str> = doc["error"].as_object().map_or_default(|error| error.keys().map(String::as_str).collect());
         let top: BTreeSet<&str> = doc.as_object().map_or_default(|top| top.keys().map(String::as_str).collect());
         let expected = (Some(exit), Some(code), BTreeSet::from(ERROR_KEYS), BTreeSet::from(["error"]));
@@ -61,11 +72,6 @@ impl Checks {
             self.problems
                 .push(format!("{label}: expected exit {exit} and the error {code} with the five keys: {:?} {doc}", output.status.code()));
         }
-    }
-
-    /// A usage error: exit 2 and the code `usage`.
-    fn usage(&mut self, label: &str, output: &Output) {
-        self.failure(label, output, (2, "usage"));
     }
 }
 
@@ -185,8 +191,9 @@ fn each_command_gives_one_document() {
     checks.usage("logout", &at(home.path(), &["logout", "--revoke", "--local-only"]));
     checks.success("logout", &at(home.path(), &["logout"]));
 
-    let commands: BTreeSet<String> = checks.labels.iter().map(|label| label.trim_end_matches(" of a second context").to_owned()).collect();
-    let expected: BTreeSet<String> = [
+    let cases: BTreeSet<(String, &str)> =
+        checks.cases.iter().map(|(label, kind)| (label.trim_end_matches(" of a second context").to_owned(), *kind)).collect();
+    let commands = [
         "login",
         "status",
         "context list",
@@ -194,7 +201,6 @@ fn each_command_gives_one_document() {
         "context remove",
         "logout",
         "record list",
-        "record list --all",
         "record get",
         "record create",
         "record update",
@@ -204,11 +210,12 @@ fn each_command_gives_one_document() {
         "route",
         "file upload",
         "file download",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    assert_eq!(commands, expected, "each command of step 1 has its cases");
+    ];
+    // Each command has a success, a failure and a usage error; `record list --all --json` is one more usage error.
+    let mut expected: BTreeSet<(String, &str)> =
+        commands.iter().flat_map(|command| ["success", "failure", "usage"].map(|kind| ((*command).to_owned(), kind))).collect();
+    expected.insert(("record list --all".to_owned(), "usage"));
+    assert_eq!(cases, expected, "each command of step 1 has its three cases");
     assert!(checks.problems.is_empty(), "{}", checks.problems.join("\n"));
 }
 
