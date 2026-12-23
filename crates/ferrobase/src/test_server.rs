@@ -16,20 +16,38 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
-use ferrobase_auth::{Actor, Auth, AuthError, ops, ops::UserCreate, random};
-use ferrobase_data::ShiftedClock;
+use ferrobase_auth::{Actor, Auth, AuthError, mail::Mail, ops, ops::UserCreate, random, service::SessionAnswer};
+use ferrobase_data::{Authority, CollectionName, Database, Op, Origin, Row, RowId, ServerCode as _, ShiftedClock};
 use ferrobase_js::{Cron, Jobs, Pool};
+use ferrobase_sync::server::Hub;
 use futures_util::FutureExt;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
-use crate::{Settings, build_command::json_line};
+use crate::{Settings, build_command::json_line, mail_service::MailService, push_service::PushService};
+
+/// How many captured mails a start of `ferrobase test-server` keeps in memory for `/_test/mail` (ruling 10): a test that
+/// sends more sees only the last ones.
+pub const MAIL_KEPT: usize = 1_000;
+
+/// The number of captured mails that the mail service of a start with `settings` keeps in memory: [`MAIL_KEPT`] for a
+/// start of the harness (only [`run`] sets it), none for `serve` and the others (owner answer 1: the mails hold live links
+/// and tokens).
+pub(crate) fn mail_kept(settings: &Settings) -> Option<usize> {
+    settings.harness.as_ref().map(|_| MAIL_KEPT)
+}
+
+/// The most bytes of the body of a control route (ruling 11: the body of `/_test/record`); a longer body is 413.
+const BODY_MAX: usize = 1 << 20;
+
+/// The most bytes of a filter of `/_test/mail` (`to`, `kind`).
+const MAIL_FILTER_MAX: usize = 320;
 
 /// What the control routes act on.
 pub trait Control: Send + Sync {
@@ -44,6 +62,62 @@ pub trait Control: Send + Sync {
     fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
     /// Makes a session of the user that has `email` (a seeded user, whose password the test does not need).
     fn session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
+    /// As [`Control::session`], for a browser: the session has a refresh token, which is only in the `Set-Cookie` of the
+    /// answer (rulings 20 and 21).
+    fn browser_session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<BrowserSession, UserRefusal>> + Send>>;
+    /// The captured mails that the server keeps (ruling 10), the oldest first, each as `/_test/mail` gives it.
+    fn mails(&self) -> Vec<serde_json::Value>;
+    /// The last captured pushes (`PushService::captured`), the oldest first.
+    fn pushes(&self) -> Vec<serde_json::Value>;
+    /// The sync sockets that are open now.
+    fn open_sockets(&self) -> usize;
+    /// A read or a write of one record with full authority (ruling 11): the answer of `/_test/record`.
+    fn record(&self, request: RecordRequest) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>>;
+}
+
+/// A session that `/_test/session` with `cookie: true` made: the user and its access token, and the `Set-Cookie` of its
+/// refresh token, which auth code wrote (`browser_session_response`).
+#[derive(Debug, Clone)]
+pub struct BrowserSession {
+    /// The id of the user and the access token.
+    pub user: NewUser,
+    /// The `Set-Cookie` value of the refresh token (spec 7.2).
+    pub set_cookie: HeaderValue,
+}
+
+/// What `/_test/record` does (ruling 11).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordRequest {
+    /// Reads one record.
+    Get {
+        /// The collection.
+        collection: CollectionName,
+        /// The id of the record.
+        id: RowId,
+    },
+    /// Makes a record.
+    Create {
+        /// The collection.
+        collection: CollectionName,
+        /// The record; a new id when it has none.
+        data: Row,
+    },
+    /// Changes fields of a record.
+    Update {
+        /// The collection.
+        collection: CollectionName,
+        /// The id of the record.
+        id: RowId,
+        /// The fields to change and their new values.
+        data: Row,
+    },
+    /// Deletes a record.
+    Delete {
+        /// The collection.
+        collection: CollectionName,
+        /// The id of the record.
+        id: RowId,
+    },
 }
 
 /// A user that `/_test/user` made: its id and an access token of a new session of it.
@@ -55,7 +129,8 @@ pub struct NewUser {
     pub token: String,
 }
 
-/// Why `/_test/user` made no user: the status and the error of the answer.
+/// Why a control route (`/_test/user`, `/_test/session`, `/_test/record`) did not do its work: the status and the error of
+/// the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRefusal {
     /// The HTTP status.
@@ -844,6 +919,13 @@ pub(crate) struct Running {
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) clock: Arc<ShiftedClock>,
     pub(crate) auth: Arc<Auth>,
+    /// The services below are weak, as the job runner: the routes do not hold an instance that closes.
+    pub(crate) mail: Weak<MailService>,
+    pub(crate) push: Weak<PushService>,
+    pub(crate) hub: Weak<Hub>,
+    pub(crate) database: Weak<Database>,
+    /// The pool of the live generation: the session of a write of `/_test/record` (ruling 11).
+    pub(crate) pools: crate::calls_service::PoolSource,
 }
 
 impl Control for Running {
@@ -891,7 +973,122 @@ impl Control for Running {
 
     fn session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
         let auth = self.auth.clone();
-        Box::pin(async move { session_of(&auth, email).await })
+        Box::pin(async move {
+            let answer = session_answer(&auth, email, false).await?;
+            Ok(NewUser { id: answer.user.id, token: answer.access_token })
+        })
+    }
+
+    fn browser_session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<BrowserSession, UserRefusal>> + Send>> {
+        let auth = self.auth.clone();
+        Box::pin(async move {
+            let answer = session_answer(&auth, email, true).await?;
+            let user = NewUser { id: answer.user.id.clone(), token: answer.access_token.clone() };
+            // The cookie is the one of a browser sign-in, written by auth code (ruling 20, owner answer 3); the body of
+            // that answer is not used: this route answers `{id, token}`.
+            let response = ferrobase_auth::http::session_routes::browser_session_response(&auth, answer);
+            match response.headers().get(header::SET_COOKIE) {
+                Some(cookie) => Ok(BrowserSession { user, set_cookie: cookie.clone() }),
+                None => {
+                    Err(refusal_of(AuthError::storage("the session has no refresh cookie"), "/_test/session", "the session was not made"))
+                }
+            }
+        })
+    }
+
+    fn mails(&self) -> Vec<serde_json::Value> {
+        let kept = self.mail.upgrade().and_then(|mail| mail.kept()).unwrap_or_default();
+        kept.into_iter().map(mail_json).collect()
+    }
+
+    fn pushes(&self) -> Vec<serde_json::Value> {
+        let captured = self.push.upgrade().map_or_default(|push| push.captured());
+        captured.iter().filter_map(|push| serde_json::to_value(push).ok()).collect()
+    }
+
+    fn open_sockets(&self) -> usize {
+        self.hub.upgrade().map_or(0, |hub| hub.open_sockets())
+    }
+
+    fn record(&self, request: RecordRequest) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>> {
+        let (database, pools) = (self.database.clone(), self.pools.clone());
+        Box::pin(async move {
+            let database = database.upgrade().ok_or_else(stopped)?;
+            ferrobase_log::spawn_blocking(move || record_of(&database, &pools, request)).await.map_err(|error| {
+                tracing::warn!(error = %error, "/_test/record: the task of the record failed");
+                record_refusal("server_error", "the task of the record failed".to_string())
+            })?
+        })
+    }
+}
+
+/// A mail as `/_test/mail` gives it: `{to, kind, subject, text, html, link, replyTo}` (`html`, `link` and `replyTo` are null
+/// when the mail has none). `kind` is the name of the kind of the capture file (`invite`, `email_change`, `app`, ...).
+fn mail_json(mail: Mail) -> serde_json::Value {
+    let kind = serde_json::to_value(mail.kind).unwrap_or(serde_json::Value::Null);
+    json!({"to": mail.to, "kind": kind, "subject": mail.subject, "text": mail.text, "html": mail.html, "link": mail.link, "replyTo": mail.reply_to})
+}
+
+/// The refusal of a route whose instance has closed (a reset or the stop runs).
+fn stopped() -> UserRefusal {
+    UserRefusal {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "server_stopped".to_string(),
+        message: "the test server stops".to_string(),
+    }
+}
+
+/// The refusal of `/_test/record` for the error code `code` of a read or a write; the message is the whole error, for the
+/// test that reads it (only test-server has the route).
+fn record_refusal(code: &str, message: String) -> UserRefusal {
+    let status = match code {
+        "unknown_collection" | "invalid_row" | "rejected" => StatusCode::BAD_REQUEST,
+        "rule_denied" | "package_scope" => StatusCode::FORBIDDEN,
+        "not_found" => StatusCode::NOT_FOUND,
+        "conflict" | "stale" | "key_reused" => StatusCode::CONFLICT,
+        "server_busy" | "hook_timeout" | "read_only" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    UserRefusal { status, code: code.to_string(), message }
+}
+
+/// The work of `/_test/record` on a blocking thread (ruling 11). A get reads with full authority. A write acts with full
+/// authority through a session of the live pool, as a write of server code: validation, the constraints of the tables,
+/// the `before` and `beforeCommit` hooks and the `after` hooks (from the commit) apply, and the rules do not. There are no
+/// guards (they are hooks of a client batch, for a user). A write to an auth table is refused by the auth guard, as for
+/// server code.
+fn record_of(
+    database: &Database,
+    pools: &crate::calls_service::PoolSource,
+    request: RecordRequest,
+) -> Result<serde_json::Value, UserRefusal> {
+    let (ops, answers_record) = match request {
+        RecordRequest::Get { collection, id } => {
+            return match database.get_record(&Authority::Full, &collection, &id) {
+                Ok(Some(row)) => Ok(json!({ "record": row })),
+                Ok(None) => Err(record_refusal("not_found", format!("{collection} has no record {id}"))),
+                Err(error) => Err(record_refusal(error.code(), error.to_string())),
+            };
+        }
+        RecordRequest::Create { collection, mut data } => {
+            if !data.contains_key("id") {
+                let id = random::ulid(database.clock().now_ms()).map_err(|error| record_refusal("server_error", error.message))?;
+                data.insert("id".to_string(), ferrobase_data::Value::Text(id));
+            }
+            (vec![Op::Insert { collection, row: data }], true)
+        }
+        RecordRequest::Update { collection, id, data } => (vec![Op::Update { collection, id, set: data }], true),
+        RecordRequest::Delete { collection, id } => (vec![Op::Delete { collection, id }], false),
+    };
+    let pool = pools().ok_or_else(stopped)?;
+    let session = pool.session(&ops).map_err(|_| record_refusal("server_busy", "no runtime of the server code was free".to_string()))?;
+    let origin = Origin { request_id: "_test/record".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let written = database
+        .write_keyed_with(&Authority::Full, origin, None, ops, session)
+        .map_err(|error| record_refusal(error.code(), error.to_string()))?;
+    match written.records.into_iter().next() {
+        Some(row) if answers_record => Ok(json!({ "record": row })),
+        _ => Ok(json!({})),
     }
 }
 
@@ -938,21 +1135,21 @@ fn refusal_of(error: AuthError, route: &str, failed: &str) -> UserRefusal {
     }
 }
 
-/// A session of the user that has `email`, by the operations that `ferrobase auth token` runs, as the system. The user and
-/// the session are read and written by 1c's code on a blocking thread (the storage calls block).
-async fn session_of(auth: &Arc<Auth>, email: String) -> Result<NewUser, UserRefusal> {
+/// A session of the user that has `email`, by the operations that `ferrobase auth token` runs, as the system, with a
+/// refresh token only when `refresh`. The user and the session are read and written by 1c's code on a blocking thread
+/// (the storage calls block).
+async fn session_answer(auth: &Arc<Auth>, email: String, refresh: bool) -> Result<SessionAnswer, UserRefusal> {
     let refuse = |error: AuthError| refusal_of(error, "/_test/session", "the session was not made");
     let auth = auth.clone();
-    let answer = ferrobase_log::spawn_blocking(move || {
+    ferrobase_log::spawn_blocking(move || {
         // `resolve_user` also takes an id; this route takes an email only (422 `invalid_email` for another text).
         let email = ferrobase_auth::names::email(&email)?;
         let id = auth.resolve_user(&email)?;
-        ops::session_token(&auth, &Actor::System, &id, false)
+        ops::session_token(&auth, &Actor::System, &id, refresh)
     })
     .await
     .map_err(|error| refuse(AuthError::storage(format!("the session task failed: {error}"))))?
-    .map_err(refuse)?;
-    Ok(NewUser { id: answer.user.id, token: answer.access_token })
+    .map_err(refuse)
 }
 
 /// The most rounds that `/_test/jobs-idle` waits (`until_quiet`).
@@ -980,8 +1177,11 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
-/// for the user that has the email (404 `not_found` for none). Each route is behind [`control_guard`].
-/// `port` is the port that the server listens on.
+/// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
+/// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...]}`, `/_test/push` `{}` answers `{"pushes": [...]}`,
+/// `/_test/stats` `{}` answers `{"openSockets": n}`, and `/_test/record` `{"op", "collection", "id"?, "data"?}` reads or
+/// writes one record with full authority. A body of these four that does not read is 400 `bad_request`. A body over 1 MiB
+/// is 413. Each route is behind [`control_guard`]. `port` is the port that the server listens on.
 pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
     Router::new()
         .route("/_test/settled", post(settled))
@@ -989,6 +1189,11 @@ pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
         .route("/_test/clock", post(clock))
         .route("/_test/user", post(user))
         .route("/_test/session", post(session))
+        .route("/_test/mail", post(mail))
+        .route("/_test/push", post(push))
+        .route("/_test/stats", post(stats))
+        .route("/_test/record", post(record))
+        .layer(DefaultBodyLimit::max(BODY_MAX))
         .layer(middleware::from_fn_with_state(port, guard))
         .with_state(control)
 }
@@ -1082,7 +1287,7 @@ struct UserBody {
 async fn user(State(control): State<Arc<dyn Control>>, Json(body): Json<UserBody>) -> Response {
     match control.user(body.role, body.superuser).await {
         Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
-        Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
+        Err(refusal) => refused(refusal),
     }
 }
 
@@ -1090,16 +1295,141 @@ async fn user(State(control): State<Arc<dyn Control>>, Json(body): Json<UserBody
 #[serde(deny_unknown_fields)]
 struct SessionBody {
     email: String,
+    #[serde(default)]
+    cookie: bool,
+}
+
+/// The answer of a refusal.
+fn refused(refusal: UserRefusal) -> Response {
+    (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response()
 }
 
 /// `{"email": "ann@example.test"}`: a session of the user that has the email, as `{"id", "token"}`; 404 `not_found` for no
 /// such user. It is the way into a seeded user without its password (ruling 20). It is in [`control_router`] only, which
 /// only `test-server` serves: no password is needed because the route mints a session for any email, so it must never be on
-/// `serve` or `dev`.
+/// `serve` or `dev`. With `"cookie": true` the session has a refresh token too, only in the `Set-Cookie` of the answer
+/// (spec 7.2, the cookie of a browser sign-in), so that a test browser takes the session with no password (rulings 20, 21).
 async fn session(State(control): State<Arc<dyn Control>>, Json(body): Json<SessionBody>) -> Response {
+    if body.cookie {
+        return match control.browser_session(body.email).await {
+            Ok(made) => {
+                let mut response = Json(json!({"id": made.user.id, "token": made.user.token})).into_response();
+                response.headers_mut().insert(header::SET_COOKIE, made.set_cookie);
+                response
+            }
+            Err(refusal) => refused(refusal),
+        };
+    }
     match control.session(body.email).await {
         Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
-        Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
+        Err(refusal) => refused(refusal),
+    }
+}
+
+/// The answer 400 `bad_request` with `message`.
+fn bad_request(message: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"code": "bad_request", "message": message.into()}}))).into_response()
+}
+
+/// The JSON body of the routes of Task 5: a body that does not read as `T` (not JSON, a missing field, a field of another
+/// type, an unknown field) is 400 `bad_request`, and a body over [`BODY_MAX`] is 413 `too_large`.
+struct Body<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Body(body)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                let body = json!({"error": {"code": "too_large", "message": format!("the body is over {BODY_MAX} bytes")}});
+                Err((StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response())
+            }
+            Err(rejection) => Err(bad_request(rejection.body_text())),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailBody {
+    to: Option<String>,
+    kind: Option<String>,
+}
+
+/// `{"to"?: address, "kind"?: kind}`: the captured mails that the test server keeps (ruling 10, the last [`MAIL_KEPT`]),
+/// the oldest first, as `{"mails": [{to, kind, subject, text, html, link, replyTo}]}`, only those to `to` (the address as
+/// the mail has it) and of `kind` when they are given. A reset empties them.
+async fn mail(State(control): State<Arc<dyn Control>>, Body(body): Body<MailBody>) -> Response {
+    let MailBody { to, kind } = body;
+    if [&to, &kind].into_iter().flatten().any(|filter| filter.len() > MAIL_FILTER_MAX) {
+        return bad_request(format!("to and kind are at most {MAIL_FILTER_MAX} bytes"));
+    }
+    let matches = |mail: &serde_json::Value, key: &str, filter: &Option<String>| {
+        filter.as_deref().is_none_or(|filter| mail.get(key).and_then(serde_json::Value::as_str) == Some(filter))
+    };
+    let mails: Vec<serde_json::Value> =
+        control.mails().into_iter().filter(|mail| matches(mail, "to", &to) && matches(mail, "kind", &kind)).collect();
+    Json(json!({ "mails": mails })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyBody {}
+
+/// `{}`: the last captured pushes (`PushService::captured`, the last 100), as `{"pushes": [...]}`.
+async fn push(State(control): State<Arc<dyn Control>>, Body(EmptyBody {}): Body<EmptyBody>) -> Response {
+    Json(json!({ "pushes": control.pushes() })).into_response()
+}
+
+/// `{}`: `{"openSockets": n}`, the sync sockets that are open now (ruling 12).
+async fn stats(State(control): State<Arc<dyn Control>>, Body(EmptyBody {}): Body<EmptyBody>) -> Response {
+    Json(json!({ "openSockets": control.open_sockets() })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordBody {
+    op: String,
+    collection: String,
+    id: Option<String>,
+    data: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl RecordBody {
+    /// The request of the body, or why it is not one.
+    fn request(self) -> Result<RecordRequest, String> {
+        let collection = CollectionName::parse(&self.collection).map_err(|error| format!("collection: {error}"))?;
+        let id = self.id.map(RowId::from);
+        let data = self.data.map(|fields| fields.into_iter().map(|(key, value)| (key, ferrobase_data::Value::from_json(value))).collect());
+        match (self.op.as_str(), id, data) {
+            ("get", Some(id), None) => Ok(RecordRequest::Get { collection, id }),
+            ("create", None, Some(data)) => Ok(RecordRequest::Create { collection, data }),
+            ("update", Some(id), Some(data)) => Ok(RecordRequest::Update { collection, id, data }),
+            ("delete", Some(id), None) => Ok(RecordRequest::Delete { collection, id }),
+            ("get" | "delete", ..) => Err("a get and a delete take an id and no data".to_string()),
+            ("create", ..) => Err("a create takes data (with its id, or none for a new id) and no id".to_string()),
+            ("update", ..) => Err("an update takes an id and data".to_string()),
+            (op, ..) => Err(format!("op is get, create, update or delete, not {op:?}")),
+        }
+    }
+}
+
+/// `{"op": "get"|"create"|"update"|"delete", "collection": "<package>/<name>", "id"?, "data"?}`: one record with full
+/// authority, as server code reads and writes it (ruling 11). A get and a delete take an `id`, an update an `id` and
+/// `data` (the fields to change), and a create `data` (the whole record; a new id when it has none). A get, a create and
+/// an update answer `{"record": {...}}` (the stored record), and a delete `{}`. A refusal of the read or the write is its
+/// code (400 `invalid_row`, `rejected` or `unknown_collection`, 404 `not_found`, 409 `conflict`, 503 `hook_timeout`, ...).
+/// It is in [`control_router`] only, which only `test-server` serves: it writes with no rule, so it must never be on
+/// `serve` or `dev`.
+async fn record(State(control): State<Arc<dyn Control>>, Body(body): Body<RecordBody>) -> Response {
+    let request = match body.request() {
+        Ok(request) => request,
+        Err(message) => return bad_request(message),
+    };
+    match control.record(request).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(refusal) => refused(refusal),
     }
 }
 
@@ -1150,6 +1480,19 @@ mod tests {
         for key in ["http.port", "http.publicUrlX", "mailbox.size", "seed.clock"] {
             assert!(set_flags(vec![pair(key, "x")], "http://127.0.0.1:1").is_ok(), "{key}");
         }
+    }
+
+    /// Owner answer 1 of plan test-e2e: only a start of the harness keeps captured mails in memory; a start of `serve` (no
+    /// harness) keeps none. (`dev` gives `None` at its own start, `backend::start_backend_with`.)
+    #[test]
+    fn only_the_harness_keeps_mails_in_memory() {
+        let serve = crate::Settings::default();
+        assert_eq!(super::mail_kept(&serve), None);
+        let harness = crate::Settings {
+            harness: Some(super::Harness { clock: std::sync::Arc::new(ferrobase_data::ShiftedClock::new()) }),
+            ..crate::Settings::default()
+        };
+        assert_eq!(super::mail_kept(&harness), Some(super::MAIL_KEPT));
     }
 
     #[test]

@@ -315,7 +315,13 @@ async fn fresh(
     let convert = Arc::new(crate::convert_settings::service_of(settings.convert)?);
     let started = off_the_workers(|| {
         let opened = backend::open_backend(inputs, dir, &settings, pool, timer)?;
-        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        let with = backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: &settings.push,
+            convert: &convert,
+            keep_mail: None,
+        };
         backend::finish_backend(opened, inputs, auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;

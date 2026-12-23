@@ -17,7 +17,7 @@ use std::{
 
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
-use ferrobase::test_server::{Control, NewUser, UserRefusal, control_router};
+use ferrobase::test_server::{BrowserSession, Control, NewUser, RecordRequest, UserRefusal, control_router};
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
@@ -517,13 +517,14 @@ fn the_test_server_gives_tokens_and_codes_a_key() {
     server.end_stdin();
 }
 
-/// X4: `serve` has none of the control routes.
+/// X4: `serve` has none of the control routes (Task 5 of plan test-e2e: nor `/_test/mail`, `/_test/push`, `/_test/stats`
+/// and `/_test/record`).
 #[test]
 fn the_control_routes_are_not_on_serve() {
     let harness = harness();
     let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
-    for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock"] {
+    for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock", "/_test/mail", "/_test/push", "/_test/stats", "/_test/record"] {
         let answer = ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string("{\"advanceMs\":1}");
         // The static-file fallback of `serve` answers a method that is not GET or HEAD with 405 and its `Allow`.
         match answer {
@@ -571,6 +572,27 @@ impl Control for Stub {
     fn session(&self, _email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
         Box::pin(async { Ok(NewUser { id: "u1".to_string(), token: "t1".to_string() }) })
     }
+
+    fn browser_session(&self, _email: String) -> Pin<Box<dyn Future<Output = Result<BrowserSession, UserRefusal>> + Send>> {
+        let user = NewUser { id: "u1".to_string(), token: "t1".to_string() };
+        Box::pin(async { Ok(BrowserSession { user, set_cookie: axum::http::HeaderValue::from_static("c=1") }) })
+    }
+
+    fn mails(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn pushes(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn open_sockets(&self) -> usize {
+        0
+    }
+
+    fn record(&self, _request: RecordRequest) -> Pin<Box<dyn Future<Output = Result<Value, UserRefusal>> + Send>> {
+        Box::pin(async { Ok(json!({})) })
+    }
 }
 
 /// The real control router, served on a socket of the test with the peer address `peer` for each connection.
@@ -585,12 +607,17 @@ async fn serve_control(peer: &str) -> u16 {
     port
 }
 
-const CONTROL_ROUTES: [(&str, &str); 5] = [
+const CONTROL_ROUTES: [(&str, &str); 10] = [
     ("/_test/settled", "{}"),
     ("/_test/jobs-idle", "{}"),
     ("/_test/clock", "{\"advanceMs\":5}"),
     ("/_test/user", "{\"role\":\"member\"}"),
     ("/_test/session", "{\"email\":\"ann@example.test\"}"),
+    ("/_test/session", "{\"email\":\"ann@example.test\",\"cookie\":true}"),
+    ("/_test/mail", "{}"),
+    ("/_test/push", "{}"),
+    ("/_test/stats", "{}"),
+    ("/_test/record", "{\"op\":\"get\",\"collection\":\"kinds/cards\",\"id\":\"x\"}"),
 ];
 
 async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
@@ -1329,4 +1356,239 @@ fn the_reset_route_is_not_on_serve() {
         }
         other => panic!("/_test/reset is not a route of serve: {other:?}"),
     }
+}
+
+/// `POST <path>` of a control route with the text `body`: the status and the answer.
+fn control_of(server: &TestServer, path: &str, body: &str) -> (u16, Value) {
+    answer_of(ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string(body))
+}
+
+/// The mails of `/_test/mail` with the filter `filter`.
+fn mails_of(server: &TestServer, filter: &Value) -> Vec<Value> {
+    let (status, answer) = control_of(server, "/_test/mail", &filter.to_string());
+    assert_eq!(status, 200, "{answer}");
+    answer["mails"].as_array().unwrap_or_else(|| panic!("no mails: {answer}")).clone()
+}
+
+/// Task 5 of plan test-e2e (ruling 10): `/_test/mail` gives the captured mails, the oldest first, by `to` and by `kind`. A
+/// mail of server code is there when its route answered; an invite mail of auth goes through the mail queue, so the test
+/// reads until it is there (the only bound is `HANG_GUARD`), and its link is on the origin of the test server (the carry of
+/// Task 3). A reset empties the mails: the new instance has a new mail service.
+#[test]
+fn the_mail_route_gives_the_captured_mails_by_to_and_kind_and_a_reset_empties_it() {
+    let harness = harness();
+    let tmp = ferrobase_testlog::private_tempdir();
+    let more = ["--set", "auth.urls.invite={origin}/invite#token={token}"];
+    let server = start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &more, Stdio::inherit());
+    for to in ["a@example.test", "b@example.test"] {
+        assert_eq!(server.post(&format!("/api/notes/mail/{to}"))["transport"], "capture");
+    }
+    let all = mails_of(&server, &json!({}));
+    let tos: Vec<&Value> = all.iter().map(|mail| &mail["to"]).collect();
+    assert_eq!(tos, [&json!("a@example.test"), &json!("b@example.test")], "{all:?}");
+    assert_eq!(all[0]["kind"], "app", "{all:?}");
+    assert_eq!(all[0]["subject"], "Hello", "{all:?}");
+    assert_eq!(all[0]["text"], "Hello a@example.test", "{all:?}");
+    let to_a = mails_of(&server, &json!({"to": "a@example.test"}));
+    assert_eq!(to_a.len(), 1, "{to_a:?}");
+    assert_eq!(to_a[0]["to"], "a@example.test");
+    assert_eq!(mails_of(&server, &json!({"kind": "invite"})), Vec::<Value>::new());
+    assert_eq!(mails_of(&server, &json!({"to": "a@example.test", "kind": "app"})).len(), 1);
+
+    let (status, made) = setup_with(&server, &setup_token_in(&server.ready));
+    assert_eq!(status, 200, "{made}");
+    let (status, admin) = post_user(&server, "{\"role\":\"admin\",\"superuser\":true}");
+    assert_eq!(status, 200, "{admin}");
+    let body = json!({"id": ferrobase_sync::test_support::test_id("invited"), "email": "invited@example.test", "role": "member", "sendMail": true});
+    let (status, invited) = answer_of(
+        ureq::post(&format!("{}/api/auth/admin/users", server.url))
+            .set("Authorization", &format!("Bearer {}", admin["token"].as_str().unwrap()))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string()),
+    );
+    assert_eq!(status, 200, "{invited}");
+    let until = std::time::Instant::now() + HANG_GUARD;
+    let invites = loop {
+        let invites = mails_of(&server, &json!({"kind": "invite"}));
+        if !invites.is_empty() {
+            break invites;
+        }
+        assert!(std::time::Instant::now() < until, "no invite mail within the hang guard");
+    };
+    assert_eq!(invites.len(), 1, "{invites:?}");
+    assert_eq!(invites[0]["to"], "invited@example.test", "{invites:?}");
+    let link = invites[0]["link"].as_str().unwrap_or_else(|| panic!("no link: {invites:?}"));
+    let prefix = format!("{}/invite#token=fb_invite_", server.url);
+    assert!(link.starts_with(&prefix), "{link} is not on {prefix}");
+    assert_eq!(invited["invite"]["link"], link, "the mail has the link of the answer");
+
+    let (status, answer) = reset_of(&server);
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(mails_of(&server, &json!({})), Vec::<Value>::new(), "a reset empties the mails");
+}
+
+/// Task 5 of plan test-e2e (ruling 10): `/_test/push` gives the captured pushes (`PushService::captured`): a push of server
+/// code to the one device of a user is there, with the device id and no device token.
+#[test]
+fn the_push_route_gives_the_captured_pushes() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (status, empty) = control_of(&server, "/_test/push", "{}");
+    assert_eq!((status, empty), (200, json!({"pushes": []})));
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let token = member["token"].as_str().unwrap().to_string();
+    let device_token = "ab".repeat(32);
+    let body = json!({ "platform": "ios", "token": device_token, "bundle": "org.example.app", "environment": "production" });
+    let (status, made) = answer_of(
+        ureq::post(&format!("{}/api/push/devices", server.url))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string()),
+    );
+    assert_eq!(status, 200, "{made}");
+    let device = made["device"]["id"].as_str().unwrap().to_string();
+    let (status, sent) =
+        answer_of(ureq::post(&format!("{}/api/notes/push", server.url)).set("Authorization", &format!("Bearer {token}")).call());
+    assert_eq!((status, &sent["sent"]), (200, &json!(1)), "{sent}");
+    let (status, answer) = control_of(&server, "/_test/push", "{}");
+    assert_eq!(status, 200, "{answer}");
+    let pushes = answer["pushes"].as_array().unwrap();
+    assert_eq!(pushes.len(), 1, "{answer}");
+    assert_eq!((&pushes[0]["device"], &pushes[0]["user"]), (&json!(device), &member["id"]), "{answer}");
+    assert!(!answer.to_string().contains(&device_token), "no device token: {answer}");
+}
+
+/// Task 5 of plan test-e2e (ruling 12): `/_test/stats` gives the sync sockets that are open now. A reset closes them.
+#[test]
+fn the_stats_route_counts_the_open_sockets() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 0})));
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let rt = runtime();
+    let socket = rt.block_on(ferrobase_sync::test_support::Client::connect_with_token(port_of(&server), member["token"].as_str().unwrap()));
+    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 1})));
+    assert_eq!(reset_of(&server).0, 200);
+    assert_eq!(control_of(&server, "/_test/stats", "{}"), (200, json!({"openSockets": 0})), "the new instance has no socket");
+    drop(socket);
+}
+
+/// `/_test/record` with `body`: the status and the answer.
+fn record_of(server: &TestServer, body: &Value) -> (u16, Value) {
+    control_of(server, "/_test/record", &body.to_string())
+}
+
+/// Task 5 of plan test-e2e (ruling 11): `/_test/record` reads and writes with full authority through the session of the
+/// server code. A create runs the `before` hook of the fixture (its note says so), the validation of the schema holds
+/// (a card with no title is `invalid_row`), the rules do not (a thing of another owner), and a get, an update and a delete
+/// work on the row.
+#[test]
+fn the_record_route_writes_with_full_authority_through_the_before_hook() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, owner) = post_user(&server, "{\"role\":\"member\"}");
+    let owner = owner["id"].as_str().unwrap().to_string();
+
+    let (status, made) =
+        record_of(&server, &json!({"op": "create", "collection": "kinds/cards", "data": {"title": "one", "owner": owner}}));
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(made["record"]["note"], "before:one", "the before hook ran: {made}");
+    let id = made["record"]["id"].as_str().unwrap_or_else(|| panic!("no id: {made}")).to_string();
+
+    let (status, got) = record_of(&server, &json!({"op": "get", "collection": "kinds/cards", "id": id}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!((&got["record"]["title"], &got["record"]["note"]), (&json!("one"), &json!("before:one")), "{got}");
+
+    let (status, updated) = record_of(&server, &json!({"op": "update", "collection": "kinds/cards", "id": id, "data": {"title": "two"}}));
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["record"]["title"], "two", "{updated}");
+
+    let (status, refused) = record_of(&server, &json!({"op": "create", "collection": "kinds/cards", "data": {"owner": owner}}));
+    assert_eq!((status, &refused["error"]["code"]), (400, &json!("invalid_row")), "{refused}");
+
+    let thing = json!({"op": "create", "collection": "kinds/things", "data": {"title": "theirs", "owner": owner}});
+    let (status, made) = record_of(&server, &thing);
+    assert_eq!(status, 200, "no rule holds for full authority: {made}");
+
+    let (status, deleted) = record_of(&server, &json!({"op": "delete", "collection": "kinds/cards", "id": id}));
+    assert_eq!((status, deleted), (200, json!({})));
+    let (status, gone) = record_of(&server, &json!({"op": "get", "collection": "kinds/cards", "id": id}));
+    assert_eq!((status, &gone["error"]["code"]), (404, &json!("not_found")), "{gone}");
+}
+
+/// Task 5 of plan test-e2e: each new control route refuses a body that it cannot read with 400 `bad_request` (also a field
+/// of another type, an unknown field, a filter over its bound and an op with no id), and `/_test/record` refuses a body over
+/// 1 MiB with 413.
+#[test]
+fn the_new_control_routes_refuse_a_bad_body_with_400_and_a_large_record_with_413() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let long = "x".repeat(2000);
+    let bad = [
+        ("/_test/mail", "{\"to\":5}".to_string()),
+        ("/_test/mail", "{\"extra\":1}".to_string()),
+        ("/_test/mail", json!({"to": long}).to_string()),
+        ("/_test/mail", json!({"kind": long}).to_string()),
+        ("/_test/push", "{\"extra\":1}".to_string()),
+        ("/_test/stats", "{\"extra\":1}".to_string()),
+        ("/_test/record", "{".to_string()),
+        ("/_test/record", "{\"op\":\"get\"}".to_string()),
+        ("/_test/record", "{\"op\":\"nope\",\"collection\":\"kinds/cards\"}".to_string()),
+        ("/_test/record", "{\"op\":\"get\",\"collection\":\"kinds/cards\"}".to_string()),
+        ("/_test/record", "{\"op\":\"update\",\"collection\":\"kinds/cards\",\"id\":\"x\"}".to_string()),
+        ("/_test/record", "{\"op\":\"create\",\"collection\":\"kinds/cards\",\"data\":[1]}".to_string()),
+        ("/_test/record", "{\"op\":\"get\",\"collection\":\"no such\",\"id\":\"x\"}".to_string()),
+    ];
+    for (path, body) in bad {
+        let (status, answer) = control_of(&server, path, &body);
+        assert_eq!((status, &answer["error"]["code"]), (400, &json!("bad_request")), "{path} {body}: {answer}");
+    }
+    let large = json!({"op": "create", "collection": "kinds/cards", "data": {"title": "x".repeat(1 << 20)}});
+    let (status, answer) = record_of(&server, &large);
+    assert_eq!(status, 413, "{answer}");
+}
+
+/// Task 5 of plan test-e2e (rulings 20, 21): `/_test/session` with `cookie: true` answers the refresh cookie of spec 7.2,
+/// written by auth code (`browser_session_response`), and the body has the id and the access token only (the refresh token
+/// is in the cookie alone); the cookie refreshes the session as a browser does (R3 with an `Origin`). With no `cookie`
+/// the answer has no cookie.
+#[test]
+fn the_session_route_with_cookie_sets_the_refresh_cookie_and_keeps_it_out_of_the_body() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let email = format!("{}@example.test", member["id"].as_str().unwrap().to_ascii_lowercase());
+    let session = |body: &Value| {
+        let response = ureq::post(&format!("{}/_test/session", server.url))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+            .unwrap_or_else(|error| panic!("/_test/session: {error}"));
+        let cookie = response.header("Set-Cookie").map(str::to_string);
+        (cookie, json_of(response))
+    };
+
+    let (cookie, body) = session(&json!({"email": email, "cookie": true}));
+    let cookie = cookie.unwrap_or_else(|| panic!("no Set-Cookie: {body}"));
+    let (pair, attributes) = cookie.split_once("; ").unwrap_or_else(|| panic!("{cookie}"));
+    let refresh = pair.strip_prefix("__Host-fb_refresh=").unwrap_or_else(|| panic!("{cookie}"));
+    assert!(refresh.len() > 16, "{cookie}");
+    assert!(attributes.starts_with("Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age="), "{cookie}");
+    let want: std::collections::BTreeSet<String> = ["id", "token"].into_iter().map(String::from).collect();
+    assert_eq!(keys_of(&body), want, "{body}");
+    assert_eq!(body["id"], member["id"]);
+    assert!(!body.to_string().contains(refresh), "the refresh token is not in the body: {body}");
+
+    let (status, refreshed) = answer_of(
+        ureq::post(&format!("{}/api/auth/refresh", server.url))
+            .set("Content-Type", "application/json")
+            .set("Origin", &server.url)
+            .set("Cookie", pair)
+            .send_string("{}"),
+    );
+    assert_eq!(status, 200, "the cookie refreshes the session: {refreshed}");
+    assert_eq!(refreshed["user"]["id"], member["id"], "{refreshed}");
+
+    let (cookie, body) = session(&json!({"email": email}));
+    assert_eq!(cookie, None, "no cookie with no cookie: {body}");
+    assert_eq!(keys_of(&body), want, "{body}");
 }

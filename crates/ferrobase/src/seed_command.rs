@@ -264,7 +264,13 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         let mut opened = backend::open_backend(&inputs, &args.data, &settings, pool, timer)?;
         // The run is one task of an operator: the schedules of the cron wait for the next `serve`.
         opened.seeded = true;
-        let with = backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: &settings.push, convert: &convert };
+        let with = backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: &settings.push,
+            convert: &convert,
+            keep_mail: None,
+        };
         backend::finish_backend(opened, &inputs, &auth_inputs, &with, None)
     })
     .map_err(backend::StartFailure::into_error)?;

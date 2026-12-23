@@ -1821,8 +1821,11 @@ async fn a_linked_companion_is_picked_up() {
 #[tokio::test]
 async fn dev_has_no_test_session_route() {
     let h = start().await;
-    let head = format!("POST /_test/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
-    let (status, headers) = h.raw(&head).await;
-    assert!(matches!(status, 404 | 405), "{status} {headers:?}");
+    // Task 5 of plan test-e2e: nor the routes of the captured mail and push, the stats and the records.
+    for path in ["/_test/session", "/_test/mail", "/_test/push", "/_test/stats", "/_test/record"] {
+        let head = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
+        let (status, headers) = h.raw(&head).await;
+        assert!(matches!(status, 404 | 405), "{path}: {status} {headers:?}");
+    }
     h.stop().await;
 }

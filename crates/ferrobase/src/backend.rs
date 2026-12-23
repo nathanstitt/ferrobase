@@ -720,7 +720,8 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert };
+    // `dev` keeps no captured mail in memory (plan test-e2e, owner answer 1): the mails hold live links and tokens.
+    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, keep_mail: None };
     let backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
@@ -966,14 +967,16 @@ pub(crate) fn open_backend_checking(
     })
 }
 
-/// What [`finish_backend`] opens the services with: the settings of files, mail and push, and the one convert service
-/// that the backend shares.
+/// What [`finish_backend`] opens the services with: the settings of files, mail and push, the one convert service that
+/// the backend shares, and the number of captured mails that the mail service keeps in memory (`MailService::open`):
+/// `Some` only for a start of `ferrobase test-server` ([`crate::test_server::mail_kept`]).
 #[derive(Clone, Copy)]
 pub(crate) struct ServiceSettings<'a> {
     pub(crate) files: &'a FileSettings,
     pub(crate) mail: &'a MailSettings,
     pub(crate) push: &'a PushSettings,
     pub(crate) convert: &'a Arc<ferrobase_convert::service::Convert>,
+    pub(crate) keep_mail: Option<usize>,
 }
 
 /// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
@@ -991,7 +994,7 @@ pub(crate) fn finish_backend(
     with: &ServiceSettings<'_>,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
-    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert } = *with;
+    let ServiceSettings { files: file_settings, mail: mail_settings, push: push_settings, convert, keep_mail } = *with;
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes, seeded, dev_mark, commit, source, channels } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     // A seed run (fresh or on a database) changes no package; a backend of `dev` names the deletion of its data (M4 of the
@@ -1011,8 +1014,9 @@ pub(crate) fn finish_backend(
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");
-        let mail = MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock())
-            .map_err(StartFailure::After)?;
+        let mail =
+            MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock(), keep_mail)
+                .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
@@ -1226,6 +1230,7 @@ pub(crate) fn open_for_operation(
             "localhost",
             AuthCredentials::new(PASSWORD_KEY),
             database.clock(),
+            None,
         )?;
         // These writes come before the backup set of the operation, and that is safe: `schema::install` makes only the auth
         // tables and triggers that a started server has already; `master.settle` in `open_auth` finishes a key rotation

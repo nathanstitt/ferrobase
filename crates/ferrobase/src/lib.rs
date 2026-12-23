@@ -1788,7 +1788,13 @@ async fn start(
         opened,
         &inputs,
         &auth_inputs,
-        &backend::ServiceSettings { files: &settings.files, mail: &settings.mail, push: push_settings, convert: &convert },
+        &backend::ServiceSettings {
+            files: &settings.files,
+            mail: &settings.mail,
+            push: push_settings,
+            convert: &convert,
+            keep_mail: test_server::mail_kept(&settings),
+        },
         pre_migration.as_ref(),
     )
     .map_err(StartFailure::into_error)?;
