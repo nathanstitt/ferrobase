@@ -352,7 +352,7 @@ impl ServerCodeSettings {
             guard: self.guard_limit,
             depth: self.hook_depth,
             // The default `timeoutMs` of a statement of `db.read` (design section 7); server code gives 1 to 30,000 ms.
-            read_statement: Duration::from_secs(30),
+            read_statement: ferrobase_data::MAX_READ_TIMEOUT,
             read_hold_max: self.read_hold_max,
         }
     }

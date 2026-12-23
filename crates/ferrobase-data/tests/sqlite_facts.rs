@@ -947,3 +947,38 @@ fn an_interrupt_with_no_statement_running_stops_no_later_statement() {
     conn.get_interrupt_handle().interrupt();
     assert_eq!(int(&conn, "SELECT 1"), 1);
 }
+
+// ---- The READ actions of a FROM item whose columns are not used (plan user-sql-read, the read layer) ----
+
+/// The `READ` actions of the prepare of `sql`, as `table(column)@db`.
+fn reads_of(conn: &Connection, sql: &str) -> Vec<String> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+        if let rusqlite::hooks::AuthAction::Read { table_name, column_name } = context.action {
+            sink.lock().expect("lock").push(format!("{table_name}({column_name})@{}", context.database_name.unwrap_or("None")));
+        }
+        rusqlite::hooks::Authorization::Allow
+    }));
+    conn.prepare(sql).expect("prepare");
+    conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
+    std::mem::take(&mut *seen.lock().expect("lock"))
+}
+
+/// `count(*)` uses no column of its FROM item, so SQLite asks for a `READ` of the item's name with the column "": with
+/// no database for a CTE, and for an unqualified table or eponymous virtual table too (no column is read through the
+/// item). So the read layer cannot tell them apart by the callback: the scan refuses each real table and virtual table
+/// name in the text.
+#[test]
+fn count_of_a_cte_asks_a_read_with_no_column_and_no_database() {
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE t(a)").expect("table");
+    assert_eq!(reads_of(&conn, "WITH c AS (SELECT 1 AS x) SELECT count(*) FROM c"), ["c()@None"]);
+    assert_eq!(reads_of(&conn, "SELECT count(*) FROM t"), ["t()@None"]);
+    assert_eq!(reads_of(&conn, "SELECT count(*) FROM main.t"), ["t()@main"]);
+    assert_eq!(reads_of(&conn, "SELECT count(*) FROM dbstat"), ["dbstat()@None"]);
+    assert_eq!(reads_of(&conn, "WITH c AS (SELECT 1 AS x) SELECT x FROM c"), Vec::<String>::new(), "a used column of a CTE: no READ");
+    let modules = strings(&conn, "SELECT name FROM pragma_module_list ORDER BY name");
+    println!("modules: {modules:?}");
+    assert!(modules.iter().any(|name| name == "dbstat"), "{modules:?}");
+}

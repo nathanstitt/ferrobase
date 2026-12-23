@@ -148,8 +148,10 @@ fn each_other_form_is_refused_with_its_code() {
     let db = open(dir.path());
     let cases: [(&str, &str, Option<&str>); 22] = [
         ("PRAGMA user_version", "forbidden_sql", Some("read_only")),
-        ("SELECT * FROM pragma_table_info('x')", "forbidden_sql", None),
-        ("SELECT * FROM dbstat", "forbidden_sql", None),
+        // The scan refuses the name of each virtual table module and each `pragma_` name (the guard of a READ with no
+        // column); past the scan the read layer refuses a READ of their columns (`eponymous_virtual_tables_…`).
+        ("SELECT * FROM pragma_table_info('x')", "invalid_request", None),
+        ("SELECT * FROM dbstat", "invalid_request", None),
         ("ATTACH ':memory:' AS other", "forbidden_sql", Some("read_only")),
         ("DETACH other", "forbidden_sql", Some("read_only")),
         ("VACUUM", "forbidden_sql", Some("read_only")),
@@ -193,6 +195,50 @@ fn eponymous_virtual_tables_are_refused_except_json() {
     }
     db.prepare_statement_for_tests(by_hand("SELECT value FROM json_each('[1]')", &[])).unwrap();
     db.prepare_statement_for_tests(by_hand("SELECT key FROM json_tree('[1]')", &[])).unwrap();
+}
+
+/// `count(*)` over a CTE works: SQLite asks for a `READ` of the CTE name with no column and no database, and the layer
+/// allows that `READ` for a name that is not a table or view of the schema.
+#[test]
+fn count_over_a_cte_works() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open_with(dir.path(), schema(), "INSERT INTO books_notes (id, title) VALUES ('n1', 'a'), ('n2', 'b');");
+    let pieces = [text("WITH c AS (SELECT id FROM"), table("books/notes"), text("AS n) SELECT count(*) AS k FROM c")];
+    let rows = read(&db, &pieces, &[]).unwrap();
+    assert_eq!(rows[0]["k"], serde_json::json!(2));
+    let pieces = [text("SELECT count(*) AS k FROM json_each("), Piece::Value(0), text(")")];
+    assert_eq!(read(&db, &pieces, &[SqlValue::Text("[1,2,3]".into())]).unwrap()[0]["k"], serde_json::json!(3));
+}
+
+/// The scan is the guard of a `READ` with no column: no word, quoted name or whole string names a virtual table module
+/// (other than `json_each` and `json_tree`) or a `pragma_` table.
+#[test]
+fn a_virtual_table_name_is_refused_by_the_scan() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    for form in [
+        "SELECT count(*) AS k FROM dbstat",
+        "SELECT count(*) AS k FROM pragma_table_info('x')",
+        r#"SELECT count(*) AS k FROM "dbstat""#,
+        "SELECT count(*) AS k FROM 'dbstat'",
+        "SELECT count(*) AS k FROM [fts5vocab]",
+        "SELECT count(*) AS k FROM 'pragma_module_list'",
+        "SELECT (WITH dbstat AS (SELECT 1) SELECT 1) AS a, (SELECT count(*) FROM dbstat) AS b",
+    ] {
+        refused(read(&db, &[text(form)], &[]), "invalid_request", None, form);
+    }
+}
+
+/// A `READ` with no column of a table of the schema still needs a fragment of the statement that holds the table.
+#[test]
+fn count_of_a_schema_table_that_no_fragment_holds_is_refused_by_the_layer() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    for form in ["SELECT count(*) AS k FROM books_notes", "SELECT count(*) AS k FROM main.books_notes"] {
+        let message = refused(db.prepare_statement_for_tests(by_hand(form, &["books_mine"])), "forbidden_sql", None, form);
+        assert!(message.contains("cannot read"), "{form}: {message}");
+    }
+    db.prepare_statement_for_tests(by_hand("SELECT count(*) AS k FROM main.books_notes", &["books_notes"])).unwrap();
 }
 
 #[test]

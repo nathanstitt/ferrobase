@@ -7092,14 +7092,14 @@ impl Database {
                 Err(error) => return Ok(Err(error)),
             };
             let mut ctx = crate::user_read::ReadContext::new(conn, schema, scope.clone(), user.clone());
-            let statement = match crate::user_read::assemble(pieces, values, &mut ctx) {
-                Ok(statement) => statement,
+            let (statement, names) = match crate::user_read::assemble(pieces, values, &mut ctx).and_then(|made| Ok((made, ctx.names()?))) {
+                Ok(made) => made,
                 Err(error) => return Ok(Err(error)),
             };
             let rows = if plan {
-                crate::user_read::explain(conn, &statement, end, &self.timer, &watch)
+                crate::user_read::explain(conn, (&statement, &names), end, &self.timer, &watch)
             } else {
-                crate::user_read::prepare_read(conn, &statement, end, &self.timer, &watch)
+                crate::user_read::prepare_read(conn, (&statement, &names), end, &self.timer, &watch)
                     .and_then(|prepared| crate::user_read::run_all(conn, prepared, cap, end, &self.timer))
             };
             Ok(rows.map_err(RawFailure::into_db_error))
@@ -7122,7 +7122,13 @@ impl Database {
                 Ok(limits) => limits,
                 Err(error) => return Ok(Err(error)),
             };
-            Ok(crate::user_read::prepare_read(conn, &statement, end, &self.timer, &watch).map(drop).map_err(RawFailure::into_db_error))
+            let names = match crate::user_read::table_names(conn) {
+                Ok(names) => Arc::new(names),
+                Err(error) => return Ok(Err(DbError::from(&storage(error)))),
+            };
+            Ok(crate::user_read::prepare_read(conn, (&statement, &names), end, &self.timer, &watch)
+                .map(drop)
+                .map_err(RawFailure::into_db_error))
         })
         .map_err(|error| DbError::from(&error))?
     }

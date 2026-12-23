@@ -31,8 +31,20 @@
 //!
 //! [`prepare_read`] prepares the statement under the read layer of the authorizer chain, the progress handler and the
 //! limits of `read_limits`. The read layer is an allow-list: `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment
-//! of the statement holds (in `main`) or of the table-valued `json_each` and `json_tree`, and a `FUNCTION` on
-//! [`ALLOWED_SQL_FUNCTIONS`]. It refuses every other action: a write (`forbidden_sql` with reason `read_only`), each
+//! of the statement holds (in `main`) or of the table-valued `json_each` and `json_tree`, a `READ` with no column of a
+//! name that is not a table or view of the schema (below), and a `FUNCTION` on [`ALLOWED_SQL_FUNCTIONS`].
+//!
+//! A `READ` with no column. For a FROM item whose columns are not used (`SELECT count(*) FROM c`), SQLite asks for a
+//! `READ` of the item's name with the column `""` and no database (`main` when the name has it). A CTE, an unqualified
+//! table and an unqualified eponymous virtual table (`dbstat`, a `pragma_` table) all give that same callback, so the
+//! layer cannot tell them apart. The layer allows it when the name is not a table or view of `main` or `temp`; a table
+//! or view of the schema still needs a fragment of the statement. The scan is the guard of the rest: its names
+//! (`table_names`, read on the read's connection before the layer is on) hold the tables and views and every virtual
+//! table module of `PRAGMA module_list` but `json_each` and `json_tree`, and it refuses each name that starts with
+//! `pragma_`, so no word, quoted name or whole string of the text can name `dbstat`, a `pragma_` table, an fts or an
+//! rtree table. That is safe: a name that reaches the layer this way is a CTE of the statement (its rows come from the
+//! statement, so from fragments) or `json_each` or `json_tree` over a bound value. A `READ` of a column of a virtual
+//! table, or of a table that no fragment holds, is refused as before. It refuses every other action: a write (`forbidden_sql` with reason `read_only`), each
 //! `PRAGMA` (also `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a
 //! savepoint, and each other function. After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and
 //! the text exactly one statement; `VACUUM` is refused by its keyword (SQLite asks the authorizer nothing about it). A
@@ -126,7 +138,7 @@ pub(crate) struct ReadContext<'c> {
     schema: Arc<Schema>,
     scope: SqlScope,
     read: ReadScope,
-    names: Option<TableNames>,
+    names: Option<Arc<TableNames>>,
 }
 
 impl<'c> ReadContext<'c> {
@@ -135,12 +147,13 @@ impl<'c> ReadContext<'c> {
         ReadContext { conn, schema, scope, read: ReadScope::new(user), names: None }
     }
 
-    /// The names of the tables and views of the connection, in `main` and in `temp`.
-    fn names(&mut self) -> Result<&TableNames, DbError> {
+    /// The names of the tables and views of the connection, in `main` and in `temp`, and its virtual table modules
+    /// (`table_names`), read once for the read.
+    pub(crate) fn names(&mut self) -> Result<Arc<TableNames>, DbError> {
         if self.names.is_none() {
-            self.names = Some(table_names(self.conn).map_err(|error| DbError::from(&storage(error)))?);
+            self.names = Some(Arc::new(table_names(self.conn).map_err(|error| DbError::from(&storage(error)))?));
         }
-        self.names.as_ref().ok_or_else(|| DbError::from(&QueryError::Internal("the table names are not read".into())))
+        self.names.clone().ok_or_else(|| DbError::from(&QueryError::Internal("the table names are not read".into())))
     }
 
     /// The check of a collection of a piece: the package can address it (else `collection_not_a_peer`), and it exists
@@ -157,20 +170,17 @@ impl<'c> ReadContext<'c> {
     }
 }
 
-/// The names of the tables and views of `conn`, in `main` and in `temp`.
-fn table_names(conn: &Connection) -> rusqlite::Result<TableNames> {
-    let mut names = Vec::new();
-    for sql in [
-        "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')",
-        "SELECT name FROM sqlite_temp_schema WHERE type IN ('table', 'view')",
-    ] {
+/// The names of the tables and views of `conn`, in `main` and in `temp`, and its virtual table modules (`PRAGMA
+/// module_list`). Read outside the read layer, which refuses each pragma.
+pub(crate) fn table_names(conn: &Connection) -> rusqlite::Result<TableNames> {
+    let strings = |sql: &str| -> rusqlite::Result<Vec<String>> {
         let mut statement = conn.prepare(sql)?;
         let found = statement.query_map([], |row| row.get::<_, String>(0))?;
-        for name in found {
-            names.push(name?);
-        }
-    }
-    Ok(TableNames::new(names))
+        found.collect()
+    };
+    let mut names = strings("SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')")?;
+    names.extend(strings("SELECT name FROM sqlite_temp_schema WHERE type IN ('table', 'view')")?);
+    Ok(TableNames::new(names).with_modules(strings("SELECT name FROM pragma_module_list")?))
 }
 
 fn error(code: &'static str, message: String) -> DbError {
@@ -221,7 +231,8 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
     if length > MAX_READ_TEXT_BYTES {
         return Err(invalid(format!("the text of the statement is longer than {MAX_READ_TEXT_BYTES} bytes")));
     }
-    scan_pieces(&texts, ctx.names()?).map_err(|refusal| scan_error(refusal, &indexes))?;
+    let names = ctx.names()?;
+    scan_pieces(&texts, &names).map_err(|refusal| scan_error(refusal, &indexes))?;
     let mut text = String::with_capacity(length + 64);
     let mut tables = BTreeSet::new();
     let mut collections = BTreeSet::new();
@@ -250,7 +261,7 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
                 if !ctx.collection(collection)?.fields.contains_key(field) {
                     return Err(invalid(format!("the collection {collection} has no field \"{field}\"")));
                 }
-                if name_check(field, ctx.names()?).is_some() {
+                if name_check(field, &names).is_some() {
                     return Err(invalid(format!(
                         "the field \"{field}\" of {collection} has the name of a table or an internal name: read.field cannot name it"
                     )));
@@ -262,7 +273,7 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
                 if !alias_shape(alias) {
                     return Err(invalid(format!("the alias of piece {index} must match [A-Za-z_][A-Za-z0-9_]{{0,63}}")));
                 }
-                if name_check(alias, ctx.names()?).is_some() {
+                if name_check(alias, &names).is_some() {
                     return Err(invalid(format!("the alias \"{alias}\" is the name of a table or view, or starts with sqlite_ or _")));
                 }
                 // Checked against its pattern: safe as a quoted identifier.
@@ -300,14 +311,21 @@ struct ReadSeen {
     write: bool,
 }
 
-/// The allow-list of the read layer. `tables`: the tables of the fragments of the statement, in lower-case ASCII.
-fn judge_read(context: &AuthContext<'_>, tables: &BTreeSet<String>) -> Result<(), String> {
+/// The allow-list of the read layer. `tables`: the tables of the fragments of the statement, in lower-case ASCII;
+/// `names`: the tables and views of the schema (and the modules) of the connection.
+fn judge_read(context: &AuthContext<'_>, tables: &BTreeSet<String>, names: &TableNames) -> Result<(), String> {
     match context.action {
         AuthAction::Select | AuthAction::Recursive => Ok(()),
-        AuthAction::Read { table_name, .. } => {
+        AuthAction::Read { table_name, column_name } => {
             let lower = table_name.to_ascii_lowercase();
             let json = lower == "json_each" || lower == "json_tree";
-            if context.database_name == Some("main") && (json || tables.contains(&lower)) {
+            let main = context.database_name == Some("main");
+            // A FROM item whose columns are not used (`count(*)`): SQLite asks for a READ of its name with no column. A
+            // CTE, an unqualified eponymous virtual table and an unqualified table all look alike here, so the scan is
+            // the guard (it refuses each table, view and module name in the text); a table of the schema still needs a
+            // fragment of the statement.
+            let unused = column_name.is_empty() && (main || context.database_name.is_none()) && !names.in_schema(&lower);
+            if (main && (json || tables.contains(&lower))) || unused {
                 Ok(())
             } else {
                 Err(format!("a read as a user cannot read \"{table_name}\": a statement reads a table only through read.table"))
@@ -327,17 +345,18 @@ fn judge_read(context: &AuthContext<'_>, tables: &BTreeSet<String>) -> Result<()
     }
 }
 
-/// The read layer of the authorizer chain over `seen`, for a statement whose fragments read `tables`.
-fn read_layer(seen: &Arc<Mutex<ReadSeen>>, tables: &BTreeSet<String>) -> authorizer::Layer {
+/// The read layer of the authorizer chain over `seen`, for a statement whose fragments read `tables`, on a connection
+/// whose tables, views and modules are `names`.
+fn read_layer(seen: &Arc<Mutex<ReadSeen>>, allowed: &Allowed) -> authorizer::Layer {
     let sink = seen.clone();
-    let tables: BTreeSet<String> = tables.iter().map(|table| table.to_ascii_lowercase()).collect();
+    let Allowed { tables, names } = allowed.clone();
     Box::new(move |context: &AuthContext<'_>| {
         let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
         seen.actions += 1;
         if matches!(context.action, AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }) {
             seen.write = true;
         }
-        judge_read(context, &tables).inspect_err(|message| {
+        judge_read(context, &tables, &names).inspect_err(|message| {
             seen.denied.get_or_insert_with(|| message.clone());
         })
     })
@@ -412,14 +431,24 @@ impl Watch {
 
 /// The section of the work of a statement (ruling 5): the read layer of the authorizer over `tables` and the progress
 /// handler, which stops the work at `end`, while it lives. No SQLite limit changes: those are set for the read.
-fn read_fence<'c>(
-    conn: &'c Connection,
-    end: Deadline,
-    timer: &Arc<dyn HookTimer>,
-    tables: &BTreeSet<String>,
-) -> Result<Fence<'c>, RawFailure> {
+fn read_fence<'c>(conn: &'c Connection, end: Deadline, timer: &Arc<dyn HookTimer>, allowed: &Allowed) -> Result<Fence<'c>, RawFailure> {
     let seen = Arc::new(Mutex::new(ReadSeen::default()));
-    Fence::install(conn, end.at, timer.clone(), read_layer(&seen, tables), &[])
+    Fence::install(conn, end.at, timer.clone(), read_layer(&seen, allowed), &[])
+}
+
+/// What the read layer of a statement judges by: the tables of its fragments, and the names of the connection.
+#[derive(Clone)]
+struct Allowed {
+    /// The tables of the fragments, in lower-case ASCII: the only tables of the schema that the statement reads.
+    tables: BTreeSet<String>,
+    /// The tables, views and modules of the connection (`table_names`).
+    names: Arc<TableNames>,
+}
+
+impl Allowed {
+    fn new(tables: &BTreeSet<String>, names: Arc<TableNames>) -> Allowed {
+        Allowed { tables: tables.iter().map(|table| table.to_ascii_lowercase()).collect(), names }
+    }
 }
 
 /// The refusal of a write: `forbidden_sql` with reason `read_only`.
@@ -444,8 +473,8 @@ fn require_read_only(statement: &rusqlite::Statement<'_>) -> Result<(), RawFailu
 /// it (ruling 5): each batch of its steps installs them again (`read_fence`).
 pub(crate) struct ReadStatement<'c> {
     statement: rusqlite::Statement<'c>,
-    /// The tables of its fragments: the layer of each batch lets it read them only.
-    tables: BTreeSet<String>,
+    /// The tables of its fragments and the names of the connection: the layer of each batch judges by them.
+    allowed: Allowed,
     watch: Watch,
 }
 
@@ -462,7 +491,7 @@ pub(crate) struct ReadStatement<'c> {
 /// read that a stop round stopped; `aborted` for a prepare that a cancel stopped; the errors of `raw_sql::prepare_error`.
 pub(crate) fn prepare_read<'c>(
     conn: &'c Connection,
-    statement: &Statement,
+    (statement, names): (&Statement, &Arc<TableNames>),
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
     watch: &Watch,
@@ -472,7 +501,8 @@ pub(crate) fn prepare_read<'c>(
     }
     check_text(&statement.text, "a read as a user")?;
     let seen = Arc::new(Mutex::new(ReadSeen::default()));
-    let fence = Fence::install(conn, end.at, timer.clone(), read_layer(&seen, &statement.tables), &[])?;
+    let allowed = Allowed::new(&statement.tables, names.clone());
+    let fence = Fence::install(conn, end.at, timer.clone(), read_layer(&seen, &allowed), &[])?;
     let mut batch = Batch::new(conn, &statement.text);
     let first = rusqlite::fallible_iterator::FallibleIterator::next(&mut batch);
     let (actions, denied, write) = {
@@ -500,7 +530,7 @@ pub(crate) fn prepare_read<'c>(
             .raw_bind_parameter(index + 1, value)
             .map_err(|error| refused("storage", format!("a value cannot be bound: {error}"), None))?;
     }
-    Ok(ReadStatement { statement: prepared, tables: statement.tables.clone(), watch: watch.clone() })
+    Ok(ReadStatement { statement: prepared, allowed, watch: watch.clone() })
 }
 
 /// The column names of `statement`, each once.
@@ -539,7 +569,7 @@ pub(crate) fn run_all(
     timer: &Arc<dyn HookTimer>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
     // Before the statement: the statement is dropped (finalized) first.
-    let _fence = read_fence(conn, end, timer, &statement.tables)?;
+    let _fence = read_fence(conn, end, timer, &statement.allowed)?;
     let ReadStatement { mut statement, watch, .. } = statement;
     let names = column_names(&statement)?;
     let mut rows = statement.raw_query();
@@ -574,6 +604,10 @@ pub(crate) fn run_all(
 /// message is SQLite's message only (`raw_sql::message_detail`), never the statement.
 fn read_step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
     match error.sqlite_error_code() {
+        // The work budget of a statement of a read session: the session logs it (`Session::finish`).
+        Some(ErrorCode::OperationInterrupted) if limit == Limit::ReadStatement => {
+            RawFailure::Fatal(crate::database::WriteError::HookTimeout { limit })
+        }
         Some(ErrorCode::OperationInterrupted | ErrorCode::TooBig) => step_error(error, limit),
         _ => RawFailure::Fatal(write_storage(format!("a read statement failed: {}", message_detail(&error)))),
     }
@@ -587,7 +621,7 @@ fn read_step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
 /// As [`prepare_read`] and [`run_all`].
 pub(crate) fn explain(
     conn: &Connection,
-    statement: &Statement,
+    (statement, names): (&Statement, &Arc<TableNames>),
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
     watch: &Watch,
@@ -595,7 +629,7 @@ pub(crate) fn explain(
     // The checks of the text itself first: the prefix would hide its first keyword.
     check_text(&statement.text, "a read as a user")?;
     let plan = Statement { text: format!("EXPLAIN QUERY PLAN {}", statement.text), ..statement.clone() };
-    let rows = run_all(conn, prepare_read(conn, &plan, end, timer, watch)?, MAX_SQL_RESULT_BYTES, end, timer)?;
+    let rows = run_all(conn, prepare_read(conn, (&plan, names), end, timer, watch)?, MAX_SQL_RESULT_BYTES, end, timer)?;
     Ok(rows
         .into_iter()
         .map(|row| row.into_iter().filter(|(name, _)| matches!(name.as_str(), "id" | "parent" | "detail")).collect())
@@ -717,12 +751,6 @@ fn expired() -> DbError {
 /// The error of a statement that a cancel stopped.
 fn aborted() -> DbError {
     error("aborted", "the statement was cancelled".into())
-}
-
-/// The error of a statement that used its work budget (`timeoutMs`).
-fn over_budget() -> DbError {
-    tracing::error!(event = "hook_timeout", limit = Limit::ReadStatement.as_str(), "a read statement used its work budget; it is stopped");
-    DbError::from(&crate::database::WriteError::HookTimeout { limit: Limit::ReadStatement })
 }
 
 /// The state of a read that its handle, its cancel and its task share.
@@ -910,7 +938,8 @@ impl UserRead {
         self.cancel.0.collections.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect()
     }
 
-    /// Ends the read and waits until it rolled back and gave its reader back.
+    /// Ends the read and waits until it rolled back and gave its reader back. When the queue of the read is full (or the
+    /// read has ended), it does not wait: the drop of the handle marks the read, and the task ends at its next message.
     pub async fn end(self) {
         let (reply, done) = tokio::sync::oneshot::channel();
         if self.tx.try_send(ReadMsg::End(Some(reply))).is_ok() {
@@ -1053,9 +1082,9 @@ impl<'c> Session<'c, '_> {
                 Request::Open { pieces, values, timeout, reply } => {
                     self.aborted_stream = false;
                     match self.open(&pieces, &values, timeout) {
-                        Ok((statement, left)) => {
+                        Ok(opened) => {
                             let _ = reply.send(Ok(()));
-                            if let Some(ending) = self.stream(statement, left, rx) {
+                            if let Some(ending) = self.stream(opened, rx) {
                                 return ending;
                             }
                         }
@@ -1087,11 +1116,31 @@ impl<'c> Session<'c, '_> {
 
     /// The answer of a section: a cancel that landed in it makes it `aborted`, whatever it gave (SQLite's interrupt can
     /// stay set while another statement of the connection is open).
-    fn finish<T>(result: Result<T, RawFailure>, cancelled: bool) -> Result<T, DbError> {
+    /// A statement that the progress handler stopped at the end of its budget is `hook_timeout` with reason
+    /// `read_statement`, logged once here as `over_budget` logs it.
+    fn finish<T>(&self, result: Result<T, RawFailure>, cancelled: bool) -> Result<T, DbError> {
         if cancelled {
             return Err(aborted());
         }
-        result.map_err(RawFailure::into_db_error)
+        result.map_err(RawFailure::into_db_error).map_err(|error| {
+            if error.code == "hook_timeout" && error.reason.as_deref() == Some(Limit::ReadStatement.as_str()) {
+                self.over_budget()
+            } else {
+                error
+            }
+        })
+    }
+
+    /// The error of a statement that used its work budget (`timeoutMs`), logged with the read and its database.
+    fn over_budget(&self) -> DbError {
+        tracing::error!(
+            event = "hook_timeout",
+            limit = Limit::ReadStatement.as_str(),
+            read = self.task.id,
+            wal = %self.task.wal,
+            "a read statement used its work budget; it is stopped"
+        );
+        DbError::from(&crate::database::WriteError::HookTimeout { limit: Limit::ReadStatement })
     }
 
     /// Adds the collections of a statement that runs (ruling 28).
@@ -1102,53 +1151,63 @@ impl<'c> Session<'c, '_> {
     /// `all`: the assembly (its grant reads run before the read layer is on), then one section for the prepare and the
     /// steps, with one budget.
     fn all(&mut self, pieces: &[Piece], values: &[SqlValue], timeout: Duration) -> Result<Vec<SqlRow>, DbError> {
-        let statement = assemble(pieces, values, &mut self.ctx)?;
+        let (statement, names) = self.assemble(pieces, values)?;
         let watch = self.lease.watch();
         let (_, end) = self.start(timeout);
         self.lease.section(true);
-        let prepared = prepare_read(self.conn, &statement, end, &self.task.timer, &watch);
+        let prepared = prepare_read(self.conn, (&statement, &names), end, &self.task.timer, &watch);
         if prepared.is_ok() {
             self.count(&statement);
         }
         let rows = prepared.and_then(|prepared| run_all(self.conn, prepared, self.task.cap, end, &self.task.timer));
         let cancelled = self.lease.section(false);
-        Self::finish(rows, cancelled)
+        self.finish(rows, cancelled)
     }
 
     /// `explain`, with the budget of `HookLimits::read_statement`; it counts no collection.
     fn explain(&mut self, pieces: &[Piece], values: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
-        let statement = assemble(pieces, values, &mut self.ctx)?;
+        let (statement, names) = self.assemble(pieces, values)?;
         let watch = self.lease.watch();
         let (_, end) = self.start(self.task.read_statement);
         self.lease.section(true);
-        let rows = explain(self.conn, &statement, end, &self.task.timer, &watch);
+        let rows = explain(self.conn, (&statement, &names), end, &self.task.timer, &watch);
         let cancelled = self.lease.section(false);
-        Self::finish(rows, cancelled)
+        self.finish(rows, cancelled)
     }
 
-    /// The prepare of a stream: its statement and what is left of its budget.
-    fn open(&mut self, pieces: &[Piece], values: &[SqlValue], timeout: Duration) -> Result<(ReadStatement<'c>, Duration), DbError> {
-        let statement = assemble(pieces, values, &mut self.ctx)?;
+    /// The assembly of a statement, and the names of the connection. A failure of a read that a stop round or
+    /// `shutdown` stopped meanwhile (it interrupts a grant read) is the stop, not the failure that the interrupt made.
+    fn assemble(&mut self, pieces: &[Piece], values: &[SqlValue]) -> Result<(Statement, Arc<TableNames>), DbError> {
+        assemble(pieces, values, &mut self.ctx).and_then(|statement| Ok((statement, self.ctx.names()?))).map_err(|error| {
+            if !self.lease.stopped() {
+                return error;
+            }
+            if self.lease.is_shutdown() { shut_down() } else { stopped_error() }
+        })
+    }
+
+    /// The prepare of a stream: its statement, its column names and what is left of its budget.
+    fn open(&mut self, pieces: &[Piece], values: &[SqlValue], timeout: Duration) -> Result<Opened<'c>, DbError> {
+        let (statement, names) = self.assemble(pieces, values)?;
         let watch = self.lease.watch();
         let (start, end) = self.start(timeout);
         self.lease.section(true);
-        let prepared = prepare_read(self.conn, &statement, end, &self.task.timer, &watch);
+        let prepared = prepare_read(self.conn, (&statement, &names), end, &self.task.timer, &watch);
         let cancelled = self.lease.section(false);
         let used = self.used(start);
-        let prepared = Self::finish(prepared, cancelled)?;
-        column_names(&prepared.statement).map_err(RawFailure::into_db_error)?;
+        let prepared = self.finish(prepared, cancelled)?;
+        let names = column_names(&prepared.statement).map_err(RawFailure::into_db_error)?;
         if used > timeout {
-            return Err(over_budget());
+            return Err(self.over_budget());
         }
         self.count(&statement);
-        Ok((prepared, timeout.saturating_sub(used)))
+        Ok(Opened { statement: prepared, names, left: timeout.saturating_sub(used) })
     }
 
     /// Serves the requests of the read while its stream is open. The stream closes at `close`, at its end, at an error of
     /// its statement and at a cancel; the statement is finalized when this returns. `all` and `explain` run beside it.
-    fn stream(&mut self, statement: ReadStatement<'c>, mut left: Duration, rx: &Receiver<ReadMsg>) -> StreamEnd {
-        let ReadStatement { mut statement, tables, watch } = statement;
-        let Ok(names) = column_names(&statement) else { return None };
+    fn stream(&mut self, opened: Opened<'c>, rx: &Receiver<ReadMsg>) -> StreamEnd {
+        let Opened { statement: ReadStatement { mut statement, allowed, watch }, names, mut left } = opened;
         let mut rows = statement.raw_query();
         let mut pending = None;
         loop {
@@ -1160,13 +1219,13 @@ impl<'c> Session<'c, '_> {
                 Request::Next { batch, reply } => {
                     let (start, end) = self.start(left);
                     self.lease.section(true);
-                    let step = Step { conn: self.conn, end, timer: &self.task.timer, tables: &tables, watch: &watch };
+                    let step = Step { conn: self.conn, end, timer: &self.task.timer, allowed: &allowed, watch: &watch, cap: self.task.cap };
                     let result = step.batch(&mut rows, &names, &mut pending, batch);
                     let cancelled = self.lease.section(false);
                     let used = self.used(start);
-                    match Self::finish(result, cancelled) {
+                    match self.finish(result, cancelled) {
                         Ok(_) if used > left => {
-                            let _ = reply.send(Err(over_budget()));
+                            let _ = reply.send(Err(self.over_budget()));
                             return None;
                         }
                         Ok(Some(found)) => {
@@ -1218,18 +1277,27 @@ impl<'c> Session<'c, '_> {
     }
 }
 
+/// An open stream: its prepared statement, its column names and what is left of its work budget.
+struct Opened<'c> {
+    statement: ReadStatement<'c>,
+    names: Vec<String>,
+    left: Duration,
+}
+
 /// The steps of one batch of a stream.
 struct Step<'a, 'c> {
     conn: &'c Connection,
     end: Deadline,
     timer: &'a Arc<dyn HookTimer>,
-    tables: &'a BTreeSet<String>,
+    allowed: &'a Allowed,
     watch: &'a Watch,
+    /// The cap of the read: the most bytes of one row.
+    cap: usize,
 }
 
 impl Step<'_, '_> {
     /// At most `batch` rows and at most [`MAX_STREAM_BATCH_BYTES`] (one row may pass it alone), under the read layer and
-    /// the progress handler. A row that would pass the bytes waits in `pending` for the next batch. `None` at the end.
+    /// the progress handler. A row over `cap` bytes is `too_many_rows`, counted before its values are copied. A row that would pass the bytes waits in `pending` for the next batch. `None` at the end.
     fn batch(
         &self,
         rows: &mut rusqlite::Rows<'_>,
@@ -1237,7 +1305,7 @@ impl Step<'_, '_> {
         pending: &mut Option<(SqlRow, usize)>,
         batch: usize,
     ) -> Result<Option<Vec<SqlRow>>, RawFailure> {
-        let _fence = read_fence(self.conn, self.end, self.timer, self.tables)?;
+        let _fence = read_fence(self.conn, self.end, self.timer, self.allowed)?;
         let mut out = Vec::new();
         let mut bytes = 0_usize;
         if let Some((row, size)) = pending.take() {
@@ -1250,11 +1318,18 @@ impl Step<'_, '_> {
                 Ok(None) => break,
                 Err(error) => return Err(step_failure(self.watch, error, self.end.limit)),
             };
-            let mut object = SqlRow::new();
+            // The bytes of the row first, before any value is copied: one row can hold many values of the cap each.
             let mut size = 0_usize;
             for (index, name) in names.iter().enumerate() {
                 let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
                 size = size.saturating_add(name.len() + 4 + value_size(value));
+                if size > self.cap {
+                    return Err(refused("too_many_rows", format!("a row of the stream is larger than {} bytes", self.cap), None));
+                }
+            }
+            let mut object = SqlRow::new();
+            for (index, name) in names.iter().enumerate() {
+                let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
                 object.insert(name.clone(), json_value(name, value)?);
             }
             if !out.is_empty() && bytes.saturating_add(size) > MAX_STREAM_BATCH_BYTES {
@@ -1348,8 +1423,9 @@ mod tests {
     #[test]
     fn vacuum_is_refused_by_its_keyword() {
         let conn = crate::connection::open_in_memory().unwrap();
-        let failure =
-            prepare_read(&conn, &statement("VACUUM INTO lower('unused')"), far(), &timer(), &Watch::default()).map(|_| ()).unwrap_err();
+        let failure = prepare_read(&conn, (&statement("VACUUM INTO lower('unused')"), &Arc::default()), far(), &timer(), &Watch::default())
+            .map(|_| ())
+            .unwrap_err();
         let RawFailure::Refused(DbError { code, message, .. }) = &failure else { panic!("{failure:?}") };
         assert_eq!(*code, "forbidden_sql");
         assert!(message.contains("cannot run VACUUM"), "{message}");

@@ -327,7 +327,7 @@ impl Default for HookLimits {
             db_transaction: Duration::from_secs(1),
             guard: Duration::from_millis(100),
             depth: 8,
-            read_statement: Duration::from_secs(30),
+            read_statement: crate::user_read::MAX_READ_TIMEOUT,
             read_hold_max: Duration::from_secs(600),
         }
     }

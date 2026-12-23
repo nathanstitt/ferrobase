@@ -23,10 +23,12 @@
 //!    text, never inside a string, a quoted name, a blob or a comment ([`ScanWhy::Unterminated`]). A parameter mark
 //!    outside a string (`?`, `:x`, `@x`, `$x`, `#x`) is refused ([`ScanWhy::ParameterMark`]): Rust binds every value. A
 //!    word (a run of `[A-Za-z0-9_$]` and bytes ≥ 0x80), a quoted name or a whole string content that equals, in ASCII
-//!    case, a name of [`TableNames`] is refused ([`ScanWhy::TableName`]). A word or a quoted name (not a string) that
-//!    starts with `sqlite_` or `_` is refused ([`ScanWhy::InternalName`]); so a `LIKE '_1%'` pattern passes. A CTE, an
-//!    alias or a column with such a name is refused too: that is the price of a check that needs no parser. Comment
-//!    content is skipped.
+//!    case, a name of [`TableNames`] (a table, a view, or a virtual table module other than `json_each` and
+//!    `json_tree`) is refused ([`ScanWhy::TableName`]). A word or a quoted name (not a string) that starts with
+//!    `sqlite_`, `pragma_` or `_`, and a string that starts with `pragma_`, is refused ([`ScanWhy::InternalName`]); so
+//!    a `LIKE '_1%'` pattern passes. A CTE, an alias or a column with such a name is refused too: that is the price of a
+//!    check that needs no parser. Comment content is skipped. This pass is the guard of a `READ` with no column (see
+//!    `user_read`): no text can name `dbstat`, a `pragma_` table, an fts or an rtree table.
 //!
 //! Each refusal names the word, the index of the piece and the byte position in the piece.
 use std::collections::BTreeSet;
@@ -54,20 +56,45 @@ pub const WRITE_WORDS: [&str; 18] = [
     "release",
 ];
 
-/// The names of the tables and views of the database (`sqlite_schema`), in lower-case ASCII.
+/// The names that a read cannot write in its text, in lower-case ASCII: the tables and views of the database
+/// (`sqlite_schema` and `sqlite_temp_schema`), and the virtual table modules of the connection (`PRAGMA module_list`)
+/// except `json_each` and `json_tree`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TableNames(BTreeSet<String>);
+pub struct TableNames {
+    schema: BTreeSet<String>,
+    modules: BTreeSet<String>,
+}
 
 impl TableNames {
-    /// The set of `names`, each in lower-case ASCII.
+    /// The tables and views `names`, each in lower-case ASCII, with no module.
     pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(names: I) -> Self {
-        Self(names.into_iter().map(|name| name.as_ref().to_ascii_lowercase()).collect())
+        Self { schema: names.into_iter().map(|name| name.as_ref().to_ascii_lowercase()).collect(), modules: BTreeSet::new() }
     }
 
-    /// True when `name` equals, in ASCII case, a name of the set.
+    /// These names with the virtual table modules `modules`, each in lower-case ASCII; `json_each` and `json_tree` are
+    /// left out: a read may name them.
+    #[must_use]
+    pub fn with_modules<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, modules: I) -> Self {
+        for module in modules {
+            let lower = module.as_ref().to_ascii_lowercase();
+            if lower != "json_each" && lower != "json_tree" {
+                self.modules.insert(lower);
+            }
+        }
+        self
+    }
+
+    /// True when `name` equals, in ASCII case, a table, a view or a module of the set.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.0.contains(&name.to_ascii_lowercase())
+        let lower = name.to_ascii_lowercase();
+        self.schema.contains(&lower) || self.modules.contains(&lower)
+    }
+
+    /// True when `name` equals, in ASCII case, a table or a view of the schema (not a module).
+    #[must_use]
+    pub fn in_schema(&self, name: &str) -> bool {
+        self.schema.contains(&name.to_ascii_lowercase())
     }
 }
 
@@ -80,7 +107,7 @@ pub enum ScanWhy {
     ParameterMark,
     /// A word, a quoted name or a string content equal to a table or view name.
     TableName,
-    /// A word or a quoted name that starts with `sqlite_` or `_`.
+    /// A word or a quoted name that starts with `sqlite_`, `pragma_` or `_`, or a string that starts with `pragma_`.
     InternalName,
     /// A NUL byte: SQLite stops reading the statement there, so the scan must not read past it.
     NulByte,
@@ -129,7 +156,7 @@ impl fmt::Display for ScanRefusal {
             }
             ScanWhy::ParameterMark => "is a parameter mark: put each value in a ${} of read.sql",
             ScanWhy::TableName => "is the name of a table or view: read a table only through read.table",
-            ScanWhy::InternalName => "starts with sqlite_ or _, the names of internal tables",
+            ScanWhy::InternalName => "starts with sqlite_, pragma_ or _, the names of internal tables",
             ScanWhy::NulByte => "is a NUL byte: SQLite stops reading the statement there",
             ScanWhy::Write => "is a write word: a read runs read statements only (write a column of that name with read.field)",
         };
@@ -171,6 +198,10 @@ pub(crate) fn scan_piece(piece: usize, text: &str, names: &TableNames) -> Result
             Token::Word(name) => name_check(name, names).map_or(Ok(()), |why| Err(refuse(name, why)))?,
             Token::Name(name) => name_check(&name, names).map_or(Ok(()), |why| Err(refuse(&name, why)))?,
             Token::Text(content) if names.contains(&content) => return Err(refuse(&content, ScanWhy::TableName)),
+            // SQLite reads a string in a FROM clause as a name: a whole string cannot name a `pragma_` table either.
+            Token::Text(content) if content.to_ascii_lowercase().starts_with("pragma_") => {
+                return Err(refuse(&content, ScanWhy::InternalName));
+            }
             Token::Text(_) | Token::Plain => {}
         }
     }
@@ -203,9 +234,9 @@ fn is_write_word(word: &str, after: &str) -> bool {
 /// Why `name` (a word or a quoted name) is refused, if it is.
 pub(crate) fn name_check(name: &str, names: &TableNames) -> Option<ScanWhy> {
     let lower = name.to_ascii_lowercase();
-    if names.0.contains(&lower) {
+    if names.contains(&lower) {
         Some(ScanWhy::TableName)
-    } else if lower.starts_with("sqlite_") || lower.starts_with('_') {
+    } else if lower.starts_with("sqlite_") || lower.starts_with("pragma_") || lower.starts_with('_') {
         Some(ScanWhy::InternalName)
     } else {
         None

@@ -28,9 +28,8 @@ const MIB: usize = 1024 * 1024;
 /// The hold of a read of the tests: the default `read_hold_max`.
 const HOLD: Duration = Duration::from_secs(600);
 
-/// A statement that never ends: only an interrupt or the progress handler stops it. It reads the column `x` of the CTE:
-/// the read layer refuses `count(*)` of a CTE (SQLite asks for a `READ` of `c` with no column and no database).
-const FOR_EVER: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT max(x) AS n FROM c";
+/// A statement that never ends: only an interrupt or the progress handler stops it.
+const FOR_EVER: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c";
 
 /// `notes` (no rule), `lines` (no rule), `mine` (its read rule reads `grants` with an `exists`), `grants`, `other`.
 const SCHEMA: &str = r#"{
@@ -376,6 +375,46 @@ fn the_work_budget_ignores_the_wait_between_batches() {
     assert_eq!(fx.run(read.next(3)).unwrap_err().code, "invalid_request", "the stream closed");
 }
 
+/// `all` that the progress handler stops at the end of its budget is `hook_timeout` with reason `read_statement`, logged
+/// with the read's database, as a batch of a stream over its budget.
+#[test]
+fn read_all_over_its_budget_is_hook_timeout() {
+    let fx = open();
+    let read = fx.begin();
+    // Each read of the clock moves it 10 s: the progress handler passes the budget of 30 s at its fourth call.
+    fx.timer.set_step(Duration::from_secs(10));
+    let error = fx.run(read.all(vec![text(FOR_EVER)], vec![], long())).unwrap_err();
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("read_statement")), "{error:?}");
+    let logged = fx.events("hook_timeout");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("read_statement"));
+    fx.timer.set_step(Duration::ZERO);
+    assert_eq!(fx.count(&read), 0, "the read goes on");
+}
+
+/// A cancel of `all` beside an open stream closes the stream too: SQLite's interrupt stays set while the stream's
+/// statement is open. The next `next` is `aborted`, and the read goes on.
+#[test]
+fn a_cancel_beside_an_open_stream_closes_it() {
+    let fx = open();
+    let read = Arc::new(fx.begin());
+    let (pieces, values) = each_of(&serde_json::json!((0..10).collect::<Vec<_>>()));
+    fx.run(read.open(pieces, values, long())).unwrap();
+    assert_eq!(fx.run(read.next(2)).unwrap().unwrap().len(), 2);
+    let ticked = fx.timer.ticks();
+    let running = read.clone();
+    let answer = ferrobase_spawn::spawn_on(fx.rt.handle(), async move { running.all(vec![text(FOR_EVER)], vec![], long()).await });
+    for _ in 0..8 {
+        ticked.recv_timeout(HANG_GUARD).expect("the statement runs");
+    }
+    drop(ticked);
+    read.canceller().cancel();
+    assert_eq!(fx.run(answer).unwrap().unwrap_err().code, "aborted");
+    assert_eq!(fx.run(read.next(2)).unwrap_err().code, "aborted", "the stream closed with the cancel");
+    assert_eq!(fx.run(read.next(2)).unwrap_err().code, "invalid_request", "no stream is open");
+    assert_eq!(fx.count(&read), 0, "the read goes on");
+}
+
 #[test]
 fn a_cancel_stops_the_running_statement_only() {
     let fx = open();
@@ -470,6 +509,31 @@ fn a_stream_batch_holds_at_most_batch_rows_and_1_mib() {
     assert_eq!(first[0]["v"].as_str().map(str::len), Some(2 * MIB));
     assert_eq!(fx.run(read.next(1000)).unwrap().unwrap().len(), 2);
     assert_eq!(fx.run(read.next(1000)).unwrap(), None);
+}
+
+/// The bytes of a stream row are counted before its values are copied: a row over the cap of the read is
+/// `too_many_rows`, also as the first row of a batch, and the stream closes.
+#[test]
+fn a_stream_row_over_the_cap_is_too_many_rows() {
+    let fx = open();
+    let read = fx.begin_with(ReadOptions { hold: HOLD, cap_bytes: 1024 });
+    let columns = |count: usize| {
+        let mut pieces = vec![text("SELECT")];
+        for at in 0..count {
+            let separator = if at + 1 < count { "," } else { "" };
+            pieces.extend([Piece::Value(at), text(&format!("AS c{at}{separator}"))]);
+        }
+        (pieces, vec![SqlValue::Text("x".repeat(400)); count])
+    };
+    let (pieces, values) = columns(2);
+    fx.run(read.open(pieces, values, long())).unwrap();
+    assert_eq!(fx.run(read.next(10)).unwrap().unwrap().len(), 1, "the twin: a row of 2 columns of 400 bytes fits in 1 KiB");
+    fx.run(read.close()).unwrap();
+    let (pieces, values) = columns(4);
+    fx.run(read.open(pieces, values, long())).unwrap();
+    let error = fx.run(read.next(10)).unwrap_err();
+    assert_eq!(error.code, "too_many_rows", "{}", error.message);
+    assert_eq!(fx.run(read.next(10)).unwrap_err().code, "invalid_request", "the stream is closed");
 }
 
 #[test]
