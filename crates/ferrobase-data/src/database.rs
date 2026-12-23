@@ -347,6 +347,10 @@ pub trait HookTimer: Send + Sync {
     /// The current time.
     fn now(&self) -> Instant;
 
+    /// The CPU time of the calling thread on the clock of this timer: only the difference of two reads on the same
+    /// thread has a meaning. `None` when the clock cannot be read; then the caller counts wall time (fail closed).
+    fn thread_cpu(&self) -> Option<Duration>;
+
     /// True for a clock of tests whose limits are held: a limit comes only when the test moves the clock, never by
     /// real time. Then the end of a deadline that a session and the wait of a transaction get is the end on this
     /// clock, and no wait of the writer or of a session ends by the real clock. The default is false. Only in a build
@@ -401,17 +405,26 @@ impl HookTimer for FrozenTimer {
         self.0
     }
 
+    /// A constant, so that no CPU limit ends.
+    fn thread_cpu(&self) -> Option<Duration> {
+        Some(Duration::ZERO)
+    }
+
     fn held(&self) -> bool {
         true
     }
 }
 
-/// The real monotonic clock.
+/// The real monotonic clock, and the CPU clock of the calling thread.
 pub struct SystemTimer;
 
 impl HookTimer for SystemTimer {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        None
     }
 }
 

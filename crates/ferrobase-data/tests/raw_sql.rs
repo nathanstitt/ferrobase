@@ -87,6 +87,11 @@ impl HookTimer for SteppingTimer {
     fn now(&self) -> Instant {
         self.base + Self::STEP * self.ticks.fetch_add(1, Ordering::SeqCst)
     }
+
+    /// Moves with the wall clock; a read is no step.
+    fn thread_cpu(&self) -> Option<Duration> {
+        Some(Self::STEP * self.ticks.load(Ordering::SeqCst))
+    }
 }
 
 fn schema() -> Schema {

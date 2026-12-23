@@ -18,35 +18,68 @@ use ferrobase_js::{
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
 pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
-/// A hook timer whose time is the time of its creation plus what the test added with `advance`.
+/// The name of each runtime thread (`ferrobase_log::thread` in `runtime.rs`): `TestTimer::advance` moves its CPU clock.
+pub const RUNTIME_THREAD: &str = "ferrobase-js";
+
+/// A hook timer whose time is the time of its creation plus what the test added with `advance` or `advance_wall`. The
+/// CPU clock of a thread is zero plus what the test added for the name of the thread with `advance` or
+/// `advance_cpu_of`.
 pub struct TestTimer {
     base: Instant,
-    offset: Mutex<Duration>,
+    clocks: Mutex<Clocks>,
     held: bool,
+}
+
+#[derive(Default)]
+struct Clocks {
+    wall: Duration,
+    /// Each move of a CPU clock: the prefix of the names of the threads that it moves, and the time.
+    cpu: Vec<(String, Duration)>,
 }
 
 impl TestTimer {
     /// A timer at the time of now.
     pub fn new() -> Arc<TestTimer> {
-        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: false })
+        Arc::new(TestTimer { base: Instant::now(), clocks: Mutex::default(), held: false })
     }
 
     /// A timer at the time of now that holds each limit (`HookTimer::held`): the hook limits, the call limits, the
     /// turn limits and the wait of the queue end only when the test moves the timer (then `Pool::wake_limits_for_tests`
     /// for the waits that sleep), never by real time.
     pub fn held() -> Arc<TestTimer> {
-        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: true })
+        Arc::new(TestTimer { base: Instant::now(), clocks: Mutex::default(), held: true })
     }
 
-    /// Moves the time forward by `by`.
+    /// Moves the wall clock and the CPU clock of the runtime threads (named `ferrobase-js`) forward by `by`: the time
+    /// of a hook that runs on the CPU. The CPU clock of a serving thread does not move, so a move counts once.
     pub fn advance(&self, by: Duration) {
-        *self.offset.lock().unwrap() += by;
+        let mut clocks = self.clocks.lock().unwrap();
+        clocks.wall += by;
+        clocks.cpu.push((RUNTIME_THREAD.to_owned(), by));
+    }
+
+    /// Moves only the wall clock forward by `by`: the time of a hook that waits off the CPU.
+    pub fn advance_wall(&self, by: Duration) {
+        self.clocks.lock().unwrap().wall += by;
+    }
+
+    /// Moves only the CPU clock of the threads whose name starts with `prefix` forward by `by`. Only for serving
+    /// threads: the engine assumes that the CPU clock of a runtime thread does not pass its wall clock.
+    pub fn advance_cpu_of(&self, prefix: &str, by: Duration) {
+        self.clocks.lock().unwrap().cpu.push((prefix.to_owned(), by));
     }
 }
 
 impl HookTimer for TestTimer {
     fn now(&self) -> Instant {
-        self.base + *self.offset.lock().unwrap()
+        self.base + self.clocks.lock().unwrap().wall
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or_default();
+        let clocks = self.clocks.lock().unwrap();
+        Some(clocks.cpu.iter().filter(|(prefix, _)| name.starts_with(prefix.as_str())).map(|(_, by)| *by).sum())
     }
 
     fn held(&self) -> bool {

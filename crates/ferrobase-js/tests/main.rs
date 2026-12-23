@@ -51,6 +51,7 @@ mod side_requests;
 mod stored_step;
 mod subtle;
 mod swap;
+mod test_timer;
 mod timers;
 mod tokens;
 mod web_bodies;

@@ -35,6 +35,11 @@ impl HookTimer for LimitTimer {
         self.base + *self.offset.lock().unwrap()
     }
 
+    /// Moves with the wall clock.
+    fn thread_cpu(&self) -> Option<std::time::Duration> {
+        Some(*self.offset.lock().unwrap())
+    }
+
     fn held(&self) -> bool {
         true
     }

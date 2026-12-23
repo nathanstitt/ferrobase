@@ -803,6 +803,11 @@ impl ferrobase_data::HookTimer for MovedTimer {
         self.base + *self.offset.lock().unwrap()
     }
 
+    /// Moves with the wall clock.
+    fn thread_cpu(&self) -> Option<Duration> {
+        Some(*self.offset.lock().unwrap())
+    }
+
     fn held(&self) -> bool {
         true
     }

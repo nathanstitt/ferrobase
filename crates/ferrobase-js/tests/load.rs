@@ -1082,6 +1082,11 @@ impl HookTimer for ScriptedTimer {
         let offset = if offsets.len() > 1 { offsets.pop_front().unwrap() } else { offsets[0] };
         self.base + offset
     }
+
+    /// Moves with the wall clock: the offset of the next read. A read of it is not a read of `now`.
+    fn thread_cpu(&self) -> Option<Duration> {
+        self.offsets.lock().unwrap().front().copied()
+    }
 }
 
 #[test]
