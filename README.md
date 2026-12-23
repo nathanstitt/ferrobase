@@ -1719,7 +1719,7 @@ A run on a database that a run of the same environment seeded before is safe:
 
 ### The snapshot
 
-A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place.
+A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place. `<app>/.ferrobase/cache` gets a `CACHEDIR.TAG`. No scan of a build (the class scan, the fingerprint) and no watcher of `dev` reads `.ferrobase`, and a snapshot that another start removes during a class scan is no error.
 
 A database is empty when one of these is true:
 

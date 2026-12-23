@@ -326,9 +326,7 @@ impl Cache {
             return Err(refuse(format!("it is {} after the build created it", path_from(app, &created))));
         }
         check_place(&created, outputs, app).map_err(refuse)?;
-        if !is_tagged(&created)
-            && let Err(error) = std::fs::write(created.join(TAG_NAME), TAG_TEXT)
-        {
+        if let Err(error) = write_tag(&created) {
             cache.record(format!("cannot write {}/{TAG_NAME}: {error}", cache.shown));
         }
         Ok(cache)
@@ -522,8 +520,14 @@ const TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// The text of the tag file.
 const TAG_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
-# This file is a cache directory tag created by Ferrobase (the React Compiler cache).\n\
+# This file is a cache directory tag created by Ferrobase.\n\
 # For information about cache directory tags, see: https://bford.info/cachedir/\n";
+
+/// Writes the tag file ([`TAG_NAME`]) in `dir` when `dir` holds none. Each cache directory that Ferrobase makes gets
+/// it ([`crate::walk::tag_cache_dir`]).
+pub(crate) fn write_tag(dir: &Path) -> std::io::Result<()> {
+    if is_tagged(dir) { Ok(()) } else { std::fs::write(dir.join(TAG_NAME), TAG_TEXT) }
+}
 
 /// Whether `dir` holds a tag file of the specification ([`TAG_NAME`]): a cache directory that no scan reads.
 pub(crate) fn is_tagged(dir: &Path) -> bool {

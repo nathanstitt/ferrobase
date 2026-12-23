@@ -143,9 +143,9 @@ const POLL_INTERVAL_MS: u64 = 100;
 /// The file that marks a cache directory (<https://bford.info/cachedir/>).
 const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 
-/// The names of the directories that are never watched, wherever they are. `.ferrobase` holds the seed snapshots
-/// (plan 4d): `dev --seed` writes them during its own start.
-const NEVER_WATCHED: [&str; 3] = ["node_modules", ".git", ".ferrobase"];
+/// The names of the directories that are never watched, wherever they are: the one list of the walks of an app.
+/// `.ferrobase` holds the seed snapshots (plan 4d): `dev --seed` writes them during its own start.
+const NEVER_WATCHED: [&str; 3] = ferrobase_build::walk::NEVER_WALKED;
 
 /// The names of the directories directly below each root that are not watched (ruling 5 of the plan dev-fixes, G40):
 /// the native projects (Xcode, Gradle and their build output) and the local state of the Expo CLI. Dev builds no

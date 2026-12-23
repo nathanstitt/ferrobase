@@ -38,6 +38,7 @@ mod syntax;
 mod tailwind;
 mod text;
 mod uniwind;
+pub mod walk;
 mod web;
 
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
