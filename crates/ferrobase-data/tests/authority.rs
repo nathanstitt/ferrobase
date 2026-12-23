@@ -424,6 +424,28 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
     ),
     (
+        "database::Database::offboard_write",
+        Bound::Unruled(
+            "the user delete of the auth crate (plan offboard): the auth scope for `first`, the ops and `also`, as `system_write`; \
+             the steps of each package run in their package scope through `OffboardTx`; no row rule, by design (D2)",
+        ),
+    ),
+    (
+        "database::Database::offboard_write_as",
+        Bound::Unruled("`offboard_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
+    ),
+    (
+        "database::Database::offboard_write_by",
+        Bound::Unruled("`offboard_write_as` with the signed-in user of R44 as the caller of its published origin; no row rule"),
+    ),
+    (
+        "offboard::read",
+        Bound::Unruled(
+            "`OffboardTx::read`: the raw read of an offboard step, under the layer of the step's package (its private tables and \
+             the collections that it can address); full authority inside the user delete, no row rule (D2)",
+        ),
+    ),
+    (
         "database::Database::system_write_as",
         Bound::Unruled("`system_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
     ),

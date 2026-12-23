@@ -40,6 +40,7 @@ use crate::{
     live::CommitCell,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    offboard::StartedPackages,
     operation::base_set,
     package_secrets::AuthPackageSecrets,
     push_service::PushService,
@@ -450,6 +451,9 @@ pub(crate) struct Backend {
     /// The channels of the Rust packages, as [`Backend::rust_functions`]: the channel service of the hub reads this table,
     /// and the start of the Rust packages fills it.
     pub rust_channels: RustChannels,
+    /// The Rust packages that started, as [`Backend::rust_functions`]: the offboard source of the auth service of this
+    /// backend reads this table, and the start of the Rust packages fills it.
+    pub started_packages: StartedPackages,
     /// The cell whose pool gets each commit: the swap of an operation of `serve` replaces its pool.
     pub commit: Arc<CommitCell>,
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
@@ -808,6 +812,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
     pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
+    // `auth.admin.remove` and `auth.removeSelf` of a route, an rpc and a listener call delete as the user of the call.
+    pool.attach_auth_delete(Arc::new(crate::auth_delete_service::AuthDeleteService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
@@ -1010,6 +1016,7 @@ pub(crate) fn finish_backend(
         (false, true) => base_set::Hint::Dev,
         (false, false) => base_set::Hint::Serve,
     };
+    let started_packages = StartedPackages::default();
     let started = after_open(inputs, &database, &db_dir, steps, pre_migration, hint).and_then(|(schema_version, ledger, seq)| {
         if dev_mark {
             mark_dev(&database).map_err(StartFailure::After)?;
@@ -1032,6 +1039,12 @@ pub(crate) fn finish_backend(
         let mail = MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock())
             .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
+        // Each backend runs user deletes (`serve`, `dev` and the seed runs): the CLI with no server opens no backend, so it
+        // has no source and refuses them (plan offboard, F7). The start of the Rust packages fills the table of the source
+        // later, and the stop of a package empties its part. The JS offboard hooks are those of this pool; `serve` sets the
+        // source again with the server code of the live generation.
+        let code = crate::seat_code::weak_pool_code(&pool);
+        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone(), code)));
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The
@@ -1095,6 +1108,7 @@ pub(crate) fn finish_backend(
                 js_listeners: None,
                 rust_functions,
                 rust_channels,
+                started_packages,
                 commit,
                 channels,
                 calls: Arc::new(ferrobase_sync::calls::NoCalls),
@@ -2267,7 +2281,7 @@ mod tests {
 
     /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
     fn crm(origin: crate::app::Origin) -> Package {
-        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind};
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind};
         let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
         let manifest = ferrobase_packages::manifest::CompiledManifest {
             format_version: MANIFEST_FORMAT,
@@ -2285,6 +2299,7 @@ mod tests {
             config: std::collections::BTreeMap::new(),
             secrets: std::collections::BTreeMap::new(),
             capabilities,
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
         };

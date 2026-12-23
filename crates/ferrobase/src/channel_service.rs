@@ -24,7 +24,7 @@ use ferrobase_sync::protocol::ErrorBody;
 use ferrobase_sync::server::Hub;
 
 use crate::calls_service::{AbandonOnDrop, Aborting, PoolSource};
-use crate::routes_http::{RouteSettings, binding_recheck_of};
+use crate::routes_http::{RouteSettings, binding_recheck_of, session_of};
 
 /// `ChannelService` over the pool of the live generation: the channels of its table, and its function rules run as route
 /// calls, with the limits of a route call and the recheck of the caller before each write of the rule's `db`. The channels
@@ -173,7 +173,8 @@ async fn decide_rust(
         return Err(ErrorBody::new("unknown_channel", "this channel has no function rule for this use".to_string()));
     };
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+    let session = session_of(&binding);
+    let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let record = CallRecord::new();
     let call = RustCall::new(identity, None, request_id.clone(), request_id, serde_json::Value::Null, entry.cx, (record.clone(), code));
     // A rule whose connection went away drops this future: a write that the writer has not begun then does not run, and a
@@ -278,7 +279,8 @@ impl ChannelService for LiveChannels {
             // The `db` of the rule acts for the connection: its scopes, its mark, and the recheck of its binding before each
             // write, as a function call of the socket.
             let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-            let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
+            let session = session_of(&binding);
+            let identity = RouteIdentity { user, scopes, mark, session, recheck: Some(binding_recheck_of(authenticator, binding)) };
             match pool.channel_rule(&channel, use_of(rule), key, identity, request_id, limits).await {
                 Ok(pass) => Ok(pass),
                 // Each rule that did not run (no place in the wait, a retired pool, a swap that took the rule away) refuses:

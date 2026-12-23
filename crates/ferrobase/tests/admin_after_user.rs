@@ -149,7 +149,8 @@ fn an_after_hook_of_an_admin_route_write_gets_the_signed_in_user() {
     let (status, body) = server.call("PATCH", &format!("/api/auth/admin/users/{m1}"), &owner_token, Some(&json!({"name": "Renamed"})));
     assert_eq!(status, 200, "R43: {body}");
     let (status, body) = server.call("DELETE", &format!("/api/auth/admin/users/{m2}"), &owner_token, None);
-    assert_eq!(status, 204, "R44: {body}");
+    // R44 answers the counts of the offboard (plan offboard, D4).
+    assert_eq!(status, 200, "R44: {body}");
     let (status, body) = server.call("PATCH", &format!("/api/auth/admin/users/{m3}"), &root_token, Some(&json!({"name": "By token"})));
     assert_eq!(status, 200, "R43 by an API token: {body}");
     server.cli(&["set-role", "--user", &m4, "--role", "guest"]);
