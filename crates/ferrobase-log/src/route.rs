@@ -2,7 +2,7 @@
 //! process (one `Registry`, so a span never crosses a span store) and one delivery for each org.
 //!
 //! Each instance holds a root span `org` (target [`ORG_TARGET`], field `org = <name>`), and its work runs in it: its open,
-//! its requests, its close, and the tasks and threads that the helpers of [`crate::spawn`] start. For each event, the
+//! its requests, its close, and the tasks and threads that the helpers of [`crate::spawn`](mod@crate::spawn) start. For each event, the
 //! routing layer takes the nearest `org` span of the scope of the event, and gives the event to the delivery of that org
 //! only (its log database and its Sentry client). An event with no `org` span, or with the span of an org that is no
 //! longer registered, goes to the delivery of the process. The panic hook (ruling 17) writes in the current span scope

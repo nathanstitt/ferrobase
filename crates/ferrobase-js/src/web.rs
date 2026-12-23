@@ -3,7 +3,7 @@
 //! `btoa`; later tasks add streams, `Blob`, `Headers`, `Request`, `Response`, `crypto.subtle` and `fetch`).
 //!
 //! The files are part of the module `ferrobase:server`: they use its captured intrinsics and helpers, so the engine
-//! declares `server_module.js` and then [`SCRIPT`] as one module text ([`server_module`]).
+//! declares `server_module.js` and then [`SCRIPT`] as one module text ([`runtime_module`]).
 
 /// The files of the web script, in the order that they run: `prelude.js` captures the intrinsics, and each later file
 /// may use the ones before it: `streams.js` (the body streams) before `blob.js`, `body.js` (`Headers`, the body mixin)

@@ -241,7 +241,7 @@ impl Drop for TrimGuard {
 
 /// The file routes: the upload `POST /api/files`, `POST /api/files/sign`, `GET /api/files/limits`, the download and the
 /// thumbnail. The two file paths of the v1 data API (plan remote-cli-1, ruling 26) are routes of `data_http`, which runs
-/// the same answers ([`v1_upload_answer`], [`v1_download_answer`]) with the scope of ruling 30.
+/// the same answers (`v1_upload_answer`, `v1_download_answer`) with the scope of ruling 30.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
         .route("/api/files", post(upload))

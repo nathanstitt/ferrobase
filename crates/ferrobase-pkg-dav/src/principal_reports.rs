@@ -11,7 +11,7 @@
 //! `number-of-matches-within-limits`.
 //!
 //! `principal-property-search`: the `users` rows are read through `as_user` (S1, S9) with `find_within` in pages of
-//! [`crate::object::PAGE_ROWS`] rows, in id order, at most `maxTreeItems` rows. A read row holds only the fields that the field read
+//! `crate::object::PAGE_ROWS` rows, in id order, at most `maxTreeItems` rows. A read row holds only the fields that the field read
 //! rules let the asker read, so a match never sees a hidden value. The match has the `match-type` of the request
 //! (`contains` when none) with `i;unicode-casemap` (`caldav::filter::text_matches`; ruling T9b-B). The searchable
 //! properties are `displayname`, `CS:first-name` and `CS:last-name` (`users.name`), and `C:calendar-user-address-set`

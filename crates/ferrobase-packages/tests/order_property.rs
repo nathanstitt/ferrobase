@@ -41,6 +41,7 @@ fn manifest(index: usize, peers: &BTreeSet<usize>) -> CompiledManifest {
         csp: ManifestCsp::default(),
         client: ClientParts::default(),
         native_modules: Vec::new(),
+        route_memory_mb: None,
     }
 }
 

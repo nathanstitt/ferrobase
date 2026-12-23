@@ -2,7 +2,7 @@
 //! (the own profile), R9 and R10 (the own sessions), R11 (the own events); and the mail flows of spec 15 (plan Task
 //! 22): R12 (the password change), R13 and R14 (the reset), R45 (a manager's reset link), R15 and R16 (the
 //! verification), R17 and R18 (the email change). A mail goes after the commit, in a task of its own
-//! ([`Auth::send_mail`]).
+//! (`Auth::send_mail`).
 use ferrobase_data::{CollectionName, Op, Row, UserId, Value as DataValue, WriteError};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};

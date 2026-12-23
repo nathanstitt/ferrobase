@@ -194,6 +194,18 @@ jobs:
             - run: cargo clippy --workspace --lib --bins -- -D warnings
               env:
                   CARGO_BUILD_WARNINGS: deny
+            # Rustdoc warnings fail, with no features and with each `test-support` of the workspace. A new crate with
+            # that feature goes in the list.
+            - name: Rustdoc
+              env:
+                  RUSTDOCFLAGS: -D warnings
+              run: |
+                  cargo doc --workspace --no-deps --document-private-items
+                  features=$(printf '%s/test-support,' ferrobase ferrobase-auth ferrobase-backup ferrobase-build \
+                      ferrobase-config ferrobase-convert ferrobase-data ferrobase-js ferrobase-listen ferrobase-log \
+                      ferrobase-mail ferrobase-packages ferrobase-pkg-dav ferrobase-pkg-mailproto ferrobase-push \
+                      ferrobase-react-compiler ferrobase-router ferrobase-s3 ferrobase-sync ferrobase-tls)
+                  cargo doc --workspace --no-deps --document-private-items --features "${features%,}"
             # A release build of the router has no `test-support`: its test seams (the gates of a copy, a restore and an
             # open) must never exist in it. Only the normal edges: the self dev-dependency turns the feature on for the
             # tests. The step fails when a crate of that tree (ferrobase-router, or ferrobase or another one) has it.

@@ -197,7 +197,9 @@ impl EngineCounts {
 
 /// Counts a runtime that `control`'s thread kept aside in the counts of its start, logs it, and wakes
 /// [`EngineCounts::full`] past the bound.
-pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
+/// `places` is the count of the places of a shared thread that the runtime holds (1 for a write runtime).
+pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64, places: usize) {
+    control.kept_places.fetch_add(places, Ordering::SeqCst);
     let of_thread = control.kept.fetch_add(1, Ordering::SeqCst) + 1;
     control.counts.note_kept(kind, obj_count, of_thread);
 }
@@ -324,6 +326,13 @@ pub(crate) struct Control {
     pub(crate) recreations: AtomicU64,
     /// The runtimes that the thread kept aside.
     pub(crate) kept: AtomicUsize,
+    /// The places of a shared thread that its kept runtimes hold: each one holds the places of its memory
+    /// (`call::places_of`), as a call of that memory does.
+    pub(crate) kept_places: AtomicUsize,
+    /// The most memory that the runtimes of a shared thread held at one time, by their memory limits (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) memory_peak: AtomicUsize,
     /// The counts of the start of the server: a kept runtime and an abandoned thread count there too.
     counts: Arc<EngineCounts>,
     /// The loads of the bundle on the thread.
@@ -409,6 +418,9 @@ struct ControlState {
     over: HashSet<u64>,
     /// The in-flight permits of each call that has them (`CallStart::permits`).
     call_permits: HashMap<u64, Arc<tokio::sync::Semaphore>>,
+    /// The limit of the bytes in Rust of each call with a memory limit of its own (`CallStart::memory_bytes`), in place
+    /// of `answer_limit`.
+    answer_limits: HashMap<u64, usize>,
     /// The permit that each request of a kind that takes one (`SideKind::takes_permit`) took when the JS made it; `None`
     /// when the call had none left. The caller takes it when it serves the request (`take_permit`); each end of the call
     /// drops what is left (`drop_permits`).
@@ -425,6 +437,8 @@ impl ControlState {
     /// Drops the permits of the call `call`: its semaphore and the permits of the requests that the caller did not take.
     fn drop_permits(&mut self, call: u64) {
         self.call_permits.remove(&call);
+        // Each end of a call comes here: its own limit of bytes goes with it.
+        self.answer_limits.remove(&call);
         self.taken.retain(|(of, _), _| *of != call);
     }
 }
@@ -435,6 +449,9 @@ impl Control {
             stop: AtomicBool::new(false),
             recreations: AtomicU64::new(0),
             kept: AtomicUsize::new(0),
+            kept_places: AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            memory_peak: AtomicUsize::new(0),
             counts,
             loads: AtomicU64::new(0),
             answer_limit,
@@ -463,9 +480,10 @@ impl Control {
         if state.over.contains(&call) {
             return false;
         }
+        let limit = state.answer_limits.get(&call).copied().unwrap_or(self.answer_limit);
         let queued = state.queued.entry(call).or_default();
         *queued = queued.saturating_add(bytes);
-        if *queued > self.answer_limit {
+        if *queued > limit {
             state.queued.remove(&call);
             state.requests.retain(|(of, _), _| *of != call);
             state.over.insert(call);
@@ -587,6 +605,7 @@ impl Control {
         let mut state = self.state();
         let senders = std::mem::take(&mut state.senders);
         state.call_permits.clear();
+        state.answer_limits.clear();
         let taken = std::mem::take(&mut state.taken);
         drop(state);
         drop(senders);
@@ -918,15 +937,21 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit, memory_bytes } =
+            call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
         if let Some(permits) = permits {
             state.call_permits.insert(id, permits);
         }
+        // A call with a memory limit of its own: the bytes that Rust holds for it have that limit too.
+        if let Some(memory) = memory_bytes {
+            state.answer_limits.insert(id, memory);
+        }
         drop(state);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit }));
+        let begun = Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit, memory_bytes };
+        let sent = self.message(Message::Begin(begun));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -1071,6 +1096,17 @@ impl RuntimeThread {
     /// The thread ended (`reply` is dropped).
     pub(crate) fn prepare(&self, reply: PrepareReply) -> Result<(), ThreadGone> {
         self.message(Message::Prepare { reply })
+    }
+
+    /// The places of this shared thread that its kept runtimes hold.
+    pub(crate) fn kept_places(&self) -> usize {
+        self.control.kept_places.load(Ordering::SeqCst)
+    }
+
+    /// The most memory that the runtimes of this shared thread held at one time (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn memory_peak(&self) -> usize {
+        self.control.memory_peak.load(Ordering::SeqCst)
     }
 
     fn message(&self, message: Message) -> Result<(), ThreadGone> {
