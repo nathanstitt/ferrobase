@@ -622,10 +622,15 @@ impl Unit {
     /// out-of-memory error stays in the context. This marks the memory limit as reached when that error is there. Any
     /// error that is there is taken, so that no later turn reads it.
     async fn take_dropped_job(&self) {
-        let dropped_job =
-            self.context.with(|ctx| ctx.has_exception() && matches!(Thrown::read(ctx.catch(), false), Thrown::OutOfMemory)).await;
-        if dropped_job {
-            self.state.out_of_memory.set(true);
+        let left = self.context.with(|ctx| ctx.has_exception().then(|| Thrown::read(ctx.catch(), false))).await;
+        match left {
+            Some(Thrown::OutOfMemory) => self.state.out_of_memory.set(true),
+            // Only out of memory is known to stay in the context. The text of the value can hold data of the call, so
+            // the log has its size, not its text.
+            Some(Thrown::Message(text)) => {
+                tracing::warn!(kind = "message", bytes = text.len(), "an exception other than out of memory stayed in the context");
+            }
+            None => {}
         }
     }
 
