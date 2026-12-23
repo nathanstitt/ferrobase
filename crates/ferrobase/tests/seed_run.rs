@@ -284,7 +284,8 @@ fn demo_cleared_events(db: &Path) -> Vec<(String, String, String)> {
 }
 
 /// Fix round 1, item 1 (ruling): a seed rerun with no `demo` clears the marker of its own package, with one
-/// `user.demo_cleared` of the actor `system`; the marker of another package stays.
+/// `user.demo_cleared` of the actor `system`; the marker of another package stays. Fix round 2, item 1: the clear comes
+/// before the reset of the values, so the same rerun can give the user the first role.
 #[test]
 fn a_seed_rerun_without_demo_clears_its_own_marker() {
     let (app, dir) = seeded_with_guests();
@@ -300,13 +301,15 @@ fn a_seed_rerun_without_demo_clears_its_own_marker() {
     assert_eq!(other["ok"], true, "{other}");
 
     let second = demo_creating_seed(&[
-        "{ email: 'gus@example.test', role: 'guest', password: 'seed-password' }",
+        "{ email: 'gus@example.test', role: 'owner', password: 'seed-password' }",
         "{ email: 'ivy@example.test', role: 'guest', password: 'seed-password' }",
     ]);
     std::fs::write(app.path().join(DEMO_SEED), second).unwrap();
     report_of(&in_place(app.path(), dir.path(), "test"));
     assert_eq!(report_lines(&db), ["c:ok", "c:ok"]);
-    assert!(row(&db, "users", &gus).unwrap()["demo_package"].is_null(), "the own marker goes");
+    let gus_row = row(&db, "users", &gus).unwrap();
+    assert!(gus_row["demo_package"].is_null(), "the own marker goes");
+    assert_eq!(gus_row["role"], "owner", "the same rerun gives the first role");
     assert_eq!(row(&db, "users", &ivy).unwrap()["demo_package"], "other", "the marker of another package stays");
     assert_eq!(demo_cleared_events(&db), [(gus.clone(), "system".to_string(), "demo".to_string())]);
     report_of(&in_place(app.path(), dir.path(), "test"));

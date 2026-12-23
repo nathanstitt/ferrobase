@@ -100,10 +100,10 @@ pub(crate) fn demo_role_check_in(
     if marker.flatten().is_some() { Err(demo_user_role()) } else { Ok(()) }
 }
 
-/// The check, inside its write, of a password that another person sets or lets set for `target` (a manager reset link,
-/// the CLI `set-password`): a user with the demo marker is `demo_user_password` (409). Clear the marker first. The seed
-/// of the package sets the password of its own demo user through [`crate::ops::seed_user_reset`], which has no such
-/// check.
+/// The check, inside its write, of a password set for `target` other than by its seed (a manager reset link, the use of
+/// any reset token, the CLI `set-password`): a user with the demo marker is `demo_user_password` (409). Clear the marker
+/// first. The seed of the package sets the password of its own demo user through [`crate::ops::seed_user_reset`], which
+/// has no such check.
 ///
 /// # Errors
 ///
@@ -112,7 +112,11 @@ pub(crate) fn demo_password_check_in(tx: &Transaction<'_>, target: &str) -> Auth
     let marker: Option<Option<String>> =
         tx.query_row("SELECT demo_package FROM users WHERE id = ?1", [target], |row| row.get(0)).optional().map_err(storage)?;
     if marker.flatten().is_some() {
-        Err(AuthError::new("demo_user_password", 409, "a demo user gets no password from another person; clear the demo marker first"))
+        Err(AuthError::new(
+            "demo_user_password",
+            409,
+            "the password of a demo user changes only through its seed; clear the demo marker first",
+        ))
     } else {
         Ok(())
     }

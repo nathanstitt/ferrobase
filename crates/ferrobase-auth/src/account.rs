@@ -667,7 +667,7 @@ impl Auth {
     /// # Errors
     ///
     /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `address_taken` (409),
-    /// `demo_user_password` (409: a link of R45 for a user that now has the demo marker; the token stays), `busy`,
+    /// `demo_user_password` (409: the user has the demo marker, whatever made the token; the token stays), `busy`,
     /// `storage`.
     pub async fn password_reset_confirm(&self, token: &str, password: &str) -> AuthResult<()> {
         self.password_reset_confirm_from(token, password, &Source::default()).await
@@ -700,10 +700,9 @@ impl Auth {
                         if used.user != user || (by_request && email.as_deref() != Some(used.sent_to.as_str())) {
                             return Err(kept.refuse(invalid_token()));
                         }
-                        // A link of R45 that a manager made before the demo marker was set gives no password either.
-                        if !by_request {
-                            crate::package_sessions::demo_password_check_in(tx, &user).map_err(|error| kept.refuse(error))?;
-                        }
+                        // The password of a demo user changes only through its seed (ruling of fix round 2): each token is
+                        // refused, a link of R45 made before the marker was set and the user's own R13 request too.
+                        crate::package_sessions::demo_password_check_in(tx, &user).map_err(|error| kept.refuse(error))?;
                         set_password_in(tx, &kept, &user, &phc, now)?;
                         mail_tokens::revoke_all(tx, &user)?;
                         // As in R5: a phone that a thief registered must not outlive the take-back of the account.

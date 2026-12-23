@@ -870,6 +870,16 @@ async fn create_user_of(
             if found.id != id {
                 return Err(SeedServiceError::new("conflict", "a seeded user with this email has another id"));
             }
+            // A seed with no `demo` clears the marker of its own package (R10) before the reset of the values, so the
+            // same run can give the user a manager role, the first role or the superuser flag. The marker of another
+            // package stays.
+            if !args.demo {
+                let (target, marker) = (found.id.clone(), package.clone());
+                auth_blocking(auth, move |auth| {
+                    auth.clear_own_demo_package(&Actor::System, &target, &marker).map_err(|error| refusal(&error))
+                })
+                .await?;
+            }
             let values = SeedUserValues {
                 email: args.email.clone(),
                 name: args.name.clone(),
@@ -883,14 +893,10 @@ async fn create_user_of(
             reset.user
         }
     };
-    // The demo marker of the seed's own package (R10): a user that has it already writes nothing more. A seed with no
-    // `demo` clears the marker of its own package and keeps the marker of another package.
-    let (target, marker) = (view.id.clone(), package.clone());
+    // The demo marker of the seed's own package (R10): a user that has it already writes nothing more.
     if args.demo {
+        let (target, marker) = (view.id.clone(), package.clone());
         auth_blocking(auth, move |auth| auth.set_demo_package(&Actor::System, &target, Some(&marker)).map_err(|error| refusal(&error)))
-            .await?;
-    } else {
-        auth_blocking(auth, move |auth| auth.clear_own_demo_package(&Actor::System, &target, &marker).map_err(|error| refusal(&error)))
             .await?;
     }
     // Again: the mark of a user that existed gets the number of this run.

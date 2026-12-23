@@ -488,7 +488,7 @@ Referrer-Policy: no-referrer
 | `not_found` | 404 | No such row for this caller; a route that is off (OTP, setup after the first superuser) |
 | `conflict` | 409 | The email, username or id is in use (admin routes only); `identity_in_use`, `already_enrolled`, `last_superuser` and `last_sign_in_method` are their own codes with 409 |
 | `demo_user_role` | 409 | The change would make a user with the demo marker a superuser, a manager or a user of the first role. Clear the marker first |
-| `demo_user_password` | 409 | A manager reset link, its use, or the CLI `set-password` for a user with the demo marker. Clear the marker first |
+| `demo_user_password` | 409 | A manager reset link, the use of any reset token, or the CLI `set-password` for a user with the demo marker: its password changes only through its seed. Clear the marker first |
 | `seat_refused` | 402 | The seat rule of the app refused a write that gives a seat (section 6b). The message is the app's |
 | `too_large` | 413 | The body is larger than 64 KiB |
 | `unsupported_media_type` | 415 | Section 11.1 |
@@ -534,7 +534,7 @@ Each path is below `/api/auth`. The columns:
 |---|---|---|---|---|---|---|
 | R12 | POST `/password/change` | step | `{password}` | 204. Each other session of the user ends | `weak_password`, `busy` | G |
 | R13 | POST `/password/reset/request` | none | `{email}` | 202 `{}`, always | | M |
-| R14 | POST `/password/reset/confirm` | none | `{token, password}` | 204 | `invalid_token`, `user_disabled`, `weak_password`, `busy` | T |
+| R14 | POST `/password/reset/confirm` | none | `{token, password}` | 204 | `invalid_token`, `user_disabled`, `weak_password`, `demo_user_password` (the user has the demo marker, whatever made the token; the token stays), `busy` | T |
 | R15 | POST `/email/verify/request` | bearer | | 202 `{}` | | M |
 | R16 | POST `/email/verify/confirm` | none | `{token}` | 204 | `invalid_token` | T |
 | R17 | POST `/email/change/request` | step | `{email}` | 202 `{}`, also when the address is in use | `invalid_email` | M |
@@ -590,9 +590,9 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role`, `seat_refused`, `seat_check_failed` (section 6b, kind `invite`) | M |
 | R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends. It writes no `users` op and gives no seat, so the seat rule does not run (section 6b) | `forbidden`, `not_found`, `conflict` (the user is active) | M |
 | R42 | DELETE `/admin/users/:id/invite` | manager | | 204. The user row stays | `forbidden`, `not_found` | G |
-| R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser`, `seat_refused`, `seat_check_failed` (an enable, a role change or a superuser grant, section 6b) | G |
+| R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` and `demoPackage` | `{name?, role?, disabled?, superuser?}`, or `{demoPackage}` alone (a package name or null) | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser`, `demo_user_role` (a manager role, the first role or `superuser` for a user with the demo marker), `invalid_target` (`demoPackage` on a superuser, a manager or the first role), `seat_refused`, `seat_check_failed` (an enable, a role change or a superuser grant, section 6b) | G |
 | R44 | DELETE `/admin/users/:id` | manager, step | | 204 | `forbidden`, `not_found`, `last_superuser` | G |
-| R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found`, `conflict` (the user is invited) | M |
+| R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found`, `conflict` (the user is invited), `demo_user_password` (the user has the demo marker) | M |
 | R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends. A superuser target needs a superuser actor | `forbidden`, `not_found` | G |
 | R47 | POST `/admin/users/:id/sign-out` | manager | | 204. Each session of the target ends | `forbidden`, `not_found` | G |
 | R48 | GET `/admin/events?user=&event=&since=&until=&before=&limit=` | manager; a superuser reads each row | | `{events: [...], next}`. A manager gets the manager view (section 23) | `forbidden`, `invalid_request` | G |

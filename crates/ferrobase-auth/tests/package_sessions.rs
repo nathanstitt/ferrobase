@@ -443,6 +443,33 @@ async fn a_marked_user_gets_no_password_from_another_person() {
     assert_eq!(control_code(&auth.control(&set).await), "", "the positive control of the CLI");
 }
 
+/// Fix round 2, item 2 (ruling): R14 refuses a marked user for every source of the token, also the `system` token of the
+/// user's own R13 request: the password of a demo user changes only through its seed. The token stays; with the marker
+/// cleared it works.
+#[tokio::test]
+async fn r14_refuses_a_marked_user_also_for_a_self_request() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let member = marked_member(&auth).await;
+    let requested = auth.http().post("/api/auth/password/reset/request", &json!({"email": member.email})).await;
+    assert_eq!(requested.status, 202, "R13: {requested:?}");
+    let mails = auth.mails().await;
+    let mail = mails
+        .iter()
+        .rev()
+        .find(|mail| mail.to == member.email && mail.kind == ferrobase_auth::mail::MailKind::Reset)
+        .expect("a reset mail");
+    let start = mail.text.find("fb_reset_").expect("a token in the mail");
+    let token: String = mail.text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let before = password_and_tokens(&auth, &member.id);
+    let confirm = json!({"token": token, "password": "a long new password of ann"});
+    let used = auth.http().post("/api/auth/password/reset/confirm", &confirm).await;
+    assert_eq!((used.status, code(&used).as_str()), (409, "demo_user_password"), "{used:?}");
+    assert_eq!(password_and_tokens(&auth, &member.id), before, "the refusal writes nothing");
+    set_demo(&auth, &Actor::Cli { uid: 0 }, &member.id, None).await.expect("the clear");
+    let used = auth.http().post("/api/auth/password/reset/confirm", &confirm).await;
+    assert_eq!(used.status, 204, "the token stayed: {used:?}");
+}
+
 /// The values of a demo user that a seed of `demo` makes with no password.
 fn passwordless(id: &str, email: &str) -> ferrobase_auth::ops::SeedDemoUser {
     ferrobase_auth::ops::SeedDemoUser {
