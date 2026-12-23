@@ -17,6 +17,9 @@
 #   env CARGO_HOME=... JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> [FERROBASE_E2E_AVD=<AVD, no Play Store>] \
 #       e2e-native/trust-check.sh android      (default AVD: ferrobase_e2e_google_apis)
 # The CA is made by `dev --tls` in a temporary FERROBASE_DEV_CA_DIR, so the CA of the user is not touched.
+# The dev server takes free ports from the OS (`--port 0 --tls-port 0`); the runner reads both from the `ready` line, and
+# the app reads the TLS port from the dev server (`GET /__ferrobase/dev/tls-port`), so a program on 8081 or 8443 does
+# not stop the run.
 # Checks: the host with the CA (curl --cacert: 200) and with no trust store entry (curl: a certificate error); the
 # device before the install (`[fixture] dev-tls-failed`) and after it (`[fixture] dev-tls 200`).
 # Results: e2e-native/out/trust-check-<platform>/. The last line is `<platform>: <n> checks ok, <m> failed`.
@@ -44,8 +47,6 @@ RUN="$HERE/out/trust-check-$PLATFORM"
 FB="$REPO/target/release/ferrobase"
 APP_ID=org.ferrobase.e2e.fixture
 USER_ID=0616C696365000000000000000
-PORT=8081
-TLS_PORT=8443
 ASSERT=(python3 -I "$HERE/lib/assert-log.py")
 STACK='( Error Stack:)?'
 # The device files of the Android user CA store.
@@ -65,6 +66,8 @@ source "$HERE/lib/wait.sh"
 source "$HERE/lib/fixture.sh"
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
+# shellcheck source=lib/dev-port.sh
+source "$HERE/lib/dev-port.sh"
 
 fixture_reset "$FIXTURE" || fail_setup "the fixture is not clean (the lines above name the file); no edit of yours was changed"
 
@@ -80,15 +83,10 @@ source "$HERE/lib/maestro.sh"
 [ "$PLATFORM" != ios ] || [ -x /usr/bin/sandbox-exec ] || fail_setup "no /usr/bin/sandbox-exec (Maestro runs in a sandbox on iOS)"
 [ -n "${JAVA_HOME:-}" ] || fail_setup "set JAVA_HOME to a JDK 17 (Maestro)"
 export JAVA_HOME
-for tool in jq curl openssl lsof; do
+for tool in jq curl openssl; do
     command -v "$tool" > /dev/null || fail_setup "$tool not found"
 done
 platform_tools
-for port in "$PORT" "$TLS_PORT"; do
-    if lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null 2>&1; then
-        fail_setup "port $port is in use: stop the program that listens on it"
-    fi
-done
 if [ "$PLATFORM" = android ] && [ -z "${FERROBASE_E2E_ANDROID_SERIAL:-}" ]; then
     # An emulator of a Play Store image refuses adb root, so the user CA cannot be written: stop before the boot.
     AVD_CONFIG="$HOME/.android/avd/$ANDROID_AVD.avd/config.ini"
@@ -178,6 +176,8 @@ cleanup() {
     [ -z "${DEVICE:-}" ] || app_stop
     [ -z "${DEVICE:-}" ] || untrust
     stream_server_stop
+    # The reverses of this run, on its own device only (adb_device: -s $DEVICE).
+    unreverse
     stream_close
     log_reader_stop
     [ -z "${DEVICE:-}" ] || device_stop
@@ -190,13 +190,21 @@ NONCE=$(uuidgen | tr '[:upper:]' '[:lower:]')
 stream_open "$RUN/stream"
 # Alice (part 1c: the server makes no user); the lab of the fixture signs in as her.
 mkdir -p "$RUN/data"
-printf '%s\n' 'alice example password 1' | "$FB" auth create-user --data "$RUN/data" --app "$FIXTURE" --public-url "http://127.0.0.1:$PORT" \
+# The direct path of create-user needs a public URL to load the settings, and stores no URL. The port of the dev server
+# is not known before the server starts.
+printf '%s\n' 'alice example password 1' | "$FB" auth create-user --data "$RUN/data" --app "$FIXTURE" --public-url http://127.0.0.1 \
     --id "$USER_ID" --email alice@example.test --role member --name Alice --password-stdin > /dev/null 2> "$RUN/create-user.err" \
     || fail_setup "ferrobase auth create-user failed: $(cat "$RUN/create-user.err")"
-stream_server "$RUN/server.jsonl" env FERROBASE_DEV_CA_DIR="$CA_DIR" FERROBASE_PUBLIC_E2E_TLS_PORT="$TLS_PORT" \
-    FERROBASE_PUBLIC_E2E_NONCE="$NONCE" "$FB" dev --app "$FIXTURE" --data "$RUN/data" --port "$PORT" \
-    --native "$PLATFORM" --tls --tls-port "$TLS_PORT"
+# Both ports are free ports of the OS (lib/dev-port.sh): a program on 8081 or 8443 cannot stop the run. The app reads the
+# TLS port from the dev server at run time (GET /__ferrobase/dev/tls-port on the origin of its bundle).
+stream_server "$RUN/server.jsonl" env FERROBASE_DEV_CA_DIR="$CA_DIR" FERROBASE_PUBLIC_E2E_NONCE="$NONCE" \
+    "$FB" dev --app "$FIXTURE" --data "$RUN/data" --port 0 --native "$PLATFORM" --tls --tls-port 0
 wait_event '.event == "ready"' || fail_setup "the dev server did not start: $WAIT_FAILURE ($(tail -3 "$RUN/server.jsonl.err" | tr '\n' ' '))"
+# The ready line as the stream gave it (wait_event), not a later read of server.jsonl: tee can write the stream first.
+READY_LINE="$WAIT_MATCH"
+PORT=$(dev_ready_port "$READY_LINE") || fail_setup "the ready line gives no port: $(jq -c '.url' <<< "$READY_LINE")"
+TLS_PORT=$(dev_ready_tls_port "$READY_LINE") || fail_setup "the ready line gives no TLS port: $(jq -c '.tlsUrl' <<< "$READY_LINE")"
+echo "the dev server listens on port $PORT, and with TLS on port $TLS_PORT"
 [ -f "$CA" ] || fail_setup "dev --tls made no CA in $CA_DIR"
 
 echo "== the host, with no trust store"
@@ -228,7 +236,7 @@ if [ "$PLATFORM" = ios ]; then
     mkdir -p "$RUN/copy"
     cp -R "$DEBUG_BINARY" "$RUN/copy/Fixture.app"
     install_clean "$RUN/copy"
-    xcrun simctl spawn "$DEVICE" defaults write "$APP_ID" RCT_jsLocation "localhost:$PORT"
+    point_app "$PORT" || fail_setup "the app could not be pointed at the dev server on port $PORT"
 else
     case "$DEVICE" in
         emulator-*) ;;
@@ -243,8 +251,10 @@ else
     HASH=$(openssl x509 -subject_hash_old -noout -in "$CA") || fail_setup "openssl cannot read $CA"
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
     adb_device install -g "$DEBUG_BINARY" > /dev/null
-    adb_device reverse "tcp:$PORT" "tcp:$PORT" > /dev/null
-    adb_device reverse "tcp:$TLS_PORT" "tcp:$TLS_PORT" > /dev/null
+    # The reverse of the HTTP port and debug_http_host, then the reverse of the TLS port, so the app uses `localhost`,
+    # a name of the server certificate. dev_reverse records each port before its call; cleanup removes each one.
+    point_app "$PORT" || fail_setup "the app could not be pointed at the dev server on port $PORT"
+    dev_reverse "$TLS_PORT" || fail_setup "adb reverse of the TLS port $TLS_PORT failed"
 fi
 log_reader_start
 

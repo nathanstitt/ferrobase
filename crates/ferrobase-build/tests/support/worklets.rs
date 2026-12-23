@@ -61,6 +61,12 @@ impl Visit for Checker<'_> {
         if !function.ident.as_ref().is_some_and(|name| name.sym.ends_with("Factory")) {
             return;
         }
+        // A worklet that reads no outer name, in a build with no init data (the web option of the plugin): its factory
+        // has no parameter, so its call has no closure array, and no name can be unbound.
+        if call.args.is_empty() && function.function.params.is_empty() {
+            self.found.closures.push(Vec::new());
+            return;
+        }
         let Some(Expr::Array(ArrayLit { elems, .. })) = call.args.first().map(|a| &*a.expr) else {
             self.found.problems.push("a factory call has no closure array".into());
             return;

@@ -18,7 +18,9 @@ use ferrobase_data::seed::SeedSource;
 use ferrobase_data::{
     Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
 };
-use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed};
+use ferrobase_js::seed::{
+    SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
+};
 use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
@@ -284,6 +286,33 @@ impl MailHarness {
         id
     }
 
+    /// Deletes the user `id` with the core op `user.delete` (core spec 6a): the row stays in the state "deleted", and the
+    /// rows of the package that name the user stay.
+    ///
+    /// # Panics
+    /// When the delete fails: this is a test helper.
+    pub async fn delete_user(&self, id: &str) {
+        let (service, id) = (self.auth.auth().clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &ferrobase_auth::Actor::Cli { uid: 0 }, &id))
+            .await
+            .expect("the task ends")
+            .expect("the user delete");
+    }
+
+    /// Removes the row of the user `id`, as the seeds do (core spec 6a): the state "deleted", then the purge of the row in
+    /// the auth scope. The foreign keys of the package then act (cascade, set null).
+    ///
+    /// # Panics
+    /// When the delete or the purge fails: this is a test helper.
+    pub async fn purge_user(&self, id: &str) {
+        self.delete_user(id).await;
+        let (service, id) = (self.auth.auth().clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_purge(&service, &id))
+            .await
+            .expect("the task ends")
+            .expect("the user purge");
+    }
+
     /// A user with `role` and a password, signed in: its id and the value of an `Authorization` header with its access
     /// token (`Bearer <token>`). The sign-in goes to the auth server of the harness (a loopback port of the system).
     ///
@@ -368,7 +397,9 @@ impl MailHarness {
             private_tables: DECL.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect(),
             access,
         };
-        let info = SeedRunInfo { env: SeedEnv::parse(env).expect("the environment"), run };
+        // The anchor of a run with no `seed.utcOffsetMinutes`: the UTC day of the start.
+        let clock = SeedClockInfo { day: ferrobase_data::seed::day_text(start_ms), utc_offset_minutes: 0 };
+        let info = SeedRunInfo { env: SeedEnv::parse(env).expect("the environment"), run, clock };
         let source = Arc::new(SeedSource::new(start_ms, env));
         let (cx, end) =
             SeedContext::new(package, PackageDb::new(database.clone(), scope), database, info, source, Arc::new(NoSeedServices));

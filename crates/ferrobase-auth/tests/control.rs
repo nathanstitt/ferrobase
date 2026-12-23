@@ -633,10 +633,79 @@ async fn control_user_create_invite() {
     }
 }
 
-/// Plan Task 11: `OPS` is the list of this task, and each name gets an answer that is not `unknown_op`.
+/// `user.password_reset_link` with the user `user`.
+fn reset_link_request(user: &str) -> Value {
+    json!({"v": 1, "op": "user.password_reset_link", "args": {"user": user}})
+}
+
+/// Plan 9-2 Task 3 R1 (owner answer Q1): the first superuser of a new org is made as the router makes it (a password
+/// that nobody keeps, then `user.set_superuser`); `user.password_reset_link` gives `{token, link, expiresAt}` and sends
+/// no mail. The token signs in once through the reset flow (R14); a second use is refused. With no URL template the
+/// link is `null`; with one, the link holds the token.
+#[tokio::test]
+async fn control_password_reset_link_signs_in_once() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let email = "first.owner@example.test";
+    let args = json!({"email": email, "role": "member", "password": "a password that nobody keeps 1"});
+    let created = auth.control(&json!({"v": 1, "op": "user.create", "args": args})).await;
+    let id = result(&created)["user"]["id"].as_str().expect("an id").to_string();
+    let on = auth.control(&json!({"v": 1, "op": "user.set_superuser", "args": {"user": id, "on": true}})).await;
+    assert_eq!(result(&on)["user"]["superuser"], true);
+    let answer = auth.control(&reset_link_request(email)).await;
+    let link = result(&answer).clone();
+    let keys: std::collections::BTreeSet<&str> = link.as_object().expect("an object").keys().map(String::as_str).collect();
+    assert_eq!(keys, std::collections::BTreeSet::from(["token", "link", "expiresAt"]), "{link}");
+    let token = link["token"].as_str().expect("a token").to_string();
+    assert!(token.starts_with("fb_reset_"), "{link}");
+    assert_eq!(link["link"], Value::Null, "no URL template");
+    assert!(link["expiresAt"].as_i64().is_some_and(|at| at > 0), "{link}");
+    assert!(auth.mails().await.iter().all(|mail| mail.to != email), "the op sends no mail");
+    let event = auth.events().into_iter().rev().find(|event| event.event == "password.reset_link").expect("password.reset_link");
+    assert_eq!((event.user.as_deref(), event.actor.as_deref()), (Some(id.as_str()), Some("cli")));
+
+    let password = "the first password of the owner";
+    let confirm = json!({"token": token, "password": password});
+    let first = auth.http().post("/api/auth/password/reset/confirm", &confirm).await;
+    assert_eq!(first.status, 204, "{first:?}");
+    let signed = auth.http().post("/api/auth/sign-in", &json!({"name": email, "password": password})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+    let again = auth.http().post("/api/auth/password/reset/confirm", &json!({"token": token, "password": "another first password"})).await;
+    assert_eq!((again.status, again.json()["error"]["code"].clone()), (400, json!("invalid_token")), "{again:?}");
+
+    // The twin with a URL template: the link holds the token.
+    let templated = TestAuth::start(SettingsPatch::default().set("auth.urls.reset", "https://app.example.test/reset#token={token}")).await;
+    let user = templated.make_superuser().await;
+    let answer = templated.control(&reset_link_request(&user.email)).await;
+    let token = result(&answer)["token"].as_str().expect("a token").to_string();
+    assert_eq!(result(&answer)["link"], json!(format!("https://app.example.test/reset#token={token}")));
+}
+
+/// Plan 9-2 Task 3 R2: the op for an invited user is `conflict` and makes no token (only the invite makes an invited
+/// user active); the twin, an active user, gets a token. Unknown fields and an unknown user are refused.
+#[tokio::test]
+async fn control_password_reset_link_refuses_an_invited_user() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let invited = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "invited@example.test", "role": "member", "invite": true}}))
+        .await;
+    assert_eq!(result(&invited)["created"], true);
+    let before = snapshot(&auth);
+    assert_eq!(error_code(&auth.control(&reset_link_request("invited@example.test")).await), "conflict");
+    assert_eq!(snapshot(&auth), before, "a refusal changes nothing");
+    let active = auth.make_user("member").await;
+    let answer = auth.control(&reset_link_request(&active.id)).await;
+    assert!(result(&answer)["token"].as_str().is_some_and(|token| token.starts_with("fb_reset_")), "{answer}");
+    let extra = json!({"v": 1, "op": "user.password_reset_link", "args": {"user": active.id, "sendMail": true}});
+    assert_eq!(error_code(&auth.control(&extra).await), "invalid_request");
+    assert_eq!(error_code(&auth.control(&reset_link_request("nobody@example.test")).await), "not_found");
+}
+
+/// Plan Task 11: `OPS` is the list of this task (and `user.password_reset_link` of plan 9-2 ruling 30, and the
+/// `api_token` ops of the remote CLI spec), compared as
+/// sets, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {
-    let expected = [
+    let expected = std::collections::BTreeSet::from([
         "ping",
         "user.create",
         "user.set_password",
@@ -664,8 +733,11 @@ async fn control_ops_list() {
         "api_token.create",
         "api_token.list",
         "api_token.revoke",
-    ];
-    assert_eq!(OPS, expected);
+        "user.password_reset_link",
+    ]);
+    let names: std::collections::BTreeSet<&str> = OPS.iter().copied().collect();
+    assert_eq!(names.len(), OPS.len(), "no op two times");
+    assert_eq!(names, expected);
     let auth = TestAuth::start(SettingsPatch::default()).await;
     for op in OPS {
         let answer = auth.control(&json!({"v": 1, "op": op, "args": {}})).await;
@@ -767,14 +839,31 @@ async fn control_user_ops() {
     let listed = result(&listed)["events"].as_array().expect("events").clone();
     assert!(!listed.is_empty() && listed.len() <= 5, "{listed:?}");
 
-    // delete: the access token fails at once.
+    // delete: the access token fails at once; the row stays in the state "deleted" with its name and no address (spec
+    // 6a), and the address is free: `user.create` with it makes a new user.
     let last = auth.sign_in(&test_user).await;
     let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": id}})).await;
     assert_eq!(result(&deleted), &json!({}));
     let reply = auth.http().with_bearer(&last.access_token).get("/api/auth/me").await;
     assert_eq!(reply.json()["error"]["code"], "session_ended");
+    let row_id = id.clone();
+    let row: (String, bool, bool, Option<String>) = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT name, deleted, disabled, email FROM users WHERE id = ?1", [row_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+        })
+        .expect("the row stays");
+    assert_eq!(row, ("Cli User".to_string(), true, true, None));
+    // An op on the deleted row is `not_found` (spec 6a, ruling 5).
     let gone = auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": id}})).await;
     assert_eq!(error_code(&gone), "not_found");
+    let again = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "cli.user@example.test", "role": "member", "password": password}}))
+        .await;
+    assert_eq!(result(&again)["created"], true, "{again}");
+    assert_ne!(result(&again)["user"]["id"], id.as_str());
 
     // The events, each with the actor `cli` and the uid.
     let events = auth.events();

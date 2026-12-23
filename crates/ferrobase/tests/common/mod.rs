@@ -359,6 +359,16 @@ pub fn example_copy() -> tempfile::TempDir {
     app
 }
 
+/// Takes the entry of `drive` out of the slot `notes.cards` in the example copy `app`, for a test that gives `notes` a
+/// manifest with no slot: the build refuses an entry to an undeclared slot (`slot_unknown`).
+pub fn remove_drive_slot_entry(app: &Path) {
+    let file = app.join("packages/drive/manifest.ts");
+    let manifest = std::fs::read_to_string(&file).unwrap();
+    let line = "        slots: { 'notes.cards': 'slots/card' },\n";
+    assert!(manifest.contains(line), "the manifest of the example's drive changed: {manifest}");
+    std::fs::write(&file, manifest.replace(line, "")).unwrap();
+}
+
 pub fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {

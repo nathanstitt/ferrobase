@@ -72,8 +72,8 @@ pub struct Opened {
     /// The open instance. Close it with [`Instance::close`].
     pub instance: Instance,
     /// The ready value: `{"event":"ready","seq":...,"buildId":...}`, and with `Standalone` the `url` of the listener and
-    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day` and `startMs`) when the start
-    /// seeded.
+    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day`, `startMs`,
+    /// `utcOffsetMinutes`) when the start seeded.
     pub ready: serde_json::Value,
 }
 
@@ -298,7 +298,7 @@ impl Instance {
             reloader,
             ota,
             updates,
-            seed_start_ms,
+            seed_start,
             auth,
             files,
             mailer,
@@ -357,8 +357,9 @@ impl Instance {
         if !listeners.is_empty() {
             ready["listeners"] = serde_json::json!(listeners);
         }
-        if let Some(start_ms) = seed_start_ms {
-            ready["seed"] = serde_json::json!({"day": ferrobase_data::seed::day_text(start_ms), "startMs": start_ms});
+        if let Some((start_ms, utc_offset_minutes)) = seed_start {
+            let day = ferrobase_data::seed::day_text(start_ms);
+            ready["seed"] = serde_json::json!({"day": day, "startMs": start_ms, "utcOffsetMinutes": utc_offset_minutes});
         }
         // The hooks of the tests below read stdin. A shard holds many supervised instances on one stdin, so they start only
         // for a standalone instance (plan 9-1, Task 6); a test of a supervised instance calls the seams directly
@@ -563,6 +564,13 @@ impl Instance {
     #[must_use]
     pub fn span(&self) -> tracing::Span {
         self.span.clone()
+    }
+
+    /// The auth service of the instance, which its control socket serves: a shard runs the ops of `POST /org/control` on
+    /// it (plan 9-2, ruling 42).
+    #[must_use]
+    pub(crate) fn auth(&self) -> Arc<Auth> {
+        Arc::clone(&self.mail)
     }
 
     /// The sync sockets of the hub that are open now (`Hub::open_sockets`).
@@ -916,15 +924,25 @@ fn log_test_router() -> axum::Router {
 #[cfg(feature = "test-support")]
 pub const HEADERS_PATH_FOR_TESTS: &str = "/_test/shard/headers";
 
-/// `GET` [`HEADERS_PATH_FOR_TESTS`]: `{headers: {<name>: [<value>, …]}, peer}`. A value that is not text is empty.
+/// `GET` [`HEADERS_PATH_FOR_TESTS`]: `{headers: {<name>: [<value>, …]}, peer}`. A value that is not text is empty. The
+/// answer also sets the header that marks an answer of the shard itself, two times, as an app could: the shard must
+/// remove each value (plan 9-2, ruling R-7-1).
 #[cfg(feature = "test-support")]
 async fn echo_headers(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
-) -> axum::Json<serde_json::Value> {
+) -> impl axum::response::IntoResponse {
     let mut echoed: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for (name, value) in &headers {
         echoed.entry(name.as_str().to_string()).or_default().push(value.to_str().unwrap_or_default().to_string());
     }
-    axum::Json(serde_json::json!({ "headers": echoed, "peer": peer.to_string() }))
+    // Two values of the mark under one name (a `HeaderMap` keeps no case of a name, so a second spelling is the same
+    // name): the shard must remove each value, not only the first.
+    let mut marker = axum::http::HeaderMap::new();
+    for _ in 0..2 {
+        if let Ok(name) = axum::http::HeaderName::from_bytes(b"ferrobase-shard-answer") {
+            marker.append(name, axum::http::HeaderValue::from_static(ferrobase_shard_protocol::SHARD_ANSWER_VALUE));
+        }
+    }
+    (marker, axum::Json(serde_json::json!({ "headers": echoed, "peer": peer.to_string() })))
 }

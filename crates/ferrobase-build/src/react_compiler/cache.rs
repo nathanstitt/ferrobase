@@ -78,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 23;
+pub(crate) const STEP_VERSION: u32 = 25;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -633,11 +633,12 @@ mod tests {
         }
         // Two fields cannot run together: ("ab", "c") is not ("a", "bc").
         assert_ne!(key(&VERSIONS, "ab", "c", false, "x"), key(&VERSIONS, "a", "bc", false, "x"));
-        // The web and the native options give two keys, as the options of the native directive pass.
+        // The web and the native options give two keys, as the options of outlining. Both builds write the worklet
+        // directives.
         let web = Build::Web.key_text();
         let native = Build::Native.key_text();
         assert_ne!(web, native);
-        assert!(web.contains("jsx-in-js=on") && web.contains("outlining=on") && web.contains("worklet-directives=off"), "{web}");
+        assert!(web.contains("jsx-in-js=on") && web.contains("outlining=on") && web.contains("worklet-directives=on"), "{web}");
         assert!(
             native.contains("jsx-in-js=on") && native.contains("outlining=off") && native.contains("worklet-directives=on"),
             "{native}"

@@ -1,10 +1,10 @@
 //! The reconciler (spec 11.3 and 20.4; plan rulings 10, 11, 28 and 29): it makes the profile and the personal mailbox of
 //! each user who is not a guest, it makes and removes the `rule` addresses of the coverage of each domain, it keeps the
 //! old address of a user whose `email_name` changed as a `manual` address, and it logs each shared mailbox with no owner.
-//! It makes the six special folders of each mailbox, personal and shared, and it deletes the orphan drafts (a draft whose
-//! author is not a writer of its mailbox, or has no author). Each run does these steps: the start, the hourly run, a
-//! follow batch and the route. At the route `POST /api/mailproto/reconcile` it also computes the counters of each
-//! mailbox again.
+//! It makes the six special folders of each mailbox, personal and shared. It deletes no draft: a draft is shared by the
+//! members of its mailbox, so a draft whose author left the mailbox, or has no author, stays. Each run does these steps:
+//! the start, the hourly run, a follow batch and the route. At the route `POST /api/mailproto/reconcile` it also
+//! computes the counters of each mailbox again.
 //!
 //! At most one run is in progress for an instance at one time. A request that comes during a run waits for one more run,
 //! which starts after the run in progress ends; each request that comes during that same run waits for that run too, so
@@ -17,6 +17,12 @@
 //! that [`email_name`] never gives gets no address: the reconciler logs the id of the profile and keeps the old `rule`
 //! addresses of the user on each domain whose coverage still has the user. When the coverage gives the same address to
 //! another user, the row moves to the mailbox of that user.
+//!
+//! A deleted user (core spec 6a) is no user of mail, as a guest is not: the reconciler makes no profile and no personal
+//! mailbox for the user, removes the `rule` addresses of the user, and does not count the user's owner row as an owner.
+//! It also clears the `email_name` of the user's profile and does not count the user's `rule` addresses as taken, so a
+//! new user can get the name at once. The profile, the personal mailbox, its owner row, its `manual` addresses and the
+//! mail stay: the rows of a package that name the user stay (a later core part hands them over or cleans them up).
 //!
 //! Each write is a `system()` write. The rows that the reconciler writes are derived from rows that were already
 //! validated: the users (the core collection), the profiles, the domains, their groups and the core group members. A
@@ -35,17 +41,16 @@ use tokio::sync::{Mutex, watch};
 use crate::folders::ensure_special;
 use crate::ids::{ClockIds, RowIds};
 use crate::instance::MailInstance;
-use crate::members::{group_users, mailbox_users};
-use crate::model::{Direction, MemberRole, SpecialFolder};
+use crate::members::group_users;
+use crate::model::{MemberRole, SpecialFolder};
 use crate::rows::{
     ADDRESSES, DOMAIN_GROUPS, DOMAINS, FOLDERS, MAILBOXES, MEMBERS, MESSAGES, PROFILES, USERS, each_page, eq, every_row, field, find_all,
-    find_in, int, text,
+    find_in, int, no_mail_user, text,
 };
-use crate::store::deliver::{MAX_RETRIES, StoreError, delete_draft, row_of, version_of};
+use crate::store::deliver::{MAX_RETRIES, row_of, version_of};
 
-/// Why a run starts. Each reason runs the same steps, with two exceptions: only [`ReconcileReason::Route`] computes the
-/// counters of each mailbox again, and only [`ReconcileReason::Start`] and [`ReconcileReason::Hourly`] sweep the orphan
-/// drafts.
+/// Why a run starts. Each reason runs the same steps, with one exception: only [`ReconcileReason::Route`] computes the
+/// counters of each mailbox again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconcileReason {
     /// The start of the package.
@@ -78,8 +83,6 @@ pub struct ReconcileCount {
     pub moved: usize,
     /// The mailboxes whose `used_bytes` or `message_count` the run corrected.
     pub counters: usize,
-    /// The orphan drafts that the run deleted (see [`sweep_drafts`]).
-    pub drafts: usize,
 }
 
 /// The highest number that [`email_name`] appends to a taken name: past it the user gets no profile.
@@ -87,9 +90,6 @@ pub const MAX_NAME_SUFFIX: usize = 1000;
 
 /// The local parts that a profile never gets: they get the mail of the domain (the catch-all) or of its admins.
 const RESERVED_NAMES: [&str; 3] = ["*", "postmaster", "abuse"];
-
-/// The core role of a guest.
-const GUEST: &str = "guest";
 
 /// The rows of message counts of one read: a message row holds its search text, so a large read holds much memory.
 const MESSAGE_READ: usize = 100;
@@ -195,24 +195,14 @@ pub struct ReconcileGate {
     /// The request number of the last [`ReconcileReason::Route`] request. It changes only while the write lock of
     /// `requested` is held, so a run that reads the two under the read lock sees a pair that agrees.
     route: AtomicU64,
-    /// The request number of the last [`ReconcileReason::Start`] or [`ReconcileReason::Hourly`] request (the requests
-    /// that sweep the orphan drafts). It changes only while the write lock of `requested` is held, as `route`.
-    sweep: AtomicU64,
     /// A test seam (feature `test-support`): it runs at the start of each run, on the blocking thread of the run.
     #[cfg(feature = "test-support")]
     hook: std::sync::Mutex<Option<Hook>>,
-    /// A test seam (feature `test-support`): it runs in the sweep between the two reads of the writers.
-    #[cfg(feature = "test-support")]
-    sweep_hook: std::sync::Mutex<Option<SweepHook>>,
 }
 
 /// The test seam of a run: an error ends the run with that error (a fault that writes nothing).
 #[cfg(feature = "test-support")]
 type Hook = Arc<dyn Fn() -> Result<(), PackageError> + Send + Sync>;
-
-/// The sweep seam: it gets the id of a draft that the first read of the writers found orphan.
-#[cfg(feature = "test-support")]
-pub type SweepHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The last run that ended: the last request number that it covers, the last `Route` request number whose counters a run
 /// computed, and its answer.
@@ -220,7 +210,6 @@ pub type SweepHook = Arc<dyn Fn(&str) + Send + Sync>;
 struct Covered {
     through: u64,
     counters_through: u64,
-    sweep_through: u64,
     last: Option<Result<ReconcileCount, PackageError>>,
 }
 
@@ -231,11 +220,8 @@ impl Default for ReconcileGate {
             runs: Arc::default(),
             requested,
             route: AtomicU64::new(0),
-            sweep: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             hook: std::sync::Mutex::new(None),
-            #[cfg(feature = "test-support")]
-            sweep_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -252,19 +238,6 @@ impl ReconcileGate {
     #[cfg(feature = "test-support")]
     pub fn set_hook(&self, hook: Hook) {
         *self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
-    }
-
-    /// Sets the sweep seam (feature `test-support`): `hook` gets the id of each draft that the sweep found orphan at its
-    /// first read of the writers, before the second read and the delete.
-    #[cfg(feature = "test-support")]
-    pub fn set_sweep_hook(&self, hook: SweepHook) {
-        *self.sweep_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
-    }
-
-    /// The sweep seam, when one is set.
-    #[cfg(feature = "test-support")]
-    fn sweep_hook(&self) -> Option<SweepHook> {
-        self.sweep_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The number of requests so far (feature `test-support`): a test waits on it.
@@ -299,9 +272,6 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
         if reason == ReconcileReason::Route {
             gate.route.fetch_max(ticket, Ordering::SeqCst);
         }
-        if matches!(reason, ReconcileReason::Start | ReconcileReason::Hourly) {
-            gate.sweep.fetch_max(ticket, Ordering::SeqCst);
-        }
     });
     let mut covered = Arc::clone(&gate.runs).lock_owned().await;
     if covered.through >= ticket
@@ -310,23 +280,19 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
         return last.clone();
     }
     // The two numbers under one read lock: a `Route` request that this run covers is in `route` (see the field text).
-    let (through, route, sweep_ticket) = {
+    let (through, route) = {
         let requested = gate.requested.borrow();
-        (*requested, gate.route.load(Ordering::SeqCst), gate.sweep.load(Ordering::SeqCst))
+        (*requested, gate.route.load(Ordering::SeqCst))
     };
     // A run computes the counters when a `Route` request that it covers is not covered yet, whatever reason the caller
     // of this run had: a `Route` request that waits behind a run never loses its counters (security T9).
     let counters = route > covered.counters_through;
-    // In the same way, a run sweeps the orphan drafts when a `Start` or `Hourly` request that it covers is not swept yet.
-    // A run that only the follow, the route or a sign-in asked for does not sweep: a remove and a re-add of a member in a
-    // short time do not cost the drafts of that member (sweep fix (a)).
-    let sweep = sweep_ticket > covered.sweep_through;
     let instance = Arc::clone(inst);
     // The run is a task of its own, which holds the run lock: when the caller stops waiting, the run still ends, and no
     // second run starts before it ends.
     let run = ferrobase_spawn::spawn(async move {
         let blocking = Arc::clone(&instance);
-        let answer = match ferrobase_spawn::spawn_blocking(move || run_blocking(&blocking, counters, sweep)).await {
+        let answer = match ferrobase_spawn::spawn_blocking(move || run_blocking(&blocking, counters)).await {
             Ok(answer) => answer,
             Err(_) => Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }),
         };
@@ -334,18 +300,15 @@ pub async fn reconcile(inst: &Arc<MailInstance>, reason: ReconcileReason) -> Res
         if counters {
             covered.counters_through = route;
         }
-        if sweep {
-            covered.sweep_through = sweep_ticket;
-        }
         covered.last = Some(answer.clone());
         answer
     });
     run.await.unwrap_or_else(|_| Err(PackageError { code: "mail_reconcile_failed", message: "the run ended with a panic".to_string() }))
 }
 
-/// Blocking. One run of the reconciler; `counters` computes the counters of each mailbox again, and `sweep` deletes the
-/// orphan drafts. The stop of the instance is read before each step: a stopped run ends with `mail_reconcile_stopped`.
-fn run_blocking(inst: &MailInstance, counters_wanted: bool, sweep: bool) -> Result<ReconcileCount, PackageError> {
+/// Blocking. One run of the reconciler; `counters` computes the counters of each mailbox again. The stop of the instance
+/// is read before each step: a stopped run ends with `mail_reconcile_stopped`.
+fn run_blocking(inst: &MailInstance, counters_wanted: bool) -> Result<ReconcileCount, PackageError> {
     #[cfg(feature = "test-support")]
     if let Some(hook) = inst.reconcile.hook() {
         hook()?;
@@ -373,10 +336,6 @@ fn run_blocking(inst: &MailInstance, counters_wanted: bool, sweep: bool) -> Resu
     step()?;
     world.coverage(&data, &ids, &mut count).map_err(failed)?;
     shared_with_no_owner(&data).map_err(failed)?;
-    if sweep {
-        step()?;
-        count.drafts = sweep_drafts(&data, &inst.reconcile).map_err(failed)?;
-    }
     if counters_wanted {
         step()?;
         count.counters = counters(&data).map_err(failed)?;
@@ -387,7 +346,10 @@ fn run_blocking(inst: &MailInstance, counters_wanted: bool, sweep: bool) -> Resu
 /// A user of the `users` collection.
 struct UserInfo {
     id: String,
-    guest: bool,
+    /// A user of mail: not a guest and not deleted ([`no_mail_user`]).
+    mail: bool,
+    /// The user is deleted (core spec 6a): its email name is freed.
+    deleted: bool,
     name: Option<String>,
     email: Option<String>,
     username: Option<String>,
@@ -428,7 +390,8 @@ impl World {
             .filter_map(|row| {
                 Some(UserInfo {
                     id: text(row, "id")?.to_string(),
-                    guest: text(row, "role") == Some(GUEST),
+                    mail: !no_mail_user(row),
+                    deleted: row.get("deleted") == Some(&Value::Bool(true)),
                     name: text(row, "name").map(str::to_string),
                     email: text(row, "email").map(str::to_string),
                     username: text(row, "username").map(str::to_string),
@@ -466,16 +429,57 @@ impl World {
         Ok(World { users, profiles, personal, addresses })
     }
 
-    /// The names that a new profile cannot take: the email name of each profile and the local part of each address.
-    fn taken(&self) -> BTreeSet<String> {
-        let names = self.profiles.values().filter_map(|profile| profile.email_name.clone());
-        names.chain(self.addresses.keys().map(|(local, _)| local.clone())).collect()
+    /// The personal mailboxes of the deleted users.
+    fn deleted_mailboxes(&self) -> BTreeSet<&str> {
+        self.users.iter().filter(|user| user.deleted).filter_map(|user| self.personal.get(&user.id)).map(String::as_str).collect()
     }
 
-    /// Makes the profile and the personal mailbox of each user who is not a guest and has none. A failure of one user is
-    /// logged with its id, and the run goes on.
+    /// The addresses that hold their local part: each address but a `rule` address of the personal mailbox of a deleted
+    /// user, which the coverage step of this run removes before it adds an address.
+    fn holding(&self) -> impl Iterator<Item = (&(String, String), &Address)> {
+        let freed = self.deleted_mailboxes();
+        self.addresses
+            .iter()
+            .filter(move |(_, address)| !(address.rule && address.mailbox.as_deref().is_some_and(|mailbox| freed.contains(mailbox))))
+    }
+
+    /// The names that a new profile cannot take: the email name of each profile and the local part of each address that
+    /// holds it ([`World::holding`]).
+    fn taken(&self) -> BTreeSet<String> {
+        let names = self.profiles.values().filter_map(|profile| profile.email_name.clone());
+        names.chain(self.holding().map(|((local, _), _)| local.clone())).collect()
+    }
+
+    /// Clears the email name of the profile of each deleted user (core spec 6a), so a new user can take it at once. The
+    /// profile stays. A failure is logged with the id of the profile, and the name stays taken until a run clears it.
+    fn free_names(&mut self, data: &PackageData) {
+        for user in self.users.iter().filter(|user| user.deleted) {
+            let Some(profile) = self.profiles.get_mut(&user.id) else { continue };
+            if profile.email_name.is_none() {
+                continue;
+            }
+            match data.update(PROFILES, &profile.id, row_of(vec![("email_name", Value::Null)]), profile.version) {
+                Ok(written) => {
+                    profile.email_name = None;
+                    profile.version = int(&written, "_version");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "mail_name_free_failed",
+                        code = error.code(),
+                        id = profile.id.as_str(),
+                        "the email name of a deleted user stays"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Makes the profile and the personal mailbox of each user of mail ([`no_mail_user`]) who has none, after it frees
+    /// the email names of the deleted users. A failure of one user is logged with its id, and the run goes on.
     fn profiles(&mut self, data: &PackageData, ids: &dyn RowIds, count: &mut ReconcileCount) {
-        let users: Vec<usize> = (0..self.users.len()).filter(|index| !self.users[*index].guest).collect();
+        self.free_names(data);
+        let users: Vec<usize> = (0..self.users.len()).filter(|index| self.users[*index].mail).collect();
         let mut taken = self.taken();
         for index in users {
             let id = self.users[index].id.clone();
@@ -641,10 +645,10 @@ impl World {
     }
 
     /// The `rule` addresses that the coverage gives: (email name, domain id) to the personal mailbox of the user, for each
-    /// user who is not a guest and has a profile with an email name and a personal mailbox. Also the held pairs (personal
-    /// mailbox, domain id) whose `rule` rows stay as they are: for each user who is not a guest and whose profile has no
+    /// user of mail (not a guest, not deleted) who has a profile with an email name and a personal mailbox. Also the held
+    /// pairs (personal mailbox, domain id) whose `rule` rows stay as they are: for each user of mail whose profile has no
     /// email name or one that [`is_email_name`] refuses (logged with the id of the profile, never the name), each domain
-    /// whose coverage still has the user.
+    /// whose coverage still has the user. A guest or a deleted user is in neither, so its `rule` rows go.
     fn wanted(&self, data: &PackageData) -> Result<Wanted, DataError> {
         let domains: Vec<(String, String)> = find_all(data, DOMAINS, every_row())?
             .iter()
@@ -660,7 +664,7 @@ impl World {
         let in_groups = group_users(data, &groups)?;
         let mut wanted = BTreeMap::new();
         let mut held = BTreeSet::new();
-        for user in self.users.iter().filter(|user| !user.guest) {
+        for user in self.users.iter().filter(|user| user.mail) {
             let Some(mailbox) = self.personal.get(&user.id) else { continue };
             let Some(profile) = self.profiles.get(&user.id) else { continue };
             let name = match &profile.email_name {
@@ -703,14 +707,12 @@ impl World {
         Ok((wanted, held))
     }
 
-    /// True when `name` is the email name of the profile of another user than `user`, or the local part of an address of
-    /// another mailbox than `mailbox` (the personal mailbox of `user`, when it has one).
+    /// True when `name` is the email name of the profile of another user than `user`, or the local part of an address that
+    /// holds it ([`World::holding`]) of another mailbox than `mailbox` (the personal mailbox of `user`, when it has one).
     fn taken_by_other(&self, name: &str, user: &str, mailbox: Option<&str>) -> bool {
         let profile = self.profiles.iter().any(|(owner, profile)| owner != user && profile.email_name.as_deref() == Some(name));
-        let address = self
-            .addresses
-            .iter()
-            .any(|((local, _), address)| local == name && (mailbox.is_none() || address.mailbox.as_deref() != mailbox));
+        let address =
+            self.holding().any(|((local, _), address)| local == name && (mailbox.is_none() || address.mailbox.as_deref() != mailbox));
         profile || address
     }
 }
@@ -725,22 +727,23 @@ fn address_failed(error: &DataError, id: &str) {
 }
 
 /// Logs each shared mailbox with no owner (ruling 10): one `warn` line `mail_shared_no_owner` with the id of the mailbox,
-/// for each run. An owner is an `owner` member row of a group, or of a user who is not a guest. A cascade from a deleted
-/// user can remove the last owner row. A guest's owner row still counts for the last-owner guard of the rules, so a
-/// mailbox can have only guest owners: this line then tells a manager to act. The users of a group are not read: a group
-/// row counts as an owner.
+/// for each run. An owner is an `owner` member row of a group, or of a user of mail (not a guest, not deleted). The
+/// owner row of a deleted user stays (core spec 6a), and it counts neither here nor for the last-owner guard of the
+/// rules, so the last live owner cannot step down and this line names a mailbox whose only owners were deleted. A
+/// guest's owner row still counts for the last-owner guard of the rules, so a mailbox can have only guest owners: this
+/// line then tells a manager to act. The users of a group are not read: a group row counts as an owner.
 fn shared_with_no_owner(data: &PackageData) -> Result<(), DataError> {
     let rows = find_all(data, MEMBERS, eq("role", MemberRole::Owner.as_str()))?;
     let users: Vec<String> = rows.iter().filter_map(|row| text(row, "user")).map(str::to_string).collect();
-    let guests: BTreeSet<String> = find_in(data, USERS, "id", &users)?
+    let out: BTreeSet<String> = find_in(data, USERS, "id", &users)?
         .iter()
-        .filter(|row| text(row, "role") == Some(GUEST))
+        .filter(|row| no_mail_user(row))
         .filter_map(|row| text(row, "id"))
         .map(str::to_string)
         .collect();
     let owned: BTreeSet<String> = rows
         .iter()
-        .filter(|row| text(row, "user").is_none_or(|user| !guests.contains(user)))
+        .filter(|row| text(row, "user").is_none_or(|user| !out.contains(user)))
         .filter_map(|row| text(row, "mailbox"))
         .map(str::to_string)
         .collect();
@@ -772,91 +775,6 @@ fn specials(data: &PackageData, ids: &dyn RowIds) -> Result<(), DataError> {
         }
     }
     Ok(())
-}
-
-/// A draft that the sweep read: its id, its mailbox, its author and its `_version`.
-struct Draft {
-    id: String,
-    mailbox: String,
-    author: Option<String>,
-    version: i64,
-}
-
-/// The writers of `mailbox`: each user with the role `owner` or `member`, by a direct row or by a group, who is not a
-/// guest.
-fn writers_of(data: &PackageData, mailbox: &str) -> Result<BTreeSet<String>, DataError> {
-    Ok(mailbox_users(data, mailbox)?
-        .into_iter()
-        .filter(|(_, role)| matches!(role, MemberRole::Owner | MemberRole::Member))
-        .map(|(user, _)| user)
-        .collect())
-}
-
-/// The sweep of orphan drafts (task S5; ruling F3 of the S2 review): it deletes each draft whose author is not a writer
-/// (an `owner` or a `member`, not a guest) of its mailbox, and each draft with no author (`sent_by` null: the user was
-/// deleted). The read rules already hide such a draft from everyone; the sweep frees its quota. It deletes through
-/// [`delete_draft`], so the counters go down in the same write. It gives the number of drafts that it deleted. Only a
-/// `Start` or an `Hourly` run sweeps (see [`reconcile`]).
-///
-/// Security T-S5: only a row whose `direction` is `draft` is deleted. The read filters on it, each row is checked again,
-/// and [`delete_draft`] refuses a row that is no longer a draft or that changed after the read. The writers of the
-/// mailbox are read once for each mailbox, and again just before each delete, so an author who became a writer again
-/// meanwhile keeps the draft. A draft that fails is logged with its id, and the sweep goes on.
-///
-/// `data` is the `system()` handle of the run: the deletes are derived from the member rows, which were already
-/// validated, and no user acts, so no user rule applies.
-fn sweep_drafts(data: &PackageData, gate: &ReconcileGate) -> Result<usize, DataError> {
-    #[cfg(not(feature = "test-support"))]
-    let _ = gate;
-    let draft = Direction::Draft.as_str();
-    let mut drafts = Vec::new();
-    each_page(data, MESSAGES, &eq("direction", draft), MESSAGE_READ, &mut |page| {
-        for message in &page {
-            if text(message, "direction") != Some(draft) {
-                continue;
-            }
-            if let (Some(id), Some(mailbox), Some(version)) = (text(message, "id"), text(message, "mailbox"), int(message, "_version")) {
-                let author = text(message, "sent_by").map(str::to_string);
-                drafts.push(Draft { id: id.to_string(), mailbox: mailbox.to_string(), author, version });
-            }
-        }
-        Ok(true)
-    })?;
-    let mut writers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut deleted = 0;
-    for draft in drafts {
-        if !writers.contains_key(&draft.mailbox) {
-            writers.insert(draft.mailbox.clone(), writers_of(data, &draft.mailbox)?);
-        }
-        let is_writer = |author: &String| writers.get(&draft.mailbox).is_some_and(|users| users.contains(author));
-        if draft.author.as_ref().is_some_and(is_writer) {
-            continue;
-        }
-        #[cfg(feature = "test-support")]
-        if let Some(hook) = gate.sweep_hook() {
-            hook(&draft.id);
-        }
-        // The member rows can change after the first read (a remove and a re-add): the delete needs a writer set that is
-        // read now.
-        let now = writers_of(data, &draft.mailbox)?;
-        if draft.author.as_ref().is_some_and(|author| now.contains(author)) {
-            writers.insert(draft.mailbox.clone(), now);
-            continue;
-        }
-        match delete_draft(data, &draft.id, draft.version) {
-            Ok(()) => deleted += 1,
-            // Another writer deleted it first: nothing is left to do.
-            Err(StoreError::Data(DataError::NotFound)) => {}
-            // It changed after the read: the next sweep reads it again. The line shows a draft that changes at each sweep.
-            Err(StoreError::DraftChanged) => {
-                tracing::info!(event = "mail_draft_sweep_changed", id = draft.id.as_str(), "an orphan draft changed before its delete");
-            }
-            Err(error) => {
-                tracing::warn!(event = "mail_draft_sweep_failed", code = %error, id = draft.id.as_str(), "an orphan draft was not deleted");
-            }
-        }
-    }
-    Ok(deleted)
 }
 
 /// Computes `used_bytes` and `message_count` of each mailbox again from its messages, and writes the ones that differ with

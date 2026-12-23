@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 autotests = false
+# `src/seed_clock.rs` embeds `client/src/seed-clock.js`, a file outside the crate (plan seed dates, ruling 18).
+publish = false
 
 [features]
 # `RuntimeThread::eval_for_tests` and the other test functions of a runtime thread, for the tests of this crate.
@@ -20,6 +22,8 @@ serde_json = { workspace = true, features = ["unbounded_depth"] }
 # The answers of the seed requests (`seed.rs`) derive `Serialize`.
 serde.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The cron schedule (`CronSpec`, `CronError`), exported again by this crate.
+ferrobase-config = { path = "../ferrobase-config" }
 # The spawn helpers that keep the log dispatch of the app in each task and thread (plan 9-1, ruling 16).
 ferrobase-log = { path = "../ferrobase-log" }
 # The data step of a migration (`migration_step.rs`) implements `ferrobase_migrate::DataStep` on the migration connection.

@@ -2,12 +2,12 @@
 //! refusal of its guard is not stored and a stored answer is never its answer.
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::Instant,
+    time::Duration,
 };
 
 use ferrobase_data::{
-    Busy, CollectionName, HookCall, HookError, HookReply, HookSession, HookTable, Op, Row, ServerCode, TxServer, User, Value, WriteError,
-    WriteKey,
+    Busy, CollectionName, HookCall, HookDeadline, HookOutcome, HookReply, HookSession, HookTable, Op, Row, ServerCode, TxServer, User,
+    Value, WriteError, WriteKey,
 };
 use ferrobase_sync::{
     client_write::{ClientWritten, WriteMode, write_batch},
@@ -54,8 +54,8 @@ impl HookSession for EmptySession {
         &self.0
     }
 
-    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-        Ok(HookReply::Done)
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: Ok(HookReply::Done), cpu: Duration::ZERO }
     }
 }
 

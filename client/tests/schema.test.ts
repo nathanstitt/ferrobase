@@ -68,6 +68,8 @@ const CORE_COMPILED = {
                 email_verified: { type: 'bool', required: true, default: false, read: PRIVATE },
                 disabled: { type: 'bool', required: true, default: false, read: PRIVATE },
                 superuser: { type: 'bool', required: true, default: false, read: PRIVATE },
+                // Spec 1c, section 6a (Q1): no field rule, so each signed-in user reads it, as `id` and `name`.
+                deleted: { type: 'bool', required: true, default: false },
             },
             indexes: [],
             rules: { read: {}, create: null, update: null, delete: null },
@@ -1198,7 +1200,16 @@ describe('the JSON form of the compiled schema (format 6)', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
         expect(ferrobaseSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.
-        expect(Object.keys(ferrobaseSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
+        expect(Object.keys(ferrobaseSchema.compiled.collections.users?.fields ?? {})).toEqual([
+            'name',
+            'role',
+            'email',
+            'username',
+            'email_verified',
+            'disabled',
+            'superuser',
+            'deleted',
+        ])
         // The server fills the marker of each private field's read rule and of each write rule of the 2 group
         // collections; the marker is in no other place.
         const text = JSON.stringify(ferrobaseSchema.compiled)

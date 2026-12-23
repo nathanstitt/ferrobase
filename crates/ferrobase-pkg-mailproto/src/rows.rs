@@ -48,6 +48,16 @@ pub(crate) fn int(row: &Row, name: &str) -> Option<i64> {
     }
 }
 
+/// The core role of a guest.
+const GUEST: &str = "guest";
+
+/// True when the `users` row `row` is no user of mail: a guest (spec 11.3) or a deleted user (core spec 6a, "a package
+/// that lists members reads `deleted`"). Such a user gets no profile, no personal mailbox and no coverage address, and is
+/// no member, writer or owner of a mailbox, whatever `members` rows name it. The rows that name the user stay.
+pub(crate) fn no_mail_user(row: &Row) -> bool {
+    text(row, "role") == Some(GUEST) || row.get("deleted") == Some(&Value::Bool(true))
+}
+
 /// Every row: no row has a null id.
 pub(crate) fn every_row() -> Expr {
     Expr::Not(Box::new(Expr::IsNull(field("id"))))

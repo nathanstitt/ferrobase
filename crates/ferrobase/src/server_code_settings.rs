@@ -88,6 +88,9 @@ pub struct ServerCodeSettings {
     pub before_commit_limit: Duration,
     /// `--transaction-hook-limit-ms`: the hooks of one transaction, and the guards of one batch, 5 s.
     pub transaction_hook_limit: Duration,
+    /// `--hook-wall-limit-ms`: the wall time of the hooks of one transaction, and of the guards of one batch; the
+    /// transaction limit for hooks when it is not given, never below it.
+    pub hook_wall_limit: Duration,
     /// `--guard-limit-ms`: the guards of one op, 100 ms.
     pub guard_limit: Duration,
     /// `--call-limit-ms`: an `after` hook and a job step, 10 s.
@@ -166,7 +169,7 @@ const fn size_key(key: &'static str) -> KeySpec {
 }
 
 impl ServerCodeSettings {
-    /// The 26 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// The 27 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool are keys
     /// of the shard.
     pub const KEYS: &'static [KeySpec] = &[
@@ -183,6 +186,7 @@ impl ServerCodeSettings {
         code_key("serverCode.hookLimitMs"),
         code_key("serverCode.beforeCommitLimitMs"),
         code_key("serverCode.transactionHookLimitMs"),
+        code_key("serverCode.hookWallLimitMs"),
         code_key("serverCode.guardLimitMs"),
         code_key("serverCode.callLimitMs"),
         code_key("serverCode.transactionLimitMs"),
@@ -270,7 +274,7 @@ impl ServerCodeSettings {
             // Set below: `listeners.calls`, else a quarter of the places of the threads (plan 3c-2, ruling 11).
             listener_calls: 1,
             listener_wait: self.listeners.wait,
-            // The guards read `guard` (one op) and `transaction` (one batch).
+            // The guards read `guard` (one op), and `transaction` and `wall` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
             // A Rust package of the server adds its declarations here later; the core declares none.
@@ -340,6 +344,7 @@ impl ServerCodeSettings {
             record: self.hook_limit,
             commit: self.before_commit_limit,
             transaction: self.transaction_hook_limit,
+            wall: self.hook_wall_limit,
             db_transaction: self.transaction_limit,
             guard: self.guard_limit,
             depth: self.hook_depth,
@@ -407,6 +412,10 @@ pub struct ServerCodeFlags {
     /// All `before` and `beforeCommit` hooks of one transaction, and all guards of one batch, in ms (default 5000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub transaction_hook_limit_ms: Option<u64>,
+    /// The wall time of all hooks of one transaction, and of all guards of one batch, in ms: a backstop beside the
+    /// limits above, which count CPU time (default: --transaction-hook-limit-ms; it cannot be below it).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub hook_wall_limit_ms: Option<u64>,
     /// The guards of one op, together, in ms (default 100).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub guard_limit_ms: Option<u64>,
@@ -672,6 +681,7 @@ impl ServerCodeFlags {
             1,
             size
         );
+        fill!(this, layers, registry, filled, hook_wall_limit_ms, "serverCode.hookWallLimitMs", "--hook-wall-limit-ms", 1, size);
         fill!(this, layers, registry, filled, guard_limit_ms, "serverCode.guardLimitMs", "--guard-limit-ms", 1, size);
         fill!(this, layers, registry, filled, call_limit_ms, "serverCode.callLimitMs", "--call-limit-ms", 1, size);
         fill!(this, layers, registry, filled, transaction_limit_ms, "serverCode.transactionLimitMs", "--transaction-limit-ms", 1, size);
@@ -736,6 +746,7 @@ impl ServerCodeFlags {
             (self.hook_limit_ms.is_some(), "serverCode.hookLimitMs"),
             (self.before_commit_limit_ms.is_some(), "serverCode.beforeCommitLimitMs"),
             (self.transaction_hook_limit_ms.is_some(), "serverCode.transactionHookLimitMs"),
+            (self.hook_wall_limit_ms.is_some(), "serverCode.hookWallLimitMs"),
             (self.guard_limit_ms.is_some(), "serverCode.guardLimitMs"),
             (self.call_limit_ms.is_some(), "serverCode.callLimitMs"),
             (self.transaction_limit_ms.is_some(), "serverCode.transactionLimitMs"),
@@ -771,7 +782,8 @@ impl ServerCodeFlags {
     /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
-    /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`.
+    /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`. A given `--hook-wall-limit-ms` below
+    /// `--transaction-hook-limit-ms` (the given value or its default).
     pub fn settings_with_sources(&self, filled: &FilledFrom) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
@@ -827,6 +839,17 @@ impl ServerCodeFlags {
                 bail!("{} ({value}) is above its largest value, {largest}", filled.named(flag));
             }
         }
+        // The wall limit for hooks is a backstop beside the CPU limits: below the transaction limit for hooks it would
+        // end a batch before the CPU budget does (ruling 5 of lane hook-limit-cpu). The default equals it.
+        if settings.hook_wall_limit < settings.transaction_hook_limit {
+            bail!(
+                "{} ({}) is below {} ({}): the wall limit for hooks cannot be below the transaction limit for hooks",
+                filled.named("--hook-wall-limit-ms"),
+                settings.hook_wall_limit.as_millis(),
+                filled.named("--transaction-hook-limit-ms"),
+                settings.transaction_hook_limit.as_millis()
+            );
+        }
         // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
         // item 4). The default is below `--write-runtimes` (0 for one write runtime); only a given value can be at or
         // above it (the ruling of review 7 of 3a, item 6).
@@ -869,6 +892,9 @@ impl ServerCodeFlags {
             hook_limit: ms(self.hook_limit_ms, 100),
             before_commit_limit: ms(self.before_commit_limit_ms, 100),
             transaction_hook_limit: ms(self.transaction_hook_limit_ms, 5000),
+            // Ruling 5 of lane hook-limit-cpu: the default follows the transaction limit for hooks, so that the worst hold
+            // of the writer does not grow.
+            hook_wall_limit: ms(self.hook_wall_limit_ms.or(self.transaction_hook_limit_ms), 5000),
             guard_limit: ms(self.guard_limit_ms, 100),
             call_limit: ms(self.call_limit_ms, 10_000),
             transaction_limit: ms(self.transaction_limit_ms, 1000),

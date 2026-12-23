@@ -325,6 +325,7 @@ pub const OPS: &[&str] = &[
     "user.delete",
     "user.end_sessions",
     "user.reset_mfa",
+    "user.password_reset_link",
     "session.token",
     "key.rotate",
     "key.rotate_master",
@@ -623,6 +624,11 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let UserArgs { user } = args(&op, given)?;
             let ended = auth.blocking(move |auth| ops::user_reset_mfa(auth, &actor, &user)).await?;
             Ok(json!({"sessionsEnded": ended}))
+        }
+        "user.password_reset_link" => {
+            let UserArgs { user } = args(&op, given)?;
+            let link = auth.blocking(move |auth| ops::user_password_reset_link(auth, &actor, &user)).await?;
+            serde_json::to_value(link).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
         }
         "app_password.list" => {
             let UserArgs { user } = args(&op, given)?;

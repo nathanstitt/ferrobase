@@ -114,7 +114,8 @@ pub struct EventFilter {
     pub limit: Option<u32>,
 }
 
-fn not_found() -> AuthError {
+/// `not_found` (404): no such user, or a deleted one (spec 6a, ruling 5).
+pub(crate) fn not_found() -> AuthError {
     AuthError::new("not_found", 404, "no such user")
 }
 
@@ -141,7 +142,8 @@ pub(crate) fn last_owner() -> AuthError {
 }
 
 /// The error of a system write of `users` (spec 6): the abort `last_superuser` of the trigger becomes the code
-/// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`.
+/// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`. The aborts of spec
+/// 6a become `user_deleted` (409) and `user_delete_refused` (403).
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
     match &error {
         WriteError::NotFound { .. } => not_found(),
@@ -151,6 +153,13 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
         }
         // The abort of the triggers `users_last_owner_*` (plan mail-1b, ruling R19).
         _ if error.to_string().contains("last_owner") => last_owner(),
+        // The aborts of the triggers `users_deleted_final` and `users_no_raw_delete` (spec 6a).
+        _ if error.to_string().contains("user_deleted") => {
+            AuthError::new("user_deleted", 409, "the user is deleted: only the name of the row can change")
+        }
+        _ if error.to_string().contains("user_delete_refused") => {
+            AuthError::new("user_delete_refused", 403, "a user is deleted only by the delete of auth")
+        }
         _ if error.to_string().contains("UNIQUE constraint failed") => conflict("the email or the username is in use"),
         _ => storage(error),
     }
@@ -306,7 +315,8 @@ pub(crate) fn note_from(
 }
 
 impl Auth {
-    /// The id of the user that `user` names: an id, or an email in any spelling (spec 26.2).
+    /// The id of the user that `user` names: an id, or an email in any spelling (spec 26.2). A deleted row is not found,
+    /// by its id or by an address (spec 6a, ruling 5).
     ///
     /// # Errors
     ///
@@ -317,7 +327,7 @@ impl Auth {
             .db
             .auth_read(move |conn| {
                 conn.query_row(
-                    "SELECT id FROM users WHERE id = ?1 OR (?2 IS NOT NULL AND email = ?2) LIMIT 1",
+                    "SELECT id FROM users WHERE deleted = 0 AND (id = ?1 OR (?2 IS NOT NULL AND email = ?2)) LIMIT 1",
                     params![text, email],
                     |row| row.get(0),
                 )
@@ -336,6 +346,21 @@ impl Auth {
         let id = id.to_string();
         let found = self.db.auth_read(move |conn| user_row(conn, &id)).map_err(storage)?;
         found.map(|(view, _)| view).ok_or_else(not_found)
+    }
+
+    /// True when the row `id` is there and in the state "deleted" (spec 6a): the seeds purge such a row before they make
+    /// the user again with its id. No row is false. For the seeds only: no route, socket op or CLI command calls it.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn user_is_deleted(&self, id: &str) -> AuthResult<bool> {
+        let id = id.to_string();
+        let deleted: Option<bool> = self
+            .db
+            .auth_read(move |conn| conn.query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0)).optional())
+            .map_err(storage)?;
+        Ok(deleted == Some(true))
     }
 
     /// Ends each session of `user` and each session that one of them started, and the user's pending steps, in `tx`.
@@ -420,9 +445,11 @@ impl Auth {
         let given_role = patch.role.clone();
         let change = patch.name.is_some() || patch.disabled == Some(false);
         let (disabling, set_superuser) = (patch.disabled == Some(true), patch.superuser.is_some());
+        // For each actor: a deleted row is `not_found` (spec 6a, ruling 5), also for a patch that would change nothing,
+        // such as a disable of the row that a delete disabled.
+        let target = self.target_row(id)?;
         match actor {
             Actor::User { .. } => {
-                let target = self.target_row(id)?;
                 for act in patch_acts(change, disabling, given_role.as_deref(), set_superuser) {
                     allow(&self.settings, actor, Some(&target), act)?;
                 }
@@ -865,9 +892,17 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
             let now = auth.timer.now_ms();
             auth.admin_write_step();
             let (refusal, first) = checked(auth, &actor, &id, Act::ResetPassword);
+            let kept = refusal.clone();
             let (_, ended) = auth
                 .db
                 .system_write_checked(first, Vec::new(), move |tx| {
+                    // A deleted user never gains a credential (spec 6a, Q2). The check is in the write: a delete after
+                    // the first read must not get the old address back into `_credentials`.
+                    let deleted: Option<bool> =
+                        tx.query_row("SELECT deleted FROM users WHERE id = ?1", [&id], |row| row.get(0)).optional()?;
+                    if deleted != Some(false) {
+                        return Err(kept.refuse(not_found()));
+                    }
                     tx.execute(
                         "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5) \
                          ON CONFLICT (user) DO UPDATE SET password = excluded.password, password_at = excluded.password_at",
@@ -967,15 +1002,34 @@ impl Auth {
     }
 }
 
-/// `user.delete`: a system delete of the `users` row. The trigger takes the private rows and the refresh secrets; this
-/// op ends the sessions in the same transaction, so each access token of the user fails at once (spec 29a).
+/// `user.delete`: the state "deleted" of the `users` row (spec 6a). The row stays with its id and its name; it loses its
+/// power, its address and its sign-in name. The trigger `users_auth_change_deleted` takes the private rows and the
+/// refresh secrets; this op deletes the user's rows of `group_members` and `app_passwords` and ends the sessions in the
+/// same transaction, so each access token of the user fails at once (spec 29a).
 ///
 /// # Errors
 ///
-/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `storage`.
+/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `last_owner`, `storage`.
 pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
     let id = auth.resolve_user(user)?;
     user_delete_from(auth, actor, &id, &cli_source())
+}
+
+/// The fields of the state "deleted" (spec 6a): `deleted` and `disabled` true, no power (`superuser` false, `role` the
+/// empty text, which `check_role` never gives), and no address or sign-in name, so both are free at once (Q2).
+fn deleted_state() -> Row {
+    [
+        ("deleted", DataValue::Bool(true)),
+        ("disabled", DataValue::Bool(true)),
+        ("superuser", DataValue::Bool(false)),
+        ("role", DataValue::Text(String::new())),
+        ("email", DataValue::Null),
+        ("username", DataValue::Null),
+        ("email_verified", DataValue::Bool(false)),
+    ]
+    .into_iter()
+    .map(|(field, value)| (field.to_string(), value))
+    .collect()
 }
 
 /// [`user_delete`] of the user `id`, with the source of the request in the event (R44).
@@ -986,15 +1040,47 @@ pub(crate) fn user_delete_from(auth: &Auth, actor: &Actor, id: &str, source: &So
     auth.admin_write_step();
     let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
     let (refusal, first) = checked(auth, &actor, &target, Act::Delete);
+    let op = Op::Update { collection: users()?, id: id.to_string().into(), set: deleted_state() };
     let (_, ended) = auth
         .db
-        .system_write_checked(first, vec![Op::Delete { collection: users()?, id: id.to_string().into() }], move |tx| {
+        .system_write_checked(first, vec![op], move |tx| {
+            // In the write, so a membership or an app password that came after the first read goes too. The change
+            // capture takes both deletes, so subscribers get them; `app_passwords_revoke` revokes each secret.
+            tx.execute("DELETE FROM group_members WHERE user = ?1", [&target])?;
+            tx.execute("DELETE FROM app_passwords WHERE user = ?1", [&target])?;
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "deleted", now)?;
             note_from(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}), &source)?;
             Ok(ended)
         })
         .map_err(|error| refusal.or(error, map_guard))?;
     auth.after_end(ended);
+    Ok(())
+}
+
+/// `not_deleted` (409): the purge of a row that is not deleted.
+fn not_deleted() -> AuthError {
+    AuthError::new("not_deleted", 409, "only a deleted user can be purged")
+}
+
+/// `user.purge` (spec 6a): removes the `users` row `id` in the auth scope, only when it is in the state "deleted". Only
+/// the seeds call it (a rerun makes the user again with the same id); no route, socket op or CLI command purges a user
+/// (Q4). The foreign keys of the app then act, and `users_auth_change_delete` finds no private row left.
+///
+/// # Errors
+///
+/// `not_found`, `not_deleted`, `storage`.
+pub fn user_purge(auth: &Auth, id: &str) -> AuthResult<()> {
+    let refusal = Refusal::default();
+    let first = {
+        let (kept, target) = (refusal.clone(), id.to_string());
+        move |tx: &Transaction<'_>| {
+            let deleted: Option<bool> = tx.query_row("SELECT deleted FROM users WHERE id = ?1", [&target], |row| row.get(0)).optional()?;
+            // No row: the delete op is `not_found` (`map_guard`).
+            if deleted == Some(false) { Err(kept.refuse(not_deleted())) } else { Ok(()) }
+        }
+    };
+    let op = Op::Delete { collection: users()?, id: id.to_string().into() };
+    auth.db.system_write_checked(first, vec![op], |_| Ok::<(), WriteError>(())).map_err(|error| refusal.or(error, map_guard))?;
     Ok(())
 }
 
@@ -1170,6 +1256,19 @@ pub fn api_token_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&str>
     let target = ferrobase_data::UserId::from(auth.resolve_user(user)?);
     let which = id.map_or(crate::api_tokens::WhichToken::All, crate::api_tokens::WhichToken::One);
     auth.api_token_revoke(&target, which, actor)
+}
+
+/// `user.password_reset_link` (plan 9-2, owner answer Q1): a reset token of the user, as R45 makes it, with no mail.
+/// The answer `{token, link, expiresAt}` is the only copy of the token; `link` is `None` when the app set no URL
+/// template of the kind. An invited user is refused: only the invite makes an invited user active.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `conflict` (the user is invited), `user_disabled`, `storage`.
+pub fn user_password_reset_link(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<InviteAnswer> {
+    let id = auth.resolve_user(user)?;
+    let issued = auth.password_reset_link_from(actor, &id, SendMail::default(), &cli_source())?;
+    Ok(InviteAnswer::from(issued))
 }
 
 /// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
@@ -1496,4 +1595,27 @@ pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> Auth
         })
         .map_err(storage)?;
     Ok(json!({"key": key, "value": value}))
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrobase_data::WriteError;
+
+    use super::map_guard;
+
+    /// Spec 6a: the aborts of the triggers `users_deleted_final` and `users_no_raw_delete` become codes of the same
+    /// names; the codes of spec 6 stay.
+    #[test]
+    fn map_guard_names_each_abort_of_the_user_triggers() {
+        for (abort, code, status) in [
+            ("user_deleted", "user_deleted", 409),
+            ("user_delete_refused", "user_delete_refused", 403),
+            ("last_superuser", "last_superuser", 409),
+            ("last_owner", "last_owner", 409),
+            ("disk I/O error", "storage", 500),
+        ] {
+            let error = map_guard(WriteError::Storage(abort.to_string()));
+            assert_eq!((error.code, error.status), (code, status), "{abort}");
+        }
+    }
 }

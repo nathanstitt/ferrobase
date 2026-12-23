@@ -297,7 +297,8 @@ async fn a_registration_clears_a_disable() {
     assert_eq!(auth.auth().push_targets(PushTargets::Users(std::slice::from_ref(&a.id)), 10).expect("targets").len(), 1);
 }
 
-/// D9: the trigger of the delete of a user removes its devices.
+/// D9 and spec 6a: the delete of a user (the state "deleted", through the trigger `users_auth_change_deleted`) removes
+/// its devices, and no device of the user is a push target. Another user keeps its device.
 #[tokio::test]
 async fn a_deleted_user_loses_the_devices() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -306,14 +307,11 @@ async fn a_deleted_user_loses_the_devices() {
     auth.auth().push_device_register(&a.id, android("tok-1"), None).expect("A two");
     auth.auth().push_device_register(&b.id, android("tok-2"), None).expect("B");
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id)), (2, 1));
-    let user = a.id.clone();
-    auth.database()
-        .system_write(Vec::new(), move |tx| {
-            tx.execute("DELETE FROM users WHERE id = ?1", [user])?;
-            Ok::<(), ferrobase_data::WriteError>(())
-        })
-        .expect("delete the user");
+    let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    ferrobase_auth::ops::user_delete(auth.auth(), &cli, &a.id).expect("delete the user");
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id)), (0, 1));
+    assert!(auth.auth().push_targets(PushTargets::Users(std::slice::from_ref(&a.id)), 10).expect("targets").is_empty());
+    assert_eq!(auth.auth().push_targets(PushTargets::Users(std::slice::from_ref(&b.id)), 10).expect("targets").len(), 1);
 }
 
 /// A sign-out everywhere (R5) and the sign-out of a user by a manager (R47) delete the devices of the user in the same

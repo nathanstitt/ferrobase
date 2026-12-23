@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
-    CollectionName, HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin, PackageName, Row,
-    Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
+    CollectionName, HookCall, HookDeadline, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin,
+    PackageName, Row, Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
 };
 use ferrobase_js::{
     Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, EngineCounts, Pool, PoolCounts, PoolSettings, RuntimeKind,
@@ -18,35 +18,68 @@ use ferrobase_js::{
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
 pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
-/// A hook timer whose time is the time of its creation plus what the test added with `advance`.
+/// The name of each runtime thread (`ferrobase_log::thread` in `runtime.rs`): `TestTimer::advance` moves its CPU clock.
+pub const RUNTIME_THREAD: &str = "ferrobase-js";
+
+/// A hook timer whose time is the time of its creation plus what the test added with `advance` or `advance_wall`. The
+/// CPU clock of a thread is zero plus what the test added for the name of the thread with `advance` or
+/// `advance_cpu_of`.
 pub struct TestTimer {
     base: Instant,
-    offset: Mutex<Duration>,
+    clocks: Mutex<Clocks>,
     held: bool,
+}
+
+#[derive(Default)]
+struct Clocks {
+    wall: Duration,
+    /// Each move of a CPU clock: the prefix of the names of the threads that it moves, and the time.
+    cpu: Vec<(String, Duration)>,
 }
 
 impl TestTimer {
     /// A timer at the time of now.
     pub fn new() -> Arc<TestTimer> {
-        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: false })
+        Arc::new(TestTimer { base: Instant::now(), clocks: Mutex::default(), held: false })
     }
 
     /// A timer at the time of now that holds each limit (`HookTimer::held`): the hook limits, the call limits, the
     /// turn limits and the wait of the queue end only when the test moves the timer (then `Pool::wake_limits_for_tests`
     /// for the waits that sleep), never by real time.
     pub fn held() -> Arc<TestTimer> {
-        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: true })
+        Arc::new(TestTimer { base: Instant::now(), clocks: Mutex::default(), held: true })
     }
 
-    /// Moves the time forward by `by`.
+    /// Moves the wall clock and the CPU clock of the runtime threads (named `ferrobase-js`) forward by `by`: the time
+    /// of a hook that runs on the CPU. The CPU clock of a serving thread does not move, so a move counts once.
     pub fn advance(&self, by: Duration) {
-        *self.offset.lock().unwrap() += by;
+        let mut clocks = self.clocks.lock().unwrap();
+        clocks.wall += by;
+        clocks.cpu.push((RUNTIME_THREAD.to_owned(), by));
+    }
+
+    /// Moves only the wall clock forward by `by`: the time of a hook that waits off the CPU.
+    pub fn advance_wall(&self, by: Duration) {
+        self.clocks.lock().unwrap().wall += by;
+    }
+
+    /// Moves only the CPU clock of the threads whose name starts with `prefix` forward by `by`. Only for serving
+    /// threads: the engine assumes that the CPU clock of a runtime thread does not pass its wall clock.
+    pub fn advance_cpu_of(&self, prefix: &str, by: Duration) {
+        self.clocks.lock().unwrap().cpu.push((prefix.to_owned(), by));
     }
 }
 
 impl HookTimer for TestTimer {
     fn now(&self) -> Instant {
-        self.base + *self.offset.lock().unwrap()
+        self.base + self.clocks.lock().unwrap().wall
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or_default();
+        let clocks = self.clocks.lock().unwrap();
+        Some(clocks.cpu.iter().filter(|(prefix, _)| name.starts_with(prefix.as_str())).map(|(_, by)| *by).sum())
     }
 
     fn held(&self) -> bool {
@@ -148,6 +181,7 @@ impl Driver {
             input: input.to_string(),
             origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
             deadline,
+            cpu: None,
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
             trace: ferrobase_js::TraceContext::capture(),
@@ -369,10 +403,12 @@ pub fn run_child(variable: &str, module: &str, name: &str) -> Child {
     }
 }
 
-/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call and its deadline (on the pool's timer).
+/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call, its wall end (on the pool's timer) and
+/// its CPU budget (the writer gives a nested call the deadline of its outer call).
 pub struct Nest {
     pub call: HookCall,
     pub deadline: Instant,
+    pub cpu: Option<Duration>,
 }
 
 /// A `TxServer` over a map of rows, which records each request.
@@ -470,7 +506,7 @@ impl TxServer for MemoryTx {
         match request {
             TxRequest::Sql { text, .. } if text == "wait:nest" => {
                 if let Some(nest) = self.nest.take() {
-                    let result = session.call(nest.call, self, nest.deadline);
+                    let result = session.call(nest.call, self, HookDeadline { cpu: nest.cpu, wall: nest.deadline }).reply;
                     self.nested.push(result);
                 }
                 TxReply::Done
@@ -628,8 +664,21 @@ pub fn far() -> Instant {
     Instant::now() + HANG_GUARD
 }
 
-/// Runs the hook call `call` of `session` on `tx` with `deadline` on a new thread: the test moves the timer while the
-/// call runs. The receiver gets the result, the session and the server.
+/// A hook call with a wall end only, and no CPU budget: the deadline of the tests of a lease whose limits come from a
+/// moved timer.
+pub trait CallUntil {
+    /// Runs `call` on `tx` until `wall` (on the clock of the deadlines of the session) and gives its reply.
+    fn call_until(&mut self, call: HookCall, tx: &mut dyn TxServer, wall: Instant) -> Result<HookReply, HookError>;
+}
+
+impl<S: HookSession + ?Sized> CallUntil for S {
+    fn call_until(&mut self, call: HookCall, tx: &mut dyn TxServer, wall: Instant) -> Result<HookReply, HookError> {
+        self.call(call, tx, HookDeadline { cpu: None, wall }).reply
+    }
+}
+
+/// Runs the hook call `call` of `session` on `tx` with the wall end `deadline` on a new thread: the test moves the timer
+/// while the call runs. The receiver gets the result, the session and the server.
 pub fn call_on_thread<S: HookSession + Send + 'static>(
     mut session: S,
     call: HookCall,
@@ -637,7 +686,7 @@ pub fn call_on_thread<S: HookSession + Send + 'static>(
     deadline: Instant,
 ) -> Receiver<(Result<HookReply, HookError>, S, MemoryTx)> {
     on_thread(move || {
-        let result = session.call(call, &mut tx, deadline);
+        let result = session.call_until(call, &mut tx, deadline);
         (result, session, tx)
     })
 }

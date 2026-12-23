@@ -10,6 +10,9 @@ export interface SecretKeyDefinition {
     description: string
 }
 
+/** One entry for a slot: a module path of the package, or the path with its place (`order`, default 0). */
+export type SlotEntryDefinition = string | { module: string; order?: number }
+
 /** The manifest of a package (spec 5). The server refuses a field that is not here. */
 export interface ManifestDefinition {
     name: string
@@ -35,6 +38,10 @@ export interface ManifestDefinition {
         help?: string
         /** Help tokens by name; the value is a `string` key of this package's `config`. */
         helpTokens?: Record<string, { setting: string }>
+        /** The slots that this package declares: `<path>#<Type>` by slot name. The slot is `<package>.<name>`. */
+        slotTypes?: Record<string, string>
+        /** Entries for slots, by `<definer>.<name>`: one entry or a list of at most 16. */
+        slots?: Record<string, SlotEntryDefinition | SlotEntryDefinition[]>
     }
     nativeModules?: string[]
 }

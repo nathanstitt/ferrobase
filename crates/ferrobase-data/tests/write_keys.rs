@@ -12,7 +12,7 @@ use std::{
 
 use ferrobase_data::{
     Clock, CollectionName, Commit, DEFAULT_WRITE_KEY_RETENTION, Database, HookError, Limit, Op, Operation, Options, PackageName, Row,
-    Schema, User, Value, WriteError, WriteKey, test_id,
+    Schema, TimeoutKind, User, Value, WriteError, WriteKey, test_id,
 };
 
 use crate::before;
@@ -93,7 +93,9 @@ fn counting(behaviour: Arc<Behaviour>) -> before::Hook {
         match row.get("title") {
             Some(Value::Text(title)) if title == "reject" => Err(before::rejected("no")),
             Some(Value::Text(title)) if title == "panic" => panic!("the hook broke"),
-            Some(Value::Text(title)) if title == "slow" && behaviour.slow_times_out.load(Ordering::SeqCst) => Err(HookError::Timeout),
+            Some(Value::Text(title)) if title == "slow" && behaviour.slow_times_out.load(Ordering::SeqCst) => {
+                Err(HookError::Timeout(TimeoutKind::Cpu))
+            }
             Some(Value::Text(title)) if title == "flaky" && behaviour.flaky_panics.load(Ordering::SeqCst) => panic!("the hook broke once"),
             _ => Ok(row),
         }

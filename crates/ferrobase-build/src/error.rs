@@ -633,6 +633,40 @@ pub enum BuildError {
         /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
         file: Box<str>,
     },
+    /// The `module` of a slot entry resolves to no file of its package (spec 14.5).
+    #[error(
+        "slot_entry_missing: the package {package} gives the module {module} to the slot {slot} in {file}, which resolves to no file of the package"
+    )]
+    SlotEntryMissing {
+        /// The package that gives the entry.
+        package: String,
+        /// The slot, `<definer>.<name>`.
+        slot: String,
+        /// The module as the manifest gives it, relative to the package directory.
+        module: String,
+        /// The file of the app that declares the entry, as for `SettingsComponentMissing`.
+        file: Box<str>,
+    },
+    /// A package gives an entry to a slot of a package that is neither itself nor one of its peers (spec 14.5).
+    #[error(
+        "slot_not_a_peer: the package {package} gives an entry to the slot {slot}, but {definer} is not the package itself or one of its peers"
+    )]
+    SlotNotAPeer {
+        /// The package that gives the entry.
+        package: String,
+        /// The slot, `<definer>.<name>`.
+        slot: String,
+        /// The package that the slot names.
+        definer: String,
+    },
+    /// A package gives an entry to a slot that no installed package declares (spec 14.5).
+    #[error("slot_unknown: the package {package} gives an entry to the slot {slot}, which no installed package declares")]
+    SlotUnknown {
+        /// The package that gives the entry.
+        package: String,
+        /// The slot, `<definer>.<name>`.
+        slot: String,
+    },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
     ManifestBundle {
@@ -653,6 +687,17 @@ pub enum BuildError {
         step: &'static str,
         /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
         /// `bundle.js` for the final chunk.
+        file: String,
+        /// What is wrong, with the line and column when SWC gives them.
+        reason: String,
+    },
+    /// An SWC pass of the web build cannot read a module: the `'worklet'` directives before React Compiler or the
+    /// worklets transform, or a module of Reanimated or worklets in an app with no `react-native-worklets`.
+    #[error("{file}: the web step {step} failed: {reason}")]
+    WebTransform {
+        /// The step: `worklet-directives` or `worklets`.
+        step: &'static str,
+        /// The file as the app shows it (relative to the app, or from its `node_modules` part).
         file: String,
         /// What is wrong, with the line and column when SWC gives them.
         reason: String,
@@ -858,8 +903,12 @@ impl BuildError {
             BuildError::HelpTokenTaken { .. } => "help_token_taken",
             BuildError::HelpCondition { .. } => "help_condition_unknown",
             BuildError::SettingsComponentMissing { .. } => "settings_component_missing",
+            BuildError::SlotEntryMissing { .. } => "slot_entry_missing",
+            BuildError::SlotNotAPeer { .. } => "slot_not_a_peer",
+            BuildError::SlotUnknown { .. } => "slot_unknown",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
+            BuildError::WebTransform { .. } => "web_transform",
             BuildError::StalePatch { .. } => "stale_patch",
             BuildError::PatchPackage { .. } => "patch_package",
             BuildError::NativeAsset { .. } => "native_asset",
@@ -923,6 +972,7 @@ impl BuildError {
             | BuildError::ManifestImport { file, .. }
             | BuildError::ManifestBundle { file, .. }
             | BuildError::NativeTransform { file, .. }
+            | BuildError::WebTransform { file, .. }
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
@@ -936,7 +986,13 @@ impl BuildError {
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             // The component names no file: the diagnostic names the file that declares the screen.
-            BuildError::SettingsComponentMissing { file, .. } => vec![whole(Some(file.as_ref()))],
+            BuildError::SettingsComponentMissing { file, .. } | BuildError::SlotEntryMissing { file, .. } => {
+                vec![whole(Some(file.as_ref()))]
+            }
+            // Only the manifest of a JS package gives slot entries (a Rust companion has no slot fields).
+            BuildError::SlotNotAPeer { package, .. } | BuildError::SlotUnknown { package, .. } => {
+                vec![whole(Some(&format!("packages/{package}/manifest.ts")))]
+            }
             BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
                 vec![whole(Some("package.json"))]
             }
@@ -1131,8 +1187,12 @@ mod tests {
             BuildError::HelpTokenTaken { token: text(), packages: vec![] },
             BuildError::HelpCondition { file: text(), setting: text() },
             BuildError::SettingsComponentMissing { package: text(), id: text(), component: text(), file: text().into() },
+            BuildError::SlotEntryMissing { package: text(), slot: text(), module: text(), file: text().into() },
+            BuildError::SlotNotAPeer { package: text(), slot: text(), definer: text() },
+            BuildError::SlotUnknown { package: text(), slot: text() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
+            BuildError::WebTransform { step: "worklets", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
             BuildError::PatchPackage { file: text(), reason: text() },
             BuildError::NativeAsset { file: text(), reason: text() },
@@ -1214,8 +1274,12 @@ mod tests {
                 | BuildError::HelpTokenTaken { .. }
                 | BuildError::HelpCondition { .. }
                 | BuildError::SettingsComponentMissing { .. }
+                | BuildError::SlotEntryMissing { .. }
+                | BuildError::SlotNotAPeer { .. }
+                | BuildError::SlotUnknown { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
+                | BuildError::WebTransform { .. }
                 | BuildError::StalePatch { .. }
                 | BuildError::PatchPackage { .. }
                 | BuildError::NativeAsset { .. }

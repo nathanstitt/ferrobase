@@ -457,6 +457,12 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 23: one `map(..).unwrap_or_default()` became `map_or_default(..)` for the Rust 1.98 lints (merge of main into
     // mail-2); the step is the same.
     (23, "68ea78d8aae1e087344edd4db0083fead0cb2c3db2067bae13a50efab9948340"),
+    // 24: the web build writes the worklet directives before the compiler too (G52): its key text has
+    // `worklet-directives=on`.
+    (24, "e379c7fb3497065bc08a20d8bc365d43ba7ce16ee7d8bfe83bcbcee0ac590449"),
+    // 25: `ClientPackage` has slot types, slot entries and optional peers (G32): a test literal of react_compiler.rs
+    // changed; the step is the same.
+    (25, "5c8ecb19e874d9550981aa5b3c4d266ba381aca272e239dae8632b1925cb893c"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes
