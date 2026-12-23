@@ -7,7 +7,8 @@
 //! copies a missing column then copies its name as text and applies with no error. With the setting off, a
 //! missing name is the error `no such column`. A text value is written with single quotes.
 //!
-//! Each connection also gets the chain of [`crate::authorizer`] as its one authorizer, with no layer.
+//! Each connection also gets the chain of [`crate::authorizer`] as its one authorizer, with no layer, and the SQL
+//! functions `fold` and `natural` of [`crate::text_keys`].
 //!
 //! `clippy.toml` disallows rusqlite's open functions everywhere else, so clippy finds any other open.
 #![expect(clippy::disallowed_methods, reason = "the one module that may open a connection: it turns double-quoted text off")]
@@ -90,10 +91,12 @@ pub fn open_in_memory() -> rusqlite::Result<Connection> {
     strict(Connection::open_in_memory()?)
 }
 
-/// Turns double-quoted text off for statements and for schema statements, and installs the authorizer chain.
+/// Turns double-quoted text off for statements and for schema statements, installs the authorizer chain, and
+/// registers the SQL functions `fold` and `natural` (`crate::text_keys`).
 fn strict(conn: Connection) -> rusqlite::Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, false)?;
     crate::authorizer::install(&conn, Vec::new());
+    crate::text_keys::register_text_functions(&conn)?;
     Ok(conn)
 }

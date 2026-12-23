@@ -563,7 +563,8 @@ async fn hello_races_revoke() {
         assert_eq!(ended.expect("the task ends").expect("the end"), 1);
         assert_eq!(auth.hub().session_connections(&session), 0, "a connection of the ended session: {first:?}");
         match first {
-            // The end came after the join: `ready` may go out before the close.
+            // The `hello` turn passed its close check before the end: `ready` goes out, then the close (an end after the
+            // join but before the check drops `ready`: `a_revoke_after_the_join_before_the_turn_check_sends_no_ready`).
             Ok(ready) if ready["t"] == "ready" => {
                 readies += 1;
                 assert_eq!(client.close_before_pong().await, Some(4003));
@@ -667,6 +668,34 @@ async fn a_revoke_between_the_read_and_the_join_refuses_the_hello() {
     assert_eq!(auth.hub().session_connections(&signed.session), 0);
 }
 
+/// The other side of the join: the `hello` joined the index, then an end comes before the turn checks for a hub close.
+/// The turn installs the hub-close receiver before that check, so it sees the end: no `ready`, only the close.
+#[tokio::test]
+async fn a_revoke_after_the_join_before_the_turn_check_sends_no_ready() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let join = auth.hub().hold_hello_joins().await;
+    let mut client = Client::connect_raw(auth.port()).await;
+    client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": signed.access_token})).await;
+    auth.hub().until("a hello at the join", |hub| hub.hellos_at_join() == 1).await;
+    let turn = auth.hub().hold_turn_sends().await;
+    drop(join);
+    auth.hub().until("the hello turn at the gate", |hub| hub.turns_at_send() == 1).await;
+    assert_eq!(auth.hub().session_connections(&signed.session), 1);
+    let service = auth.auth().clone();
+    let session = signed.session.clone();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+        .await
+        .expect("the task ends")
+        .expect("the end");
+    assert_eq!(ended, 1);
+    drop(turn);
+    let first = client.next_or_close().await;
+    assert_eq!(first, Err(Some(4003)), "{first:?}");
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
+}
+
 /// Spec 6a, [`hello_races_a_user_delete`] made sure with a gate: the `hello` read the live session, then the delete of
 /// its user commits before the `hello` joins the index. The `hello` is refused and closes with 4003; the hub holds no
 /// connection of the session. The user's open socket of before closes with 4003 too.
@@ -716,6 +745,31 @@ async fn a_role_change_between_the_read_and_the_join_gives_the_new_role() {
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(ready["user"]["role"], "admin", "{ready}");
+}
+
+/// The gap that [`hello_races_revoke`] rarely hits after its `ready` (CI run 50972754949), made sure with a gate: the
+/// task polled the close of the hub before the end, then read a client frame that came after the end. The task does
+/// not handle that frame: it closes with 4003, and the `ping` gets no `pong`.
+#[tokio::test]
+async fn a_revoke_between_a_frame_read_and_its_handling_closes_first() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (mut client, ready) = auth.socket(&signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let gate = auth.hub().hold_frame_handles().await;
+    client.send(json!({"t": "ping"})).await;
+    auth.hub().until("a frame at the gate", |hub| hub.frames_at_handle() == 1).await;
+    let service = auth.auth().clone();
+    let session = signed.session.clone();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+        .await
+        .expect("the task ends")
+        .expect("the end");
+    assert_eq!(ended, 1);
+    drop(gate);
+    assert_eq!(client.close_before_pong().await, Some(4003));
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
 }
 
 /// The positive control of [`hello_races_revoke`]: a `hello` with no end counts one connection of its session.

@@ -292,6 +292,11 @@ struct Probe {
     decisions: Arc<tokio::sync::RwLock<()>>,
     /// The decisions that wait at that gate now.
     at_decision: AtomicUsize,
+    /// Each turn takes a read guard after it made its frames (with the channel messages it drained), before it sends
+    /// them; `Hub::hold_turn_sends` holds the write guard.
+    sends: Arc<tokio::sync::RwLock<()>>,
+    /// The turns that wait at that gate now.
+    at_send: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -323,6 +328,13 @@ async fn wait_at_frame(hub: &Hub) {
 async fn wait_at_decision(hub: &Hub) {
     let probe = &hub.slots.probe;
     wait_at_gate(hub, &probe.decisions, &probe.at_decision).await;
+}
+
+/// Waits while a test holds the gate of the turn sends (`Hub::hold_turn_sends`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_send(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    wait_at_gate(hub, &probe.sends, &probe.at_send).await;
 }
 
 /// Waits while a test holds `gate`, with one more in `count` for the time of the wait.
@@ -1057,6 +1069,22 @@ impl Hub {
     #[must_use]
     pub fn hellos_at_join(&self) -> usize {
         self.slots.probe.at_join.load(Ordering::SeqCst)
+    }
+
+    /// Makes each turn of each connection wait after it made its frames (with the channel messages it drained), before
+    /// it sends them, until the guard is dropped. The gate stops every turn (the `hello` turn too), not only the turn
+    /// that a test aims at. A test hook: a revoke in that gap must keep the data of the turn from the client (1c spec
+    /// section 9.4).
+    #[cfg(feature = "test-support")]
+    pub async fn hold_turn_sends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.sends.clone().write_owned().await
+    }
+
+    /// The turns that wait at the gate of [`Hub::hold_turn_sends`] now. A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn turns_at_send(&self) -> usize {
+        self.slots.probe.at_send.load(Ordering::SeqCst)
     }
 
     /// Makes each client text or binary frame wait between its read (from the socket or from the queue of frames) and
@@ -4326,7 +4354,7 @@ impl Connection {
     }
 
     /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
-    /// query and the waiting commit (and the permits they wait for), the re-run, the session (its
+    /// query and the waiting commit (and the permits they wait for), the re-run, the calls in flight, the session (its
     /// subscriptions and its registration in the hub), the channel of commits, and its places in the limits.
     /// A second call finds nothing left.
     fn release(&mut self) {
@@ -4336,6 +4364,10 @@ impl Connection {
         self.channel_subs.clear();
         self.pending_channels.clear();
         self.channel_rules.abort_all();
+        // A call that started before a revoke must not run on after the connection ended. The drop of the connection
+        // aborts them too (its `JoinSet`); this is earlier, before the close frame and its handshake.
+        self.calls.abort_all();
+        self.call_ids.clear();
         self.session = None;
         self.new_commits = None;
         self.commits = None;
@@ -5157,6 +5189,18 @@ async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Opt
     }
 }
 
+/// The frames of a turn after a hub close (fail closed): only the `error`s of an auth refusal with a frame id (a
+/// refused `token` frame, or a frame that the actor check refused), which tell the client why it closes. Commits,
+/// results, channel messages and all other frames, other errors too, are dropped: data that the turn made must not reach
+/// a revoked client.
+fn only_auth_refusals(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    let refusals = [AuthRefusal::SessionEnded, AuthRefusal::UserDisabled, AuthRefusal::InvalidToken, AuthRefusal::TokenExpired];
+    outgoing.retain(
+        |frame| matches!(frame, ServerMessage::Error { code, id: Some(_), .. } if refusals.iter().any(|refusal| refusal.code() == code)),
+    );
+    outgoing
+}
+
 /// The close of a connection that the hub dropped: the code of a revoke, or 1013 for one that fell behind.
 async fn close_dropped(socket: &mut Socket, connection: &mut Connection, revoke: Option<HubClose>, commit_buffer: usize) {
     match revoke {
@@ -5639,11 +5683,30 @@ async fn serve(
         if connection.closing {
             break;
         }
-        let outgoing = connection.with_channel_frames_first(outgoing);
+        // The channel messages are drained first, then the check of a drop: a message published after a revoke can be in
+        // the queue (a channel subscription stays in the hub's table until `release`), and the select may have polled
+        // the hub close before the end. After the hub dropped the connection the turn fails closed: only the `error` of
+        // an auth refusal with a frame id goes out, before the close; no data that the turn made reaches the client. The
+        // feed of a `hello` that joined the hub in this turn is installed before the check, so an end after the join
+        // also drops its `ready`. A drop during the send is the filter of `send_all`.
         if let Some(feed) = connection.new_commits.take() {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
             connection.dropped = Some(feed.dropped);
+        }
+        let outgoing = connection.with_channel_frames_first(outgoing);
+        #[cfg(feature = "test-support")]
+        wait_at_send(&connection.hub).await;
+        let dropped = connection.dropped.as_deref().is_some_and(|dropped| dropped.load(Ordering::SeqCst));
+        if dropped
+            && let Some(end) =
+                HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
+        {
+            let outgoing = only_auth_refusals(outgoing);
+            if send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()).await {
+                end.close(&mut socket, &mut connection, commit_buffer).await;
+            }
+            break;
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes

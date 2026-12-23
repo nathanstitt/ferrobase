@@ -17,12 +17,20 @@ const FOLDER: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, COPY
 /// The methods of a resource with no row: the context root, the principal and a home.
 const READ_ONLY: &str = "OPTIONS, PROPFIND, REPORT";
 
+/// The methods of a calendar.
+const CALENDAR: &str = "OPTIONS, PROPFIND, PROPPATCH, DELETE, REPORT, LOCK, UNLOCK";
+
+/// The methods of a calendar object.
+const CAL_OBJECT: &str = "OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, LOCK, UNLOCK";
+
 /// The `Allow` value of `resource`.
 #[must_use]
 pub fn allow_of(resource: &Resource) -> &'static str {
     match resource {
         Resource::File(..) => FILE,
         Resource::Folder(..) | Resource::FileEntryRoot(_) => FOLDER,
+        Resource::Calendar(_) => CALENDAR,
+        Resource::CalObject(..) => CAL_OBJECT,
         _ => READ_ONLY,
     }
 }

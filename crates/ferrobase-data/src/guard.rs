@@ -125,6 +125,9 @@ const READ_PRAGMAS: &[&str] = &[
     "freelist_count",
     "encoding",
     "busy_timeout",
+    // The virtual table modules of the connection: a read as a user reads them before its read layer is on, so its scan
+    // refuses their names (plan user-sql-read). It has no value form.
+    "module_list",
 ];
 
 /// True for a pragma that reads only, by the two lists. The name can have a schema (`main.table_info`).

@@ -1,0 +1,19 @@
+{
+  "cases": [
+    {
+      "window": ["2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"],
+      "caps": { "walk": 10 },
+      "walk_cut": true,
+      "steps_used": 11,
+      "instances": []
+    },
+    {
+      "window": ["2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"],
+      "walk_cut": false,
+      "instances": [
+        { "comp": 1, "start": "2026-01-10T09:00:00Z", "end": "2026-01-10T10:00:00Z", "recurrence_id": "2026-01-10T09:00:00Z", "all_day": false, "status": null, "transp": null },
+        { "comp": 1, "start": "2026-01-11T09:00:00Z", "end": "2026-01-11T10:00:00Z", "recurrence_id": "2026-01-11T09:00:00Z", "all_day": false, "status": null, "transp": null }
+      ]
+    }
+  ]
+}

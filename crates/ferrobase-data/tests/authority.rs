@@ -504,6 +504,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
+    ("server_read::Database::find_records_within", Bound::Authority),
     ("server_read::Database::find_records_expanded", Bound::Authority),
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
@@ -702,6 +703,24 @@ const ENTRIES: &[(&str, Bound)] = &[
     // Plan 9-1, Task 3: the sizes of the pool of readers, and its idle count for the tests; no row.
     ("database::Database::readers", Bound::NoRows),
     ("database::Database::idle_readers_for_tests", Bound::NoRows),
+    // Plan user-sql-read, Task 7: the statistics of the planner (`sqlite_stat1` only), the trace of the reads of a
+    // test, and the count of readers that the pool opened; no row of a collection.
+    ("database::Database::optimize_now", Bound::NoRows),
+    ("database::Database::trace_reads_for_tests", Bound::NoRows),
+    ("database::Database::readers_opened_for_tests", Bound::NoRows),
+    // Plan user-sql-read: a read with SQL as a user. Each entry takes the user and runs under the read layer and the
+    // fragments of that user's rules (design sections 2 to 9).
+    ("database::Database::begin_user_read", Bound::User),
+    ("database::Database::fragment_for_tests", Bound::User),
+    ("database::Database::fragments_for_tests", Bound::User),
+    ("database::Database::fragment_rows_for_tests", Bound::User),
+    ("database::Database::read_once_for_tests", Bound::User),
+    ("database::Database::explain_once_for_tests", Bound::User),
+    (
+        "database::Database::prepare_statement_for_tests",
+        Bound::Unruled("test support only (feature `test-support`): prepares a statement under the read layer and runs nothing"),
+    ),
+    ("database::Database::wait_readers_free_for_tests", Bound::NoRows),
     ("database::Database::leave_read_only", Bound::NoRows),
     ("database::Database::hold_next_write_for_tests", Bound::NoRows),
     (
@@ -750,7 +769,10 @@ fn each_public_row_access_takes_an_authority() {
         let signature = &entry.signature;
         match bound {
             Bound::Authority => assert!(signature.contains("authority: &Authority"), "{}: {signature}", entry.key),
-            Bound::User => assert!(signature.contains("user: &User"), "{}: {signature}", entry.key),
+            // A read session as a user (`begin_user_read`) keeps its user for the life of the read, so it takes it by value.
+            Bound::User => {
+                assert!(signature.contains("user: &User") || signature.contains("user: User"), "{}: {signature}", entry.key);
+            }
             Bound::Unruled(why) => assert!(!why.is_empty()),
             Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{}: {signature}", entry.key),
             Bound::Requests => {

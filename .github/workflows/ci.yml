@@ -632,11 +632,11 @@ jobs:
             - run: pnpm exec tsc --noEmit
               working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The generated files of each package of the example app are current: `ferrobase types` writes nothing that
-            # changes them. The env file of `drive` also holds the registry types of its peer `dav`; its
-            # `tsconfig.ferrobase.json` holds the paths of its peer `notes`, and `ferrobase-installed.json` is the list
-            # that the vite plugin reads.
+            # changes them. The env files of `drive` and `calendar` also hold the registry types of their peer `dav`; the
+            # `tsconfig.ferrobase.json` of `drive` holds the paths of its peer `notes`, and `ferrobase-installed.json` is the
+            # list that the vite plugin reads.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
+            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/calendar/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit

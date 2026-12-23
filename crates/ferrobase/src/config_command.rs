@@ -614,6 +614,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
         "serverCode.migrationStepLimitMs" => plain(millis(code.migration_step_limit)),
+        "serverCode.readHoldMaxMs" => plain(millis(code.read_hold_max)),
         "routes.calls" => derived(json!(code.route_calls)),
         "routes.waitMs" => plain(millis(code.route_wait)),
         "routes.bodyLimitMb" => plain(json!(code.route_body_limit_mb)),

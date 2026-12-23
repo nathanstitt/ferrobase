@@ -119,7 +119,7 @@ impl TestAuthenticator {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// From now on, `token` is refused with `refusal`.
+    /// From now on, `token` is refused with `refusal`: its `hello`, its recheck, and the `token` frame of its session.
     pub fn refuse(&self, token: &str, refusal: AuthRefusal) {
         self.state().refusals.insert(token.to_string(), refusal);
     }
@@ -235,6 +235,9 @@ impl Authenticator for TestAuthenticator {
         let id = match binding {
             Binding::Session(id) | Binding::ApiToken(id) => id,
         };
+        if let Some(refusal) = state.refusals.get(id) {
+            return Err(refusal.clone());
+        }
         if state.ended.contains(id) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -1309,11 +1312,42 @@ pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> Tes
 pub struct Gate {
     permits: Arc<tokio::sync::Semaphore>,
     reached: Arc<tokio::sync::watch::Sender<usize>>,
+    /// The calls that were dropped (aborted) while they waited at the gate.
+    dropped: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+/// Counts a call that is dropped while it waits at a [`Gate`]; `pass` disarms it when the call passes.
+struct WaitAtGate<'a>(Option<&'a tokio::sync::watch::Sender<usize>>);
+
+impl Drop for WaitAtGate<'_> {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.0 {
+            dropped.send_modify(|count| *count += 1);
+        }
+    }
 }
 
 impl Gate {
     fn new() -> Gate {
-        Gate { permits: Arc::new(tokio::sync::Semaphore::new(0)), reached: Arc::new(tokio::sync::watch::Sender::new(0)) }
+        Gate {
+            permits: Arc::new(tokio::sync::Semaphore::new(0)),
+            reached: Arc::new(tokio::sync::watch::Sender::new(0)),
+            dropped: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+
+    /// Waits until `n` calls were dropped while they waited at the gate: their task was aborted (with `HANG_GUARD` as the
+    /// limit of a hang).
+    ///
+    /// # Panics
+    ///
+    /// When they are not dropped within `HANG_GUARD`.
+    pub async fn wait_dropped(&self, n: usize) {
+        let mut dropped = self.dropped.subscribe();
+        let waiting = dropped.wait_for(|count| *count >= n);
+        if tokio::time::timeout(HANG_GUARD, waiting).await.is_err() {
+            panic!("{n} calls were not dropped at the gate");
+        }
     }
 
     /// Lets one waiting call pass (or the next one to come).
@@ -1341,9 +1375,11 @@ impl Gate {
 
     async fn pass(&self) {
         self.reached.send_modify(|count| *count += 1);
+        let mut waiting = WaitAtGate(Some(&self.dropped));
         if let Ok(permit) = self.permits.acquire().await {
             permit.forget();
         }
+        waiting.0 = None;
     }
 }
 
