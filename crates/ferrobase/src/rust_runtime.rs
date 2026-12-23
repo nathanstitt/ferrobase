@@ -1103,7 +1103,7 @@ pub fn offline_states(data: &std::path::Path, rust: &[&str]) -> anyhow::Result<V
 #[cfg(test)]
 mod tests {
     //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
     use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
@@ -1599,13 +1599,19 @@ mod tests {
         let (result, _ends) = start_probes(false).await;
         let running = result.expect("both start");
         let name = |package: &str| running.peers.get::<str>(package).map(|handle| handle.to_string());
+        // The packages whose offboard steps a user delete runs (plan offboard, F11).
+        let started = || running.started.snapshot().keys().map(ToString::to_string).collect::<BTreeSet<_>>();
+        let set = |names: &[&str]| names.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
         assert_eq!((name("aaprobe"), name("zzprobe")), (Some("aaprobe".to_string()), Some("zzprobe".to_string())));
+        assert_eq!(started(), set(&["aaprobe", "zzprobe"]));
 
         assert!(running.stop_one(&PackageName::parse("aaprobe").unwrap()).await, "aaprobe had services");
         assert_eq!((name("aaprobe"), name("zzprobe")), (None, Some("zzprobe".to_string())), "only aaprobe is out");
+        assert_eq!(started(), set(&["zzprobe"]), "a stopped package has no offboard step");
 
         running.stop().await;
         assert_eq!(name("zzprobe"), None, "no entry after the stop");
+        assert_eq!(started(), set(&[]), "no offboard step after the stop");
     }
 
     /// A package that records its start and gives no service.

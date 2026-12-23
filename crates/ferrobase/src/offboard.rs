@@ -28,7 +28,8 @@ impl StartedPackages {
         self.table.write().unwrap_or_else(PoisonError::into_inner).remove(package);
     }
 
-    fn snapshot(&self) -> BTreeMap<PackageName, Arc<PackageScope>> {
+    /// The started packages now, each with its scope.
+    pub(crate) fn snapshot(&self) -> BTreeMap<PackageName, Arc<PackageScope>> {
         self.table.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
