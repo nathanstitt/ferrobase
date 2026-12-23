@@ -53,7 +53,7 @@ fn entry(parent: Option<&str>) -> AuditEntry {
 }
 
 /// The set of the tests: `shared` and `chain` (parent `group_id`) and `memo` (no parent). `loose` is not registered.
-fn set() -> AuditSet {
+pub(crate) fn set() -> AuditSet {
     AuditSet::new([
         (name("demo/shared"), entry(Some("group_id"))),
         (name("demo/chain"), entry(Some("group_id"))),
@@ -61,7 +61,7 @@ fn set() -> AuditSet {
     ])
 }
 
-fn schema_with(audit: AuditSet) -> Schema {
+pub(crate) fn schema_with(audit: AuditSet) -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &demo()).unwrap()).unwrap();
     schema.set_audit(audit);
@@ -69,7 +69,7 @@ fn schema_with(audit: AuditSet) -> Schema {
     schema
 }
 
-fn user(short: &str) -> User {
+pub(crate) fn user(short: &str) -> User {
     ferrobase_data::test_user(test_id(short), "member")
 }
 
@@ -89,7 +89,7 @@ fn insert(collection: &str, id: &str, pairs: &[(&str, Value)]) -> Op {
 
 /// The database of the module doc, with the set `audit`: the group `g1` with carol, dave a superuser, the rows `s1` of
 /// `shared`, `c1` of `chain` and `o1` of `memo`, each written with full authority.
-fn open(audit: AuditSet) -> (Database, tempfile::TempDir) {
+pub(crate) fn open(audit: AuditSet) -> (Database, tempfile::TempDir) {
     let dir = ferrobase_testlog::private_tempdir();
     let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema_with(audit.clone()), options).unwrap();

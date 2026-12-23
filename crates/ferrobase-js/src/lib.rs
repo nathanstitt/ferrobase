@@ -64,6 +64,7 @@ mod stack;
 mod table;
 mod tokens;
 mod trace;
+mod user_reads;
 mod watchdog;
 mod web;
 mod web_crypto;

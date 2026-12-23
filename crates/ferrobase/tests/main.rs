@@ -141,6 +141,7 @@ mod operation_live;
 mod operation_native;
 mod operation_ota;
 mod operation_start;
+mod optimize_open;
 mod org_logs;
 mod ota_command;
 mod ota_http;

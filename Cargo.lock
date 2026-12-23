@@ -2263,6 +2263,7 @@ name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "caseless",
  "chacha20",
  "data-encoding",
  "ferrobase-data",

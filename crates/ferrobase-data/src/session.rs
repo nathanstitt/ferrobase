@@ -285,11 +285,14 @@ pub enum Limit {
     /// The wall limit for hooks: the wall time of all outermost hook calls of one transaction, together. The backstop of
     /// the limits that count CPU time, so that a hook that blocks or waits still ends.
     HookWall,
+    /// The work of one statement of a read as a user (`timeoutMs`): its prepare and the steps of all its batches, not
+    /// the wait between two batches.
+    ReadStatement,
 }
 
 impl Limit {
-    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or
-    /// `seat` or `hook_wall`.
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch`,
+    /// `seat`, `hook_wall` or `read_statement`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -301,6 +304,7 @@ impl Limit {
             Limit::GuardBatch => "guard_batch",
             Limit::Seat => "seat",
             Limit::HookWall => "hook_wall",
+            Limit::ReadStatement => "read_statement",
         }
     }
 }
@@ -400,6 +404,11 @@ pub struct HookLimits {
     pub guard: Duration,
     /// The deepest hook chain: a write at a greater depth fails.
     pub depth: u8,
+    /// The default work budget of one statement of a read as a user (`timeoutMs`, 1 to 30,000 ms): its prepare and the
+    /// steps of all its batches, not the wait between two batches.
+    pub read_statement: Duration,
+    /// The longest `holdMs` of a read as a user: the most time that it holds its snapshot (`--read-hold-max-ms`).
+    pub read_hold_max: Duration,
 }
 
 impl Default for HookLimits {
@@ -412,6 +421,8 @@ impl Default for HookLimits {
             db_transaction: Duration::from_secs(1),
             guard: Duration::from_millis(100),
             depth: 8,
+            read_statement: crate::user_read::MAX_READ_TIMEOUT,
+            read_hold_max: Duration::from_secs(600),
         }
     }
 }
