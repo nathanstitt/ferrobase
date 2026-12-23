@@ -3556,8 +3556,9 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<String, DbError>>,
     },
-    /// A KV write outside a transaction: its own small write transaction on `_kv` only, with no sequence number and no
-    /// `Commit` (ruling 20). `claim` is the claim of the request of a call (spec 8.9).
+    /// A KV write outside a transaction: its own small write transaction on `_kv` only (a counted limit hit: on
+    /// `_kv_limits` only), with no sequence number and no `Commit` (ruling 20). `claim` is the claim of the request of a
+    /// call (spec 8.9).
     Kv {
         op: crate::kv::KvOp,
         claim: Option<Arc<WriteClaim>>,

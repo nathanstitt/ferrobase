@@ -28,7 +28,8 @@ export interface TestServer {
      * `X-Forwarded-For: <address>`. Only for a server of `startServer({ trustProxy: true })`: the loopback address is then
      * the trusted proxy, so the server reads `X-Forwarded-For` of the test's own requests, and `ctx.client` is `address`.
      * Rejects, and sends nothing, when the server has no trusted proxy (it would ignore the header) or when `address` is no
-     * IP address.
+     * IP address. An IPv6 zone (`fe80::1%eth0`) has no meaning to the server: it drops the zone, so `ctx.client.address`
+     * has none. Do not use a zone.
      */
     fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {

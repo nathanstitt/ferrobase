@@ -449,8 +449,9 @@ pub enum TxRequest {
     /// `jobs.enqueue` (spec 11.2): the job is a row of `_jobs` in the transaction, and exists exactly when it commits.
     /// The answer is [`TxReply::Enqueued`]. A guard gets `unavailable_here`.
     Enqueue(crate::jobs::NewJob),
-    /// One KV operation (ruling 20): a set or a delete is a row of `_kv` in the transaction, and exists exactly when it
-    /// commits. The answer is [`TxReply::Kv`]. A guard gets `unavailable_here`.
+    /// One KV operation (ruling 20): a set or a delete is a row of `_kv` in the transaction, and a counted limit hit is a
+    /// count in `_kv_limits`; each exists exactly when the transaction commits. The answer is [`TxReply::Kv`]. A guard
+    /// gets `unavailable_here`.
     Kv(crate::kv::KvOp),
     /// `seed.owned` (ruling 26): whether the row is in `_seeded` for (`package`, `env`). The answer is
     /// [`TxReply::Allowed`]. A guard gets `unavailable_here`.

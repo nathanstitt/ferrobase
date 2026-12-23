@@ -1,4 +1,4 @@
-//! `kv` of `ferrobase:server` (plan 3b, rulings 20 and 21; Task 8, a security task): the four operations, the package that
+//! `kv` of `ferrobase:server` (plan 3b, rulings 20 and 21; Task 8, a security task): the five operations, the package that
 //! Rust adds, the join of a KV write to a transaction, the refusal in a guard and at the load, the limits, and a request
 //! that no `toJSON` of the app can rewrite.
 //!

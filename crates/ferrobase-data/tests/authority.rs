@@ -573,7 +573,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::ensure_backup_owner_id", Bound::Unruled("writes `_meta` only: the backup owner id, at the first backup")),
     ("database::replace_backup_owner_id", Bound::Unruled("writes `_meta` only: a new backup owner id, for a restored database")),
     ("raw_sql::run_unstamped", Bound::Unruled("raw SQL of a data step: no rule, under the raw layer of the authorizer, in a migration")),
-    ("database::Database::kv", Bound::Unruled("the `_kv` table of the server only: no row of a collection")),
+    ("database::Database::kv", Bound::Unruled("the `_kv` and `_kv_limits` tables of the server only: no row of a collection")),
     (
         "database::Database::files",
         Bound::Unruled(
