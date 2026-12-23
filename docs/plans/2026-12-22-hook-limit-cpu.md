@@ -88,6 +88,19 @@ watchdog; the load limit and the data step limit are large. None of them is a pe
     call after that reload, so a reload does not use the hook's budget.
 13. The guards inside a transaction (`run_guards`) share the op's record CPU budget, as they share its deadline today.
     The CPU budget of an op is the record limit less the CPU that the earlier hooks and guards of the op used.
+14. The load limit (`--runtime-load-limit-ms`, 5 s). The owner added it to the scope through the coordinator on
+    2026-12-22. It has the same flaw: the test `native_loops::a_load_in_a_native_loop_past_the_limit_abandons_the_thread`
+    failed in a loaded full run. The cause: the limit is armed before `start_runtime`, so the runtime start and the
+    OS scheduler count against it. Ruling: do both fixes.
+    (a) Arm the load limit when the entry module of the first package starts, after `start_runtime` settled. The
+    `ferrobase:runtime` glue is our code, not the app's.
+    (b) The load limit counts the CPU time of the runtime thread: in the interrupt handler, and in the `past()` checks
+    after each evaluation and each job drain. A wall backstop of 2 x the load limit counts from the same point.
+    The backstop is also the end that `RuntimeThread::running` gives the watchdog. So a native loop that never polls
+    is abandoned at the backstop plus `THREAD_GRACE`. A load on the real clock (a thread start, a recreation,
+    `eval_for_tests`) reads the real thread CPU clock (`SystemTimer`), not the clock of the timer. A load inside the
+    time of a call keeps the call's wall deadline as a further end. The error does not change: `LoadError::Timeout`,
+    code `timeout`. Cost if wrong: one more wall backstop number. Loads do not hold the writer.
 
 ## Global constraints
 
@@ -221,11 +234,29 @@ README limits table.
   the new row and says CPU time. Section 14 codes if it lists limits. Section 18, decision 5 says "Each is wall time":
   change it, with the date. Add the rulings to section 18.1 if that is where rulings go.
 - README: the limits table rows say "CPU time" and the new row; the paragraph "When a hook passes its limit".
+- The load limit (ruling 14): spec section 7 (where the load limit is), section 13 row, README row of
+  `--runtime-load-limit-ms`. Task 5 runs after Task 6.
+
+## Task 6: the load limit counts CPU time from the entry module
+
+Files: `crates/ferrobase-js/src/engine.rs` (`Unit::load`, the reload of `start_write`, `arm`, the `running` end),
+`crates/ferrobase-js/tests/native_loops.rs`, the load tests (`crates/ferrobase-js/tests/load.rs`).
+
+- Ruling 14. Use the CPU end and the cheap check of Task 3 (ruling 8) for the load end too.
+- Tests: a load whose `start_runtime` part is slow on the wall clock still loads (a test timer moves the wall clock
+  past the load limit during the glue step, or an equal seam). A CPU-bound load (`for(;;){}` in the entry module) with
+  `SystemTimer` ends `timeout`. A load that waits off-CPU past the load limit but under the backstop loads (test timer).
+- `a_load_in_a_native_loop_past_the_limit_abandons_the_thread`: make it independent of the machine load. The part
+  before the native loop uses microseconds of CPU, so the CPU limit cannot end it. Give it a load limit whose backstop
+  is large against a scheduling delay (for example 500 ms, so the backstop is 1 s). Keep the assertion
+  `RESULT timeout 1`. A comment says why the result does not depend on the load. Correct the note on the cost of one
+  row of the table test.
 
 ## SDD ledger
 
 | # | Date | Entry |
 |---|---|---|
 | 1 | 2026-12-22 | Rulings 1-11 above, by the lane controller. |
+| 4 | 2026-12-22 | Owner (via coordinator): add the load limit to the scope (ruling 14, Task 6). Order: 1, 2, 3, 4, 6, 5. |
 | 3 | 2026-12-22 | Owner (via coordinator): accepted 1-2, 4-5 of the sent items; the wall limit default equals the transaction hook limit (5 s), so the worst writer hold stays 5 s. Record in the spec. |
 | 2 | 2026-12-22 | Fact-check pass: facts corrected; rulings 5 (default follows the transaction limit), 6 (JS reason), 11 (advance moves runtime CPU only), 12, 13 added. Small differences of the CPU and monotonic clocks (µs) accepted. |
