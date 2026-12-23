@@ -240,8 +240,12 @@ pub(crate) enum Message {
     CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
     /// Loads the write runtime again when its last load failed, and replies true when the runtime is ready: the take of
     /// a slot of `Settle::LoadFailed` sends it before it gives the lease.
-    Prepare { reply: std::sync::mpsc::Sender<bool> },
+    Prepare { reply: PrepareReply },
 }
+
+/// The answer of a `Message::Prepare`: true when the runtime is ready. The take that waits for it is woken by the call,
+/// or by its drop when the thread ends with no answer.
+pub(crate) type PrepareReply = Box<dyn FnOnce(bool) + Send>;
 
 /// The state of a write thread between its calls (spec 7.5): the queue gives its slot to a new session only when the
 /// runtime is settled. Only the engine thread changes it.
@@ -341,6 +345,9 @@ pub(crate) struct Control {
     /// moves the clock past the wall backstop of the load, as the end of the load is read at the start of its limits.
     #[cfg(feature = "test-support")]
     pub(crate) reload_starts: ReloadStarts,
+    /// Wakes the waits of `wait_for_gate_taken` when the JS takes a gate of `__test.block` (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    gate_taken: std::sync::Condvar,
     /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub(crate) drop_witness: Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -437,6 +444,8 @@ impl Control {
             settle_wake: OnceLock::new(),
             #[cfg(feature = "test-support")]
             reload_starts: ReloadStarts::default(),
+            #[cfg(feature = "test-support")]
+            gate_taken: std::sync::Condvar::new(),
             #[cfg(feature = "test-support")]
             drop_witness: Mutex::new(None),
         }
@@ -670,7 +679,19 @@ impl Control {
     /// The receiver of the gate `name`.
     #[cfg(feature = "test-support")]
     fn take_gate(&self, name: &str) -> Option<Receiver<()>> {
-        self.state().gates.remove(name)
+        let gate = self.state().gates.remove(name);
+        self.gate_taken.notify_all();
+        gate
+    }
+
+    /// Blocks until the JS took the gate `name` of `__test.block` (it waits at the gate from then on, in native code, so
+    /// no limit of its interrupt handler ends it); false when it did not in `guard`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn wait_for_gate_taken(&self, name: &str, guard: Duration) -> bool {
+        let state = self.state();
+        self.gate_taken
+            .wait_timeout_while(state, guard, |state| state.gates.contains_key(name))
+            .is_ok_and(|(_, timeout)| !timeout.timed_out())
     }
 
     /// True when the flag `name` is set on this thread or for the process (`set_process_flag_for_tests`).
@@ -1042,16 +1063,14 @@ impl RuntimeThread {
         let _ = self.control.settle_wake.set(wake);
     }
 
-    /// Asks the thread to load its write runtime again when its last load failed (`Message::Prepare`). The receiver
-    /// gets true when the runtime is ready; it disconnects when the thread ends.
+    /// Asks the thread to load its write runtime again when its last load failed (`Message::Prepare`). The thread calls
+    /// `reply` with true when the runtime is ready; it drops `reply` with no call when it ends first.
     ///
     /// # Errors
     ///
-    /// The thread ended.
-    pub(crate) fn prepare(&self) -> Result<Receiver<bool>, ThreadGone> {
-        let (reply, answer) = std::sync::mpsc::channel();
-        self.message(Message::Prepare { reply })?;
-        Ok(answer)
+    /// The thread ended (`reply` is dropped).
+    pub(crate) fn prepare(&self, reply: PrepareReply) -> Result<(), ThreadGone> {
+        self.message(Message::Prepare { reply })
     }
 
     fn message(&self, message: Message) -> Result<(), ThreadGone> {

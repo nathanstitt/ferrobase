@@ -946,7 +946,7 @@ impl Engine {
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
             Message::Prepare { reply } => {
                 let ready = self.prepare_write().await;
-                let _ = reply.send(ready);
+                reply(ready);
                 Flow::Go
             }
             #[cfg(feature = "test-support")]

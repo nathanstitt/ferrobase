@@ -88,7 +88,7 @@ struct Slot {
 
 impl Slot {
     /// A free slot `slot` of `generation` with the thread `thread`, whose settle wakes `queue`.
-    fn new(thread: RuntimeThread, generation: &Arc<Generation>, (queue, slot): (&Weak<Queue>, usize)) -> Slot {
+    fn new(thread: RuntimeThread, generation: &Arc<Generation>, queue: &Weak<Queue>, slot: usize) -> Slot {
         thread.on_settle(settle_wake(queue, slot));
         Slot { thread: Some(Arc::new(Mutex::new(thread))), free: true, generation: generation.clone(), old: false }
     }
@@ -361,7 +361,7 @@ impl Queue {
         watch: Arc<tokio::sync::Notify>,
     ) -> Queue {
         let next_slot = threads.len();
-        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation, (me, slot)))).collect();
+        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation, me, slot))).collect();
         Queue {
             me: me.clone(),
             state: Mutex::new(State {
@@ -678,7 +678,7 @@ impl Queue {
         for thread in threads {
             let slot = state.next_slot;
             state.next_slot += 1;
-            state.slots.insert(slot, Slot::new(thread, generation, (&self.me, slot)));
+            state.slots.insert(slot, Slot::new(thread, generation, &self.me, slot));
         }
         self.wake();
         ended

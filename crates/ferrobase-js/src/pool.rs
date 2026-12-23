@@ -394,6 +394,32 @@ impl Generation {
     }
 }
 
+/// The answer of a `Message::Prepare` for the take that waits for it (`Pool::prepare`): `Some(true)` when the runtime
+/// is ready, `Some(false)` when its load failed, `None` when the thread dropped the reply with no answer (it ended).
+/// Each change wakes the waits of the pool.
+struct PrepareAnswer {
+    answer: Arc<Mutex<Option<Option<bool>>>>,
+    changes: Arc<Changes>,
+}
+
+impl PrepareAnswer {
+    /// Keeps the first answer, and wakes the waits.
+    fn give(&self, ready: Option<bool>) {
+        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        if answer.is_none() {
+            *answer = Some(ready);
+        }
+        drop(answer);
+        self.changes.bump();
+    }
+}
+
+impl Drop for PrepareAnswer {
+    fn drop(&mut self) {
+        self.give(None);
+    }
+}
+
 /// What a write of server code needs a session for.
 #[derive(Debug, Clone, Copy)]
 pub enum SessionFor<'a> {
@@ -1356,6 +1382,19 @@ impl Pool {
         thread.lock().unwrap_or_else(PoisonError::into_inner).gate_for_tests(name)
     }
 
+    /// Blocks until the JS on the thread of the write slot `slot` took the gate `name` of `__test.block`: it waits at
+    /// the gate from then on, also in a load, where the block sends no request.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the gate was not taken in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_write_gate_taken_for_tests(&self, slot: usize, name: &str) {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        assert!(control.wait_for_gate_taken(name, WAIT_GUARD), "the gate {name} of the write slot {slot} was not taken in {WAIT_GUARD:?}");
+    }
+
     /// Sets or clears the flag `name` of `__test.flag(name)` on the thread of the write slot `slot` only.
     ///
     /// # Panics
@@ -1882,24 +1921,35 @@ impl Pool {
     }
 
     /// Loads the write runtime of the thread `thread` again (`Message::Prepare`), for the take of a slot whose last load
-    /// failed. The wait has the end of the wait for a first load: the wall backstop of the load limit plus
-    /// [`crate::THREAD_GRACE`]; past it the watchdog takes the thread out. `Err(true)`: the thread ended; `Err(false)`: the load
-    /// failed or did not answer in the wait.
+    /// failed. The take waits until the wall backstop of the load limit, from before the load starts: a load past it is
+    /// stuck in native code, and the watchdog takes its thread out a grace later. The slot then stays `Busy` until the
+    /// thread settles or the watchdog takes it out. With a held timer (`HookTimer::held`) the end is on the clock of the
+    /// timer, and the wait ends only when the test moves the timer past it (then `Pool::wake_limits_for_tests`), or at
+    /// [`WAIT_GUARD`], a failure path. `Err(true)`: the thread ended; `Err(false)`: the load failed or did not end in
+    /// the wait.
     fn prepare(shared: &Shared, thread: &Weak<Mutex<RuntimeThread>>) -> Result<(), bool> {
+        let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
+        let backstop = crate::engine::load_backstop(shared.runtime.load_limit);
+        // The end is read before the load can start, so the load starts inside the wait.
+        let held_end = backstop.and_then(|backstop| shared.timer.now().checked_add(backstop));
+        let answer = Arc::new(Mutex::new(None));
+        let reply = PrepareAnswer { answer: answer.clone(), changes: shared.changes.clone() };
         let asked = match thread.upgrade() {
-            Some(thread) => thread.lock().unwrap_or_else(PoisonError::into_inner).prepare(),
+            Some(thread) => thread.lock().unwrap_or_else(PoisonError::into_inner).prepare(Box::new(move |ready| reply.give(Some(ready)))),
             None => return Err(true),
         };
-        let Ok(answer) = asked else { return Err(true) };
-        let wait = crate::engine::load_backstop(shared.runtime.load_limit).and_then(|backstop| backstop.checked_add(crate::THREAD_GRACE));
-        let ready = match wait {
-            Some(wait) => answer.recv_timeout(wait).map_err(|error| error == std::sync::mpsc::RecvTimeoutError::Disconnected),
-            None => answer.recv().map_err(|_| true),
-        };
-        match ready {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(false),
-            Err(gone) => Err(gone),
+        if asked.is_err() {
+            return Err(true);
+        }
+        let answered = || answer.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        let past = || held && held_end.is_some_and(|end| shared.timer.now() >= end);
+        // A backstop too large for a `Duration` is a wait with no end.
+        let guard = if held { WAIT_GUARD } else { backstop.unwrap_or(Duration::MAX) };
+        shared.changes.wait_until(|| answered() || past(), guard);
+        match *answer.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(Some(true)) => Ok(()),
+            Some(None) => Err(true),
+            Some(Some(false)) | None => Err(false),
         }
     }
 

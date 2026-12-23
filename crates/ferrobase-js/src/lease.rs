@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 use ferrobase_data::DbError;
 
 /// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
-/// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
+/// reaches. The wait then cuts the call and ends with a failure of its own (`HANG_GUARD_FAILURE`), so the test fails at
+/// its assertion and does not hang.
 const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The failure of a held wait of a lease that reached `HELD_HANG_GUARD`.
+const HANG_GUARD_FAILURE: &str = "the held wait of the lease reached its hang guard (a test failure)";
 
 /// The request of `__test.mark('lease-wall-end')` (feature `test-support`): on a held timer, the lease ends its wait at
 /// it as at its wall end on the real clock, while the engine still runs the call. A test reaches the wall end of a lease
@@ -207,6 +211,7 @@ impl Lease {
                 }
                 Ok(CallEvent::Used { cpu }) => used = Some(cpu),
                 Ok(CallEvent::Ended(end)) => return Waited::Ended(end, used.map(|ran| ran.saturating_add(sent))),
+                Err(RecvTimeoutError::Timeout) if held => return Waited::HangGuard,
                 Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
                 Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
             }
@@ -220,6 +225,8 @@ enum Waited {
     Ended(CallEnd, Option<Duration>),
     Deadline,
     Gone,
+    /// A held wait reached `HELD_HANG_GUARD` (tests only): a failure that no test accepts.
+    HangGuard,
 }
 
 impl HookSession for Lease {
@@ -421,6 +428,10 @@ impl Lease {
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
                 Drove::refused(HookError::Timeout(TimeoutKind::Wall), None)
+            }
+            Waited::HangGuard => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                Drove::refused(HookError::Failed(HANG_GUARD_FAILURE.to_string()), None)
             }
             Waited::Gone => {
                 self.gone = true;

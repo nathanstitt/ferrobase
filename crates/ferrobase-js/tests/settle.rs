@@ -146,14 +146,15 @@ fn a_failed_new_load_runs_again_before_the_lease_is_given() {
     assert_eq!(pool.write_loads_for_tests(0), 3, "the hook call loaded the runtime again");
 }
 
-/// The take of a slot whose last load failed stops its wait for the new load (past the wait for a load) while that
-/// load still runs: the slot it gives back settles, and no other session takes it before the load ends.
+/// The take of a slot whose last load failed stops its wait for the new load at the wall backstop of the load while
+/// that load still runs: the slot that it gives back settles, and no other session takes it before the load ends.
 ///
-/// The wait of the take for the load is on the real clock: two times the load limit plus `THREAD_GRACE` (2.2 s here).
-/// The load waits at its gate past that wait, so the outcome does not depend on the speed of the machine.
+/// The wait of the take is on the held timer: the test moves the timer to the backstop (two times the load limit).
+/// The watchdog takes a thread out only a `THREAD_GRACE` later, so it does not act here.
 #[test]
 fn a_take_that_stops_its_wait_for_a_new_load_leaves_the_slot_settling() {
-    let runtime = ferrobase_js::RuntimeSettings { load_limit: Duration::from_millis(100), ..ferrobase_js::RuntimeSettings::default() };
+    let load_limit = Duration::from_millis(100);
+    let runtime = ferrobase_js::RuntimeSettings { load_limit, ..ferrobase_js::RuntimeSettings::default() };
     let (pool, timer) = pool_timed(BODY, PoolSettings { runtime, ..pool_settings(1) });
     pool.set_write_flag_for_tests(0, "settle-fail", true);
     let first = time_out(&pool, &timer, lease(&pool));
@@ -163,15 +164,23 @@ fn a_take_that_stops_its_wait_for_a_new_load_leaves_the_slot_settling() {
     pool.set_write_flag_for_tests(0, "settle-fail", false);
     pool.set_write_flag_for_tests(0, "settle-slow", true);
     let load = pool.write_gate_for_tests(0, "load");
-    assert!(pool.lease().is_err(), "the take did not stop its wait for the load at its gate");
+    let take = take_on_thread(&pool);
+    // The load of the take waits at its gate (the take read the end of its wait before the load started). A move of the
+    // timer before the gate would let the load end itself at its backstop.
+    pool.wait_for_write_gate_taken_for_tests(0, "load");
+    timer.advance_wall(2 * load_limit);
+    pool.wake_limits_for_tests();
+    assert!(within_guard(&take, "the end of the wait of the take").is_none(), "the take got the slot while its load runs");
     assert_eq!(pool.settling_write_for_tests(), 1, "the slot whose new load still runs reads as settled");
     assert!(!pool.wait_idle(Duration::ZERO, &AtomicBool::new(false)), "the pool reads as idle while a new load runs");
+    pool.set_write_flag_for_tests(0, "settle-slow", false);
     let next = take_on_thread(&pool);
     waits_for_the_settling_slot(&pool);
     assert!(next.try_recv().is_err(), "the session got the slot while its runtime loads");
+    // The load is past its backstop when its gate opens, so it fails: the next take loads the runtime again.
     assert!(load.send(()).is_ok(), "the new load did not wait at its gate");
     let Some(mut next) = within_guard(&next, "the grant after the new load") else { panic!("the session got no slot") };
-    assert_eq!(pool.write_loads_for_tests(0), 3, "the session loaded the runtime again: it was granted for a second load");
+    assert_eq!(pool.write_loads_for_tests(0), 4, "not one load for each take: the first, the failed new load and two takes");
     let reply = next.call_until(before_at(QUICK, note("n", "x")), &mut MemoryTx::default(), far());
     ended_with_its_result(&reply);
 }
