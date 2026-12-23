@@ -298,12 +298,18 @@ async fn a_stop_in_data_ends_the_data_then_says_421() {
 /// I1: a client that pipelines many commands and does not read: the session writes the replies that wait when they
 /// reach `OUT_CAP` bytes, so no write is larger than `OUT_CAP` and one reply. The replies of 2000 refused recipients
 /// (31 bytes each) are more than 60 KiB.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+///
+/// The split of the bytes is fixed: the test runs on one thread over a pipe that holds 1 MiB, so the one write of the
+/// client puts the whole group in the pipe before the session reads again. Each poll of the session then finds a full
+/// line, and only the cap writes the replies.
+#[tokio::test]
 async fn the_replies_are_written_at_the_cap() {
     const RELAY: &str = "550 5.7.1 Relay access denied\r\n";
     const COUNT: usize = 2000;
     let fx = fixture(&[]).await;
-    let mut client = fx.greeted().await;
+    let mut client = fx.pipe(1 << 20).await;
+    assert_eq!(client.reply().await.0, 220, "the greeting");
+    assert_eq!(ask(&mut client, "EHLO c.test\r\n").await.0, 250, "EHLO");
     let mut group = String::from("MAIL FROM:<x@b.test>\r\n");
     group.push_str(&"RCPT TO:<u@b.test>\r\n".repeat(COUNT));
     client.send(group.as_bytes()).await;
@@ -345,8 +351,8 @@ async fn a_closed_client_gets_the_replies_of_its_group() {
     assert_eq!(fx.first_end().await, "client_closed");
 }
 
-/// P12 (ruling 5): a bare LF ends a command line; the end mark of DATA is CRLF-strict, so a line `.\n` does not end the
-/// data, and the session answers one reply for the data.
+/// P12 (ruling 5): a bare LF ends a command line; the end mark of DATA is CRLF-strict, so neither a line `.\n` nor a
+/// line `.\r\n` after a bare LF ends the data, and the session answers one reply for each data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_lf_ends_a_command_but_not_the_data() {
     let fx = fixture(&[]).await;
@@ -357,6 +363,11 @@ async fn a_bare_lf_ends_a_command_but_not_the_data() {
     assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
     assert_eq!(codes(&ask(&mut client, "x\r\n.\nmore\r\n.\r\n").await), (554, "5.3.0"), "one reply, at the CRLF end mark");
     assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"), "no reply of a line after .\\n");
+    assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
+    assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
+    assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
+    assert_eq!(codes(&ask(&mut client, "x\n.\r\nmore\r\n.\r\n").await), (554, "5.3.0"), "a .CRLF after a bare LF is data");
+    assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"), "no reply of a line after \\n.\\r\\n");
 }
 
 /// P9: port 25 has no AUTH (`502 5.5.1`). Twin: the session goes on, and `MAIL` passes after it.
