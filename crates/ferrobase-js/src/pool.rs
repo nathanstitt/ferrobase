@@ -1940,6 +1940,10 @@ impl Pool {
     /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first, and a slot whose
     /// last load failed loads its runtime again first: a load of the bundle, which blocks. So no load is left for the
     /// writer or for a hook limit.
+    ///
+    /// On the real clock, [`Pool::prepare`] waits up to the wall backstop of the load limit, not up to the rest of the
+    /// queue wait, as the restart of a dead slot does. Under `serve --test-held-limits` the held timer never moves, so a
+    /// prepare that hangs waits [`WAIT_GUARD`] (60 s); then the take fails with `Busy`.
     fn lease_of(shared: &Arc<Shared>, grant: Grant, kind: Kind) -> Result<Lease, Busy> {
         let (slot, thread, generation) = match grant {
             Grant::Live { slot, thread, generation, prepare } => {

@@ -181,14 +181,30 @@ impl State {
     /// the lowest number; else the free slot with the lowest number whose last load failed (`Settle::LoadFailed`). A
     /// slot that settles is never taken (spec 7.5).
     fn grant(&mut self) -> Option<Grant> {
-        let open = |entry: &Slot| entry.free && !entry.old;
-        let first =
-            |wanted: &dyn Fn(&Slot) -> bool| self.slots.iter().find(|(_, entry)| open(entry) && wanted(entry)).map(|(slot, _)| *slot);
-        let slot = first(&|entry| entry.settled() == Some(Settle::Ready))
-            .or_else(|| first(&|entry| entry.thread.is_none()))
-            .or_else(|| first(&|entry| entry.settled() == Some(Settle::LoadFailed)))?;
+        // The settle state of each slot is read one time only: each read locks the thread of the slot, and the grant
+        // must use the same state that it chose by.
+        let (mut ready, mut dead, mut failed) = (None, None, None);
+        for (slot, entry) in &self.slots {
+            if !entry.free || entry.old {
+                continue;
+            }
+            if entry.thread.is_none() {
+                dead.get_or_insert(*slot);
+                continue;
+            }
+            match entry.settled() {
+                Some(Settle::Ready) => {
+                    ready = Some(*slot);
+                    break;
+                }
+                Some(Settle::LoadFailed) => {
+                    failed.get_or_insert(*slot);
+                }
+                _ => {}
+            }
+        }
+        let (slot, prepare) = ready.or(dead).map(|slot| (slot, false)).or(failed.map(|slot| (slot, true)))?;
         let entry = self.slots.get_mut(&slot)?;
-        let prepare = entry.settled() == Some(Settle::LoadFailed);
         entry.free = false;
         let generation = entry.generation.clone();
         // The grant holds its generation, under the lock of the queue: a swap that comes after it sees the hold. The
