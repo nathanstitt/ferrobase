@@ -1141,7 +1141,8 @@ fn the_ready_line_has_the_day_of_the_seed() {
 }
 
 /// T5b: the other inputs of `seed.clock` of `test-server` (it has no configuration file and no `.env`, as its data directory
-/// is new): `ferrobase.seed.clock` of the app's `package.json`, and `--set` (ruling 6), which wins over it.
+/// is new): `ferrobase.seed.clock` of the app's `package.json`, and `--set` (ruling 6), which wins over it. `--set` also
+/// gives `seed.utcOffsetMinutes`.
 #[test]
 fn the_package_json_gives_the_day_of_the_seed() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
@@ -1153,6 +1154,11 @@ fn the_package_json_gives_the_day_of_the_seed() {
     let mut set = start_seeded(app.path(), tmp.path(), &["--set", "seed.clock=2026-04-01"], &logs.path().join("set.log"));
     assert_eq!(set.ready["seed"]["day"], "2026-04-01", "{}", set.ready);
     set.end_stdin();
+    let flags = ["--set", "seed.utcOffsetMinutes=120"];
+    let mut offset = start_seeded(app.path(), tmp.path(), &flags, &logs.path().join("offset.log"));
+    assert_eq!(offset.ready["seed"]["utcOffsetMinutes"], 120, "--set gives the offset: {}", offset.ready);
+    assert_eq!(offset.ready["seed"]["day"], common::seed::CLOCK_DAY, "the day stays the one of package.json: {}", offset.ready);
+    offset.end_stdin();
 }
 
 /// T6: a `seed.clock` that is no day stops the start: the exit status is not 0 and stderr names the key.
@@ -1284,7 +1290,11 @@ fn a_reset_goes_back_to_the_seed_snapshot_under_the_same_url() {
     let token = token_of(&server, "ann@example.test");
     let mut socket = rt.block_on(async {
         let (mut client, _) = ferrobase_sync::test_support::Client::connect_with_token(port, &token).await;
-        let row = json!({"id": ferrobase_sync::test_support::test_id("later"), "title": "after the start", "owner": seed_user_id("ann@example.test")});
+        let row = json!({
+            "id": ferrobase_sync::test_support::test_id("later"),
+            "title": "after the start",
+            "owner": seed_user_id("ann@example.test"),
+        });
         let written = client.write("w1", json!([{"op": "insert", "collection": "demo/notes", "row": row}])).await;
         assert_eq!(written["ok"], true, "{written}");
         client
@@ -1420,8 +1430,24 @@ fn the_reset_route_is_behind_the_control_guard() {
 }
 
 /// R21 (`POST /api/auth/setup`) with `token`: the status and the answer.
+/// The body of the invite of `invited@example.test` as a member, with a mail.
+fn invite_body() -> Value {
+    json!({
+        "id": ferrobase_sync::test_support::test_id("invited"),
+        "email": "invited@example.test",
+        "role": "member",
+        "sendMail": true,
+    })
+}
+
 fn setup_with(server: &TestServer, token: &str) -> (u16, Value) {
-    let body = json!({"token": token, "id": ferrobase_sync::test_support::test_id("first root"), "email": "root@example.test", "name": "Root", "password": "Correct-Horse-Battery-9-Staple"});
+    let body = json!({
+        "token": token,
+        "id": ferrobase_sync::test_support::test_id("first root"),
+        "email": "root@example.test",
+        "name": "Root",
+        "password": "Correct-Horse-Battery-9-Staple",
+    });
     answer_of(ureq::post(&format!("{}/api/auth/setup", server.url)).set("Content-Type", "application/json").send_string(&body.to_string()))
 }
 
@@ -1443,9 +1469,9 @@ fn hang_guard_ms() -> i64 {
 }
 
 /// Task 3 of plan test-e2e (rulings 4, 5, 7): the ready line of a seeded test server has `seed` with `env`, `key`, `day`,
-/// `startMs` and `utcOffsetMinutes` (the key is the snapshot in the cache), and the setup token of a seed with no superuser, which R21 takes.
-/// The clock starts at `seed.startMs`. A reset answers the same `seed` and a new setup token (the old one is refused). The
-/// token is never on stderr (ruling 5: test-server gives it on stdout only).
+/// `startMs` and `utcOffsetMinutes` (the key is the snapshot in the cache), and the setup token of a seed with no
+/// superuser, which R21 takes. The clock starts at `seed.startMs`. A reset answers the same `seed` and a new setup token
+/// (the old one is refused). The token is never on stderr (ruling 5: test-server gives it on stdout only).
 #[test]
 fn the_ready_line_and_the_reset_answer_carry_the_seed_and_the_setup_token() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
@@ -1504,7 +1530,7 @@ fn set_with_the_origin_token_gives_links_on_the_port_of_the_test_server() {
     let claims: Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(claims.as_bytes()).unwrap()).unwrap();
     assert_eq!(claims["iss"], server.url.as_str(), "the origin of http.publicUrl is the URL of the ready line");
 
-    let body = json!({"id": ferrobase_sync::test_support::test_id("invited"), "email": "invited@example.test", "role": "member", "sendMail": true});
+    let body = invite_body();
     let (status, invited) = answer_of(
         ureq::post(&format!("{}/api/auth/admin/users", server.url))
             .set("Authorization", &format!("Bearer {token}"))
@@ -1587,7 +1613,7 @@ fn the_mail_route_gives_the_captured_mails_by_to_and_kind_and_a_reset_empties_it
     assert_eq!(status, 200, "{made}");
     let (status, admin) = post_user(&server, "{\"role\":\"admin\",\"superuser\":true}");
     assert_eq!(status, 200, "{admin}");
-    let body = json!({"id": ferrobase_sync::test_support::test_id("invited"), "email": "invited@example.test", "role": "member", "sendMail": true});
+    let body = invite_body();
     let (status, invited) = answer_of(
         ureq::post(&format!("{}/api/auth/admin/users", server.url))
             .set("Authorization", &format!("Bearer {}", admin["token"].as_str().unwrap()))
