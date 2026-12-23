@@ -81,7 +81,7 @@ fn limits() -> RouteLimits {
 }
 
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 struct Server {
