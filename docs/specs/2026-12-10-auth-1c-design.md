@@ -857,7 +857,15 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | The route R6 | `read` |
 | The routes R39, R40, R41, R43, R48, R49, R51 (R40 and R41 answer an invite token, a credential) | `read` and `admin` |
 | The routes R42, R47 (`204`) | `admin` |
+| The routes R55 (`GET /tokens/current`), R56 (`DELETE /tokens/current`, `204`) | each scope (`ApiTokenUse::AnyScope`); an API token only: a session gets `not_allowed` |
+| v1 data API (`/api/ferrobase/v1/`, remote CLI spec 2c): `POST records/query`, `GET records/<address>/<id>`, `POST records/aggregate` | `read` |
+| v1 `POST records/write` (`seq`, `ids`; `records` only with `read`); with `dryRun: true` (its answer is records) | `write`; `read` and `write` |
+| v1 `POST call/<package>.<name>`: a `read` function; a `write` function | `read` (checked before the name is looked up); `read` and `write` |
+| v1 `POST files` (the receipt of the upload); `GET files/<id>` | `write`; `read` |
 | Each other route of section 12 | refused (`not_allowed`) |
+
+- **The v1 rows (remote CLI plan remote-cli-1, ruling 30, 2026-12-21).** No v1 route takes its scope from the method: each route names its `ScopeNeed`, and the one check is `RouteScopes::lacking` (fix H). So a token with only `write` gets no records, no call and no download over v1, and its writes answer `seq` and `ids` only.
+- **The exception of `tokens/current` (remote CLI spec 2b; plan remote-cli-1, rulings 15 to 17).** R55 describes the API token of the request: its user (`id`, `email`), its `id`, `name`, `kind` (`personal`), `scopes`, `createdAt` and `expiresAt`, never the secret. R56 revokes the API token of the request and no other (it takes no id): it writes `api_token.revoked` with the user of the token as the actor and no session, and closes the sockets of the token with 4003. Both have the column value `ApiTokenUse::AnyScope`, so each live API token passes with each scope, also a token with only `write`; R55 needs no `read`, because it gives only the credential of the request. The guard refuses a session on each `AnyScope` route with 403 `not_allowed` ("this route describes an API token"); an app password never reaches them (it is Basic). R56 is a narrow exception to "a token cannot change credentials" below: a token can end itself, which does no harm to the user other than a new sign-in.
 
 - **What a receipt still tells.** A write tells one bit: a `writeResult` tells whether a rule passed, and an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists. This is part of any write, and it is accepted.
 - **Use.** In `Authorization: Bearer` and in `hello.token`. Each use reads the row by `id`, compares the hash in constant time, and checks the expiry, `revoked_at` and the user (`disabled`). So a revoke is immediate, with no set in memory.

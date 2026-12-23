@@ -287,7 +287,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `not_allowed` (not a session of a user), `invalid_request`, `invalid_scope`, `too_many_tokens`, `storage`.
+    /// `not_allowed` (not a session of a user), `not_found` (the user of the caller is gone), `invalid_request`,
+    /// `invalid_scope`, `too_many_tokens`, `storage`.
     pub fn api_token_create(&self, caller: &Caller, args: NewApiToken) -> AuthResult<CreatedApiToken> {
         if caller.kind != SessionKind::User {
             return Err(AuthError::new("not_allowed", 403, "only a signed-in session makes an API token"));

@@ -82,8 +82,8 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
 
 /// The routes that later specs add after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
 /// spec, not routes that are built later: the create of an app password (the spec of the DAV package, section 8.1;
-/// plan dav-1a, ruling 12), and the describe and the revoke of the calling API token (the remote CLI spec, rulings
-/// 15 to 17).
+/// plan dav-1a, ruling 12), and the describe and the revoke of the calling API token (the remote CLI spec, section 2b;
+/// plan remote-cli-1, rulings 15 to 17).
 const LATER_ROUTES: [(&str, &str, &str); 3] =
     [("R54", "POST", "/app-passwords"), ("R55", "GET", "/tokens/current"), ("R56", "DELETE", "/tokens/current")];
 
