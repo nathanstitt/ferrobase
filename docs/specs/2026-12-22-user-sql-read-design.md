@@ -72,7 +72,7 @@ const rows = await ctx.db.read(async (read) => {
   content is skipped; string content is compared only as a whole token. The README says: bind literal values.
 - **Time.** `timeoutMs` counts the work of a statement only (prepare and `sqlite3_step`), not the time that the consumer
   waits between batches. `db.read(fn, { holdMs })`: the longest time that the read holds its snapshot, default
-  120,000 ms, at most the operator setting `--read-hold-max-ms` (default 600,000); past it the read ends and the next
+  120,000 ms (or the maximum when it is lower), at most the operator setting `--read-hold-max-ms` (default 600,000); past it the read ends and the next
   request gets `read_expired`. A WAL-ceiling stop round ends a read at once, running or idle; the next request gets
   `server_busy`.
 - **Values.** `json_each(?)` and `json_tree(?)` over one bound JSON text are allowed, so a long list is one value
@@ -117,6 +117,15 @@ for the read only (the answer belongs to one reader and one snapshot):
   keeps the term out of the choice of the index: the plan of the table is the plan of the same statement with no rule
   (measured: without `+`, `ANALYZE` statistics turned an index search into a `SCAN`). Every other `exists` keeps the
   correlated form of `rule_sql.rs`.
+- **(iii) A barrier for a correlated rule** (final review, I1). SQLite codes a term with a correlated subquery after the
+  other terms of its loop. In a flattened fragment, or one with an outer term pushed into it, an outer expression thus
+  runs on a row before the rule hides it, and an error of that expression (`abs(-9223372036854775808)`) tells that a
+  hidden row with that value exists. A fragment whose rule keeps a correlated subquery (an `exists` of the correlated
+  form, `_auditTarget`) ends with `LIMIT -1`: SQLite neither flattens a subquery with a `LIMIT` into an outer query with a
+  `WHERE`, a join, an aggregate or `DISTINCT`, nor pushes an outer term into it. The cost: an outer filter of such a
+  fragment does not choose an index of its table. The column form and the `json_each` form have no correlated subquery
+  and no barrier, so their plans stay the plans of no rule (`read_plans`). Test:
+  `read_fragment::a_hidden_row_never_reaches_an_outer_expression`.
 - The whole fragment is built from validated schema names only.
 
 ## 5. No table except through `read.table`

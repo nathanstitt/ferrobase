@@ -5427,6 +5427,7 @@ routes.get('/notes/titles', async (request, ctx) => {
 - **Where not.** Full authority has no `read`: `db.read` and `ctx.admin.db.read` throw `unavailable_here`. Full authority has `db.sql`. A guard, a `before` or `beforeCommit` hook, a data step and an open transaction throw `unavailable_here` too: `tx` has no `read`. While a transaction of the call is open, each request of an open read throws `unavailable_here`. The end of the read and the close of a stream still work.
 - **One snapshot.** `db.read` opens one snapshot on a reader of its own, calls `fn(read)`, and ends the snapshot when the promise of `fn` settles, also on a throw. A use of `read` after that is `invalid_request`.
 - **The pieces.** `read.table('pkg/name')` is the rows of the collection that the user may read; a field that a field rule hides is null. Its columns are `id` and the fields, with no `_version`. `read.field(collection, field)` is a checked, quoted column name; `read.alias(name)` is a checked, quoted alias (`[A-Za-z_][A-Za-z0-9_]{0,63}`, not a table name, not with `_`, `sqlite_` or `pragma_` first). `read.join(fragments, separator)` joins fragments; the separator is a fragment or SQL text. In `` read.sql`…` `` a fragment is joined and each other `${value}` is a bound value, as in `db.sql`. An unknown collection, field or alias throws `invalid_request` at once, and a collection of a package that is no peer throws `collection_not_a_peer`.
+- **Hidden rows.** An expression of the statement never runs on a row that the read rule hides, so its error never tells that a hidden row exists. For this, a collection whose read rule keeps a correlated `_exists` (for example, one with two row fields) has a barrier: a filter of the statement on it does not use an index of its table. A grant rule with one row field (the column form) has no barrier and keeps the index plans.
 - **Bind literal values.** A statement reads a table only through `read.table`. The server scans the text parts, and it refuses these with `invalid_request`:
   - a word, a quoted name or a whole string that is the name of a table, a view or a virtual table module;
   - a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`;
@@ -5434,18 +5435,53 @@ routes.get('/notes/titles', async (request, ctx) => {
   - a parameter mark (`?`, `:x`, `@x`, `$x`, `#x`).
 
   The message names the word, the piece and the byte position. So write `${'notes_notes'}`, not `'notes_notes'`. A CTE, an alias or a column with such a name is refused too. A CTE with another name works, also `SELECT count(*) FROM c`.
-- **Read only.** A write word outside strings and comments is `forbidden_sql` with reason `read_only`. The write words are `INSERT`, `UPDATE`, `DELETE`, `REPLACE` (but not `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`. Write a column with such a name with `read.field`. The authorizer allows only `SELECT`, a read of a table that a fragment holds, a CTE of the statement, `json_each` and `json_tree` over a bound value, and the functions of the allow-list. Each other action is `forbidden_sql`. The statement must be one read-only statement.
+- **Read only.** A write word outside strings and comments is `forbidden_sql` with reason `read_only`. The write words are `INSERT`, `UPDATE`, `DELETE`, `REPLACE` (but not `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`. Write a column with such a name with `read.field`. The authorizer allows only `SELECT`, a read of a table that a fragment holds, a CTE of the statement, `json_each` and `json_tree` (over a bound value, and also over a column of a fragment, such as a `json` field), and the functions of the allow-list. Each other action is `forbidden_sql`. The statement must be one read-only statement.
 - **One space between pieces.** The server puts one space between each two pieces, so a piece never joins a word, a string or a name of the next piece.
-- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call (16 MiB, `--shared-call-memory-mb`). A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that alone is larger than this bound is `too_many_rows` too. A large result streams.
+- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call (16 MiB, `--shared-call-memory-mb`): the server counts the bytes of the JSON text, with each escape (a `"` counts 2 bytes), not the size of the rows in the JS heap, which can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that alone is larger than this bound is `too_many_rows` too. A large result streams.
 - **`read.stream(q, { timeoutMs, signal, batch })`**, also `` read.stream`…` ``, gives batches of rows of one statement on one cursor. A batch has at most `batch` rows (1 to 1,000, default 500) and at most 1 MiB (one row alone can pass it). A `break` or a throw in the loop closes the statement. One stream at a time is open in a read; a second one is `invalid_request`.
-- **A large route body streams too.** A route body that is larger than the memory of the call must be a `ReadableStream`. Each pull of the stream reads one batch, and the read stays open until the last batch. Do not join the batches into one body: that body can pass the memory of the call, and the route then answers `server_error`.
-- **`read.explain(q)`** gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`); the statement does not run. The plan shows the tables, the indexes and the subqueries of the fragments, never a row value. An error of SQLite holds its message only, never the made text.
+- **A large route body streams too.** A route body that is larger than the memory of the call must be a `ReadableStream`. Each pull of the stream reads one batch, and the read stays open until the last batch. Do not join the batches into one body: that body can pass the memory of the call, and the route then answers `server_error`. The `fn` of `db.read` stays pending while the stream pulls, and it ends after the last batch (or at `cancel`):
+
+  ```ts
+  import { routes } from 'ferrobase:server'
+
+  routes.get('/notes/export', async (request, ctx) => {
+      let rows: AsyncIterator<{ title: string }[]> | null = null
+      let opened = (): void => {}
+      const isOpen = new Promise<void>((resolve) => { opened = resolve })
+      let finish = (): void => {}
+      const finished = new Promise<void>((resolve) => { finish = resolve })
+      let failure: unknown = null
+      const reading = ctx.db.read(async (read) => {
+          rows = read.stream<{ title: string }>`SELECT title FROM ${read.table('notes/notes')}`[Symbol.asyncIterator]()
+          opened()
+          await finished
+      }).catch((error) => { failure = error; opened() })
+      const encoder = new TextEncoder()
+      const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+              await isOpen
+              if (failure !== null || rows === null) throw failure
+              const step = await rows.next()
+              if (step.done) {
+                  finish()
+                  await reading
+                  controller.close()
+                  return
+              }
+              controller.enqueue(encoder.encode(step.value.map((row) => `${row.title}\n`).join('')))
+          },
+          cancel() { finish() },
+      })
+      return new Response(body, { headers: { 'content-type': 'text/plain' } })
+  })
+  ```
+- **`read.explain(q)`** gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`); the statement does not run. The plan shows the tables, the indexes and the subqueries of the fragments, never a row value. An error of SQLite holds its message only, never the made text. An `EXPLAIN` statement in `read.all` gives the program of the made statement, and so shows the SQL of the fragments (the rules), never a bound value. This is accepted: server code is trusted, and it has full authority (`db.sql`).
 - **`read.collections()`** gives the collections that the statements that ran read so far, through `read.table` and through their rules, sorted.
-- **Time.** `timeoutMs` (1 to 30,000 ms, default 30,000) is the work of one statement, the prepare and the steps, not the wait between batches. Past it: `hook_timeout`, reason `read_statement`. An abort of `signal` stops the statement, and the promise rejects with `signal.reason`. `holdMs` of `db.read(fn, { holdMs })` (1 to `--read-hold-max-ms`, default 120,000 ms) is the longest time that the read holds its snapshot; past it the next request gets `read_expired`.
+- **Time.** `timeoutMs` (1 to 30,000 ms, default 30,000) is the work of one statement, the prepare and the steps, not the wait between batches. Past it: `hook_timeout`, reason `read_statement`. An abort of `signal` stops the statement, and the promise rejects with `signal.reason`. `holdMs` of `db.read(fn, { holdMs })` (1 to `--read-hold-max-ms`, default 120,000 ms, or `--read-hold-max-ms` when it is lower) is the longest time that the read holds its snapshot; past it the next request gets `read_expired`.
 - **Stop rounds.** A read holds the WAL while it is open. A stop round of the WAL ceiling (`--wal-ceiling-mb`) ends each read at once, also between two statements, and its next request gets `server_busy`. Start the read again.
 - **Counts and sizes.** A call has at most 4 open reads (a fifth is `invalid_request`), and the end of the call ends them. A dropped read cancels its statement. One statement has at most 512 KiB of text pieces, 65,536 pieces, 2 MiB of made text, and 32,766 bound values (with the values of the fragments). A `LIKE` or `GLOB` pattern is at most 1,000 bytes. A long list is one bound value: `IN (SELECT value FROM json_each(${ids}))`.
 - **`fold` and `natural`.** Each connection has the SQL functions `fold(text)` (full Unicode case folding, no locale) and `natural(text)` (the fold, with each run of digits as a two-digit count and the digits without leading zeros, so `A-2` sorts before `A-10`). `db.sql` has them too. NULL gives NULL. A real number fails the statement: write `natural(CAST(x AS TEXT))`. `@ferrobase/client/text` exports the same `fold` and `natural` for JS; compare two keys by their UTF-8 bytes.
-- **Statistics.** The server runs `PRAGMA optimize` after the migrations at each open and once a day before a write, and the readers then plan with the new statistics. The log event is `sql_optimize`.
+- **Statistics.** The server runs `PRAGMA optimize` after the migrations at each open and once a day before a write, and the readers then plan with the new statistics. A read that is open keeps the statistics of its start for its life. The log event is `sql_optimize`.
 
 ```ts
 import { db, type User } from 'ferrobase:server'

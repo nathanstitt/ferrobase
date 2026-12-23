@@ -224,8 +224,8 @@ declare module 'ferrobase:server' {
         sql(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): Fragment
         /** The rows of the collection that the read rule of the user allows; a field that a field rule hides is null. */
         table(collection: Address): Fragment
-        /** The quoted column of a field of the collection (not `id`: write `id` as text). */
-        field<A extends Address>(collection: A, field: keyof Specs<A> & string): Fragment
+        /** The quoted column of a field of the collection, or of its `id`. */
+        field<A extends Address>(collection: A, field: (keyof Specs<A> & string) | 'id'): Fragment
         /** A quoted alias: `[A-Za-z_][A-Za-z0-9_]{0,63}`, not the name of a table, and not with `_`, `sqlite_` or `pragma_` first. */
         alias(name: string): Fragment
         /** The fragments with `separator` (a fragment or SQL text) between each two. */
@@ -244,7 +244,8 @@ declare module 'ferrobase:server' {
     export interface UserReadDb extends UserDb {
         /**
          * Opens one read snapshot, calls `fn`, and ends the snapshot when the promise of `fn` settles (also on a throw).
-         * `holdMs` is the longest time that the read holds its snapshot: 1 to `--read-hold-max-ms`, 120,000 by default.
+         * `holdMs` is the longest time that the read holds its snapshot: 1 to `--read-hold-max-ms`, 120,000 by default (or
+         * `--read-hold-max-ms` when it is lower).
          */
         read<T>(fn: (read: Read) => Promise<T>, options?: { readonly holdMs?: number }): Promise<T>
     }

@@ -291,7 +291,7 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 - `db.read(fn, { holdMs })` opens one read snapshot on a reader connection of its own, calls `fn(read)`, and ends the
   snapshot when the promise of `fn` settles, also on a throw. The result of `fn` is the result of `db.read`.
 - `holdMs` is the longest time that the read holds its snapshot: 1 to the operator setting `--read-hold-max-ms`
-  (`serverCode.readHoldMaxMs`, default 600,000 ms); the default is 120,000 ms. Past it the read ends, and its next
+  (`serverCode.readHoldMaxMs`, default 600,000 ms); the default is 120,000 ms, or the maximum when it is lower. Past it the read ends, and its next
   request gets `read_expired`.
 - A call has at most 4 open reads. A fifth `db.read` is `invalid_request`. The end of the call ends each read of the
   call.
@@ -307,7 +307,10 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 - `read.table('pkg/name')` is the rows of the collection that the read rule of the user allows. A field that a field
   rule hides from the user is null (also `email` of `users` for a user who is not a manager). Its columns are `id` and
   the fields of the collection; it has no `_version`. Only a collection that the package can address is accepted
-  (`collection_not_a_peer`).
+  (`collection_not_a_peer`). An expression of the statement never runs on a row that the rule hides, so its error
+  never tells that a hidden row exists. A fragment whose rule keeps a correlated `exists` ends with `LIMIT -1` for this:
+  an outer filter on it does not use an index of its table. A grant rule of the column form needs no barrier and keeps
+  its index plans.
 - `read.field('pkg/name', 'field')` is the quoted column name of a field of the collection. `read.alias(name)` is a quoted
   alias: `name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`, is not the name of a table, and does not start with `_`, `sqlite_`
   or `pragma_`.
@@ -322,7 +325,8 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 
 - `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
   values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call (16 MiB
-  by default, `--shared-call-memory-mb`). A larger answer is `too_many_rows`, with a message that names `read.stream`.
+  by default, `--shared-call-memory-mb`): Rust counts the bytes of the JSON text, with its escapes, before it copies a
+  value; the size of the rows in the JS heap is not counted and can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`.
   One row that alone is larger than this bound is `too_many_rows` too.
 - `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
   batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
@@ -358,7 +362,8 @@ pieces: a fragment is never part of a longer token.
     and the byte position. A CTE, an alias or a column with such a name is refused too.
 - So bind each literal value. A literal in the text can be a word that the scan refuses.
 - The read layer of the authorizer allows `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment of the statement
-  holds, a `READ` of `json_each` and `json_tree` (one bound JSON value can hold a long list), a `READ` with no column of
+  holds, a `READ` of `json_each` and `json_tree` (over one bound JSON value, which can hold a long list, and also over a
+  column of a fragment), a `READ` with no column of
   a name that is no table or view (a CTE of the statement: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
   `natural` are on it). It refuses each other action: a write (`forbidden_sql`, reason `read_only`), each `PRAGMA` (also
   `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a savepoint, and
@@ -369,6 +374,11 @@ pieces: a fragment is never part of a longer token.
   bytes.
 - An error of SQLite holds the message of SQLite only, never the made text, so server code can forward an error.
   `EXPLAIN` and `read.explain` show the structure of the fragments (tables, indexes, subqueries), never a row value.
+  An `EXPLAIN` statement in `read.all` gives the program of the made statement, so it shows the SQL of the rules, never a
+  bound value. This is accepted: server code is trusted and has full authority (`db.sql`).
+- A streamed route body: the `fn` of `db.read` stays pending while a `ReadableStream` pulls the batches of `read.stream`,
+  one batch for each pull, and it ends after the last batch or at the `cancel` of the stream (README, "Read SQL as a
+  user"; test `user_read_api::a_route_streams_its_body_from_read_stream`).
 
 **`fold` and `natural`.** Each connection has these SQL functions (`db.sql` too): `fold(text)` is the full Unicode case
 folding (statuses C and F, no locale; `ß` gives `ss`). `natural(text)` is `fold`, then each run of ASCII digits without
@@ -381,7 +391,8 @@ same two functions from `@ferrobase/client/text`; compare two keys by their UTF-
 **Statistics.** The server runs `PRAGMA optimize` (mask `0x10002`, `analysis_limit = 1000`) on the writer after the
 migrations at each open, and once a day before a write batch. A day with no write runs none. The run writes only
 `sqlite_stat1` (no change row, no commit) and logs `sql_optimize`. When the run analyzed a table, each reader takes the
-new statistics before its next plan.
+new statistics before its next plan. A read as a user that is open keeps the statistics of its start for its life: its
+reader goes back to the pool only at its end, and a pooled reader of older statistics is then closed.
 
 ### 6.6 Authority checks
 

@@ -170,8 +170,9 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
             const n = read.alias('n')
             const title = read.field('notes/notes', 'title')
             const meta = read.field('notes/notes', 'meta')
+            const idColumn = read.field('notes/notes', 'id')
             const q: Fragment = read.sql`
-                SELECT ${n}.${title} AS title, ${n}.${meta} AS meta FROM ${read.table('notes/notes')} AS ${n}
+                SELECT ${n}.${idColumn} AS id, ${n}.${title} AS title, ${n}.${meta} AS meta FROM ${read.table('notes/notes')} AS ${n}
                 WHERE ${n}.owner = ${user.id} AND ${n}.private = ${false} ORDER BY natural(${n}.${title})`
             const plan: QueryPlanRow[] = await read.explain(q)
             const rows: { title: string }[] = await read.all<{ title: string }>(q, { timeoutMs: 5000 })

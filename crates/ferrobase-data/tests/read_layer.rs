@@ -393,6 +393,16 @@ fn json_each_and_json_tree_read_one_bound_value() {
     assert_eq!(keys, ["$.a[0]", "$.a[1]", "$.b"]);
 }
 
+/// `json_each` also reads a column of a fragment (the README says so): the elements of the JSON text of each row.
+#[test]
+fn json_each_reads_a_column_of_a_fragment() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let rows = r#"INSERT INTO "books_notes" ("id", "title") VALUES ('a', '[1,2]'), ('b', '[3]');"#;
+    let db = open_with(dir.path(), schema(), rows);
+    let pieces = [text("SELECT sum(j.value) AS total FROM"), table("books/notes"), text("AS t, json_each(t.title) AS j")];
+    assert_eq!(read(&db, &pieces, &[]).unwrap()[0]["total"], 6);
+}
+
 /// A name that reaches Rust is checked again (ruling 21): an unknown collection or field and a bad alias are
 /// `invalid_request`; a collection that the package cannot address is `collection_not_a_peer`.
 #[test]
