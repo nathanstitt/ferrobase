@@ -333,6 +333,13 @@ pub trait AdminHooks: Send + Sync {
         let _ = org;
         Box::pin(std::future::ready(Ok(())))
     }
+    /// After `org hide` or `org unhide` wrote the flag of `org` (plan 9-3, ruling 4): the TLS service releases the name
+    /// of a hidden org and asks again for the name of a shown one. A failure gives `hook_failed`; the flag stays, and the
+    /// next router start makes the names agree with it. By default nothing.
+    fn on_hidden<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        let _ = org;
+        Box::pin(std::future::ready(Ok(())))
+    }
     /// `org package` of the `active` org `org` (ruling 20). By default `not_ready`.
     fn on_package<'a>(&'a self, org: &'a OrgRow, op: &'a PackageOp) -> OpFuture<'a> {
         let _ = (org, op);
@@ -694,7 +701,9 @@ impl Admin {
         }
         let event = if hidden { "hidden" } else { "unhidden" };
         self.store.change_org(slug, OrgChange::Hidden(hidden), event, self.timer.now_ms(), None).await?;
-        Ok(json!({ "org": org_view(&self.org(slug).await?) }))
+        let org = self.org(slug).await?;
+        hooked(self.hooks.on_hidden(&org).await)?;
+        Ok(json!({ "org": org_view(&org) }))
     }
 
     /// Sets the plan of the org `slug`, with its event in the same write; with `now`, the hook `on_plan_now` for an

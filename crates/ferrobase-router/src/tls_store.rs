@@ -143,14 +143,15 @@ impl CertStore for RouterCertStore {
     }
 
     fn save(&self, row: &CertRow) -> Result<(), TlsError> {
-        let values = vec![
-            row.name.clone().into(),
-            row.directory.clone().into(),
-            row.chain_pem.clone().into(),
-            rusqlite::types::Value::Blob(row.key_der.to_vec()),
-            row.not_after_ms.into(),
-        ];
-        self.execute(SAVE_CERT, values)
+        let (name, directory, chain, not_after) = (row.name.clone(), row.directory.clone(), row.chain_pem.clone(), row.not_after_ms);
+        // The key goes to the writer thread in a buffer that is erased on drop, and is bound by reference.
+        let key = row.key_der.clone();
+        self.store
+            .write_blocking(move |conn| {
+                conn.execute(SAVE_CERT, params![name, directory, chain, key.as_slice(), not_after])?;
+                Ok(())
+            })
+            .map_err(failed)
     }
 
     fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
@@ -158,7 +159,15 @@ impl CertStore for RouterCertStore {
     }
 
     fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
-        self.execute(SAVE_ACCOUNT, vec![directory.to_owned().into(), credentials.to_owned().into()])
+        let directory = directory.to_owned();
+        // The credentials hold the account key: a buffer that is erased on drop, bound by reference.
+        let credentials = Zeroizing::new(credentials.to_owned());
+        self.store
+            .write_blocking(move |conn| {
+                conn.execute(SAVE_ACCOUNT, params![directory, credentials.as_str()])?;
+                Ok(())
+            })
+            .map_err(failed)
     }
 
     fn names(&self) -> Result<Vec<NameRow>, TlsError> {

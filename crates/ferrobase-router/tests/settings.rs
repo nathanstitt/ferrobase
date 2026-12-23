@@ -553,6 +553,8 @@ fn z10_tls_and_mail() {
         assert!(error.contains("router.tls.directory"), "{bad}: {error}");
     }
     assert!(parse(&format!("{ACME}directory = \"https://acme.test:14000/dir\"\n")).is_ok());
+    // The URL rules read `https:///directory` as the host `directory`: it loads.
+    assert!(parse(&format!("{ACME}directory = \"https:///directory\"\n")).is_ok());
 
     // An unknown key in each table of 9-3 is a start error that does not show its value (checklist 32).
     let implicit = port("127.0.0.1:993", "implicit", "mail.imaps");

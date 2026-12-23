@@ -36,7 +36,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject as _
 use serde_json::json;
 use tokio::{
     io::AsyncReadExt as _,
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpStream},
     sync::watch,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -57,6 +57,9 @@ const DAY_SECONDS: i64 = 86_400;
 
 /// The time between two checks of the files (`ferrobase_tls::service::FILES_CHECK_MS`).
 const CHECK: Duration = Duration::from_secs(5 * 60);
+
+/// The handshake limit of ruling 8, written here and not taken from the router, so a change of the router's value fails.
+const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// Fixed keys of the tests of `ferrobase-tls`, made once with `openssl genpkey`; they guard nothing.
 const LEAF_KEY_PEM: &str = include_str!("../../ferrobase-tls/tests/fixtures/test-only-leaf.pem");
@@ -333,6 +336,11 @@ fn stored_names(store: &Store) -> BTreeSet<String> {
     RouterCertStore::new(store.clone()).names().unwrap().into_iter().map(|row| row.name).collect()
 }
 
+/// The set of `list`.
+fn names(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|name| (*name).to_owned()).collect()
+}
+
 /// The names of the rows of `certs` of `store`.
 fn stored_certs(store: &Store) -> BTreeSet<String> {
     RouterCertStore::new(store.clone()).load().unwrap().0.into_iter().map(|row| row.name).collect()
@@ -455,7 +463,9 @@ async fn t4_acme_orders_only_asked_names() {
     assert_eq!(leaf(front.address, Some("a.example.test")).await, None, "no name before the create");
 
     let admin = admin(&world, &front.settings, &front.tls).await;
+    assert_eq!(stored_names(&world.store), BTreeSet::new(), "the twin: no name before the create");
     create(&admin, "a").await;
+    assert_eq!(stored_names(&world.store), names(&["a.example.test"]), "the create asks for the name");
     acme.issued_at_least(3).await;
     assert_eq!(acme.issued_names(), ["a.example.test", BASE, "www.example.test"], "one order for a.<base>");
     // Each order task stored and serves its certificate before it sleeps.
@@ -508,13 +518,6 @@ async fn t5_acme_http01() {
     tls.end().await;
 }
 
-/// A TCP connection to `address` from the local address `local`.
-async fn connect_from(local: &str, address: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind(local.parse().unwrap()).unwrap();
-    socket.connect(address).await.unwrap()
-}
-
 /// True when `stream` ends (EOF or an error) with no byte.
 async fn ends(stream: &mut TcpStream) -> bool {
     let mut byte = [0_u8; 1];
@@ -522,36 +525,45 @@ async fn ends(stream: &mut TcpStream) -> bool {
 }
 
 /// T6 (ruling 8, checklist 16): the cap of one address counts a connection at its accept, before any hello: a third
-/// connection of an address with two that sent nothing is closed with no byte; a connection of another address passes.
-/// A client that sends no hello is closed at 10 s of the handshake, not before.
+/// connection of an address with two that sent nothing is closed with no byte; the second connection of the address and
+/// a connection of another address (`::1` beside `127.0.0.1`) pass. A client that sends no hello is closed at 10 s of
+/// the handshake, not before.
 #[tokio::test]
 async fn t6_limits() {
     let world = World::start().await;
     let files = Files::new();
     files.write(&good_chain(1), LEAF_KEY_PEM);
     let clock = TestClock::at(NOW_MS);
-    let (tcp, _) = bind().await;
+    // One socket of both families (the systems give `::` both by default), so the loopback addresses of IPv4 and IPv6
+    // are two peers of one listener on each platform.
+    let tcp = TcpListener::bind("[::]:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let (v4, v6) = (SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)));
     let settings = settings(&world, &files.lines(), "maxConnections = 4\nmaxConnectionsPerAddress = 2");
     let mut front = start_front(&world, settings, &clock, &Roots::System, tcp).await.unwrap();
-    let mut silent_one = TcpStream::connect(front.address).await.unwrap();
-    let _silent_two = TcpStream::connect(front.address).await.unwrap();
+    // The handshake limit is measured from before the connect, so the handshake started after `start`.
+    let start = tokio::time::Instant::now();
+    let mut silent_one = TcpStream::connect(v4).await.unwrap();
+    let _silent_two = TcpStream::connect(v4).await.unwrap();
     guarded(front.started.wait_for(|count| *count >= 2)).await.unwrap();
-    let mut third = TcpStream::connect(front.address).await.unwrap();
+    assert_eq!(front.cap.refused(), 0, "the twin: the second connection of the address passes");
+    let mut third = TcpStream::connect(v4).await.unwrap();
     assert!(ends(&mut third).await, "a third connection of the address is closed with no byte");
     assert_eq!(front.cap.refused(), 1);
     assert_eq!(*front.started.borrow(), 2, "no handshake of the refused connection started");
     // The twin: another address passes and gets the certificate.
-    let other = connect_from("127.0.0.2:0", front.address).await;
+    let other = TcpStream::connect(v6).await.unwrap();
     assert!(handshake(other, Some("a.example.test"), &[b"http/1.1"]).await.is_some());
     assert_eq!(front.cap.refused(), 1);
 
-    // The handshake limit: the first silent connection started its handshake before the pause.
+    // The handshake limit on the paused clock: the timer of the first silent connection runs out at 10 s after its
+    // start, which is after `start` and before `paused`.
     tokio::time::pause();
-    let start = tokio::time::Instant::now();
+    let paused = tokio::time::Instant::now();
     assert!(ends(&mut silent_one).await);
-    let ended = start.elapsed();
-    let window = Duration::from_secs(9)..=Duration::from_secs(10);
-    assert!(ended > *window.start() && ended <= *window.end(), "a silent client is closed at 10 s, not before: {ended:?}");
+    let (total, after_pause) = (start.elapsed(), paused.elapsed());
+    assert!(total >= HANDSHAKE, "a silent client is not closed before 10 s: {total:?}");
+    assert!(after_pause <= HANDSHAKE, "a silent client is closed at 10 s: {after_pause:?}");
     tokio::time::resume();
     front.tls.end().await;
 }
@@ -667,9 +679,10 @@ async fn t10_release_at_purge() {
     let front = start_front(&world, settings(&world, &acme.lines(""), ""), &clock, &acme.roots, tcp).await.unwrap();
     let admin = admin(&world, &front.settings, &front.tls).await;
     create(&admin, "a").await;
+    assert_eq!(stored_names(&world.store), names(&["a.example.test"]), "the create asks for the name");
     acme.issued_at_least(3).await;
     renewals_sleep(&front.tls, 3).await;
-    assert_eq!(stored_names(&world.store), BTreeSet::from(["a.example.test".to_owned()]), "the twin: the row before the purge");
+    assert_eq!(stored_names(&world.store), names(&["a.example.test"]), "the twin: the row before the purge");
     assert!(stored_certs(&world.store).contains("a.example.test"));
 
     admin.run(AdminOp::OrgDelete { slug: "a".into() }).await.unwrap();
@@ -680,4 +693,80 @@ async fn t10_release_at_purge() {
     assert!(!front.tls.tls.resolver().manages("a.example.test"));
     assert_eq!(leaf(front.address, Some("a.example.test")).await, None);
     front.tls.end().await;
+}
+
+/// T11 (ruling 4): `router.mail.mxHostname` is a name of the router; a restart keeps it, stored and served, with no new
+/// order. (The twin, a start that releases a stored name, is the last part of T12.)
+#[tokio::test]
+async fn t11_mx_name_survives_a_restart() {
+    const MX: &str = "mx.example.test";
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    let (tcp, address) = bind().await;
+    acme.route_tls(&[BASE, "www.example.test", MX], address);
+    let lines = format!("{}[router.mail]\nmxHostname = \"{MX}\"\n", acme.lines(""));
+    let first = start_front(&world, settings(&world, &lines, ""), &clock, &acme.roots, tcp).await.unwrap();
+    assert_eq!(stored_names(&world.store), names(&[MX]), "the start asks for the MX name and keeps it");
+    acme.issued_at_least(3).await;
+    renewals_sleep(&first.tls, 3).await;
+    let served = leaf(first.address, Some(MX)).await.expect("the certificate of the MX name");
+    first.tls.end().await;
+    drop(first);
+
+    let requests = acme.requests();
+    let (tcp, _) = bind().await;
+    let second = start_front(&world, settings(&world, &lines, ""), &clock, &acme.roots, tcp).await.unwrap();
+    assert_eq!(stored_names(&world.store), names(&[MX]), "the start keeps the MX name");
+    renewals_sleep(&second.tls, 3).await;
+    assert_eq!(leaf(second.address, Some(MX)).await, Some(served), "the stored certificate of the MX name");
+    assert_eq!(acme.requests(), requests, "no new order");
+    second.tls.end().await;
+}
+
+/// T12 (ruling 4, checklist 12): `org hide` releases the name of the org (no row, no certificate, a hello gets none and
+/// starts no order); `org unhide` asks for it again. A hide that the TLS hooks did not see (a stop cut it) is released
+/// at the next start.
+#[tokio::test]
+async fn t12_hidden_org_has_no_name() {
+    let world = World::start().await;
+    let clock = TestClock::at(NOW_MS);
+    let acme = Acme::start(&clock).await;
+    let (tcp, address) = bind().await;
+    acme.route_tls(&[BASE, "www.example.test", "a.example.test"], address);
+    let front = start_front(&world, settings(&world, &acme.lines(""), ""), &clock, &acme.roots, tcp).await.unwrap();
+    let admin = admin(&world, &front.settings, &front.tls).await;
+    create(&admin, "a").await;
+    acme.issued_at_least(3).await;
+    renewals_sleep(&front.tls, 3).await;
+    assert_eq!(stored_names(&world.store), names(&["a.example.test"]), "the twin: the name before the hide");
+
+    admin.run(AdminOp::OrgHide { slug: "a".into() }).await.unwrap();
+    assert_eq!(stored_names(&world.store), BTreeSet::new(), "a hide releases the name");
+    assert!(!stored_certs(&world.store).contains("a.example.test"));
+    assert!(!front.tls.tls.resolver().manages("a.example.test"));
+    let requests = acme.requests();
+    assert_eq!(leaf(front.address, Some("a.example.test")).await, None);
+    assert_eq!(acme.requests(), requests, "the hello of a hidden org starts no order");
+
+    admin.run(AdminOp::OrgUnhide { slug: "a".into() }).await.unwrap();
+    assert_eq!(stored_names(&world.store), names(&["a.example.test"]), "an unhide asks for the name");
+    acme.issued_at_least(4).await;
+    renewals_sleep(&front.tls, 4).await;
+    assert!(leaf(front.address, Some("a.example.test")).await.is_some());
+    front.tls.end().await;
+    drop(admin);
+    drop(front);
+
+    // A hide with hooks that do not change the names, as a stop between the flag and the release leaves it.
+    let settings_now = settings(&world, &acme.lines(""), "");
+    let plain_admin = Admin::start(world.store.clone(), &settings_now, Arc::new(TestHooks), Arc::clone(&world.timer)).await.unwrap();
+    plain_admin.run(AdminOp::OrgHide { slug: "a".into() }).await.unwrap();
+    assert_eq!(stored_names(&world.store), names(&["a.example.test"]));
+    let (tcp, _) = bind().await;
+    let second = start_front(&world, settings_now, &clock, &acme.roots, tcp).await.unwrap();
+    assert_eq!(stored_names(&world.store), BTreeSet::new(), "the start releases the name of a hidden org");
+    assert!(!second.tls.tls.resolver().manages("a.example.test"));
+    assert_eq!(leaf(second.address, Some("a.example.test")).await, None);
+    second.tls.end().await;
 }

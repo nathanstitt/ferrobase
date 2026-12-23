@@ -12,9 +12,12 @@
 //!   `active` or `suspended` and not hidden, and for `router.mail.mxHostname`, with the one owner [`OWNER`]. The service
 //!   orders only for names that it was asked for: a hello for another name starts no order (checklist 13).
 //!
-//! The names change at the start ([`RouterTls::start`]), at the move of an org to `active` and at its purge
-//! ([`TlsHooks`]).
+//! The names change at the start ([`RouterTls::start`]), at the move of an org to `active`, at a hide or an unhide and
+//! at its purge ([`TlsHooks`]). If the TLS service refuses the name of a new org, the create keeps the org `active`
+//! with no certificate (its hello fails: fail-closed) and writes one `error` line; the next router start asks for the
+//! name again. There is no admin op for this: restart the router.
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -120,8 +123,10 @@ fn has_name(org: &OrgRow) -> bool {
 
 impl RouterTls {
     /// Starts the TLS service of `settings` over `store`, on `clock`; the ACME client trusts `roots`. `None` when
-    /// `router.tls.mode` is `none`. ACME mode then asks for the names of ruling 4 and releases each stored name of an org
-    /// that is purged or gone (a purge that a stop cut). Bind the TCP socket of the front before: a validation of the
+    /// `router.tls.mode` is `none`. ACME mode then asks for the names of ruling 4 (each shown org that is active or
+    /// suspended, and `router.mail.mxHostname`) and releases each other stored `<slug>.<base>` name of the router: an
+    /// org that is hidden, purged or gone (a hide or a purge that a stop cut). The name of a deleted org stays until its
+    /// purge. Bind the TCP socket of the front before: a validation of the
     /// first order then finds a port that listens.
     ///
     /// # Errors
@@ -163,19 +168,23 @@ impl RouterTls {
     /// The names of ruling 4 at the start (ACME mode).
     async fn start_names(&self, settings: &RouterSettings, store: &Store) -> Result<(), RouterTlsError> {
         let orgs = store.orgs().await?;
-        for org in orgs.iter().filter(|org| has_name(org)) {
-            self.request_logged(&self.org_name(&org.slug)).await;
-        }
-        if let Some(mx) = &settings.mail.mx_hostname {
-            self.request_logged(mx).await;
+        let mut wanted: BTreeSet<String> = orgs.iter().filter(|org| has_name(org)).map(|org| self.org_name(&org.slug)).collect();
+        // The name of a deleted org stays until its purge (the purge path releases it), so a start keeps it.
+        let waiting: BTreeSet<String> = orgs
+            .iter()
+            .filter(|org| !org.purged && matches!(org.status, OrgStatus::Archived | OrgStatus::Purging))
+            .map(|org| self.org_name(&org.slug))
+            .collect();
+        wanted.extend(settings.mail.mx_hostname.iter().cloned());
+        for name in &wanted {
+            self.request_logged(name).await;
         }
         let rows = Arc::clone(&self.store);
         let stored = ferrobase_spawn::spawn_blocking(move || rows.names()).await.map_err(|_| TlsError::Store)??;
-        for row in stored.iter().filter(|row| row.package == OWNER) {
-            let Some(slug) = self.slug_of(&row.name) else { continue };
-            let live = orgs.iter().any(|org| org.slug == slug && !org.purged);
-            if !live && let Err(error) = self.release(&row.name).await {
-                tracing::error!(name = row.name.as_str(), code = error.code(), "the TLS name of a purged org cannot be released");
+        let stale = stored.iter().filter(|row| row.package == OWNER && self.slug_of(&row.name).is_some());
+        for row in stale.filter(|row| !wanted.contains(&row.name) && !waiting.contains(&row.name)) {
+            if let Err(error) = self.release(&row.name).await {
+                tracing::error!(name = row.name.as_str(), code = error.code(), "the TLS name of an org without a name cannot be released");
             }
         }
         Ok(())
@@ -241,6 +250,21 @@ impl RouterTls {
             return Ok(());
         }
         self.release(&self.org_name(&org.slug)).await
+    }
+
+    /// The new flag `hidden` of `org` (ruling 4): ACME mode releases the name of a hidden org, so no certificate names
+    /// it, and asks again for the name of an org that is shown and active or suspended.
+    ///
+    /// # Errors
+    /// As [`RouterTls::request`] and [`RouterTls::release`].
+    pub async fn hidden(&self, org: &OrgRow) -> Result<(), TlsError> {
+        if !self.acme {
+            return Ok(());
+        }
+        if org.hidden {
+            return self.release(&self.org_name(&org.slug)).await;
+        }
+        self.activate(org).await
     }
 
     /// The server config of the web front: TLS 1.2 and 1.3 of the provider of the core, no client certificate, ALPN
@@ -459,6 +483,13 @@ impl AdminHooks for TlsHooks {
         Box::pin(async move {
             self.inner.on_activate(org).await?;
             self.tls.activate(org).await.map_err(|error| HookError(format!("the TLS name of the org is not taken: {}", error.code())))
+        })
+    }
+
+    fn on_hidden<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(async move {
+            self.inner.on_hidden(org).await?;
+            self.tls.hidden(org).await.map_err(|error| HookError(format!("the TLS name of the org is not changed: {}", error.code())))
         })
     }
 

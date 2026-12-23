@@ -1142,8 +1142,8 @@ fn tls_settings(file: FileTls) -> Result<TlsSettings, SettingsError> {
         }
         FileTlsMode::Acme => {
             let directory = file.directory.unwrap_or_else(|| LETSENCRYPT_DIRECTORY.to_owned());
-            // The text must parse as a URL with the scheme `https` and a host: a prefix check passes `https://` alone or
-            // `https:///directory`, which no order can use.
+            // The text must parse as a URL with the scheme `https` and a host: a prefix check passes `https://` alone,
+            // which no order can use. The URL rules read `https:///directory` as the host `directory`, so it passes.
             let clean = !directory.chars().any(|c| c.is_whitespace() || c.is_control());
             let https = clean
                 && url::Url::parse(&directory)
