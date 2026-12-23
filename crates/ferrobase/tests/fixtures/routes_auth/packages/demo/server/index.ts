@@ -7,6 +7,23 @@ routes.get('/me', async (_request, ctx) => Response.json({ id: ctx.user.id, role
 // A public route: no caller is needed, and a bearer is still checked.
 routes.get('/pub', async (_request, ctx) => Response.json({ user: ctx.user ?? null }), { public: true })
 
+// The audit log through `ctx.auth.events`, for the caller (`tests/auth_events_call.rs`): the page, or the code and the
+// message of the throw. The query `user` and `since` go to the filter as they are.
+routes.get('/events', async (request, ctx) => {
+    const query = new URL(request.url).searchParams
+    const filter: Record<string, string | number> = { limit: 100 }
+    const user = query.get('user')
+    if (user !== null) filter.user = user
+    const since = query.get('since')
+    if (since !== null) filter.since = Number(since)
+    try {
+        return Response.json(await ctx.auth.events(filter))
+    } catch (error) {
+        const { code, message } = error as { code?: string; message?: string }
+        return Response.json({ code, message })
+    }
+})
+
 // The rows that the rules of `proved` and `kinds` show to the caller, through `ctx.db` and through `ctx.admin.db`.
 routes.get('/seen', async (_request, ctx) =>
     Response.json({

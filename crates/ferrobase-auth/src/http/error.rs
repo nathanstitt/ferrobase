@@ -29,8 +29,9 @@ impl IntoResponse for AuthError {
         {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
-        // A refusal of the read-only mode is no fault of the server: it is not logged at each request.
-        if status.is_server_error() && self.code != "read_only" {
+        // A refusal of the read-only mode is no fault of the server: it is not logged at each request. A failed seat
+        // check has its one error line from the data layer (with the kind and the cause), so it gets no second one.
+        if status.is_server_error() && self.code != "read_only" && self.code != "seat_check_failed" {
             // The message holds no secret (`AuthError`); the code and the message help the operator.
             tracing::error!(code = self.code, message = %self.message, "an auth request failed");
         }

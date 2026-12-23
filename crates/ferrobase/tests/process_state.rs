@@ -209,6 +209,24 @@ const ALLOWED: &[Allowed] = &[
         reason: "The panic hook of a build tool: a build tool holds no org data.",
     },
     Allowed {
+        path: "crates/ferrobase-router/src/helper/mod.rs",
+        item: "umask",
+        class: Class::Nature,
+        reason: "Plan 9-2, ruling 35: the root helper is its own process and sets its umask to 077 at its start, in its real mode only; it holds no org data.",
+    },
+    Allowed {
+        path: "crates/ferrobase-router/src/main.rs",
+        item: "umask",
+        class: Class::Nature,
+        reason: "Plan 9-2, ruling 3: the router binary is its own process and sets its umask to 077 first, so each file that it makes is of its own uid only; it holds no org data.",
+    },
+    Allowed {
+        path: "crates/ferrobase-router/src/main.rs",
+        item: "init",
+        class: Class::Nature,
+        reason: "Plan 9-2, ruling 35: the root helper process has one stderr subscriber (journald), set once at its start; it holds no org data.",
+    },
+    Allowed {
         path: "crates/ferrobase-sync/src/test_support.rs",
         item: "NEXT",
         class: Class::TestOnly,

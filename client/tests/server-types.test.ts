@@ -22,7 +22,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -43,6 +43,8 @@ interface Check {
     diagnostics: Diagnostic[]
     /** The files that tsc read, by base name. */
     files: string[]
+    /** The files that tsc read, by full path. */
+    paths: string[]
     output: string
 }
 
@@ -54,6 +56,7 @@ function check(file: string): Check {
     const output = `${result.stdout}${result.stderr}`
     const diagnostics: Diagnostic[] = []
     const files: string[] = []
+    const paths: string[] = []
     for (const line of output.split('\n')) {
         const match = /^(.+)\((\d+),\d+\): error (TS\d+): (.*)$/.exec(line)
         const last = diagnostics.at(-1)
@@ -61,12 +64,13 @@ function check(file: string): Check {
             diagnostics.push({ file: basename(match[1] ?? ''), line: Number(match[2]), code: match[3] ?? '', message: match[4] ?? '' })
         } else if (line.startsWith('/')) {
             files.push(basename(line.trim()))
+            paths.push(line.trim())
         } else if (line.startsWith(' ') && last !== undefined) {
             // The chain of a diagnostic: the lines under it that say why.
             last.message += `\n${line.trim()}`
         }
     }
-    return { status: result.status, diagnostics, files, output }
+    return { status: result.status, diagnostics, files, paths, output }
 }
 
 /** The line (from 1) of the one mark in a fixture file of `server/`. */
@@ -93,6 +97,10 @@ describe('the declarations of ferrobase:server', () => {
         expect(result.files, result.output).toEqual(expect.arrayContaining(['good.ts', 'server.d.ts', 'filter.ts', ...shared.map((file) => basename(file))]))
         expect(result.diagnostics, result.output).toEqual([])
         expect(result.status, result.output).toBe(0)
+        // The server types take the audit log types from the leaf module `auth/events.ts`: the app's own compiler options
+        // apply to each `.ts` source that tsc reads, so the connection and the auth client must stay out of the program.
+        const client = result.paths.filter((path) => /\/src\/(connection\.ts|auth\/(?!events\.ts$)[^/]+)$/.test(path))
+        expect(client, result.output).toEqual([])
     })
 
     // Each refusal: the file, the code of its one error, and a part of the error's text that gives the reason.
@@ -132,6 +140,8 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-convert.ts', 'TS2322', `Type '"pdf"' is not assignable to type '"docx" | "xlsx"'`],
         // R6 (plan 3c-2): a `next` of a listener result that is not one of the three forms of a frame.
         ['bad-listener.ts', 'TS2322', `Type '"word"' is not assignable to type 'NextFrame | undefined'`],
+        // A filter of `ctx.auth.events` whose event is no name of the audit log.
+        ['bad-auth-event.ts', 'TS2322', `Type '"note.opened"' is not assignable to type 'AuthEventName | undefined'`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked line with ${code}`, () => {

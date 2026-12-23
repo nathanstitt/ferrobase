@@ -89,6 +89,8 @@ pub struct Scene {
     /// The thumbnail work of the scene's router: its counters and holds.
     pub work: Arc<ferrobase::thumbs_http::ThumbWork>,
     pub router: Router,
+    /// The service of the scene's router, for the file paths of the v1 data API.
+    service: Arc<FileService>,
     waits: Mutex<mpsc::UnboundedReceiver<i64>>,
     settings: FileSettings,
     clock: Arc<dyn Clock>,
@@ -212,7 +214,8 @@ impl Scene {
             auth,
             files,
             work: service.thumb_work().clone(),
-            router: router(service),
+            router: router(service.clone()),
+            service,
             waits: Mutex::new(waits),
             settings,
             clock,
@@ -250,7 +253,8 @@ impl Scene {
             auth,
             files,
             work: service.thumb_work().clone(),
-            router: router(service),
+            router: router(service.clone()),
+            service,
             waits: Mutex::new(waits),
             settings,
             clock,
@@ -272,6 +276,15 @@ impl Scene {
         let service = FileService::new(Box::new(move || Some(current.clone())), caller, &self.settings, self.clock.clone())
             .with_plain_http(plain_http);
         router(Arc::new(service))
+    }
+
+    /// The router of the v1 data API over the scene's file service, with no backend and the limit numbers `limits`.
+    pub fn v1_router(&self, limits: ferrobase::data_http::limit::LimitSettings) -> Router {
+        let backend: ferrobase::data_http::BackendSource = Arc::new(|| None);
+        let api = ferrobase::data_http::DataApi::new(backend, self.caller(), PlainHttpPeers::loopback_only(), self.clock.clone())
+            .with_limits(limits)
+            .with_files(self.service.clone());
+        ferrobase::data_http::router(Arc::new(api))
     }
 
     /// The caller source of the auth service.

@@ -1,5 +1,9 @@
 //! The SQLite database: one writer thread and a few reader connections.
+mod dry_run;
+mod page_read;
 mod search_read;
+
+pub use page_read::{Page, PageAfter, page_after_range};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -976,6 +980,17 @@ pub enum WriteError {
     /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
     #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
     ReadOnly,
+    /// A seat hook of the app refused the seat that the write gives a `users` row (`crate::seat`). Its code is
+    /// `seat_refused`; the message is the app's, capped as a stored refusal. The app's code goes to the log only.
+    #[error("{message}")]
+    SeatRefused {
+        /// The app's message.
+        message: String,
+    },
+    /// The seat rule of the app could not be checked: no free runtime, a throw, the memory limit, the deadline, a
+    /// failed count. The write is refused (fail closed). Its code is `seat_check_failed`.
+    #[error("the seat rule of the app could not be checked; the write is refused")]
+    SeatCheckFailed,
 }
 
 impl WriteError {
@@ -1000,6 +1015,8 @@ impl WriteError {
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
             WriteError::ReadOnly => "read_only",
+            WriteError::SeatRefused { .. } => "seat_refused",
+            WriteError::SeatCheckFailed => "seat_check_failed",
         }
     }
 
@@ -1027,8 +1044,10 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy` and `read_only` can
-    /// pass on a retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
+    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only` and
+    /// `seat_check_failed` can pass on a retry, and `key_reused` and a stored answer are not new refusals, so none of them
+    /// is stored. `seat_refused` is the app's decision, as `rejected` is: it is stored, and a hook's write that gets it
+    /// can catch it.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -1039,6 +1058,7 @@ impl WriteError {
                 | WriteError::ReadOnly
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
+                | WriteError::SeatCheckFailed
         )
     }
 }
@@ -1062,7 +1082,8 @@ pub(crate) fn capped(text: &str, max: usize) -> &str {
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
 /// `&'static str`.
-const STORED_CODES: [&str; 7] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection", "stale"];
+const STORED_CODES: [&str; 8] =
+    ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection", "stale", "seat_refused"];
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
@@ -1325,7 +1346,7 @@ fn unknown<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a Co
 }
 
 /// The text of a panic's payload, for the log.
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
         .map(ToString::to_string)
@@ -1916,6 +1937,19 @@ pub(crate) struct HookClock {
     collections: BTreeSet<CollectionName>,
 }
 
+impl HookClock {
+    /// Counts the `calls` seat hook calls of one op (`crate::seat`), which used `cpu` CPU time and `wall` wall time
+    /// together: in the hook time of the transaction when they are `outermost` (not inside a hook), as `call_hook`
+    /// counts a call.
+    pub(crate) fn count_seat(&mut self, cpu: Duration, wall: Duration, calls: usize, outermost: bool) {
+        if outermost {
+            self.used = self.used.saturating_add(cpu);
+            self.wall = self.wall.saturating_add(wall);
+        }
+        self.calls += calls;
+    }
+}
+
 /// The deadline of a hook call (or the end of an explicit transaction): its wall end and the limit that sets it, and
 /// for a hook call its CPU budget and the limit that sets that.
 #[derive(Clone, Copy)]
@@ -2090,6 +2124,11 @@ pub(crate) struct Writing<'a, 'f> {
     pub(crate) seed: Option<&'a SeedSource>,
     /// The fallback count of the job ids of this database (`Database::next_job`).
     pub(crate) next_job: &'a AtomicU64,
+    /// The session of the seat check of a write with no session of its own (`crate::seat`); `Absent` for each other.
+    pub(crate) seat: crate::seat::SeatSlot,
+    /// The cause of a seated system write (`Database::system_write_seated`): the kind of its inserts of `users`, and its
+    /// actor. `None` for each other write.
+    pub(crate) seat_cause: Option<crate::seat::SeatCause>,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -2144,6 +2183,8 @@ impl<'t> Tools<'t> {
             clock: self.clock,
             seed: self.seed,
             next_job: self.next_job,
+            seat: crate::seat::SeatSlot::Absent,
+            seat_cause: None,
         }
     }
 }
@@ -2217,6 +2258,10 @@ pub(crate) fn apply(
                 return Err(changed_id(collection));
             }
             check_relations(w.conn, &collection, spec, &row, None)?;
+            // The seat check sees the row as it is stored: after the `before` hooks, which can change its role.
+            if crate::seat::is_users(&collection) {
+                crate::seat::check_seat(w, session.as_deref_mut(), authority, place, None, &row)?;
+            }
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
@@ -2247,6 +2292,9 @@ pub(crate) fn apply(
                 return Err(changed_id(collection));
             }
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
+            if crate::seat::is_users(&collection) {
+                crate::seat::check_seat(w, session.as_deref_mut(), authority, place, Some(&old), &new)?;
+            }
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
             let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
             layer.finish(update_row(w.conn, &collection, spec, &id, &old, &new, w.batch.seq))?;
@@ -2300,6 +2348,20 @@ fn stored_record(
     read_row(conn, collection, spec, id)?
         .map(Some)
         .ok_or_else(|| WriteError::Storage(format!("collection \"{collection}\": the row \"{id}\" is not there after its statement")))
+}
+
+/// The deadline of the seat hooks of an op (`crate::seat`), read before their first call: for a nested write the
+/// deadline of the hook that made it. Else as `op_deadline` at the first call of an op, with the record limit named
+/// `Limit::Seat`: the CPU budget is the smaller of the record limit and the rest of the transaction limit for hooks; the
+/// wall end is the earliest of the rest of the wall limit for hooks and in an explicit transaction the end of
+/// `db.transaction`. The seat hooks of the op share the CPU budget: the caller takes the CPU time of each call from it.
+pub(crate) fn seat_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
+    if let Some(outer) = place.outer {
+        return outer;
+    }
+    let seat = (w.limits.record, Limit::Seat);
+    let transaction = (w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    Deadline { cpu: Some(least(seat, transaction)), ..hook_wall_end(w) }
 }
 
 /// The time of the hooks and guards of one op: the wall end, set at its first call, and the CPU time of its calls so
@@ -2591,6 +2653,8 @@ struct Run<'a> {
     mark: Option<MarkRow<'a>>,
     /// The statements that run after the ops and the `beforeCommit` hooks, in the same transaction.
     also: Option<AlsoJob>,
+    /// The session of the seat check when the write has no session of its own (`crate::seat`).
+    seat: crate::seat::SeatSlot,
 }
 
 /// The key of a keyed write: a key is scoped to a user, and the hash of the payload is stored with it.
@@ -2756,7 +2820,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark, also } = run;
+    let Run { authority, origin, ops, expect, at, key, records: wanted, claim, mark, also, seat } = run;
     let limits = tools.limits;
     // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
     // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
@@ -2776,6 +2840,7 @@ fn write_batch(
         Begun::Replayed(applied) => return Ok((applied, Vec::new())),
     };
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
+    w.seat = seat;
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
     // Each stored record with its collection, so that a batch with no net change can read it again after its rollback.
     let mut records: Vec<(CollectionName, Row)> = Vec::new();
@@ -3105,15 +3170,19 @@ fn drain_alone(conn: &Connection, auth: Auth<'_>, after: Option<i64>, on_user_ch
 type AlsoJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send>;
 
 /// Runs a system write in one transaction (spec 5.4 of 1c): the check `first` (before each op), the ops with full
-/// authority and no session (so no rule and no hook), `also`, then `finish_batch` (the stamp and the commit). The caller
-/// sets the auth scope; the writer reads the changes table after it. Returns the number and whether a new number
-/// committed: with no op and no change of a collection row, the current number comes back.
+/// authority and no session (so no rule and no hook other than the seat hooks), `also`, then `finish_batch` (the stamp
+/// and the commit). The caller sets the auth scope; the writer reads the changes table after it. Returns the number and
+/// whether a new number committed: with no op and no change of a collection row, the current number comes back.
+///
+/// The seat check (`crate::seat`) runs in `apply` for each op of `users` that grants a seat, on `seat` and with `cause`.
+/// It sees only the ops: an auth path must write `users` as an op, never with SQL in `first` or `also`.
 fn system_batch(
     conn: &mut Connection,
     schema: &Schema,
     feed: &Feed<'_>,
     tools: Tools<'_>,
     (first, ops, also, at): (Option<AlsoJob>, Vec<Op>, AlsoJob, i64),
+    (seat, cause): (crate::seat::SeatSlot, Option<crate::seat::SeatCause>),
     quiet_unchanged: bool,
 ) -> Result<(u64, bool), WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
@@ -3127,6 +3196,8 @@ fn system_batch(
     let origin = plain_origin(None);
     let place = Place { origin: &origin, outer: None, chain: &[], guards_in_tx: false, records: false };
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
+    w.seat = seat;
+    w.seat_cause = cause;
     let had_ops = !ops.is_empty();
     for op in ops {
         apply(&mut w, None, &Authority::Full, &place, op, None)?;
@@ -3315,6 +3386,9 @@ pub(crate) struct WriteCommand {
     /// Statements that run in the same transaction after the ops and the `beforeCommit` hooks
     /// (`Database::write_checked_also`): an error of them rolls the whole batch back.
     also: Option<AlsoJob>,
+    /// The session of the seat check of a write with no session of its own, taken before the send
+    /// (`Database::enqueue`, `crate::seat`).
+    seat: crate::seat::SeatSlot,
     span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -3457,6 +3531,10 @@ pub(crate) enum WriterCommand {
         first: Option<AlsoJob>,
         ops: Vec<Op>,
         also: AlsoJob,
+        /// The session of the seat check, taken before the send (`crate::seat`).
+        seat: crate::seat::SeatSlot,
+        /// The cause of a seated system write (`Database::system_write_seated`); `None` for each other.
+        cause: Option<crate::seat::SeatCause>,
         span: crate::TraceContext,
         reply: Sender<Result<u64, WriteError>>,
     },
@@ -3849,6 +3927,8 @@ pub struct Database {
     owner_role: OwnerRole,
     /// The read-only mode of the app (plan 9-1, ruling 14); the writer thread holds the same value.
     read_only: crate::ReadOnly,
+    /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
+    seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
 }
 
 /// See `Database::use_state`.
@@ -4442,8 +4522,22 @@ fn writer_loop(
                 let _ = write.reply.send(Ok(Written { seq: published, records: Vec::new() }));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, claim, mark, decided, expect, also, span, reply } =
-                    *write;
+                let WriteCommand {
+                    authority,
+                    origin,
+                    ops,
+                    key,
+                    mut session,
+                    records,
+                    claim,
+                    mark,
+                    decided,
+                    expect,
+                    also,
+                    seat,
+                    span,
+                    reply,
+                } = *write;
                 let _entered = span.enter();
                 // The hub decided its guards under another generation (an operation swapped the server code since): the
                 // write is not run and not stored; the client sends it again under the new generation (I1 of the review
@@ -4496,6 +4590,7 @@ fn writer_loop(
                     claim: claim.as_deref(),
                     mark,
                     also,
+                    seat,
                 };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
                 let generation = session.as_ref().and_then(|session| session.generation());
@@ -4827,7 +4922,7 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention, &watched).map_err(WriterError::Storage));
             }
-            WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
+            WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, seat, cause, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -4846,7 +4941,7 @@ fn writer_loop(
                 let ran = {
                     let _scope = in_scope.then(|| scope.enter());
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), quiet_unchanged)
+                        system_batch(&mut conn, &schema, &feed, tools, (first, ops, also, now), (seat, cause), quiet_unchanged)
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -6196,7 +6291,21 @@ impl Database {
             next_job,
             owner_role,
             read_only,
+            seat_code: Mutex::new(None),
         })
+    }
+
+    /// Attaches the code source of the seat check (`crate::seat`), or replaces the one before: `finish_backend` attaches
+    /// the pool, and `serve` replaces it with the hub's server code. Each later write that has no session of its own
+    /// and has an insert or update of `users` asks the source for a seat session ([`ServerCode::seat_session`]). The
+    /// source must not hold the database strongly (the server code holds it): give it a `Weak`.
+    pub fn attach_seat_code(&self, source: crate::seat::SeatCodeSource) {
+        *self.seat_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    }
+
+    /// The code source of the seat check, when one is attached.
+    fn seat_source(&self) -> Option<crate::seat::SeatCodeSource> {
+        self.seat_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Sets the owner role of the last-owner triggers of the auth crate (plan mail-1b, rulings R19 and R20): the role
@@ -7034,8 +7143,9 @@ impl Database {
     }
 
     /// A write batch of the server (part 1c, spec 5.4): no row rule, no field write rule and no hook run (the ops have
-    /// full authority and no session, see `system_batch`); the type and required-field checks run, and the change capture
-    /// is on, as for [`Database::write`]. `also` runs on
+    /// full authority and no session, see `system_batch`), except the seat hooks of an op of `users` that grants a seat
+    /// (`crate::seat`); the type and required-field checks run, and the change capture is on, as for
+    /// [`Database::write`]. `also` runs on
     /// the same transaction after the ops, so that its SQL on private tables commits with them or not at all. The
     /// transaction runs in the auth scope. Returns the commit's number and the value of `also`. With no op, and no row
     /// of a collection that `also` changed, nothing commits as a new number: the current number comes back.
@@ -7077,11 +7187,42 @@ impl Database {
         self.system_write_job((true, false), Some(Box::new(first)), ops, also)
     }
 
+    /// [`Database::system_write_checked`] with the cause of the seat check (`crate::seat`): each insert of `users` of
+    /// the write that grants a seat runs the seat hooks with the kind `cause.kind`, and each op with the actor
+    /// `cause.actor`. An update gets its kind from the change. The other system writes run the same check with the kind
+    /// `create` and the actor `system`. A write with no check passes `|_| Ok(())` as `first`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::system_write_checked`], `seat_refused` (the app refused a seat) and `seat_check_failed`
+    /// (the seat rule could not be checked). Each rolls the whole write back.
+    pub fn system_write_seated<T: Send + 'static>(
+        &self,
+        cause: crate::seat::SeatCause,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send + 'static,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_cause((true, false), (Some(Box::new(first)), Some(cause)), ops, also)
+    }
+
     /// `in_scope` runs the batch in the auth scope; `quiet_unchanged` is true for a seed put (`WriterCommand::System`).
     fn system_write_job<T: Send + 'static>(
         &self,
-        (in_scope, quiet_unchanged): (bool, bool),
+        flags: (bool, bool),
         first: Option<AlsoJob>,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_cause(flags, (first, None), ops, also)
+    }
+
+    /// [`Database::system_write_job`] with the cause of the seat check. The seat session is taken here, on the caller's
+    /// thread, before the writer holds the transaction, and only when an op is an insert or update of `users`.
+    fn system_write_cause<T: Send + 'static>(
+        &self,
+        (in_scope, quiet_unchanged): (bool, bool),
+        (first, cause): (Option<AlsoJob>, Option<crate::seat::SeatCause>),
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
@@ -7092,9 +7233,11 @@ impl Database {
             let _ = value_tx.send(value);
             Ok(())
         });
+        let seat = crate::seat::SeatSlot::take(self.seat_source().as_ref(), &ops);
         let (reply, answer) = mpsc::channel();
+        let span = crate::TraceContext::capture();
         self.writer
-            .send(WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span: crate::TraceContext::capture(), reply })
+            .send(WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, seat, cause, span, reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;
@@ -8094,6 +8237,7 @@ impl Database {
             decided,
             expect,
             also,
+            seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -8211,6 +8355,7 @@ impl Database {
             decided: None,
             expect: Vec::new(),
             also: None,
+            seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -8249,6 +8394,7 @@ impl Database {
             decided,
             expect: Vec::new(),
             also: None,
+            seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -8288,6 +8434,7 @@ impl Database {
             decided: None,
             expect: Vec::new(),
             also: None,
+            seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
         })?;
@@ -8415,6 +8562,7 @@ impl Database {
             decided,
             expect: Vec::new(),
             also: None,
+            seat: crate::seat::SeatSlot::Absent,
             span: crate::TraceContext::capture(),
             reply,
         })
@@ -8427,7 +8575,13 @@ impl Database {
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let (reply, answer) = mpsc::channel();
-        self.writer.send(WriterCommand::Write(Box::new(make(reply)))).map_err(|_| writer_gone())?;
+        let mut command = make(reply);
+        // A write with its own session checks the seat on it; a write with none takes the seat session here, on the
+        // caller's thread, before the writer holds the transaction (`crate::seat`).
+        if command.session.is_none() {
+            command.seat = crate::seat::SeatSlot::take(self.seat_source().as_ref(), &command.ops);
+        }
+        self.writer.send(WriterCommand::Write(Box::new(command))).map_err(|_| writer_gone())?;
         Ok(answer)
     }
 

@@ -18,6 +18,7 @@ use ferrobase_data::{
 };
 
 use crate::after::{self, Backlog};
+use crate::auth_events::AppAuthEvents;
 use crate::channels::AppChannels;
 use crate::convert::AppConvert;
 use crate::egress::{Egress, EgressSettings};
@@ -706,6 +707,8 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
+    /// The read of the audit log of `ctx.auth.events` (`attach_auth_events`).
+    auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
@@ -813,6 +816,7 @@ impl Pool {
             channels: Mutex::new(None),
             push: Mutex::new(None),
             convert: Mutex::new(None),
+            auth_events: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1360,6 +1364,17 @@ impl Pool {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
     }
 
+    /// Gives the pool the read of the audit log of `ctx.auth.events` (the read of the audit log by managers, Task 4). With
+    /// none attached, `ctx.auth.events` throws `unavailable_here`.
+    pub fn attach_auth_events(&self, events: Arc<dyn AppAuthEvents>) {
+        *self.auth_events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// The attached read of the audit log.
+    pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
+        self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Gives the pool the services of the seed calls (plan 4d): `ctx.users` and `ctx.assets`. With none attached, a seed
     /// that uses them gets `unavailable_here`.
     pub fn attach_seed(&self, services: Arc<dyn SeedServices>) {
@@ -1707,17 +1722,19 @@ impl Pool {
     }
 
     /// A session with the table of the pool and no runtime, for a transaction when `server_session` gave `None`: the
-    /// table has no guard, no `before` hook and no `beforeCommit` hook, so the writer never calls it. Its `call`
-    /// returns `HookError::Failed`.
+    /// table has no guard, no `before` hook, no `beforeCommit` hook and no seat rule, so the writer never calls it. Its
+    /// `call` returns `HookError::Failed`.
     #[must_use]
     pub fn no_hooks_session(&self) -> Box<dyn HookSession> {
         let current = self.shared.current();
         debug_assert!(
             !transaction_needs_session(&current.registrations.hooks) || current.number > 0,
-            "no_hooks_session is only for a table with no guard, no before hook and no beforeCommit hook"
+            "no_hooks_session is only for a table with no guard, no before hook, no beforeCommit hook and no seat rule"
         );
         // A swap between `server_session` and here can give a table with hooks: the transaction runs none, as it
-        // would have a moment before, so the writer never calls the session.
+        // would have a moment before, so the writer never calls the session. The seat rules stay: a write that grants a
+        // seat then calls this session, which fails, and the write is refused with `seat_check_failed` (fail closed). A
+        // seat rule is never skipped.
         let mut table = current.registrations.hooks.clone();
         table.guard.clear();
         table.before.clear();
@@ -1929,19 +1946,23 @@ impl Drop for Pool {
 }
 
 /// True when the client batch `ops` can need a session: a collection and operation of `ops` has a guard or a `before`
-/// hook, or the bundle has a `beforeCommit` hook (a foreign-key action can change another collection).
+/// hook, the bundle has a `beforeCommit` hook (a foreign-key action can change another collection), or an op is an
+/// insert or update of `users` and the bundle has a seat rule. The write then checks the seat on its own session, and
+/// takes no second runtime for it (`ServerCode::seat_session`).
 pub(crate) fn needs_session(table: &HookTable, ops: &[Op]) -> bool {
     !table.before_commit.is_empty()
+        || (!table.seat.is_empty() && ops.iter().any(ferrobase_data::is_seat_op))
         || ops.iter().any(|op| {
             let key = (collection_of(op).clone(), Operation::of(op));
             table.guard.contains_key(&key) || table.before.contains_key(&key)
         })
 }
 
-/// True when an explicit transaction can need a session: the bundle has a guard, a `before` hook or a `beforeCommit`
-/// hook (spec section 8.5). An `after` hook runs after the commit, with no session.
+/// True when an explicit transaction can need a session: the bundle has a guard, a `before` hook, a `beforeCommit`
+/// hook (spec section 8.5) or a seat rule (a write of `users` in the transaction can grant a seat). An `after` hook runs
+/// after the commit, with no session.
 pub(crate) fn transaction_needs_session(table: &HookTable) -> bool {
-    !table.guard.is_empty() || !table.before.is_empty() || !table.before_commit.is_empty()
+    !table.guard.is_empty() || !table.before.is_empty() || !table.before_commit.is_empty() || !table.seat.is_empty()
 }
 
 fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
@@ -1958,6 +1979,19 @@ impl ServerCode for Pool {
             return Err(Busy);
         }
         if !needs_session(&self.shared.current().registrations.hooks, ops) {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
+    }
+
+    /// The session of the seat rules of a write that has no session of its own (a system write, a write of a Rust
+    /// package). `Ok(None)` with no runtime taken when the bundle has no seat rule; `Busy` when the pool is retired, or
+    /// when no write runtime is free in `queue_wait`.
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        if self.is_retired() {
+            return Err(Busy);
+        }
+        if self.shared.current().registrations.hooks.seat.is_empty() {
             return Ok(None);
         }
         Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))

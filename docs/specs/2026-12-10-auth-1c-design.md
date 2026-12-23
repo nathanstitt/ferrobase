@@ -124,12 +124,13 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 | `_oauth_providers` | `id` (a slug, `[a-z][a-z0-9_]{0,31}`), `kind` (`oidc` or `github`), `name`, `issuer`, `client_id`, `client_secret` (blob, encrypted; null when the environment gives the secret, plan Task 32), `apple` (JSON, null: team id, key id), `scopes`, `enabled`, `updated_at` | PK `id` |
 | `_oauth_identities` | `issuer`, `subject`, `provider`, `user` (cascade), `created_at` | PK `(issuer, subject)`; index `user` |
 | `_oauth_flows` | `state_hash` (blob), `provider`, `purpose` (`sign_in`, `link`, `invite`, `reauth`), `user` (null), `invite_hash` (null), `nonce`, `verifier`, `browser_hash` (null), `client_challenge`, `native` (0 or 1), `code_hash` (null), `result` (JSON, null), `expires_at` | PK `state_hash`; unique `code_hash`; index `expires_at` |
-| `_auth_events` | `id` (integer, the row id), `at`, `event`, `user` (null), `actor` (null), `session` (null), `api_token` (null), `ip` (cut), `user_agent`, `detail` (JSON) | PK `id`; index `(user, at)`; index `at` |
+| `_auth_events` | `id` (integer, the row id), `at`, `event`, `user` (null), `actor` (null), `session` (null), `api_token` (null), `ip` (cut), `user_agent`, `detail` (JSON), `subject_superuser` (0 or 1: 1 when the row has a user, and that user is a superuser at the write or has a `superuser_removed` row in `_auth_changes`; section 23), `impersonation` (0 or 1: 1 when `session` names a session of kind `impersonation` at the write; section 23). `events::record` computes both in the transaction of the event, with bound values | PK `id`; index `(user, at)`; index `at` |
 | `_impersonation_commits` | `seq`, `session`, `actor`, `user`, `at` | PK `seq`; index `session` |
 | `_settings` | `key`, `value` (JSON), `updated_at`, `updated_by` | PK `key` |
 | `_auth_changes` | `n` (integer, the row id), `user`, `kind` (`role`, `disabled`, `superuser_removed`, `deleted`), `upto` (null; for `disabled`, the last number of `_session_seq` at the change) | PK `n`. Triggers on `users` fill it, and the writer empties it (section 9.4) |
 | `_session_seq` | `one` (always 1), `last` (the last number given to a session) | PK `one`. One row. Each new session raises `last` by 1 in its transaction. The number never goes back, also when session rows are deleted, so a `disabled` change that is applied after a re-enable ends only the sessions with `seq <= upto` (the ruling after Task 17: a row number can be given again after the top row is deleted) |
 
+- **An older `_auth_events` stops the start.** `CREATE TABLE IF NOT EXISTS` keeps a table of an older shape, and the product has no upgrade path. So `install` reads `pragma_table_xinfo('_auth_events')` (a static statement). When the table has no `subject_superuser` column, or no `impersonation` column (each `INTEGER NOT NULL`), `install` fails with `storage` and the message `the table _auth_events has an older shape (no subject_superuser); start with a new data directory` (or `no impersonation`). `install` never runs `ALTER TABLE` on it.
 - **No trigger on a private table.** `install` makes none. At each start it drops each trigger on a private table (a migration can make one before the guard is set), and the log names each (review of Task 8, item 5). Such a trigger would run with the rights of each auth write.
 - **Why no foreign key (ruling after Task 6; the owner can veto).** A foreign key makes SQLite read each child table when it prepares a `DELETE FROM users` (the foreign key check), and a cascade adds a delete of the child table. SQLite gives these reads and deletes to the authorizer with no trigger name. The guard of section 5.5 must refuse each read of a private table outside the auth scope, so with a foreign key a delete of a user by server code would fail, and section 5.5 allows that delete. The statements of a listed trigger pass the guard. The test `the_delete_trigger_covers_each_private_table_with_a_user_column` lists each private table that has a `user` column, and fails when the trigger does not delete its rows and this section does not keep them. A new private table with a `user` column goes into the trigger or into the list below.
 - `_sessions.user`, `_auth_events.user`, `_oauth_flows.user` and `_impersonation_commits.user` are not "cascade". The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4). The secrets of those sessions go at once (review of Task 10, item 1): the trigger sets `refresh_hash`, `prev_hash`, `prev_until`, `grace_pair` and `family_key` to null, so that no token of the user refreshes. Auth then ends the sessions with its clock: the op of the delete in its transaction, Task 15 at the commit of any other path, and the hourly trim for a live session whose user is gone (the reason `deleted`). So each access token of the user is refused through the ended-session set. The events and the impersonation commits stay as history; a provider flow ends at its `expires_at`.
@@ -172,6 +173,7 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 - An insert has no column list for the authorizer. A trigger, `BEFORE INSERT ON users`, aborts with `auth_column` when the new row has `superuser` true, `disabled` true, an `email` or a `username`, and the SQL function `ferrobase_auth_scope()` (a function of the connection) gives 0.
 - A delete of a `users` row by server code is refused (`user_delete_refused`, section 6a). A user delete is the auth op, which puts the row in the state "deleted"; the last-superuser trigger (section 6) and the reaction to the commit (section 9.4) apply to it.
 - Server code that needs such a change calls the functions of the auth crate (sub-project 3 gives them to JS).
+- **Raw SQL is not seat-checked (section 6b; a reviewed exception, plan 2026-12-22 seat-refusal, R9).** The guard does not deny an `UPDATE` of `users.role`, nor an insert of a row with only `name` and `role`. The seat rule of section 6b runs on each op on `users` of the data layer, in any scope, but not on raw SQL: a raw write of server code (`db.sql`, the work of `PackageDb::write`), the `put` work of a package seed (`Database::seed_put`: its work is raw SQL and can address the core collection `users`, so it can insert a row with only `name` and `role`), `Database::with_writer`, and the `first` and `also` steps of a system write run no seat rule. Server code is full trust for the app's data. Migrations are trusted code: a migration and its data step (also `migrate down`, which builds its own pool with no seat source) run no seat rule, and an app trigger that a migration made (for example one that writes `users.role` when another table changes) runs no seat rule either.
 - A refused statement fails with a storage error whose message names the column or the table, and no value. SQLite's own text does not name the column of an update, so the guard records what it denied, and Ferrobase's code builds the message.
 - The triggers of section 9.4 write `_auth_changes` from a statement of server code. The guard lets that one insert pass, and only when it comes from one of those triggers.
 - **`recursive_triggers` is ON in the writer connection (ruling R-i).** Without it, `INSERT OR REPLACE INTO users` deletes the old row with no delete trigger, so it could remove the last superuser and hide a delete from auth.
@@ -201,7 +203,7 @@ Owner decision 2026-12-22: a user delete no longer removes the `users` row. Othe
 - The rows of the user in `group_members` and `app_passwords` are deleted in the same batch. The deletes are captured, so subscribers get them; the trigger `app_passwords_revoke` revokes each secret.
 - The trigger `users_auth_change_deleted` (`AFTER UPDATE OF deleted`, false to true) does what `users_auth_change_delete` does for a row delete: one `_auth_changes` row of kind `deleted`; a delete of the user's rows in each "cascade" table of section 5.2 (`_credentials`, so the address and the username are free at once; `_auth_tokens`, so each invite, reset, verify and email-change link ends; `_pending`, `_otp`, `_totp`, `_recovery_codes`, `_api_tokens`, `_oauth_identities`, `_push_devices`); and the clear of the refresh secrets in `_sessions`. The op ends the sessions in its transaction, as before (section 29a). The test that lists each private table with a `user` column checks both triggers. Ferrobase has no passkeys and no OAuth grants today; a later table of either goes into both triggers through that test.
 - Because `disabled` becomes true, each existing check of `disabled` refuses the user: sign-in, refresh, `hello`, bearer routes, Basic auth, API tokens, impersonation (actor and target), push targets, `manager_ids`, the OTP and the reset by mail. The last-superuser and last-owner triggers fire on the change of `disabled`, `superuser` and `role`, so the last enabled superuser and the last owner cannot be deleted (`last_superuser`, `last_owner`), as before.
-- The event `user.deleted` keeps `{email}`: the address before the delete, for the superuser's log (R48).
+- The event `user.deleted` keeps `{email}`: the address before the delete, for the log of R48 (a superuser, and a manager in the manager view of section 23).
 
 **Deleted is final.** The trigger `users_deleted_final` (`BEFORE UPDATE`) aborts with `user_deleted` when the old row has `deleted` true and the new row changes `deleted`, `disabled`, `superuser`, `role`, `email`, `username` or `email_verified`, on each path, the auth scope included. Only `name` and the app's extra fields can change. There is no erase op (Q4). Each admin op on a deleted user (R41, R42, R43, R44 again, R45, R46, R47, impersonation, the `user.*` socket ops) answers `not_found`; `resolve_user` does not find a deleted row by id or by address. R40 with the id of a deleted user is `conflict`; the client makes a new id. The same address can be invited again at once, as a new user with a new id.
 
@@ -212,6 +214,34 @@ Owner decision 2026-12-22: a user delete no longer removes the `users` row. Othe
 **Lists.** R39 leaves out deleted rows. A superuser gets them with `?deleted=true`, with `state: "deleted"` (before `disabled`). `manager_ids`, the push targets and the owner warning read `disabled = 0`, which leaves deleted users out. The DAV trim of a gone user (`ferrobase-pkg-dav`, `trim.rs`) also takes a deleted user. A package that lists members reads `deleted` from `users`. The mail package treats a deleted user as a guest: the reconciler makes and counts nothing for the user, removes the user's rule addresses and clears the profile's `email_name` (so a new user can take the name); the profile, the personal mailbox, the member rows, the manual addresses and the mail stay (mail spec, section 11.3).
 
 **Read rules.** The row read rule of `users` does not change: each signed-in user reads `id`, `name` and `deleted` of a deleted row, for history. The private fields keep the rule "the user, or a manager"; on a deleted row they hold no secret (`email` and `username` null, `role` empty). A deleted user has no credential, session, token or identity, so no rule ever runs with that user as `user`, and a membership row of a package never grants that user anything. Package rows that name the user stay. A later part builds a core "user deleted" event and the offboard registry, so a package can clean up or hand over (Q5).
+
+## 6b. Seats (2026-12-22)
+
+TinyCld gap G62: an app must refuse a seat before the auth write, for example a user cap of its plan. Plan: `docs/plans/2026-12-22-seat-refusal.md` (rulings R1 to R11).
+
+**The rule of the app.** Server code declares it with `hooks.beforeSeat(run)` (packages spec 4, section 10.6). With no seat rule, nothing is checked. One edge fails closed: a retired or gone pool answers `Busy` before it reads its table, so while the server code is being replaced a write that gives a seat can get `seat_check_failed`, also when the bundle has no seat rule.
+
+**What gives a seat (R2).** A row is live when `deleted` and `disabled` are false. An insert or an update of `users` gives a seat when the row is live after the op, and there was no row, or the row was not live, or its `role` changed (in either direction), or `superuser` went from false to true. A rename, a disable, a delete (section 6a), the removal of `superuser`, an email change and an invite accept give no seat and call no rule. An invited row is live, so an accept is not checked: a cap that is lowered after an invite does not stop its accept.
+
+**Where (R1).** The check runs in the data layer, in the shared op path, before each insert or update of `users`: after the `before` hooks of the op, the type check and the relation check, before the statement. So it covers each path that writes `users` as an op, in any scope: the system writes of the auth crate, a full-authority write, a package write for a user (`PackageDb::write_for_user`; `PackageDb::write` and `Database::package_write` take raw SQL and are not checked), a write of a hook's `db`, an explicit transaction, a client write and the seeds. Raw SQL is not checked (section 5.5): also the `put` work of a package seed (`Database::seed_put`) and an app trigger that a migration made. A future auth path must write `users` as an op, never with SQL in `first` or `also`, or it skips the check.
+
+**The kinds (R3).** An insert gives the kind of its cause: `invite` (R40, `user.create` with `invite`), `create` (`user.create`, and each write that names no cause), `setup` (R21) and `seed`. An update gives the first that matches of `enable`, `role` and `superuser`. The set is open text, so a later path can add a kind. There is no `signup` and no `oauth` (sections 2 and 20.2), and no `restore` (section 6a).
+
+**The context (R4).** `{ kind, user, old, actor, seats }`. `user` and `old` (`null` for an insert) have `id`, `role`, `superuser`, `disabled`, `email`, `username` and `name`. `actor` is `{kind: 'user', id}`, `{kind: 'package', name}`, `{kind: 'cli'}` or `{kind: 'system'}`. A package write for a user (`PackageDb::write_for_user`) has the user as its actor. `seats` is `{ live, superusers, byRole }`: one static statement with one bound value counts the live rows in the transaction of the write, without the target row, so the earlier ops of the batch count.
+
+**The call.** The rule cannot change the row: its return value is ignored. Its `TxServer` refuses each request (`unavailable_here`), and the JS side refuses `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push`, `files` and the timers. `config` and `log` work. The rules of all packages run in registration order; the first refusal wins. A write with its own hook session (a client write, a hook's or a job's `db`) runs the rule on that session; a write with no session (an auth path, a package write for a user, a seed) takes a seat session from the code source that the binary attaches to the database (`Database::attach_seat_code`). After a code swap, that session can be of a later generation than the request; this is safe, because the rule reads no data.
+
+**Limits (R5).** The seat rules of one op share one CPU budget of the record limit (`--hook-limit-ms`), within the rest of the transaction limit for hooks and the wall limit for hooks. A nested write uses the deadline of its hook. A time-out gives `seat_check_failed`, not `hook_timeout`.
+
+**Errors (R6), fail closed.** `throw reject(code, message)` gives `seat_refused` (402) with the app's message, capped at 8,192 bytes; the app's code goes to an `info` log line only. Each other throw, a timeout, the memory limit, no free runtime, a panic of the session and a failed count give `seat_check_failed` (503, fixed message) and one `error` log line with the kind, the user id and the cause (no email); for a throw the line also has the stack frames of the rule, never the message. `seat_refused` is a decided code: a keyed write stores it under its own code, as it stores `rejected`. `seat_check_failed` is not stored. In server code a refused `db` write throws the code; a route or a call that does not catch it answers `server_error`, and a hook that does not catch it ends the client write with `server_error`. In both cases the transaction rolls back: no `users`, `_credentials`, `_auth_tokens` or `_auth_events` row, no mail, no commit number.
+
+**Race (R7).** The count and the write are in one transaction on the one writer, so two invites at the same time cannot both take the last seat.
+
+**Setup and seeds.** They fail closed as each kind. The rule sees `kind` and may let `setup` or `seed` pass. R21 checks "a superuser exists" before the op, so a late setup answers `not_found` and calls no rule.
+
+**The direct CLI (R8).** With no server running, `ferrobase auth create-user` (also `--invite`), `set-role`, `set-superuser --on` and `enable` (section 26) open the database with no JS pool, so no seat rule runs. The operator has the data directory and can change the database anyway. When the server code has a seat rule, the command prints one line to stderr before the write: `seat rule not checked: server not running`. The CLI reads a mark, the `_meta` key `seat_rule`, that the server writes at each backend start, and under `serve` at each change of the generation and at an orderly stop (`dev`, `test-server` and a seed run write it at their start only). The mark can be old after a crash right after a code swap. It is missing for a build that was never started, so the command prints no line. A mark that cannot be read gives the line. With a running server the CLI goes through the control socket (section 26.2), and the rule runs. This is also the path of the first superuser by CLI (section 16.3).
+
+**Later (R10).** A Rust package cannot register a seat rule. The data layer takes any `ServerCode`, so a later registration needs no change of the auth paths.
 
 ## 7. Tokens
 
@@ -457,6 +487,7 @@ Referrer-Policy: no-referrer
 | `identity_not_linked` | 403 | The provider identity belongs to no user |
 | `not_found` | 404 | No such row for this caller; a route that is off (OTP, setup after the first superuser) |
 | `conflict` | 409 | The email, username or id is in use (admin routes only); `identity_in_use`, `already_enrolled`, `last_superuser` and `last_sign_in_method` are their own codes with 409 |
+| `seat_refused` | 402 | The seat rule of the app refused a write that gives a seat (section 6b). The message is the app's |
 | `too_large` | 413 | The body is larger than 64 KiB |
 | `unsupported_media_type` | 415 | Section 11.1 |
 | `weak_password` | 422 | Section 13. The message says which rule failed |
@@ -465,6 +496,7 @@ Referrer-Policy: no-referrer
 | `rate_limited` | 429 | Section 14, with `retryAfter` |
 | `busy` | 503 | The password hash queue is full, with `retryAfter` |
 | `not_configured` | 503 | The flow needs a URL template or a provider that the app did not set |
+| `seat_check_failed` | 503 | The seat rule of the app could not be checked (section 6b). Nothing is written. No `retryAfter` |
 | `provider_error` | 502 | The provider refused, or its answer failed a check. The log has the detail; the answer does not |
 | `storage` | 500 | A database error |
 
@@ -512,7 +544,7 @@ Each path is below `/api/auth`. The columns:
 |---|---|---|---|---|---|---|
 | R19 | POST `/invite/inspect` | none | `{token}` | `{email, name, signInWith, username, providers: [...]}` | `invalid_token` | T |
 | R20 | POST `/invite/accept` | none | `{token, name, password}` | Session, or Pending | `invalid_token`, `weak_password`, `busy` | T |
-| R21 | POST `/setup` | none | `{token, id, email, name, password, username?}` | Session | `invalid_token`, `weak_password`, `invalid_email`, `invalid_username`; `not_found` after the first superuser | S |
+| R21 | POST `/setup` | none | `{token, id, email, name, password, username?}` | Session | `invalid_token`, `weak_password`, `invalid_email`, `invalid_username`, `seat_refused`, `seat_check_failed` (section 6b, kind `setup`); `not_found` after the first superuser | S |
 | R22 | POST `/otp/request` | none | `{email}` | 200 `{otpId, expiresAt}`, always | `not_found` when OTP is off | M |
 | R23 | POST `/otp/verify` | none | `{otpId, code}` | Session, or Pending | `invalid_code`, `user_disabled`; `not_found` when OTP is off | A |
 
@@ -553,15 +585,15 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | # | Method and path | Auth | Body | Answer | Errors | Limit |
 |---|---|---|---|---|---|---|
 | R39 | GET `/admin/users?after=&limit=&deleted=` | manager; superuser for `deleted=true` | | `{users: [{id, name, email, username, role, superuser, disabled, emailVerified, state, mfaEnrolled, lastSignInAt}], next}`. `state` is `invited`, `active` or `disabled`. Deleted users are left out; `deleted=true` lists only them, with `state` `deleted` (section 6a) | `forbidden` | G |
-| R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role` | M |
-| R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends | `forbidden`, `not_found`, `conflict` (the user is active) | M |
+| R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role`, `seat_refused`, `seat_check_failed` (section 6b, kind `invite`) | M |
+| R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends. It writes no `users` op and gives no seat, so the seat rule does not run (section 6b) | `forbidden`, `not_found`, `conflict` (the user is active) | M |
 | R42 | DELETE `/admin/users/:id/invite` | manager | | 204. The user row stays | `forbidden`, `not_found` | G |
-| R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser` | G |
+| R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser`, `seat_refused`, `seat_check_failed` (an enable, a role change or a superuser grant, section 6b) | G |
 | R44 | DELETE `/admin/users/:id` | manager, step | | 204 | `forbidden`, `not_found`, `last_superuser` | G |
 | R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found`, `conflict` (the user is invited) | M |
 | R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends. A superuser target needs a superuser actor | `forbidden`, `not_found` | G |
 | R47 | POST `/admin/users/:id/sign-out` | manager | | 204. Each session of the target ends | `forbidden`, `not_found` | G |
-| R48 | GET `/admin/events?user=&event=&before=&limit=` | superuser | | `{events: [...], next}` | `forbidden` | G |
+| R48 | GET `/admin/events?user=&event=&since=&until=&before=&limit=` | manager; a superuser reads each row | | `{events: [...], next}`. A manager gets the manager view (section 23) | `forbidden`, `invalid_request` | G |
 | R49 | GET `/admin/settings` | superuser | | `{requireMfa}` | `forbidden` | G |
 | R50 | PATCH `/admin/settings` | superuser, step | `{requireMfa?}` | `{requireMfa}` | `forbidden` | G |
 | R51 | GET `/admin/providers` | superuser | | `{providers: [{id, kind, name, issuer, clientId, scopes, enabled}]}`. No secret | `forbidden` | G |
@@ -610,7 +642,7 @@ All counters are in memory, in sliding windows. A restart forgets them. There is
 | P (second factor: R24, R25, R26) | Wrong codes of one pending step (`_pending.tries`), or of one enrolment of R26 with a bearer (`_totp.tries`) | 5 | The step or the enrolment ends (`pending_expired`). The user starts again at the first factor, where class A counts |
 | Second factor of a user (R24, R8) | Wrong second-factor codes (TOTP or recovery), by user, in `_totp.tries`; the window starts at the first wrong code | The account limit of class A in its window (10 in 15 minutes) | R2 for that user and each check of a second factor of that user answer 429 with `retryAfter` until the window ends |
 | S (setup: R21) | Wrong tokens, by client address | 5 | The route answers 429 to that address for 10 minutes |
-| G (each route) | Each request, by client address | 600 in 5 minutes | 429 |
+| G (each route; `ctx.auth.events`) | Each request, by client address. Each call of `ctx.auth.events` of server code, by the user id of the caller (server code can have no client address) | 600 in 5 minutes | 429; the server call throws `rate_limited` |
 
 - A correct sign-in does not clear the address counter. It clears the account counter.
 - **The wrong second-factor codes of a user are counted in the database (review 25, item 1; the owner can veto).** Reason: each R2 with the correct password opens a new pending step with 5 new tries, and a correct password clears the class A account counter. So a holder of the password would get an unbounded number of TOTP guesses. The count is in `_totp.tries` of the complete enrolment, and a correct password never clears it. Over the limit, R2 for that user answers as class A does, before the password hash, and a pending step that is still open takes no code (the check of a second factor reads the count first, in its write transaction). Only a correct second factor clears the count; else it ends with its window. The limit is 10 wrong codes in 15 minutes: 960 guesses a day, and each guess matches one of 3 codes (the steps −1, 0, +1), so a holder of the password guesses a TOTP code with a chance of about 0.3 % a day (review 26, item 4). While the count is at the limit, a TOTP code is not checked, but a right recovery code is, and it clears the count (review 26, item 3): its Argon2id hash bounds the guesses of 50 bits, and it is the owner's way out. A wrong recovery code while the count is at the limit answers as the limit, and still counts: in the step's `tries` on R24 (the 5th ends the step) and in class A on R8 (review 27, item 3), so the lock bounds the recovery-code guesses too. R2 then answers in the form of a class A limit, so the answer does not show that the user has TOTP.
@@ -722,7 +754,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 ### 16.3 The CLI path (D20)
 
-`ferrobase auth create-user --superuser` makes the first owner with no setup token (section 26), also while the server runs. It reads the password from stdin, never from an argument. It is also the recovery path when the only superuser lost the password and the second factor (with `set-password` and `reset-mfa`).
+`ferrobase auth create-user --superuser` makes the first owner with no setup token (section 26), also while the server runs. It reads the password from stdin, never from an argument. It is also the recovery path when the only superuser lost the password and the second factor (with `set-password` and `reset-mfa`). On a stopped server it does not run the seat rule of the app, and prints `seat rule not checked: server not running` when the app has one (section 6b).
 
 ## 17. Email OTP (D21)
 
@@ -882,7 +914,15 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | The route R6 | `read` |
 | The routes R39, R40, R41, R43, R48, R49, R51 (R40 and R41 answer an invite token, a credential) | `read` and `admin` |
 | The routes R42, R47 (`204`) | `admin` |
+| The routes R55 (`GET /tokens/current`), R56 (`DELETE /tokens/current`, `204`) | each scope (`ApiTokenUse::AnyScope`); an API token only: a session gets `not_allowed` |
+| v1 data API (`/api/ferrobase/v1/`, remote CLI spec 2c): `POST records/query`, `GET records/<address>/<id>`, `POST records/aggregate` | `read` |
+| v1 `POST records/write` (`seq`, `ids`; `records` only with `read`); with `dryRun: true` (its answer is records) | `write`; `read` and `write` |
+| v1 `POST call/<package>.<name>`: a `read` function; a `write` function | `read` (checked before the name is looked up); `read` and `write` |
+| v1 `POST files` (the receipt of the upload); `GET files/<id>` | `write`; `read` |
 | Each other route of section 12 | refused (`not_allowed`) |
+
+- **The v1 rows (remote CLI plan remote-cli-1, ruling 30, 2026-12-21).** No v1 route takes its scope from the method: each route names its `ScopeNeed`, and the one check is `RouteScopes::lacking` (fix H). So a token with only `write` gets no records, no call and no download over v1, and its writes answer `seq` and `ids` only.
+- **The exception of `tokens/current` (remote CLI spec 2b; plan remote-cli-1, rulings 15 to 17).** R55 describes the API token of the request: its user (`id`, `email`), its `id`, `name`, `kind` (`personal`), `scopes`, `createdAt` and `expiresAt`, never the secret. R56 revokes the API token of the request and no other (it takes no id): it writes `api_token.revoked` with the user of the token as the actor and no session, and closes the sockets of the token with 4003. Both have the column value `ApiTokenUse::AnyScope`, so each live API token passes with each scope, also a token with only `write`; R55 needs no `read`, because it gives only the credential of the request. The guard refuses a session on each `AnyScope` route with 403 `not_allowed` ("this route describes an API token"); an app password never reaches them (it is Basic). R56 is a narrow exception to "a token cannot change credentials" below: a token can end itself, which does no harm to the user other than a new sign-in.
 
 - **What a receipt still tells.** A write tells one bit: a `writeResult` tells whether a rule passed, and an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists. This is part of any write, and it is accepted.
 - **Use.** In `Authorization: Bearer` and in `hello.token`. Each use reads the row by `id`, compares the hash in constant time, and checks the expiry, `revoked_at` and the user (`disabled`). So a revoke is immediate, with no set in memory.
@@ -916,9 +956,81 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 - Each event is a row of `_auth_events`, written in the same transaction as the change that it records.
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name. The exception: a wrong R23 code of the `_otp` row of an address of no user is a `sign_in.failed` row with no user, and its detail `name` is a keyed hash of the row's class A name (the log label), never the address (the ruling after Task 28: R23 does the same write for each address). Its bound is the bound below, counted by that hash.
 - A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot fill the log. The bound counts the rows in the database from the start of the window; a success or a restart does not clear it. Past the bound, one `sign_in.failed_suppressed` row of the window holds the count of the further failures, so no failure goes unrecorded.
-- A user reads the own events (R11). A superuser reads all (R48). The row keeps the cut IP and the user agent.
+- A user reads the own events (R11). R48 and the server call `ctx.auth.events` read the log of other users: a superuser all rows, a manager the manager view (below; plan `docs/plans/2026-12-22-auth-events-read.md`, TinyCld's G68 and G71). The row keeps the cut IP and the user agent.
 - Rows are kept 1 year: 365 days (`auth.eventKeepDays`; the owner's answer).
 - A change through the control socket or by the CLI has the actor `cli`, and its detail holds the uid of the caller.
+
+### 23.1 Who reads the log (2026-12-22)
+
+- **The reader** is the caller of R48 or of `ctx.auth.events`. The server reads it again at the call: R48 from the session row (`actor_of`, then `EventReader::of`); the server call from the users row of the caller's user id (`Auth::event_reader_of_user`), after the recheck of the call.
+  - A **superuser** reads each row, as stored.
+  - A **manager** is a user whose role is in `auth.managerRoles` and in `auth.roles` (sections 3 and 6). A manager reads the **manager view**.
+  - Each other reader gets `forbidden` (403). The server call also refuses a user that is disabled, deleted or not there with `forbidden`.
+  - An API token on R48 reads only while its user is a superuser (section 22); a manager's API token gets `forbidden`. The server call refuses each API-token caller with `forbidden`, also when its user is a superuser.
+- **The subject** of a row is its `user` column: the user that the event is about. The `actor` column is the user who did it. The read scope is by subject only.
+- **The manager view of manager M.** A row is in the view when each of these terms is true. One static SQL statement (`MANAGER_READ`) holds all the terms, with bound values:
+  1. **Kind.** `event` is in `MANAGER_EVENTS` (below). This is an allowlist: each other kind, also a new kind, is for a superuser only.
+  2. **Subject.** `user` is not null, and `user` is M's id or the id of a `users` row with `superuser` 0 and a role strictly below M's role in `auth.roles`. A role that is not in the list, also the empty role of a deleted user, is below each listed role. This is the act-on rule of section 6. It is narrower than the owner's bound ("non-superuser users") on purpose: it matches section 6 and TinyCld's request G68 (the own events and the users of a lower role). A manager does not read the events of another manager of the same role or of a higher role.
+  3. **No superuser time.** `subject_superuser` is 0.
+  4. **No deleted superuser.** The subject is not a deleted user (`deleted` 1) with any row of `subject_superuser` 1. Reason: the change worker can write a row about a user after the delete commits and `_auth_changes` is empty (for example `app_password.revoked`); then the user has `superuser` 0 and the empty role.
+  5. **The reader holds now.** M's own `users` row still has the role of the reader, `superuser` 0, `disabled` 0 and `deleted` 0 (one `EXISTS` with bound values). The reader is read before the page, so M can change between the two reads (a role change, a disable, a delete, a promotion). This term checks M again in the page statement. When it fails, the page is empty (not `forbidden`).
+- **The projection.** In the view, `detail` holds only the keys of the kind in `MANAGER_EVENTS`; each other key goes (for example the `uid` of the CLI). `ip`, `user_agent`, `session` and `api_token` are blank (`""`, `""`, null, null) when `actor` is not null and is not the subject, or when `impersonation` is 1. These fields tell the request of the actor: a superuser who acts on a user, or who impersonates the user, does not show the own address to a manager. The subject's own requests (sign-in, MFA, sign-out) keep them. `id`, `at`, `event`, `user` and `actor` stay as stored. The projection runs in Rust after the read.
+- **`subject_superuser`.** `events::record` sets it in the transaction of the event: 1 when the row has a user, and that user's `users` row has `superuser` 1, or `_auth_changes` holds a row of kind `superuser_removed` for that user. A demotion or a delete of a superuser changes `users` before it writes its event, and the trigger `users_auth_change_superuser` writes `superuser_removed` in the same transaction; the writer empties `_auth_changes` only after the commit. So these rows get 1. A change row that is not yet drained can mark a later row 1 too: that hides a row and never shows one. The rows of a user who becomes a superuser later are hidden at read time, by term 2 (the flag of now). The rows of a demoted superuser after the demotion and the drain are 0.
+- **`impersonation`.** `events::record` sets it to 1 when `session` names a session of kind `impersonation` at the write. The row keeps the mark because the trim deletes an ended session row after 30 days, so the read cannot look the session up.
+- **Filters.** `user`, `event`, `since`, `until`, `before` and `limit`, each at most one time; another name is `invalid_request`. `EventFilter::query` checks them for R48 and for the server call: `user` is 1 to 64 bytes; `event` is a name of `EVENTS`; `since`, `until` and `before` are whole numbers from 1 to `i64::MAX`; `since` is less than `until`; `limit` is 1 to 100 (100 when absent). `since` keeps rows with `at >= since`; `until` keeps rows with `at < until`. The page is newest first by `id`; `next` is the id of the last row when more rows pass, else null. The filters are in the SQL, so a page of a manager is full when enough rows of the view exist. A manager who names a `user` outside the view gets an empty page, not `forbidden`. The read is one statement in one read transaction. A read with few visible rows scans the table by `id` until it finds a full page or the end. Class G bounds the reads of one manager; there is no other bound (an accepted cost).
+- **The order of the checks.** R48: the reader first (the session row, then `EventReader::of`), then the query: the names, then the form of each number, then the values (`EventFilter::query`). The server call: the names and the types of the filter first (in the JS half, then again in Rust), then the in-flight permit, the recheck of the caller and the kind of its session, then class G, the reader, and last the values (`EventFilter::query`).
+- **The server call `ctx.auth.events(filter)`.** It is in the `ctx` of a route call and of an rpc call (`rpc.define`). The `ctx` of a job, a hook, an `after` hook, cron, a seed, a migration step, a listener or a channel rule has no `ctx.auth`, so `ctx.auth.events` there is a JS `TypeError`. Rust checks the call that sends the request, not the `ctx` that the function came from: a `ctx.auth` kept from a route or rpc call and called in a call with no caller throws `unavailable_here`, and so does a call from a public route with no caller, and each call when no service is attached. The filter and the answer are those of R48. The call is the side request `auth.events`; the binary gives the pool the service (`AuthEventsService`), as `mail.send` gets its mailer. The call takes one in-flight permit of the call, the same permits as `fetch`; past the cap it throws `limit_exceeded`. Then the recheck of the caller runs: a caller that is gone throws `session_ended`, a fault throws `server_busy`. An API token throws `forbidden`. The check of the session kind fails closed: only a sign-in session and an impersonation session read; each other kind (`server`, and any later kind) throws `forbidden`. An impersonation caller reads as the user that it acts as, as `ctx.db` does. Then the call counts in class G by the caller's user id (`rate_limited` over the limit), reads the reader, checks the filter, and reads the page. `ctx.admin` has no read of the log: the call never reads with full authority. The error codes: `unavailable_here`, `invalid_request` (a `TypeError` for a wrong type in the JS half), `forbidden`, `rate_limited`, `session_ended`, `server_busy` (the caller could not be read again, or the server is stopping), `limit_exceeded` (past the cap of reads in flight in one call) and `server_error` (a fault of the server; the log has the cause, and server code gets a fixed message).
+
+**`MANAGER_EVENTS`** (`events_read.rs`): each kind that a manager reads, with the detail keys that a manager reads. No listed key holds a token, a code, a password, a hash or key material. An address and a name are not secrets: a manager reads them in R39.
+
+| Kind | Detail keys |
+|---|---|
+| `sign_in` | `method`, `mfa` |
+| `sign_in.failed` | `method`, `purpose`, `protocol`, `reason` |
+| `sign_in.failed_suppressed` | `method`, `purpose`, `protocol`, `reason`, `count` |
+| `sign_out` | (none) |
+| `sign_out.all` | `apiTokens` |
+| `session.reuse` | `session` |
+| `session.expired` | `reason` |
+| `password.changed`, `password.reset`, `password.set` | (none) |
+| `password.reset_link` | `by`, `sendMail`, `sendTo` |
+| `email.change_requested`, `email.changed` | `old`, `new` |
+| `email.verified` | `address` |
+| `mfa.enabled`, `mfa.disabled`, `mfa.reset`, `mfa.recovery_regenerated` | (none) |
+| `mfa.recovery_used` | `codesLeft` |
+| `invite.created` | `role`, `sendMail`, `again` |
+| `invite.revoked` | (none) |
+| `invite.accepted` | `emailVerified`, `provider` |
+| `user.role_changed`, `user.renamed` | `old`, `new` |
+| `user.disabled` | `reason` |
+| `user.enabled` | (none) |
+| `user.deleted` | `email` |
+| `api_token.created` | `tokenId`, `name`, `scopes`, `expiresAt` |
+| `api_token.revoked` | `tokenId`, `name`, `scopes` |
+| `app_password.created` | `appPasswordId`, `name`, `scopes` |
+| `app_password.revoked` | `appPasswordId` |
+| `basic_signin` | `method`, `protocol`, `appPassword` |
+| `identity.linked`, `identity.unlinked` | `provider` |
+| `impersonation.start` | `actor`, `target` |
+| `impersonation.stop` | `actor`, `target`, `reason` |
+| `token.cli` | `session` |
+
+For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org setting with no subject), `provider.changed`, `provider.removed`, `key.rotated`, `key.master_rotated`, `secrets.reset`, `secret.set`, `secret.removed`, `setup.completed`, `setup.locked`, `mail.failed`, `mail.dropped`.
+
+**The rulings of the plan (2026-12-22; the owner can veto):**
+
+1. A manager reads the own events and those of the users that it may act on (section 6). This is narrower than each non-superuser user, and equal to G68. If wrong: widen term 2.
+2. The subject is the `user` column. A row with no subject is for a superuser only.
+3. A row with a superuser actor and a normal subject is in the view (G71 needs it), with the actor id, and with the request fields blank.
+4. The detail is an allowlist for each kind; a kind that is not listed is for a superuser only.
+5. `subject_superuser` at the write, and the superuser flag of now (term 2), hide each row of a superuser time, also after a delete.
+6. An older `_auth_events` stops the start (section 5.2). There is no upgrade path.
+7. The server call: route and rpc callers only, no API token, no read with full authority, class G by user id.
+8. A `user` filter outside the view gives an empty page, not `forbidden`.
+9. A user who becomes a superuser later: the earlier rows are hidden at read time by term 2, with no rewrite of old rows.
+10. A deleted user with any row of `subject_superuser` 1 is a deleted superuser: each row about that user is out of the view (term 4). If wrong: when the trim removes the marked rows (365 days), the later rows show.
+
+### 23.2 The events
 
 | Event | When | Detail |
 |---|---|---|
@@ -1060,6 +1172,7 @@ const connection = connect({ url, auth })                              // `userI
   - `auth.fetch(input, init)` adds the bearer header and, on `token_expired`, gets a new token and tries one time more. A package's HTTP calls use it.
 - **Helpers.** One function for each route group; each returns the route's answer or throws a `FerrobaseError` with the route's code:
   `signIn`, `verifyMfa`, `startMfaEnrol`, `confirmMfaEnrol`, `disableMfa`, `newRecoveryCodes`, `signOut`, `signOutAll`, `reauth`, `changePassword`, `requestPasswordReset`, `confirmPasswordReset`, `requestEmailVerification`, `confirmEmailVerification`, `requestEmailChange`, `confirmEmailChange`, `inspectInvite`, `acceptInvite` and `setup` (both keep the session answer as `signIn` does), `tokenFromLocation(hash)` (the `token` of a link's fragment, for the app's page; also a function of the module), `requestOtp`, `verifyOtp`, `startProvider`, `finishProvider`, `unlinkIdentity`, `listSessions`, `endSession`, `listApiTokens`, `createApiToken`, `revokeApiToken`, `revokeAllApiTokens`, `impersonate`, `stopImpersonation`, `events`, `config`, `updateProfile`, and `auth.admin.*` for section 12.7.
+- **The audit log (2026-12-22).** `auth.admin.events(filter)` calls R48. A superuser reads each event; a manager reads the manager view (section 23.1). `filter` is `{user?, event?, since?, until?, before?, limit?}` (`EventFilter`); `since` and `until` are times in milliseconds. `EventFilter.event` and `EventRow.event` have the type `AuthEventName`: the union of the 50 names of `EVENTS`, which a Rust test compares with the list. The types are in the leaf module `@ferrobase/client/auth/events` (no imports), and `@ferrobase/client/auth` exports them again. The declaration file of server code (`client/src/server.d.ts`) reads them from the leaf module for `ctx.auth.events` (`AuthContext`, in `RouteContext` and `RpcContext`).
 - **Provider helpers.** `startProvider` makes the PKCE pair, keeps the verifier (web: `sessionStorage`; native: memory), calls R34 and opens the URL (web: `location.assign`; native: `Linking.openURL`). `finishProvider(url)` reads the fragment and calls R37. Details of plan Task 35: the client package does not import React Native, so a native app gives `open: systemBrowser(Linking)` of `@ferrobase/client/auth/native`; with no `open` and no `location`, `startProvider` refuses with `invalid_request` before R34. `native` (R34) is true in React Native (`navigator.product`), and an option can set it. The verifier, the purpose and `returnTo` of R34 are kept for one flow (a new start replaces them). When `open` throws, they go (review 36, item 3). With no kept verifier, `finishProvider` throws `invalid_token`. A URL that is not `returnTo`, then `#` and a fragment, throws `invalid_token` before the verifier is taken, so the flow stays (review 36, item 1: another app or page can make any URL). Else the verifier goes at that `finishProvider`, right or wrong. `#error=invalid_token` throws that code, and each other `#error=` value throws `provider_error` (review 36, item 2); a URL with no code throws `invalid_token`. On web, after a finish whose URL is the page's `location.href`, `history.replaceState` removes the fragment, so the used code is not in the address bar or the history (review 36, item 4). `finishProvider` also takes `totp` or `recoveryCode` for the `reauth` of a user with TOTP (R37). `link` and `reauth` send the bearer; `sign_in` and `invite` keep the session answer as `signIn` does.
 - **Impersonation.** `impersonate(user)` keeps the superuser's own session and puts the impersonation token in memory in front of it; `connect` then uses that token. `stopImpersonation()` calls R4 with it and goes back. `auth.impersonating` is the target (or null); `auth.user` stays the superuser, and the helpers of the auth object keep the own session. At each start and stop a connection closes its socket and connects again at once with the new token; a write with no answer ends with `closed` (it is not sent again as the other user); a connection with an offline queue stops (`other_user`), as the queue is of its own user. A close 4003 of an impersonation session ends the impersonation only: the connection goes back to the own session (plan Task 31). `stopImpersonation()` sends R4 with `credentials: 'omit'`, and R4 with an impersonation bearer ends only that session: it does not read or clear the refresh cookie, which in a browser is the superuser's own (review 31, item 1). The target sees a live impersonation session in its own R9 list and can end it with R10 (review 31, item 4: accepted; the target can see that support acts as it).
 - **Errors.** `unknown_user` is removed from the client. New permanent stops: none; `invalid_token` two times in sequence and 4003 give `signedOut`, which is a state, not an error.
@@ -1145,6 +1258,8 @@ Each command takes `--data <dir>` and `--json`, and never prompts. The direct pa
 | `ferrobase serve` | New: `--public-url`, `--trusted-proxy`, `--env-file`, `--set`. Removed: `--insecure-dev-auth`, `--dev-user` | |
 
 On the direct path, the commands make their `users` changes with the system write, so `_seq` and the tombstones are correct for the next start.
+
+The seat rule (section 6b): through the socket, `create-user` (also `--invite`), `set-role`, `set-superuser --on` and `enable` can fail with `seat_refused` (the app's message; the CLI prints `error: seat_refused: <message>` and exits with 1) or `seat_check_failed`. On the direct path the rule does not run, and these commands print `seat rule not checked: server not running` to stderr before the write when the server code has a seat rule.
 
 ## 27. Crates
 
@@ -1496,3 +1611,4 @@ Each line is one ruling of the build that changed the first text of this spec. T
 | Review of Task 36 | R34 answers `returnTo`; `finishProvider` refuses a URL that is not the flow's return URL before it takes the verifier; an unknown `#error=` is `provider_error`; a failed `open` removes the verifier; the fragment goes with `history.replaceState` | 12.6, 25 |
 | Task 37 | Each hash slot keeps its memory and uses it again: without this, 40 sign-ins at once took the server above 1 GiB | 13 |
 | Plan of 2026-12-14 (plain HTTP rule) | `serve` takes a session over plain HTTP only from loopback or a trusted proxy (`http.trustedProxy`); `PlainHttpPeers::Any` is removed and each router refuses by default; the rule covers `/api/auth`, a bearer on the routes and the files (also next to a signed URL), and `/ws` | 4, 11 |
+| Plan of 2026-12-22 (read of the audit log by managers) | A manager reads the manager view of the log through R48 and `ctx.auth.events`; R48 takes `since` and `until`; `_auth_events` gets `subject_superuser` and `impersonation`, and an older table stops the start | 5.2, 12.7, 14.2, 23, 25 |

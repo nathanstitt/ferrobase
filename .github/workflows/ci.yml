@@ -190,6 +190,17 @@ jobs:
             - run: cargo clippy --workspace --lib --bins -- -D warnings
               env:
                   CARGO_BUILD_WARNINGS: deny
+            # A release build of the router has no `test-support`: its test seams (the gates of a copy, a restore and an
+            # open) must never exist in it. Only the normal edges: the self dev-dependency turns the feature on for the
+            # tests. The step fails when a crate of that tree (ferrobase-router, or ferrobase or another one) has it.
+            - name: No test-support in a release build of the router
+              run: |
+                  set -o pipefail
+                  cargo tree -p ferrobase-router -e normal --target all --prefix none -f '{p} [{f}]' > "$RUNNER_TEMP/router-features.txt"
+                  if grep -E '\[[^]]*test-support' "$RUNNER_TEMP/router-features.txt"; then
+                      echo "error: a crate of the release build of ferrobase-router has the feature test-support" >&2
+                      exit 1
+                  fi
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -226,8 +237,9 @@ jobs:
             matrix:
                 os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
                 # The tests of ferrobase-sync, the tests of ferrobase-build, the tests of the ferrobase crate in two parts
-                # (nextest partitions, by test), and the tests of every other crate of the workspace.
-                part: [sync, build, server-1, server-2, rest]
+                # (nextest partitions, by test), the tests of ferrobase-router (ruling 29: they start real shards and
+                # routers), and the tests of every other crate of the workspace.
+                part: [sync, build, server-1, server-2, router, rest]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
         steps:
@@ -265,11 +277,12 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: example
+            # The router tests read neither fixture.
             - run: pnpm install --frozen-lockfile
-              if: matrix.part != 'sync'
+              if: matrix.part != 'sync' && matrix.part != 'router'
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: pnpm install --frozen-lockfile
-              if: matrix.part != 'sync'
+              if: matrix.part != 'sync' && matrix.part != 'router'
               working-directory: e2e-native/fixture
             # The parts `server-1` and `server-2` run the native dev tests of part 5e with the feature `test-support` (the
             # dev-dependency of the crate on itself turns it on): `dev_lan`, `dev_tls`, `dev_symbolicate`,
@@ -312,7 +325,8 @@ jobs:
                       build) set -- -E 'package(=ferrobase-build)' ;;
                       server-1) set -- -E 'package(=ferrobase)' --partition count:1/2 ;;
                       server-2) set -- -E 'package(=ferrobase)' --partition count:2/2 ;;
-                      rest) set -- -E 'not (package(=ferrobase-sync) | package(=ferrobase-build) | package(=ferrobase))' ;;
+                      router) set -- -E 'package(=ferrobase-router)' ;;
+                      rest) set -- -E 'not (package(=ferrobase-sync) | package(=ferrobase-build) | package(=ferrobase) | package(=ferrobase-router))' ;;
                       *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
                   esac
                   mkdir -p target/tmp

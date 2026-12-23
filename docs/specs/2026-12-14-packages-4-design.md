@@ -30,6 +30,7 @@ After sub-project 4, no code of the server names the package `app`, and the core
 | A package registry of Ferrobase (a server that lists packages) | Not in the design. npm is the registry |
 | Client extension points other than routes, nav, settings screens and help (slots, sidebar parts, setup steps) | Later, each as an addition to the manifest |
 | Package terms that an owner accepts | Later. tinycld has them; Ferrobase has no need now |
+| A seat rule of a Rust package | Later (section 10.6). Only JS server code registers a seat rule |
 | Signed packages | Not in the design. Trust is the integrity value of the lockfile and the operator's grant (section 16) |
 
 ## 3. Terms
@@ -318,6 +319,15 @@ export default defineManifest({
 
 - `ferrobase types` writes `ferrobase-env.d.ts` and `ferrobase-fields.ts` in the `server/` directory of each package (they were in `<app>/server/`). The file of package A lists the schemas of A, of the core and of A's peers, and no others. So `tsc` refuses a reference to a collection that A cannot address.
 - A Rust package publishes its `schema.ts` in an npm package (`@ferrobase/<name>-schema`), so client code and dependants get its types. Section 12.3.
+
+### 10.6 The seat rule (plan 2026-12-22 seat-refusal, G62)
+
+- `hooks.beforeSeat(run)` registers a seat rule (registration kind `seat`, `RegistrationKind::Seat`). It names no collection. It runs before each insert or update of `users` that gives a row a seat, in the transaction of the write (auth spec 1c, section 6b).
+- Any package can register one. The seat rules of all packages run in registration order, in one list of the generation (`HookTable::seat`); the first refusal wins and the rest do not run.
+- The rule is pure: each request to the transaction is refused (`unavailable_here`), and so are `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push`, `files` and the timers. `config` (`pkg.<package>.<key>`) and `log` work, so a cap comes from a setting of the package.
+- `throw reject(code, message)` gives `seat_refused` with the message; each other end gives `seat_check_failed` (fail closed).
+- A bundle with a seat rule gives its own session to each write with an insert or update of `users`, and a real lease to each `db.transaction`, so the rule runs on the session of the write. A write with no session takes a seat session from the code source of the database; the binary attaches the pool at each backend start and the live code of `serve`, both held weakly.
+- **Later (plan seat-refusal, L1 / R10).** A Rust package cannot register a seat rule. The data layer takes any `ServerCode`, so a later Rust registration (a `ServerCode`, or a hook of `RustPackage`) needs no change of the auth paths.
 
 ## 11. Directory layouts
 
