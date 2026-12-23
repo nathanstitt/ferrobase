@@ -193,6 +193,20 @@ Each ruling: the choice, why, and the cost if wrong.
   with only `name` and `role`) is not checked (F6). Server code is full trust for the app's data (spec 1c 5.5).
   SECURITY QUESTION sent to the caller; default: not closed, later item "guard `users.role` and the `users` insert
   outside the auth scope". — Cost if wrong: a package can grant a seat past the cap.
+  CALLER RULING 2026-12-22 (replaces the default of R9 and widens R1): close it in this lane with no new guard. The
+  same seat check runs on EVERY data-layer write op on `users` that grants a seat, whatever the scope: an auth-scope
+  system write, a full-authority op, a package write (`package_scope::write_for_user`, `package_write` ops), a write of
+  a hook's `db`, a client write, seeds. Same transaction, same hook, same fail-closed rule. An insert with only `name`
+  and `role` is seat-granting when the row is live. The check therefore lives where every op on `users` is applied
+  (the shared `apply` path of `database.rs`), not only in `system_batch`. Its session: for a normal write, the write's
+  own `HookSession` (`ServerCode::session(ops)` must give one when an op is on `users` and the bundle has a seat hook);
+  for a nested write of a hook, the session that serves it; for a system write or a package write with no session,
+  `seat_session()` from the attached source. Raw SQL stays outside (a reviewed exception): the spec says so next to the
+  raw-SQL rule (spec 1c 5.5). Tests: a full-authority op that sets a role over the cap is refused; server code under
+  the cap passes; a hook's `db.update('users', …)` over the cap is refused.
+  CALLER RULING 2026-12-22 (direct CLI): accepted as provisional above. The direct CLI (stopped server) prints one
+  warning line `seat rule not checked: server not running` when the app declares a seat hook. T4 finds how the direct
+  CLI learns that (the built server bundle or its registrations), without starting a JS pool.
 - R10. **Rust packages: later item.** No Rust package needs a seat rule today. The data layer takes any `ServerCode`,
   so a Rust registration adds a `ServerCode` (or a `RustPackage` hook) later with no change to the auth paths.
 - R11. **Client.** `client/src/auth/admin.ts` documents `seat_refused` and `seat_check_failed` on `invite`, `create`
@@ -239,7 +253,13 @@ changes (T1 does).
   in `src/` under the `#[cfg(any(test, feature = "test-support"))]` blocks of `lib.rs`; model it on
   `tests/support/scripted.rs`, which `ferrobase-auth` tests cannot reach), for T1 and T2. Tests (`crates/ferrobase-data/tests/seat.rs`): insert and each
   update kind refused and allowed; a rename, a disable and a delete do not call the hook; the counts (live, superusers,
-  byRole, target left out, earlier op of the batch counted); no hook attached = no check; `package_write` not checked;
+  byRole, target left out, earlier op of the batch counted); no hook attached = no check;
+  CALLER RULING (R9): the check is in the shared op path (`apply`), so it also runs for `Database::write` /
+  `write_as` with `Authority::Full`, client writes, `package_scope` writes and a hook's nested `db` write; T1 carries
+  the session through `Writing` (the write's own session when it has one, else the seat session that
+  `system_write_job` / the write entry took from the attached source when an op is on `users`). Extra tests: a
+  full-authority `Database::write` op that sets a role over the cap is refused; under the cap passes; a `package_write`
+  op on `users` over the cap is refused; a raw SQL `UPDATE users SET role` is not checked (documented exception);
   fail closed on `Rejected` (seat_refused, message kept), `Threw`, `Timeout`, `OutOfMemory`, `Busy`; no write on
   refusal (compare `users` and a private table written by `also` before and after; no commit number); race: 8 threads
   insert with a cap of 3 and exactly 3 commit.
@@ -279,15 +299,21 @@ changes (T1 does).
   (`auth_command.rs::open_database` ~1047) has no pool: handle per the owner's decision. End-to-end test in `crates/ferrobase/tests/` with a JS app
   whose `beforeSeat` reads a cap from `config`: R40 over the cap answers 402 `seat_refused` with the app's message and
   writes nothing; under the cap passes; R43 enable and role change over the cap refused; parallel R40 requests with one
-  seat left: exactly one passes.
+  seat left: exactly one passes. CALLER RULINGS: (a) `ServerCode::session(ops)` of the pool (T3) gives a session when
+  an op is on `users` and the bundle has a seat hook, and the hook `db` path passes its session to the nested write; the
+  e2e test also proves a JS route or hook `db.update('users', id, { role })` over the cap is refused and under the cap
+  passes. (b) The direct CLI (`auth_command.rs`, stopped server) prints one warning line on stderr
+  `seat rule not checked: server not running` before a seat-granting op (create-user, invite, set-role,
+  set-superuser, enable) when the app declares a seat hook; find how without a JS pool (the built server bundle's
+  registrations, or a static marker the build writes); test it.
 - **T5. Client and docs.** `client/src/auth/admin.ts` (R11) and a client test against the test server if its
   harness can load a seat hook; README (Auth: the seat hook, the codes; server code: `hooks.beforeSeat`); spec 1c (a
-  section 6b "Seats" and the codes in 11.3 and 12.7); packages spec 4 (the hook); the later items (R9 if kept, R10).
+  section 6b "Seats" and the codes in 11.3 and 12.7; next to the raw-SQL rule in 5.5: raw SQL is not seat-checked);
+  packages spec 4 (the hook); the direct-CLI rule and its warning; the later item R10.
 
 ## Later items
 
 - L1 (R10). A Rust package registration of a seat rule.
-- L2 (R9, if the caller keeps the default). Guard `users.role` and the `users` insert outside the auth scope.
 
 ## SDD ledger
 
