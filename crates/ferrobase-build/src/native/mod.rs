@@ -1325,8 +1325,8 @@ pub(crate) fn compile_marked(
 /// The transforms of the web build on the source of the module `id` (after One's patches and the env scan), or
 /// `None` when none changed it: the Flow strip for a module with a `@flow` comment or a script of `node_modules` whose
 /// Flow parse finds Flow (`swc::needs_flow_strip_on_web`), which React Compiler then skips (`Step::flow`), or else
-/// the class-field rule of Metro's Babel on a script of `node_modules` (`swc::strip_untyped_fields`) and React
-/// Compiler (`step`, when the setting is on) with the `'worklet'` directives ([`compile_marked`]); then the worklets
+/// React Compiler (`step`, when the setting is on) with the `'worklet'` directives ([`compile_marked`]) and the
+/// class-field rule of Metro's Babel on a script of `node_modules` (`swc::strip_untyped_fields`); then the worklets
 /// transform for the web (`swc::web_worklets`) when `worklets_version` is given and the gate takes the module
 /// (`swc::needs_worklets`, as in the native build). With `maps`, the join of the maps of the steps. The web build has
 /// no codegen; a
@@ -1357,15 +1357,16 @@ pub(crate) fn web_transforms(
         }
         Some(strip_flow_for_web(&file(), code, maps).map_err(on_web)?)
     } else {
-        let fields = swc::strip_untyped_fields(id, &file(), code, maps).map_err(on_web)?;
-        let code = fields.as_ref().map_or(code, |fields| fields.code.as_str());
+        // React Compiler, then the field rule on its text, in the order of the native build.
         let compiled = match step {
             Some(step) => compile_marked(step, id, code, worklets_version, file)
                 .map_err(on_web)?
                 .map(|module| Stepped { code: module.code, map: module.map }),
             None => None,
         };
-        then(fields, compiled)
+        let code = compiled.as_ref().map_or(code, |compiled| compiled.code.as_str());
+        let fields = swc::strip_untyped_fields(id, &file(), code, maps).map_err(on_web)?;
+        then(compiled, fields)
     };
     let code = first.as_ref().map_or(code, |stepped| stepped.code.as_str());
     let Some(version) = worklets_version.filter(|_| swc::needs_worklets(id, code)) else {
@@ -1446,8 +1447,9 @@ pub(crate) fn module_transforms(
 }
 
 /// The class-field rule of Metro's Babel on a script of `node_modules` that the Flow strip does not take
-/// (`swc::strip_untyped_fields`; a Flow file gets the rule in the strip). The native build and the web build run it
-/// before their other steps. `None`: no field to remove, or `flow`.
+/// (`swc::strip_untyped_fields`; a Flow file gets the rule in the strip). The native build runs it after React
+/// Compiler and before its SWC steps; the web build also runs it after React Compiler. `None`: no field to remove, or
+/// `flow`.
 ///
 /// # Errors
 ///
