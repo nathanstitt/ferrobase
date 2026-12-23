@@ -484,14 +484,17 @@ async fn step_up_is_still_needed() {
     assert!(!is_deleted(&auth, &leaver.id) && steps(&seen).is_empty());
 }
 
-/// C4: server code deletes as the user of its route. No user, a user at the target's role, and the own row are
-/// `not_allowed`; a manager above the target passes, and the event names the manager and the package (`via`).
+/// C4: server code deletes as the user of its route. No user, a user at the target's role, and the own row (also of a
+/// superuser) are `not_allowed`; a manager above the target passes, and the event names the manager and the package (`via`).
 #[tokio::test]
 async fn server_delete_needs_a_caller_with_rights() {
     let auth = TestAuth::start(settings()).await;
     let seen = script(&auth, Outcome::Counts(OffboardCounts::new()));
     let (owner, admin, target) = (auth.make_user("owner").await, auth.make_user("admin").await, auth.make_user("admin").await);
     let member = auth.make_user("member").await;
+    // Two superusers: `manage::allow` passes a superuser on any row, so only the own-row guard refuses a superuser's
+    // delete of the own account (C6 needs the step-up of R55 for it). The second keeps `last_superuser` out of the way.
+    let (root, _second_root) = (auth.make_superuser().await, auth.make_superuser().await);
     let user = |test_user: &TestUser| UserId::from(test_user.id.clone());
     let delete = |caller: Option<UserId>, id: String| {
         let service = auth.auth().clone();
@@ -504,12 +507,13 @@ async fn server_delete_needs_a_caller_with_rights() {
         ("a user at the target's role", Some(user(&admin)), target.id.clone()),
         ("a member", Some(user(&member)), target.id.clone()),
         ("the own row", Some(user(&owner)), owner.id.clone()),
+        ("the own row of a superuser", Some(user(&root)), root.id.clone()),
     ];
     for (what, caller, id) in cases {
         let refused = delete(caller, id).await.expect("the delete ends").expect_err(what);
         assert_eq!(refused.code, "not_allowed", "{what}: {refused:?}");
     }
-    assert!(!is_deleted(&auth, &target.id) && steps(&seen).is_empty(), "nothing ran");
+    assert!(!is_deleted(&auth, &target.id) && !is_deleted(&auth, &root.id) && steps(&seen).is_empty(), "nothing ran");
     delete(Some(user(&owner)), target.id.clone()).await.expect("the delete ends").expect("a manager above the target");
     assert!(is_deleted(&auth, &target.id));
     let inputs = steps(&seen);

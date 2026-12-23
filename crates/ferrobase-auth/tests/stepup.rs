@@ -77,7 +77,8 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
         }
         "R38" => send("DELETE", format!("/api/auth/identities/{}", "A".repeat(22)), json!({})).await,
         "R54" => send("POST", "/api/auth/app-passwords".into(), json!({"name": "a phone"})).await,
-        "R55" => send("DELETE", "/api/auth/me".into(), json!({})).await,
+        // A dry run: the step-up check runs, and the root stays.
+        "R55" => send("DELETE", "/api/auth/me?dryRun=true".into(), json!({})).await,
         other => panic!("the test has no request for the step route {other}"),
     }
 }
@@ -89,6 +90,8 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
 async fn step_up_each_route() {
     let auth = TestAuth::start(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
     let root = auth.make_superuser().await;
+    // A second superuser: the dry run of R55 by the root passes the last-superuser check whatever the other routes did.
+    auth.make_superuser().await;
     let mut session = Session::of(&auth, &root).await;
     let mut password = root.password.clone();
     let mut found = Vec::new();
@@ -118,8 +121,8 @@ async fn step_up_each_route() {
             "R34" => assert_eq!(passed.status, 200, "{passed:?}"),
             "R38" => assert_eq!(answer(&passed), (404, "not_found".to_string()), "no such identity: {passed:?}"),
             "R54" => assert_eq!(passed.status, 200, "{passed:?}"),
-            // R43 made its target a second superuser, so the root can delete the own account. R55 is the last route.
-            "R55" => assert_eq!(passed.status, 200, "{passed:?}"),
+            // The second superuser of the test lets the last-superuser check pass; the dry run deletes nothing.
+            "R55" => assert_eq!((passed.status, &passed.json()["dryRun"]), (200, &json!(true)), "{passed:?}"),
             _ => {}
         }
     }
