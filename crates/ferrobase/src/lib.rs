@@ -946,7 +946,8 @@ fn read_server_bundle(
         access,
         grants,
         build_id: manifest.build_id.clone(),
-        build: ferrobase_data::BuildIdentity::unknown(),
+        // The identity of the build, not of this load: the server agrees with the client that it serves (ruling 11).
+        build: manifest.build.clone(),
         step_modules,
     })
 }
@@ -1682,11 +1683,13 @@ async fn start(
     let native = &settings.native;
     let (server_entries, client_packages) = (backend::server_entries_of(&inputs.app), inputs.app.client_packages());
     let package_imports = inputs.app.package_imports();
+    let build_identity = inputs.app.build_identity();
     let build_inputs = ota::NativeBuildInputs {
         data,
         server_entries: &server_entries,
         client_packages: &client_packages,
         package_imports: &package_imports,
+        build_identity: &build_identity,
         schema_version: &schema_version,
     };
     let released = ota::release_at_start(&inputs.app.dir, build_inputs, native, now).await?;

@@ -340,7 +340,8 @@ impl BackendInputs {
         }
     }
 
-    /// True when the compiled schemas, the server module (its code and its map), the stored step modules and the list of migration files
+    /// True when the compiled schemas, the server module (its code and its map), the stored step modules, the build
+    /// identity that server code reads and the list of migration files
     /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
     /// bytes: a changed, new or removed template is a change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
@@ -348,6 +349,7 @@ impl BackendInputs {
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
             && self.bundle.grants == other.bundle.grants
+            && self.bundle.build == other.bundle.build
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -1565,20 +1567,23 @@ pub(crate) fn set_watch_packages(watch: &ferrobase_build::CompileWatch, app: &Ap
     watch.set_server_entries(server_entries_of(app));
     watch.set_client_packages(app.client_packages());
     watch.set_package_imports(app.package_imports());
+    watch.set_build_identity(app.build_identity());
 }
 
 /// As [`set_watch_packages`], for the app in `dir`: loads the manifests of its packages.
 ///
 /// # Errors
 /// The app's manifests do not load (the errors of `app::base_set`); the map of the imports between packages cannot be
-/// made (the errors of `app::package_imports_of`).
+/// made (the errors of `app::package_imports_of`); a bad env value of the build identity (`app::build_identity_of`).
 pub(crate) async fn watch_packages_at(watch: &ferrobase_build::CompileWatch, dir: &std::path::Path) -> anyhow::Result<()> {
     let rust = crate::rust_packages::compiled_in()?;
     let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new(), &rust).await?;
     let imports = crate::app::package_imports_of(dir, &packages)?;
+    let build = crate::app::build_identity_of(dir, &packages)?;
     watch.set_server_entries(starts_of(&packages));
     watch.set_client_packages(crate::app::client_packages_of(dir, &packages));
     watch.set_package_imports(imports);
+    watch.set_build_identity(build);
     Ok(())
 }
 
@@ -1611,7 +1616,7 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         access: access_of(app)?,
         grants: app.grants(),
         build_id: build_id.to_string(),
-        build: ferrobase_data::BuildIdentity::unknown(),
+        build: app.build_identity(),
         step_modules,
     })
 }

@@ -1089,7 +1089,10 @@ declare module 'ferrobase:server' {
      */
     export function newId(): string
 
-    /** The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What build.json holds"). Frozen; it works at load too. */
+    /**
+     * The identity of the build that holds this code: the same values as `build` of `ferrobase:packages` (README "What
+     * build.json holds"). Frozen; it works at load too.
+     */
     export const build: BuildIdentity
 
     // Only the declarations above with `export` are the module's exports.
