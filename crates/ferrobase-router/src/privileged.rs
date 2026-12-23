@@ -353,8 +353,8 @@ impl Privileged {
         match self {
             Privileged::Direct(direct) => {
                 let mut reaped = direct.engine.reap().await;
-                let root = Arc::clone(&direct.engine.root);
-                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root)).await {
+                let (root, stats) = (Arc::clone(&direct.engine.root), direct.engine.read_stats());
+                match ferrobase_spawn::spawn_blocking(move || crate::jobs::reap(&root, stats.as_deref())).await {
                     Ok(jobs) => {
                         crate::reap::wait_gone(&jobs).await;
                         reaped.extend(jobs.into_iter().map(|one| one.pid));
@@ -463,6 +463,13 @@ impl Direct {
     #[must_use]
     pub fn with_seal_entries(self, most: usize) -> Direct {
         Direct { engine: self.engine.with_seal_entries(most) }
+    }
+
+    /// This `Direct` mode with the counts of its directory reads in `stats`, which the test owns (a test seam of A8).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(self, stats: Arc<crate::fsat::ReadStats>) -> Direct {
+        Direct { engine: self.engine.with_read_stats(Some(stats)) }
     }
 
     /// The events of the children, for a test of the order of the steps.

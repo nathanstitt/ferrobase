@@ -87,7 +87,7 @@ pub struct HelperConfig {
 }
 
 /// The test seams of a helper: a fault for each start, a gate of each seal, a recorder of each request, a stop, a hold
-/// of each give, and a fault of the next give of one target to one owner.
+/// of each give, a fault of the next give of one target to one owner, and the counts of the directory reads.
 #[cfg(feature = "test-support")]
 type Seams = (
     Option<crate::child::StartFault>,
@@ -96,6 +96,7 @@ type Seams = (
     Option<tokio::sync::watch::Receiver<bool>>,
     Option<tokio::sync::watch::Receiver<bool>>,
     Option<GiveFault>,
+    Option<Arc<crate::fsat::ReadStats>>,
 );
 
 /// The fault of one give that a test arms at any time (a test seam of K7 and G11): the next `Give` of the target to
@@ -151,7 +152,7 @@ impl HelperConfig {
             own: None,
             events: broadcast::channel(256).0,
             #[cfg(feature = "test-support")]
-            seams: (None, None, None, None, None, None),
+            seams: (None, None, None, None, None, None, None),
         }
     }
 
@@ -171,7 +172,16 @@ impl HelperConfig {
             ferrobase_bin: ferrobase_bin.to_path_buf(),
             cgroup_root: None,
         };
-        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None, None) }
+        HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None, None, None) }
+    }
+
+    /// This config with the counts of the directory reads of the helper in `stats`, which the test owns (a test seam of
+    /// A8, ruling 36 of plan 9-3).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(mut self, stats: Arc<crate::fsat::ReadStats>) -> HelperConfig {
+        self.seams.6 = Some(stats);
+        self
     }
 
     /// This config with the own group `gid` in place of the test's gid (a test seam of re-review M3): the start then
@@ -466,7 +476,7 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
     let layout = Layout { root: flags.root.clone(), ferrobase_bin: flags.ferrobase_bin.clone(), has_cgroup: cgroup.is_some() };
     let engine = Engine::new(flags.root.clone(), root, ids, layout, cgroup, timer, events);
     #[cfg(feature = "test-support")]
-    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1);
+    let engine = engine.with_start_fault(seams.0).with_seal_gate(seams.1).with_read_stats(seams.6);
     let reaped = engine.reap().await;
     let helper = Arc::new(Helper {
         engine,

@@ -1145,7 +1145,7 @@ fn an_entry_that_goes_before_its_change_is_bad_path() {
     let open = || OwnedFd::from(std::fs::File::open(&root).unwrap());
     let target = GiveTarget::Org("a".into());
     std::os::unix::fs::symlink("x", data.join("l")).unwrap();
-    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut |_| {}).unwrap();
+    let plan = give_racing(&open(), &target, Owner::Router, &direct_ids(), None, &mut |_| {}).unwrap();
     assert_eq!(plan.entries, 3, "the twin: data, x and l");
     let link = data.join("l");
     let mut remove = |name: &std::ffi::OsStr| {
@@ -1153,7 +1153,7 @@ fn an_entry_that_goes_before_its_change_is_bad_path() {
             std::fs::remove_file(&link).unwrap();
         }
     };
-    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), &mut remove);
+    let raced = give_racing(&open(), &target, Owner::Router, &direct_ids(), None, &mut remove);
     assert_eq!(raced, Err(PrivError::Code(Code::BadPath)), "an entry that went before its change");
 }
 

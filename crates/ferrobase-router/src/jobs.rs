@@ -17,7 +17,10 @@ use std::{ffi::OsStr, io, os::fd::OwnedFd};
 
 #[cfg(target_os = "linux")]
 use crate::reap::start_time;
-use crate::{fsat, reap::Killed};
+use crate::{
+    fsat::{self, ReadStats},
+    reap::Killed,
+};
 
 /// The directory of the job pid files below `run/`.
 const JOBS_DIR: &str = "jobs";
@@ -186,7 +189,7 @@ fn kill_job(_pid: u32, _start: u64) -> Vec<Killed> {
 /// The reap of the jobs of an earlier router below `run/jobs/` of the open root `root` (blocking): each job whose pid
 /// still has the start time of its file gets SIGKILL with its process group, and each file goes. Gives the processes
 /// that it killed; the caller waits for their end ([`crate::reap::wait_gone`]). A failure has one `warn` line.
-pub(crate) fn reap(root: &OwnedFd) -> Vec<Killed> {
+pub(crate) fn reap(root: &OwnedFd, stats: Option<&ReadStats>) -> Vec<Killed> {
     let mut killed = Vec::new();
     let Ok(run) = fsat::open_dir(root, OsStr::new("run")) else { return killed };
     let jobs = match fsat::open_dir(&run, OsStr::new(JOBS_DIR)) {
@@ -197,14 +200,9 @@ pub(crate) fn reap(root: &OwnedFd) -> Vec<Killed> {
             return killed;
         }
     };
-    let names = match fsat::names(&jobs) {
-        Ok(names) => names,
-        Err(error) => {
-            tracing::warn!(error = %error, "run/jobs/ cannot be read; the reap of leftover jobs skips it");
-            return killed;
-        }
-    };
-    for name in names {
+    // Ruling 36 of plan 9-3: batches of at most LIST_BATCH names from one stream; each file goes after its read, and
+    // a file that cannot go does not stop the read.
+    let read = fsat::for_each_name(&jobs, stats, |name| -> io::Result<()> {
         let name = fsat::text_of(&name);
         match read_file(&jobs, &name) {
             Some((pid, start)) => {
@@ -219,6 +217,10 @@ pub(crate) fn reap(root: &OwnedFd) -> Vec<Killed> {
         if let Err(error) = fsat::remove_tree(&jobs, OsStr::new(&name)) {
             tracing::warn!(file = %name, error = %error, "a job pid file cannot be removed");
         }
+        Ok(())
+    });
+    if let Err(error) = read {
+        tracing::warn!(error = %error, "run/jobs/ cannot be read; the reap of leftover jobs stops there");
     }
     killed
 }

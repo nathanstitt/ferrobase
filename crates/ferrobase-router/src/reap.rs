@@ -13,6 +13,7 @@ use std::{
     ffi::OsStr,
     os::fd::{AsRawFd as _, OwnedFd},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,7 +23,7 @@ use nix::{
 };
 
 use crate::{
-    fsat::{self, Kind},
+    fsat::{self, Kind, ReadStats},
     helper::checks::{is_shard_name, parse_generation},
     uids::UidMap,
 };
@@ -155,51 +156,65 @@ pub(crate) struct Candidate {
 }
 
 /// The pid files below `run/` of `root` (blocking). A directory of another owner, a link or a bad name is skipped.
-pub(crate) fn candidates(root: &OwnedFd, ids: &UidMap) -> Vec<Candidate> {
+pub(crate) fn candidates(root: &OwnedFd, ids: &UidMap, stats: Option<&ReadStats>) -> Vec<Candidate> {
     let mut out = Vec::new();
     let Ok(run) = fsat::open_dir(root, OsStr::new("run")) else { return out };
     if !fsat::facts_of(&run).is_ok_and(|found| found.uid == ids.router_uid) {
         tracing::warn!("run/ is not a directory of the router's uid; the reap skips it");
         return out;
     }
-    for shard in fsat::names(&run).unwrap_or_default() {
-        let shard = fsat::text_of(&shard);
-        if !is_shard_name(&shard) {
-            continue;
-        }
-        let Ok(shard_dir) = fsat::open_dir(&run, OsStr::new(&shard)) else { continue };
-        if !fsat::facts_of(&shard_dir).is_ok_and(|found| found.uid == ids.router_uid) {
-            continue;
-        }
-        for name in fsat::names(&shard_dir).unwrap_or_default() {
-            let name = fsat::text_of(&name);
-            // A7: the temp file of a pid file that a crash cut before its rename; no router writes one now (the reap
-            // runs before any start of a shard).
-            if name.strip_suffix(PID_TMP_SUFFIX).and_then(parse_generation).is_some() {
-                if let Err(error) = fsat::unlink_at(&shard_dir, OsStr::new(&name)) {
-                    tracing::warn!(shard = %shard, error = %error, "the reap cannot remove the temp file of a pid file");
-                }
-                continue;
-            }
-            let Some(generation) = name.strip_suffix(PID_SUFFIX).and_then(parse_generation) else { continue };
-            // The pid, then (optional) the start time of the shard.
-            let (pid, start) = match fsat::read_at(&shard_dir, OsStr::new(&name), MAX_PID_FILE) {
-                Ok(Some(bytes)) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let mut parts = text.split_whitespace();
-                    let pid = parts.next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1);
-                    (pid, parts.next().and_then(|start| start.parse::<u64>().ok()))
-                }
-                _ => (None, None),
-            };
-            let generation_dir = fsat::open_dir(&shard_dir, OsStr::new(&generation.to_string()))
-                .ok()
-                .filter(|dir| fsat::facts_of(dir).is_ok_and(|found| found.kind == Kind::Dir && ids.may_run_child(found.uid)));
-            let Ok(shard_dir) = shard_dir.try_clone() else { continue };
-            out.push(Candidate { shard: shard.clone(), generation, pid, start, shard_dir, generation_dir });
-        }
+    // Ruling 36 of plan 9-3: each directory is read in batches of at most LIST_BATCH names. A read that fails ends the
+    // read of that directory with one `warn` line; the candidates found before it stay.
+    let read = fsat::for_each_name(&run, stats, |shard| -> std::io::Result<()> {
+        shard_candidates(&run, &fsat::text_of(&shard), ids, stats, &mut out);
+        Ok(())
+    });
+    if let Err(error) = read {
+        tracing::warn!(error = %error, "the reap cannot read run/; it stops there");
     }
     out
+}
+
+/// The pid files of `run/<shard>/` (blocking), added to `out`; a bad name or a directory of another owner adds none.
+fn shard_candidates(run: &OwnedFd, shard: &str, ids: &UidMap, stats: Option<&ReadStats>, out: &mut Vec<Candidate>) {
+    if !is_shard_name(shard) {
+        return;
+    }
+    let Ok(shard_dir) = fsat::open_dir(run, OsStr::new(shard)) else { return };
+    if !fsat::facts_of(&shard_dir).is_ok_and(|found| found.uid == ids.router_uid) {
+        return;
+    }
+    let read = fsat::for_each_name(&shard_dir, stats, |name| -> std::io::Result<()> {
+        let name = fsat::text_of(&name);
+        // A7: the temp file of a pid file that a crash cut before its rename; no router writes one now (the reap runs
+        // before any start of a shard).
+        if name.strip_suffix(PID_TMP_SUFFIX).and_then(parse_generation).is_some() {
+            if let Err(error) = fsat::unlink_at(&shard_dir, OsStr::new(&name)) {
+                tracing::warn!(shard = %shard, error = %error, "the reap cannot remove the temp file of a pid file");
+            }
+            return Ok(());
+        }
+        let Some(generation) = name.strip_suffix(PID_SUFFIX).and_then(parse_generation) else { return Ok(()) };
+        // The pid, then (optional) the start time of the shard.
+        let (pid, start) = match fsat::read_at(&shard_dir, OsStr::new(&name), MAX_PID_FILE) {
+            Ok(Some(bytes)) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let mut parts = text.split_whitespace();
+                let pid = parts.next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1);
+                (pid, parts.next().and_then(|start| start.parse::<u64>().ok()))
+            }
+            _ => (None, None),
+        };
+        let generation_dir = fsat::open_dir(&shard_dir, OsStr::new(&generation.to_string()))
+            .ok()
+            .filter(|dir| fsat::facts_of(dir).is_ok_and(|found| found.kind == Kind::Dir && ids.may_run_child(found.uid)));
+        let Ok(shard_dir) = shard_dir.try_clone() else { return Ok(()) };
+        out.push(Candidate { shard: shard.to_string(), generation, pid, start, shard_dir, generation_dir });
+        Ok(())
+    });
+    if let Err(error) = read {
+        tracing::warn!(shard = %shard, error = %error, "the reap cannot read a shard directory of run/; it stops there");
+    }
 }
 
 /// The name of the config socket in a generation directory.
@@ -293,9 +308,9 @@ fn members_before_kill(pid: u32) -> Vec<Killed> {
 /// The reap of `root`: kills each leftover shard whose config socket answers with the pid of its pid file (or, when it
 /// does not answer, whose process has the start time of its pid file), with its process group, and removes each
 /// generation directory and pid file.
-pub(crate) async fn reap(root_fd: &OwnedFd, root: &Path, ids: UidMap) -> Reaped {
+pub(crate) async fn reap(root_fd: &OwnedFd, root: &Path, ids: UidMap, stats: Option<Arc<ReadStats>>) -> Reaped {
     let Ok(root_dup) = root_fd.try_clone() else { return Reaped::default() };
-    let found = ferrobase_spawn::spawn_blocking(move || candidates(&root_dup, &ids)).await.unwrap_or_default();
+    let found = ferrobase_spawn::spawn_blocking(move || candidates(&root_dup, &ids, stats.as_deref())).await.unwrap_or_default();
     let mut reaped = Vec::new();
     let mut group_wait = Vec::new();
     for candidate in found {

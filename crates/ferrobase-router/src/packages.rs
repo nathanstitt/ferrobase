@@ -34,7 +34,7 @@ use crate::{
     builds::{BuildError, Builds},
     cgroup::Limits,
     forms::{Hidden, SpawnForm, check_package},
-    fsat::{self, Kind, MAX_DEPTH},
+    fsat::{self, Kind, MAX_DEPTH, ReadStats},
     lifecycle::{Lifecycle, OrgHold},
     org_files::OrgFiles,
     privileged::{Code, PrivError, Privileged},
@@ -549,7 +549,7 @@ async fn package(inner: Arc<OpsInner>, org: OrgRow, op: PackageOp) -> Result<Val
         let mut step = inner.copy_step();
         #[cfg(not(feature = "test-support"))]
         let mut step = || -> io::Result<()> { Ok(()) };
-        ferrobase_spawn::spawn_blocking(move || copy_data_with(&data, &copy, bound, &mut step))
+        ferrobase_spawn::spawn_blocking(move || copy_data_with(&data, &copy, bound, None, &mut step))
             .await
             .map_err(|error| io::Error::other(error.to_string()))
     };
@@ -807,11 +807,28 @@ pub fn copy_bound(settings: &RouterSettings) -> u64 {
 /// An error of the system; `InvalidData` for a special file or a tree deeper than [`MAX_DEPTH`]; `FileTooLarge` when
 /// the files hold more than `max_bytes` (the part copy stays: the caller removes it).
 pub fn copy_data(data: &Path, copy: &Path, max_bytes: u64) -> io::Result<()> {
-    copy_data_with(data, copy, max_bytes, &mut || Ok(()))
+    copy_data_with(data, copy, max_bytes, None, &mut || Ok(()))
 }
 
-/// [`copy_data`] that runs `after_file` after each copied file (the gate of a test).
-fn copy_data_with(data: &Path, copy: &Path, max_bytes: u64, after_file: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+/// [`copy_data`] with the counts of its directory reads in `stats`, which the test owns (a test seam of A8).
+///
+/// # Errors
+///
+/// As [`copy_data`].
+#[cfg(feature = "test-support")]
+pub fn copy_data_counted(data: &Path, copy: &Path, max_bytes: u64, stats: &ReadStats) -> io::Result<()> {
+    copy_data_with(data, copy, max_bytes, Some(stats), &mut || Ok(()))
+}
+
+/// [`copy_data`] that runs `after_file` after each copied file (the gate of a test), with the counts of its directory
+/// reads in `stats`.
+fn copy_data_with(
+    data: &Path,
+    copy: &Path,
+    max_bytes: u64,
+    stats: Option<&ReadStats>,
+    after_file: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     let slug_dir = copy.parent().ok_or_else(|| io::Error::other("the copy has no parent"))?;
     let deploy = slug_dir.parent().ok_or_else(|| io::Error::other("the copy has no parent"))?;
     private_dir(deploy)?;
@@ -827,7 +844,7 @@ fn copy_data_with(data: &Path, copy: &Path, max_bytes: u64, after_file: &mut dyn
     std::fs::create_dir(&part)?;
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o700))?;
     let mut budget = max_bytes;
-    copy_tree(&source, &part, 0, &mut budget, after_file)?;
+    copy_tree(&source, &part, 0, &mut budget, stats, after_file)?;
     sync_dir(&part)?;
     // C1: the copy has its name only when each file and directory of it is on the disk, so a stop never leaves a part
     // copy under the name that the restore reads.
@@ -866,28 +883,37 @@ pub fn restore_data(data: &Path, copy: &Path) -> io::Result<()> {
     std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))?;
     // The copy was in its bound when it was made.
     let mut budget = u64::MAX;
-    copy_tree(&source, data, 0, &mut budget, &mut || Ok(()))?;
+    copy_tree(&source, data, 0, &mut budget, None, &mut || Ok(()))?;
     // The restore is durable before the operation ends `restored`: the entries of `data`, then `data` in `org`.
     sync_dir(data)?;
     sync_dir(org)
 }
 
 /// Copies each entry of the open directory `from` into the directory `to`, at the depth `depth`; `budget` is the count
-/// of bytes that the copy can still write; `after_file` runs after each copied file.
-fn copy_tree(from: &OwnedFd, to: &Path, depth: usize, budget: &mut u64, after_file: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+/// of bytes that the copy can still write; `after_file` runs after each copied file; `stats` gets the counts of the
+/// directory reads.
+fn copy_tree(
+    from: &OwnedFd,
+    to: &Path,
+    depth: usize,
+    budget: &mut u64,
+    stats: Option<&ReadStats>,
+    after_file: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     if depth >= MAX_DEPTH {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the tree is deeper than the copy goes"));
     }
-    for name in fsat::names(from)? {
+    // Ruling 36 of plan 9-3: batches of at most LIST_BATCH names from one stream for each level.
+    fsat::for_each_name(from, stats, |name| -> io::Result<()> {
         let os = fsat::os(&name);
-        let Some(facts) = fsat::facts_at(from, os)? else { continue };
+        let Some(facts) = fsat::facts_at(from, os)? else { return Ok(()) };
         let target = to.join(os);
         match facts.kind {
             Kind::Dir => {
                 let child = fsat::open_dir(from, os)?;
                 std::fs::create_dir(&target)?;
                 std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
-                copy_tree(&child, &target, depth + 1, budget, after_file)?;
+                copy_tree(&child, &target, depth + 1, budget, stats, after_file)?;
                 sync_dir(&target)?;
             }
             Kind::File => {
@@ -922,6 +948,6 @@ fn copy_tree(from: &OwnedFd, to: &Path, depth: usize, budget: &mut u64, after_fi
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a special file: {}", fsat::text_of(&name))));
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }

@@ -9,6 +9,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::ffi::OsStrExt as _,
     },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use nix::{
@@ -148,14 +149,128 @@ pub fn facts_at(dir: impl AsFd, name: &OsStr) -> io::Result<Option<Facts>> {
     }
 }
 
-/// The names of the entries of the directory `fd` (not `.` and `..`). The descriptor goes into a `Dir`, which closes
-/// it; the caller keeps its own descriptor of the directory.
+/// The most names that one read of a directory gives (ruling 36, A8): each directory read of the router and of the
+/// helper reads its names in batches of at most this count, so a directory with very many entries takes no more memory
+/// than one batch for each open level of a walk.
+pub const LIST_BATCH: usize = 1024;
+
+/// The counts of the directory reads of a step (a test seam of A8, ruling 36): the largest count of names that one read
+/// gave, and the sum of the names of all reads. A test owns the value and gives it to the step under test; production
+/// gives none. It is no process-wide state.
+#[derive(Debug, Default)]
+pub struct ReadStats {
+    largest: AtomicUsize,
+    names: AtomicUsize,
+}
+
+impl ReadStats {
+    /// Records one read of `count` names.
+    fn add(&self, count: usize) {
+        self.largest.fetch_max(count, Ordering::Relaxed);
+        self.names.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// The largest count of names that one read gave.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn max_read_seen(&self) -> usize {
+        self.largest.load(Ordering::Relaxed)
+    }
+
+    /// The sum of the names of all reads.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn names_seen(&self) -> usize {
+        self.names.load(Ordering::Relaxed)
+    }
+}
+
+/// Runs `each` on each name of the directory `dir` (not `.` and `..`), read in [`Batches`] of at most [`LIST_BATCH`]
+/// names; the first error of `each` stops the read.
 ///
 /// # Errors
 ///
-/// The error of the system.
-pub fn names(fd: &OwnedFd) -> io::Result<Vec<CString>> {
-    Ok(names_at_most(fd, usize::MAX)?.unwrap_or_default())
+/// The error of the system, or the first error of `each`.
+pub fn for_each_name<E: From<io::Error>>(
+    dir: &OwnedFd,
+    stats: Option<&ReadStats>,
+    mut each: impl FnMut(CString) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut batches = Batches::open(dir, stats)?;
+    loop {
+        let batch = batches.next_batch()?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for name in batch {
+            each(name)?;
+        }
+    }
+}
+
+/// Records one read of `count` names in `stats`, when there is one.
+fn record(stats: Option<&ReadStats>, count: usize) {
+    if let Some(stats) = stats {
+        stats.add(count);
+    }
+}
+
+/// The names of one directory in batches of at most [`LIST_BATCH`] (ruling 36): one stream of the directory stays open,
+/// so each batch gives the names after those of the batch before it (a read again from the start, as
+/// [`names_first`] does, would give the first names each time). A name that a process adds or removes during the
+/// reads may come or not (POSIX `readdir`); each other name comes once.
+pub struct Batches<'s> {
+    entries: nix::dir::OwningIter,
+    stats: Option<&'s ReadStats>,
+}
+
+impl std::fmt::Debug for Batches<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Batches").finish_non_exhaustive()
+    }
+}
+
+impl<'s> Batches<'s> {
+    /// The batches of the open directory `dir`. The stream is a new open of `.` of `dir`: a duplicate of `dir` would
+    /// share the offset of `dir`, so another read of `dir` would move this stream (and this stream would move it).
+    ///
+    /// # Errors
+    ///
+    /// The error of the system.
+    pub fn open(dir: &OwnedFd, stats: Option<&'s ReadStats>) -> io::Result<Batches<'s>> {
+        let own = openat(dir, c".", OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, Mode::empty()).map_err(io_error)?;
+        Ok(Batches { entries: Dir::from_fd(own).map_err(io_error)?.into_iter(), stats })
+    }
+
+    /// The next batch: at most [`LIST_BATCH`] names (not `.` and `..`); an empty batch at the end.
+    ///
+    /// # Errors
+    ///
+    /// The error of the system.
+    pub fn next_batch(&mut self) -> io::Result<Vec<CString>> {
+        self.next_at_most(LIST_BATCH)
+    }
+
+    /// The next batch of at most `most` names (and never more than [`LIST_BATCH`]); an empty batch at the end.
+    ///
+    /// # Errors
+    ///
+    /// The error of the system.
+    pub fn next_at_most(&mut self, most: usize) -> io::Result<Vec<CString>> {
+        let most = most.min(LIST_BATCH);
+        let mut out = Vec::new();
+        // The count is checked before the next entry is read, so the stream keeps each entry after the batch.
+        while out.len() < most {
+            let Some(entry) = self.entries.next() else { break };
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                out.push(name.to_owned());
+            }
+        }
+        record(self.stats, out.len());
+        Ok(out)
+    }
 }
 
 /// The names of the entries of the directory `fd` (not `.` and `..`), or `None` when it has more than `most`: the read
@@ -204,7 +319,7 @@ pub fn names_first(fd: &OwnedFd, most: usize) -> io::Result<Vec<CString>> {
 
 /// The most names that [`remove_tree`] reads from one directory at a time (A8): a tree that a job wrote can have a
 /// directory with very many entries, and the remove runs as root.
-pub const REMOVE_BATCH: usize = 1024;
+pub const REMOVE_BATCH: usize = LIST_BATCH;
 
 /// The text of a C string name, for a plan or a log line.
 #[must_use]

@@ -21,7 +21,7 @@ use crate::{
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
     forms::{Layout, SpawnForm, child_spec},
-    fsat::{self, Facts, Kind, MAX_DEPTH},
+    fsat::{self, Facts, Kind, MAX_DEPTH, ReadStats},
     privileged::{Code, PrivError},
     reap,
     uids::{self, GivePlan, GiveTarget, Holder, Owner, UidMap},
@@ -72,6 +72,9 @@ pub(crate) struct Engine {
     /// A lower bound of the entries of a sealed tree than [`MAX_SEAL_ENTRIES`] (a test seam).
     #[cfg(feature = "test-support")]
     seal_entries: Option<usize>,
+    /// The counts of the directory reads of the steps, which a test owns (a test seam of A8, ruling 36).
+    #[cfg(feature = "test-support")]
+    read_stats: Option<Arc<ReadStats>>,
 }
 
 /// The lock of a table: a panic of another holder does not stop the engine.
@@ -111,6 +114,28 @@ impl Engine {
             seal_gate: None,
             #[cfg(feature = "test-support")]
             seal_entries: None,
+            #[cfg(feature = "test-support")]
+            read_stats: None,
+        }
+    }
+
+    /// This engine with the counts of its directory reads in `stats` (a test seam of A8).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_read_stats(mut self, stats: Option<Arc<ReadStats>>) -> Engine {
+        self.read_stats = stats;
+        self
+    }
+
+    /// The counts of the directory reads that a test owns: none in production.
+    pub(crate) fn read_stats(&self) -> Option<Arc<ReadStats>> {
+        #[cfg(feature = "test-support")]
+        {
+            self.read_stats.clone()
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            None
         }
     }
 
@@ -177,8 +202,8 @@ impl Engine {
 
     /// Gives `target` to `to` (ruling 27), on a blocking thread.
     pub async fn give(&self, target: GiveTarget, to: Owner) -> Result<GivePlan, PrivError> {
-        let (root, ids) = (Arc::clone(&self.root), self.ids);
-        joined(ferrobase_spawn::spawn_blocking(move || uids::give(&root, &target, to, &ids)).await)
+        let (root, ids, stats) = (Arc::clone(&self.root), self.ids, self.read_stats());
+        joined(ferrobase_spawn::spawn_blocking(move || uids::give_counted(&root, &target, to, &ids, stats.as_deref())).await)
     }
 
     /// Starts the child of `form` for the session `session` (ruling 38): the form's checks, the `busy` check of its
@@ -297,7 +322,7 @@ impl Engine {
     /// [`reap::REAP_WAIT`]), so that a start after it does not find the data directory lock of a dying shard. The
     /// helper's `Hello` and the direct start both reap through this.
     pub async fn reap(&self) -> Vec<u32> {
-        let reaped = reap::reap(&self.root, &self.root_path, self.ids).await;
+        let reaped = reap::reap(&self.root, &self.root_path, self.ids, self.read_stats()).await;
         let all: Vec<reap::Killed> = reaped.shards.iter().chain(&reaped.group_wait).copied().collect();
         reap::wait_gone(&all).await;
         reaped.shards.into_iter().map(|one| one.pid).collect()
@@ -397,14 +422,26 @@ impl Engine {
         )
     }
 
-    /// The names of `builds/`, at most 10 000; another entry is not listed.
+    /// The names of `builds/`, at most 10 000; another entry is not listed. The read stops after 10 001 names, so with
+    /// more entries the list holds the lowest names of those that were read, not of the whole directory.
     pub async fn list_builds(&self) -> Result<Vec<BuildName>, PrivError> {
-        let (root, ids) = (Arc::clone(&self.root), self.ids);
+        let (root, ids, stats) = (Arc::clone(&self.root), self.ids, self.read_stats());
         joined(
             ferrobase_spawn::spawn_blocking(move || {
                 let builds = builds_dir(&root, &ids)?;
-                let names = fsat::names(&builds).map_err(|error| io_code("listBuilds", &error))?;
-                let mut out: Vec<BuildName> = names.iter().filter_map(|name| BuildName::parse(&fsat::text_of(name))).collect();
+                // Ruling 36 of plan 9-3: batches of at most LIST_BATCH names, and the read stops at MAX_LIST + 1 names
+                // (an entry past them is not read), so no read lists a large `builds/` whole.
+                let listed = |error: io::Error| io_code("listBuilds", &error);
+                let mut batches = fsat::Batches::open(&builds, stats.as_deref()).map_err(listed)?;
+                let (mut read, mut out) = (0_usize, Vec::new());
+                while read <= MAX_LIST {
+                    let batch = batches.next_at_most(MAX_LIST + 1 - read).map_err(listed)?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    read += batch.len();
+                    out.extend(batch.iter().filter_map(|name| BuildName::parse(&fsat::text_of(name))));
+                }
                 out.sort();
                 out.truncate(MAX_LIST);
                 Ok(out)
