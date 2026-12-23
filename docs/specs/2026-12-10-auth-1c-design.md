@@ -983,6 +983,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `impersonation.start` | `actor`, `target` |
 | `impersonation.stop` | `actor`, `target`, `reason` |
 | `token.cli` | `session` |
+| `session.package_start` | `package`, `reason`, `proof` |
 
 For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org setting with no subject), `provider.changed`, `provider.removed`, `key.rotated`, `key.master_rotated`, `secrets.reset`, `secret.set`, `secret.removed`, `setup.completed`, `setup.locked`, `mail.failed`, `mail.dropped`.
 
@@ -1031,6 +1032,7 @@ For a superuser only: `user.superuser_changed`, `mfa.required_changed` (an org s
 | `setup.completed` | R21, `create-user --superuser` for the first superuser | The path |
 | `setup.locked` | 5 wrong setup tokens from one client address | |
 | `token.cli` | `ferrobase auth token` | The session |
+| `session.package_start` | The route of a package starts a session of the kind `package` (plan `docs/plans/2026-12-23-package-sessions-1.md`) | The package, the reason, the proof (`email` or `demo`) |
 | `mail.failed` | The mailer refused a mail (section 15.1) | The kind of the mail; no address |
 | `mail.dropped` | The mail queue was full (section 15.1) | The kind of the mail; no address |
 

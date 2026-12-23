@@ -3615,11 +3615,13 @@ impl Connection {
     }
 
     /// The `token` frame (1c spec section 9.2): a new access token of the connection's session from the
-    /// authenticator. It does not rotate a refresh token. A connection of an API token or of an impersonation session
-    /// gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with 4003.
+    /// authenticator. It does not rotate a refresh token. A connection of a `user` or a `package` session renews this way
+    /// (a package session: ruling R2 of the package-sessions design). A connection of an API token or of an
+    /// impersonation session gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with
+    /// 4003.
     async fn token(&mut self, id: String) -> Vec<ServerMessage> {
         let binding = match self.session.as_ref().map(|session| (session.kind, &session.binding)) {
-            Some((SessionKind::User, binding @ Binding::Session(_))) => binding.clone(),
+            Some((SessionKind::User | SessionKind::Package, binding @ Binding::Session(_))) => binding.clone(),
             _ => {
                 let message = "this connection cannot get a new access token: only a signed-in session can";
                 tracing::debug!(code = "not_allowed", "refused");

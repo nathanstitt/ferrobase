@@ -626,6 +626,14 @@ async fn scripted_run() -> (TestAuth, Seen) {
     seen.secret(&impersonation);
     assert_eq!(seen.post(&http.clone().with_bearer(&impersonation), "/api/auth/sign-out", json!({})).await.status, 204);
 
+    // A session from the route of a package (session.package_start), started by the test helper of the grant; its
+    // tokens are secrets. R4 ends it (sign_out).
+    let package_user = auth.make_user("member").await;
+    let package = auth.package_session(&package_user, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Email).await;
+    let package = serde_json::to_value(&package).expect("the answer as JSON");
+    seen.session(&package);
+    assert_eq!(seen.post(&http.clone().with_bearer(&access(&package)), "/api/auth/sign-out", json!({})).await.status, 204);
+
     // A provider with a stored client secret (provider.changed), a link (identity.linked), its removal
     // (identity.unlinked), and the removal of the provider (provider.removed).
     let provider = TestProvider::start().await;

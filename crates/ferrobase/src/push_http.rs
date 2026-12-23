@@ -107,6 +107,11 @@ async fn admit(
     if needed.writes() && identity.mark.is_some() {
         return Err(Box::new(refuse(403, "not_allowed", "an impersonation session cannot change push devices")));
     }
+    // A demo user of a package is shared by its visitors: a device of one visitor would take the pushes of each other
+    // visitor (the package-sessions ruling of 2026-12-23).
+    if needed.writes() && identity.user.session.kind == ferrobase_data::SessionKindValue::Package {
+        return Err(Box::new(refuse(403, "not_allowed", "a package session cannot change push devices")));
+    }
     let Some(auth) = (routes.auth)() else { return Err(Box::new(busy())) };
     Ok(Admitted { identity, auth })
 }

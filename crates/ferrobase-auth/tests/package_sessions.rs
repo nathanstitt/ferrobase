@@ -165,6 +165,23 @@ async fn a_package_session_refreshes() {
     assert_eq!(row(&auth, &answer.session.id), ("package".into(), "email".into(), Some("demo".into()), Some("r".into()), 0));
 }
 
+/// The socket of a package session renews its access token with the `token` frame (ruling R2), and the new token is of
+/// the kind `package`, never `user`.
+#[tokio::test]
+async fn a_package_socket_renews_by_the_token_frame() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let answer = started(&auth).await;
+    let (mut client, ready) = auth.socket(&answer.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    auth.clock().advance(std::time::Duration::from_secs(60));
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    let renewed = client.next().await;
+    assert_eq!((renewed["t"].as_str(), renewed["id"].as_str()), (Some("token"), Some("t1")), "{renewed}");
+    let token = renewed["token"].as_str().unwrap_or_else(|| panic!("no token: {renewed}"));
+    let caller = auth.auth().bearer(Some(token)).await.expect("the new token verifies");
+    assert_eq!((caller.kind, caller.session.as_str()), (ferrobase_sync::auth::SessionKind::Package, answer.session.id.as_str()));
+}
+
 /// The column `limited`: R4, R6 and R9 for both limited kinds, R3 for a package session only.
 #[test]
 fn limited_kinds_column() {

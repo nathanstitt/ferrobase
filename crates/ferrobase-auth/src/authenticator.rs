@@ -262,7 +262,7 @@ impl Authenticator for AuthAuthenticator {
         if may { Ok(()) } else { Err(AuthRefusal::SessionEnded) }
     }
 
-    /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user`. It is signed on the
+    /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user` or `package`. It is signed on the
     /// writer, in the transaction that raises `tokens_until` (spec 9.4), so an end of the session that commits first
     /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates.
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
@@ -285,10 +285,15 @@ impl Authenticator for AuthAuthenticator {
                     Err(Refused::AtLimit) => return Ok((Err(AuthRefusal::SessionEnded), end_at_limit_in(&service, tx, &id, now)?)),
                     Err(Refused::Other(refusal)) => return Ok((Err(refusal), Vec::new())),
                 }
-                if row.kind != SessionKind::User.as_str() {
-                    return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
-                }
-                let (token, expires_at) = service.access_token_of(&row.user, &id, SessionKind::User, now);
+                // A `user` session and a `package` session renew; the new token keeps the kind of the row. Each other
+                // kind is refused (fail closed).
+                let kind = match SessionKind::parse(&row.kind) {
+                    Some(kind @ (SessionKind::User | SessionKind::Package)) => kind,
+                    Some(SessionKind::Impersonation | SessionKind::ApiToken) | None => {
+                        return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
+                    }
+                };
+                let (token, expires_at) = service.access_token_of(&row.user, &id, kind, now);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
                 Ok((Ok((token, expires_at)), Vec::new()))
             })
