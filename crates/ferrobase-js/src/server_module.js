@@ -70,6 +70,7 @@ const StringStartsWith = uncurry(String.prototype.startsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
 const StringToWellFormed = uncurry(String.prototype.toWellFormed)
+const StringIsWellFormed = uncurry(String.prototype.isWellFormed)
 const StringCharCodeAt = uncurry(String.prototype.charCodeAt)
 const StringPadStart = uncurry(String.prototype.padStart)
 const NumberToString = uncurry(Number.prototype.toString)
@@ -472,18 +473,13 @@ function cutUtf8(text, limit) {
     return text
 }
 
-/** True when `text` has a surrogate unit with no partner: JSON text of it is not valid UTF-8. */
+/**
+ * True when `text` has a surrogate unit with no partner: JSON text of it is not valid UTF-8. The engine does the scan:
+ * a scan in JS of each unit of a result near 1 MiB took more than the turn limit of a loaded machine, so a result that
+ * is too large failed on the limit before Rust could read its size.
+ */
 function hasLoneSurrogate(text) {
-    for (let i = 0; i < text.length; i++) {
-        const unit = StringCharCodeAt(text, i)
-        if (unit >= 0xdc00 && unit <= 0xdfff) return true
-        if (unit >= 0xd800 && unit <= 0xdbff) {
-            const next = i + 1 < text.length ? StringCharCodeAt(text, i + 1) : 0
-            if (next < 0xdc00 || next > 0xdfff) return true
-            i++
-        }
-    }
-    return false
+    return !StringIsWellFormed(text)
 }
 
 /** The text of a fault, at most `MAX_FAULT_BYTES` of UTF-8: the path is cut, and the reason (ASCII) stays whole. */
