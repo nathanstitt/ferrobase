@@ -62,6 +62,7 @@ fn fixture(count: usize, registrations: usize) -> Result<Bundle, String> {
         build_id: "packages-load-cost".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     })
 }
 
@@ -105,6 +106,7 @@ fn real_build(dir: &Path) -> Result<Bundle, String> {
         build_id: text(&manifest, "buildId")?.to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     })
 }
 

@@ -158,6 +158,7 @@ fn bundle(hooked: bool) -> Bundle {
         build_id: "seat".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

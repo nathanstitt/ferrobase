@@ -45,6 +45,7 @@ fn bundle_of(names: &[&str], entries: &[&str], module_order: &[usize], extra: &[
         build_id: "packages".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

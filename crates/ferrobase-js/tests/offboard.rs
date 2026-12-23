@@ -187,6 +187,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         build_id: "offboard".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

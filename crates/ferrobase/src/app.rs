@@ -1150,6 +1150,21 @@ impl App {
         )
     }
 
+    /// The memory limit in bytes of the route and `rpc.define` calls of each JS package whose manifest gives
+    /// `routeMemoryMb`, as the manifest asks: the pool cuts it to the operator maximum (`Bundle::route_memory`, ruling 16
+    /// of user-sql-read).
+    #[must_use]
+    pub fn route_memory(&self) -> BTreeMap<PackageName, usize> {
+        self.packages
+            .iter()
+            .filter(|package| package.rust().is_none())
+            .filter_map(|package| {
+                let mb = usize::try_from(package.manifest.route_memory_mb?).unwrap_or(usize::MAX);
+                Some((package.name.clone(), mb.saturating_mul(1024 * 1024)))
+            })
+            .collect()
+    }
+
     /// Sets the stored grants of the operator JS packages named in `stored`: each becomes `Grants::effective(stored,
     /// asked)`. A name that is not an operator JS package of the set is left alone.
     pub fn set_grants(&mut self, stored: &BTreeMap<String, Grants>) {

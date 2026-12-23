@@ -140,6 +140,7 @@ fn two_package_pool() -> Arc<Pool> {
         build_id: "seed-runtime".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     match Pool::start_with_timer(bundle, Arc::new(support::pool_schema()), seeded(), support::TestTimer::held()) {
         Ok(pool) => pool,

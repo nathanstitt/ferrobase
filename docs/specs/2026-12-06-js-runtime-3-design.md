@@ -327,10 +327,12 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 **Statements.**
 
 - `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
-  values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call (16 MiB
-  by default, `--shared-call-memory-mb`): Rust counts the bytes of the JSON text, with its escapes, before it copies a
-  value; the size of the rows in the JS heap is not counted and can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`.
-  One row that alone is larger than this bound is `too_many_rows` too.
+  values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call
+  (`Outside::memory_bytes`): 16 MiB by default (`--shared-call-memory-mb`), or the `routeMemoryMb` of the package in a
+  route call or an `rpc.define` call (see "The memory of a route call" below). Rust counts the bytes of the JSON text, with its escapes, before
+  it copies a value; the size of the rows in the JS heap is not counted and can be larger. `SQLITE_LIMIT_LENGTH` of the
+  read has the same bound. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that
+  alone is larger than this bound is `too_many_rows` too.
 - `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
   batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
   default 500) and at most 1 MiB; one row alone can pass 1 MiB. A stop of the loop (`break`, `return()`, a throw) closes
@@ -346,6 +348,34 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
   against the package and the user of the read). The promise rejects with `signal.reason`, as `fetch` does. A read that
   is dropped while its statement runs cancels the statement.
 - A range error of an option (`timeoutMs`, `batch`, `holdMs`) is `invalid_request` before any request.
+
+**The memory of a route call** (ruling 16 of plan `user-sql-read`, Option A).
+
+- The manifest field `routeMemoryMb` (a whole number of MiB, at least 1) is the memory limit of the runtime of each
+  call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route
+  does). Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call
+  (`--shared-call-memory-mb`). A value below the memory of a call is raised to it, so these calls never have less
+  memory than another call.
+- The operator sets the maximum with `--call-memory-max-mb` (`serverCode.callMemoryMaxMb`, a shard setting). The default
+  is 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of the whole places of a thread,
+  `floor(thread memory / call memory) * call memory` (96 MiB for a thread of 100 MiB and a call of 16 MiB). A given
+  value out of that range stops the start, with a message that names `--call-memory-max-mb` and
+  `--shared-thread-memory-mb`. A package operation that asks for more than the maximum is refused with
+  `route_memory_above_maximum`. The pool cuts each value of a bundle to the maximum at each load and swap, with one
+  `error` line `route_memory_cut` for each package that it cuts. The cut also uses the whole places of a thread, so a
+  call never needs more places than a thread has.
+- A call of `m` bytes takes `ceil(m / call memory)` places of its shared thread. The pool and the engine of the thread
+  count places with the same function (`call::places_of`). The slot choice needs that many free places, and each class
+  cap counts places. So the memory limits of the calls of a thread together never pass the memory of the thread. A
+  class that holds no place takes a call larger than its cap alone, so such a call never waits for ever.
+- Places go in arrival order in a class. A raised call (more than one place) whose places are not free holds its
+  class: each call of that class that comes after it waits until the raised call has its places or leaves its wait (its
+  `wait` limit, a cancel, the end of the pool). A call that came before it does not wait for it. A call at the head of
+  its class (its thread ended before it started) still goes first. So normal calls cannot take each free place one at
+  a time, and a raised call does not wait for ever behind them. The wait of a call keeps its limit.
+- The runtime of the call has the memory limit `m`, and the bytes that Rust holds for the call (the answers in the
+  mailbox and the requests not answered) have the same limit. An idle runtime serves only a call of its own memory
+  limit. A kept runtime holds the places of its memory.
 
 **How Rust makes a statement.** JS sends pieces and values, never one text. Rust scans each text piece, puts a fragment
 in place of each `read.table`, a quoted name in place of each `read.field` and `read.alias`, and a numbered parameter in

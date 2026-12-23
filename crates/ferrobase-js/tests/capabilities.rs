@@ -106,6 +106,7 @@ fn bundle(notes: &str, crm: &str, grants: PackageGrants) -> Bundle {
         build_id: "capabilities".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

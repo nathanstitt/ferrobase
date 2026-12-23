@@ -60,6 +60,7 @@ fn seeded(seed_body: &str) -> Seeded {
         build_id: "seed".to_string(),
         build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,
