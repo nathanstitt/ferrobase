@@ -151,8 +151,9 @@ pub enum DataError {
     /// HTTP answer is 503 with `Retry-After: 2`.
     #[error("the app is read-only now")]
     ReadOnly,
-    /// The actor that [`PackageData::with_actor`] named is not an enabled user: the write did not run (`unknown_actor`).
-    #[error("the actor of this write is not an enabled user")]
+    /// The actor that [`PackageData::with_actor`] named is not an enabled, not-deleted user: the write did not run
+    /// (`unknown_actor`).
+    #[error("the actor of this write is not an enabled, not-deleted user")]
     UnknownActor,
     /// The write named the core collection `audit`, which only the core writes (`audit_read_only`): nothing was written.
     /// An HTTP answer is 403.
@@ -416,7 +417,7 @@ impl PackageData {
     /// The same handle, whose writes record `user` as their actor in the audit log (design 4.3): for a user's action that
     /// the package does with system authority, as a write of derived rows in the same transaction. The authority and the
     /// rule checks stay those of this handle, never those of `user`. Each write fails with `unknown_actor` (and rolls
-    /// back) unless `users` has an enabled row with the id `user`, read in the write transaction.
+    /// back) unless `users` has an enabled, not-deleted row with the id `user`, read in the write transaction.
     #[must_use]
     pub fn with_actor(&self, user: &str) -> PackageData {
         PackageData { actor: Some(UserId::from(user)), ..self.clone() }

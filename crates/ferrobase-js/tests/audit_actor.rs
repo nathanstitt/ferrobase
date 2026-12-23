@@ -1,6 +1,6 @@
 //! The actor of an audit row of server code (design `docs/specs/2026-12-22-audit-core-design.md`, section 4.3): a job
 //! and a scheduled run record `job`, an `after` hook records `system`, and `db.withActor(userId)` records that user with
-//! the full authority of the `db`. An actor that is no enabled user is refused with `unknown_actor`.
+//! the full authority of the `db`. An actor that is no enabled, not-deleted user is refused with `unknown_actor`.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each server has a
 //! `TestClock` that only the test moves and a held `TestTimer`. A test waits on `Pool::settled()`, `Cron::idle()` and
@@ -59,8 +59,7 @@ fn settings() -> PoolSettings {
 }
 
 /// The server of a test: a database with `users` (alice enabled, carol disabled, dave deleted and not disabled) whose
-/// commits go to the `after`
-/// listener, the pool of `code`, the job runner and the scheduler.
+/// commits go to the `after` listener, the pool of `code`, the job runner and the scheduler.
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,

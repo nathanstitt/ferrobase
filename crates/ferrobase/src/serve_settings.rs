@@ -183,9 +183,10 @@ pub struct StartRead {
 
 /// The one read of the settings of `serve` and `ferrobase-test serve`: the layers of `start`, the checks of
 /// [`check`], and each `resolve` and `fill_from` of the groups of keys (`http`, `sync`, `channels`, `retention`,
-/// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `audit`, `tls`). A key that no group reads is refused here, so a binary that
-/// calls this never starts with a dropped value. `sync` holds the limits that a flag or a test sets (the ping, the idle
-/// time, the aggregate interval and the row limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
+/// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `audit`,
+/// `tls`). A key that no group reads is refused here, so a binary that calls this never starts with a dropped value.
+/// `sync` holds the limits that a flag or a test sets (the ping, the idle time, the aggregate interval and the row
+/// limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
 ///
 /// # Errors
 /// A refusal of the layers, of a value, of the TLS port, or of a count of server code.

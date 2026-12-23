@@ -43,8 +43,8 @@ pub struct Origin {
     /// `actor` is `user`; `user` here, with neither, is recorded as `system`.
     pub kind: crate::audit::ActorKind,
     /// The user that server code names as the actor of the write (`PackageData::with_actor`, `db.withActor`): its audit
-    /// rows record this user in place of the caller. The commit fails with `unknown_actor` unless `users` has an enabled
-    /// row with this id. It changes no authority and no rule check. No client message sets it. `None` for every other
+    /// rows record this user in place of the caller. The commit fails with `unknown_actor` unless `users` has an enabled,
+    /// not-deleted row with this id. It changes no authority and no rule check. No client message sets it. `None` for every other
     /// write.
     pub actor: Option<crate::names::UserId>,
 }

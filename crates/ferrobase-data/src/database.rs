@@ -962,9 +962,9 @@ pub enum WriteError {
     /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
     #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
     ReadOnly,
-    /// Server code named an actor (`Origin::actor`) that is not an enabled user: `users` has no row with the id, or the
-    /// row is disabled. The whole write rolls back. Its code is `unknown_actor`; the text is the id.
-    #[error("the actor \"{0}\" of this write is not an enabled user")]
+    /// Server code named an actor (`Origin::actor`) that is not an enabled, not-deleted user: `users` has no row with the
+    /// id, or the row is disabled or deleted. The whole write rolls back. Its code is `unknown_actor`; the text is the id.
+    #[error("the actor \"{0}\" of this write is not an enabled, not-deleted user")]
     UnknownActor(String),
     /// A write of the core collection `audit` by anything but the core (design 4.4): a client, a record write of server
     /// code with full authority, raw SQL, the SQL of a package, or a trigger. The whole write rolls back. Its code is

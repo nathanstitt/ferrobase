@@ -7,12 +7,12 @@
 //! set-null row), so for those rows the pass runs no statement. It finds the other rows in the
 //! preupdate capture, which records every row change of the batch, the foreign-key actions of SQLite
 //! and the rows that raw SQL changes included. A row that raw SQL made or changed also gets its `_version`
-//! from the pass, whatever the statement wrote (spec sections 6.5 and 15.2). One exception: the audit writer inserts its rows
-//! under the raw mark with the final `_seq` and `_version` (`audit::write_rows`), so the pass runs no statement for an audit
-//! row that has the number of the commit, unless the batch deleted the same id first. The capture ignores tables whose name starts with `_`,
-//! so the tombstone writes and the stamping updates of this pass add nothing that it must read again.
-//! A stamping update is captured as a change of its row, and `to_changes` merges it into that row's
-//! one change.
+//! from the pass, whatever the statement wrote (spec sections 6.5 and 15.2). One exception: the audit writer
+//! inserts its rows under the raw mark with the final `_seq` and `_version` (`audit::write_rows`), so the pass
+//! runs no statement for an audit row that has the number of the commit, unless the batch deleted the same id
+//! first. The capture ignores tables whose name starts with `_`, so the tombstone writes and the stamping
+//! updates of this pass add nothing that it must read again. A stamping update is captured as a change of its
+//! row, and `to_changes` merges it into that row's one change.
 use std::collections::BTreeMap;
 
 use rusqlite::{

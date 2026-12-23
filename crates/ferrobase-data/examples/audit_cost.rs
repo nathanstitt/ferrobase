@@ -5,8 +5,8 @@
 //! `bench/items` (the bool field is one of them, so each update writes an audit row); and with the same registration on
 //! `bench/peers`, a second collection of the same 12 fields, so the updated collection has no registration in a
 //! database where another collection has one. Each mode has its own file database in a temp dir, with the WAL and
-//! `synchronous = NORMAL`, as the server. Warm-up updates run first. Then it measures one step of the retention trim (`audit::trim_step` with the age
-//! cut, 1000 deletes) through the same `system_write` as the trim timer of the server.
+//! `synchronous = NORMAL`, as the server. Warm-up updates run first. Then it measures one step of the retention trim
+//! (`audit::trim_step` with the age cut, 1000 deletes) through the same `system_write` as the trim timer of the server.
 //!
 //! Run it in release mode: `cargo run --release -p ferrobase-data --example audit_cost`.
 use std::time::{Duration, Instant};
