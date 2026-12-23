@@ -2163,13 +2163,135 @@ async fn k2e_an_answer_cut_after_its_first_byte_gives_lost() {
         let privileged = Arc::clone(&privileged);
         ferrobase_spawn::spawn(async move { privileged.list_builds().await })
     };
-    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the rest of the answer waits on the timer");
+    // Two waits: the wait for a frame (R-final-HB) and the wait for the rest of this frame.
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(2)).await.expect("the rest of the answer waits on the timer");
     clock.advance(ferrobase_router::helper::wire::BODY_TIME);
     let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
     assert!(matches!(answer, Err(PrivError::Lost(_))), "{answer:?}");
     let Privileged::Helper(client) = &*privileged else { panic!("a helper client") };
     assert!(client.is_lost(), "the helper is marked lost");
     fake.abort();
+}
+
+/// A fake helper of `root` for `fields` that answers its one `Hello`, reads the next request, and then writes the frames
+/// that the test sends on the channel (a `None` ends the writes and keeps the connection open). Gives the sender and
+/// the task.
+fn fake_helper(
+    root: &Path,
+    fields: &HelloFields,
+) -> (tokio::sync::mpsc::UnboundedSender<Option<ferrobase_router::helper::wire::Answer>>, tokio::task::JoinHandle<()>) {
+    use ferrobase_router::helper::wire::write_frame;
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = fake_hello(fields);
+    let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    let task = ferrobase_spawn::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        write_frame(&mut stream, &hello, MAX_HELPER_FRAME).await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        while let Some(Some(frame)) = frames.recv().await {
+            write_frame(&mut stream, &frame, MAX_HELPER_FRAME).await.unwrap();
+        }
+        std::future::pending::<()>().await;
+        drop(stream);
+    });
+    (frames_tx, task)
+}
+
+/// R-final-HB, 1: a slow request whose helper sends a progress frame before each `BODY_TIME` ends is never lost, and
+/// gets its answer, far past `BODY_TIME`. Each step moves the clock 1 ms short of `BODY_TIME` after the last frame.
+#[tokio::test]
+async fn k2f_a_request_with_progress_frames_is_not_lost_past_body_time() {
+    use ferrobase_router::helper::wire::{Answer, BODY_TIME};
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let (frames, fake) = fake_helper(&root, &fields);
+    let (uid, _) = own_ids();
+    let clock = TestClock::at(0);
+    let client =
+        HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let mut seen = client.progress_seen();
+    let privileged = Arc::new(Privileged::Helper(client));
+    let mut listing = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    for step in 1..=7_u64 {
+        tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the request waits for a frame");
+        clock.advance(BODY_TIME - Duration::from_millis(1));
+        frames.send(Some(Answer::Progress {})).unwrap();
+        tokio::select! {
+            counted = tokio::time::timeout(HANG_GUARD, seen.wait_for(|count| *count >= step)) => {
+                counted.expect("the progress frame came").unwrap();
+            }
+            ended = &mut listing => panic!("step {step}: the request ended before its answer: {ended:?}"),
+        }
+    }
+    frames.send(Some(Answer::Builds { names: vec![] })).unwrap();
+    let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
+    assert_eq!(answer.map(|names| names.len()), Ok(0), "the answer came after 7 × BODY_TIME less 7 ms");
+    let Privileged::Helper(client) = &*privileged else { panic!("a helper client") };
+    assert!(!client.is_lost());
+    fake.abort();
+}
+
+/// R-final-HB, 2: a helper that sends nothing while a request waits (no progress, no answer) is lost at `BODY_TIME`,
+/// and not before: 1 ms short of it the wait still runs.
+#[tokio::test]
+async fn k2g_a_helper_with_no_frame_is_lost_at_body_time_and_not_before() {
+    use ferrobase_router::helper::wire::BODY_TIME;
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let (_frames, fake) = fake_helper(&root, &fields);
+    let (uid, _) = own_ids();
+    let clock = TestClock::at(0);
+    let client =
+        HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let privileged = Arc::new(Privileged::Helper(client));
+    let listing = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the request waits for a frame");
+    clock.advance(BODY_TIME - Duration::from_millis(1));
+    let Privileged::Helper(client) = &*privileged else { panic!("a helper client") };
+    assert_eq!(clock.waits(), 1, "1 ms before BODY_TIME the wait still runs");
+    assert!(!client.is_lost() && !listing.is_finished(), "not lost before BODY_TIME");
+    clock.advance(Duration::from_millis(1));
+    let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
+    assert!(matches!(answer, Err(PrivError::Lost(_))), "{answer:?}");
+    assert!(client.is_lost(), "lost at BODY_TIME");
+    fake.abort();
+}
+
+/// R-final-HB, 3: the real helper sends a progress frame every `PROGRESS_EVERY` while a request runs (here a give
+/// that the test holds), and then the answer.
+#[tokio::test]
+async fn k2h_the_helper_sends_progress_while_a_request_runs() {
+    use ferrobase_router::helper::wire::PROGRESS_EVERY;
+    let (hold_tx, hold) = tokio::sync::watch::channel(true);
+    let running = Running::start(Some("exit 0"), |config, _| config.with_give_hold(hold)).await;
+    std::fs::create_dir_all(running.root.join("orgs/a")).unwrap();
+    let (mut control, _) = running.session().await;
+    let before = running.clock.waits();
+    control.send(&json!({"op": "give", "target": {"org": "a"}, "to": "router"})).await;
+    tokio::time::timeout(HANG_GUARD, running.clock.sleeping(before + 1)).await.expect("the request waits for its progress time");
+    for _ in 0..2 {
+        running.clock.advance(PROGRESS_EVERY);
+        let frame = tokio::time::timeout(HANG_GUARD, control.recv()).await.expect("a frame");
+        assert_eq!(frame, json!({"answer": "progress"}), "a progress frame while the give is held");
+        tokio::time::timeout(HANG_GUARD, running.clock.sleeping(before + 1)).await.expect("the next progress time");
+    }
+    hold_tx.send_replace(false);
+    let answer = tokio::time::timeout(HANG_GUARD, control.recv()).await.expect("the answer");
+    assert_ne!(answer["answer"], "progress", "the answer comes after the hold: {answer}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -23,8 +23,13 @@ pub const MAX_ROUTER_FRAME: usize = 64 * 1024;
 /// The largest frame from the helper: one output line of 1 MiB and its envelope.
 pub const MAX_HELPER_FRAME: usize = (1 << 20) + 4096;
 
-/// The time that the helper gives the rest of a frame after its first byte.
+/// The time that the helper gives the rest of a frame after its first byte. The router gives the rest of an answer
+/// the same time, and marks the helper lost when no frame comes for this time while a request waits (R-final-HB).
 pub const BODY_TIME: Duration = Duration::from_secs(30);
+
+/// The time between two [`Answer::Progress`] frames while the helper works on a request of a control connection
+/// (ruling R-final-HB).
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 /// A request of the router: the closed list of ruling 38. An unknown op or field, or a wrong type, does not parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +173,9 @@ pub enum Answer {
         /// The code.
         code: Code,
     },
+    /// The helper still works on the request of a control connection (ruling R-final-HB): it sends one every
+    /// [`PROGRESS_EVERY`] until the answer. It is never the answer itself.
+    Progress {},
 }
 
 impl Answer {
@@ -185,6 +193,7 @@ impl Answer {
             Answer::Dropped { .. } => "dropped",
             Answer::Exited { .. } => "exited",
             Answer::Error { .. } => "error",
+            Answer::Progress {} => "progress",
         }
     }
 }

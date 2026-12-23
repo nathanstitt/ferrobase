@@ -35,7 +35,7 @@ use crate::{
     uids::{UidMap, UidRange},
 };
 use checks::{HelperFlags, HostHelperSystem, helper_peer_ok, start_checks};
-use wire::{Answer, MAX_HELPER_FRAME, MAX_ROUTER_FRAME, ReadError, Request};
+use wire::{Answer, MAX_HELPER_FRAME, MAX_ROUTER_FRAME, PROGRESS_EVERY, ReadError, Request};
 
 /// The socket of the helper below the root (ruling 35): no flag names it.
 pub const HELPER_SOCKET: &str = "helper/helper.sock";
@@ -741,6 +741,38 @@ fn admit(helper: &Helper, session: u64, spawn: bool) -> Result<(), Code> {
     Ok(())
 }
 
+/// The work of one request of a control connection of the session `session` (not a `Spawn`, which the caller refuses):
+/// the name for its log line, and its answer.
+async fn serve_request(helper: &Helper, session: u64, request: Request) -> (String, Result<Answer, PrivError>) {
+    match request {
+        Request::Give { target, to } => {
+            give_held(helper).await;
+            let name = target.name().to_string();
+            if give_faulted(helper, &target, to) {
+                (name, Err(PrivError::Code(Code::Io)))
+            } else {
+                (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
+            }
+        }
+        Request::Signal { child, sig } => (child.to_string(), helper.engine.signal(session, child, sig).await.map(|()| Answer::Done {})),
+        Request::MakeBuildDir { n, slot } => {
+            (format!("tmp-{n} slot {slot}"), helper.engine.make_build_dir(n, slot).await.map(|()| Answer::Done {}))
+        }
+        Request::SealBuild { n, max_mb } => (
+            format!("tmp-{n}"),
+            helper.engine.seal_build(n, max_mb).await.map(|sealed| Answer::Sealed {
+                key: sealed.key,
+                build_id: sealed.build_id,
+                inputs: sealed.inputs,
+            }),
+        ),
+        Request::DeleteBuild { name } => (name.dir_name(), helper.engine.delete_build(name).await.map(|()| Answer::Done {})),
+        Request::ListBuilds {} => (String::new(), helper.engine.list_builds().await.map(|names| Answer::Builds { names })),
+        Request::Hello {} => (String::new(), Err(PrivError::Code(Code::Busy))),
+        Request::Spawn { .. } => (String::new(), Err(PrivError::Code(Code::Refused))),
+    }
+}
+
 /// The control connection of the session `session`: one request at a time, until the connection ends or a frame is
 /// refused.
 async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
@@ -754,40 +786,29 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
             }
             continue;
         }
-        let (name, result) = match request {
-            Request::Give { target, to } => {
-                give_held(helper).await;
-                let name = target.name().to_string();
-                if give_faulted(helper, &target, to) {
-                    (name, Err(PrivError::Code(Code::Io)))
-                } else {
-                    (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
+        if matches!(request, Request::Spawn { .. }) {
+            // A spawn goes on a connection of its own: on the control connection it is a protocol error.
+            refused(op, Code::Refused, "");
+            let _ = answer(stream, &Answer::Error { code: Code::Refused }).await;
+            return;
+        }
+        // R-final-HB: while the request runs, a progress frame goes out every `PROGRESS_EVERY`, so the router can tell
+        // a slow request from a lost helper. After a failed write no more frames go out, but the request ends: an op of
+        // the engine is not cut in the middle.
+        let work = serve_request(helper, session, request);
+        tokio::pin!(work);
+        let mut open = true;
+        let (name, result) = loop {
+            tokio::select! {
+                done = &mut work => break done,
+                () = helper.engine.timer.sleep(PROGRESS_EVERY), if open => {
+                    open = answer(stream, &Answer::Progress {}).await;
                 }
             }
-            Request::Signal { child, sig } => {
-                (child.to_string(), helper.engine.signal(session, child, sig).await.map(|()| Answer::Done {}))
-            }
-            Request::MakeBuildDir { n, slot } => {
-                (format!("tmp-{n} slot {slot}"), helper.engine.make_build_dir(n, slot).await.map(|()| Answer::Done {}))
-            }
-            Request::SealBuild { n, max_mb } => (
-                format!("tmp-{n}"),
-                helper.engine.seal_build(n, max_mb).await.map(|sealed| Answer::Sealed {
-                    key: sealed.key,
-                    build_id: sealed.build_id,
-                    inputs: sealed.inputs,
-                }),
-            ),
-            Request::DeleteBuild { name } => (name.dir_name(), helper.engine.delete_build(name).await.map(|()| Answer::Done {})),
-            Request::ListBuilds {} => (String::new(), helper.engine.list_builds().await.map(|names| Answer::Builds { names })),
-            Request::Hello {} => (String::new(), Err(PrivError::Code(Code::Busy))),
-            Request::Spawn { .. } => {
-                // A spawn goes on a connection of its own: on the control connection it is a protocol error.
-                refused(op, Code::Refused, "");
-                let _ = answer(stream, &Answer::Error { code: Code::Refused }).await;
-                return;
-            }
         };
+        if !open {
+            return;
+        }
         let reply = match result {
             Ok(reply) => {
                 tracing::info!(op, name = logged_name(&name), "the helper served a request");

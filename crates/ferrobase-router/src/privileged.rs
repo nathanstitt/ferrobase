@@ -481,8 +481,11 @@ pub struct HelperClient {
     expect: Expect,
     /// The session of the last `Hello` and the mark of the loss; the relay of each child holds them too.
     shared: Arc<Shared>,
-    /// The timer of the bounds of a reconnect ([`HELPER_WAIT`]).
+    /// The timer of the bounds of a reconnect ([`HELPER_WAIT`]) and of the wait for a frame of a request.
     timer: Arc<dyn Timer>,
+    /// The count of the progress frames that the requests got (a test seam of R-final-HB).
+    #[cfg(feature = "test-support")]
+    progress: Arc<tokio::sync::watch::Sender<u64>>,
     /// The gate of the next request (a test seam of I3): the request takes its stream, says so, and waits.
     #[cfg(feature = "test-support")]
     request_gate: std::sync::Mutex<Option<RequestGate>>,
@@ -584,6 +587,8 @@ impl HelperClient {
             shared: Arc::new(Shared { session: std::sync::Mutex::new(session), lost: tokio::sync::watch::channel(false).0 }),
             timer: Arc::new(SystemTimer),
             #[cfg(feature = "test-support")]
+            progress: Arc::new(tokio::sync::watch::channel(0).0),
+            #[cfg(feature = "test-support")]
             request_gate: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             spawn_gate: std::sync::Mutex::new(None),
@@ -610,6 +615,14 @@ impl HelperClient {
     #[cfg(feature = "test-support")]
     pub fn hold_next_request(&self, reached: mpsc::UnboundedSender<()>, gate: Arc<tokio::sync::Semaphore>) {
         *self.request_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached, gate));
+    }
+
+    /// The count of the progress frames that the requests of this client got (a test seam of R-final-HB): a test
+    /// waits for a count before it moves its clock.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn progress_seen(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.progress.subscribe()
     }
 
     /// Waits at the gate of [`HelperClient::hold_next_request`] when a test set one.
@@ -714,13 +727,27 @@ impl HelperClient {
         self.request_in(request, None).await
     }
 
+    /// What a request runs at each progress frame: nothing, apart from the count of a test seam.
+    fn on_progress(&self) -> Box<dyn Fn() + Send + Sync> {
+        #[cfg(feature = "test-support")]
+        {
+            let progress = Arc::clone(&self.progress);
+            Box::new(move || progress.send_modify(|count| *count = count.saturating_add(1)))
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            Box::new(|| {})
+        }
+    }
+
     /// [`HelperClient::request`] on the session of the epoch `only` (when it is set): when the current session has
     /// another epoch, nothing goes out and the answer is `not_owned`. The epoch and the control connection come from
     /// the same session, so a reconnect cannot come between the check and the send (A9).
     ///
-    /// The rest of an answer after its first byte must come in [`wire::BODY_TIME`] on the client's timer, else the
-    /// helper is lost (A9). The wait for the first byte has no bound: a give or a seal of a large tree has no fixed
-    /// time, and a mark of a working helper as lost stops each of its children.
+    /// While the request waits, a frame must come in each [`wire::BODY_TIME`] on the client's timer, else the helper
+    /// is lost (ruling R-final-HB): the helper sends an [`Answer::Progress`] every [`wire::PROGRESS_EVERY`] while it
+    /// works, so a slow give or seal goes on, and each progress frame starts the wait again. The rest of a frame after
+    /// its first byte must also come in [`wire::BODY_TIME`] (A9).
     async fn request_in(&self, request: Request, only: Option<u64>) -> Result<Answer, PrivError> {
         let (control, epoch) = {
             let session = self.shared.current();
@@ -732,10 +759,11 @@ impl HelperClient {
         #[cfg(feature = "test-support")]
         self.wait_request_gate().await;
         let timer = Arc::clone(&self.timer);
+        let on_progress = self.on_progress();
         let exchange = ferrobase_spawn::spawn(async move {
             let mut stream = control.lock().await;
             wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await.map_err(lost)?;
-            read_answer_in(&mut stream, &*timer).await
+            read_answer_in(&mut stream, &*timer, &*on_progress).await
         });
         let answer = exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())));
         if let Err(PrivError::Lost(why)) = &answer {
@@ -843,10 +871,23 @@ async fn read_answer(stream: &mut UnixStream) -> Result<Answer, PrivError> {
     serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
 }
 
-/// [`read_answer`] whose rest after the first byte must come in [`wire::BODY_TIME`] on `timer`.
-async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer) -> Result<Answer, PrivError> {
-    let body = wire::read_frame(stream, MAX_HELPER_FRAME, Some(timer)).await.map_err(|error| PrivError::Lost(error.to_string()))?;
-    serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
+/// The answer of a request of the control connection (ruling R-final-HB): each [`Answer::Progress`] runs `on_progress`
+/// and starts the wait again; a wait of [`wire::BODY_TIME`] on `timer` with no frame, or a frame whose rest does not
+/// come in that time, is `Lost`.
+async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer, on_progress: &(dyn Fn() + Send + Sync)) -> Result<Answer, PrivError> {
+    loop {
+        let body = tokio::select! {
+            biased;
+            body = wire::read_frame(stream, MAX_HELPER_FRAME, Some(timer)) => body.map_err(|error| PrivError::Lost(error.to_string()))?,
+            () = timer.sleep(wire::BODY_TIME) => {
+                return Err(PrivError::Lost(format!("no frame of the root helper came in {} s while a request waited", wire::BODY_TIME.as_secs())));
+            }
+        };
+        match serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))? {
+            Answer::Progress {} => on_progress(),
+            answer => return Ok(answer),
+        }
+    }
 }
 
 /// Opens a connection to `<root>/helper/helper.sock` after the checks of ruling 36: `helper/` is a directory of root
