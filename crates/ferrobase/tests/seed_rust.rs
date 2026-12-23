@@ -263,9 +263,16 @@ fn line_with<'a>(text: &'a str, part: &str) -> Option<(usize, &'a str)> {
 
 /// `seed.limitMs` ends a Rust seed whose blocking work goes on: the run stops that work (each later put fails with
 /// `seed_ended`) and waits for it before it records the run `failed`. No row comes after the stop.
+///
+/// The limit is short, and it is a limit of each seed call. So the JS seeds of the app do nothing: the seed of `demo`
+/// makes a user with a password (a slow hash), which on a loaded machine used all of the limit before the probe ran.
 #[test]
 fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
     let app = app_with(&["fbtest"]);
+    for package in ["demo", "extra"] {
+        let empty = "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n";
+        std::fs::write(app.path().join("packages").join(package).join("seed.ts"), empty).unwrap();
+    }
     let dir = ferrobase_testlog::private_tempdir();
     report_of(&fresh(app.path(), dir.path()));
     install(app.path(), &["fbtest", "fbstopprobe"]);
