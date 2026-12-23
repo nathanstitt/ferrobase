@@ -513,6 +513,9 @@ impl RouterSettings {
         let Some(range) = self.shards.uid_range else {
             return fail("shards.uidRange is not set".to_string());
         };
+        if range > crate::uids::MAX_UID_RANGE {
+            return fail(format!("shards.uidRange {range} is more than {} uids", crate::uids::MAX_UID_RANGE));
+        }
         let least = self.shards.max.saturating_add(self.builds.concurrency);
         if usize::try_from(range).unwrap_or(usize::MAX) < least {
             return fail(format!(

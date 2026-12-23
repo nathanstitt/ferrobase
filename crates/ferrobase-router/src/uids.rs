@@ -318,6 +318,10 @@ pub const RUN_DIR_SLOT_MODE: u32 = 0o2710;
 /// The mode of each other target (ruling 38).
 pub const TARGET_MODE: u32 = 0o700;
 
+/// The most uids of the range (A4), for `shards.uidRange` and the helper's `--uid-range`: each start looks up each uid
+/// of the range, and the helper takes `uidRange + 2` connections, so a larger range would make both large.
+pub const MAX_UID_RANGE: u32 = 65_536;
+
 /// The code of an error of the system on the way to a target: a link, a file that is not a directory or a missing
 /// component is `bad_path`; another error is `io`.
 fn path_error(error: &io::Error) -> PrivError {

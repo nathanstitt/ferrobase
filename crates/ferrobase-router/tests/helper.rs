@@ -24,8 +24,8 @@ use ferrobase_router::{
     helper::{
         self, HelperArgs, HelperConfig,
         checks::{
-            FileFacts, FileKind, HelloFields, HelperFlags, HelperSystem, env_name_ok, grant_ok, hello_mismatch, helper_peer_ok,
-            is_shard_name, is_slug, parse_generation, parse_number, router_peer_ok, set_key_ok, spec_ok, start_checks,
+            FileFacts, FileKind, HelloFields, HelperFlags, HelperSystem, TopDir, env_name_ok, grant_ok, hello_mismatch, helper_peer_ok,
+            is_shard_name, is_slug, parse_generation, parse_number, router_peer_ok, set_key_ok, spec_ok, start_checks, top_dir_ok,
         },
         wire::{MAX_HELPER_FRAME, MAX_ROUTER_FRAME, ReadError, read_frame},
     },
@@ -1677,6 +1677,8 @@ fn h15_the_start_checks_of_the_helper() {
         ("--router-gid is 0", |flags, _| flags.router_gid = 0),
         ("--uid-base is 0", |flags, _| flags.uid_base = 0),
         ("reaches the largest uid", |flags, _| flags.uid_base = u32::MAX - 5),
+        // A4: the range is at most 65536 uids (a walk of the passwd lookups and the connection count stay small).
+        ("more than 65536 uids", |flags, _| flags.uid_range = 65_537),
         ("holds --router-uid", |flags, _| flags.router_uid = 100_005),
         ("holds --router-gid", |flags, _| flags.router_gid = 100_019),
         ("has a passwd entry", |_, system| {
@@ -1714,6 +1716,16 @@ fn h15_the_start_checks_of_the_helper() {
         }),
         ("not an absolute path", |flags, _| flags.ferrobase_bin = PathBuf::from("bin/ferrobase")),
         ("does not hold cpu", |_, system| system.subtree = "memory pids\n".into()),
+        // A5: the cgroup root is of root, and group and others cannot write it (the rule of the root).
+        ("/sys/fs/cgroup/router belongs to the uid 5000", |_, system| {
+            system.files.insert(PathBuf::from("/sys/fs/cgroup/router"), FileFacts { uid: 5000, mode: 0o755, kind: FileKind::Dir });
+        }),
+        ("/sys/fs/cgroup/router has the mode 0775", |_, system| {
+            system.files.insert(PathBuf::from("/sys/fs/cgroup/router"), FileFacts { uid: 0, mode: 0o775, kind: FileKind::Dir });
+        }),
+        ("/sys/fs/cgroup/router has the mode 0757", |_, system| {
+            system.files.insert(PathBuf::from("/sys/fs/cgroup/router"), FileFacts { uid: 0, mode: 0o757, kind: FileKind::Dir });
+        }),
         ("--cgroup-root is required", |flags, _| flags.cgroup_root = None),
         ("lists members", |_, system| system.members = vec!["eve".into()]),
     ];
@@ -1723,10 +1735,28 @@ fn h15_the_start_checks_of_the_helper() {
         let error = start_checks(&flags, &system).expect_err(want).to_string();
         assert!(error.contains(want), "{want}: {error}");
     }
+    // A4, the twin: a range of exactly 65536 uids passes.
+    let mut flags = good_flags();
+    flags.uid_range = 65_536;
+    assert_eq!(start_checks(&flags, &FakeSystem::good()), Ok(()), "65536 uids pass");
     // An absent root whose parent is of root and not writable by others passes (the helper makes it).
     let mut system = FakeSystem::good();
     system.files.remove(Path::new("/srv/router"));
     assert_eq!(start_checks(&good_flags(), &system), Ok(()));
+}
+
+/// A6: an existing directory of the top of the root whose mode gives its group an access (0711) must have the group of
+/// ruling 3; with a mode that gives the group nothing (0700) another group passes. The twins: the right group passes,
+/// and another owner or mode is refused as before.
+#[test]
+fn h15_an_existing_top_directory_has_its_group_when_the_group_has_access() {
+    let want = TopDir { uid: 5000, gid: 5001, mode: 0o711 };
+    assert!(top_dir_ok(want, want), "the twin: the right owner, group and mode");
+    assert!(!top_dir_ok(TopDir { gid: 6000, ..want }, want), "another group of a 0711 directory");
+    assert!(!top_dir_ok(TopDir { uid: 6000, ..want }, want), "another owner");
+    assert!(!top_dir_ok(TopDir { mode: 0o755, ..want }, want), "another mode");
+    let private = TopDir { uid: 5000, gid: 5001, mode: 0o700 };
+    assert!(top_dir_ok(TopDir { gid: 6000, ..private }, private), "the group of a 0700 directory has no access");
 }
 
 /// The six `Hello` fields of a helper of a test with the binary `bin`.

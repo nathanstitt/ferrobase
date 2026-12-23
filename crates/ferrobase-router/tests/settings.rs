@@ -203,6 +203,10 @@ fn the_uid_settings_fail_closed() {
     assert!(uid_error(&with_shards("uidRange = 18"), &FakeSystem::default()).contains("no shards.uidBase"));
     let small = uid_error(&with_shards("uidBase = 100000\nuidRange = 17"), &FakeSystem::default());
     assert!(small.contains("17") && small.contains("18"), "{small}");
+    // A4: at most 65536 uids; the twin, 65536, passes.
+    let large = uid_error(&with_shards("uidBase = 100000\nuidRange = 65537"), &FakeSystem::default());
+    assert!(large.contains("65536"), "{large}");
+    assert_eq!(with_shards("uidBase = 100000\nuidRange = 65536").check_uids(&FakeSystem::default()).unwrap(), PrivMode::Helper);
     // The range stops below 4294967295 (-1 for `chown`) and does not pass the largest uid.
     for base in [u32::MAX - 16, u32::MAX - 17] {
         let largest = uid_error(&with_shards(&format!("uidBase = {base}\nuidRange = 18")), &FakeSystem::default());
@@ -254,6 +258,24 @@ fn own_uid() -> u32 {
 
 fn entry_path(root: &Path, path: &str) -> PathBuf {
     if path.is_empty() { root.to_path_buf() } else { root.join(path) }
+}
+
+/// B8: `<root>/operator.env` of mode 0400 passes the check of the root, as the rule of an env source accepts it (0400
+/// is stricter than 0600). The twins: 0440 is refused, and `router.toml` of 0400 is refused (its rule is 0600 only).
+#[test]
+fn z4_operator_env_of_mode_0400_passes_the_root_check() {
+    let parent = private_dir();
+    let root = new_root(&parent);
+    let env = root.join("operator.env");
+    std::fs::write(&env, "A=1\n").unwrap();
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let checked = Root::check(&root, PrivMode::Direct);
+    assert!(checked.is_ok(), "{checked:?}");
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o440)).unwrap();
+    assert!(matches!(Root::check(&root, PrivMode::Direct), Err(RootError::Mode { found: 0o440, .. })));
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(root.join("router.toml"), std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(matches!(Root::check(&root, PrivMode::Direct), Err(RootError::Mode { found: 0o400, .. })));
 }
 
 #[test]

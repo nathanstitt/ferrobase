@@ -76,21 +76,28 @@ pub struct Entry {
     pub mode: u32,
     /// True when [`Root::check`] makes the directory when it is absent.
     pub make: bool,
+    /// True when the mode 0400 also passes (B8: an env source, whose core rule takes 0600 or 0400).
+    pub read_only_ok: bool,
 }
 
 /// A directory of the router's uid that the router makes.
 const fn router_dir(path: &'static str, mode: u32, make: bool) -> Entry {
-    Entry { path, kind: EntryKind::Dir, holder: Holder::Router, mode, make }
+    Entry { path, kind: EntryKind::Dir, holder: Holder::Router, mode, make, read_only_ok: false }
 }
 
 /// A file of the router's uid, mode 0600.
 const fn router_file(path: &'static str, required: bool) -> Entry {
-    Entry { path, kind: EntryKind::File { required }, holder: Holder::Router, mode: 0o600, make: false }
+    Entry { path, kind: EntryKind::File { required }, holder: Holder::Router, mode: 0o600, make: false, read_only_ok: false }
+}
+
+/// An env source of the router's uid, mode 0600 or 0400 (the rule of the core's env file).
+const fn env_file(path: &'static str) -> Entry {
+    Entry { read_only_ok: true, ..router_file(path, false) }
 }
 
 /// A directory of root that the helper makes, mode 0711.
 const fn root_dir(path: &'static str) -> Entry {
-    Entry { path, kind: EntryKind::Dir, holder: Holder::Root, mode: 0o711, make: false }
+    Entry { path, kind: EntryKind::Dir, holder: Holder::Root, mode: 0o711, make: false, read_only_ok: false }
 }
 
 /// The layout of the root in `Direct` mode: each directory 0700 and each file 0600 of the router's uid.
@@ -105,7 +112,7 @@ const DIRECT: &[Entry] = &[
     router_dir("run", 0o700, true),
     router_dir("shards", 0o700, true),
     router_file("router.toml", true),
-    router_file("operator.env", false),
+    env_file("operator.env"),
 ];
 
 /// The layout of the root in `Helper` mode (rulings 3 and 35): the helper makes each entry of the top as root.
@@ -120,7 +127,7 @@ const HELPER: &[Entry] = &[
     router_dir("run", 0o711, false),
     router_dir("shards", 0o711, false),
     router_file("router.toml", true),
-    router_file("operator.env", false),
+    env_file("operator.env"),
 ];
 
 /// The layout of the root for the mode `mode`, the root first and each directory before its entries.
@@ -296,7 +303,7 @@ fn check_entry(path: &Path, entry: &Entry, uids: Uids) -> Result<(), RootError> 
         return Err(RootError::Owner { path: path.to_path_buf(), found: meta.uid(), want });
     }
     let found = meta.mode() & 0o7777;
-    if found != entry.mode {
+    if found != entry.mode && !(entry.read_only_ok && found == 0o400) {
         return Err(RootError::Mode { path: path.to_path_buf(), found, want: entry.mode });
     }
     Ok(())

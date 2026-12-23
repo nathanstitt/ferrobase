@@ -492,12 +492,18 @@ fn prepare_root(root: &Path, ids: &UidMap) -> Result<OwnedFd, HelperError> {
                 fsat::chown_fd(&dir, uid, gid).map_err(made(name))?;
                 fsat::chmod_fd(&dir, mode).map_err(made(name))?;
             }
-            Some(found) if found.kind == Kind::Dir && found.uid == uid && found.mode == mode => {}
+            Some(found)
+                if found.kind == Kind::Dir
+                    && checks::top_dir_ok(
+                        checks::TopDir { uid: found.uid, gid: found.gid, mode: found.mode },
+                        checks::TopDir { uid, gid, mode },
+                    ) => {}
             Some(found) => {
                 return Err(checks::StartError(format!(
-                    "{}/{name} is not a directory of the uid {uid} with the mode {mode:04o} (found the uid {} and the mode {:04o})",
+                    "{}/{name} is not a directory of the uid {uid} and the group {gid} with the mode {mode:04o} (found the uid {}, the group {} and the mode {:04o})",
                     root.display(),
                     found.uid,
+                    found.gid,
                     found.mode
                 ))
                 .into());

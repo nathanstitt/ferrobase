@@ -323,6 +323,10 @@ pub fn start_checks(flags: &HelperFlags, system: &dyn HelperSystem) -> Result<()
     if flags.uid_base == 0 {
         return fail("--uid-base is 0: the range must not hold uid 0".to_string());
     }
+    if flags.uid_range > crate::uids::MAX_UID_RANGE {
+        use crate::uids::MAX_UID_RANGE;
+        return fail(format!("--uid-range {} is more than {MAX_UID_RANGE} uids", flags.uid_range));
+    }
     let Some(last) = range_last(flags.uid_base, flags.uid_range) else {
         return fail(format!("the range of {} uids from {} is empty or reaches the largest uid", flags.uid_range, flags.uid_base));
     };
@@ -419,13 +423,33 @@ fn check_binary(binary: &Path, system: &dyn HelperSystem) -> Result<(), StartErr
     Ok(())
 }
 
+/// The facts of an existing directory of the top of the root that the start compares (A6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopDir {
+    /// The owner.
+    pub uid: u32,
+    /// The group.
+    pub gid: u32,
+    /// The mode bits (`0o7777`).
+    pub mode: u32,
+}
+
+/// A6: true when the existing directory `found` has the owner and the mode of `want`, and also its group when the mode
+/// gives the group an access (else the members of another group could pass it).
+#[must_use]
+pub fn top_dir_ok(found: TopDir, want: TopDir) -> bool {
+    found.uid == want.uid && found.mode == want.mode && (want.mode & 0o070 == 0 || found.gid == want.gid)
+}
+
 /// The cgroup root: an absolute directory whose `cgroup.subtree_control` holds `memory pids cpu`.
 fn check_cgroup(cgroup: &Path, system: &dyn HelperSystem) -> Result<(), StartError> {
     if !cgroup.is_absolute() {
         return Err(StartError(format!("--cgroup-root {} is not absolute", cgroup.display())));
     }
     match facts_of(cgroup, system)? {
-        Some(facts) if facts.kind == FileKind::Dir => {}
+        // A5: the rule of the root: a directory of root that group and others cannot write, so that no other user can
+        // put a child cgroup with other limits in place of one of the helper's.
+        Some(facts) if facts.kind == FileKind::Dir => of_root(cgroup, Some(facts), FileKind::Dir)?,
         _ => return Err(StartError(format!("--cgroup-root {} is not a directory", cgroup.display()))),
     }
     let control = cgroup.join("cgroup.subtree_control");
