@@ -23,7 +23,7 @@ use crate::{
     http::address::limit_key,
     manage::Refusal,
     names,
-    ops::{map_guard, no_check, seat_cause, users},
+    ops::{map_guard, seat_cause, users},
     password::UserNames,
     random,
     service::{Actor, Auth, Request, SignedIn},
@@ -191,15 +191,16 @@ impl Auth {
             let now = auth.timer.now_ms();
             let refusal = Refusal::default();
             let kept = refusal.clone();
+            // Inside the transaction and before the op: a second request that passed the checks above finds the first
+            // superuser and gets `not_found`, before the app's seat check of the op can refuse it.
+            let first = move |tx: &Transaction<'_>| {
+                let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |r| r.get(0))?;
+                if exists { Err(kept.refuse(not_found())) } else { Ok(()) }
+            };
             // No user exists yet: the system is the actor.
             let (cause, ops) = (seat_cause(&Actor::System, SeatKind::Setup), vec![Op::Insert { collection: users()?, row }]);
             auth.db
-                .system_write_seated(cause, no_check, ops, move |tx| {
-                    // Inside the transaction: a second request that passed the checks above finds the first superuser.
-                    let others: i64 = tx.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND id <> ?1", [&id], |r| r.get(0))?;
-                    if others > 0 {
-                        return Err(kept.refuse(not_found()));
-                    }
+                .system_write_seated(cause, first, ops, move |tx| {
                     insert_credentials(tx, &id, &email, username.as_deref(), &phc, now)?;
                     let fields = EventFields {
                         at: now,

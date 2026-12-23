@@ -184,8 +184,14 @@ pub(crate) fn storage_or_seat(error: WriteError) -> AuthError {
     seat_error(&error).unwrap_or_else(|| storage(error))
 }
 
-/// The cause of the seat check of a system write of `users` by `actor`: `kind` is the kind of an insert. An update gets
-/// its kind from the change in the data layer, so an update passes [`SeatKind::Create`] there.
+/// The cause of the seat check of an update of `users` by `actor`. The data layer gives an update its kind from the
+/// change (`enable`, `role`, `superuser`) and ignores the kind of the cause, so the kind here is only a placeholder.
+fn update_cause(actor: &Actor) -> SeatCause {
+    seat_cause(actor, SeatKind::Create)
+}
+
+/// The cause of the seat check of a system write of `users` by `actor`: `kind` is the kind of an insert. An update
+/// uses [`update_cause`].
 pub(crate) fn seat_cause(actor: &Actor, kind: SeatKind) -> SeatCause {
     let actor = match actor {
         Actor::User { id, .. } => SeatActor::User(id.clone()),
@@ -555,8 +561,7 @@ impl Auth {
                 Ok(())
             }
         };
-        // An update: the data layer gives the kind from the change; the actor is the caller's.
-        let cause = seat_cause(&actor, SeatKind::Create);
+        let cause = update_cause(&actor);
         let ended = self
             .db
             .system_write_seated(cause, first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
@@ -886,8 +891,7 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
     let ended = auth
         .blocking(move |auth| {
             auth.admin_write_step();
-            // An update: the data layer gives the kind from the change.
-            let cause = seat_cause(&Actor::System, SeatKind::Create);
+            let cause = update_cause(&Actor::System);
             let (_, ended) = auth
                 .db
                 .system_write_seated(cause, no_check, ops, move |tx| {

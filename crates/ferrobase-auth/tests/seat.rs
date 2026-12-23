@@ -204,8 +204,10 @@ async fn the_control_ops_are_checked_with_the_cli_actor() {
     assert_eq!(kinds, [once, once].concat());
 
     auth.database().attach_seat_code(thrower().source());
+    let before = snapshot(&auth);
     let answer = auth.control(&create("thrown", password)).await;
     assert_eq!(control_error(&answer).0, "seat_check_failed");
+    assert_eq!(snapshot(&auth), before, "a failed check writes nothing");
 }
 
 /// R21: the first-run setup runs the check with the kind `setup` and the actor `system`. A refusal is `seat_refused`,
@@ -229,11 +231,43 @@ async fn the_setup_is_checked_with_the_kind_setup() {
     assert_eq!(snapshot(&auth), before, "a refused setup writes nothing");
     assert_eq!(kinds_and_actors(&script), vec![(SeatKind::Setup, SeatActor::System)]);
 
+    auth.database().attach_seat_code(thrower().source());
+    let thrown = auth.http().post("/api/auth/setup", &body).await;
+    assert_eq!((thrown.status, code(&thrown).1), (503, "seat_check_failed".to_string()), "{thrown:?}");
+    assert_eq!(snapshot(&auth), before, "a failed check writes nothing");
+
     let open = SeatScript::cap(1);
     auth.database().attach_seat_code(open.source());
     let done = auth.http().post("/api/auth/setup", &body).await;
     assert_eq!(done.status, 200, "{done:?}");
     assert_eq!(kinds_and_actors(&open), vec![(SeatKind::Setup, SeatActor::System)]);
+}
+
+/// R21 whose first check passed while a superuser is made before its write: the write answers `not_found` as before,
+/// because its check "no superuser exists" runs before the op and its seat check. The hook is never called.
+#[tokio::test]
+async fn a_late_setup_is_not_found_before_the_seat_check() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = auth.setup_token().expect("a setup token");
+    let body = json!({
+        "token": token,
+        "id": test_id("late"),
+        "email": "late@example.test",
+        "name": "Late",
+        "password": "a long password of the late owner",
+    });
+    let mut hold = auth.hold_hashes();
+    let client = auth.http();
+    let pending = ferrobase_spawn::spawn(async move { client.post("/api/auth/setup", &body).await });
+    hold.reached().await;
+    // No password: the hash gate holds no write of this user.
+    auth.make_user_with(NewTestUser { role: "owner".to_string(), superuser: true, password: None, ..NewTestUser::default() }).await;
+    let (script, _refuse) = switch();
+    auth.database().attach_seat_code(script.source());
+    hold.open();
+    let late = pending.await.expect("the request ends");
+    assert_eq!((late.status, code(&late).1), (404, "not_found".to_string()), "{late:?}");
+    assert_eq!(script.calls(), 0, "{:?}", script.inputs());
 }
 
 /// A seed create gives the kind `seed` (not `create`), and a seed reset that enables a user gives `enable`; both with
@@ -277,6 +311,14 @@ async fn a_seed_create_and_a_seed_reset_are_checked() {
     assert_eq!((error.code, error.status), ("seat_refused", 402));
     assert_eq!(snapshot(&auth), before, "a refused seed writes nothing");
 
+    auth.database().attach_seat_code(thrower().source());
+    let error = user_create_as(auth.auth(), &Actor::System, create(), SeatKind::Seed).await.expect_err("a failed check");
+    assert_eq!((error.code, error.status), ("seat_check_failed", 503));
+    let error = seed_user_reset(auth.auth(), &seeded.id, values()).await.expect_err("a failed check");
+    assert_eq!((error.code, error.status), ("seat_check_failed", 503));
+    assert_eq!(snapshot(&auth), before, "a failed check writes nothing");
+
+    auth.database().attach_seat_code(script.source());
     refuse.store(false, Ordering::SeqCst);
     user_create_as(auth.auth(), &Actor::System, create(), SeatKind::Seed).await.expect("a free seat");
     seed_user_reset(auth.auth(), &seeded.id, values()).await.expect("a free seat");
