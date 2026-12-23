@@ -1195,12 +1195,12 @@ mod tests {
         use ferrobase_tls::listener::bind_std;
         use nix::errno::Errno;
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use nix::sys::socket::{getsockopt, sockopt::Ipv6V6Only};
         let any: SocketAddr = "[::]:0".parse().unwrap();
         match bind_std(any) {
             Ok(six) => {
-                let port = six.local_addr().unwrap().port();
-                let four = bind_std(SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port)).expect("V6ONLY leaves the port free for IPv4");
-                assert_eq!(four.local_addr().unwrap().port(), port);
+                // The option itself, not a second bind of the port for IPv4: another test can take that port first.
+                assert!(getsockopt(&six, Ipv6V6Only).unwrap(), "bind_std sets IPV6_V6ONLY");
                 let status = OFlag::from_bits_truncate(fcntl(&six, FcntlArg::F_GETFL).unwrap());
                 assert!(status.contains(OFlag::O_NONBLOCK), "bind_std gives a non-blocking socket: {status:?}");
             }

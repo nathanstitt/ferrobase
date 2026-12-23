@@ -775,6 +775,8 @@ impl Instance {
         if let Some(operations) = &operations {
             operations.stop().await;
         }
+        // No generation changes from here: the mark of its seat rule is final for the direct CLI.
+        crate::seat_code::mark_live(&database, &live).await;
         if let Some(backup) = backup {
             backup.end().await;
         }

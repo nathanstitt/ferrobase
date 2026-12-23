@@ -71,6 +71,7 @@ pub mod rust_packages;
 pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
+mod seat_code;
 pub mod seed_command;
 pub mod seed_run;
 pub mod seed_settings;
@@ -1804,6 +1805,9 @@ async fn start(
     };
     ferrobase_js::audit::follow(live_pool, live.replaced(), Arc::downgrade(&database))
         .map_err(|error| anyhow::anyhow!("the follower of the audit entries did not start: {}", error.message))?;
+    // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
+    // `finish_backend`.
+    seat_code::attach_live(&database, server_code.clone(), &live);
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);

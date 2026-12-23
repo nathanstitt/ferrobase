@@ -49,6 +49,9 @@ pub enum RegistrationKind {
     Before,
     /// `hooks.beforeCommit`.
     BeforeCommit,
+    /// `hooks.beforeSeat`: a seat rule of the app. The data layer calls it before a write of `users` that gives a row a
+    /// seat. It has no collection and no operation.
+    Seat,
     /// `hooks.after`.
     After,
     /// `jobs.define`.
@@ -91,6 +94,7 @@ impl RegistrationKind {
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
+            "seat" => Some(RegistrationKind::Seat),
             "after" => Some(RegistrationKind::After),
             "job" => Some(RegistrationKind::Job),
             "cron" => Some(RegistrationKind::Cron),
@@ -110,6 +114,7 @@ impl RegistrationKind {
             RegistrationKind::Guard => "hooks.guard",
             RegistrationKind::Before => "hooks.before",
             RegistrationKind::BeforeCommit => "hooks.beforeCommit",
+            RegistrationKind::Seat => "hooks.beforeSeat",
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
             RegistrationKind::Cron => "cron.schedule",
@@ -485,6 +490,8 @@ impl Registrations {
                 self.hooks.after.entry((collection.clone(), operation)).or_default().push(index);
             }
             (RegistrationKind::BeforeCommit, Some(collection), _, _) => self.hooks.before_commit.push((index, collection.clone())),
+            // The seat rules run in the order of their registrations, and the first refusal wins.
+            (RegistrationKind::Seat, _, _, _) => self.hooks.seat.push(index),
             (RegistrationKind::Job, _, _, Some(job)) => {
                 if self.jobs.insert((registration.package.clone(), job.clone()), index).is_some() {
                     return Err(refuse(
@@ -793,6 +800,12 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
     if raw.kind == RegistrationKind::Seed {
         if !raw.function {
             return Err(refuse(format!("{function}: the seed is not a function"), &checked.position));
+        }
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Seat {
+        if !raw.function {
+            return Err(refuse(format!("{function}: the seat rule is not a function"), &checked.position));
         }
         return Ok(checked);
     }

@@ -106,6 +106,7 @@ mod search_raw_sql;
 mod search_rules;
 mod search_text;
 mod search_write;
+mod seat;
 mod seed_source;
 mod seeded;
 mod seq;
