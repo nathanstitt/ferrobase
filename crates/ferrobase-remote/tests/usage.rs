@@ -173,6 +173,21 @@ async fn output_to_stdout_with_json_is_usage() {
     assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_signed_in");
 }
 
+/// `file download --force` with no `--output` is a usage error: the name that the server gives (chosen by the user who
+/// uploaded the file) never replaces a local file. Twin: `--force` with `--output` passes the parse and needs a
+/// context.
+#[tokio::test]
+async fn download_force_needs_output() {
+    let ran = run(&["file", "download", "abc", "--force", "--json"]).await;
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "usage", "{doc}");
+    assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("--output")), "{doc}");
+    let ran = run(&["file", "download", "abc", "--force", "--output", "file.bin", "--json"]).await;
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_signed_in");
+}
+
 /// U4.
 #[tokio::test]
 async fn help_is_text() {

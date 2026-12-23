@@ -1227,7 +1227,7 @@ ferrobase remote file download 01JF8Z1Q0Q4W7N2C1H9K3B6D5F --output cover.png
 | `call <package>.<name> [--data <d>]` | Calls a function of server code |
 | `route <METHOD> <path>` | Sends a request to a route of a package: `--body <b>`, `--content-type <t>`, `--output <file>` or `--output -`, `--force` |
 | `file upload <path> [--name <n>]` | Uploads a file |
-| `file download <id>` | Downloads a file: `--output <file>` or `--output -`, `--force` |
+| `file download <id>` | Downloads a file: `--output <file>` or `--output -`, `--force` (only with `--output`) |
 
 Each command takes `--context <name>`, `--json` and `--verbose`. `--ndjson` is for `record list --all` only. `--token-store file|keychain` sets the store of the credential at `login`; the other commands use the store that the context names.
 
@@ -1241,7 +1241,7 @@ Each command takes `--context <name>`, `--json` and `--verbose`. `--ndjson` is f
 - **Decisions.** The client never asks a question. `record delete` without `--yes` stops with exit 3 (`decision_needed`) and sends nothing.
 - **Calls.** The client never sends a call again. A failed call has the error form with no `seq`. A function that writes and then throws can have committed its writes, so read the data again before you call it again.
 - **Routes.** The path must be below `/api/<package>/`, and not below `/api/ferrobase/`. The client sends a `GET` or `HEAD` again after a network error, and never another method. The scope rule of package routes applies (see "The scopes of an API token").
-- **Output files.** `route --output <file>` and `file download --output <file>` refuse a file that exists (`file_exists`, exit 1); `--force` replaces it. `file download` with no `--output` writes to the current directory with the name that the server gives, with each path part removed. The bytes go to a temp file (mode 0600) beside the target, which is renamed at the end and removed after an error. `--output -` writes the bytes to stdout; it cannot be used with `--json`.
+- **Output files.** `route --output <file>` and `file download --output <file>` refuse a file that exists (`file_exists`, exit 1); `--force` replaces it. `file download` with no `--output` writes to the current directory with the name that the server gives. The user who uploaded the file chose that name, so the client removes each path part, puts a `_` before a name that starts with `.` (`.bashrc` gives `_.bashrc`), and never replaces a file that exists: `--force` with no `--output` is a usage error (exit 2). The bytes go to a temp file (mode 0600) beside the target, which is renamed at the end and removed after an error. `--output -` writes the bytes to stdout; it cannot be used with `--json`.
 
 ### Contexts and the order of choice
 

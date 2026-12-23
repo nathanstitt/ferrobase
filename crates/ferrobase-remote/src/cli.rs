@@ -277,14 +277,14 @@ pub enum FileCommand {
         name: Option<String>,
     },
     /// Download a file. With no --output, the file goes to the current directory with the name that the server gives,
-    /// with each path part removed.
+    /// with each path part removed and a `_` before a name that starts with `.`; a file that exists is never replaced.
     Download {
         /// The id of the file.
         id: String,
         /// The target file, or `-` for stdout (not with --json).
         #[arg(long)]
         output: Option<String>,
-        /// Replace the target file when it exists.
+        /// Replace the file of --output when it exists (only with --output).
         #[arg(long)]
         force: bool,
     },

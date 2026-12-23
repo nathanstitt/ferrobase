@@ -2,7 +2,8 @@
 //! temp files"): a temp file beside the target, made new with mode 0600 and no link followed, linked (or, with
 //! `--force`, renamed) to the target at the end, and removed on each failure. A target that exists is replaced only with
 //! `--force` (`file_exists`, exit 1).
-//! A name that the server gives is only a default: each path part of it is removed.
+//! A name that the server gives is only a default: each path part of it is removed, a name that starts with `.` gets a
+//! `_` before it, and `--force` cannot be given without `--output` (a usage error).
 
 use std::{
     fs::{File, OpenOptions},
@@ -40,8 +41,8 @@ pub fn check_free(target: &Path, force: bool) -> Result<(), RemoteError> {
 
 /// The name of a local file for the name that the server gives (`served`), with each path part removed: the last part
 /// after a `/` or a `\`, with each control character and each `:` (a Windows drive or stream) as `_`. A name that is
-/// then not exactly one normal path part (empty, `.`, `..`) gives `fallback`. A Windows device name (`CON`, `NUL.txt`)
-/// gets a `_` before it.
+/// then not exactly one normal path part (empty, `.`, `..`) gives `fallback`. A name that starts with `.` (`.bashrc`) and
+/// a Windows device name (`CON`, `NUL.txt`) get a `_` before them.
 #[must_use]
 pub fn local_name(served: &str, fallback: &str) -> String {
     let last = served.rsplit(['/', '\\']).next().unwrap_or("");
@@ -52,7 +53,9 @@ pub fn local_name(served: &str, fallback: &str) -> String {
     if !one_part {
         return fallback.to_owned();
     }
-    if is_device_name(cleaned) { format!("_{cleaned}") } else { cleaned.to_owned() }
+    // The served name is chosen by the user who uploaded the file: a dot name (`.bashrc`) would make or replace a
+    // config file of the shell or a tool.
+    if cleaned.starts_with('.') || is_device_name(cleaned) { format!("_{cleaned}") } else { cleaned.to_owned() }
 }
 
 /// Whether `name` is a device name of Windows, with or without an extension (`CON`, `nul.txt`, `COM1.tar.gz`).
@@ -252,6 +255,14 @@ mod tests {
             ("nul.txt", "_nul.txt"),
             ("Com1.tar.gz", "_Com1.tar.gz"),
             ("console.txt", "console.txt"),
+            (".bashrc", "_.bashrc"),
+            ("../.profile", "_.profile"),
+            ("a\\.envrc", "_.envrc"),
+            (" .gitconfig", "_.gitconfig"),
+            ("\n.npmrc", "_.npmrc"),
+            ("...", "_..."),
+            (".", "id1"),
+            ("a.b", "a.b"),
         ];
         for (served, local) in cases {
             assert_eq!(local_name(served, "id1"), local, "{served:?}");

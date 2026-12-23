@@ -32,7 +32,8 @@ impl UsageFailure {
 /// # Errors
 ///
 /// A [`UsageFailure`] for a usage error, for `--all` with `--json`, for `--json` with `--ndjson`, for `--ndjson` with
-/// a command other than `record list --all`, for `--output -` with `--json`, and for `--help` and `--version`.
+/// a command other than `record list --all`, for `--output -` with `--json`, for `file download --force` with no
+/// `--output`, and for `--help` and `--version`.
 pub fn parse(args: &[OsString]) -> Result<RemoteCli, UsageFailure> {
     let json = asks_for_json(args);
     let all = std::iter::once(OsString::from("ferrobase remote")).chain(args.iter().cloned());
@@ -52,7 +53,8 @@ fn asks_for_json(args: &[OsString]) -> bool {
 }
 
 /// The refusal of the stream options: `--all` gives a stream, so it needs `--ndjson`, not `--json`; `--json` and
-/// `--ndjson` are not given together; `--ndjson` is only for `record list --all`.
+/// `--ndjson` are not given together; `--ndjson` is only for `record list --all`. Also the refusal of `file download
+/// --force` with no `--output`.
 fn stream_refusal(cli: &RemoteCli) -> Option<&'static str> {
     let all = matches!(&cli.command, RemoteCommand::Record { command: RecordCommand::List(list) } if list.all);
     if cli.global.json && cli.global.ndjson {
@@ -66,6 +68,11 @@ fn stream_refusal(cli: &RemoteCli) -> Option<&'static str> {
     }
     if cli.global.json && to_stdout(&cli.command) {
         return Some("--output - writes the body on stdout, so --json cannot give a document: give a file to --output");
+    }
+    if matches!(&cli.command, RemoteCommand::File { command: FileCommand::Download { output: None, force: true, .. } }) {
+        // With no --output the name comes from the server (the user who uploaded the file chose it), so only a path
+        // that the caller names can be replaced.
+        return Some("--force replaces only the file of --output: give --output");
     }
     None
 }

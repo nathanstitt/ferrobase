@@ -107,10 +107,35 @@ fn a_served_name_loses_its_path_parts() {
     assert_eq!(std::fs::read(cwd.join("x")).unwrap(), b"local change", "the first file is unchanged");
     assert_eq!(files_below(tree.path()), BTreeSet::from([PathBuf::from("a/b/x")]), "no temp file is left");
 
-    let forced = run(app.remote(home.path(), &["file", "download", &id, "--force", "--json"]).current_dir(&cwd));
+    let refused = run(app.remote(home.path(), &["file", "download", &id, "--force", "--json"]).current_dir(&cwd));
+    assert_eq!((refused.status.code(), document(&refused)["error"]["code"].as_str()), (Some(2), Some("usage")), "--force needs --output");
+    assert_eq!(std::fs::read(cwd.join("x")).unwrap(), b"local change", "a refused --force changes nothing");
+
+    let forced = run(app.remote(home.path(), &["file", "download", &id, "--output", "x", "--force", "--json"]).current_dir(&cwd));
     assert_eq!(forced.status.code(), Some(0), "--force: {}", String::from_utf8_lossy(&forced.stderr));
-    assert_eq!(std::fs::read(cwd.join("x")).unwrap(), b"server bytes", "--force replaces the file");
+    assert_eq!(std::fs::read(cwd.join("x")).unwrap(), b"server bytes", "--force replaces the file of --output");
     assert_eq!(files_below(tree.path()), BTreeSet::from([PathBuf::from("a/b/x")]));
+}
+
+/// I1 of the final review: a served name that starts with `.` (another user chose it) downloads to `_.bashrc`, so no
+/// config file of the shell is made; a `.bashrc` that exists is unchanged.
+#[test]
+fn a_served_dot_name_gets_a_prefix() {
+    let app = RemoteApp::start();
+    let home = signed_in_home(&app, "ann", &[]);
+    let source = home.path().join("source.txt");
+    std::fs::write(&source, b"server bytes").unwrap();
+    let upload = run(&mut app.remote(home.path(), &["file", "upload", source.to_str().unwrap(), "--name", ".bashrc", "--json"]));
+    let id = uploaded_id(&upload);
+
+    let tree = ferrobase_testlog::private_tempdir();
+    std::fs::write(tree.path().join(".bashrc"), b"my shell").unwrap();
+    let download = run(app.remote(home.path(), &["file", "download", &id, "--json"]).current_dir(tree.path()));
+    assert_eq!(download.status.code(), Some(0), "download: {}", String::from_utf8_lossy(&download.stderr));
+    assert_eq!(document(&download)["path"], "_.bashrc", "{}", document(&download));
+    assert_eq!(files_below(tree.path()), BTreeSet::from([PathBuf::from(".bashrc"), PathBuf::from("_.bashrc")]));
+    assert_eq!(std::fs::read(tree.path().join(".bashrc")).unwrap(), b"my shell", "the dot file is unchanged");
+    assert_eq!(std::fs::read(tree.path().join("_.bashrc")).unwrap(), b"server bytes");
 }
 
 /// The status and the error code (when the body is JSON) of a `GET` of `path` with the bearer `token`.
