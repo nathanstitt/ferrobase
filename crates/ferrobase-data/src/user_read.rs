@@ -32,24 +32,28 @@
 //! [`prepare_read`] prepares the statement under the read layer of the authorizer chain, the progress handler and the
 //! limits of `read_limits`. The read layer is an allow-list: `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment
 //! of the statement holds (in `main`) or of the table-valued `json_each` and `json_tree`, a `READ` with no column of a
-//! name that is not a table or view of the schema (below), and a `FUNCTION` on [`ALLOWED_SQL_FUNCTIONS`].
+//! name that is not a table or view of the schema and does not start with `sqlite_` (below), and a `FUNCTION` on
+//! [`ALLOWED_SQL_FUNCTIONS`]. The read layer refuses every other action: a write (`forbidden_sql` with reason
+//! `read_only`), each `PRAGMA` (also a read of a column of `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema
+//! change, the statements of a transaction and a savepoint, and each other function. After the prepare the statement
+//! must be read-only (`sqlite3_stmt_readonly`) and the text exactly one statement; `VACUUM` is refused by its keyword
+//! (SQLite asks the authorizer nothing about it). A write is refused three times: by the write pass of the scan, by the
+//! read layer and by the read-only check. The layers of the connection (the guard of the auth tables) also judge each
+//! action.
 //!
 //! A `READ` with no column. For a FROM item whose columns are not used (`SELECT count(*) FROM c`), SQLite asks for a
 //! `READ` of the item's name with the column `""` and no database (`main` when the name has it). A CTE, an unqualified
 //! table and an unqualified eponymous virtual table (`dbstat`, a `pragma_` table) all give that same callback, so the
-//! layer cannot tell them apart. The layer allows it when the name is not a table or view of `main` or `temp`; a table
-//! or view of the schema still needs a fragment of the statement. The scan is the guard of the rest: its names
-//! (`table_names`, read on the read's connection before the layer is on) hold the tables and views and every virtual
-//! table module of `PRAGMA module_list` but `json_each` and `json_tree`, and it refuses each name that starts with
-//! `pragma_`, so no word, quoted name or whole string of the text can name `dbstat`, a `pragma_` table, an fts or an
-//! rtree table. That is safe: a name that reaches the layer this way is a CTE of the statement (its rows come from the
-//! statement, so from fragments) or `json_each` or `json_tree` over a bound value. A `READ` of a column of a virtual
-//! table, or of a table that no fragment holds, is refused as before. It refuses every other action: a write (`forbidden_sql` with reason `read_only`), each
-//! `PRAGMA` (also `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a
-//! savepoint, and each other function. After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and
-//! the text exactly one statement; `VACUUM` is refused by its keyword (SQLite asks the authorizer nothing about it). A
-//! write is refused three times: by the write pass of the scan, by the read layer and by the read-only check. The layers
-//! of the connection (the guard of the auth tables) also judge each action.
+//! layer cannot tell them apart. The layer allows it when the name is not a table or view of `main` or `temp` and does
+//! not start with `sqlite_` (the schema tables of SQLite, `sqlite_master` and its kin, are not rows of
+//! `sqlite_schema`); a table or view of the schema still needs a fragment of the statement. The scan is the guard of
+//! the rest: its names (`table_names`, read on the read's connection before the layer is on) hold the tables and views
+//! and every virtual table module of `PRAGMA module_list` but `json_each` and `json_tree`, and it refuses each name that
+//! starts with `pragma_` or `sqlite_` (also as a whole string), so no word, quoted name or whole string of the text can
+//! name `dbstat`, a `pragma_` table, an fts or an rtree table, or a schema table of SQLite. That is safe: a name that
+//! reaches the layer this way is a CTE of the statement (its rows come from the statement, so from fragments) or
+//! `json_each` or `json_tree` over a bound value. A `READ` of a column of a virtual table, or of a table that no
+//! fragment holds, is refused as before.
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -324,7 +328,12 @@ fn judge_read(context: &AuthContext<'_>, tables: &BTreeSet<String>, names: &Tabl
             // CTE, an unqualified eponymous virtual table and an unqualified table all look alike here, so the scan is
             // the guard (it refuses each table, view and module name in the text); a table of the schema still needs a
             // fragment of the statement.
-            let unused = column_name.is_empty() && (main || context.database_name.is_none()) && !names.in_schema(&lower);
+            // The schema tables of SQLite (`sqlite_master`, `sqlite_schema`, …) are not rows of `sqlite_schema`: a name
+            // that starts with `sqlite_` is never one of these.
+            let unused = column_name.is_empty()
+                && (main || context.database_name.is_none())
+                && !names.in_schema(&lower)
+                && !lower.starts_with("sqlite_");
             if (main && (json || tables.contains(&lower))) || unused {
                 Ok(())
             } else {
@@ -1297,7 +1306,8 @@ struct Step<'a, 'c> {
 
 impl Step<'_, '_> {
     /// At most `batch` rows and at most [`MAX_STREAM_BATCH_BYTES`] (one row may pass it alone), under the read layer and
-    /// the progress handler. A row over `cap` bytes is `too_many_rows`, counted before its values are copied. A row that would pass the bytes waits in `pending` for the next batch. `None` at the end.
+    /// the progress handler. A row over `cap` bytes is `too_many_rows`, counted before its values are copied. A row that
+    /// would pass the bytes of the batch waits in `pending` for the next batch. `None` at the end.
     fn batch(
         &self,
         rows: &mut rusqlite::Rows<'_>,

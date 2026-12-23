@@ -25,10 +25,11 @@
 //!    word (a run of `[A-Za-z0-9_$]` and bytes ≥ 0x80), a quoted name or a whole string content that equals, in ASCII
 //!    case, a name of [`TableNames`] (a table, a view, or a virtual table module other than `json_each` and
 //!    `json_tree`) is refused ([`ScanWhy::TableName`]). A word or a quoted name (not a string) that starts with
-//!    `sqlite_`, `pragma_` or `_`, and a string that starts with `pragma_`, is refused ([`ScanWhy::InternalName`]); so
-//!    a `LIKE '_1%'` pattern passes. A CTE, an alias or a column with such a name is refused too: that is the price of a
-//!    check that needs no parser. Comment content is skipped. This pass is the guard of a `READ` with no column (see
-//!    `user_read`): no text can name `dbstat`, a `pragma_` table, an fts or an rtree table.
+//!    `sqlite_`, `pragma_` or `_`, and a string that starts with `pragma_` or `sqlite_`, is refused
+//!    ([`ScanWhy::InternalName`]); so a `LIKE '_1%'` pattern passes. A CTE, an alias or a column with such a name is
+//!    refused too: that is the price of a check that needs no parser. Comment content is skipped. This pass is the guard
+//!    of a `READ` with no column (see `user_read`): no text can name `dbstat`, a `pragma_` table, an fts or an rtree
+//!    table, or a schema table of SQLite (`sqlite_master`, `sqlite_schema` and their `temp` forms).
 //!
 //! Each refusal names the word, the index of the piece and the byte position in the piece.
 use std::collections::BTreeSet;
@@ -107,7 +108,7 @@ pub enum ScanWhy {
     ParameterMark,
     /// A word, a quoted name or a string content equal to a table or view name.
     TableName,
-    /// A word or a quoted name that starts with `sqlite_`, `pragma_` or `_`, or a string that starts with `pragma_`.
+    /// A word or a quoted name that starts with `sqlite_`, `pragma_` or `_`, or a string that starts with `pragma_` or `sqlite_`.
     InternalName,
     /// A NUL byte: SQLite stops reading the statement there, so the scan must not read past it.
     NulByte,
@@ -198,8 +199,9 @@ pub(crate) fn scan_piece(piece: usize, text: &str, names: &TableNames) -> Result
             Token::Word(name) => name_check(name, names).map_or(Ok(()), |why| Err(refuse(name, why)))?,
             Token::Name(name) => name_check(&name, names).map_or(Ok(()), |why| Err(refuse(&name, why)))?,
             Token::Text(content) if names.contains(&content) => return Err(refuse(&content, ScanWhy::TableName)),
-            // SQLite reads a string in a FROM clause as a name: a whole string cannot name a `pragma_` table either.
-            Token::Text(content) if content.to_ascii_lowercase().starts_with("pragma_") => {
+            // SQLite reads a string in a FROM clause as a name: a whole string cannot name a `pragma_` table or a schema
+            // table of SQLite (`'sqlite_master'`) either. `_` alone stays allowed in a string (`LIKE '_1%'`).
+            Token::Text(content) if internal_string(&content) => {
                 return Err(refuse(&content, ScanWhy::InternalName));
             }
             Token::Text(_) | Token::Plain => {}
@@ -229,6 +231,12 @@ fn write_pass(piece: usize, text: &str) -> Result<(), ScanRefusal> {
 fn is_write_word(word: &str, after: &str) -> bool {
     let listed = WRITE_WORDS.iter().any(|write| word.eq_ignore_ascii_case(write));
     listed && !(word.eq_ignore_ascii_case("replace") && after.trim_start_matches(|c: char| c.is_ascii_whitespace()).starts_with('('))
+}
+
+/// True for a whole string that starts with `pragma_` or `sqlite_` (ASCII case): SQLite can read it as a name.
+fn internal_string(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    lower.starts_with("pragma_") || lower.starts_with("sqlite_")
 }
 
 /// Why `name` (a word or a quoted name) is refused, if it is.

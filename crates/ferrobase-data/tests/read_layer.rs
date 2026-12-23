@@ -224,6 +224,11 @@ fn a_virtual_table_name_is_refused_by_the_scan() {
         "SELECT count(*) AS k FROM [fts5vocab]",
         "SELECT count(*) AS k FROM 'pragma_module_list'",
         "SELECT (WITH dbstat AS (SELECT 1) SELECT 1) AS a, (SELECT count(*) FROM dbstat) AS b",
+        // The schema tables of SQLite are not rows of `sqlite_schema`: the `sqlite_` prefix refuses them.
+        "SELECT count(*) AS k FROM 'sqlite_master'",
+        "SELECT count(*) AS k FROM main.'sqlite_schema'",
+        r#"SELECT count(*) AS k FROM "sqlite_temp_master""#,
+        "SELECT count(*) AS k FROM sqlite_temp_schema",
     ] {
         refused(read(&db, &[text(form)], &[]), "invalid_request", None, form);
     }
@@ -239,6 +244,23 @@ fn count_of_a_schema_table_that_no_fragment_holds_is_refused_by_the_layer() {
         assert!(message.contains("cannot read"), "{form}: {message}");
     }
     db.prepare_statement_for_tests(by_hand("SELECT count(*) AS k FROM main.books_notes", &["books_notes"])).unwrap();
+}
+
+/// Past the scan, the layer refuses a `READ` with no column of a name that starts with `sqlite_`: the schema tables of
+/// SQLite are not rows of `sqlite_schema`, so the schema check alone would let them through.
+#[test]
+fn count_of_an_internal_schema_table_is_refused_by_the_layer() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    for form in [
+        "SELECT count(*) AS k FROM 'sqlite_master'",
+        "SELECT count(*) AS k FROM main.'sqlite_schema'",
+        "SELECT count(*) AS k FROM sqlite_temp_master",
+        "SELECT count(*) AS k FROM temp.sqlite_temp_schema",
+    ] {
+        let message = refused(db.prepare_statement_for_tests(by_hand(form, &["books_notes"])), "forbidden_sql", None, form);
+        assert!(message.contains("cannot read"), "{form}: {message}");
+    }
 }
 
 #[test]

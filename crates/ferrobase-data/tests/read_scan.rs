@@ -37,7 +37,12 @@ fn a_nul_byte_is_refused_where_sqlite_stops() {
 #[test]
 fn a_string_is_refused_only_when_it_equals_a_table_name() {
     // A LIKE pattern starts with `_` but names no table: allowed in a string, refused as a word or a quoted name.
-    accepted("WHERE code LIKE '_1%' OR code LIKE 'sqlite_%'");
+    accepted("WHERE code LIKE '_1%' OR code LIKE 'a_%'");
+    // SQLite can read a whole string as a name (`FROM 'sqlite_master'`): a string that starts with `sqlite_` or
+    // `pragma_` is refused, in any ASCII case.
+    for text in ["WHERE code LIKE 'sqlite_%'", "FROM 'SQLite_Master'", "FROM 'pragma_table_list'"] {
+        assert_eq!(refused(0, text).why, ScanWhy::InternalName, "{text}");
+    }
     assert_eq!(refused(0, "SELECT \"_1\"").why, ScanWhy::InternalName);
     assert_eq!(refused(0, "SELECT [sqlite_x]").why, ScanWhy::InternalName);
     let refusal = refused(0, "SELECT '_META'");

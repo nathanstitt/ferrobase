@@ -388,6 +388,8 @@ fn read_all_over_its_budget_is_hook_timeout() {
     let logged = fx.events("hook_timeout");
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("read_statement"));
+    assert_eq!(logged[0].fields.get("read"), Some(&read.id().to_string()));
+    assert_eq!(logged[0].fields.get("wal"), Some(&fx.wal()));
     fx.timer.set_step(Duration::ZERO);
     assert_eq!(fx.count(&read), 0, "the read goes on");
 }
