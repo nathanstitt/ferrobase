@@ -5062,8 +5062,11 @@ import { config, hooks, reject } from 'ferrobase:server'
 // `cap` is a number setting of the package (see "The settings").
 hooks.beforeSeat(({ kind, user, seats }) => {
     if (user.role === 'guest') return
+    const cap = config.get('cap')
+    // A throw that is not `reject` refuses with `seat_check_failed`: no cap set gives no seat.
+    if (typeof cap !== 'number') throw new Error('the setting cap is not a number')
     const taken = seats.live - (seats.byRole.guest ?? 0)
-    if (taken >= config.get('cap')) throw reject('seat_cap', `no free seat for ${kind}`)
+    if (taken >= cap) throw reject('seat_cap', `no free seat for ${kind}`)
 })
 ```
 
