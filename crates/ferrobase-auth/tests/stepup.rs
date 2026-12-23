@@ -77,6 +77,7 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
         }
         "R38" => send("DELETE", format!("/api/auth/identities/{}", "A".repeat(22)), json!({})).await,
         "R54" => send("POST", "/api/auth/app-passwords".into(), json!({"name": "a phone"})).await,
+        "R55" => send("DELETE", "/api/auth/me".into(), json!({})).await,
         other => panic!("the test has no request for the step route {other}"),
     }
 }
@@ -117,13 +118,16 @@ async fn step_up_each_route() {
             "R34" => assert_eq!(passed.status, 200, "{passed:?}"),
             "R38" => assert_eq!(answer(&passed), (404, "not_found".to_string()), "no such identity: {passed:?}"),
             "R54" => assert_eq!(passed.status, 200, "{passed:?}"),
+            // R43 made its target a second superuser, so the root can delete the own account. R55 is the last route.
+            "R55" => assert_eq!(passed.status, 200, "{passed:?}"),
             _ => {}
         }
     }
     let sign_in = ROUTES.iter().find(|route| route.id == "R34").expect("R34");
     assert_eq!(sign_in.step_up, StepUp::FieldIs("purpose", "link"), "R34 needs step-up for a link only");
-    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R34", "R38", "R43", "R44", "R45", "R46", "R50", "R52", "R53", "R54"]
-    {
+    for id in [
+        "R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R34", "R38", "R43", "R44", "R45", "R46", "R50", "R52", "R53", "R54", "R55",
+    ] {
         assert!(found.contains(&id), "{id} is a step route: {found:?}");
     }
 }

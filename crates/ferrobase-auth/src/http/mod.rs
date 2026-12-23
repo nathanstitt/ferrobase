@@ -695,6 +695,18 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
+    // The self-delete (plan offboard, ruling C6): a session of the user with step-up; no impersonation session and no
+    // API token. The plan names it R54, which the create of an app password has: it is R55 here.
+    RouteInfo {
+        id: "R55",
+        method: Method::DELETE,
+        path: "/me",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].

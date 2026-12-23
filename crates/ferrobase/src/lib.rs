@@ -47,6 +47,7 @@ pub mod memory;
 pub mod migrate;
 pub mod npm_settings;
 pub mod npm_source;
+mod offboard;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;

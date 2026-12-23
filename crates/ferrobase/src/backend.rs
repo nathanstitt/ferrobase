@@ -1014,6 +1014,9 @@ pub(crate) fn finish_backend(
         let mail = MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock())
             .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
+        // Each backend runs user deletes (`serve`, `dev` and the seed runs): the CLI with no server opens no backend, so it
+        // has no source and refuses them (plan offboard, F7).
+        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard));
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The

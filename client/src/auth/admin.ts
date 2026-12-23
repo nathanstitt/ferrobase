@@ -5,6 +5,8 @@
 import { FerrobaseError } from '../protocol.ts'
 import type {
     AdminUserPage,
+    DeleteOptions,
+    DeleteResult,
     EventFilter,
     EventPage,
     InviteArgs,
@@ -35,6 +37,20 @@ function fieldOf(body: unknown, name: string): Record<string, unknown> {
     return field
 }
 
+function isCounts(value: unknown): value is Record<string, number> {
+    return isObject(value) && Object.values(value).every((count) => typeof count === 'number')
+}
+
+/** The answer of R44 or R55, checked. */
+export function deleteResultOf(body: unknown): DeleteResult {
+    if (!isObject(body) || !isCounts(body.reassigned) || !isObject(body.packages) || typeof body.dryRun !== 'boolean') {
+        throw malformed('delete result')
+    }
+    const packages = body.packages
+    if (!Object.values(packages).every(isCounts)) throw malformed('delete result')
+    return { reassigned: body.reassigned, packages: packages as Record<string, Record<string, number>>, dryRun: body.dryRun }
+}
+
 /** The admin helpers. */
 export interface AdminHelpers {
     /** R39: a page of the users, in id order. The deleted users are left out; with `deleted: true` a superuser gets
@@ -48,8 +64,9 @@ export interface AdminHelpers {
     revokeInvite(id: string): Promise<void>
     /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. */
     update(id: string, patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean }): Promise<UserView>
-    /** R44: deletes a user, with a fresh proof. */
-    remove(id: string): Promise<void>
+    /** R44: deletes a user, with a fresh proof. `transferTo` (a user id) gets the rows that the packages declare;
+     * with none, the rows stay. */
+    remove(id: string, options?: DeleteOptions & { transferTo?: string }): Promise<DeleteResult>
     /** R45: a password reset token of a user, with a fresh proof. */
     passwordResetLink(id: string, options?: SendMail): Promise<IssuedReset>
     /** R46: the MFA reset of a user, with a fresh proof; each session of the user ends. */
@@ -110,8 +127,10 @@ export function adminHelpers(authed: (request: RouteRequest) => Promise<unknown>
         async update(id, patch) {
             return fieldOf(await authed({ method: 'PATCH', path: user(id), body: patch }), 'user') as unknown as UserView
         },
-        async remove(id) {
-            await authed({ method: 'DELETE', path: user(id) })
+        async remove(id, options = {}) {
+            const query = { transferTo: options.transferTo, dryRun: options.dryRun === undefined ? undefined : String(options.dryRun) }
+            const body = options.options === undefined ? undefined : { options: options.options }
+            return deleteResultOf(await authed({ method: 'DELETE', path: withQuery(user(id), query), body }))
         },
         async passwordResetLink(id, options = {}) {
             return fieldOf(await authed({ method: 'POST', path: `${user(id)}/password-reset`, body: options }), 'reset') as unknown as IssuedReset

@@ -461,8 +461,16 @@ export class FerrobaseError extends Error {
     readonly reason?: string
     /** The last commit of a `call` that failed after it wrote: the changes up to this number are stored. */
     readonly seq?: number
+    /** The `detail` object of an auth route's error answer, when it has one: for example `{ package, reason, message }`
+     * of an `offboard_refused`. */
+    readonly detail?: Record<string, unknown>
 
-    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string; seq?: number }) {
+    constructor(
+        code: string,
+        message: string,
+        limit?: ErrorLimit,
+        detail?: { field?: string; reason?: string; seq?: number; detail?: Record<string, unknown> }
+    ) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
@@ -477,6 +485,9 @@ export class FerrobaseError extends Error {
         }
         if (detail?.seq !== undefined) {
             this.seq = detail.seq
+        }
+        if (detail?.detail !== undefined) {
+            this.detail = detail.detail
         }
     }
 }

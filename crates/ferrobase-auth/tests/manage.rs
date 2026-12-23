@@ -67,7 +67,8 @@ async fn call(auth: &TestAuth, token: &str, route: &str, id: &str, role: &str) -
 
 /// The status of a route that passes.
 fn passed(route: &str) -> u16 {
-    if ["R40", "R41", "R43", "R45"].contains(&route) { 200 } else { 204 }
+    // R44 answers its counts (plan offboard, ruling C2).
+    if ["R40", "R41", "R43", "R44", "R45"].contains(&route) { 200 } else { 204 }
 }
 
 /// The rule of spec 6, written again here: a manager role acts on a role strictly below its own.
@@ -287,7 +288,7 @@ async fn superuser_over_superuser() {
 
     // Delete: each session ends (4003).
     let reply = delete(&auth, &token, &deleted.id).await;
-    assert_eq!(reply.status, 204, "{reply:?}");
+    assert_eq!(reply.status, 200, "{reply:?}");
     auth.user_changes_settled().await;
     assert_eq!(deleted_socket.client.close_before_pong().await, Some(4003));
     assert!(exists(&auth, &deleted.id) && is_deleted(&auth, &deleted.id), "the row stays in the state deleted (spec 6a)");
@@ -426,6 +427,11 @@ async fn step_up_on_delete() {
     let token = refreshed.json()["accessToken"].as_str().expect("a token").to_string();
     let reply = delete(&auth, &token, &member.id).await;
     assert_eq!((reply.status, code(&reply).as_str()), (403, "reauth_required"), "{reply:?}");
+    // With a new owner and a dry run too (plan offboard, D4): the query changes no check.
+    let heir = target(&auth, "member").await;
+    let path = format!("/api/auth/admin/users/{}?transferTo={}&dryRun=true", member.id, heir.id);
+    let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "reauth_required"), "{reply:?}");
     let reply = patch(&auth, &token, &member.id, &json!({"superuser": true})).await;
     assert_eq!((reply.status, code(&reply).as_str()), (403, "reauth_required"), "{reply:?}");
     assert!(exists(&auth, &member.id));
@@ -439,7 +445,7 @@ async fn step_up_on_delete() {
     let reply = patch(&auth, &token, &member.id, &json!({"superuser": false})).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     let reply = delete(&auth, &token, &member.id).await;
-    assert_eq!(reply.status, 204, "{reply:?}");
+    assert_eq!(reply.status, 200, "{reply:?}");
 }
 
 /// The rows of a user that a delete takes (spec 6a, the security checklist "no leftovers"): each counts the rows of the
@@ -535,7 +541,7 @@ async fn deleted_user_leftovers() {
         match path {
             "R44" => {
                 let reply = delete(&auth, &token, &user.id).await;
-                assert_eq!(reply.status, 204, "{reply:?}");
+                assert_eq!(reply.status, 200, "{reply:?}");
             }
             "socket" => {
                 let answer = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": user.id}})).await;
@@ -848,7 +854,7 @@ async fn admin_list_of_deleted_users() {
     let owner = auth.make_user("owner").await;
     let owner_token = auth.sign_in(&owner).await.access_token;
     let (gone, live) = (target(&auth, "member").await, target(&auth, "member").await);
-    assert_eq!(delete(&auth, &token, &gone.id).await.status, 204);
+    assert_eq!(delete(&auth, &token, &gone.id).await.status, 200);
     let ids = |page: &Value| -> BTreeSet<String> {
         page["users"].as_array().expect("users").iter().filter_map(|user| user["id"].as_str().map(ToString::to_string)).collect()
     };
@@ -890,7 +896,7 @@ async fn admin_ops_on_a_deleted_user_are_not_found() {
     let root = auth.make_superuser().await;
     let token = auth.sign_in(&root).await.access_token;
     let (gone, live) = (auth.make_user("member").await, auth.make_user("member").await);
-    assert_eq!(delete(&auth, &token, &gone.id).await.status, 204);
+    assert_eq!(delete(&auth, &token, &gone.id).await.status, 200);
     auth.user_changes_settled().await;
     let (row, events) = (state_of(&auth, &gone.id), events_of(&auth, &gone.id));
     // Each path, with its status (404 for a socket op and the package handle, which have none) and its code ("none"

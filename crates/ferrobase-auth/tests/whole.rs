@@ -82,8 +82,8 @@ fn spec_routes() -> BTreeSet<(String, String, String)> {
 
 /// The routes that the DAV spec adds after the 53 of spec 12 (spec 12 is of part 1c). They are routes of a later
 /// spec, not routes that are built later: the create of an app password (the spec of the DAV package, section 8.1;
-/// plan dav-1a, ruling 12).
-const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")];
+/// plan dav-1a, ruling 12), and the self-delete (plan offboard, ruling C6; the plan's R54 is R55 here).
+const LATER_ROUTES: [(&str, &str, &str); 2] = [("R54", "POST", "/app-passwords"), ("R55", "DELETE", "/me")];
 
 /// The events that the DAV spec adds to the names of spec 23 (the spec of the DAV package, section 8.1). They are
 /// events of a spec after part 1c, not events that are built later.
@@ -93,8 +93,8 @@ const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked",
 /// owner answer Q1).
 const LATER_OPS: [&str; 3] = ["app_password.list", "app_password.revoke", "user.password_reset_link"];
 
-/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 54 rows, R1 to R54: the method and the path of
-/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54.
+/// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 55 rows, R1 to R55: the method and the path of
+/// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54 and R55.
 #[test]
 fn routes_table_is_the_spec() {
     let mut spec = spec_routes();
@@ -102,10 +102,10 @@ fn routes_table_is_the_spec() {
     spec.extend(LATER_ROUTES.iter().map(|(id, method, path)| ((*id).to_string(), (*method).to_string(), (*path).to_string())));
     let code: BTreeSet<(String, String, String)> =
         ROUTES.iter().map(|route| (route.id.to_string(), route.method.as_str().to_string(), route.path.to_string())).collect();
-    assert_eq!(ROUTES.len(), 54, "one row for each route");
-    let expected: BTreeSet<String> = (1..=54).map(|n| format!("R{n}")).collect();
+    assert_eq!(ROUTES.len(), 55, "one row for each route");
+    let expected: BTreeSet<String> = (1..=55).map(|n| format!("R{n}")).collect();
     let ids: BTreeSet<String> = code.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_eq!(ids, expected, "R1 to R54");
+    assert_eq!(ids, expected, "R1 to R55");
     let missing: Vec<_> = spec.difference(&code).collect();
     let extra: Vec<_> = code.difference(&spec).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing in ROUTES: {missing:?}; not in spec 12: {extra:?}");
@@ -699,7 +699,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
     // ends at its idle limit (session.expired).
     let root = seen.sign_in(&auth, root_email, ROOT_PASSWORD).await;
     let root = http.clone().with_bearer(&access(&root));
-    assert_eq!(seen.send(&root, "DELETE", &format!("/api/auth/admin/users/{other_id}"), Value::Null).await.status, 204);
+    assert_eq!(seen.send(&root, "DELETE", &format!("/api/auth/admin/users/{other_id}"), Value::Null).await.status, 200);
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;
     assert_eq!(seen.post(&http.clone().with_bearer(&access(&member)), "/api/auth/sign-out", json!({})).await.status, 204);
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;
