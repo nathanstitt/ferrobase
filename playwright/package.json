@@ -11,7 +11,8 @@
         "./global-setup": "./src/global-setup.ts"
     },
     "scripts": {
-        "typecheck": "tsc --noEmit"
+        "typecheck": "tsc --noEmit",
+        "test": "node --test tests/orphans.test.ts"
     },
     "peerDependencies": {
         "@playwright/test": ">=1.64"

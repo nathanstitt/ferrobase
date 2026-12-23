@@ -101,3 +101,9 @@ A run builds one app: the global setup refuses projects with two apps or two bin
 ## Isolation
 
 `newContext()` always makes a new context and closes it at the end of the test. The built-in `page` is the page of your Playwright, with its isolation.
+
+## No orphans
+
+A test server stops when its stdin closes. Only the worker that started the server holds the other end of that pipe (a browser of the worker does not get a copy). So when a worker dies, also by SIGKILL, each of its servers stops and removes its data directory. A SIGINT to the runner (Ctrl-C) stops the workers, their servers and the build of the run in order. A SIGKILL of a server itself leaves its data directory. `server.pid` is the process id of a server.
+
+`pnpm test` in this directory proves this: `tests/orphans.test.ts` (Node's test runner) kills a process that holds two servers, and interrupts a Playwright run of `tests/runner-probe/`. `e2e/fixture/orphans.spec.ts` kills a worker of the fixtures. Each test checks the pids that its probe recorded and the directories in a TMPDIR of its own. Run them after `cargo build --release`, or set `FERROBASE_BIN`.

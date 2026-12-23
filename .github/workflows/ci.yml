@@ -796,6 +796,9 @@ jobs:
             # The specs of `@ferrobase/playwright` on the example app: one test server for each of two workers.
             - run: pnpm exec playwright test -c playwright.fixture.config.ts
               working-directory: e2e
+            # No orphans: a killed worker or an interrupted runner of `@ferrobase/playwright` leaves no test server.
+            - run: pnpm test
+              working-directory: playwright
             # IndexedDB in Chromium, Firefox and WebKit (no Ferrobase server).
             - run: pnpm exec playwright test -c playwright.storage.config.ts
               working-directory: e2e

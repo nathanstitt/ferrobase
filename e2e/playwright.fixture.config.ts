@@ -13,7 +13,8 @@ export default defineFerrobaseConfig({
     reporter: [['line'], ['junit', { outputFile: '.results/results-fixture.xml' }]],
     use: { ferrobase: example, trace: 'retain-on-failure' },
     projects: [
-        { name: 'reset-test', testIgnore: ['reset-file/**', 'reset-never/**', 'trace-probe/**', 'trace-check/**'] },
+        // `orphan-probe/` is the inner run of orphans.spec.ts only.
+        { name: 'reset-test', testIgnore: ['reset-file/**', 'reset-never/**', 'trace-probe/**', 'trace-check/**', 'orphan-probe/**'] },
         { name: 'trace-probe', testDir: 'fixture/trace-probe', outputDir: PROBE_OUTPUT, use: { ferrobase: example, trace: 'on' } },
         { name: 'trace-check', testDir: 'fixture/trace-check', dependencies: ['trace-probe'] },
         { name: 'reset-file', testDir: 'fixture/reset-file', workers: 1, use: { ferrobase: { ...example, reset: 'file' } } },
