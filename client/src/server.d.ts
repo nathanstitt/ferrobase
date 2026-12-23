@@ -212,8 +212,10 @@ declare module 'ferrobase:server' {
     //
     // `user` is the user who caused the write: the caller of a client write, and the caller of a route or an RPC also
     // for a write of `ctx.admin.db` and for the writes of its hooks. It is null only for a write that no user caused: a
-    // job, a cron run, the CLI, a seed, a migration, and the writes of an `after` hook. `authority` says how the write
-    // ran, so a hook does not read a write of full authority as a write of `user`'s rules.
+    // job, a cron run, the CLI, a seed, a migration, a public route with no caller, and the writes of an `after` hook.
+    // `authority` says how the write ran, so a hook does not read a write of full authority as a write of `user`'s rules.
+    // `authority` `user` does not mean that `user` is set: an op of `db.as(u)` in a job or an `after` hook has the
+    // authority `user` and `user` null. A hook must not assume that `user` is set when `authority` is `user`.
 
     /**
      * How a write ran: `user` when the rules of a user ran for it (a client write, `ctx.db` of a route or an RPC,
@@ -277,9 +279,10 @@ declare module 'ferrobase:server' {
         readonly old: Readonly<Rec<A>> | null
     }
     /**
-     * A `beforeCommit` hook. `authority` is that of the write or the `db.transaction` that began the transaction (one
-     * value for the transaction, not one for each change): a transaction of `ctx.db` of a route is `user`; one of a
-     * full-authority `db` is `full`, also when its writes use `tx.as(user)`.
+     * A `beforeCommit` hook. `authority` is the authority of the transaction (of its depth-0 write), not of each record:
+     * one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client
+     * transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is
+     * `full`, also when its writes use `tx.as(user)`.
      */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
@@ -287,7 +290,11 @@ declare module 'ferrobase:server' {
         readonly authority: HookAuthority
         readonly db: Tx
     }
-    /** An `after` hook of a `create`. `user` and `authority` are those of the commit, as for `beforeCommit`. */
+    /**
+     * An `after` hook of a `create`. `user` and `authority` are those of the commit, as for `beforeCommit`: `authority`
+     * is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook wrote with
+     * full authority in a client transaction still shows `user`.
+     */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
