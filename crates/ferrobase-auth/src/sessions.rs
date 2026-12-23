@@ -802,7 +802,7 @@ impl Auth {
         self.access_token_until(user, session, kind, now, end)
     }
 
-    /// As [`Auth::access_token_of`], but the token never outlives `session_end`, the absolute end of its session (a
+    /// As `Auth::access_token_of` (a test-support helper), but the token never outlives `session_end`, the absolute end of its session (a
     /// package session with a short ttl), so its `expiresAt` is true.
     pub(crate) fn access_token_within(&self, user: &str, session: &str, kind: SessionKind, now: i64, session_end: i64) -> (String, i64) {
         let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000).min(session_end);
