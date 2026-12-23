@@ -29,6 +29,7 @@ use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
     events::EVENTS,
+    events_read::{EventQuery, EventReader},
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
     oidc::providers::{AppleFields, ProviderArgs, ProviderKind, providers_json},
@@ -382,6 +383,7 @@ async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query):
     }
     let before = number(query.get("before"), "before", i64::MAX)?;
     let limit = limit(query.get("limit"), EVENTS_PAGE)?;
-    let page = state.auth.blocking(move |auth| auth.admin_events(user, event, before, limit)).await?;
+    let query = EventQuery { user, event, before, limit, ..EventQuery::default() };
+    let page = state.auth.blocking(move |auth| auth.read_events(&EventReader::Superuser, query)).await?;
     Ok(Json(page).into_response())
 }

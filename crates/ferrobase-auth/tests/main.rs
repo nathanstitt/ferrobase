@@ -18,6 +18,7 @@ mod control_extra;
 mod csrf;
 mod deleted_sign_in;
 mod events;
+mod events_read;
 mod groups;
 mod guard;
 mod http1_only;
