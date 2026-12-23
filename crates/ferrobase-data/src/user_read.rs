@@ -425,6 +425,12 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+    /// The flags that stop a statement in the progress handler: a stop round or a cancel that comes before the first
+    /// step of a statement (SQLite clears that interrupt at the step) still stops it.
+    fn flags(&self) -> Vec<Arc<AtomicBool>> {
+        vec![self.stopped.clone(), self.cancelled.clone()]
+    }
+
     /// The failure of an interrupt that a stop round (`server_busy`) or a cancel (`aborted`) caused; `None` for any other
     /// failure, also for the stop of the progress handler (its time limit).
     fn interrupted(&self, error: &rusqlite::Error) -> Option<RawFailure> {
@@ -439,10 +445,16 @@ impl Watch {
 }
 
 /// The section of the work of a statement (ruling 5): the read layer of the authorizer over `tables` and the progress
-/// handler, which stops the work at `end`, while it lives. No SQLite limit changes: those are set for the read.
-fn read_fence<'c>(conn: &'c Connection, end: Deadline, timer: &Arc<dyn HookTimer>, allowed: &Allowed) -> Result<Fence<'c>, RawFailure> {
-    let seen = Arc::new(Mutex::new(ReadSeen::default()));
-    Fence::install(conn, end.at, timer.clone(), read_layer(&seen, allowed), &[])
+/// handler, which stops the work at `end` and when a flag of `watch` is set, while it lives. No SQLite limit changes:
+/// those are set for the read.
+fn read_fence<'c>(
+    conn: &'c Connection,
+    (end, timer): (Deadline, &Arc<dyn HookTimer>),
+    allowed: &Allowed,
+    seen: &Arc<Mutex<ReadSeen>>,
+    watch: &Watch,
+) -> Result<Fence<'c>, RawFailure> {
+    Fence::install_watched(conn, (end.at, timer.clone()), read_layer(seen, allowed), &[], watch.flags())
 }
 
 /// What the read layer of a statement judges by: the tables of its fragments, and the names of the connection.
@@ -511,7 +523,7 @@ pub(crate) fn prepare_read<'c>(
     check_text(&statement.text, "a read as a user")?;
     let seen = Arc::new(Mutex::new(ReadSeen::default()));
     let allowed = Allowed::new(&statement.tables, names.clone());
-    let fence = Fence::install(conn, end.at, timer.clone(), read_layer(&seen, &allowed), &[])?;
+    let fence = read_fence(conn, (end, timer), &allowed, &seen, watch)?;
     let mut batch = Batch::new(conn, &statement.text);
     let first = rusqlite::fallible_iterator::FallibleIterator::next(&mut batch);
     let (actions, denied, write) = {
@@ -578,7 +590,7 @@ pub(crate) fn run_all(
     timer: &Arc<dyn HookTimer>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
     // Before the statement: the statement is dropped (finalized) first.
-    let _fence = read_fence(conn, end, timer, &statement.allowed)?;
+    let _fence = read_fence(conn, (end, timer), &statement.allowed, &Arc::default(), &statement.watch)?;
     let ReadStatement { mut statement, watch, .. } = statement;
     let names = column_names(&statement)?;
     let mut rows = statement.raw_query();
@@ -1160,31 +1172,43 @@ impl<'c> Session<'c, '_> {
         self.shared.collections.lock().unwrap_or_else(PoisonError::into_inner).extend(statement.collections.iter().cloned());
     }
 
-    /// `all`: the assembly (its grant reads run before the read layer is on), then one section for the prepare and the
-    /// steps, with one budget.
-    fn all(&mut self, pieces: &[Piece], values: &[SqlValue], timeout: Duration) -> Result<Vec<SqlRow>, DbError> {
-        let (statement, names) = self.assemble(pieces, values)?;
-        let watch = self.lease.watch();
-        let (_, end) = self.start(timeout);
+    /// The work of one request in one section: the assembly (its grant reads), the prepare and the steps. A cancel (a
+    /// signal, the drop of the handle) that lands anywhere in it makes the answer `aborted`; the section opens before
+    /// the assembly, so a cancel during the grant reads is kept, and the progress handler stops the statement at it.
+    fn in_section<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<Result<T, RawFailure>, DbError>) -> Result<T, DbError> {
         self.lease.section(true);
-        let prepared = prepare_read(self.conn, (&statement, &names), end, &self.task.timer, &watch);
-        if prepared.is_ok() {
-            self.count(&statement);
-        }
-        let rows = prepared.and_then(|prepared| run_all(self.conn, prepared, self.task.cap, end, &self.task.timer));
+        let result = work(self);
         let cancelled = self.lease.section(false);
-        self.finish(rows, cancelled)
+        match result {
+            _ if cancelled => Err(aborted()),
+            Ok(result) => self.finish(result, false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `all`: the assembly (its grant reads run before the read layer is on), then the prepare and the steps, with one
+    /// budget, in one section.
+    fn all(&mut self, pieces: &[Piece], values: &[SqlValue], timeout: Duration) -> Result<Vec<SqlRow>, DbError> {
+        self.in_section(|session| {
+            let (statement, names) = session.assemble(pieces, values)?;
+            let watch = session.lease.watch();
+            let (_, end) = session.start(timeout);
+            let prepared = prepare_read(session.conn, (&statement, &names), end, &session.task.timer, &watch);
+            if prepared.is_ok() {
+                session.count(&statement);
+            }
+            Ok(prepared.and_then(|prepared| run_all(session.conn, prepared, session.task.cap, end, &session.task.timer)))
+        })
     }
 
     /// `explain`, with the budget of `HookLimits::read_statement`; it counts no collection.
     fn explain(&mut self, pieces: &[Piece], values: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
-        let (statement, names) = self.assemble(pieces, values)?;
-        let watch = self.lease.watch();
-        let (_, end) = self.start(self.task.read_statement);
-        self.lease.section(true);
-        let rows = explain(self.conn, (&statement, &names), end, &self.task.timer, &watch);
-        let cancelled = self.lease.section(false);
-        self.finish(rows, cancelled)
+        self.in_section(|session| {
+            let (statement, names) = session.assemble(pieces, values)?;
+            let watch = session.lease.watch();
+            let (_, end) = session.start(session.task.read_statement);
+            Ok(explain(session.conn, (&statement, &names), end, &session.task.timer, &watch))
+        })
     }
 
     /// The assembly of a statement, and the names of the connection. A failure of a read that a stop round or
@@ -1200,14 +1224,14 @@ impl<'c> Session<'c, '_> {
 
     /// The prepare of a stream: its statement, its column names and what is left of its budget.
     fn open(&mut self, pieces: &[Piece], values: &[SqlValue], timeout: Duration) -> Result<Opened<'c>, DbError> {
-        let (statement, names) = self.assemble(pieces, values)?;
-        let watch = self.lease.watch();
-        let (start, end) = self.start(timeout);
-        self.lease.section(true);
-        let prepared = prepare_read(self.conn, (&statement, &names), end, &self.task.timer, &watch);
-        let cancelled = self.lease.section(false);
+        let (statement, start, prepared) = self.in_section(|session| {
+            let (statement, names) = session.assemble(pieces, values)?;
+            let watch = session.lease.watch();
+            let (start, end) = session.start(timeout);
+            let prepared = prepare_read(session.conn, (&statement, &names), end, &session.task.timer, &watch);
+            Ok(prepared.map(|prepared| (statement, start, prepared)))
+        })?;
         let used = self.used(start);
-        let prepared = self.finish(prepared, cancelled)?;
         let names = column_names(&prepared.statement).map_err(RawFailure::into_db_error)?;
         if used > timeout {
             return Err(self.over_budget());
@@ -1318,7 +1342,7 @@ impl Step<'_, '_> {
         pending: &mut Option<(SqlRow, usize)>,
         batch: usize,
     ) -> Result<Option<Vec<SqlRow>>, RawFailure> {
-        let _fence = read_fence(self.conn, self.end, self.timer, self.allowed)?;
+        let _fence = read_fence(self.conn, (self.end, self.timer), self.allowed, &Arc::default(), self.watch)?;
         let mut out = Vec::new();
         let mut bytes = 0_usize;
         if let Some((row, size)) = pending.take() {

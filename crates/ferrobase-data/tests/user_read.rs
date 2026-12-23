@@ -98,11 +98,34 @@ struct ReadTimer {
     wall: Mutex<Duration>,
     step: Mutex<Duration>,
     ticks: Mutex<Option<mpsc::Sender<()>>>,
+    gate: Mutex<Option<Gate>>,
+}
+
+/// A stop of the clock: the `calls`-th read of the clock after `ReadTimer::gate` tells `at` and waits for `release`.
+struct Gate {
+    calls: usize,
+    at: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
 }
 
 impl ReadTimer {
     fn new() -> Arc<ReadTimer> {
-        Arc::new(ReadTimer { base: Instant::now(), wall: Mutex::default(), step: Mutex::default(), ticks: Mutex::default() })
+        Arc::new(ReadTimer {
+            base: Instant::now(),
+            wall: Mutex::default(),
+            step: Mutex::default(),
+            ticks: Mutex::default(),
+            gate: Mutex::default(),
+        })
+    }
+
+    /// Stops the `calls`-th read of the clock from now: the first receiver gets a message when the reader waits there,
+    /// and a send on the sender lets it go on.
+    fn gate(&self, calls: usize) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (at, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *self.gate.lock().unwrap() = Some(Gate { calls, at, release: released });
+        (reached, release)
     }
 
     fn advance(&self, by: Duration) {
@@ -122,6 +145,21 @@ impl ReadTimer {
 
 impl HookTimer for ReadTimer {
     fn now(&self) -> Instant {
+        let reached = {
+            let mut gate = self.gate.lock().unwrap();
+            match gate.as_mut() {
+                Some(waiting) if waiting.calls > 1 => {
+                    waiting.calls -= 1;
+                    None
+                }
+                _ => gate.take(),
+            }
+        };
+        if let Some(gate) = reached {
+            let _ = gate.at.send(());
+            // A failure path only: a test that never lets the clock go on fails at its own wait.
+            let _ = gate.release.recv_timeout(HANG_GUARD);
+        }
         if let Some(ticks) = self.ticks.lock().unwrap().as_ref() {
             let _ = ticks.send(());
         }
@@ -459,6 +497,68 @@ fn a_cancel_stops_the_running_statement_only() {
         fx.run(async { tokio::time::timeout(HANG_GUARD, answer).await }).expect("the cancel ends the statement").unwrap().unwrap_err();
     assert_eq!(error.code, "aborted", "{error:?}");
     assert_eq!(fx.count(&read), 0, "the read goes on");
+}
+
+/// The clock reads of a request before its statement: the first is the hold check of the request, the second the start
+/// of its work, after the assembly (the grant reads) and before the prepare.
+const START_OF_THE_WORK: usize = 2;
+
+/// A cancel that lands before the prepare of a statement (after the grant reads of its assembly) is kept: the statement
+/// ends `aborted`. The timer is held, so only the cancel can end the statement.
+#[test]
+fn a_cancel_during_the_assembly_ends_the_statement_aborted() {
+    let fx = open();
+    let read = Arc::new(fx.begin());
+    assert_eq!(fx.count(&read), 0);
+    let (reached, release) = fx.timer.gate(START_OF_THE_WORK);
+    let running = read.clone();
+    let answer = ferrobase_spawn::spawn_on(fx.rt.handle(), async move { running.all(vec![text(FOR_EVER)], vec![], long()).await });
+    reached.recv_timeout(HANG_GUARD).expect("the request reaches the start of its work");
+    read.canceller().cancel();
+    release.send(()).unwrap();
+    let error =
+        fx.run(async { tokio::time::timeout(HANG_GUARD, answer).await }).expect("the cancel ends the statement").unwrap().unwrap_err();
+    assert_eq!(error.code, "aborted", "{error:?}");
+    assert_eq!(fx.count(&read), 0, "the read goes on");
+}
+
+/// A drop of the handle before the prepare of a statement ends the read at once: its reader comes back to the pool, not
+/// at the end of the work budget.
+#[test]
+fn a_drop_during_the_assembly_returns_the_reader_at_once() {
+    let fx = open();
+    let idle = fx.db.idle_readers_for_tests();
+    let read = fx.begin();
+    assert_eq!(fx.count(&read), 0);
+    let (reached, release) = fx.timer.gate(START_OF_THE_WORK);
+    // The task owns the handle: its abort drops the request and then the handle, as the end of a call does.
+    let running = ferrobase_spawn::spawn_on(fx.rt.handle(), async move { read.all(vec![text(FOR_EVER)], vec![], long()).await });
+    reached.recv_timeout(HANG_GUARD).expect("the request reaches the start of its work");
+    running.abort();
+    assert!(fx.run(running).unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    fx.wait_for_the_readers();
+    assert_eq!(fx.db.idle_readers_for_tests(), idle, "the reader is back in the pool");
+}
+
+/// A stop round that lands after the prepare of a stream and before its first step still ends the statement: SQLite
+/// clears an interrupt when the step of the first active statement starts, and the progress handler reads `stopped`.
+#[test]
+fn a_stop_round_before_the_first_step_ends_the_stream_with_server_busy() {
+    let fx = open_with(MIB as u64);
+    let read = Arc::new(fx.begin());
+    fx.run(read.open(vec![text(FOR_EVER)], vec![], long())).unwrap();
+    let (reached, release) = fx.timer.gate(START_OF_THE_WORK);
+    let running = read.clone();
+    let answer = ferrobase_spawn::spawn_on(fx.rt.handle(), async move { running.next(2).await });
+    reached.recv_timeout(HANG_GUARD).expect("the batch reaches the start of its work");
+    fx.grow_wal(64);
+    release.send(()).unwrap();
+    let error =
+        fx.run(async { tokio::time::timeout(HANG_GUARD, answer).await }).expect("the round ends the statement").unwrap().unwrap_err();
+    assert_eq!(error.code, "server_busy", "{error:?}");
+    fx.wait_for_the_readers();
+    assert_one_stopped_read(&fx);
 }
 
 #[test]

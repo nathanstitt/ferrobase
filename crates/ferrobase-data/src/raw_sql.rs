@@ -694,9 +694,26 @@ impl<'c> Fence<'c> {
         layer: authorizer::Layer,
         limits: &[(SqlLimit, i32)],
     ) -> Result<Fence<'c>, RawFailure> {
+        Fence::install_watched(conn, (end, timer), layer, limits, Vec::new())
+    }
+
+    /// As [`Fence::install`]; the progress handler also stops the statement when a flag of `flags` is set. An interrupt
+    /// that comes when no statement of the connection is active is cleared at the next step (`sqlite3_step`), so a flag
+    /// that is set before the first step still stops the statement here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fence::install`].
+    pub(crate) fn install_watched(
+        conn: &'c Connection,
+        (end, timer): (Instant, Arc<dyn HookTimer>),
+        layer: authorizer::Layer,
+        limits: &[(SqlLimit, i32)],
+        flags: Vec<Arc<AtomicBool>>,
+    ) -> Result<Fence<'c>, RawFailure> {
         let layer = authorizer::push(layer);
         authorizer::clear_last_refusal();
-        conn.progress_handler(PROGRESS_STEP, Some(move || timer.now() >= end));
+        conn.progress_handler(PROGRESS_STEP, Some(move || flags.iter().any(|flag| flag.load(Ordering::SeqCst)) || timer.now() >= end));
         let mut fence = Fence { conn, _layer: layer, limits: Vec::new() };
         for &(limit, value) in limits {
             let before = conn.set_limit(limit, value).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
