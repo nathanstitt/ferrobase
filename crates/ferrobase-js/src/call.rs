@@ -92,8 +92,7 @@ impl CallTarget {
             CallTarget::Hook { kind: HookKind::Guard, index } => ("guard", index),
             CallTarget::Hook { kind: HookKind::Before, index } => ("before", index),
             CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
-            // The registration is not served yet: a seat call fails before it reaches a runtime (`Lease::call_now`).
-            CallTarget::Hook { kind: HookKind::Seat, index } => ("beforeSeat", index),
+            CallTarget::Hook { kind: HookKind::Seat, index } => ("seat", index),
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
             CallTarget::Route { index } => ("route", index),

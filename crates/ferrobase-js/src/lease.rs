@@ -14,8 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, PackageName, Row, TxServer, User,
-    Value as RowValue,
+    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, PackageName, Row, SeatActor, SeatInput,
+    SeatUser, TxServer, User, Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -251,17 +251,15 @@ impl Lease {
     /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
     /// thread that ended).
     fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
-        // The runtime does not serve a seat hook yet: the call fails, and the write is refused (fail closed).
-        if call.kind == HookKind::Seat {
-            return (Err(HookError::Failed("the runtime does not serve a seat hook".to_string())), None);
-        }
         let input = match input_text(&call) {
             Ok(input) => input,
             Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
         };
-        // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it.
+        // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it. A seat
+        // rule has no request at all.
         let scope = match &call.input {
             HookInput::Guard { user, .. } => CallScope::Guard { user: user.clone() },
+            HookInput::Seat(_) => CallScope::Seat,
             _ => CallScope::Hook,
         };
         let target = CallTarget::Hook { kind: call.kind, index: call.index };
@@ -542,8 +540,42 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
-        // Not sent: `Lease::call_now` refuses a seat call before it makes the input.
-        HookInput::Seat(_) => {}
+        HookInput::Seat(input) => return seat_text(input),
     }
     serde_json::to_string(&Value::Object(context))
+}
+
+/// The context of a seat rule as JSON text (`client/src/server.d.ts`, `SeatContext`): `kind`, `user`, `old`, `actor` and
+/// `seats`. The runtime adds no `db`: a stub that throws `unavailable_here`.
+fn seat_text(input: &SeatInput) -> Result<String, serde_json::Error> {
+    let actor = match &input.actor {
+        SeatActor::User(id) => json!({ "kind": "user", "id": id.as_str() }),
+        SeatActor::Package(name) => json!({ "kind": "package", "name": name.as_str() }),
+        SeatActor::Cli => json!({ "kind": "cli" }),
+        SeatActor::System => json!({ "kind": "system" }),
+        // A new actor kind that this runtime does not know: the call fails, and the write is refused (fail closed).
+        _ => return Err(serde::ser::Error::custom("the actor of the seat call has a kind that the runtime does not know")),
+    };
+    let seats = &input.seats;
+    let context = json!({
+        "kind": input.kind.as_str(),
+        "user": seat_user(&input.user),
+        "old": input.old.as_ref().map_or(Value::Null, seat_user),
+        "actor": actor,
+        "seats": { "live": seats.live, "superusers": seats.superusers, "byRole": seats.by_role },
+    });
+    serde_json::to_string(&context)
+}
+
+/// A user of a seat context: the fields that a seat rule reads. Never a credential or a token.
+fn seat_user(user: &SeatUser) -> Value {
+    json!({
+        "id": user.id,
+        "role": user.role,
+        "superuser": user.superuser,
+        "disabled": user.disabled,
+        "email": user.email,
+        "username": user.username,
+        "name": user.name,
+    })
 }
