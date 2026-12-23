@@ -499,6 +499,8 @@ pub struct OptimizeReport {
     pub stat_rows_before: u64,
     /// The rows of `sqlite_stat1` after the run.
     pub stat_rows_after: u64,
+    /// The tables that the run analyzed: the `ANALYZE` statements of its debug pass.
+    pub tables_analyzed: usize,
     /// The time of the run.
     pub duration: Duration,
 }
@@ -3923,6 +3925,13 @@ pub struct Database {
     owner_role: OwnerRole,
     /// The read-only mode of the app (plan 9-1, ruling 14); the writer thread holds the same value.
     read_only: crate::ReadOnly,
+    /// The statistics generation: the writer raises it after each optimize that analyzed a table (`optimize`), and a
+    /// reader of an older generation is not reused (`Database::take_reader`). It belongs to the database: two databases
+    /// of one process never share it.
+    stats: Arc<AtomicU64>,
+    /// The readers that `take_reader` opened (`Database::readers_opened_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    readers_opened: AtomicU64,
 }
 
 /// See `Database::use_state`.
@@ -4025,10 +4034,7 @@ impl Drop for ReaderLease {
         if !reader.conn.is_autocommit() || database.lock_use().closing {
             return;
         }
-        let mut readers = lock_or_inner(&database.readers);
-        if readers.len() < database.reader_sizes.max_idle {
-            readers.push(reader);
-        }
+        database.keep_reader(reader);
     }
 }
 
@@ -4200,9 +4206,13 @@ struct Reader {
     scope: ScopeFlag,
     guarded: bool,
     triggers: TriggerMap,
+    /// The statistics generation (`Database::stats`) when the reader was opened: SQLite loads `sqlite_stat1` into a
+    /// connection when it reads the schema, and a later `ANALYZE` does not change the schema, so a reader of an older
+    /// generation can plan with older statistics.
+    stats: u64,
 }
 
-fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
+fn open_reader(dir: &Path, stats: u64) -> Result<Reader, OpenError> {
     let path = db_path(dir);
     let conn = crate::connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     // Raw SQL of server code prepares each statement on a reader first (`Database::sql`): a write of `users` is prepared
@@ -4214,7 +4224,7 @@ fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     crate::guard::register_owner_role_function(&conn, OwnerRole::default())
         .map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
-    Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default() })
+    Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default(), stats })
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
@@ -4443,27 +4453,52 @@ fn stat_rows(conn: &Connection) -> rusqlite::Result<u64> {
 
 /// `PRAGMA optimize` on the writer (design 9 of plan user-sql-read), outside a write batch: it writes only
 /// `sqlite_stat1`, which the change capture does not see (no preupdate hook and no trigger runs on it), so it makes no
-/// change row, no sequence number and no commit. `analysis_limit` bounds the rows that `ANALYZE` reads per index. It runs
-/// in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a value and
-/// an `ANALYZE` of a private table. The batch is not cached, so nothing that the scope let pass is found again outside it.
-fn optimize(conn: &Connection, scope: &ScopeFlag) -> rusqlite::Result<OptimizeReport> {
+/// change row, no sequence number and no commit. `analysis_limit` bounds the rows that `ANALYZE` reads per index.
+///
+/// The mask `0x10002` checks every table, not only those that this connection's planner marked: the writer seldom plans
+/// the reads, so the default mask would re-analyze almost nothing after the first run. A debug pass (`0x10003`) first
+/// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows and `generation` goes up, so
+/// that no pooled reader plans with the statistics of before (`Database::take_reader`).
+///
+/// It runs in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a
+/// value and an `ANALYZE` of a private table. No statement is cached, so nothing that the scope let pass is found again
+/// outside it.
+fn optimize(conn: &Connection, scope: &ScopeFlag, generation: &AtomicU64) -> rusqlite::Result<OptimizeReport> {
     let started = Instant::now();
     let stat_rows_before = stat_rows(conn)?;
-    {
+    let planned = {
         let _scope = scope.enter();
-        conn.execute_batch("PRAGMA analysis_limit = 1000; PRAGMA optimize;")?;
-    }
+        conn.execute_batch("PRAGMA analysis_limit = 1000")?;
+        let planned: Vec<String> = {
+            let mut debug = conn.prepare("PRAGMA optimize = 0x10003")?;
+            let rows = debug.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !planned.is_empty() {
+            conn.execute_batch("PRAGMA optimize = 0x10002")?;
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        planned
+    };
     let stat_rows_after = stat_rows(conn)?;
     let duration = started.elapsed();
-    tracing::info!(event = "sql_optimize", duration_ms = millis(duration), stat_rows_before, stat_rows_after, "sql_optimize");
-    Ok(OptimizeReport { stat_rows_before, stat_rows_after, duration })
+    let tables_analyzed = planned.len();
+    tracing::info!(
+        event = "sql_optimize",
+        duration_ms = millis(duration),
+        tables_analyzed,
+        stat_rows_before,
+        stat_rows_after,
+        "sql_optimize"
+    );
+    Ok(OptimizeReport { stat_rows_before, stat_rows_after, tables_analyzed, duration })
 }
 
 /// Runs `optimize` at most once in [`OPTIMIZE_INTERVAL`], before a write. A clock that went back runs it at once.
-fn optimize_when_due(conn: &Connection, scope: &ScopeFlag, last_optimize: &mut i64, now: i64) {
+fn optimize_when_due(conn: &Connection, (scope, generation): (&ScopeFlag, &AtomicU64), last_optimize: &mut i64, now: i64) {
     if now < *last_optimize || now - *last_optimize >= millis(OPTIMIZE_INTERVAL) {
         *last_optimize = now;
-        if let Err(error) = optimize(conn, scope) {
+        if let Err(error) = optimize(conn, scope, generation) {
             // The write still runs: old statistics give the plans of yesterday, which are still correct.
             tracing::error!(error = %error, "the optimize failed");
         }
@@ -4518,6 +4553,8 @@ struct WriterSide {
     next_job: Arc<AtomicU64>,
     /// The read-only mode of the app (`Database::read_only`): the writer turns it on, and refuses each write while it is on.
     read_only: crate::ReadOnly,
+    /// The statistics generation (`Database::stats`): the writer raises it after an optimize that analyzed a table.
+    stats: Arc<AtomicU64>,
 }
 
 fn writer_loop(
@@ -4529,7 +4566,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, stats } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -4669,7 +4706,7 @@ fn writer_loop(
                 }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
-                optimize_when_due(&conn, &scope, &mut last_optimize, now);
+                optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed {
@@ -4843,7 +4880,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
-                optimize_when_due(&conn, &scope, &mut last_optimize, now);
+                optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4898,7 +4935,7 @@ fn writer_loop(
                 }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
-                optimize_when_due(&conn, &scope, &mut last_optimize, now);
+                optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -5031,7 +5068,7 @@ fn writer_loop(
             WriterCommand::Optimize { span, reply } => {
                 let _entered = span.enter();
                 last_optimize = clock.now_ms();
-                let _ = reply.send(optimize(&conn, &scope).map_err(WriterError::Storage));
+                let _ = reply.send(optimize(&conn, &scope, &stats).map_err(WriterError::Storage));
             }
             WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
                 let _entered = span.enter();
@@ -6312,6 +6349,8 @@ impl Database {
         let writer_owner_role = owner_role.clone();
         let read_only = crate::ReadOnly::default();
         let writer_read_only = read_only.clone();
+        let stats = Arc::new(AtomicU64::new(0));
+        let writer_stats = stats.clone();
         // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
         let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
@@ -6352,6 +6391,7 @@ impl Database {
                                 watched,
                                 next_job: writer_next_job,
                                 read_only: writer_read_only,
+                                stats: writer_stats,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -6377,7 +6417,7 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
-        let readers = (0..reader_sizes.open).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
+        let readers = (0..reader_sizes.open).map(|_| open_reader(dir, 0)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -6402,6 +6442,9 @@ impl Database {
             next_job,
             owner_role,
             read_only,
+            stats,
+            #[cfg(any(test, feature = "test-support"))]
+            readers_opened: AtomicU64::new(0),
         })
     }
 
@@ -7600,11 +7643,7 @@ impl Database {
             return Err(QueryError::Stopped);
         }
         let _in_use = ReaderInUse::take(self);
-        let pooled = self.readers.lock().map_err(storage)?.pop();
-        let mut reader = match pooled {
-            Some(reader) => reader,
-            None => open_reader(&self.dir).map_err(|e| storage(chain_text(&e)))?,
-        };
+        let mut reader = self.take_reader().map_err(|e| storage(chain_text(&e)))?;
         if let (Some(guard), false) = (self.guard.get(), reader.guarded) {
             crate::guard::install_chain(&reader.conn, Some(*guard), &reader.scope);
             reader.guarded = true;
@@ -7652,13 +7691,44 @@ impl Database {
         if !conn.is_autocommit() || self.lock_use().closing {
             return result;
         }
-        let mut readers = self.readers.lock().map_err(storage)?;
-        // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
+        self.keep_reader(reader);
+        result
+    }
+
+    /// A reader of the current statistics generation: one of the pool, or a new one. A pooled reader of an older
+    /// generation is closed here, so that no read plans with statistics older than the last optimize that analyzed a
+    /// table. A reader in use keeps its snapshot and its statistics until it comes back.
+    fn take_reader(&self) -> Result<Reader, OpenError> {
+        // Read before the open: a raise during the open gives the new reader the older number, and it is only closed
+        // sooner.
+        let current = self.stats.load(std::sync::atomic::Ordering::SeqCst);
+        while let Some(reader) = lock_or_inner(&self.readers).pop() {
+            if reader.stats >= current {
+                return Ok(reader);
+            }
+            drop(reader);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.readers_opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open_reader(&self.dir, current)
+    }
+
+    /// Puts `reader` back in the pool, unless the pool holds `max_idle` readers already (a burst opens readers beyond
+    /// the bound; they close here) or an optimize analyzed a table since the reader was opened: then it closes.
+    fn keep_reader(&self, reader: Reader) {
+        if reader.stats < self.stats.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut readers = lock_or_inner(&self.readers);
         if readers.len() < self.reader_sizes.max_idle {
             readers.push(reader);
         }
-        drop(readers);
-        result
+    }
+
+    /// The readers that the pool opened since the open of the database (not the readers of the open itself).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn readers_opened_for_tests(&self) -> u64 {
+        self.readers_opened.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn lock_use(&self) -> std::sync::MutexGuard<'_, ReaderUse> {
@@ -7741,11 +7811,7 @@ impl Database {
     /// Takes a reader for a read as a user and puts the read in the registry, with `on_stop` as its waker.
     fn lease_reader(self: &Arc<Database>, on_stop: SyncSender<crate::user_read::ReadMsg>) -> Result<ReaderLease, DbError> {
         let in_use = ReaderInUse::take(self.clone());
-        let pooled = lock_or_inner(&self.readers).pop();
-        let mut reader = match pooled {
-            Some(reader) => reader,
-            None => open_reader(&self.dir).map_err(|error| DbError::from(&storage(chain_text(&error))))?,
-        };
+        let mut reader = self.take_reader().map_err(|error| DbError::from(&storage(chain_text(&error))))?;
         if let (Some(guard), false) = (self.guard.get(), reader.guarded) {
             crate::guard::install_chain(&reader.conn, Some(*guard), &reader.scope);
             reader.guarded = true;
@@ -9287,7 +9353,7 @@ mod tests {
         let dir = ferrobase_testlog::private_tempdir();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), 1);
-        assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
+        assert_eq!(pragma(&open_reader(dir.path(), 0).unwrap().conn), 1);
     }
 
     /// Double-quoted text is off on each connection (the ruling in the data core spec): `"x"` is a name only.
@@ -9299,7 +9365,7 @@ mod tests {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
         assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), (false, false));
-        assert_eq!(quotes(&open_reader(dir.path()).unwrap().conn), (false, false));
+        assert_eq!(quotes(&open_reader(dir.path(), 0).unwrap().conn), (false, false));
         let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
         let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));
         assert!(matches!(&missing, Err(QueryError::Storage(m)) if m.starts_with(r#"no such column: "missing""#)), "{missing:?}");

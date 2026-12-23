@@ -673,6 +673,11 @@ const ENTRIES: &[(&str, Bound)] = &[
     // Plan 9-1, Task 3: the sizes of the pool of readers, and its idle count for the tests; no row.
     ("database::Database::readers", Bound::NoRows),
     ("database::Database::idle_readers_for_tests", Bound::NoRows),
+    // Plan user-sql-read, Task 7: the statistics of the planner (`sqlite_stat1` only), the trace of the reads of a
+    // test, and the count of readers that the pool opened; no row of a collection.
+    ("database::Database::optimize_now", Bound::NoRows),
+    ("database::Database::trace_reads_for_tests", Bound::NoRows),
+    ("database::Database::readers_opened_for_tests", Bound::NoRows),
     // Plan user-sql-read: a read with SQL as a user. Each entry takes the user and runs under the read layer and the
     // fragments of that user's rules (design sections 2 to 9).
     ("database::Database::begin_user_read", Bound::User),
