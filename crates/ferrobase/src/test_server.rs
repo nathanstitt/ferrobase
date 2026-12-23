@@ -133,7 +133,7 @@ fn set_flags(set: Vec<(String, String)>, origin: &str) -> anyhow::Result<Vec<(St
 }
 
 /// What the ready line of test-server and its reset answer take from the ready value of an instance (ruling 4): `seed`
-/// (`{day, startMs, env, key}`, when the app has a seed) and `setupToken` (while no superuser exists).
+/// (`{day, startMs, utcOffsetMinutes, env, key}`, when the app has a seed) and `setupToken` (while no superuser exists).
 fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     ["seed", "setupToken"].into_iter().filter_map(|key| line.get(key).map(|value| (key.to_string(), value.clone()))).collect()
 }
@@ -141,8 +141,9 @@ fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_js
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--set <key>=<value>]...`: `serve` with a temporary data
 /// directory, the shifted clock and the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}`
 /// (with `"listeners": {"<package>.<name>": port}` when a listener is bound, `"seed": {"day": "YYYY-MM-DD", "startMs": ms,
-/// "env": name, "key": key}` when the app has a seed, and `"setupToken"` while no superuser exists) and stops at the end of
-/// its stdin or at SIGTERM or SIGINT, then removes its data directory and its build directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
+/// "utcOffsetMinutes": minutes, "env": name, "key": key}` when the app has a seed, and `"setupToken"` while no superuser
+/// exists) and stops at the end of its stdin or at SIGTERM or SIGINT, then removes its data directory and its build
+/// directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
 /// rulings 1a and 1b). `/_test/reset` opens a new instance on a new data directory under the same listener (rulings 1-3,
 /// 1d, 1e); a reset that fails stops it with an error.
 ///

@@ -511,6 +511,8 @@ async fn blocking(work: impl FnOnce() -> Result<(), PackageError> + Send + 'stat
 /// The seed of `fbtest`: one item through `put` (owned check, write and mark in one transaction) and one token in its private
 /// table, which no user can write and the seed writes again at each run.
 async fn seed_fbtest(cx: SeedContext) -> Result<(), PackageError> {
+    // The anchor of the run, for the test of the accessors (`seed_rust.rs`).
+    tracing::info!("fbtest seed clock: day {}, utcOffsetMinutes {}", cx.clock_day(), cx.utc_offset_minutes());
     blocking(move || {
         let item = keyed(&cx, "item-1")?;
         let title = format!("seeded:{}", cx.env().as_str());

@@ -85,6 +85,34 @@ pub fn set_package_clock(app: &Path, clock: &str) {
     std::fs::write(&path, package.to_string()).unwrap();
 }
 
+/// Sets `seed.clock = day` and `seed.utcOffsetMinutes = offset` in the environment of `command`.
+pub fn with_seed_clock<'a>(command: &'a mut Command, day: &str, offset: &str) -> &'a mut Command {
+    command.env("FERROBASE_SEED_CLOCK", day).env("FERROBASE_SEED_UTC_OFFSET_MINUTES", offset)
+}
+
+// The dates of the note `n1` of the fixture seed (plan seed dates, Task 4): `due: ctx.clock.at('+1d10m')`,
+// `start: ctx.clock.dayAt({ months: -3, day: 1 })` and `anchor: ctx.clock.day`. '+1d10m' is 86_400_000 + 600_000 =
+// 87_000_000 ms after the local midnight, and the local midnight is UTC midnight minus the offset × 60_000.
+//
+// 2026-01-01T00:00Z is SEED_EPOCH_MS = 1_767_225_600_000. 2026-03-15 is 31 + 28 + 14 = 73 days later:
+// 1_767_225_600_000 + 73 × 86_400_000 = 1_773_532_800_000. Offset 60: 1_773_532_800_000 − 3_600_000 + 87_000_000.
+pub const DUE_MARCH_15_PLUS_60: i64 = 1_773_616_200_000;
+// 2026-04-02 is 31 + 28 + 31 + 1 = 91 days after 2026-01-01: 1_767_225_600_000 + 91 × 86_400_000 = 1_775_088_000_000.
+// Offset 60: 1_775_088_000_000 − 3_600_000 + 87_000_000.
+pub const DUE_APRIL_2_PLUS_60: i64 = 1_775_171_400_000;
+// Offset −300: 1_775_088_000_000 + 18_000_000 + 87_000_000, 6 h (21_600_000) after offset 60.
+pub const DUE_APRIL_2_MINUS_300: i64 = 1_775_193_000_000;
+
+/// `(due, start, anchor, _version)` of the note `n1` of the environment `test` of the database `db`.
+pub fn dates_of(db: &Path) -> (i64, String, String, i64) {
+    let n1 = ferrobase_data::seed::seed_row_id("demo", "test", "n1").unwrap();
+    let notes = table(db, "demo_notes");
+    let note = notes.iter().find(|note| note["id"] == n1.as_str()).unwrap_or_else(|| panic!("no n1: {notes:?}"));
+    let text = |field: &str| note[field].as_str().unwrap_or_else(|| panic!("no text in {field}: {note:?}")).to_string();
+    let due = note["due"].as_i64().unwrap_or_else(|| panic!("no due: {note:?}"));
+    (due, text("start"), text("anchor"), note["_version"].as_i64().unwrap_or_else(|| panic!("no _version: {note:?}")))
+}
+
 fn value_json(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,

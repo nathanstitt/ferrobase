@@ -16,8 +16,9 @@ export interface TestServer {
     /**
      * The seed of the server, when the app has a seed (else `undefined`): `day` is the UTC day `YYYY-MM-DD` of the seed
      * clock and `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day;
-     * midnight of `2026-01-01` for `fixed`); `env` is the seed environment and `key` the key of the snapshot. The clock of
-     * the server starts at `startMs`. A test anchors its expected dates on it.
+     * midnight of `2026-01-01` for `fixed`); `utcOffsetMinutes` is `seed.utcOffsetMinutes` (0 by default); `env` is the
+     * seed environment and `key` the key of the snapshot. The clock of the server starts at `startMs`. A test anchors its
+     * expected dates on it.
      */
     readonly seed?: SeedStart
     /**
@@ -78,6 +79,8 @@ export interface ListenerAddress {
 export interface SeedStart {
     readonly day: string
     readonly startMs: number
+    /** `seed.utcOffsetMinutes`: the minutes that the seed's local midnight comes before UTC midnight, -840 to 840. */
+    readonly utcOffsetMinutes: number
     readonly env: string
     readonly key: string
 }
@@ -87,6 +90,9 @@ export interface ResetAnswer {
     readonly seed?: SeedStart
     readonly setupToken?: string
 }
+
+/** The most minutes of `seed.utcOffsetMinutes` either side of UTC. */
+const MAX_UTC_OFFSET_MINUTES = 840
 
 /** A user that `TestServer.signIn` made. */
 export interface SignedIn {
@@ -141,8 +147,9 @@ function listenersOf(event: object): Record<string, ListenerAddress> {
 }
 
 /**
- * The `seed` of a ready line or of a reset answer (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "env": name, "key":
- * key}`), or `undefined` when it has none. A value of another shape throws: the harness does not guess the day of a seed.
+ * The `seed` of a ready line or of a reset answer (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes":
+ * minutes, "env": name, "key": key}`), or `undefined` when it has none. A value of another shape throws: the harness does
+ * not guess the day of a seed.
  */
 function seedOf(event: object): SeedStart | undefined {
     if (!('seed' in event) || event.seed === undefined) return undefined
@@ -156,14 +163,18 @@ function seedOf(event: object): SeedStart | undefined {
         !('startMs' in given) ||
         typeof given.startMs !== 'number' ||
         !Number.isSafeInteger(given.startMs) ||
+        !('utcOffsetMinutes' in given) ||
+        typeof given.utcOffsetMinutes !== 'number' ||
+        !Number.isInteger(given.utcOffsetMinutes) ||
+        Math.abs(given.utcOffsetMinutes) > MAX_UTC_OFFSET_MINUTES ||
         !('env' in given) ||
         typeof given.env !== 'string' ||
         !('key' in given) ||
         typeof given.key !== 'string'
     ) {
-        throw new Error(`the seed is not {day, startMs, env, key}: ${JSON.stringify(given)}`)
+        throw new Error(`the seed is not {day, startMs, utcOffsetMinutes, env, key}: ${JSON.stringify(given)}`)
     }
-    return { day: given.day, startMs: given.startMs, env: given.env, key: given.key }
+    return { day: given.day, startMs: given.startMs, utcOffsetMinutes: given.utcOffsetMinutes, env: given.env, key: given.key }
 }
 
 /** The `setupToken` of a ready line or of a reset answer, or `undefined` when it has none; another value throws. */

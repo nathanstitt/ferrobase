@@ -780,6 +780,7 @@ cargo build --release -p ferrobase
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
 - An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. An `svg` import is not supported on native: React Native needs the size of an image, and the build cannot read the size of an SVG file. Such an import is the error `native_asset`. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
+- The Flow strip follows the Flow strip of Metro's Babel. A class field with no value and no decorator (`state: State;` or `x;`) is removed. Thus the class does not define it as `undefined`, and React Native's `FlatList` and `SectionList` work. A `declare` class field is the error `native_transform`, with the file, the line and the column. Metro refuses such a field too.
 - Hermes cannot compile an async generator. Thus the build lowers each async function and each async generator to generator code, as the React Native Babel preset of Metro does. The helpers of this code are in the bundle (in development, also in each patch that uses one), so the app does not need `@babel/runtime`. The build does not lower an async function for the web.
 - The Hermes compiler runs with `-w` and `-max-diagnostic-width=80`, as the Android build of React Native does. Thus a failed Hermes step shows its error, not many warnings. The flags do not change the bytecode.
 
@@ -1578,6 +1579,10 @@ export default defineSeed(async (ctx) => {
 | Member | What it does |
 |---|---|
 | `ctx.env` | The name of the environment. |
+| `ctx.clock.day` | The anchor day of the run, `YYYY-MM-DD`. See "Seed dates". |
+| `ctx.clock.utcOffsetMinutes` | The setting `seed.utcOffsetMinutes` of the run, -840 to 840. |
+| `ctx.clock.at(interval, day?)` | The moment (ms, the value of a `date` field) that `interval` gives from midnight of the anchor day, as `'-1d'` or `'+1d10m'`. `day` (`YYYY-MM-DD`) replaces the anchor day; the offset stays. |
+| `ctx.clock.dayAt(spec)` | The day (`YYYY-MM-DD`) that `spec` gives from the anchor day: `{ days }`, `{ months, day? }` or `{ years, month?, day? }`. |
 | `ctx.id(key)` | A stable id for `key` in this package and this environment. The key is 1 to 200 bytes with no control character (`seed_id_key`). The order of the code does not change the id. |
 | `ctx.newId()` | A new id from the seed stream. It is the same at each run, but it depends on the order of the calls. |
 | `ctx.put(collection, row)` | The reentrant write. `row.id` is required. See "Reentrant seeding". |
@@ -1603,9 +1608,63 @@ Core has no seed. The packages that have a seed run in dependency order: a packa
 
 ### The clock and the ids
 
-In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "env": "test", "key": "<key>"}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), the environment and the snapshot key; `startServer` gives it as `server.seed`, and `/_test/reset` answers the same `seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` and `ferrobase test-server`), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads `--set`, the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
+In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "utcOffsetMinutes": 0, "env": "test", "key": "<key>"}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), the setting `seed.utcOffsetMinutes` (see "Seed dates"), the environment and the snapshot key; `startServer` gives it as `server.seed`, and `/_test/reset` answers the same `seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` and `ferrobase test-server`), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads `--set`, the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
+
+When a server holds the data directory, `ferrobase seed` sends the run to that server (`seed.run`, see "Commands"). The run then uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not those of the env of the command. With `seed.clock = today`, the day is the UTC day of the run. To seed with another clock or offset, stop the server, or restart it with the new settings.
 
 `newId()`, `Math.random()` and `crypto.getRandomValues()` read one random stream for each environment and package. The stream is fixed, so the values are the same at each run. Codes, tokens and the keys that the server makes are random from the OS, as they are in `serve`. In a fresh run, a timer of a hook or a job (a debounce) fires at once: the seed clock jumps to it.
+
+### Seed dates
+
+Write most dates of a seed relative to one anchor day, so the data stays fresh: a task that is due tomorrow is due tomorrow on each day that you seed. A fixed date is also permitted.
+
+- **The anchor day** is the UTC day of the start of the seed clock: the day of `seed.clock = today` or `seed.clock = YYYY-MM-DD`, and `2026-01-01` for `fixed`. It is the same for each package of a run. It does not move when `Date` moves.
+- **Midnight** of the anchor day is UTC midnight minus `seed.utcOffsetMinutes`. The setting is a whole number of minutes from -840 to 840; the default is 0 (UTC). For UTC+1 set `60`, for UTC−5 set `-300`. It has the inputs of `seed.clock`, in the same order: `--set seed.utcOffsetMinutes=...` (`ferrobase dev` and `ferrobase test-server`), the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, the `.env` file, `[seed] utcOffsetMinutes` in `<data>/ferrobase.toml` (`ferrobase seed` only), then `ferrobase.seed.utcOffsetMinutes` in `package.json` (a number or a string). Another value stops the start with `invalid_config`, and the text names the key and where it was set. The offset is in the snapshot key.
+- **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one of them, with at most 6 digits each. For example `-1d`, `+10m`, `+1d10m`, `+2h30m`. A day is 24 hours. Hours above 23 and minutes above 59 are permitted. The text has at most 32 characters and no space. `ctx.clock.at(interval)` gives the ms since the epoch, which is the value of a `date` field. The value is always a whole minute.
+- **A day** (`YYYY-MM-DD`, for a `text` field) comes from `ctx.clock.dayAt(spec)`. `spec` has one of three forms:
+  - `{ days }`: the anchor day plus `days`.
+  - `{ months, day? }`: the month that is `months` after the month of the anchor day. `day` is 1 to 31 or `'end'` (the last day of the month); the default is the day of the anchor.
+  - `{ years, month?, day? }`: the year that is `years` after the year of the anchor day. `month` is 1 to 12; the default is the month of the anchor. `day` is as above.
+
+  A day after the last day of its month becomes the last day: day 31 in April gives 30 April, and 29 February in a common year gives 28 February. A field of another form, a value that is not an integer, a value out of range, and a result year outside 1 to 9999 are errors.
+- `ctx.clock.at(interval, day)` starts from midnight of `day` in place of the anchor day. The offset stays.
+
+A bad interval or spec throws the error `invalid_seed_date`, and the seed fails as for any other error (see "Reentrant seeding").
+
+```ts
+import { defineSeed } from '@ferrobase/client/seed'
+
+export default defineSeed(async (ctx) => {
+    await ctx.put('tasks/tasks', {
+        id: ctx.id('call-the-bank'),
+        title: 'Call the bank',
+        // Tomorrow at 10:10.
+        due: ctx.clock.at('+1d10h10m'),
+        // The first day of the month, three months ago.
+        start: ctx.clock.dayAt({ months: -3, day: 1 }),
+        // 09:30 on the last day of last month.
+        paid: ctx.clock.at('+9h30m', ctx.clock.dayAt({ months: -1, day: 'end' })),
+        // A fixed date.
+        opened: Date.UTC(2024, 0, 15),
+    })
+})
+```
+
+A later run with a later clock gives new dates, and `ctx.put` writes them into the rows that the seed owns. A run with the same clock and offset changes nothing.
+
+A test in Node computes the same values with `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed`. The anchor is `{ day, utcOffsetMinutes }`: the `seed` of the ready line (`server.seed` of `startServer`) fits it. The engine runs the same file, so the two values are always equal when the app has the same version of `@ferrobase/client` as the binary. In Node, a bad value throws `RangeError` and a wrong type throws `TypeError`.
+
+```ts
+import { at, dayAt } from '@ferrobase/client/seed'
+import { startServer } from '@ferrobase/client/testing'
+
+const server = await startServer({ app: '.' })
+if (server.seed === undefined) throw new Error('the app has no seed')
+expect(task.due).toBe(at('+1d10h10m', server.seed))
+expect(task.start).toBe(dayAt({ months: -3, day: 1 }, server.seed))
+```
+
+A Rust package reads the anchor with `SeedContext::clock_day()` and `SeedContext::utc_offset_minutes()`. It has no `at` or `dayAt`.
 
 ### Seed assets
 
@@ -1635,7 +1694,7 @@ A database is empty when one of these is true:
 
 A restore replaces the `files/` directory and the `secret.key` of the data directory with those of the snapshot. When the database is empty and the environment or the `.env` file gives the master key (`FERROBASE_SECRET_KEY`), `ferrobase dev --seed` and `ferrobase test-server` refuse to start (`seed_key_from_env`). The reason: the snapshot holds secrets that its own key wraps, and a start with another key cannot open them. Remove the variable for a start that seeds.
 
-The key is the SHA-256 of: the executable, the environment, the start of the clock, the migrations, the schemas, the name, kind and version of each package, the server bundle, each file of each `seed-assets/`, and the package settings that the seed gets (`pkg.<package>.<key>`, such as the env `FERROBASE_PKG_<PACKAGE>_<KEY>`). A change of one of these makes a new snapshot. A change of a file that no seed reads does not. The package secrets, the auth settings (such as `auth.urls.*`) and the other env values are not in the key, so no value of a secret is in a cache path: a seed that reads a changed secret or auth setting reuses the old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
+The key is the SHA-256 of: the executable, the environment, the start of the clock, `seed.utcOffsetMinutes`, the migrations, the schemas, the name, kind and version of each package, the server bundle, each file of each `seed-assets/`, and the package settings that the seed gets (`pkg.<package>.<key>`, such as the env `FERROBASE_PKG_<PACKAGE>_<KEY>`). A change of one of these makes a new snapshot. A change of a file that no seed reads does not. The package secrets, the auth settings (such as `auth.urls.*`), the other settings and the other env values are not in the key, so no value of a secret is in a cache path: a seed that reads a changed secret or auth setting reuses the old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
 
 ### Commands
 
@@ -1645,7 +1704,7 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 
 - A directory with no database (a new directory) gets the seeded rows, a new key (`secret.key`, unless the environment gives the master key) and its files. A run that fails leaves the directory with no database.
 - A directory with a database and no server gets a run in place.
-- When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
+- When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
 - A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
 
@@ -1684,7 +1743,7 @@ export default defineSeed(async (ctx) => {
 })
 ```
 
-A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` (or to a day `YYYY-MM-DD` for the same dates on each run) and write them with `Date.now()`. To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
+A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` (or to a day `YYYY-MM-DD` for the same dates on each run) and write them with `ctx.clock.at` and `ctx.clock.dayAt` (see "Seed dates"). To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
 
 The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
 

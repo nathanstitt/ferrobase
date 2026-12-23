@@ -520,6 +520,19 @@ impl SeedContext {
         &self.run.env
     }
 
+    /// The anchor day of the seed clock of the run, `YYYY-MM-DD`: `ctx.clock.day` of a JS seed (plan seed dates, ruling 10).
+    #[must_use]
+    pub fn clock_day(&self) -> &str {
+        &self.run.clock.day
+    }
+
+    /// `seed.utcOffsetMinutes` of the run: `ctx.clock.utcOffsetMinutes` of a JS seed. Midnight of the anchor day is UTC
+    /// midnight minus this number of minutes.
+    #[must_use]
+    pub fn utc_offset_minutes(&self) -> i16 {
+        self.run.clock.utc_offset_minutes
+    }
+
     /// `ctx.id(key)` of the package (ruling 31): the same id at each run of this package and environment. `None` for a key that
     /// is empty, above 200 bytes or holds a control character.
     #[must_use]

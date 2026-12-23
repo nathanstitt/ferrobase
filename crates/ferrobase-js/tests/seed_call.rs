@@ -11,7 +11,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::seed::{SEED_EPOCH_MS, SeedSource, seed_row_id};
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, RowId, Schema, Value};
-use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed};
+use ferrobase_js::seed::{
+    SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
+};
 use ferrobase_js::{
     Bundle, BundleModule, BundlePackage, CallError, LoadError, Pool, PoolSettings, Registrations, RuntimeSettings, RuntimeThread, TimeoutOf,
 };
@@ -243,7 +245,11 @@ fn seeded_on(
 }
 
 fn run_info() -> SeedRunInfo {
-    SeedRunInfo { env: SeedEnv::parse("test").unwrap(), run: 1 }
+    SeedRunInfo {
+        env: SeedEnv::parse("test").unwrap(),
+        run: 1,
+        clock: SeedClockInfo { day: "2026-01-01".to_string(), utc_offset_minutes: 0 },
+    }
 }
 
 impl Seeded {

@@ -176,26 +176,36 @@ it('ready_line_listeners_are_read', async () => {
     await quiet.stop()
 })
 
-// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock, the environment and the key of
-// the snapshot), and its `setupToken` is `server.setupToken`; a line with neither (an app with no seed, a superuser exists)
-// gives `undefined`, and a seed of another shape is refused.
+// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock, the offset of the seed's local
+// midnight, the environment and the key of the snapshot), and its `setupToken` is `server.setupToken`; a line with neither
+// (an app with no seed, a superuser exists) gives `undefined`, and a seed of another shape is refused.
 it('ready_line_seed_is_read', async () => {
-    const ready =
-        '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000,"env":"test","key":"k1"},"setupToken":"fb_setup_x"}'
+    const line = (seed: string, more = '') => `{"event":"ready","url":"http://127.0.0.1:1","seed":${seed}${more}}`
+    const ready = line('{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-300,"env":"test","key":"k1"}', ',"setupToken":"fb_setup_x"')
     const seeded = await startServer({ app, binary: readyStub('seeded-server.sh', ready) })
-    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, env: 'test', key: 'k1' })
+    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, utcOffsetMinutes: -300, env: 'test', key: 'k1' })
     expect(seeded.setupToken).toBe('fb_setup_x')
     await seeded.stop()
     const plain = await startServer({ app, binary: readyStub('plain-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
     expect(plain.seed).toBeUndefined()
     expect(plain.setupToken).toBeUndefined()
     await plain.stop()
-    const bad = readyStub('bad-seed-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":"1","env":"test","key":"k1"}}')
-    await expect(startServer({ app, binary: bad })).rejects.toThrow(/seed/)
-    const badDay = readyStub('bad-day-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-3-15","startMs":1773576000000,"env":"test","key":"k1"}}')
-    await expect(startServer({ app, binary: badDay })).rejects.toThrow(/seed/)
-    const noKey = readyStub('no-key-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000,"env":"test"}}')
-    await expect(startServer({ app, binary: noKey })).rejects.toThrow(/seed/)
+    const id = '"env":"test","key":"k1"'
+    const refused: [string, string][] = [
+        ['bad-seed-server.sh', `{"day":"2026-03-15","startMs":"1","utcOffsetMinutes":0,${id}}`],
+        ['bad-day-server.sh', `{"day":"2026-3-15","startMs":1773576000000,"utcOffsetMinutes":0,${id}}`],
+        ['no-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,${id}}`],
+        ['wide-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":900,${id}}`],
+        ['low-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-841,${id}}`],
+        ['part-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":1.5,${id}}`],
+        ['text-offset-server.sh', `{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":"60",${id}}`],
+        ['no-env-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":0,"key":"k1"}'],
+        ['no-key-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":0,"env":"test"}'],
+        ['number-key-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":0,"env":"test","key":1}'],
+    ]
+    for (const [name, seed] of refused) {
+        await expect(startServer({ app, binary: readyStub(name, line(seed)) }), name).rejects.toThrow(/seed/)
+    }
 })
 
 // Task 3 of plan test-e2e: `settings` reach the server as `--set` (a link template with `{origin}` is valid only when the

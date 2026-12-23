@@ -663,3 +663,44 @@ fn a_seed_converts_in_a_fresh_and_an_in_place_run() {
     assert_eq!(report["state"], "done", "{report}");
     assert_eq!(row(&db, "demo_notes", &n1).unwrap()["title"], "placed");
 }
+
+/// The seed dates of `n1` (plan seed dates, Task 4): the fixture seed puts `due: ctx.clock.at('+1d10m')`,
+/// `start: ctx.clock.dayAt({ months: -3, day: 1 })` and `anchor: ctx.clock.day`.
+mod dates {
+    use super::*;
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_APRIL_2_PLUS_60, DUE_MARCH_15_PLUS_60, dates_of, with_seed_clock};
+
+    /// A run of `ferrobase-test seed-run` with `seed.clock = day` and `seed.utcOffsetMinutes = offset` in its environment.
+    fn run_with(app: &Path, dir: &Path, more: &[&str], day: &str, offset: &str) {
+        report_of(&run(with_seed_clock(&mut seed_command(app, dir, "test", more), day, offset)));
+    }
+
+    /// Requirement 6 and ruling 15: an in-place run with a later clock rewrites the dated row (a new `_version`), a run with
+    /// the same clock changes nothing, and a run with another offset moves the moment and leaves the days.
+    #[test]
+    fn a_later_clock_rewrites_the_dated_rows() {
+        let app = fixture_app();
+        let dir = ferrobase_testlog::private_tempdir();
+        let db = db_of(dir.path());
+        run_with(app.path(), dir.path(), &[], "2026-03-15", "60");
+        let (due, start, anchor, first) = dates_of(&db);
+        // Three months before March 2026 is December 2025, day 1.
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"));
+
+        run_with(app.path(), dir.path(), &["--in-place"], "2026-04-02", "60");
+        let (due, start, anchor, second) = dates_of(&db);
+        // Three months before April 2026 is January 2026, day 1.
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_PLUS_60, "2026-01-01", "2026-04-02"));
+        assert!(second > first, "the later clock gives a new version: {first} then {second}");
+
+        run_with(app.path(), dir.path(), &["--in-place"], "2026-04-02", "60");
+        let same = (DUE_APRIL_2_PLUS_60, "2026-01-01".to_string(), "2026-04-02".to_string(), second);
+        assert_eq!(dates_of(&db), same, "the same clock changes nothing");
+
+        run_with(app.path(), dir.path(), &["--in-place"], "2026-04-02", "-300");
+        let (due, start, anchor, third) = dates_of(&db);
+        assert_eq!(due - DUE_APRIL_2_PLUS_60, 6 * 3_600_000, "the offset moves the moment by 6 h");
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"));
+        assert!(third > second, "the other offset gives a new version: {second} then {third}");
+    }
+}

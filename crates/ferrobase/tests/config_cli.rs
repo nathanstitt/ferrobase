@@ -50,7 +50,7 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.lines().any(|line| line == "packages.maxUnpackedMb = 256  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.npmToken: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "packages.npmTokens: not set"), "{stdout}");
-    for key in ["seed.clock", "seed.env", "seed.limitMs"] {
+    for key in ["seed.clock", "seed.utcOffsetMinutes", "seed.env", "seed.limitMs"] {
         assert!(stdout.lines().any(|line| line.starts_with(&format!("{key} = "))), "{key}: {stdout}");
     }
     assert!(stdout.lines().any(|line| line == "tls.port = 443  # the default"), "{stdout}");

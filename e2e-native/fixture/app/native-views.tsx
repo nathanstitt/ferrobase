@@ -1,8 +1,22 @@
 // React Native and react-native-screens components whose JS is a `codegenNativeComponent`
 // spec. Ferrobase's view-config codegen gives each one its static view config in the bundle.
 // Each component is in its own error boundary: the screen shows `ok:<name>` or `err:<name>`.
+// The two list probes are not specs. React Native's `VirtualizedList` has a typed class field with no value
+// (`state: State;`). The Flow strip must remove it (G41): defined as `undefined`, it throws "property is not
+// configurable".
 import { Component, type ReactNode, useEffect, useState } from 'react'
-import { ActivityIndicator, Modal, RefreshControl, SafeAreaView, ScrollView, Switch, Text, View } from 'react-native'
+import {
+    ActivityIndicator,
+    FlatList,
+    Modal,
+    RefreshControl,
+    SafeAreaView,
+    ScrollView,
+    SectionList,
+    Switch,
+    Text,
+    View,
+} from 'react-native'
 import { Screen, ScreenContainer } from 'react-native-screens'
 
 class Probe extends Component<{ name: string; children: ReactNode }, { error?: string }> {
@@ -22,6 +36,17 @@ class Probe extends Component<{ name: string; children: ReactNode }, { error?: s
             </View>
         )
     }
+}
+
+const LIST_DATA = ['a']
+const SECTIONS = [{ title: 's', data: ['b'] }]
+
+function renderRow({ item }: { item: string }) {
+    return <Text>{`row:${item}`}</Text>
+}
+
+function renderSectionHeader({ section }: { section: { title: string } }) {
+    return <Text>{`section:${section.title}`}</Text>
 }
 
 export default function NativeViews() {
@@ -56,6 +81,12 @@ export default function NativeViews() {
                         <Text>in screen</Text>
                     </Screen>
                 </ScreenContainer>
+            </Probe>
+            <Probe name="flatlist">
+                <FlatList style={{ height: 40 }} data={LIST_DATA} renderItem={renderRow} />
+            </Probe>
+            <Probe name="sectionlist">
+                <SectionList style={{ height: 60 }} sections={SECTIONS} renderItem={renderRow} renderSectionHeader={renderSectionHeader} />
             </Probe>
             <Probe name="modal">
                 <Modal visible={false} transparent animationType="none">

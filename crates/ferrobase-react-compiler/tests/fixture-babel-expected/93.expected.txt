@@ -2,8 +2,11 @@ import { c as _c } from "react/compiler-runtime";
 // React Native and react-native-screens components whose JS is a `codegenNativeComponent`
 // spec. Ferrobase's view-config codegen gives each one its static view config in the bundle.
 // Each component is in its own error boundary: the screen shows `ok:<name>` or `err:<name>`.
+// The two list probes are not specs. React Native's `VirtualizedList` has a typed class field with no value
+// (`state: State;`). The Flow strip must remove it (G41): defined as `undefined`, it throws "property is not
+// configurable".
 import { Component, type ReactNode, useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, RefreshControl, SafeAreaView, ScrollView, Switch, Text, View } from 'react-native';
+import { ActivityIndicator, FlatList, Modal, RefreshControl, SafeAreaView, ScrollView, SectionList, Switch, Text, View } from 'react-native';
 import { Screen, ScreenContainer } from 'react-native-screens';
 class Probe extends Component<{
   name: string;
@@ -30,8 +33,29 @@ class Probe extends Component<{
             </View>;
   }
 }
+const LIST_DATA = ['a'];
+const SECTIONS = [{
+  title: 's',
+  data: ['b']
+}];
+function renderRow({
+  item
+}: {
+  item: string;
+}) {
+  return <Text>{`row:${item}`}</Text>;
+}
+function renderSectionHeader({
+  section
+}: {
+  section: {
+    title: string;
+  };
+}) {
+  return <Text>{`section:${section.title}`}</Text>;
+}
 export default function NativeViews() {
-  const $ = _c(26);
+  const $ = _c(28);
   const [on, setOn] = useState(false);
   const [modalOpen, setModalOpen] = useState(true);
   const [shown, setShown] = useState(false);
@@ -113,21 +137,30 @@ export default function NativeViews() {
   }
   let t9;
   if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
-    t9 = <Probe name="modal"><Modal visible={false} transparent={true} animationType="none"><Text>in modal</Text></Modal></Probe>;
+    t9 = <Probe name="flatlist"><FlatList style={{
+        height: 40
+      }} data={LIST_DATA} renderItem={renderRow} /></Probe>;
     $[10] = t9;
   } else {
     t9 = $[10];
   }
-  const t10 = shown ? "modal:onShow" : "modal:notShown";
-  let t11;
-  if ($[11] !== t10) {
-    t11 = <Text>{t10}</Text>;
+  let t10;
+  if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
+    t10 = <Probe name="sectionlist"><SectionList style={{
+        height: 60
+      }} sections={SECTIONS} renderItem={renderRow} renderSectionHeader={renderSectionHeader} /></Probe>;
     $[11] = t10;
+  } else {
+    t10 = $[11];
+  }
+  let t11;
+  if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+    t11 = <Probe name="modal"><Modal visible={false} transparent={true} animationType="none"><Text>in modal</Text></Modal></Probe>;
     $[12] = t11;
   } else {
     t11 = $[12];
   }
-  const t12 = modalOpen ? "modal-state:open" : "modal-state:closed";
+  const t12 = shown ? "modal:onShow" : "modal:notShown";
   let t13;
   if ($[13] !== t12) {
     t13 = <Text>{t12}</Text>;
@@ -136,49 +169,58 @@ export default function NativeViews() {
   } else {
     t13 = $[14];
   }
-  let t14;
-  if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
-    t14 = () => setShown(true);
-    $[15] = t14;
-  } else {
-    t14 = $[15];
-  }
+  const t14 = modalOpen ? "modal-state:open" : "modal-state:closed";
   let t15;
-  if ($[16] === Symbol.for("react.memo_cache_sentinel")) {
-    t15 = <View style={{
-      marginTop: 600,
-      alignItems: "center"
-    }}><Text>modal:shown</Text></View>;
+  if ($[15] !== t14) {
+    t15 = <Text>{t14}</Text>;
+    $[15] = t14;
     $[16] = t15;
   } else {
     t15 = $[16];
   }
   let t16;
-  if ($[17] !== modalOpen) {
-    t16 = <Modal visible={modalOpen} transparent={true} animationType="none" onShow={t14}>{t15}</Modal>;
-    $[17] = modalOpen;
-    $[18] = t16;
+  if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
+    t16 = () => setShown(true);
+    $[17] = t16;
   } else {
-    t16 = $[18];
+    t16 = $[17];
   }
   let t17;
-  if ($[19] !== t11 || $[20] !== t13 || $[21] !== t16) {
-    t17 = <Probe name="modal-open">{t11}{t13}{t16}</Probe>;
-    $[19] = t11;
-    $[20] = t13;
-    $[21] = t16;
-    $[22] = t17;
+  if ($[18] === Symbol.for("react.memo_cache_sentinel")) {
+    t17 = <View style={{
+      marginTop: 600,
+      alignItems: "center"
+    }}><Text>modal:shown</Text></View>;
+    $[18] = t17;
   } else {
-    t17 = $[22];
+    t17 = $[18];
   }
   let t18;
-  if ($[23] !== t17 || $[24] !== t3) {
-    t18 = <View nativeID="MARKER_NATIVE_VIEWS" style={t2}>{t3}{t4}{t5}{t6}{t8}{t9}{t17}</View>;
-    $[23] = t17;
-    $[24] = t3;
-    $[25] = t18;
+  if ($[19] !== modalOpen) {
+    t18 = <Modal visible={modalOpen} transparent={true} animationType="none" onShow={t16}>{t17}</Modal>;
+    $[19] = modalOpen;
+    $[20] = t18;
   } else {
-    t18 = $[25];
+    t18 = $[20];
   }
-  return t18;
+  let t19;
+  if ($[21] !== t13 || $[22] !== t15 || $[23] !== t18) {
+    t19 = <Probe name="modal-open">{t13}{t15}{t18}</Probe>;
+    $[21] = t13;
+    $[22] = t15;
+    $[23] = t18;
+    $[24] = t19;
+  } else {
+    t19 = $[24];
+  }
+  let t20;
+  if ($[25] !== t19 || $[26] !== t3) {
+    t20 = <View nativeID="MARKER_NATIVE_VIEWS" style={t2}>{t3}{t4}{t5}{t6}{t8}{t9}{t10}{t11}{t19}</View>;
+    $[25] = t19;
+    $[26] = t3;
+    $[27] = t20;
+  } else {
+    t20 = $[27];
+  }
+  return t20;
 }

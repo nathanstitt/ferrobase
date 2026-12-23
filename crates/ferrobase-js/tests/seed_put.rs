@@ -12,7 +12,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::seed::{SEED_EPOCH_MS, SeedSource, seed_row_id};
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, PackageAccess, PackageName, Row, RowId, Schema, Value};
-use ferrobase_js::seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed};
+use ferrobase_js::seed::{
+    SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
+};
 use ferrobase_js::{Bundle, BundleModule, BundlePackage, CallError, Pool, PoolSettings};
 use support::{Events, HANG_GUARD, TestTimer, collect_events, shared_settings, tokio_runtime_with};
 
@@ -48,8 +50,8 @@ jobs.define('sql_seeded', async () => {
 })
 ";
 
-/// The services of a seed: none of them is used here.
-struct NoServices;
+/// The services of a seed: none of them is used here (nor in `seed_clock.rs`).
+pub(crate) struct NoServices;
 
 impl SeedServices for NoServices {
     fn create_user(&self, _package: PackageName, _run: SeedRunInfo, _args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>> {
@@ -143,7 +145,8 @@ fn notes() -> CollectionName {
 impl Seeded {
     /// The result of the run `run` of the seed of `demo`; a wait past `HANG_GUARD` fails the test.
     fn run(&self, run: i64) -> Result<(), CallError> {
-        let info = SeedRunInfo { env: SeedEnv::parse(self.env).unwrap(), run };
+        let clock = SeedClockInfo { day: "2026-01-01".to_string(), utc_offset_minutes: 0 };
+        let info = SeedRunInfo { env: SeedEnv::parse(self.env).unwrap(), run, clock };
         let package = name("demo");
         let call = self.pool.run_seed(&package, info, Duration::from_secs(3600));
         match self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await }) {

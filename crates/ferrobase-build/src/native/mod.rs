@@ -1783,6 +1783,20 @@ mod tests {
         assert!(error.contains("ios") && error.contains("android"), "{error}");
     }
 
+    /// G41 scope: a plain `.js` file outside React Native with no `@flow` comment is not Flow, so a field with no value
+    /// stays (the class defines it as `undefined`). The same file with `@flow` gets Babel's rule and loses the field.
+    #[test]
+    fn a_field_with_no_value_stays_in_a_file_that_is_not_flow() {
+        let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let id = "/a/node_modules/other/x.js";
+        let code = "class A { x }\nexport default A;\n";
+        let kept = module_transforms(id, code, None, || id.to_string()).unwrap().unwrap_or_else(|| code.to_string());
+        assert!(compact(&kept).contains("classA{x"), "{kept}");
+        let flow = format!("// @flow\n{code}");
+        let stripped = module_transforms(id, &flow, None, || id.to_string()).unwrap().unwrap_or(flow);
+        assert!(compact(&stripped).contains("classA{}"), "{stripped}");
+    }
+
     #[test]
     fn the_native_app_name_comes_from_ferrobase_native_app_name_or_the_package_name() {
         let dir = ferrobase_testlog::private_tempdir();

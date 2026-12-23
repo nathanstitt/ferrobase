@@ -885,22 +885,28 @@ fn the_session_route_takes_an_email_only() {
     server.end_stdin();
 }
 
-/// The `day` and the `startMs` of the `seed` of a ready line.
+/// The `day`, the `startMs` and the `utcOffsetMinutes` of the `seed` of a ready line (its `env` and `key` are tested
+/// apart).
 fn day_of(ready: &Value) -> Value {
-    json!({ "day": ready["seed"]["day"], "startMs": ready["seed"]["startMs"] })
+    let seed = &ready["seed"];
+    json!({ "day": seed["day"], "startMs": seed["startMs"], "utcOffsetMinutes": seed["utcOffsetMinutes"] })
 }
 
-/// T5: the ready line of a start that seeds has `seed.day` and `seed.startMs`: the day of `seed.clock` and its noon in UTC.
-/// With no `seed.clock` it is the fixed start, `2026-01-01` at midnight.
+/// T5: the ready line of a start that seeds has `seed.day`, `seed.startMs` and `seed.utcOffsetMinutes`: the day of
+/// `seed.clock`, its noon in UTC and the offset of the env. With no `seed.clock` it is the fixed start, `2026-01-01` at
+/// midnight, and with no offset it is 0.
 #[test]
 fn the_ready_line_has_the_day_of_the_seed() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let stderr = Stdio::from(std::fs::File::create(logs.path().join("day.log")).unwrap());
-    let mut day = start_test_server_with(app.path(), seeded_web(), tmp.path(), &[("FERROBASE_SEED_CLOCK", "2026-03-15")], &[], stderr);
-    assert_eq!(day_of(&day.ready), json!({ "day": "2026-03-15", "startMs": 1_773_576_000_000_i64 }), "{}", day.ready);
+    let env = [("FERROBASE_SEED_CLOCK", "2026-03-15"), ("FERROBASE_SEED_UTC_OFFSET_MINUTES", "-300")];
+    let mut day = start_test_server_with(app.path(), seeded_web(), tmp.path(), &env, &[], stderr);
+    let want = json!({ "day": "2026-03-15", "startMs": 1_773_576_000_000_i64, "utcOffsetMinutes": -300 });
+    assert_eq!(day_of(&day.ready), want, "{}", day.ready);
     day.end_stdin();
     let mut fixed = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("fixed.log"));
-    assert_eq!(day_of(&fixed.ready), json!({ "day": "2026-01-01", "startMs": 1_767_225_600_000_i64 }), "{}", fixed.ready);
+    let want = json!({ "day": "2026-01-01", "startMs": 1_767_225_600_000_i64, "utcOffsetMinutes": 0 });
+    assert_eq!(day_of(&fixed.ready), want, "{}", fixed.ready);
     fixed.end_stdin();
 }
 
@@ -911,7 +917,7 @@ fn the_package_json_gives_the_day_of_the_seed() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     common::seed::set_package_clock(app.path(), common::seed::CLOCK_DAY);
     let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("package.log"));
-    let want = json!({ "day": common::seed::CLOCK_DAY, "startMs": common::seed::CLOCK_DAY_NOON_MS });
+    let want = json!({ "day": common::seed::CLOCK_DAY, "startMs": common::seed::CLOCK_DAY_NOON_MS, "utcOffsetMinutes": 0 });
     assert_eq!(day_of(&server.ready), want, "{}", server.ready);
     server.end_stdin();
     let mut set = start_seeded(app.path(), tmp.path(), &["--set", "seed.clock=2026-04-01"], &logs.path().join("set.log"));
@@ -929,6 +935,18 @@ fn a_bad_day_stops_the_start() {
     assert!(!output.status.success(), "{:?}", output.status);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("seed.clock") && stderr.contains("invalid_config"), "{stderr}");
+}
+
+/// A `seed.utcOffsetMinutes` out of its range stops the start: the exit status is not 0 and stderr names the key.
+#[test]
+fn a_bad_utc_offset_stops_the_start() {
+    let (app, tmp) = (fixture_app(), ferrobase_testlog::private_tempdir());
+    let mut command = ferrobase(&["test-server", "--app", app.path().to_str().unwrap(), "--prebuilt", seeded_web().to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).env("FERROBASE_SEED_UTC_OFFSET_MINUTES", "841").stdin(Stdio::null());
+    let output = exit_output(&mut command);
+    assert!(!output.status.success(), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("seed.utcOffsetMinutes") && stderr.contains("invalid_config"), "{stderr}");
 }
 
 /// T4: an app with no seed writes no cache, and `/_test/session` of an email that no user has answers 404 `not_found`.
@@ -1193,8 +1211,8 @@ fn hang_guard_ms() -> i64 {
     i64::try_from(HANG_GUARD.as_millis()).unwrap()
 }
 
-/// Task 3 of plan test-e2e (rulings 4, 5, 7): the ready line of a seeded test server has `seed` with `env`, `key`, `day`
-/// and `startMs` (the key is the snapshot in the cache), and the setup token of a seed with no superuser, which R21 takes.
+/// Task 3 of plan test-e2e (rulings 4, 5, 7): the ready line of a seeded test server has `seed` with `env`, `key`, `day`,
+/// `startMs` and `utcOffsetMinutes` (the key is the snapshot in the cache), and the setup token of a seed with no superuser, which R21 takes.
 /// The clock starts at `seed.startMs`. A reset answers the same `seed` and a new setup token (the old one is refused). The
 /// token is never on stderr (ruling 5: test-server gives it on stdout only).
 #[test]
@@ -1203,7 +1221,8 @@ fn the_ready_line_and_the_reset_answer_carry_the_seed_and_the_setup_token() {
     let log = logs.path().join("one.log");
     let mut server = start_seeded(app.path(), tmp.path(), &[], &log);
     let seed = server.ready["seed"].clone();
-    let want: std::collections::BTreeSet<String> = ["day", "startMs", "env", "key"].into_iter().map(String::from).collect();
+    let want: std::collections::BTreeSet<String> =
+        ["day", "startMs", "utcOffsetMinutes", "env", "key"].into_iter().map(String::from).collect();
     assert_eq!(keys_of(&seed), want, "{seed}");
     assert_eq!(seed["env"], "test", "{seed}");
     let key = seed["key"].as_str().unwrap();

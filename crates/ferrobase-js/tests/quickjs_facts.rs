@@ -316,6 +316,10 @@ fn an_es_module_loads_in_a_second_context_with_its_own_module_state() {
 /// The JS half of the product: the module `ferrobase:runtime`.
 const SERVER_MODULE: &str = include_str!("../src/server_module.js");
 
+/// The text of `ferrobase:seed-clock`, which `ferrobase:runtime` imports. The engine declares it before the runtime module
+/// (`Engine::start_runtime`), and so do the tests.
+const SEED_CLOCK_MODULE: &str = include_str!("../../../client/src/seed-clock.js");
+
 /// The fixed text of each instance of `ferrobase:server`.
 const INSTANCE_MODULE: &str = include_str!("../src/instance.js");
 
@@ -365,6 +369,7 @@ async fn load_server_module(context: &AsyncContext, table: &Rc<RefCell<Vec<Strin
     context
         .with(|ctx| {
             let package = set_server_natives(&ctx, table);
+            Module::declare(ctx.clone(), "ferrobase:seed-clock", SEED_CLOCK_MODULE).unwrap();
             let (declared, module) = Module::declare(ctx.clone(), "ferrobase:runtime", SERVER_MODULE).and_then(Module::eval).unwrap();
             if module.finish::<()>().is_err() {
                 let (name, message, _) = caught(&ctx);
