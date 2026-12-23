@@ -28,7 +28,7 @@ use swc_ecma_transforms_base::{
     hygiene::hygiene,
     resolver,
 };
-use swc_ecma_visit::{VisitMut, VisitMutWith};
+use swc_ecma_visit::{VisitMut, VisitMutWith, VisitWith};
 
 use super::maps::{self, Stepped};
 use super::worklet_sites;
@@ -385,13 +385,222 @@ pub(crate) fn reprint(id: &str, code: &str) -> Result<String, BuildError> {
     transform(CODEGEN, id, code, spec_syntax(id), Read::Module, false, |_, _| Ok(()))
 }
 
-/// Whether the native build strips Flow types from a module: a `.js` or `.jsx` file of React Native
-/// (`react-native`, `@react-native/*`), which ship Flow source, or one that has a `@flow` comment.
+/// Whether the native build strips Flow types from a module by its name or a comment: a `.js` or `.jsx` file of React
+/// Native (`react-native`, `@react-native/*`), which ship Flow source, or one that has a `@flow` comment. Another
+/// script of `node_modules` gets the strip when its Flow parse finds Flow ([`needs_flow_strip_by_parse`]).
 pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
     let id = id.replace('\\', "/");
     let is_js = id.ends_with(".js") || id.ends_with(".jsx");
     let in_react_native = id.contains("/node_modules/react-native/") || id.contains("/node_modules/@react-native/");
     is_js && (in_react_native || code.contains("@flow"))
+}
+
+/// The message of type arguments that make a Flow file with no `@flow` comment fail ([`needs_flow_strip_by_parse`]).
+const AMBIGUOUS_TYPE_ARGUMENTS: &str =
+    "type arguments of a call in a file with Flow types and no `@flow` comment: Metro's Babel reads them as comparisons";
+
+/// Whether a script of `node_modules` that [`needs_flow_strip`] does not take gets the Flow strip, as Metro gives it:
+/// Metro's Babel preset (`@react-native/babel-preset` main.js:259-264) runs `@babel/plugin-transform-flow-strip-types`
+/// on every file with `requireDirective` off, and its Flow syntax plugin parses types with no `@flow` comment
+/// (`@babel/parser` `shouldParseTypes`: `all` or the pragma). Some packages ship Flow with no comment
+/// (`react-native-blob-util` 0.25.1). The decision is Flow-aware ([`flow_finding`]), not "the plain parse fails": some
+/// Flow is also plain JavaScript with another meaning. The scope is an id with a `/node_modules/` part (the query left
+/// out) and the extension `.js .jsx .mjs .cjs`; app and package source keep the rule of the comment.
+///
+/// `file` names the module in an error.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `flow-strip` and the place, when the file has Flow types and also
+/// type arguments of a call, a `new`, a tagged template or a JSX element ([`FlowFinding::AmbiguousTypeArguments`]):
+/// SWC's strip would give a call where Babel reads comparisons (or fails), so no output is right.
+pub(crate) fn needs_flow_strip_by_parse(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
+    let in_scope = path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext));
+    if !in_scope || needs_flow_strip(id, code) {
+        return Ok(false);
+    }
+    match flow_finding(id, code) {
+        FlowFinding::None => Ok(false),
+        FlowFinding::Flow => Ok(true),
+        FlowFinding::AmbiguousTypeArguments { line, column } => Err(BuildError::NativeTransform {
+            step: FLOW_STRIP,
+            file: file(),
+            reason: format!("line {line}, column {column}: {AMBIGUOUS_TYPE_ARGUMENTS}"),
+        }),
+    }
+}
+
+/// What SWC's Flow parse finds in a script ([`flow_finding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlowFinding {
+    /// No node that only Flow has, or the parse failed.
+    None,
+    /// Nodes that only Flow has, and no type arguments of a call, a `new`, a tagged template or a JSX element.
+    Flow,
+    /// Nodes that only Flow has, and type arguments of a call, a `new`, a tagged template or a JSX element: the first
+    /// such place (line and column from 1).
+    AmbiguousTypeArguments { line: usize, column: usize },
+}
+
+/// Parses `code` as [`strip_flow`] does (Flow with JSX, enums, components and match) and looks for a node that only
+/// Flow has ([`FlowNodes`]). A failed parse, or one with a recovered error, gives [`FlowFinding::None`]: the text goes
+/// to Rolldown unchanged, which reports its own error with the file's name.
+///
+/// Flow that is also plain JavaScript with another meaning (the decision follows SWC's Flow parse, and Babel's reading
+/// with no `@flow` comment where the two differ):
+/// - `f<T>(x)`, `new C<T>(x)`, `async<T>(x)`, ``tag<T>`s` ``: type arguments to SWC, two comparisons to Babel (its Flow
+///   rules for them need the pragma). They do not count as Flow; in a file with Flow they are an error
+///   ([`needs_flow_strip_by_parse`]). The type arguments of a JSX element (`<C<T> />`, which Babel refuses with no
+///   pragma) are treated the same way.
+/// - `async <T>(x) => y`: a generic arrow to both.
+/// - `a ? (b) : c => d`: a conditional to both.
+/// - `type`/`declare` alone on a line before a declaration, and a class member `declare` alone on a line before a
+///   field: SWC reads two statements (or two fields), or fails on `declare\nvar x = 2`; Babel reads a Flow declaration.
+///   Known difference: such a file keeps its bytes here.
+///
+/// Known gaps: SWC's parser lowers Flow's `match` and a `component` declaration to JavaScript, so a file whose only
+/// Flow is one of them (a component with no typed parameter) finds no Flow node and goes to Rolldown, which fails on it.
+pub(crate) fn flow_finding(id: &str, code: &str) -> FlowFinding {
+    GLOBALS.set(&Globals::new(), || {
+        let cm: Lrc<SourceMap> = Lrc::default();
+        let source = cm.new_source_file(FileName::Custom(id.to_string()).into(), code.to_string());
+        let mut recovered = Vec::new();
+        let Ok(program) = parse_file_as_program(&source, flow_syntax(), EsVersion::latest(), None, &mut recovered) else {
+            return FlowFinding::None;
+        };
+        if !recovered.is_empty() {
+            return FlowFinding::None;
+        }
+        let mut nodes = FlowNodes::default();
+        program.visit_with(&mut nodes);
+        match (nodes.flow, nodes.type_arguments) {
+            (false, _) => FlowFinding::None,
+            (true, None) => FlowFinding::Flow,
+            (true, Some(span)) => {
+                let at = cm.lookup_char_pos(span.lo);
+                FlowFinding::AmbiguousTypeArguments { line: at.line, column: at.col_display + 1 }
+            }
+        }
+    })
+}
+
+/// The visitor of [`flow_finding`]: `flow` when a node that only Flow has is found (a type annotation, a type
+/// parameter declaration, type arguments other than those below, a type alias, interface, enum, `declare module`,
+/// a type cast, `import type`/`typeof`, a type-only specifier, `export type`, a `declare` declaration or class field,
+/// an optional binding, `implements`, a `this` parameter); `type_arguments` is the first place of the
+/// type arguments of a call, a `new`, a tagged template or a JSX element, which do not count.
+#[derive(Default)]
+struct FlowNodes {
+    flow: bool,
+    type_arguments: Option<Span>,
+}
+
+impl FlowNodes {
+    fn type_arguments(&mut self, args: Option<&swc_ecma_ast::TsTypeParamInstantiation>) {
+        if let Some(args) = args {
+            self.type_arguments.get_or_insert(args.span);
+        }
+    }
+}
+
+/// Each method sets `flow` on a node that only Flow has, and does not visit inside it.
+macro_rules! flow_nodes {
+    ($($method:ident: $node:ident),* $(,)?) => {
+        $(fn $method(&mut self, _: &swc_ecma_ast::$node) {
+            self.flow = true;
+        })*
+    };
+}
+
+impl swc_ecma_visit::Visit for FlowNodes {
+    flow_nodes!(
+        visit_ts_type: TsType,
+        visit_ts_type_ann: TsTypeAnn,
+        visit_ts_type_param_decl: TsTypeParamDecl,
+        visit_ts_type_param_instantiation: TsTypeParamInstantiation,
+        visit_ts_expr_with_type_args: TsExprWithTypeArgs,
+        visit_ts_this_param: TsThisParam,
+        visit_ts_type_alias_decl: TsTypeAliasDecl,
+        visit_ts_interface_decl: TsInterfaceDecl,
+        visit_ts_enum_decl: TsEnumDecl,
+        visit_ts_module_decl: TsModuleDecl,
+        visit_ts_as_expr: TsAsExpr,
+        visit_ts_satisfies_expr: TsSatisfiesExpr,
+        visit_ts_type_assertion: TsTypeAssertion,
+        visit_ts_const_assertion: TsConstAssertion,
+        visit_ts_non_null_expr: TsNonNullExpr,
+        visit_ts_instantiation: TsInstantiation,
+        visit_ts_param_prop: TsParamProp,
+        visit_ts_import_equals_decl: TsImportEqualsDecl,
+        visit_ts_export_assignment: TsExportAssignment,
+        visit_ts_namespace_export_decl: TsNamespaceExportDecl,
+    );
+
+    fn visit_import_decl(&mut self, node: &swc_ecma_ast::ImportDecl) {
+        self.flow |= node.type_only;
+        node.visit_children_with(self);
+    }
+    fn visit_import_named_specifier(&mut self, node: &swc_ecma_ast::ImportNamedSpecifier) {
+        self.flow |= node.is_type_only;
+    }
+    fn visit_named_export(&mut self, node: &swc_ecma_ast::NamedExport) {
+        self.flow |= node.type_only;
+        node.visit_children_with(self);
+    }
+    fn visit_export_named_specifier(&mut self, node: &swc_ecma_ast::ExportNamedSpecifier) {
+        self.flow |= node.is_type_only;
+    }
+    fn visit_var_decl(&mut self, node: &swc_ecma_ast::VarDecl) {
+        self.flow |= node.declare;
+        node.visit_children_with(self);
+    }
+    fn visit_fn_decl(&mut self, node: &swc_ecma_ast::FnDecl) {
+        self.flow |= node.declare;
+        node.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, node: &swc_ecma_ast::ClassDecl) {
+        self.flow |= node.declare;
+        node.visit_children_with(self);
+    }
+    fn visit_class_prop(&mut self, node: &swc_ecma_ast::ClassProp) {
+        self.flow |= node.declare;
+        node.visit_children_with(self);
+    }
+    fn visit_binding_ident(&mut self, node: &swc_ecma_ast::BindingIdent) {
+        self.flow |= node.id.optional;
+        node.visit_children_with(self);
+    }
+    fn visit_array_pat(&mut self, node: &swc_ecma_ast::ArrayPat) {
+        self.flow |= node.optional;
+        node.visit_children_with(self);
+    }
+    fn visit_object_pat(&mut self, node: &swc_ecma_ast::ObjectPat) {
+        self.flow |= node.optional;
+        node.visit_children_with(self);
+    }
+    // The type arguments of these four are also plain JavaScript (see `flow_finding`): their place is kept, and the
+    // visit goes on in the other parts only.
+    fn visit_call_expr(&mut self, node: &swc_ecma_ast::CallExpr) {
+        self.type_arguments(node.type_args.as_deref());
+        node.callee.visit_with(self);
+        node.args.visit_with(self);
+    }
+    fn visit_new_expr(&mut self, node: &swc_ecma_ast::NewExpr) {
+        self.type_arguments(node.type_args.as_deref());
+        node.callee.visit_with(self);
+        node.args.visit_with(self);
+    }
+    fn visit_tagged_tpl(&mut self, node: &swc_ecma_ast::TaggedTpl) {
+        self.type_arguments(node.type_params.as_deref());
+        node.tag.visit_with(self);
+        node.tpl.visit_with(self);
+    }
+    fn visit_jsx_opening_element(&mut self, node: &swc_ecma_ast::JSXOpeningElement) {
+        self.type_arguments(node.type_args.as_deref());
+        node.name.visit_with(self);
+        node.attrs.visit_with(self);
+    }
 }
 
 /// Removes Flow types, with Flow's match and component syntax. JSX stays; Rolldown transforms it afterwards.
@@ -1110,6 +1319,114 @@ mod tests {
         // TypeScript is Rolldown's to strip.
         assert!(!needs_flow_strip("/a/node_modules/react-native/x.ts", "// @flow"));
         assert!(!needs_flow_strip("/a/node_modules/react-native-web/x.js", ""));
+    }
+
+    /// Each kind of node that only Flow has, one line each, makes the file Flow. A Flow `enum` is a node of its own
+    /// (`TsEnumDecl`). A `component` declaration is lowered by the parser: with a typed parameter its type is the Flow
+    /// node; with none it gives no Flow node (the gap named in `flow_finding`).
+    #[test]
+    fn each_flow_only_node_is_found_by_the_flow_parse() {
+        for code in [
+            "const a: number = 1;\n",
+            "function f(x?) {}\n",
+            "function f({ a }?) {}\n",
+            "function f([a]?) {}\n",
+            "function f(this: T) {}\n",
+            "function f(): void {}\n",
+            "const g = (x): number => x;\n",
+            "function f<T>(x) {}\n",
+            "const h = <T>(x) => x;\n",
+            "class C<T> {}\n",
+            "class C extends B<T> {}\n",
+            "class C implements I {}\n",
+            "class C { x: number = 1 }\n",
+            "class C { declare x: number }\n",
+            "import type { T } from './t';\n",
+            "import { type T } from './t';\n",
+            "import typeof T from './t';\n",
+            "import { typeof T } from './t';\n",
+            "export type { T } from './t';\n",
+            "export type T = number;\n",
+            "export interface I {}\n",
+            "type T = number;\n",
+            "opaque type T = number;\n",
+            "interface I {}\n",
+            "declare var x: number;\n",
+            "declare function f(): void;\n",
+            "declare class C {}\n",
+            "declare module 'm' {}\n",
+            "declare export function f(): void;\n",
+            "declare module.exports: { a: number };\n",
+            "const b = (a: any);\n",
+            "const r = a?.<T>(x);\n",
+            "enum E {A, B}\n",
+            "component Foo(x: number) { return x }\n",
+        ] {
+            assert_eq!(flow_finding("a.js", code), FlowFinding::Flow, "{code}");
+        }
+    }
+
+    /// Type arguments of a call, a `new`, an `async` call, a tagged template and a JSX element are no Flow (plain
+    /// JavaScript to Babel with no `@flow` comment), nor is plain JavaScript, a failed parse, a `component` with no
+    /// typed parameter, or a `match` with no type.
+    #[test]
+    fn plain_javascript_and_ambiguous_type_arguments_are_no_flow() {
+        for code in [
+            "const a = { b: 1 };\n",
+            "const e = <p a={1} />;\n",
+            "const r = f<T>(x);\n",
+            "const r = new C<T>(x);\n",
+            "const r = async<T>(x);\n",
+            "const r = tag<T>`s`;\n",
+            "const r = <C<T> />;\n",
+            "const r = a ? (b) : c => c;\n",
+            "const = ;\n",
+            "type\nT = 1;\n",
+            "component Foo() { return 1 }\n",
+            "const m = match (x) { 1 => true, _ => false };\n",
+        ] {
+            assert_eq!(flow_finding("a.js", code), FlowFinding::None, "{code}");
+        }
+    }
+
+    /// Flow and ambiguous type arguments: the first place of the type arguments.
+    #[test]
+    fn ambiguous_type_arguments_in_a_flow_file_have_their_place() {
+        let finding = flow_finding("a.js", "const n: number = 1;\nconst r = g(f<T>(x), new C<U>());\n");
+        assert_eq!(finding, FlowFinding::AmbiguousTypeArguments { line: 2, column: 14 });
+        let error =
+            needs_flow_strip_by_parse("/a/node_modules/p/a.js", "const n: number = 1;\nf<T>(n);\n", || "node_modules/p/a.js".into())
+                .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("node_modules/p/a.js") && text.contains("line 2, column 2") && text.contains("comparisons"), "{text}");
+    }
+
+    /// The scope of the parse decision: a script of `node_modules` (the query left out) that the name-and-comment test
+    /// does not take; not app source, not TypeScript, not React Native (the name test takes it already).
+    #[test]
+    fn the_parse_decision_takes_only_scripts_of_node_modules() {
+        let flow = "const a: number = 1;\n";
+        let name = || String::from("x");
+        for id in [
+            "/a/node_modules/p/a.js",
+            "/a/node_modules/p/a.jsx",
+            "/a/node_modules/p/a.mjs",
+            "/a/node_modules/p/a.cjs",
+            "/a/node_modules/p/a.js?v=1",
+            "C:\\a\\node_modules\\p\\a.js",
+        ] {
+            assert!(needs_flow_strip_by_parse(id, flow, name).unwrap(), "{id}");
+        }
+        for id in [
+            "/a/app/a.js",
+            "/a/node_modules/p/a.ts",
+            "/a/node_modules/p/a.tsx",
+            "/a/node_modules/p/a.json",
+            "/a/node_modules/react-native/a.js",
+        ] {
+            assert!(!needs_flow_strip_by_parse(id, flow, name).unwrap(), "{id}");
+        }
+        assert!(!needs_flow_strip_by_parse("/a/node_modules/p/a.js", "// @flow\nconst a: number = 1;\n", name).unwrap());
     }
 
     #[test]

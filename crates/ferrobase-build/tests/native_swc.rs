@@ -104,6 +104,124 @@ fn a_flow_enum_member_has_its_name_as_its_value() {
     assert_eq!(result, "A,B", "{out}");
 }
 
+/// The form of `react-native-blob-util` 0.25.1's `fs.js`: Flow types, no `@flow` comment.
+const BLOB_LIKE: &str = "// import type {X} from './types'\nfunction addCode(code: string, error: Error): Error {\n  error.code = code;\n  return error;\n}\nfunction readFile(path: string, encoding?: string = 'utf8'): Promise<any> { return Promise.resolve(path + encoding) }\nimport type { Y } from './y'\nmodule.exports = { addCode, readFile }\n";
+
+/// Metro's Babel strips Flow from every file, with no `@flow` comment needed: a script of `node_modules` whose Flow
+/// parse holds Flow types gets the strip.
+#[test]
+fn a_node_modules_script_with_flow_and_no_flow_comment_gets_the_strip() {
+    let out = native_module_for_tests("/a/node_modules/typed/fs.js", BLOB_LIKE, None).unwrap();
+    let out = out.expect("the Flow types of the script are stripped");
+    assert!(!out.contains(": string"), "{out}");
+    assert!(!out.contains("Promise<any>"), "{out}");
+    assert!(!out.contains("import type"), "{out}");
+    assert!(out.contains("function addCode(code, error)"), "{out}");
+}
+
+/// A `node_modules` script with no Flow node keeps its bytes (`None`: the hook gives Rolldown the text that it read).
+/// The type arguments of a call, a `new`, an `async` call and a tagged template (`f<T>(x)`) are types to SWC's Flow
+/// parse, but plain JavaScript (two comparisons) to Babel in a file with no `@flow` comment: they are no Flow here.
+/// `a ? (b) : c => c` is a conditional to both.
+#[test]
+fn a_node_modules_script_with_no_flow_keeps_its_bytes() {
+    for (name, code) in [
+        ("a.js", "export const a = 1 < 2;\n"),
+        ("e.js", "export const e = <p/>\n"),
+        ("call.js", "const f = 1, T = 2, x = 3;\nmodule.exports = f<T>(x);\n"),
+        ("new.js", "function C() {}\nconst T = 1, x = 2;\nmodule.exports = new C<T>(x);\n"),
+        ("async.js", "const async = 1, T = 2, x = 3;\nmodule.exports = async<T>(x);\n"),
+        ("tag.js", "const tag = 1, T = 2;\nmodule.exports = tag<T>`s`;\n"),
+        ("cond.js", "const a = 1, b = 2;\nmodule.exports = a ? (b) : c => c;\n"),
+        ("m.mjs", "export const a = { b: 1 };\n"),
+        ("c.cjs", "module.exports = { b: 1 };\n"),
+    ] {
+        let id = format!("/a/node_modules/plain/{name}");
+        assert_eq!(native_module_for_tests(&id, code, None).unwrap(), None, "{name}");
+    }
+}
+
+#[test]
+fn a_flow_mjs_and_cjs_in_node_modules_get_the_strip() {
+    for name in ["a.mjs", "a.cjs"] {
+        let id = format!("/a/node_modules/typed/{name}");
+        let out = native_module_for_tests(&id, "const a: number = 1;\nexport default a;\n", None).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{name}: the Flow types are stripped"));
+        assert!(!out.contains(": number"), "{name}: {out}");
+        assert!(out.contains("const a = 1"), "{name}: {out}");
+    }
+}
+
+/// `async <T>(x) => x` is a generic arrow to Babel with no `@flow` comment too (its Flow plugin reads it ungated).
+#[test]
+fn an_async_generic_arrow_is_flow() {
+    for code in ["export const f = async <T>(x: T) => x;\n", "export const g = async <T>(x) => x;\n"] {
+        let out = native_module_for_tests("/a/node_modules/generic/a.js", code, None).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{code}: the Flow types are stripped"));
+        assert!(!out.contains("<T>"), "{code}: {out}");
+        assert!(out.contains("async (x)=>x") || out.contains("async (x) => x"), "{code}: {out}");
+    }
+}
+
+/// Type arguments of a call, a `new`, a tagged template or a JSX element in a Flow file with no `@flow` comment:
+/// SWC's strip would keep a call, Babel reads comparisons (or fails), so no output is right and the build fails with
+/// the file and the place.
+#[test]
+fn type_arguments_in_a_flow_file_with_no_flow_comment_fail() {
+    for code in [
+        "const n: number = 1;\nmodule.exports = f<T>(n);\n",
+        "const n: number = 1;\nmodule.exports = new Map<string, number>();\n",
+        "const n: number = 1;\nmodule.exports = tag<T>`s`;\n",
+        "const n: number = 1;\nmodule.exports = <C<T> />;\n",
+    ] {
+        let id = "/a/node_modules/typed-args/index.js";
+        let error = native_module_for_tests(id, code, None).unwrap_err();
+        match &error {
+            BuildError::NativeTransform { step, file, .. } => {
+                assert_eq!((*step, file.as_str()), ("flow-strip", id), "{code}");
+            }
+            other => panic!("{code}: expected NativeTransform, got {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("node_modules/typed-args/index.js") && text.contains("line 2"), "{code}: {text}");
+    }
+}
+
+/// A `declare` field is Flow, so a file with one and no `@flow` comment gets the strip, whose class-field rule refuses
+/// it, as Metro's Flow strip does.
+#[test]
+fn a_declare_field_in_a_flow_file_with_no_flow_comment_fails() {
+    let error =
+        native_module_for_tests("/a/node_modules/declared/a.js", "class A { declare x: number }\nmodule.exports = A;\n", None).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("`declare` class field") && text.contains("node_modules/declared/a.js"), "{text}");
+}
+
+/// A record of SWC's Flow parse, not of Babel: `type` or `declare` alone on a line before a declaration, and a class
+/// member `declare` alone on a line before a field. Babel with no `@flow` comment reads a Flow declaration (and
+/// refuses `declare var x = 2` and the `declare` field). SWC reads two statements (or two fields), or fails on
+/// `declare\nvar x = 2`, so the build finds no Flow and the file keeps its bytes. A known difference; no real package
+/// writes a keyword alone on a line.
+#[test]
+fn keyword_statements_on_two_lines_follow_the_swc_flow_parse() {
+    for code in ["var type = 1, T;\ntype\nT = 1;\n", "var declare = 1, x;\ndeclare\nvar x = 2;\n", "class A { declare\n x = 1 }\n"] {
+        assert_eq!(native_module_for_tests("/a/node_modules/keywords/a.js", code, None).unwrap(), None, "{code}");
+    }
+}
+
+/// App source keeps the rule of a `@flow` comment: Rolldown reports the file.
+#[test]
+fn an_app_script_with_flow_and_no_flow_comment_is_not_stripped() {
+    assert_eq!(native_module_for_tests("/a/app/x.js", BLOB_LIKE, None).unwrap(), None);
+}
+
+/// A script that is neither JavaScript nor Flow keeps its text, and Rolldown reports its own parse error with the
+/// file's name, not a `flow-strip` error.
+#[test]
+fn a_node_modules_script_that_is_broken_js_is_left_to_rolldown() {
+    assert_eq!(native_module_for_tests("/a/node_modules/broken/x.js", "const = ;", None).unwrap(), None);
+}
+
 #[test]
 fn block_scoping_gives_each_loop_turn_its_own_binding() {
     let out = lower_block_scoping_for_tests("var f=[];for(let i=0;i<2;i++){f.push(()=>i)}", false).unwrap();

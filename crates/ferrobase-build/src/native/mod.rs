@@ -1243,9 +1243,9 @@ fn plugin(
 ///
 /// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
 /// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
-/// build reads as Flow ([`is_flow_module`]: the Flow strip's test, `@flow` anywhere in a `.js` file, or a spec that is
-/// not TypeScript), because the compiler's parser refuses Flow; the report counts such a module of app or package
-/// source as a Flow file. A spec in TypeScript is read; the compiler keeps the props interface and
+/// build reads as Flow ([`reads_as_flow`]: the Flow strip's test, `@flow` anywhere in a `.js` file, a spec that is
+/// not TypeScript, or a client package's companion under `node_modules` whose Flow parse finds Flow), because the
+/// compiler's parser refuses Flow; the report counts such a module of app or package source as a Flow file. A spec in TypeScript is read; the compiler keeps the props interface and
 /// the `codegenNativeComponent` call, which are outside each function, so the codegen reads them after it. One's
 /// patches and uniwind's edits are for files of `node_modules`, which the compiler never reads.
 ///
@@ -1286,10 +1286,12 @@ pub(crate) fn compile(
     id: &str,
     code: &str,
     worklets_version: Option<&str>,
-    file: impl FnOnce() -> String,
+    file: impl Fn() -> String,
 ) -> Result<Option<crate::react_compiler::Module>, BuildError> {
     let Some(step) = step else { return Ok(None) };
-    if is_flow_module(id, code) {
+    // Only source that the compiler reads gets the parse here (a client package's companion under `node_modules`):
+    // the other files of `node_modules` get their decision once, in `module_transforms`.
+    if is_flow_module(id, code) || (step.wants(id, code) && swc::needs_flow_strip_by_parse(id, code, &file)?) {
         step.flow(id);
         return Ok(None);
     }
@@ -1374,10 +1376,21 @@ fn on_web(error: BuildError) -> BuildError {
     }
 }
 
-/// Whether the native build reads the module `id` as Flow: the Flow strip's test, or a spec that is not
-/// TypeScript (the codegen parses it as Flow, also with no `@flow` comment).
+/// Whether the native build reads the module `id` as Flow by its name or a comment: the Flow strip's test, or a spec
+/// that is not TypeScript (the codegen parses it as Flow, also with no `@flow` comment). [`reads_as_flow`] adds the
+/// Flow parse of a script of `node_modules`.
 fn is_flow_module(id: &str, code: &str) -> bool {
     swc::needs_flow_strip(id, code) || (swc::is_codegen_spec(id, code) && swc::is_flow_spec(id))
+}
+
+/// Whether the native build reads the module `id` as Flow: [`is_flow_module`], or a script of `node_modules` whose Flow
+/// parse finds Flow (`swc::needs_flow_strip_by_parse`). `file` names the module in an error.
+///
+/// # Errors
+///
+/// The error of `swc::needs_flow_strip_by_parse`.
+fn reads_as_flow(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
+    Ok(is_flow_module(id, code) || swc::needs_flow_strip_by_parse(id, code, file)?)
 }
 
 /// The SWC transforms that the native build runs on the module `id` (after One's patches and React
@@ -1393,15 +1406,16 @@ pub(crate) fn module_transforms(
     worklets_version: Option<&str>,
     file: impl FnOnce() -> String,
 ) -> Result<Option<String>, BuildError> {
+    let file = std::cell::LazyCell::new(file);
     let is_spec = swc::is_codegen_spec(id, code);
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
-    let flow = is_flow_module(id, code);
+    let flow = reads_as_flow(id, code, || file.clone())?;
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
         return Ok(None);
     }
-    native_transforms(&file(), code, is_spec, flow, worklets).map(Some)
+    native_transforms(&file, code, is_spec, flow, worklets).map(Some)
 }
 
 /// Whether the module `id` gets the worklets pass (when the app has `react-native-worklets`): the gate
@@ -1471,7 +1485,7 @@ fn source_transforms_mapped(
     let compiled = compile(step, id, code, worklets_version, || file.clone())?;
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
     let is_spec = swc::is_codegen_spec(id, code);
-    let flow = is_flow_module(id, code);
+    let flow = reads_as_flow(id, code, || file.clone())?;
     let worklets = worklets_version.filter(|_| needs_worklets(id, code, is_spec, flow));
     if !is_spec && !flow && worklets.is_none() {
         return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
@@ -1851,6 +1865,51 @@ mod tests {
         let flow = format!("// @flow\n{code}");
         let stripped = module_transforms(id, &flow, None, || id.to_string()).unwrap().unwrap_or(flow);
         assert!(compact(&stripped).contains("classA{}"), "{stripped}");
+    }
+
+    /// A client package's companion under `node_modules` is source that React Compiler reads. A companion script with
+    /// Flow and no `@flow` comment is Flow to the build (the Flow parse), so the compiler does not read it (its parser
+    /// would refuse the types, a `react_compiler_failed` warning): the report counts a Flow file, and the strip runs.
+    #[test]
+    fn a_flow_companion_with_no_flow_comment_is_not_compiled() {
+        use crate::react_compiler::{Build, CompileWatch, Step};
+        let dir = ferrobase_testlog::private_tempdir();
+        let app = dir.path().canonicalize().unwrap();
+        let companion = app.join("node_modules/@acme/notes-client");
+        std::fs::create_dir_all(companion.join("routes")).unwrap();
+        std::fs::write(app.join("package.json"), "{\"name\": \"t\"}").unwrap();
+        std::fs::write(companion.join("package.json"), "{\"name\": \"@acme/notes-client\"}").unwrap();
+        let package = crate::ClientPackage {
+            name: "notes".into(),
+            version: "1.0.0".into(),
+            dir: companion.clone(),
+            companion: Some("@acme/notes-client".into()),
+            companion_missing: None,
+            routes: Some("routes".into()),
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: std::collections::BTreeMap::new(),
+            slots: Vec::new(),
+            help_tokens: std::collections::BTreeMap::new(),
+            config_bools: Vec::new(),
+        };
+        let watch = CompileWatch::new().with_client_packages(vec![package]);
+        let step = Step::new(&app, false, Build::Native, None).unwrap().watched(&watch);
+        let id = companion.join("routes/index.js").display().to_string();
+        let code =
+            "export default function Index(props: { label: string }): string {\n  const text = props.label + ' x';\n  return text;\n}\n";
+        assert!(step.wants(&id, code), "the test needs a companion file that the compiler reads");
+        let out = source_transforms(Some(&step), &id, code, None, || id.clone()).unwrap();
+        let out = out.expect("the companion is stripped");
+        assert!(!out.contains(": string") && out.contains("function Index(props)"), "{out}");
+        let (report, _) = step.finish();
+        assert_eq!((report.flow_files, report.failed_files, report.compiled_files + report.unchanged_files), (1, 0, 0), "{report:?}");
     }
 
     #[test]
