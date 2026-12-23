@@ -219,7 +219,8 @@ async fn a_write_of_with_actor_records_the_user_with_full_authority() {
 }
 
 /// J4 (design 4.4): server code with full authority cannot write `audit`: `db.sql` insert, update and delete, `tx.sql`
-/// in a transaction, and `db.create('audit', …)` each fail with `audit_read_only`, and no audit row changes.
+/// in a transaction, and `db.create('audit', …)` each fail with `audit_read_only`, and no audit row changes. A
+/// transaction that catches the refusal of its `tx.sql` and writes on fails whole at its commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_code_cannot_write_the_audit_log() {
     let code = "jobs.define('forge', async () => {
@@ -231,6 +232,11 @@ async fn server_code_cannot_write_the_audit_log() {
     await attempt(() => db.sql`DELETE FROM audit`)
     await attempt(() => db.transaction(async (tx) => { await tx.sql`DELETE FROM audit` }))
     await attempt(() => db.create('audit', { at: 1, op: 'create', collection: 'notes/results', record: 'x', actor_kind: 'system', changes: {} }))
+    // A transaction that catches the refusal and goes on fails whole at its commit.
+    await attempt(() => db.transaction(async (tx) => {
+        try { await tx.sql`DELETE FROM audit` } catch (error) { }
+        await tx.create('notes/results', { name: 'caught' })
+    }))
     await db.create('notes/results', { name: codes.join(' ') })
 })
 ";
@@ -238,7 +244,7 @@ async fn server_code_cannot_write_the_audit_log() {
     server.enqueue("forge", "{}");
     server.idle().await;
 
-    let refused = ["audit_read_only"; 5].join(" ");
+    let refused = ["audit_read_only"; 6].join(" ");
     assert_eq!(server.results(), [refused.as_str(), "seed"]);
     let own = || row("notes/results", "create", "job", None);
     assert_eq!(server.audited(), [own(), own()]);

@@ -2693,6 +2693,8 @@ pub(crate) enum Begun<'c> {
 /// in the same transaction: a repeat runs nothing, no hook either.
 pub(crate) fn begin_batch<'c>(conn: &'c mut Connection, key: Option<&Keyed>) -> Result<Begun<'c>, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    // A refused write of `audit` before this transaction (a closure of the writer) is not of this write.
+    crate::audit::clear_refusal();
     if let Some(Keyed { user, key, hash }) = key
         && let Some(stored) = lookup_key(&tx, user, key)?
     {
@@ -2793,6 +2795,7 @@ fn write_batch(
         let current = batch.seq - 1;
         let current = u64::try_from(current).map_err(|e| write_storage(format!("the sequence number {current} is out of range: {e}")))?;
         if ran_also {
+            audit_refused()?;
             // Only private tables of `also` can have changed: they are not collections, so no new number and no commit
             // event, as a system write that changed private tables only (`system_batch`).
             tx.commit().map_err(write_storage)?;
@@ -2870,6 +2873,12 @@ fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(Collec
     Ok(stored)
 }
 
+/// `audit_read_only` when a statement of the write transaction tried to write the audit log, also when the caller ignored
+/// the error of that statement (an `also` step, server code that caught it): the whole write rolls back (design 4.4).
+fn audit_refused() -> Result<(), WriteError> {
+    if crate::audit::take_refusal() { Err(WriteError::AuditReadOnly) } else { Ok(()) }
+}
+
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
 /// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
 /// the commit. `stored` is what a job key stores beside its number ([`StoredAnswer`]): the answer as it is at the
@@ -2893,6 +2902,7 @@ pub(crate) fn finish_batch(
     if let Some(gone) = transaction_gone(&tx) {
         return Err(gone);
     }
+    audit_refused()?;
     // A named actor is read in this transaction: a disable that committed before it is seen.
     crate::audit::check_actor(&tx, audit.actor)?;
     // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
@@ -3105,6 +3115,7 @@ fn system_batch(
     // A seed put whose row keeps its values (`quiet_unchanged`) commits its mark only, as `ctx.put` does (the T5 ruling of
     // plan 4d). Its UPDATE touched no `_version` or `_seq`, so the row stays as it was.
     if !had_ops && (feed.capture.recorded() == 0 || (quiet_unchanged && !has_net_change(feed))) {
+        audit_refused()?;
         // Only private tables changed: they are not collections, so no new number and no commit event.
         tx.commit().map_err(write_storage)?;
         return Ok((number(seq - 1)?, false));

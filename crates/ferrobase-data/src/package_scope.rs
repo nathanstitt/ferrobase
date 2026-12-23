@@ -94,7 +94,8 @@ impl PackageScope {
     }
 
     /// The decision for a read or a write (`writes`) of `table`. The audit log is a table of core that a package reads and
-    /// never writes (design 4.4).
+    /// never writes (design 4.4). Load-bearing second line: the layer of the connection (`audit::read_only_layer`)
+    /// refuses the same write, and this check holds if a later change of that layer misses a case. Keep both.
     fn judge_table(&self, table: &str, reach: Reach, writes: bool) -> Result<(), String> {
         let lower = table.to_ascii_lowercase();
         if writes && lower == crate::audit::AUDIT_COLLECTION {

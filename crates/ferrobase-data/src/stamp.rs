@@ -255,17 +255,24 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: 
         }
         // The rows of the audit log that this commit wrote: only the core writes that table, and only this fixed statement
         // runs while the pass lives.
-        let _pass = crate::audit::is_audit(name).then(crate::audit::AuditPass::enter);
+        let audit = crate::audit::is_audit(name);
+        let _pass = audit.then(crate::audit::AuditPass::enter);
+        // The statement of `audit` is not cached: a cached statement keeps the pass that it was prepared with, and later
+        // code that prepares the same text would find it and pass the authorizer.
+        let run = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+            if audit {
+                conn.prepare(sql).and_then(|mut statement| statement.execute(params))
+            } else {
+                conn.prepare_cached(sql).and_then(|mut statement| statement.execute(params))
+            }
+        };
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
         let changed = match version {
-            None => {
-                let sql = format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table());
-                conn.prepare_cached(&sql).and_then(|mut statement| statement.execute(rusqlite::params![seq, id]))
-            }
-            Some(version) => {
-                let sql = format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1, \"{VERSION}\" = ?2 WHERE \"id\" = ?3", name.table());
-                conn.prepare_cached(&sql).and_then(|mut statement| statement.execute(rusqlite::params![seq, version, id]))
-            }
+            None => run(&format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table()), rusqlite::params![seq, id]),
+            Some(version) => run(
+                &format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1, \"{VERSION}\" = ?2 WHERE \"id\" = ?3", name.table()),
+                rusqlite::params![seq, version, id],
+            ),
         }
         .map_err(|e| WriteError::Storage(format!("collection \"{name}\": the sequence number of a changed row cannot be set: {e}")))?;
         // A row that the capture saw but the table no longer holds would be a silent gap for a client.

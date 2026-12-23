@@ -218,7 +218,70 @@ fn an_also_step_and_a_writer_closure_cannot_write_audit() {
     let closure = fx.db.with_writer(|conn| conn.execute("DELETE FROM audit", [])).unwrap();
     assert!(closure.is_err(), "a writer closure deleted audit rows: {closure:?}");
     assert_eq!(fx.audit_rows(), before);
-    fx.db.with_writer(|conn| conn.execute_batch("DROP TABLE audit")).unwrap().unwrap();
+}
+
+/// G4b: an `also` step that ignores the error of its refused write of `audit` and returns `Ok` still fails the whole
+/// write with `audit_read_only`: its ops roll back.
+#[test]
+fn an_also_step_that_ignores_the_refusal_fails_the_write() {
+    let fx = open();
+    let before = fx.audit_rows();
+    let refused = fx
+        .db
+        .system_write(vec![insert("i2", "second")], |tx| {
+            let _ignored = tx.execute("DELETE FROM audit", []);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(refused.code(), "audit_read_only", "{refused}");
+    assert_eq!(fx.title("i2"), None);
+    assert_eq!(fx.audit_rows(), before);
+    // The mark of the refusal does not reach the next write.
+    fx.db.write_as(&Authority::Full, vec![insert("i3", "third")]).unwrap();
+    assert_eq!(fx.title("i3").as_deref(), Some("third"));
+}
+
+/// G4c: no code outside the core changes the table `audit` itself: a drop, a rename (then a delete of the renamed rows
+/// and a rename back), a trigger on it (SQLite would compile its body into the audit writer's insert), and a TEMP table
+/// or a view with its name are refused, in a writer closure and in an `also` step.
+#[test]
+fn the_table_of_the_audit_log_cannot_be_dropped_renamed_or_given_a_trigger() {
+    let fx = open();
+    let before = fx.audit_rows();
+    for text in [
+        "DROP TABLE audit",
+        "ALTER TABLE audit RENAME TO audit_old; DELETE FROM audit_old; ALTER TABLE audit_old RENAME TO audit",
+        "ALTER TABLE audit ADD COLUMN extra TEXT",
+        "CREATE TRIGGER audit_wipe AFTER INSERT ON audit BEGIN DELETE FROM audit; END",
+        "CREATE TEMP TRIGGER audit_wipe AFTER INSERT ON main.audit BEGIN SELECT 1; END",
+        "CREATE TEMP TABLE audit (id TEXT)",
+        "CREATE TEMP VIEW audit AS SELECT 1 AS id",
+    ] {
+        let closure = fx.db.with_writer(move |conn| conn.execute_batch(text)).unwrap();
+        assert!(closure.is_err(), "a writer closure ran {text}");
+        let also = fx.db.system_write(Vec::new(), move |tx| tx.execute_batch(text).map_err(WriteError::from)).unwrap_err();
+        assert_eq!(also.code(), "audit_read_only", "{text}: {also}");
+    }
+    assert_eq!(fx.audit_rows(), before);
+    // The audit writer still writes after them: no trigger and no shadow table took its insert.
+    fx.db.write_as(&Authority::Full, vec![retitle("i1", "second")]).unwrap();
+    assert_eq!(fx.audit_rows().len(), before.len() + 1);
+}
+
+/// G4d: the stamp of the audit rows is not cached with its pass: a writer closure that prepares the same text (with the
+/// statement cache) after a commit is refused.
+#[test]
+fn the_stamp_statement_of_audit_is_not_found_in_the_cache() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![retitle("i1", "second")]).unwrap();
+    let before = fx.audit_rows();
+    for text in
+        ["UPDATE \"audit\" SET \"_seq\" = ?1, \"_version\" = ?2 WHERE \"id\" = ?3", "UPDATE \"audit\" SET \"_seq\" = ?1 WHERE \"id\" = ?2"]
+    {
+        let closure = fx.db.with_writer(move |conn| conn.prepare_cached(text).map(|_| ())).unwrap();
+        assert!(closure.is_err(), "a writer closure found the cached statement {text}");
+    }
+    assert_eq!(fx.audit_rows(), before);
 }
 
 /// G5: the SQL of a Rust package (`PackageDb::write`) that writes `audit` is refused with `audit_read_only`; its read of

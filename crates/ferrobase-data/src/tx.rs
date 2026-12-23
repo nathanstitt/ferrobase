@@ -538,6 +538,12 @@ pub(crate) fn serve_transaction(
         }
         (_, refused) => refused,
     };
+    // A statement of the transaction that tried to write the audit log fails the whole transaction, also when the server
+    // code caught its error (design 4.4).
+    let refused = match (&stop, refused) {
+        (Stop::Commit(..), None) if crate::audit::take_refusal() => Some(WriteError::AuditReadOnly),
+        (_, refused) => refused,
+    };
     log_slow(&batch.clock, &limits, origin);
     match (stop, refused) {
         (Stop::Commit(reply, _, keyed), Some(error)) => {

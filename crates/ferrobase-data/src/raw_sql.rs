@@ -387,7 +387,8 @@ struct Seen {
 /// does names that trigger: the statement of server code does not name the table.
 fn writable(table: &str, database: Option<&str>, accessor: Option<&str>, prepared: bool, auth_triggers: &[&str]) -> Result<(), String> {
     // The audit log is a table of core, which the peer check lets through: only the core writes it (design 4.4), also from
-    // a trigger that the statement runs.
+    // a trigger that the statement runs. Load-bearing second line: the layer of the connection (`audit::read_only_layer`)
+    // refuses the same write, and this check holds if a later change of that layer misses a case. Keep both.
     if table.eq_ignore_ascii_case(crate::audit::AUDIT_COLLECTION) {
         return Err(crate::audit::READ_ONLY_MESSAGE.to_string());
     }

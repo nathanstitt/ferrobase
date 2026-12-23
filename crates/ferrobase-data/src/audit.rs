@@ -164,8 +164,8 @@ thread_local! {
 /// core holds one, around fixed statements of its own: the audit writer ([`write_rows`]), the stamp of the audit rows of
 /// a commit, and one step of the retention trim ([`trim_step`]); the uninstall of a package will take one around its
 /// delete of the rows of the package. No statement of a caller (raw SQL, an `also` step, a package, a hook) runs while
-/// one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass when a cache holds
-/// it: each holder prepares only its own fixed text, which no other code runs.
+/// one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass, so no holder puts
+/// its statement in a statement cache: other code that prepared the same text would find it there.
 pub(crate) struct AuditPass {
     // The count is of this thread: the value must be dropped on it.
     _thread: PhantomData<*const ()>,
@@ -184,31 +184,59 @@ impl Drop for AuditPass {
     }
 }
 
+thread_local! {
+    /// True when the layer refused a statement of this thread since the last [`clear_refusal`]. A caller can ignore the
+    /// error of a refused statement (an `also` step that drops the result, server code that catches the error in a
+    /// transaction): the writer reads this at the commit ([`take_refusal`]) and fails the whole write.
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Forgets an earlier refusal of this thread: the writer calls it when a write transaction begins.
+pub(crate) fn clear_refusal() {
+    REFUSED.with(|refused| refused.set(false));
+}
+
+/// True when the layer refused a statement of this thread since the last [`clear_refusal`]; it clears the mark.
+pub(crate) fn take_refusal() -> bool {
+    REFUSED.with(|refused| refused.replace(false))
+}
+
 /// The layer of the authorizer chain of each connection ([`crate::authorizer::install`]) that keeps the audit log
-/// read-only (design 4.4): with no [`AuditPass`] on the thread, it refuses each insert, update and delete of a table
-/// named `audit` in any database and any letter case, also inside a trigger (a trigger that a package migration made
-/// on its own table, plan risk R7) and inside a foreign-key action. It refuses nothing else.
+/// read-only (design 4.4). With no [`AuditPass`] on the thread it refuses, for a table named `audit` in any database and
+/// any letter case:
+/// - each insert, update and delete of its rows, also inside a trigger (a trigger that a package migration made on its
+///   own table, plan risk R7) and inside a foreign-key action;
+/// - a drop or an alter (a rename, then a delete of the renamed rows, then a rename back) of the table, and a trigger
+///   made or dropped on it: SQLite compiles the body of a trigger on `audit` into the audit writer's insert, while the
+///   writer holds its pass;
+/// - a TEMP table or a view with the name, which an unqualified `audit` would find first.
 ///
-/// `DROP TABLE` reports a delete of the dropped table right after the drop: that delete is the drop, not a write of rows,
-/// and the other layers judge the drop itself (raw SQL and a package change no schema).
+/// It refuses nothing else: the core migration makes the table and its indexes. Each refusal marks the thread
+/// ([`take_refusal`]).
 pub(crate) fn read_only_layer() -> crate::authorizer::Layer {
-    let mut dropping = false;
     Box::new(move |context: &AuthContext<'_>| {
         let audit = |table: &str| table.eq_ignore_ascii_case(AUDIT_COLLECTION);
-        let was_dropping = std::mem::replace(&mut dropping, false);
-        match context.action {
-            AuthAction::DropTable { table_name } | AuthAction::DropTempTable { table_name } if audit(table_name) => {
-                dropping = true;
-                Ok(())
-            }
-            AuthAction::Delete { table_name } if audit(table_name) && was_dropping => Ok(()),
-            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
-                if audit(table_name) && PASSES.with(Cell::get) == 0 =>
-            {
-                Err(READ_ONLY_MESSAGE.to_string())
-            }
-            _ => Ok(()),
+        let guarded = match context.action {
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+            | AuthAction::DropTable { table_name }
+            | AuthAction::DropTempTable { table_name }
+            | AuthAction::AlterTable { table_name, .. }
+            | AuthAction::CreateTrigger { table_name, .. }
+            | AuthAction::CreateTempTrigger { table_name, .. }
+            | AuthAction::DropTrigger { table_name, .. }
+            | AuthAction::DropTempTrigger { table_name, .. }
+            | AuthAction::CreateTempTable { table_name }
+            | AuthAction::CreateView { view_name: table_name, .. }
+            | AuthAction::CreateTempView { view_name: table_name, .. } => audit(table_name),
+            _ => false,
+        };
+        if guarded && PASSES.with(Cell::get) == 0 {
+            REFUSED.with(|refused| refused.set(true));
+            return Err(READ_ONLY_MESSAGE.to_string());
         }
+        Ok(())
     })
 }
 

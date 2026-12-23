@@ -237,6 +237,25 @@ fn a_package_trigger_that_names_audit_is_refused() {
     up(&mut conn, &[core_with_audit(), notes(), crm_with(twin)]).expect("a literal passes");
 }
 
+/// Design 4.4: a package migration cannot alter or drop the table `audit` (a table of core), nor write its rows; nothing
+/// of the run stays.
+#[test]
+fn a_package_migration_cannot_alter_drop_or_write_audit() {
+    for change in
+        ["ALTER TABLE audit ADD COLUMN crm_x TEXT;", "ALTER TABLE audit RENAME TO crm_audit;", "DROP TABLE audit;", "DELETE FROM audit;"]
+    {
+        let mut conn = open();
+        let error = up(&mut conn, &[core_with_audit(), notes(), crm_with(change)]).expect_err(change);
+        let refused = match &error {
+            RunError::CoreTableChanged { table, .. } => table == "audit",
+            RunError::Sql { source, .. } => source.to_string().contains("audit_read_only") || source.to_string().contains("not authorized"),
+            _ => false,
+        };
+        assert!(refused, "{change}: {error:?}");
+        assert!(ledger(&conn).is_empty(), "{change}");
+    }
+}
+
 /// The names of a table are SQLite identifiers: case does not matter, and `main.` names the same table.
 #[test]
 fn the_owner_checks_ignore_case_and_the_schema_prefix() {
