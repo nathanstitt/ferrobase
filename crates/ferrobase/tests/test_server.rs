@@ -1096,6 +1096,25 @@ fn the_session_route_takes_an_email_only() {
     server.end_stdin();
 }
 
+/// Ruling 26 of plan test-e2e: a test server computes the hash of its executable (a part of the snapshot key) one time,
+/// not at each reset: the start and three resets log `binary_id_computed` one time, and each reset restores the same key.
+#[test]
+fn the_hash_of_the_executable_is_computed_one_time_for_each_test_server() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let log = logs.path().join("one.log");
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &log);
+    let key = server.ready["seed"]["key"].clone();
+    assert!(key.is_string(), "{}", server.ready);
+    for _ in 0..3 {
+        let (status, answer) = reset_of(&server);
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["seed"]["key"], key, "{answer}");
+    }
+    assert!(server.end_stdin().success());
+    let text = read_log(&log);
+    assert_eq!(text.lines().filter(|line| line.contains("binary_id_computed")).count(), 1, "{text}");
+}
+
 /// The `day`, the `startMs` and the `utcOffsetMinutes` of the `seed` of a ready line (its `env` and `key` are tested
 /// apart).
 fn day_of(ready: &Value) -> Value {

@@ -50,6 +50,30 @@ pub struct SeedOnStart {
     pub utc_offset_minutes: i16,
     /// The call limit and the turn limit of a seed (ruling 46).
     pub limit: Duration,
+    /// The hash of the running executable for the snapshot key, computed at most one time for this value and its clones.
+    pub binary: BinaryId,
+}
+
+/// The hex SHA-256 of the running executable (a part of the snapshot key), computed on first use and then kept (ruling
+/// 41; plan test-e2e, ruling 26). The clones of one value share the result: `test-server` opens each reset with a clone of
+/// the settings of its start, so the start and its resets compute it one time. It is a value of the start, not a static.
+/// `dev --seed` and the hidden `seed-snapshot` command seed one time for each process, so they need no more than this.
+#[derive(Debug, Clone, Default)]
+pub struct BinaryId(Arc<tokio::sync::OnceCell<String>>);
+
+impl BinaryId {
+    /// The hash: the kept one, or a new one on the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// The executable cannot be found or read.
+    pub(crate) async fn get(&self) -> anyhow::Result<String> {
+        let id = self
+            .0
+            .get_or_try_init(|| async { ferrobase_log::spawn_blocking(binary_id).await.context("the hash of the executable did not end")? })
+            .await?;
+        Ok(id.clone())
+    }
 }
 
 /// The seed of a start that seeded, for the `seed` of its ready line (plan test-e2e, ruling 4): the environment, the start
@@ -106,7 +130,7 @@ pub(crate) fn on_start_of(
     let limit = crate::seed_settings::seed_limit_of(None, layers, registry)?;
     let start_ms = crate::seed_settings::seed_start_of(layers, registry)?.start_ms(now_ms());
     let utc_offset_minutes = crate::seed_settings::seed_utc_offset_of(layers, registry)?;
-    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, utc_offset_minutes, limit })
+    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, utc_offset_minutes, limit, binary: BinaryId::default() })
 }
 
 /// The system time in ms.
@@ -209,13 +233,16 @@ fn hash_file(path: &Path) -> anyhow::Result<String> {
     Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
 }
 
-/// The hex SHA-256 of the running executable, computed one time by a start (ruling 41).
+/// The hex SHA-256 of the running executable (ruling 41). A start calls it through [`BinaryId`], which computes it one
+/// time for the start and its resets. Each call logs `binary_id_computed` (`info`), which the tests count.
 ///
 /// # Errors
 ///
 /// The executable cannot be found or read.
-pub(crate) fn binary_id() -> anyhow::Result<String> {
-    hash_file(&std::env::current_exe().context("cannot find the running executable")?)
+fn binary_id() -> anyhow::Result<String> {
+    let id = hash_file(&std::env::current_exe().context("cannot find the running executable")?)?;
+    tracing::info!(event = "binary_id_computed", "binary_id_computed: the hash of the running executable for the snapshot key");
+    Ok(id)
 }
 
 /// The package, the path and the SHA-256 of each file of each `seed-assets` directory, sorted.
@@ -662,7 +689,7 @@ pub(crate) async fn start_seed(
         return Ok(Started { key: None, made: false, in_place: Some(on.env.clone()) });
     }
     refuse_key_from_env(auth.env())?;
-    let binary = ferrobase_log::spawn_blocking(binary_id).await.context("the hash of the executable did not end")??;
+    let binary = on.binary.get().await?;
     let key = snapshot_key(inputs, &on.env, on.start_ms, on.utc_offset_minutes, &binary)?;
     let cache = SeedCache::new(&on.cache);
     // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
@@ -956,6 +983,7 @@ mod tests {
             start_ms: 1_773_576_000_000,
             utc_offset_minutes: -300,
             limit: Duration::from_secs(1),
+            binary: BinaryId::default(),
         };
         let restored = Started { key: Some("k".repeat(64)), made: true, in_place: None };
         let ready = SeedReady::of_start(&on, restored).unwrap();

@@ -342,10 +342,11 @@ enum Command {
     ///
     /// It is `serve` on 127.0.0.1 with a free port, a temporary data directory that it makes and removes at its end (there
     /// is no option for a data directory), a clock that tests move, and the control routes below `/_test/`: they
-    /// answer only a loopback peer that sends JSON to this server's own host. Stdout has one ready line,
-    /// `{"event":"ready","url":...,"buildId":...}`, with "seed" (day, startMs, env, key) for an app with a seed and
-    /// "setupToken" while no superuser exists. That token is on stdout only, not on stderr. It stops at the end of its
-    /// stdin, at SIGTERM and at SIGINT.
+    /// answer only a loopback peer that sends JSON to this server's own host, with the control token in the header
+    /// x-ferrobase-control. Stdout has one ready line, `{"event":"ready","url":...,"buildId":...,"controlToken":...}`,
+    /// with "listeners" (the port of each JS listener) for an app with JS listeners, "seed" ("day", "startMs",
+    /// "utcOffsetMinutes", "env", "key") for an app with a seed, and "setupToken" while no superuser exists. The two
+    /// tokens are on stdout only, not on stderr. It stops at the end of its stdin, at SIGTERM and at SIGINT.
     TestServer {
         /// The app directory.
         #[arg(long)]

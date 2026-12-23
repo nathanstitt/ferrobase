@@ -834,6 +834,37 @@ fn listener_names(ready: &Value) -> Vec<String> {
     names
 }
 
+/// The keys of a JSON object, as a set.
+fn keys_of(value: &Value) -> std::collections::BTreeSet<String> {
+    value.as_object().unwrap_or_else(|| panic!("not an object: {value}")).keys().cloned().collect()
+}
+
+/// Ruling 26 of plan test-e2e: the `--help` of `test-server` names each field of its ready line. The quoted names of
+/// the help text are the keys of the ready lines of this fixture (JS listeners) and of the seed fixture (a seed with no
+/// superuser), and the keys of its `seed`.
+#[test]
+fn the_help_of_test_server_names_the_fields_of_the_ready_line() {
+    let output = ferrobase(&["test-server", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    let named: std::collections::BTreeSet<String> = help
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric()) && *word != "ready")
+        .map(String::from)
+        .collect();
+    let (listening_app, seeded_app) = (app(), common::seed::fixture_app());
+    let listening = Logged::start(test_server_command(listening_app.path(), &[], "ferrobase=info"));
+    let seeded = Logged::start(test_server_command(seeded_app.path(), &[], "ferrobase=info"));
+    let mut keys = keys_of(&listening.ready);
+    keys.extend(keys_of(&seeded.ready));
+    keys.extend(keys_of(&seeded.ready["seed"]));
+    listening.stop();
+    seeded.stop();
+    assert_eq!(named, keys, "{help}");
+}
+
 /// T12 (plan 3c-2, ruling 5; spec 8.13): `test-server` with no `listeners.bind` binds each JS listener of the bundle on
 /// `127.0.0.1` with a free port, and its ready line has each one; the Rust listener `fbtest.greet` of an active package
 /// has no value, so it is not bound. The twin: with `--listen` it is bound, a `--listen` of a JS name wins over its
