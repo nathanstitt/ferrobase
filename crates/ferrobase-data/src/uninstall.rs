@@ -223,10 +223,10 @@ pub fn file_blobs_on(conn: &Connection, file_fields: &[(CollectionName, String)]
 /// go (plan dav-1b, ruling 20), and each live watch of the package on another collection ends; the writer reads its
 /// watch set again after the closure that runs this. The audit rows of the package go by its address range, also those
 /// of a collection that an earlier version dropped, with no capture (the audit plan, Task 8). Last, when the package has
-/// a collection, the sequence number moves up by 1 and the horizon and each horizon of `_horizons` rise to it
-/// (`raise_unstamped`), so a cursor from before the uninstall gets a full read; the caller holds the transaction, so the
-/// raise commits with the deletes or not at all. A package with no collection had no row that a client holds, so it
-/// does not raise.
+/// a collection or the delete removed an audit row, the sequence number moves up by 1 and the horizon and each horizon
+/// of `_horizons` rise to it (`raise_unstamped`), so a cursor from before the uninstall gets a full read; the caller
+/// holds the transaction, so the raise commits with the deletes or not at all. A package with no collection and no audit
+/// row had no row that a client holds, so it does not raise.
 ///
 /// Precondition: the auth tables exist (`_secrets` comes from the auth schema, not from the data open), and so does the
 /// core collection `audit`; a real server has them, as its core migrations run before any operation. Without them the
@@ -299,9 +299,11 @@ pub fn uninstall_on(
     // The change capture is off in the migration transaction, so the deletes above (of `_` tables and of `audit`) make
     // no change frame, and they drop the tombstones of the package: the closure path would not raise. A cursor from
     // before the uninstall must get a full read (a reinstall reads the same collections), so the number and the horizon
-    // move here, in the migration transaction. A package with no collection had no row that a client holds: its
-    // uninstall does not raise, so it does not close the sync connections (a raise closes each of them).
-    if !collections.is_empty() {
+    // move here, in the migration transaction. An audit row of a collection that an earlier version dropped is a row
+    // that a client can hold, so its delete raises too. A package with no collection and no such row had no row that a
+    // client holds: its uninstall does not raise, so it does not close the sync connections (a raise closes each of
+    // them).
+    if !collections.is_empty() || audit > 0 {
         crate::database::raise_unstamped(conn)?;
     }
     Ok(report)

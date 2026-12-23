@@ -274,6 +274,47 @@ async fn an_uninstall_takes_the_rows_of_the_package_from_a_superuser_and_a_membe
     assert_eq!(rows(&answer), Vec::new(), "the member gets no row of the removed package");
 }
 
+/// A package whose current schema has no collection, with the audit rows of a collection that an earlier version
+/// dropped: the uninstall deletes them and raises. The superuser's sub that held a row closes with 1012, and its resumed
+/// `sub` with `since` gets none of the rows. The closure path of the writer also raises here (the delete of `audit` is a
+/// change with no capture); the data test `audit_uninstall` checks the raise of `uninstall_on` itself.
+#[tokio::test]
+async fn an_uninstall_with_no_collection_but_audit_rows_raises() {
+    let server = serve().await;
+    // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.
+    server
+        .database
+        .with_writer(|conn| {
+            conn.execute_batch(r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#)
+        })
+        .unwrap()
+        .unwrap();
+    let mut held = Held::default();
+    let (mut dave, ready) = Client::connect_resuming(server.port, &test_id("dave"), None).await;
+    let session = ready["session"].as_str().unwrap().to_string();
+    let snapshot = subscribe(&mut dave, &mut held, "d", &of(SHARED)).await;
+    assert_eq!(rows(&snapshot), [row("create", "s1")]);
+    let since = snapshot["seq"].as_u64().unwrap();
+
+    // The current schema of `notes` lists no collection: `notes/shared` is a collection that an earlier version dropped.
+    server
+        .database
+        .with_writer(|conn| {
+            let tx = conn.transaction().unwrap();
+            let report = ferrobase_data::uninstall::uninstall_on(&tx, &PackageName::parse("notes").unwrap(), &[], &[], 0).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(report.deleted.get("audit"), Some(&1), "{:?}", report.deleted);
+        })
+        .unwrap();
+
+    assert_eq!(dave.close_before_pong().await, Some(1012), "the delete of audit rows raises");
+    let (mut dave, _) = Client::connect_resuming(server.port, &test_id("dave"), Some(&session)).await;
+    dave.send(json!({"t": "sub", "id": "d2", "collection": AUDIT, "where": of(SHARED), "since": since})).await;
+    let answer = dave.next().await;
+    assert_eq!(answer["t"], "snapshot", "a cursor from before the uninstall gets a snapshot: {answer}");
+    assert_eq!(rows(&answer), Vec::new(), "the rows of the dropped collection are gone");
+}
+
 /// A sub and an aggregate on `audit` need `collection` `_eq` a value in their `where`.
 #[tokio::test]
 async fn a_sub_or_an_aggregate_with_no_collection_is_refused() {

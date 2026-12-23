@@ -164,3 +164,28 @@ fn an_uninstall_removes_the_rows_of_a_dropped_collection_and_keeps_another_packa
     assert_eq!(report.deleted.get("audit"), Some(&2), "{:?}", report.deleted);
     assert_eq!(fx.audit_rows(), [row("demox/items", "create", "x1")], "only the row of `demox` stays");
 }
+
+/// A package whose current schema has no collection, with an audit row of a collection that an earlier version dropped:
+/// `uninstall_on` deletes the row and moves the number up in the caller's transaction, so a cursor from before the
+/// uninstall gets a full read.
+#[test]
+fn an_uninstall_with_no_collection_but_audit_rows_raises_in_its_transaction() {
+    let fx = open_with(schema_of(&[("demo", ITEMS_AND_GONE)], &["demo/gone"]));
+    fx.db.write_as(&Authority::Full, vec![insert("demo/gone", "g1", "gone")]).unwrap();
+    let seq =
+        |conn: &rusqlite::Connection| conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get::<_, i64>(0)).unwrap();
+    let (before, after, report) = fx
+        .db
+        .with_writer(move |conn| {
+            let tx = conn.transaction().unwrap();
+            let before = seq(&tx);
+            let report = uninstall_on(&tx, &package("demo"), &[], &[], 0).unwrap();
+            let after = seq(&tx);
+            tx.commit().unwrap();
+            (before, after, report)
+        })
+        .unwrap();
+    assert_eq!(report.deleted.get("audit"), Some(&1), "{:?}", report.deleted);
+    assert!(after > before, "the number moves up in the transaction: {before} then {after}");
+    assert_eq!(fx.audit_rows(), Vec::new());
+}
