@@ -3492,6 +3492,10 @@ fn trim(conn: &mut Connection, now: i64, retention: &Retention, watched: &WatchS
     if expired_kv > 0 {
         tracing::debug!(expired_kv, "the trim removed expired key-value rows");
     }
+    let ended_limits = crate::kv::trim_ended_limits(&tx, now)?;
+    if ended_limits > 0 {
+        tracing::debug!(ended_limits, "the trim removed the counters of ended limit windows");
+    }
     let ended_codes = crate::route_codes::trim(&tx, now)?;
     if ended_codes > 0 {
         tracing::debug!(ended_codes, "the trim removed ended route codes");
@@ -3757,8 +3761,9 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<String, DbError>>,
     },
-    /// A KV write outside a transaction: its own small write transaction on `_kv` only, with no sequence number and no
-    /// `Commit` (ruling 20). `claim` is the claim of the request of a call (spec 8.9).
+    /// A KV write outside a transaction: its own small write transaction on `_kv` only (a counted limit hit: on
+    /// `_kv_limits` only), with no sequence number and no `Commit` (ruling 20). `claim` is the claim of the request of a
+    /// call (spec 8.9).
     Kv {
         op: crate::kv::KvOp,
         claim: Option<Arc<WriteClaim>>,
@@ -6771,13 +6776,14 @@ impl Database {
     }
 
     /// One KV operation outside a transaction (ruling 20): a read on a reader connection; a write in its own small
-    /// transaction on `_kv` only, with no sequence number and no `Commit`, with the claim of its request. A row is live
-    /// while its `expires_at` is after the clock of the database.
+    /// transaction on `_kv` and `_kv_limits` only, with no sequence number and no `Commit`, with the claim of its request. A
+    /// row is live while its `expires_at` is after the clock of the database.
     ///
     /// # Errors
     ///
-    /// `invalid_row` for a key, a value, a time to live, a limit, a prefix or an after out of its limit; `server_error`
-    /// when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    /// `invalid_row` for a key, a value, a time to live, a limit, a prefix, an after, a max or a window out of its limit;
+    /// `server_error` when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of
+    /// SQLite.
     pub fn kv(&self, op: crate::kv::KvOp, claim: Option<Arc<WriteClaim>>) -> Result<crate::kv::KvAnswer, DbError> {
         if !op.writes() {
             let now = self.clock.now_ms();

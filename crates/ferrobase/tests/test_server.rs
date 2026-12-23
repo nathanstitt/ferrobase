@@ -419,6 +419,30 @@ fn test_server_has_no_data_option() {
     );
 }
 
+/// `--trusted-proxy` is a flag of the key `http.trustedProxy`: a value that is no range is refused with that key. The twin:
+/// a range starts the server.
+#[test]
+fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
+    let harness = harness();
+    let output = exit_output(&mut ferrobase(&[
+        "test-server",
+        "--app",
+        harness.app.to_str().unwrap(),
+        "--prebuilt",
+        harness.web.to_str().unwrap(),
+        "--trusted-proxy",
+        "not-a-range",
+    ]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("http.trustedProxy"), "{stderr}");
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut server =
+        start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &["--trusted-proxy", "127.0.0.1/32"], Stdio::inherit());
+    assert_eq!(server.ready["event"], "ready");
+    assert!(server.end_stdin().success());
+}
+
 struct Stub;
 
 impl Control for Stub {

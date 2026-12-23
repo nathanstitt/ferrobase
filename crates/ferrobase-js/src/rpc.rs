@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
-use crate::route_call::{Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report};
+use crate::route_call::{
+    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report,
+};
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
 
@@ -116,7 +118,6 @@ impl CallSeq {
 }
 
 /// One call of a function.
-#[derive(Debug)]
 pub struct RpcRequest {
     /// The arguments, as the client sent them.
     pub args: Value,
@@ -126,6 +127,22 @@ pub struct RpcRequest {
     pub request_id: String,
     /// The caller.
     pub identity: RouteIdentity,
+    /// The client address of the call (`ctx.client`), which the server computed by its rule at the upgrade of the socket
+    /// or for the request of the data API; `None` for a call with no socket peer.
+    pub client: Option<ClientAddress>,
+}
+
+/// The client address and the arguments are personal data, so the debug text leaves them out.
+impl std::fmt::Debug for RpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcRequest")
+            .field("call_id", &self.call_id)
+            .field("request_id", &self.request_id)
+            .field("user", &self.identity.user.id)
+            .field("scopes", &self.identity.scopes)
+            .field("mark", &self.identity.mark)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The answer of a call that ended with a value.
@@ -234,13 +251,14 @@ impl Pool {
         };
         // The place keeps the thread of the generation from here on.
         drop(hold);
-        let RpcRequest { args, call_id, request_id, identity } = request;
+        let RpcRequest { args, call_id, request_id, identity, client } = request;
         let user = identity.user.clone();
         let mark = identity.mark.clone();
         let input = json!({
             "args": args,
             "user": { "id": user.id.as_str(), "role": user.role },
             "call": { "id": call_id },
+            "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let name = entry.full_name();
         let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), &place);
@@ -272,5 +290,33 @@ impl Pool {
             },
             Err(error) => Err(RpcFailure { error: Box::new(normalized(error)), seq, session_ended }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClientAddress, RouteIdentity, RpcRequest};
+
+    /// The client address and the arguments are personal data: the debug text of a request shows neither.
+    #[test]
+    fn the_debug_text_of_a_request_hides_the_client_and_the_arguments() {
+        let address = "203.0.113.77".parse().unwrap();
+        let request = RpcRequest {
+            args: serde_json::json!({ "email": "secret-arg@example.com" }),
+            call_id: "call-1".to_string(),
+            request_id: "request-1".to_string(),
+            identity: RouteIdentity {
+                user: ferrobase_data::test_user(ferrobase_data::test_id("alice"), "member"),
+                scopes: None,
+                mark: None,
+                session: None,
+                recheck: None,
+            },
+            client: Some(ClientAddress { address, network: ipnet::IpNet::new(address, 32).unwrap() }),
+        };
+        let text = format!("{request:?}");
+        assert!(text.contains("call-1"), "{text}");
+        assert!(!text.contains("203.0.113.77"), "{text}");
+        assert!(!text.contains("secret-arg"), "{text}");
     }
 }

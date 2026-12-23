@@ -14,6 +14,11 @@ rpc.define('notes.add', async (args: { title: string }, ctx) => {
     return { id: row.id }
 })
 
+// The client address of the call (`ctx.client`, which the server computed), and whether it is frozen.
+rpc.define('notes.client', async (_args: unknown, ctx) => ({ client: ctx.client, frozen: ctx.client === null || Object.isFrozen(ctx.client) }), {
+    scope: 'read',
+})
+
 // A function that only reads, open to a token with the `read` scope.
 rpc.define('notes.list', async (args: unknown, ctx) => (await ctx.db.find('notes/notes', {})).length, { scope: 'read' })
 

@@ -292,30 +292,46 @@ fn scan_sources(
     Ok(entries)
 }
 
-/// The directories in the app that hold a Ferrobase build at their top (`native.json` or `build.json`) or that are a
-/// tagged cache directory (`CACHEDIR.TAG`), not below `node_modules` or `.git`. The search does not go into such a
-/// directory, and follows no link.
+/// The directories in the app that the class scan must not read: each [`crate::walk::FERROBASE_DIR`], and each
+/// directory that holds a Ferrobase build at its top (`native.json` or `build.json`) or that is a tagged cache
+/// directory (`CACHEDIR.TAG`). The search does not go into such a directory or into one of
+/// [`crate::walk::NEVER_WALKED`] (the scanner skips `node_modules` and `.git` itself, and an `@source` can name a
+/// package in `node_modules`), and follows no link. A file or directory that goes during the search (another start
+/// removes an old seed snapshot) is skipped; each other error of the search is an error.
 fn build_outputs(app: &Path) -> Result<Vec<PathBuf>, String> {
+    walk_outputs(app, |_| {})
+}
+
+/// [`build_outputs`], with `entered` called for each directory that the walk goes into, before the walk reads it.
+fn walk_outputs(app: &Path, mut entered: impl FnMut(&Path)) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     let mut walker = walkdir::WalkDir::new(app).follow_links(false).sort_by_file_name().into_iter();
     while let Some(entry) = walker.next() {
-        let entry = entry.map_err(|error| format!("cannot read the app directory for the class scan: {error}"))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if crate::walk::went_during_walk(&error) => continue,
+            Err(error) => return Err(format!("cannot read the app directory for the class scan: {error}")),
+        };
         if !entry.file_type().is_dir() {
             continue;
         }
-        let name = entry.file_name();
-        if name == "node_modules" || name == ".git" {
+        let path = entry.path();
+        if entry.depth() > 0 && crate::walk::is_never_walked(entry.file_name()) {
+            if entry.file_name() == crate::walk::FERROBASE_DIR {
+                found.push(path.to_path_buf());
+            }
             walker.skip_current_dir();
             continue;
         }
-        let path = entry.path();
         if entry.depth() > 0
             && (["native.json", "build.json"].iter().any(|manifest| path.join(manifest).is_file())
                 || crate::react_compiler::cache::is_tagged(path))
         {
             found.push(path.to_path_buf());
             walker.skip_current_dir();
+            continue;
         }
+        entered(path);
     }
     Ok(found)
 }
@@ -610,5 +626,69 @@ mod tests {
         assert!(!imports_package("/* @import 'uniwind'; */", "uniwind"));
         assert!(!imports_package("@import 'tailwindcss/theme.css';", "tailwindcss"));
         assert!(!imports_package(".a { color: red }", "tailwindcss"));
+    }
+
+    /// A tempdir (0700) with the files `files` (empty text) below it.
+    fn tree(files: &[&str]) -> tempfile::TempDir {
+        let dir = ferrobase_testlog::private_tempdir();
+        for file in files {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        dir
+    }
+
+    /// G83 (a): the walk does not go into `.ferrobase` (the seed snapshots) or another directory of the shared list,
+    /// and gives `.ferrobase` as an output, so that the class scan does not read it either.
+    #[test]
+    fn the_walk_does_not_enter_the_directories_that_no_walk_enters() {
+        let dir = tree(&[".ferrobase/cache/seed/k/db/data.db", ".git/config", "node_modules/x/index.js", "app/a.tsx", "lib/b.ts"]);
+        let mut entered = std::collections::BTreeSet::new();
+        let found = walk_outputs(dir.path(), |path| {
+            entered.insert(path.strip_prefix(dir.path()).unwrap().to_path_buf());
+        })
+        .unwrap();
+        let expected: std::collections::BTreeSet<PathBuf> = ["", "app", "lib"].into_iter().map(PathBuf::from).collect();
+        assert_eq!(entered, expected);
+        assert_eq!(found, vec![dir.path().join(".ferrobase")]);
+    }
+
+    /// G83 (b): a directory that goes between the listing of its parent and its own read is no error (another start
+    /// removes an old seed snapshot); another error of the walk still fails it.
+    #[test]
+    fn a_directory_that_goes_during_the_walk_is_skipped_and_another_error_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tree(&["a/gone/x.tsx", "a/gone/deep/y.tsx", "a/keep/z.tsx", "b/c.tsx"]);
+        let mut entered = std::collections::BTreeSet::new();
+        let found = walk_outputs(dir.path(), |path| {
+            let rel = path.strip_prefix(dir.path()).unwrap().to_path_buf();
+            if rel == Path::new("a") {
+                // The listing of `a` is done; `a/gone` goes before the walk reads it.
+                std::fs::remove_dir_all(dir.path().join("a/gone")).unwrap();
+            }
+            entered.insert(rel);
+        });
+        assert_eq!(found, Ok(vec![]));
+        // `a/gone` was given to the hook before the read that found it gone; nothing below it was.
+        let expected: std::collections::BTreeSet<PathBuf> = ["", "a", "a/gone", "a/keep", "b"].into_iter().map(PathBuf::from).collect();
+        assert_eq!(entered, expected);
+
+        let locked = dir.path().join("b/locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A user who can read the directory anyway (root) gets no permission error.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let result = build_outputs(dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !readable {
+            let error = result.unwrap_err();
+            assert!(error.contains("cannot read the app directory for the class scan") && error.contains("locked"), "{error}");
+        }
+
+        // The app directory itself is never skipped.
+        let missing = dir.path().join("missing");
+        assert!(build_outputs(&missing).is_err());
     }
 }

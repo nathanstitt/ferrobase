@@ -23,7 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use bytes::Bytes;
-use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::guard::INSECURE_TRANSPORT;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
@@ -41,7 +41,7 @@ use ferrobase_packages::package_auth::BearerRefusal;
 use crate::file_settings::FileSettings;
 use crate::routes_http::{
     DrainLimits, RouteCaller, bearer, before, busy, caller_with, caller_with_id, closing, drain_later_with, drain_with, error_answer,
-    master_mac, read_only, refuse, refused, streamed,
+    master_mac, read_only, refuse, refused, request_client, streamed,
 };
 use crate::thumbs_http::ThumbWork;
 
@@ -314,7 +314,7 @@ async fn limits(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
 
 async fn limits_answer(service: &FileService, parts: &axum::http::request::Parts, peer: IpAddr) -> Response {
     let headers = &parts.headers;
-    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = service.caller.admit(request_client(service.caller.as_ref(), headers, peer)) {
         return refused(&refusal);
     }
     if insecure_bearer(&service.plain_http, parts, peer) {
@@ -381,7 +381,7 @@ async fn answer(
     (need, given): (ScopeNeed, Option<&str>),
 ) -> Response {
     let headers = &parts.headers;
-    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = service.caller.admit(request_client(service.caller.as_ref(), headers, peer)) {
         return refused(&refusal);
     }
     if insecure_bearer(&service.plain_http, parts, peer) {
@@ -501,7 +501,7 @@ async fn sign(State(service): State<Arc<FileService>>, ConnectInfo(peer): Connec
 
 async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
     let headers = &parts.headers;
-    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = service.caller.admit(request_client(service.caller.as_ref(), headers, peer)) {
         return refused(&refusal);
     }
     if insecure_bearer(&service.plain_http, parts, peer) {
@@ -755,7 +755,7 @@ async fn serve(
     (admit, given): (Admit, Option<&str>),
 ) -> Response {
     let headers = &parts.headers;
-    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = service.caller.admit(request_client(service.caller.as_ref(), headers, peer)) {
         return refused(&refusal);
     }
     if !is_ulid(id) {
