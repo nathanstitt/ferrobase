@@ -105,6 +105,8 @@ device_start() {
     # No emulator runs, so the console port is chosen here and the serial is emulator-<port>.
     local port="${FERROBASE_E2E_EMULATOR_PORT:-5554}"
     echo "start emulator $ANDROID_AVD on port $port, no window"
+    # The file exists before the wait below opens it (the redirect of a background job runs in the child).
+    : > "$RUN/emulator.log"
     "$ANDROID_HOME/emulator/emulator" -avd "$ANDROID_AVD" -port "$port" -no-window -no-audio -no-boot-anim \
         -no-snapshot-save > "$RUN/emulator.log" 2>&1 &
     EMULATOR_PID=$!
@@ -114,7 +116,8 @@ device_start() {
     # `Boot completed in <n> ms`: that line is the completion event (read as a file event; the wait fails when the
     # emulator ends first). Then adb must reach the device and the property must be 1.
     python3 -I "$HERE/lib/assert-log.py" wait "$RUN/emulator.log" 0 '\| Boot completed in ' "$EMULATOR_PID" > /dev/null \
-        || fail_setup "the emulator ended before its boot completed (see $RUN/emulator.log)"
+        2> "$RUN/emulator.wait-err" \
+        || fail_setup "the wait for the boot of the emulator failed: $(tail -1 "$RUN/emulator.wait-err") (see $RUN/emulator.log)"
     adb_device wait-for-device
     [ "$(adb_device shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
         || fail_setup "the emulator logged the end of its boot, but sys.boot_completed is not 1"
