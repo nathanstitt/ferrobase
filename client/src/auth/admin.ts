@@ -79,7 +79,7 @@ export interface AdminHelpers {
     signOut(id: string): Promise<void>
     /**
      * R48: a page of the events of the auth event log, newest first. A superuser reads each event; a manager reads the
-     * manager view: the events about the own user and about the users below the own role that are not superusers, of the kinds
+     * manager view: the events about the own user and about each user who is not a superuser, of any role, of the kinds
      * that a manager may read. Each other caller gets `forbidden`.
      */
     events(filter?: EventFilter): Promise<EventPage>
