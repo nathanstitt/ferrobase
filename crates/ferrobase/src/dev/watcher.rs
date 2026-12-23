@@ -147,6 +147,23 @@ const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 /// (plan 4d): `dev --seed` writes them during its own start.
 const NEVER_WATCHED: [&str; 3] = ["node_modules", ".git", ".ferrobase"];
 
+/// The names of the directories directly below each root that are not watched (ruling 5 of the plan dev-fixes, G40):
+/// the native projects (Xcode, Gradle and their build output) and the local state of the Expo CLI. Dev builds no
+/// native code, and by convention no JS module of the app is there; a native debug build writes tens of thousands of
+/// files there. A directory with one of these names deeper down is watched.
+const NATIVE_PROJECTS: [&str; 3] = ["ios", "android", ".expo"];
+
+/// The native project directories of `root` ([`NATIVE_PROJECTS`]).
+fn native_dirs(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    NATIVE_PROJECTS.iter().map(move |name| root.join(name))
+}
+
+/// The directories that a walk below `roots` does not enter: `ignored` and the native project directories of each
+/// root. The walk always enters the path that it starts at, so a root itself is always walked.
+fn not_walked(roots: &[PathBuf], ignored: &[PathBuf]) -> Vec<PathBuf> {
+    ignored.iter().cloned().chain(roots.iter().flat_map(|root| native_dirs(root))).collect()
+}
+
 /// The file watcher as a change source.
 pub struct WatcherSource {
     /// The roots and their watchers stop when they are dropped, so the source keeps them (the control is the handle that
@@ -188,8 +205,8 @@ impl Roots {
     fn watcher_of(&self, dir: &Path, tagged: &[PathBuf]) -> anyhow::Result<FsWatcher> {
         // A glob ignores a directory only when it matches every path below it, so each pattern ends with `/**`.
         let mut patterns: Vec<StringOrRegex> = NEVER_WATCHED.iter().map(|name| StringOrRegex::String(format!("**/{name}/**"))).collect();
-        for dir in self.ignored.iter().chain(tagged) {
-            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(dir))));
+        for skipped in self.ignored.iter().chain(tagged).cloned().chain(native_dirs(dir)) {
+            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(&skipped))));
         }
         let config = FsWatcherConfig {
             enabled: true,
@@ -221,7 +238,9 @@ impl WatchControl for Roots {
             return Ok(());
         }
         let mut handler = self.handler.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = walk(&[dir.to_path_buf()], &self.ignored);
+        let mut roots = handler.roots.clone();
+        roots.push(dir.to_path_buf());
+        let found = walk(&[dir.to_path_buf()], &not_walked(&roots, &self.ignored));
         let watcher = self.watcher_of(dir, &found.tagged)?;
         handler.roots.push(dir.to_path_buf());
         handler.files.extend(stamped(found.files));
@@ -249,8 +268,8 @@ impl WatchControl for Roots {
 
 impl WatcherSource {
     /// Watches `roots.app`, each `roots.linked` directory and each `roots.companions` directory with everything below.
-    /// Not watched: `node_modules`, `.git`, each directory of `roots.ignored`, and each directory that holds a
-    /// `CACHEDIR.TAG`. The control that goes with the source adds and removes roots later (ruling 17).
+    /// Not watched: `node_modules`, `.git`, `.ferrobase`, `ios`, `android` and `.expo` directly below each root, each
+    /// directory of `roots.ignored`, and each directory that holds a `CACHEDIR.TAG`. The control that goes with the source adds and removes roots later (ruling 17).
     ///
     /// `poll` uses polling in place of the events of the operating system (for a file system that gives no events).
     ///
@@ -260,7 +279,7 @@ impl WatcherSource {
     pub fn start(roots: &WatchRoots, poll: bool) -> anyhow::Result<(WatcherSource, Arc<dyn WatchControl>)> {
         let app = roots.app.canonicalize().with_context(|| format!("the app directory {}", roots.app.display()))?;
         let ignored: Vec<PathBuf> = roots.ignored.iter().map(|dir| canonical_or_given(dir)).collect();
-        let found = walk(std::slice::from_ref(&app), &ignored);
+        let found = walk(std::slice::from_ref(&app), &not_walked(std::slice::from_ref(&app), &ignored));
         let (sender, batches) = unbounded_channel();
         let handler = Arc::new(Mutex::new(Handler::with_found(vec![app.clone()], ignored.clone(), sender, found.files)));
         let shared = Arc::new(Roots { app: app.clone(), ignored, poll, handler, watchers: Mutex::new(BTreeMap::new()) });
@@ -360,7 +379,8 @@ fn changed(path: &Path, known: Option<&Stamp>, now: Option<&Stamp>) -> bool {
 struct Handler {
     /// The watched roots, canonical.
     roots: Vec<PathBuf>,
-    /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan.
+    /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan. The native project
+    /// directories of each root are not walked either ([`not_walked`]); they go with the root.
     ignored: Vec<PathBuf>,
     sender: UnboundedSender<Vec<FileChange>>,
     /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`. Ordered, so that the directories
@@ -551,7 +571,7 @@ impl Handler {
     /// the known files there stay, with no `Delete`. Sorted by path. `after_walk` runs between the walk and the stamps
     /// (a test removes a file there).
     fn differences(&mut self, tops: &[PathBuf], after_walk: impl FnOnce()) -> Vec<FileChange> {
-        let found = walk(tops, &self.ignored);
+        let found = walk(tops, &not_walked(&self.roots, &self.ignored));
         after_walk();
         let mut now = stamped(found.files);
         // Two tops can overlap (a root inside another root): the set holds each path once.
@@ -648,7 +668,7 @@ impl Handler {
     /// A handler for `roots` (canonical) without `ignored`, which knows the files that a walk finds now.
     #[cfg(test)]
     fn new(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>) -> Self {
-        let found = walk(&roots, &ignored);
+        let found = walk(&roots, &not_walked(&roots, &ignored));
         Self::with_found(roots, ignored, sender, found.files)
     }
 
@@ -744,7 +764,7 @@ struct Found {
     failed: Vec<PathBuf>,
 }
 
-/// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds.
+/// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds ([`not_walked`]).
 fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
     let mut tagged = Vec::new();
     let mut files = BTreeSet::new();
@@ -1304,6 +1324,34 @@ mod tests {
             batches.try_recv().ok(),
             Some(vec![FileChange { path: a, kind: ChangeKind::Delete }, FileChange { path: moved, kind: ChangeKind::Create }])
         );
+    }
+
+    /// Ruling 5 (G40): the native projects (`ios`, `android`) and the Expo state (`.expo`) directly below a root are not
+    /// walked, at the start or at a rescan. A directory with one of those names deeper down is walked.
+    #[test]
+    fn the_native_project_directories_below_a_root_are_not_walked() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "1").unwrap();
+            path
+        };
+        for skipped in ["ios/build/a.m", "android/app/build/b.class", ".expo/x.json"] {
+            write(skipped);
+        }
+        let nested = write("src/ios/c.ts");
+        let main = write("main.ts");
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        let known: BTreeSet<PathBuf> = handler.files.paths().cloned().collect();
+        assert_eq!(known, BTreeSet::from([nested, main]));
+        for skipped in ["ios/build/new.m", "android/app/build/new.class", ".expo/y.json"] {
+            write(skipped);
+        }
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), None, "a rescan does not walk the native project directories");
     }
 
     /// A `Delete` forgets the answers about tags below its path. The handler reads only the directories below that
