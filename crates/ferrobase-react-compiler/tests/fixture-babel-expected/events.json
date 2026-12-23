@@ -1659,7 +1659,7 @@
         {
             "kind": "compiled",
             "function": [
-                50,
+                51,
                 1
             ],
             "name": "SignedIn",
@@ -2081,6 +2081,26 @@
             ],
             "name": "Memo",
             "memoSlots": 1
+        }
+    ],
+    "example/app/p/forms/[token].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                35,
+                1
+            ],
+            "name": "useEmbedForm",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                51,
+                16
+            ],
+            "name": "EmbedFormPage",
+            "memoSlots": 14
         }
     ],
     "example/app/settings/[package]/[id].tsx": [

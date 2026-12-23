@@ -27,6 +27,7 @@ const PUBLIC: &[(&str, &[u8], &str)] = &[
     ("data.json", b"{}", "application/json; charset=utf-8"),
     ("clip.mp4", b"\0\0\0\x18ftypmp42", "video/mp4"),
     ("blob.unknown", b"abc", "application/octet-stream"),
+    ("embed.js", b"globalThis.embedded = true\n", "text/javascript; charset=utf-8"),
 ];
 
 /// The server code of the prebuilt app: its marker must never reach a client.
@@ -95,14 +96,14 @@ fn start_prebuilt(dir: &Path) -> Started {
     start_prebuilt_with(Path::new(EXAMPLE), dir)
 }
 
-struct Reply {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Reply {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
     fn text(&self) -> String {
@@ -111,12 +112,12 @@ impl Reply {
 }
 
 /// A raw HTTP request, because a client library cleans up `..` before it sends the path.
-fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
+pub(crate) fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
     request_with_body(server, method, path, headers, b"")
 }
 
 /// [`request`] with a body; a body that is not empty gets its `Content-Length`.
-fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+pub(crate) fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (name, value) in headers {
@@ -139,15 +140,15 @@ fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str
     Reply { status, headers, body: raw[split + 4..].to_vec() }
 }
 
-fn get(server: &Server, path: &str) -> Reply {
+pub(crate) fn get(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[])
 }
 
-fn navigate(server: &Server, path: &str) -> Reply {
+pub(crate) fn navigate(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")])
 }
 
-fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
+pub(crate) fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
     ferrobase_build::read_manifest(dir).unwrap()
 }
 
@@ -317,6 +318,17 @@ fn content_types_follow_the_table() {
     if let Some(style) = style {
         assert_eq!(get(&started.server, &format!("/{style}")).header("content-type"), Some("text/css; charset=utf-8"));
     }
+}
+
+/// F7: `serve` sends no `Cross-Origin-Resource-Policy` and no CORS header with a static file, so a page of another site
+/// can load a public script with `<script src>`; a `fetch` in CORS mode gets no `Access-Control-Allow-Origin`.
+#[test]
+fn a_public_script_has_no_corp_and_no_cors_header() {
+    let started = start_prebuilt(prebuilt());
+    let reply = request(&started.server, "GET", "/embed.js", &[("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site")]);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("cross-origin-resource-policy"), None);
+    assert_eq!(reply.header("access-control-allow-origin"), None);
 }
 
 #[test]
@@ -670,7 +682,7 @@ fn csp_hash(script: &str) -> String {
 }
 
 /// The sources of `directive` in a policy.
-fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
+pub(crate) fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
     policy
         .split(';')
         .map(str::trim)
@@ -772,6 +784,47 @@ fn html_headers() {
         assert!(directive(&new_policy, "script-src").contains(&csp_hash(script).as_str()), "{script:?}: {new_policy}");
     }
     assert!(!directive(&new_policy, "script-src").contains(&csp_hash(&scripts[1]).as_str()), "the old hash is gone");
+}
+
+/// G73 (F8): the origins of `csp.connectSrc` of each installed package join `connect-src`, after `http.csp`, each once.
+#[test]
+fn the_connect_src_of_the_app_html_has_the_origins_of_the_packages() {
+    let app = example_copy();
+    let manifest = app.path().join("packages/notes/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let with_csp = text.replacen(
+        "capabilities: {",
+        "csp: { connectSrc: ['https://api.a.example', 'https://x.example', 'wss://push.a.example:8443'] },\n    capabilities: {",
+        1,
+    );
+    assert_ne!(with_csp, text);
+    std::fs::write(&manifest, with_csp).unwrap();
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &["--set", r#"http.csp={"connect-src":["https://x.example"]}"#]);
+    let policy = navigate(&server, "/notes").header("content-security-policy").unwrap().to_string();
+    assert_eq!(
+        directive(&policy, "connect-src"),
+        ["'self'", "ws://localhost", "https://x.example", "https://api.a.example", "wss://push.a.example:8443"]
+    );
+    assert_eq!(directive(&policy, "frame-ancestors"), ["'none'"]);
+    // Only `connect-src` grows: the other directives keep their names, their order and their sources.
+    let names: Vec<&str> = policy.split("; ").filter_map(|part| part.split(' ').next()).collect();
+    assert_eq!(
+        names,
+        [
+            "default-src",
+            "script-src",
+            "style-src",
+            "img-src",
+            "font-src",
+            "connect-src",
+            "object-src",
+            "base-uri",
+            "form-action",
+            "frame-ancestors"
+        ]
+    );
+    assert_eq!(directive(&policy, "default-src"), ["'self'"]);
 }
 
 /// Spec 11: each path below `/api/` that no route takes is 404 JSON, not the page fallback; `/api/auth` comes before

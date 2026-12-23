@@ -630,6 +630,7 @@ fn load(
     for routes in checked.routes.values_mut() {
         routes.set_generation(number);
     }
+    checked.frames.set_generation(number);
     let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
         return Err(PoolError::Settings(refusal));

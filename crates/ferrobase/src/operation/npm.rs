@@ -463,7 +463,7 @@ mod tests {
     use std::{os::unix::fs::MetadataExt as _, sync::Arc};
 
     use ferrobase_packages::{
-        manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind},
+        manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, ManifestCsp, PackageKind},
         npm::{FetchError, Registry, UnpackLimits, fake::tgz},
     };
     use futures_util::future::BoxFuture;
@@ -500,6 +500,7 @@ mod tests {
             config: BTreeMap::new(),
             secrets: BTreeMap::new(),
             capabilities: Capabilities::default(),
+            csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
         }

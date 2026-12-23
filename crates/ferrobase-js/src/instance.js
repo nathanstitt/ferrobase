@@ -7,6 +7,7 @@ export const jobs = api.jobs
 export const cron = api.cron
 export const registries = api.registries
 export const routes = api.routes
+export const pages = api.pages
 export const rpc = api.rpc
 export const channels = api.channels
 export const listeners = api.listeners

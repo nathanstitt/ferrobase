@@ -91,6 +91,13 @@ pub enum TopTarget {
         /// The entry of the function.
         entry: crate::rpc::FunctionEntry,
     },
+    /// The function of `pages.frameAncestors`: the entry of the table of page patterns that the page path matched. The
+    /// attempt compares it with the entry at its index in the table of the generation of its place, and fails closed on
+    /// any difference.
+    FrameAncestors {
+        /// The entry of the match: the page pattern and the index of the registration.
+        entry: crate::RouteEntry,
+    },
     /// The function of a rule of `channels.define`: the index of its registration, and the channel and the use that the
     /// lookup found it for. The attempt compares them with the registration at that index in the table of the generation
     /// of its place, and fails closed on any difference.
@@ -1414,6 +1421,14 @@ impl Place {
                     return Attempt::Ended(Err(CallError::UnknownJob(format!("rpc {}", entry.full_name()))));
                 }
                 CallTarget::Rpc { index: entry.index }
+            }
+            // The same rule: the registration at the index has the page pattern that the page path matched.
+            TopTarget::FrameAncestors { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.frame.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("frame ancestors {}", entry.pattern.text()))));
+                }
+                CallTarget::FrameAncestors { index: entry.index }
             }
             // The same rule: the registration at the index is the function of this rule of this channel.
             TopTarget::ChannelRule { index, of } => {

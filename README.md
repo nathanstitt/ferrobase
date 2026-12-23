@@ -867,6 +867,33 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 
 Without `--prebuilt`, `serve` builds the web app and the server bundle at start into `<data>/build`, with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
 
+### A page in a frame of another site
+
+Each HTML answer has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no other site can show the app in a frame. A package can let other sites frame some pages. Server code registers a page pattern and a function while the entry module loads:
+
+```ts
+import { kv, pages } from 'ferrobase:server'
+
+// The origins that may frame the form page of a token, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+```
+
+- **The pattern** is a page path in the grammar of `routes`, with literals and `:name` only. A `*name` is refused, so a sub-path never matches. A pattern whose first segment is `api`, `ws`, `ota`, `assets` or `_test` (any case) is refused. The pattern `/` is refused, because it is the app index. Two patterns of one shape, in one package or in two packages, refuse the load (`frame_conflict`).
+- **The match.** Only the app document of a page path asks the function: a path that is not a file of the build, that the request accepts as HTML (see above). An exact file, an asset, `/api` and `/ws` never ask it. A trailing `/` matches. A path with an encoded `/` (`/p/forms/a%2Fb`) is a 404, not a page. `HEAD` asks the function as `GET` does. A literal segment matches only its own bytes, as in the client router: `/p/%66orms/x` does not match `/p/forms/:token`, and keeps `'none'`. A `:name` matches its decoded value.
+- **One screen for each matched path.** The client router must show only the framable screen at each path that the pattern matches. Do not put other client screens of the same shape under the prefix of the pattern.
+- **The call** is `fn({ params, path }, ctx)`. `params` has the decoded value of each `:name`. `path` is the raw request path, with its percent forms and with no query. `ctx` is `{ params, admin: { db } }`, and the objects are frozen. The call has no user. `ctx.admin.db` has full authority, and the imported `db` throws `unavailable_here`. `kv` works, as in a route. The call takes a place of the routes. It waits at most 1 s for a place and runs at most 2 s (or the route limits, when they are shorter). At most 4 frame calls run at one time in one instance. A page load past this cap calls no function.
+- **The answer** is `'any'` (each origin can frame the page: `frame-ancestors *`), `'none'`, or a list of at most 32 origins (`https://host[:port]` or `http://host[:port]`). The server writes each origin in lowercase, one time. An empty list is `'none'`. An `http` origin is accepted for local development; list `https` origins in production, because a network attacker can change a page of an `http` origin.
+- **The headers.** The server replaces only the `frame-ancestors` part of the policy. Each other byte of `Content-Security-Policy` stays the same. `X-Frame-Options` goes only when the answer lets an origin frame the page. With `'none'` it stays `DENY`.
+- **Fail closed.** A throw, a timeout, no place in time, a value of another shape, more than 32 origins, an answer of more than 16 KiB, one origin that is not valid, a page load past the cap of 4 calls, a refused class-R count and a request with no peer address each give `frame-ancestors 'none'` and `X-Frame-Options: DENY`. The page itself still loads. Each failure of the call logs one warn line `frame_ancestors_failed`.
+- **No cache.** The server calls the function at each load of a matched page. Each such load counts one request in class R (the limit of routes), by the client address of "Behind a reverse proxy" (the forwarded client only behind a trusted proxy). A page that no pattern matches is not counted. `index.html` has `Cache-Control: no-cache`, so a browser asks again, and a 304 carries the policy of now. A removed origin stops at the next load or revalidation.
+- **Signed out in the frame.** The refresh cookie is `SameSite=Strict` and the cookie of the provider flow is `SameSite=Lax`. A browser does not send them in a frame of another site, so the framed page has no session. Make the page work with no user (a public route for its data). An origin of the same site (another subdomain of the same registrable domain) gets the `SameSite=Strict` cookie, so list only origins of other sites, or expect a same-site host to frame a signed-in page.
+- **Only the document that the server sent.** The policy holds for that one document. The server cannot see a navigation of the client router inside the frame. So a page that allows a frame must not link into the rest of the app, and must not offer sign-in.
+- **Messages to the host.** Post a message to the origin of the host page, never to `'*'`: `location.ancestorOrigins[0]` (Chromium and WebKit), else the origin of `document.referrer`. Firefox has no `ancestorOrigins`, so a host page that sends no referrer gets no messages in Firefox. The host page checks `event.origin` and `event.source` of each message.
+- **Scripts and fetch from another site.** `serve` sends no `Cross-Origin-Resource-Policy` header, so a page of another site can load a file of `public/` (for example `/forms-embed.js`) with `<script>`. With a static file, `serve` sends no CORS header, so a `fetch` from another site cannot read the answer. A package route can set its own CORS headers, but routes have no `OPTIONS` method, so only a request that needs no preflight can read its answer.
+- **Development.** `ferrobase dev` calls no frame function, and its HTML has no policy. It refuses each request that a frame of another site sends (`Sec-Fetch-Site: cross-site` gets 403), and each dev answer has `Cross-Origin-Resource-Policy: same-origin`. Test a frame of another site against `ferrobase serve` or `ferrobase test-server`, with or without `--prebuilt`.
+
+The example app has a form at `/p/forms/:token` (`example/app/p/forms/[token].tsx`), the frame function in `example/packages/notes/server/index.ts`, the route `POST /api/notes/embeds` that stores the origins of a token, and the host script `example/public/forms-embed.js`. See also `client/README.md`, "Pages in a frame of another site".
+
 ## Build a native bundle
 
 ```bash
@@ -1573,6 +1600,7 @@ export default defineManifest({
 - `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
+- `csp` adds to the Content Security Policy of the app HTML. `csp.connectSrc` is a list of at most 16 origins that join `connect-src`, after the sources of `http.csp`, in the order of the packages: `csp: { connectSrc: ['https://api.example.com', 'wss://push.example.com:8443'] }`. Each origin is `https`, `wss`, `http` or `ws`, a host and an optional port, with no path, no `*` and no user. Use `https` and `wss` in production. A bad entry, a duplicate or a 17th entry is the error `manifest_csp`. The server checks each origin again when it makes the policy: an entry that is not valid, or an entry past 16, is not in `connect-src`, and the server logs a warn line (`package_connect_src_dropped`, `package_connect_src_excess`).
 - Each error of a manifest has a code that starts with `manifest_` (for example `manifest_range`, `manifest_path`, `manifest_import`, `manifest_eval` and `manifest_bundle_failed`) and names the package, the file and the field.
 
 The migrations of the packages run in dependency order: a package runs after each peer that is installed, and packages with no order between them run in name order. A migration of a package must follow these rules:
@@ -5411,6 +5439,7 @@ The imported `db` and `ctx.db` work in these places:
 | A function (`rpc.define`) | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. `ctx.admin.db` has full authority |
 | A function rule of a channel | Throws `unavailable_here` | The rights of the user. A rule has no `ctx.admin` |
 | A listener | Throws `unavailable_here` | The rights of the user of the connection. It throws `unavailable_here` until the call after a successful `ctx.authenticate`. `ctx.admin.db` has full authority |
+| A frame function (`pages.frameAncestors`) | Throws `unavailable_here` | No `ctx.db`: the call has no user. `ctx.admin.db` has full authority |
 
 While a `db.transaction` of the call is open, `db`, `ctx.db` and `ctx.admin.db` throw `unavailable_here`: use `tx`.
 
@@ -5528,6 +5557,8 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 | `server_busy` | The caller could not be read again, or the server is stopping; send the call again |
 | `limit_exceeded` | The call has too many reads of the log and fetches in flight (past the cap of reads in flight in one call) |
 | `server_error` | A fault of the server; the log has the cause |
+
+`pages.frameAncestors(pattern, fn)` lets other sites frame the page documents whose path matches `pattern`. Like `routes`, it works only while the entry module loads. At each load of a matched page, `serve` calls `fn({ params, path }, { params, admin })` with no user, and the answer (`'any'`, `'none'` or a list of origins) becomes the `frame-ancestors` part of the policy of that page. Each failure gives `'none'`. The full rules are in "A page in a frame of another site".
 
 `channels.define(name, options)` registers a channel (see "Channels" in "Sync protocol"). Like `rpc.define`, it works only while the entry module loads. `channels.publish(channel, data)` sends a message of server code to the subscribers of a channel of its own package.
 

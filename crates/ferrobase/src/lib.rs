@@ -60,6 +60,7 @@ mod outer_route;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
+pub mod page_frames;
 mod prebuilt_inputs;
 mod private_temp;
 pub mod push_command;
@@ -954,11 +955,20 @@ async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::R
     let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
     let grants = app.grants();
+    let package_connect: Vec<static_files::PackageConnect> = app
+        .packages
+        .iter()
+        .map(|package| static_files::PackageConnect {
+            package: package.name.to_string(),
+            origins: package.manifest.csp.connect_src.clone(),
+        })
+        .collect();
     ferrobase_log::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
-        let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
+        let headers = static_files::html_headers(&settings, site.script_hashes(), &package_connect)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
         let server = read_server_bundle(&dir, &manifest, &expected, access, grants).with_context(refused)?;
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, client_build_id: manifest.client_build_id, server })
