@@ -17,6 +17,7 @@ use ferrobase::dev::events::{BackendState, BuildState, Event};
 use ferrobase::dev::frames::ClientPlatform;
 use ferrobase::dev::rules::Action;
 use ferrobase::dev::session::Turn;
+use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
 const GLOBAL_CSS: &str = "@import 'tailwindcss';\n\n.dev-rule {\n    margin: 7px;\n}\n";
@@ -634,8 +635,54 @@ async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404
     assert_eq!(status, 200);
     assert!(code.contains("registerFactory("));
     assert_eq!(h.lazy("/etc/passwd?rolldown-lazy=1", &socket.client).await.0, 404);
-    assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", &h.new_client()).await.0, 404, "a client that is no page");
+    // A client that is no page: its request waits for a `hello` that does not come, and gets 404 at the limit.
+    let unknown = h.new_client();
+    let answer = h.lazy("app/index.tsx?rolldown-lazy=1", &unknown);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    h.clients.fire_lazy_hold_limit();
+    assert_eq!(answer.await.0, 404, "a client that is no page");
     assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
+}
+
+/// NB-3: a reloaded page asks for its first route before its socket says `hello`. The request waits for the `hello`
+/// and gets the chunk.
+#[tokio::test]
+async fn a_lazy_request_before_the_hello_gets_the_chunk() {
+    let h = start().await;
+    let client = h.new_client();
+    let answer = h.lazy("app/index.tsx?rolldown-lazy=1", &client);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    let (_page, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let (status, code) = tokio::time::timeout(HANG_GUARD, answer).await.expect("no answer within the hang guard");
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("registerFactory("), "{code}");
+}
+
+/// NB-3: a request of a client id whose `hello` never comes gets 404 at the limit (the test fires the limit).
+#[tokio::test]
+async fn a_lazy_request_of_a_page_that_never_says_hello_is_404_at_the_limit() {
+    let h = start().await;
+    let client = h.new_client();
+    let answer = h.lazy("app/index.tsx?rolldown-lazy=1", &client);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    h.clients.fire_lazy_hold_limit();
+    let (status, code) = tokio::time::timeout(HANG_GUARD, answer).await.expect("no answer within the hang guard");
+    assert_eq!(status, 404, "{code}");
+}
+
+/// NB-3: the guard runs before the hold. A cross-site request of a client id with no page is 403 at once, and does not
+/// wait for a `hello` (no limit is fired).
+#[tokio::test]
+async fn a_lazy_request_before_a_cross_site_check_is_403_and_not_held() {
+    let h = start().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    let path = format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client());
+    let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}\r\nSec-Fetch-Site: cross-site")).await;
+    assert_eq!(status, 403, "{headers:?}");
 }
 
 /// The name of the lazy chunk `code`: the file that its delivery statement names.
@@ -805,13 +852,21 @@ async fn each_answer_has_corp_and_nosniff() {
     let h = start().await;
     let (socket, _) = h.socket().await;
     let host = format!("Host: 127.0.0.1:{}", h.port);
-    let mut paths: Vec<String> = each_path(&socket.client).into_iter().map(|(path, _)| path).collect();
-    paths.push(format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client()));
-    for path in paths {
+    for (path, _) in each_path(&socket.client) {
         // A GET of `/ws` or of the dev socket with no upgrade is refused by the handler.
         let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}")).await;
         assert!(protected(&headers), "{path} ({status}): {headers:?}");
     }
+    // A lazy request of a client id with no page waits for its `hello`, and gets 404 at the limit.
+    let path = format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client());
+    let head = format!("GET {path} HTTP/1.1\r\n{host}");
+    let answer = h.raw(&head);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    h.clients.fire_lazy_hold_limit();
+    let (status, headers) = answer.await;
+    assert_eq!(status, 404, "{headers:?}");
+    assert!(protected(&headers), "{path}: {headers:?}");
 }
 
 #[tokio::test]

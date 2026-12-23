@@ -45,7 +45,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, ClientDirs, Layout, app_path, classify, fold};
-use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
+use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, PageWait, is_client_id};
 use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
@@ -1974,9 +1974,11 @@ impl DevSession {
                 "/__ferrobase/dev/lazy",
                 get({
                     let lazy = shared.lazy.clone();
+                    let clients = shared.clients.clone();
                     move |Query(query): Query<LazyQuery>| {
                         let lazy = lazy.clone();
-                        async move { lazy_chunk(&lazy, query).await }
+                        let clients = clients.clone();
+                        async move { lazy_chunk(&clients, &lazy, query).await }
                     }
                 }),
             )
@@ -3448,10 +3450,18 @@ fn ca_certificate(ca_pem: Option<&str>) -> Response {
 /// ever, and the router shows no error of its own.
 const FAILED_ROUTE: &str = "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
 
-/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
-async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
+/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID. A client id with no page waits for its `hello`
+/// ([`Clients::wait_for_page`]), here and not in the loop, so a request that waits holds up no turn and takes no place in
+/// the lazy queue: at most 5 s, at most 8 requests of one id and 64 in all; a refused `hello`, the limit or no place
+/// gives 404, the end of the session 503. Then the loop's answer (the loop checks the page again).
+async fn lazy_chunk(clients: &Clients, lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
     if !is_client_id(&query.client) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    match clients.wait_for_page(&query.client).await {
+        PageWait::Joined => {}
+        PageWait::Refused | PageWait::Limit | PageWait::Full => return StatusCode::NOT_FOUND.into_response(),
+        PageWait::Closed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let (answer, answered) = oneshot::channel();
     // A full queue makes the request wait for a place; a connection that closes meanwhile drops this future.
