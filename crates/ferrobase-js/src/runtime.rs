@@ -42,7 +42,8 @@ pub const MAX_LOG_TEXT_BYTES: usize = 8 * 1024;
 pub const LOG_BUDGET_BYTES: usize = 1024 * 1024;
 
 /// The time that the host waits for a runtime thread past its own limit: for the reply of a load after the wall
-/// backstop of the load limit (two times the limit), and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
+/// backstop of the load limit (two times the limit), and for the end of the thread after a stop. A thread that does
+/// not answer in this time is abandoned.
 pub const THREAD_GRACE: Duration = Duration::from_secs(2);
 
 /// The end of the wait of the host for the first load of a thread spawned at `spawned` under `limit`: the wall
@@ -656,10 +657,10 @@ thread_local! {
 /// The host never waits for the thread without a bound. The engine does not poll the interrupt handler in some of its
 /// native loops (`tests/native_loops.rs` lists the known ones: `join`, `sort`, a spread and others on a sparse array or
 /// an array-like with a length of 2^32 or more). When a load does not answer in the wall backstop of its limit (two
-/// times the limit) plus [`THREAD_GRACE`], or
-/// the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the thread: it does not join it, it logs
-/// the `error` event `runtime_thread_abandoned`, and [`EngineCounts::abandoned`] counts it. The load ends with
-/// `LoadError::Timeout`; the events channel of each call of the thread disconnects.
+/// times the limit) plus [`THREAD_GRACE`], or the thread does not end in [`THREAD_GRACE`] after a stop, the host
+/// abandons the thread: it does not join it, it logs the `error` event `runtime_thread_abandoned`, and
+/// [`EngineCounts::abandoned`] counts it. The load ends with `LoadError::Timeout`; the events channel of each call of
+/// the thread disconnects.
 ///
 /// - A bounded native call that runs longer than the backstop plus the grace is abandoned though it would end. Such a
 ///   thread ends later by itself and frees its runtimes.
