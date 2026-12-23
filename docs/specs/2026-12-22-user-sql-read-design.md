@@ -125,7 +125,8 @@ Two locks, both at the SQLite level:
   is not read-only).
 
 The private auth tables stay refused by the guard layer. `users` is a collection: its fragment has its read rule and
-field rules like any other.
+field rules like any other (accepted by the controller); a test proves that a hidden field of `users` (`email`) is
+null for a user who is not a manager.
 
 ## 7. The read session
 
@@ -143,8 +144,11 @@ stop round.
   interrupts it (`aborted`). A read is also bound by the limits of its call. A call has at most 4 open reads.
 - **Sizes.** Text from server code: at most 512 KiB; the made statement: at most 2 MiB (`SQLITE_LIMIT_SQL_LENGTH`).
   Bound values: at most 32,766 in one statement, the fragment values included (`SQLITE_LIMIT_VARIABLE_NUMBER`).
-  `read.all`: at most 10,000 rows and 16 MiB of rows (else `too_many_rows`; a call has 16 MiB of memory, and 50,000 rows
-  of 7 columns take 23 MiB of JS heap). `read.stream`: no row limit; a batch has at most `batch` rows (1 to 1,000,
+  `read.all`: no fixed row count (owner: no artificial limits for reports). Its JSON answer is at most the memory limit
+  of the call (else `too_many_rows`, with a message that names `read.stream`). The memory limit of a call becomes a
+  setting: a package can raise it for its routes in its manifest, up to a server maximum that the operator sets (default
+  maximum 256 MiB; the default of a call stays 16 MiB). 50,000 rows of 7 columns take 23 MiB of JS heap, so a large
+  result streams or raises the limit of its route. `read.stream`: no row limit; a batch has at most `batch` rows (1 to 1,000,
   default 500) and at most 1 MiB.
 - **The crossing.** Rows cross as JSON (the `db.sql` form) in this plan. Native assembly of rows in Rust (G76) is the
   next step only if a measurement shows the JSON path in the way of a bar (section 10).
@@ -164,8 +168,10 @@ stop round.
   has no `SCAN` of a large table and no `AUTOMATIC` index that the same statement with no rule does not have, with and
   without `ANALYZE` statistics.
 - **`ANALYZE`.** The server runs `PRAGMA optimize` (with `analysis_limit = 1000`, so the cost is bounded) on the writer:
-  after the migrations at each open, and once a day. Plans with and without statistics are both tested, because a new
-  database has none.
+  after the migrations at each open, and once a day. Each run writes a log event. Plans with and without statistics are
+  both tested, because a new database has none. A test also proves that the main query shapes of sync and of the rule
+  compiler (a subscription snapshot and delta, a window, an aggregate, a rule with `exists`) keep their index plans
+  when statistics are present (condition of the controller).
 - **`EXPLAIN QUERY PLAN` for server code:** `read.explain`, always on (it shows table and index names, no row values).
 
 ## 10. Measurement (release, macOS, `crates/ferrobase-js/examples/user_sql_bench.rs`)
