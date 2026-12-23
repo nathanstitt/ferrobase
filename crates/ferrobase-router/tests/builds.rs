@@ -915,7 +915,8 @@ fn b6_the_remove_of_a_large_directory_reads_it_in_batches() {
     let open = || fsat::open_dir(&parent, std::ffi::OsStr::new("big")).unwrap();
     assert_eq!(fsat::names_first(&open(), fsat::REMOVE_BATCH).unwrap().len(), fsat::REMOVE_BATCH, "one batch at most");
     assert_eq!(fsat::names_first(&open(), usize::MAX).unwrap().len(), fsat::REMOVE_BATCH + 6, "the twin: each name");
-    fsat::remove_tree(&parent, std::ffi::OsStr::new("big")).unwrap();
+    let largest = fsat::remove_tree_largest_batch(&parent, std::ffi::OsStr::new("big")).unwrap();
+    assert!(largest <= fsat::REMOVE_BATCH, "the remove read at most one batch at a time: {largest}");
     assert!(!big.exists(), "the whole tree is gone");
 }
 

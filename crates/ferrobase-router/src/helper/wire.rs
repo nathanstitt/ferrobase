@@ -268,13 +268,21 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R, max: usize, timer:
         Err(error) => return Err(ReadError::Io(error)),
     }
     match timer {
-        Some(timer) => {
-            let limit = timer.sleep(BODY_TIME);
-            tokio::select! {
-                body = rest(reader, first[0], max) => body,
-                () = limit => Err(ReadError::Timeout),
-            }
-        }
+        Some(timer) => read_frame_rest(reader, first[0], max, timer).await,
         None => rest(reader, first[0], max).await,
+    }
+}
+
+/// Reads the rest of a frame of at most `max` bytes whose first byte `first` the caller read: it must come in
+/// [`BODY_TIME`] on `timer`.
+///
+/// # Errors
+///
+/// A [`ReadError`]; [`ReadError::Timeout`] at the bound.
+pub async fn read_frame_rest<R: AsyncRead + Unpin>(reader: &mut R, first: u8, max: usize, timer: &dyn Timer) -> Result<Vec<u8>, ReadError> {
+    let limit = timer.sleep(BODY_TIME);
+    tokio::select! {
+        body = rest(reader, first, max) => body,
+        () = limit => Err(ReadError::Timeout),
     }
 }

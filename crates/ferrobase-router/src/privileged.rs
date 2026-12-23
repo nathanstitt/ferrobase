@@ -486,6 +486,9 @@ pub struct HelperClient {
     /// The count of the progress frames that the requests got (a test seam of R-final-HB).
     #[cfg(feature = "test-support")]
     progress: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The count of the first bytes of the frames that the requests read (a test seam of re-review M2).
+    #[cfg(feature = "test-support")]
+    first_bytes: Arc<tokio::sync::watch::Sender<u64>>,
     /// The gate of the next request (a test seam of I3): the request takes its stream, says so, and waits.
     #[cfg(feature = "test-support")]
     request_gate: std::sync::Mutex<Option<RequestGate>>,
@@ -533,7 +536,9 @@ impl Shared {
 
 /// One session of the helper: its control connection, its id, the pids that its `Hello` reaped, and its epoch.
 struct Session {
-    control: Arc<Mutex<UnixStream>>,
+    /// The control connection; `None` after an error of an exchange on it (re-review I2): the answers carry no id, so a
+    /// late answer on it could be read as the answer of the next request. Each later request of the session is `Lost`.
+    control: Arc<Mutex<Option<UnixStream>>>,
     id: u64,
     reaped: Vec<u32>,
     /// The count of the `Hello`s of this client up to this one (the first is 1). The helper counts its session ids
@@ -589,6 +594,8 @@ impl HelperClient {
             #[cfg(feature = "test-support")]
             progress: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(feature = "test-support")]
+            first_bytes: Arc::new(tokio::sync::watch::channel(0).0),
+            #[cfg(feature = "test-support")]
             request_gate: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             spawn_gate: std::sync::Mutex::new(None),
@@ -623,6 +630,14 @@ impl HelperClient {
     #[must_use]
     pub fn progress_seen(&self) -> tokio::sync::watch::Receiver<u64> {
         self.progress.subscribe()
+    }
+
+    /// The count of the first bytes of the frames that the requests of this client read (a test seam of re-review
+    /// M2): a test waits for a count before it moves its clock.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn first_bytes_seen(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.first_bytes.subscribe()
     }
 
     /// Waits at the gate of [`HelperClient::hold_next_request`] when a test set one.
@@ -687,13 +702,16 @@ impl HelperClient {
     pub async fn reconnect(&self) -> Result<Vec<u32>, PrivError> {
         let old = Arc::clone(&self.shared.current().control);
         let drain = async {
-            // An exchange in flight holds the lock until its answer or its error.
-            let mut stream = old.lock().await;
+            // An exchange in flight holds the lock until its answer or its error. A connection that an error of an
+            // exchange discarded is closed already.
+            let mut guard = old.lock().await;
+            let Some(stream) = guard.as_mut() else { return };
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
             // The helper ends the old session and then closes the connection; a `Hello` before that end gets `busy`.
             // A lost helper gives the end (or an error) at once.
             let mut rest = [0_u8; 512];
             while matches!(tokio::io::AsyncReadExt::read(&mut *stream, &mut rest).await, Ok(1..)) {}
+            *guard = None;
         };
         // A helper that never closes the old connection does not hold the reconnect: at the bound the drain stops, and
         // a `busy` answer of the `Hello` goes to the caller's back-off.
@@ -727,16 +745,16 @@ impl HelperClient {
         self.request_in(request, None).await
     }
 
-    /// What a request runs at each progress frame: nothing, apart from the count of a test seam.
-    fn on_progress(&self) -> Box<dyn Fn() + Send + Sync> {
+    /// What a request runs at each progress frame and at each first byte of a frame: nothing, apart from the counts of
+    /// the test seams.
+    fn read_seams(&self) -> ReadSeams {
         #[cfg(feature = "test-support")]
         {
-            let progress = Arc::clone(&self.progress);
-            Box::new(move || progress.send_modify(|count| *count = count.saturating_add(1)))
+            ReadSeams { progress: Some(Arc::clone(&self.progress)), first_bytes: Some(Arc::clone(&self.first_bytes)) }
         }
         #[cfg(not(feature = "test-support"))]
         {
-            Box::new(|| {})
+            ReadSeams::default()
         }
     }
 
@@ -759,11 +777,23 @@ impl HelperClient {
         #[cfg(feature = "test-support")]
         self.wait_request_gate().await;
         let timer = Arc::clone(&self.timer);
-        let on_progress = self.on_progress();
+        let seams = self.read_seams();
         let exchange = ferrobase_spawn::spawn(async move {
-            let mut stream = control.lock().await;
-            wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await.map_err(lost)?;
-            read_answer_in(&mut stream, &*timer, &*on_progress).await
+            let mut guard = control.lock().await;
+            let Some(stream) = guard.as_mut() else {
+                return Err(PrivError::Lost("the control connection to the root helper was lost".to_string()));
+            };
+            let answer = match wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await {
+                Ok(()) => read_answer_in(stream, &*timer, &seams).await,
+                Err(error) => Err(lost(error)),
+            };
+            // I2: after an error the connection may still bring the answer of this request; under the same lock, no
+            // later request of the session may use it.
+            if answer.is_err() {
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
+                *guard = None;
+            }
+            answer
         });
         let answer = exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())));
         if let Err(PrivError::Lost(why)) = &answer {
@@ -818,7 +848,7 @@ async fn hello(root: &Path, want: &HelloFields, expect: Expect) -> Result<Sessio
         return Err(PrivError::HelloMismatch(field));
     }
     // The caller sets the epoch.
-    Ok(Session { control: Arc::new(Mutex::new(stream)), id: session, reaped, epoch: 0 })
+    Ok(Session { control: Arc::new(Mutex::new(Some(stream))), id: session, reaped, epoch: 0 })
 }
 
 /// Reads the frames of a child connection into the handle, until `Exited`, the end of the connection, or the drop of
@@ -871,20 +901,44 @@ async fn read_answer(stream: &mut UnixStream) -> Result<Answer, PrivError> {
     serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
 }
 
-/// The answer of a request of the control connection (ruling R-final-HB): each [`Answer::Progress`] runs `on_progress`
-/// and starts the wait again; a wait of [`wire::BODY_TIME`] on `timer` with no frame, or a frame whose rest does not
-/// come in that time, is `Lost`.
-async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer, on_progress: &(dyn Fn() + Send + Sync)) -> Result<Answer, PrivError> {
+/// The counts of the test seams of a read of answers; empty in a build with no `test-support`.
+#[derive(Default)]
+struct ReadSeams {
+    /// The count of the progress frames.
+    progress: Option<Arc<tokio::sync::watch::Sender<u64>>>,
+    /// The count of the first bytes of the frames.
+    first_bytes: Option<Arc<tokio::sync::watch::Sender<u64>>>,
+}
+
+/// Adds 1 to the count of a seam.
+fn count(seam: Option<&Arc<tokio::sync::watch::Sender<u64>>>) {
+    if let Some(seam) = seam {
+        seam.send_modify(|count| *count = count.saturating_add(1));
+    }
+}
+
+/// The answer of a request of the control connection (ruling R-final-HB): each [`Answer::Progress`] starts the wait
+/// again. The first byte of each frame must come in [`wire::BODY_TIME`] on `timer`, and then the rest of the frame in
+/// [`wire::BODY_TIME`] after that byte (re-review M2: the two waits do not overlap); else `Lost`.
+async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer, seams: &ReadSeams) -> Result<Answer, PrivError> {
     loop {
-        let body = tokio::select! {
+        let mut first = [0_u8; 1];
+        let read = tokio::select! {
             biased;
-            body = wire::read_frame(stream, MAX_HELPER_FRAME, Some(timer)) => body.map_err(|error| PrivError::Lost(error.to_string()))?,
+            read = tokio::io::AsyncReadExt::read(stream, &mut first) => read,
             () = timer.sleep(wire::BODY_TIME) => {
                 return Err(PrivError::Lost(format!("no frame of the root helper came in {} s while a request waited", wire::BODY_TIME.as_secs())));
             }
         };
+        match read {
+            Ok(0) => return Err(PrivError::Lost(wire::ReadError::Closed.to_string())),
+            Ok(_) => count(seams.first_bytes.as_ref()),
+            Err(error) => return Err(lost(error)),
+        }
+        let body =
+            wire::read_frame_rest(stream, first[0], MAX_HELPER_FRAME, timer).await.map_err(|error| PrivError::Lost(error.to_string()))?;
         match serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))? {
-            Answer::Progress {} => on_progress(),
+            Answer::Progress {} => count(seams.progress.as_ref()),
             answer => return Ok(answer),
         }
     }

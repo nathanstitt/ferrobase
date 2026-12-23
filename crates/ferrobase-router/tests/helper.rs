@@ -1759,6 +1759,33 @@ fn h15_an_existing_top_directory_has_its_group_when_the_group_has_access() {
     assert!(top_dir_ok(TopDir { gid: 6000, ..private }, private), "the group of a 0700 directory has no access");
 }
 
+/// H15 (re-review M3): the start of the helper (`prepare_root`, in the own-ids mode of a test) refuses an existing
+/// top directory of mode 0711 whose group is not the group of ruling 3. The test gives `orgs/` another group of the
+/// test's user (a supplementary group); the error names the group.
+#[tokio::test]
+async fn h15_the_start_refuses_a_top_directory_of_another_group() {
+    let (_, gid) = own_ids();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let other = String::from_utf8(groups.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|id| id.parse::<u32>().ok())
+        .find(|id| *id != gid)
+        .expect("the user of the test needs a supplementary group for this test (see `id -G`)");
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let orgs = root.join("orgs");
+    std::fs::create_dir_all(&orgs).unwrap();
+    std::os::unix::fs::chown(&orgs, None, Some(other)).unwrap();
+    std::fs::set_permissions(&orgs, std::fs::Permissions::from_mode(0o711)).unwrap();
+    let bin = fake_bin(parent.path(), "ferrobase", "exit 0");
+    let served = tokio::time::timeout(HANG_GUARD, helper::serve(HelperConfig::for_test(&root, &bin), Arc::new(TestClock::at(0))))
+        .await
+        .expect("the start ended");
+    let error = served.expect_err("the start refuses orgs/ of another group").to_string();
+    assert!(error.contains("orgs is not a directory") && error.contains(&format!("the group {other}")), "{error}");
+}
+
 /// The six `Hello` fields of a helper of a test with the binary `bin`.
 fn test_fields(bin: &Path) -> HelloFields {
     let (uid, gid) = own_ids();
@@ -2158,13 +2185,15 @@ async fn k2e_an_answer_cut_after_its_first_byte_gives_lost() {
     let clock = TestClock::at(0);
     let client =
         HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let mut first_bytes = client.first_bytes_seen();
     let privileged = Arc::new(Privileged::Helper(client));
     let listing = {
         let privileged = Arc::clone(&privileged);
         ferrobase_spawn::spawn(async move { privileged.list_builds().await })
     };
-    // Two waits: the wait for a frame (R-final-HB) and the wait for the rest of this frame.
-    tokio::time::timeout(HANG_GUARD, clock.sleeping(2)).await.expect("the rest of the answer waits on the timer");
+    // After the first byte, the one wait is that of the rest of the frame (re-review M2).
+    tokio::time::timeout(HANG_GUARD, first_bytes.wait_for(|count| *count >= 1)).await.expect("the first byte came").unwrap();
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the rest of the answer waits on the timer");
     clock.advance(ferrobase_router::helper::wire::BODY_TIME);
     let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
     assert!(matches!(answer, Err(PrivError::Lost(_))), "{answer:?}");
@@ -2268,6 +2297,144 @@ async fn k2g_a_helper_with_no_frame_is_lost_at_body_time_and_not_before() {
     let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
     assert!(matches!(answer, Err(PrivError::Lost(_))), "{answer:?}");
     assert!(client.is_lost(), "lost at BODY_TIME");
+    fake.abort();
+}
+
+/// A fake helper of `root` for `fields` that answers its one `Hello`, reads the next request, and then writes the raw
+/// bytes that the test sends on the channel. Gives the sender and the task.
+fn fake_raw_helper(root: &Path, fields: &HelloFields) -> (tokio::sync::mpsc::UnboundedSender<Vec<u8>>, tokio::task::JoinHandle<()>) {
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = fake_hello(fields);
+    let (bytes_tx, mut bytes) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let task = ferrobase_spawn::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        ferrobase_router::helper::wire::write_frame(&mut stream, &hello, MAX_HELPER_FRAME).await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        while let Some(part) = bytes.recv().await {
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &part).await.unwrap();
+        }
+        std::future::pending::<()>().await;
+        drop(stream);
+    });
+    (bytes_tx, task)
+}
+
+/// The bytes of one frame of the helper that holds `answer`.
+fn frame_bytes(answer: &ferrobase_router::helper::wire::Answer) -> Vec<u8> {
+    let body = serde_json::to_vec(answer).unwrap();
+    let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// Re-review M2: the wait for a frame covers only its first byte, and the rest has its own `BODY_TIME` from that byte.
+/// A frame whose first byte comes 1 ms before `BODY_TIME` and whose rest comes 1 ms before its own bound is read, and
+/// the request gets its answer.
+#[tokio::test]
+async fn k2j_a_frame_that_starts_just_before_body_time_is_read() {
+    use ferrobase_router::helper::wire::{Answer, BODY_TIME};
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let (bytes, fake) = fake_raw_helper(&root, &fields);
+    let (uid, _) = own_ids();
+    let clock = TestClock::at(0);
+    let client =
+        HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let mut first_bytes = client.first_bytes_seen();
+    let privileged = Arc::new(Privileged::Helper(client));
+    let listing = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    let frame = frame_bytes(&Answer::Builds { names: vec![] });
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the request waits for a frame");
+    clock.advance(BODY_TIME - Duration::from_millis(1));
+    bytes.send(frame[..2].to_vec()).unwrap();
+    tokio::time::timeout(HANG_GUARD, first_bytes.wait_for(|count| *count >= 1)).await.expect("the first byte came").unwrap();
+    // Past the bound of the wait for the first byte, and 1 ms short of the bound of the rest.
+    clock.advance(Duration::from_millis(1));
+    clock.advance(BODY_TIME - Duration::from_millis(2));
+    bytes.send(frame[2..].to_vec()).unwrap();
+    let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
+    assert_eq!(answer.map(|names| names.len()), Ok(0), "the frame that started before BODY_TIME is read");
+    fake.abort();
+}
+
+/// Re-review I2: after a request is lost (no frame in `BODY_TIME`), its connection is discarded under its lock. A
+/// request that waited for the lock gets `Lost` and writes nothing on the old connection, so it never reads the late
+/// answer of the lost request (answers carry no id). After a reconnect the next request goes over the new connection.
+#[tokio::test]
+async fn k2i_a_late_answer_of_a_lost_request_is_never_read_by_the_next() {
+    use ferrobase_router::helper::wire::{Answer, BODY_TIME, write_frame};
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = fake_hello(&fields);
+    let (late_tx, late) = tokio::sync::oneshot::channel::<()>();
+    let (after_tx, after) = tokio::sync::oneshot::channel::<Result<Value, String>>();
+    let (second_tx, second) = tokio::sync::oneshot::channel::<Value>();
+    // The fake helper: the first connection gets the late answer of its request on the test's word, then reports what
+    // came next on it; the second connection (after the reconnect) answers one request.
+    let fake = ferrobase_spawn::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        read_frame(&mut first, MAX_ROUTER_FRAME, None).await.unwrap();
+        write_frame(&mut first, &hello, MAX_HELPER_FRAME).await.unwrap();
+        read_frame(&mut first, MAX_ROUTER_FRAME, None).await.unwrap();
+        late.await.unwrap();
+        let _ = write_frame(&mut first, &Answer::Builds { names: vec![] }, MAX_HELPER_FRAME).await;
+        let next = read_frame(&mut first, MAX_ROUTER_FRAME, None).await;
+        let _ = after_tx.send(next.map(|body| serde_json::from_slice(&body).unwrap()).map_err(|error| error.to_string()));
+        let (mut again, _) = listener.accept().await.unwrap();
+        read_frame(&mut again, MAX_ROUTER_FRAME, None).await.unwrap();
+        write_frame(&mut again, &hello, MAX_HELPER_FRAME).await.unwrap();
+        let body = read_frame(&mut again, MAX_ROUTER_FRAME, None).await.unwrap();
+        let _ = second_tx.send(serde_json::from_slice(&body).unwrap());
+        write_frame(&mut again, &Answer::Builds { names: vec![] }, MAX_HELPER_FRAME).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let (uid, _) = own_ids();
+    let clock = TestClock::at(0);
+    let client =
+        HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let privileged = Arc::new(Privileged::Helper(client));
+    let Privileged::Helper(client) = &*privileged else { panic!("a helper client") };
+    let first_request = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the first request waits for a frame");
+    // The second request takes the session's connection and waits at the gate, behind the first one.
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    client.hold_next_request(reached_tx, Arc::clone(&gate));
+    let second_request = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    tokio::time::timeout(HANG_GUARD, reached.recv()).await.expect("the second request reached the gate");
+    clock.advance(BODY_TIME);
+    let lost = tokio::time::timeout(HANG_GUARD, first_request).await.expect("the first request ended").unwrap();
+    assert!(matches!(lost, Err(PrivError::Lost(_))), "the first request is lost: {lost:?}");
+    late_tx.send(()).unwrap();
+    gate.add_permits(1);
+    let next = tokio::time::timeout(HANG_GUARD, second_request).await.expect("the second request ended").unwrap();
+    assert!(matches!(next, Err(PrivError::Lost(_))), "the second request is lost, not the late answer: {next:?}");
+    let after = tokio::time::timeout(HANG_GUARD, after).await.expect("the fake read on").unwrap();
+    assert!(after.is_err(), "the old connection is closed, and no request came on it: {after:?}");
+    tokio::time::timeout(HANG_GUARD, client.reconnect()).await.expect("the reconnect ended").unwrap();
+    let third = tokio::time::timeout(HANG_GUARD, privileged.list_builds()).await.expect("the third request ended");
+    assert_eq!(third.map(|names| names.len()), Ok(0));
+    let on_new = tokio::time::timeout(HANG_GUARD, second).await.expect("the new connection got a request").unwrap();
+    assert_eq!(on_new["op"], "listBuilds", "the third request went over the new connection");
     fake.abort();
 }
 

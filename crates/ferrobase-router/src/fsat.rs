@@ -351,14 +351,26 @@ pub fn unlink_at(dir: impl AsFd, name: &OsStr) -> io::Result<()> {
 ///
 /// The error of the system.
 pub fn remove_tree(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
-    remove_tree_depth(dir, name, 0)
+    remove_tree_depth(dir, name, 0, &mut 0)
+}
+
+/// [`remove_tree`] that gives the count of names of the largest batch that it read (a test seam of A8).
+///
+/// # Errors
+///
+/// As [`remove_tree`].
+#[cfg(feature = "test-support")]
+pub fn remove_tree_largest_batch(dir: &OwnedFd, name: &OsStr) -> io::Result<usize> {
+    let mut largest = 0;
+    remove_tree_depth(dir, name, 0, &mut largest)?;
+    Ok(largest)
 }
 
 /// The deepest directory that a walk enters below its start.
 pub const MAX_DEPTH: usize = 128;
 
-/// [`remove_tree`] at the depth `depth`.
-fn remove_tree_depth(dir: &OwnedFd, name: &OsStr, depth: usize) -> io::Result<()> {
+/// [`remove_tree`] at the depth `depth`; `largest` gets the count of names of the largest batch read.
+fn remove_tree_depth(dir: &OwnedFd, name: &OsStr, depth: usize, largest: &mut usize) -> io::Result<()> {
     let Some(found) = facts_at(dir, name)? else { return Ok(()) };
     let c_name = component(name)?;
     if found.kind != Kind::Dir {
@@ -384,8 +396,9 @@ fn remove_tree_depth(dir: &OwnedFd, name: &OsStr, depth: usize) -> io::Result<()
         if batch.is_empty() {
             break;
         }
+        *largest = (*largest).max(batch.len());
         for entry in batch {
-            remove_tree_depth(&child, os(&entry), depth + 1)?;
+            remove_tree_depth(&child, os(&entry), depth + 1, largest)?;
         }
     }
     match unlinkat(dir, c_name.as_c_str(), UnlinkatFlags::RemoveDir) {

@@ -324,8 +324,7 @@ pub fn start_checks(flags: &HelperFlags, system: &dyn HelperSystem) -> Result<()
         return fail("--uid-base is 0: the range must not hold uid 0".to_string());
     }
     if flags.uid_range > crate::uids::MAX_UID_RANGE {
-        use crate::uids::MAX_UID_RANGE;
-        return fail(format!("--uid-range {} is more than {MAX_UID_RANGE} uids", flags.uid_range));
+        return fail(format!("--uid-range {} is more than {} uids", flags.uid_range, crate::uids::MAX_UID_RANGE));
     }
     let Some(last) = range_last(flags.uid_base, flags.uid_range) else {
         return fail(format!("the range of {} uids from {} is empty or reaches the largest uid", flags.uid_range, flags.uid_base));
