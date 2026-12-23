@@ -5,6 +5,8 @@
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 pub mod app;
 mod app_users;
+pub mod audit_settings;
+pub mod audit_trim;
 pub mod auth_command;
 mod backend;
 pub mod backup_command;
@@ -258,6 +260,8 @@ pub struct Settings {
     pub tls: tls_settings::TlsSettings,
     /// The convert service (`convert.*`).
     pub convert: ferrobase_convert::service::ConvertSettings,
+    /// The retention of the audit log (`audit.*`).
+    pub audit: audit_settings::AuditSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
     /// puts its own delivery here, from the `log_routes` of its embedding (`Instance::open`, plan 9-1, ruling 16).

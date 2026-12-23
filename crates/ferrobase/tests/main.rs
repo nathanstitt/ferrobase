@@ -38,6 +38,7 @@ mod tls;
 
 // The test files.
 mod audit;
+mod audit_trim;
 mod auth_cli;
 mod authority_property;
 mod backup_cli;

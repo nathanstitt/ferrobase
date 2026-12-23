@@ -102,6 +102,8 @@ pub struct Instance {
     reloader: Arc<reload::Reloader>,
     /// The hourly trim of the files. Ended at the close, before the database closes.
     trim: files_http::TrimGuard,
+    /// The hourly retention trim of the audit log. Dropped at the close, before the database closes.
+    audit_trim: ferrobase_sync::time::Every,
     /// The auth service: the mail queue of auth closes at the stop.
     mail: Arc<Auth>,
     operations: Option<Arc<operation::live::Operations>>,
@@ -281,6 +283,8 @@ impl Instance {
             Embedding::Standalone { .. } => (None, None),
             Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
         };
+        // The audit trim waits on the timer of auth, as the trim of auth does; it reads the time of the database.
+        let (audit_timer, audit_settings) = (auth_timer.clone(), settings.audit);
         let parts = StartParts { auth_timer, counts: engine_counts.clone(), held, supervisor, convert: shard_convert };
         let Started {
             lock,
@@ -454,6 +458,8 @@ impl Instance {
         let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
         // Ended at the close, before the database closes; dropped (aborted) at each other end of the instance.
         let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
+        // Dropped at the close, before the database closes, and at each other end of the instance.
+        let audit_trim = crate::audit_trim::start(&database, audit_timer, audit_settings, None)?;
         let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
             values: live.help_source(),
             caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
@@ -504,6 +510,7 @@ impl Instance {
             tls_guard,
             reloader,
             trim,
+            audit_trim,
             mail,
             operations,
             backup,
@@ -702,6 +709,7 @@ impl Instance {
             tls_guard,
             reloader,
             trim,
+            audit_trim,
             mail,
             operations,
             backup,
@@ -743,6 +751,8 @@ impl Instance {
             backup.end().await;
         }
         trim.end().await;
+        // No new run of the audit trim starts; a step that runs ends with its write, before the writer closes.
+        drop(audit_trim);
         control.stop().await;
         if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(close_code, reason)).await.is_err() {
             tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");

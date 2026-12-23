@@ -240,27 +240,58 @@ pub(crate) fn read_only_layer() -> crate::authorizer::Layer {
     })
 }
 
-/// The statement of one step of the retention trim (design 6): at most `?3` rows, oldest first, of those older than `?1`
-/// (ms) or past the newest `?2` rows of their record. The table is a constant.
-const TRIM: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
-    SELECT \"id\" FROM (
-        SELECT \"id\", \"at\", row_number() OVER (PARTITION BY \"collection\", \"record\" ORDER BY \"at\" DESC, \"id\" DESC) AS \"n\"
-        FROM \"audit\"
-    ) WHERE \"at\" < ?1 OR \"n\" > ?2 ORDER BY \"at\", \"id\" LIMIT ?3
+/// The statement of one step of the age cut of the retention trim (design 6): at most `?2` rows older than `?1` (ms),
+/// oldest first, found through the index on `at`. The table is a constant.
+const TRIM_AGE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
+    SELECT \"id\" FROM \"audit\" WHERE \"at\" < ?1 ORDER BY \"at\" LIMIT ?2
 )";
 
+/// The statement of one step of the per-record cap of the retention trim (design 6): at most `?2` rows past the newest
+/// `?1` rows of their (collection, record), newest by `at` and then `id`. The records with more than `?1` rows come from
+/// the index on (collection, record, at), with no read of the table; the window function reads the rows of those records
+/// only. The table is a constant.
+const TRIM_CAP: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
+    SELECT \"id\" FROM (
+        SELECT \"a\".\"id\" AS \"id\", row_number() OVER (
+            PARTITION BY \"a\".\"collection\", \"a\".\"record\" ORDER BY \"a\".\"at\" DESC, \"a\".\"id\" DESC
+        ) AS \"n\"
+        FROM (
+            SELECT \"collection\", \"record\" FROM \"audit\" GROUP BY \"collection\", \"record\" HAVING count(*) > ?1
+        ) AS \"crowded\"
+        JOIN \"audit\" AS \"a\" ON \"a\".\"collection\" = \"crowded\".\"collection\" AND \"a\".\"record\" = \"crowded\".\"record\"
+    ) WHERE \"n\" > ?1 LIMIT ?2
+)";
+
+/// Which rows one step of the retention trim deletes (design 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimCut {
+    /// The rows older than `before` (ms), oldest first.
+    Age {
+        /// A row with an earlier `at` goes.
+        before: i64,
+    },
+    /// The rows past the newest `keep` rows of their (collection, record), newest by `at` and then `id`.
+    PerRecord {
+        /// The rows of each record that stay.
+        keep: u32,
+    },
+}
+
 /// One step of the retention trim of the audit log, for the `also` step of a [`crate::Database::system_write`] (design
-/// 6): it deletes at most `limit` rows, oldest first, of those older than `before` (ms) or past the newest
-/// `max_per_record` rows of their record, and gives the count. The deletes are captured, so each subscriber drops the
-/// rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove audit rows: a
+/// 6): it deletes at most `limit` rows of `cut`, and gives the count. The deletes are captured, so each subscriber drops
+/// the rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove audit rows: a
 /// fixed statement under an [`AuditPass`], with its values bound.
 ///
 /// # Errors
 ///
 /// `storage` when the statement fails.
-pub fn trim_step(tx: &rusqlite::Transaction<'_>, before: i64, max_per_record: u32, limit: u32) -> Result<usize, WriteError> {
+pub fn trim_step(tx: &rusqlite::Transaction<'_>, cut: TrimCut, limit: u32) -> Result<usize, WriteError> {
     let _pass = AuditPass::enter();
-    tx.execute(TRIM, rusqlite::params![before, max_per_record, limit]).map_err(|e| write_storage(format!("a trim step of audit: {e}")))
+    let deleted = match cut {
+        TrimCut::Age { before } => tx.execute(TRIM_AGE, rusqlite::params![before, limit]),
+        TrimCut::PerRecord { keep } => tx.execute(TRIM_CAP, rusqlite::params![keep, limit]),
+    };
+    deleted.map_err(|e| write_storage(format!("a trim step of audit: {e}")))
 }
 
 /// The most bytes of the JSON text of one recorded value. A longer value is stored as `{"_truncated": <bytes>}`.
