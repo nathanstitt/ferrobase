@@ -174,6 +174,16 @@ impl HelperConfig {
         HelperConfig { flags, own: Some((uid, gid)), events: broadcast::channel(256).0, seams: (None, None, None, None, None, None) }
     }
 
+    /// This config with the own group `gid` in place of the test's gid (a test seam of re-review M3): the start then
+    /// wants that group on each top directory of the root that it finds, so a test can check the group compare with a
+    /// directory of its own gid and no other group on the host.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_own_gid(mut self, gid: u32) -> HelperConfig {
+        self.own = self.own.map(|(uid, _)| (uid, gid));
+        self
+    }
+
     /// This config with the fault `fault` of one give, which the test arms (a test seam of K7 and G11).
     #[cfg(feature = "test-support")]
     #[must_use]

@@ -489,6 +489,9 @@ pub struct HelperClient {
     /// The count of the first bytes of the frames that the requests read (a test seam of re-review M2).
     #[cfg(feature = "test-support")]
     first_bytes: Arc<tokio::sync::watch::Sender<u64>>,
+    /// When set, the next exchange panics after its request went out (a test seam of re-review I2).
+    #[cfg(feature = "test-support")]
+    panic_next: std::sync::atomic::AtomicBool,
     /// The gate of the next request (a test seam of I3): the request takes its stream, says so, and waits.
     #[cfg(feature = "test-support")]
     request_gate: std::sync::Mutex<Option<RequestGate>>,
@@ -596,6 +599,8 @@ impl HelperClient {
             #[cfg(feature = "test-support")]
             first_bytes: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(feature = "test-support")]
+            panic_next: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
             request_gate: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             spawn_gate: std::sync::Mutex::new(None),
@@ -630,6 +635,12 @@ impl HelperClient {
     #[must_use]
     pub fn progress_seen(&self) -> tokio::sync::watch::Receiver<u64> {
         self.progress.subscribe()
+    }
+
+    /// Makes the next exchange panic after its request went out (a test seam of re-review I2).
+    #[cfg(feature = "test-support")]
+    pub fn panic_next_exchange(&self) {
+        self.panic_next.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The count of the first bytes of the frames that the requests of this client read (a test seam of re-review
@@ -778,21 +789,24 @@ impl HelperClient {
         self.wait_request_gate().await;
         let timer = Arc::clone(&self.timer);
         let seams = self.read_seams();
+        #[cfg(feature = "test-support")]
+        let panic_next = self.panic_next.swap(false, std::sync::atomic::Ordering::SeqCst);
         let exchange = ferrobase_spawn::spawn(async move {
-            let mut guard = control.lock().await;
-            let Some(stream) = guard.as_mut() else {
+            // I2: after an error, or a panic, of the exchange the connection may still bring the answer of this
+            // request; the guard drops it under the lock, so no later request of the session uses it.
+            let mut held = DiscardUnlessOk { guard: control.lock_owned().await, ok: false };
+            let Some(stream) = held.guard.as_mut() else {
                 return Err(PrivError::Lost("the control connection to the root helper was lost".to_string()));
             };
             let answer = match wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await {
-                Ok(()) => read_answer_in(stream, &*timer, &seams).await,
+                Ok(()) => {
+                    #[cfg(feature = "test-support")]
+                    assert!(!panic_next, "a panic of the exchange (a test seam)");
+                    read_answer_in(stream, &*timer, &seams).await
+                }
                 Err(error) => Err(lost(error)),
             };
-            // I2: after an error the connection may still bring the answer of this request; under the same lock, no
-            // later request of the session may use it.
-            if answer.is_err() {
-                let _ = tokio::io::AsyncWriteExt::shutdown(&mut *stream).await;
-                *guard = None;
-            }
+            held.ok = answer.is_ok();
             answer
         });
         let answer = exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())));
@@ -899,6 +913,22 @@ fn lost(error: io::Error) -> PrivError {
 async fn read_answer(stream: &mut UnixStream) -> Result<Answer, PrivError> {
     let body = wire::read_frame(stream, MAX_HELPER_FRAME, None).await.map_err(|error| PrivError::Lost(error.to_string()))?;
     serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
+}
+
+/// The held control connection of one exchange. Its drop discards the connection (sets it to `None`, which closes
+/// it) unless the exchange ended with an answer: also when the exchange ends by an error or by a panic (re-review I2).
+struct DiscardUnlessOk {
+    guard: tokio::sync::OwnedMutexGuard<Option<UnixStream>>,
+    /// True after an answer.
+    ok: bool,
+}
+
+impl Drop for DiscardUnlessOk {
+    fn drop(&mut self) {
+        if !self.ok {
+            *self.guard = None;
+        }
+    }
 }
 
 /// The counts of the test seams of a read of answers; empty in a build with no `test-support`.

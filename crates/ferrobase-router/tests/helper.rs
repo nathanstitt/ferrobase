@@ -1760,30 +1760,54 @@ fn h15_an_existing_top_directory_has_its_group_when_the_group_has_access() {
 }
 
 /// H15 (re-review M3): the start of the helper (`prepare_root`, in the own-ids mode of a test) refuses an existing
-/// top directory of mode 0711 whose group is not the group of ruling 3. The test gives `orgs/` another group of the
-/// test's user (a supplementary group); the error names the group.
+/// top directory of mode 0711 whose group is not the group that it wants. The test needs no other group on the host:
+/// the top directories have the test's own gid, and the config wants another gid (`with_own_gid`). The first top
+/// directory, `helper/` (0711), is refused, and the error names both groups. The twin: with the test's own gid the
+/// start serves.
 #[tokio::test]
 async fn h15_the_start_refuses_a_top_directory_of_another_group() {
-    let (_, gid) = own_ids();
-    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
-    let other = String::from_utf8(groups.stdout)
-        .unwrap()
-        .split_whitespace()
-        .filter_map(|id| id.parse::<u32>().ok())
-        .find(|id| *id != gid)
-        .expect("the user of the test needs a supplementary group for this test (see `id -G`)");
+    let (uid, gid) = own_ids();
     let parent = private_dir();
     let root = parent.path().join("root");
-    let orgs = root.join("orgs");
-    std::fs::create_dir_all(&orgs).unwrap();
-    std::os::unix::fs::chown(&orgs, None, Some(other)).unwrap();
-    std::fs::set_permissions(&orgs, std::fs::Permissions::from_mode(0o711)).unwrap();
+    for (name, mode) in [("helper", 0o711), ("builds", 0o711), ("control", 0o700), ("orgs", 0o711), ("run", 0o711), ("shards", 0o711)] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
     let bin = fake_bin(parent.path(), "ferrobase", "exit 0");
-    let served = tokio::time::timeout(HANG_GUARD, helper::serve(HelperConfig::for_test(&root, &bin), Arc::new(TestClock::at(0))))
+    let wanted = gid.wrapping_add(1);
+    let config = HelperConfig::for_test(&root, &bin).with_own_gid(wanted);
+    let mut events = config.events();
+    let mut start = ferrobase_spawn::spawn(helper::serve(config, Arc::new(TestClock::at(0))));
+    let served = tokio::time::timeout(HANG_GUARD, async {
+        tokio::select! {
+            ended = &mut start => ended.unwrap(),
+            () = async {
+                // A start that ends drops the sender: then only its end is left to wait for.
+                while let Ok(event) = events.recv().await {
+                    if event == RunEvent::Serving {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            } => {
+                start.abort();
+                panic!("the start served with a top directory of another group");
+            }
+        }
+    })
+    .await
+    .expect("the start ended");
+    let error = served.expect_err("the start refuses helper/ of another group").to_string();
+    assert!(error.contains("helper is not a directory"), "{error}");
+    assert!(error.contains(&format!("the group {wanted}")) && error.contains(&format!("found the uid {uid}, the group {gid}")), "{error}");
+
+    let config = HelperConfig::for_test(&root, &bin);
+    let mut events = config.events();
+    let task = ferrobase_spawn::spawn(helper::serve(config, Arc::new(TestClock::at(0))));
+    tokio::time::timeout(HANG_GUARD, async { while events.recv().await.unwrap() != RunEvent::Serving {} })
         .await
-        .expect("the start ended");
-    let error = served.expect_err("the start refuses orgs/ of another group").to_string();
-    assert!(error.contains("orgs is not a directory") && error.contains(&format!("the group {other}")), "{error}");
+        .expect("the twin: the start serves with the test's own gid");
+    task.abort();
 }
 
 /// The six `Hello` fields of a helper of a test with the binary `bin`.
@@ -2435,6 +2459,50 @@ async fn k2i_a_late_answer_of_a_lost_request_is_never_read_by_the_next() {
     assert_eq!(third.map(|names| names.len()), Ok(0));
     let on_new = tokio::time::timeout(HANG_GUARD, second).await.expect("the new connection got a request").unwrap();
     assert_eq!(on_new["op"], "listBuilds", "the third request went over the new connection");
+    fake.abort();
+}
+
+/// Re-review I2, the panic twin: an exchange that panics after its request went out discards the connection too (a
+/// drop guard), so the next request gets `Lost` and writes nothing on the old connection.
+#[tokio::test]
+async fn k2k_a_panic_of_an_exchange_discards_its_connection() {
+    use ferrobase_router::helper::wire::write_frame;
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = fake_hello(&fields);
+    let (after_tx, after) = tokio::sync::oneshot::channel::<Result<Value, String>>();
+    // The fake helper: the `Hello`, the request of the exchange that panics (no answer), then what comes next.
+    let fake = ferrobase_spawn::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        write_frame(&mut stream, &hello, MAX_HELPER_FRAME).await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        let next = read_frame(&mut stream, MAX_ROUTER_FRAME, None).await;
+        let _ = after_tx.send(next.map(|body| serde_json::from_slice(&body).unwrap()).map_err(|error| error.to_string()));
+        std::future::pending::<()>().await;
+    });
+    let (uid, _) = own_ids();
+    let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid })
+        .await
+        .unwrap()
+        .with_timer(Arc::new(TestClock::at(0)));
+    client.panic_next_exchange();
+    let privileged = Arc::new(Privileged::Helper(client));
+    let first = tokio::time::timeout(HANG_GUARD, privileged.list_builds()).await.expect("the first request ended");
+    assert!(matches!(first, Err(PrivError::Lost(_))), "a panic of the exchange is Lost: {first:?}");
+    let second = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    let after = tokio::time::timeout(HANG_GUARD, after).await.expect("the fake read on").unwrap();
+    assert!(after.is_err(), "the old connection is closed, and no request came on it: {after:?}");
+    let second = tokio::time::timeout(HANG_GUARD, second).await.expect("the second request ended").unwrap();
+    assert!(matches!(second, Err(PrivError::Lost(_))), "{second:?}");
     fake.abort();
 }
 
