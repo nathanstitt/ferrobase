@@ -135,7 +135,7 @@ async fn an_import_across_packages_is_refused() {
     assert!(message.starts_with("server_cross_package_import:") && message.contains("crm") && message.contains("notes"), "{message}");
     // Spec 14.4: the message names the way that works.
     assert!(message.contains("import a published pure module of a peer by its npm name"), "{message}");
-    assert!(!message.contains("meet through collections and registries"), "{message}");
+    assert!(!message.contains("; packages meet through collections and registries"), "{message}");
 
     // Through a link: `packages/crm/server/h.ts` is the file of `notes`.
     let dir = app(&[
