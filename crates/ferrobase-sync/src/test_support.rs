@@ -1296,6 +1296,13 @@ pub async fn start_with_aggregate_interval(schema_json: &str, interval: Duration
     start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
 }
 
+/// Like `start_with_config`, with the clock `clock` for the writer and the hub (the park time, the transfer times and the
+/// binary bucket of the Yjs rooms). [`TestServer::restart`] opens the database again with the same settings.
+pub async fn start_with_config_and_clock(schema_json: &str, config: HubConfig, clock: TestClock) -> TestServer {
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(&single(schema_json), Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(clock), None, None).await
+}
+
 /// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
 /// (`Limits::expand`).
 pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> TestServer {
@@ -2021,6 +2028,15 @@ pub fn fresh_key() -> String {
     format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
 }
 
+/// A frame that the server sent: a text frame (JSON) or a binary Yjs frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frame {
+    /// A text frame.
+    Json(Value),
+    /// A binary frame.
+    Binary(crate::yjs_wire::YjsFrame),
+}
+
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.
 pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -2197,6 +2213,43 @@ impl Client {
                 other => panic!("unexpected frame {other:?}"),
             }
         }
+    }
+
+    /// The next frame, a text frame (JSON) or a binary Yjs frame. Panics when the socket closes, when a binary frame is
+    /// not a Yjs frame, or when none comes within `HANG_GUARD` (a hang).
+    pub async fn next_frame(&mut self) -> Frame {
+        if let Some(message) = self.backlog.pop_front() {
+            return Frame::Json(message);
+        }
+        let end = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            let frame = tokio::time::timeout_at(end, self.socket.next())
+                .await
+                .expect("no frame within the hang guard")
+                .expect("the socket closed")
+                .unwrap();
+            match frame {
+                Message::Text(text) => return Frame::Json(serde_json::from_str(text.as_str()).unwrap()),
+                Message::Binary(bytes) => {
+                    return Frame::Binary(crate::yjs_wire::decode_frame(&bytes).expect("a binary frame is a Yjs frame"));
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The next frame, which must be a binary Yjs frame. Panics on a text frame, as [`Client::next_frame`] otherwise.
+    pub async fn next_binary(&mut self) -> crate::yjs_wire::YjsFrame {
+        match self.next_frame().await {
+            Frame::Binary(frame) => frame,
+            Frame::Json(message) => panic!("expected a binary frame, got {message}"),
+        }
+    }
+
+    /// Sends a binary Yjs frame.
+    pub async fn send_yjs(&mut self, frame: &crate::yjs_wire::YjsFrame) {
+        self.send_binary(crate::yjs_wire::encode_frame(frame)).await;
     }
 
     /// The next message, or the close code (`None` for a close with no code or an end with no close frame) when the

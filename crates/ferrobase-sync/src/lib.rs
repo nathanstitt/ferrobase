@@ -13,6 +13,7 @@ mod keys;
 pub mod limits;
 pub mod matching;
 pub mod protocol;
+pub mod rooms;
 pub mod server;
 #[cfg(feature = "test-support")]
 pub mod test_support;

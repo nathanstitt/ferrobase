@@ -93,6 +93,7 @@ use crate::{
         PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol,
         parse_failure, rate_limited,
     },
+    rooms::{Rooms, socket::ConnYjs},
     time::Timer,
 };
 
@@ -641,6 +642,8 @@ pub struct Hub {
     /// The task of each connection, so that `close_all` can wait for their end. A task that ended is taken out
     /// at the next upgrade.
     tasks: Mutex<JoinSet<()>>,
+    /// The Yjs rooms of the hub (plan 2d-3 ruling 24), with the reassembly budget of its connections.
+    rooms: Rooms,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -826,6 +829,7 @@ impl Hub {
     /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
         let HubConfig { limits, allowed_origins, local_origins, write_key_retention, generation_checks } = config;
+        let limits_yjs = limits.yjs.clone();
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -858,6 +862,7 @@ impl Hub {
             decided_calls: watch::Sender::new(0),
             stop: watch::Sender::new(None),
             tasks: Mutex::new(JoinSet::new()),
+            rooms: Rooms::new(limits_yjs),
         })
     }
 
@@ -892,7 +897,15 @@ impl Hub {
     /// The clock of the channels of this hub: the `at` of each `chmsg`, and the time of the publish buckets. With none,
     /// the clock of the system.
     pub fn attach_clock(&self, clock: Arc<dyn Clock>) {
+        self.rooms.attach_clock(clock.clone());
         *self.clock.write().unwrap_or_else(std::sync::PoisonError::into_inner) = clock;
+    }
+
+    /// The Yjs rooms of this hub. They read the hub's clock (`attach_clock`) for the park time, the transfer times and
+    /// the binary bucket.
+    #[must_use]
+    pub fn rooms(&self) -> &Rooms {
+        &self.rooms
     }
 
     /// The time of the hub's clock, in milliseconds since the Unix epoch.
@@ -1246,7 +1259,8 @@ impl Hub {
     ///
     /// When the hub has a database already.
     pub fn attach(self: &Arc<Self>, database: Arc<Database>, schema_version: String) {
-        assert!(self.database.set(database).is_ok(), "a hub takes one database");
+        assert!(self.database.set(database.clone()).is_ok(), "a hub takes one database");
+        self.rooms.attach_database(database);
         self.set_generation(schema_version, String::new());
     }
 
@@ -2148,8 +2162,8 @@ impl Session {
 /// A client frame that came while the connection was busy, kept in arrival order.
 enum QueuedFrame {
     Text(String),
-    /// A binary frame: it is refused (`invalid_message`) in its turn.
-    Binary,
+    /// A binary Yjs frame: it is handled in its turn (`Connection::on_binary`).
+    Binary(bytes::Bytes),
 }
 
 /// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
@@ -2348,7 +2362,7 @@ pub(crate) fn permitted_query<T: Send + 'static>(
 }
 
 pub(crate) struct Connection {
-    id: u64,
+    pub(crate) id: u64,
     pub(crate) hub: Arc<Hub>,
     pub(crate) session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
@@ -2408,6 +2422,8 @@ pub(crate) struct Connection {
     began: std::time::Instant,
     /// The address of the client from the upgrade (`upgrade_on`); each call gets it. No frame changes it.
     client: Option<IpAddr>,
+    /// The Yjs side: the binary bucket, the open documents, the transfers, and the binary frames to send.
+    pub(crate) yjs: ConnYjs,
 }
 
 /// The text of a `chpub` over the publish rate of its subscription: over its bucket, or over the wait list of its
@@ -4359,10 +4375,11 @@ impl Connection {
 
     /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
     /// query and the waiting commit (and the permits they wait for), the re-run, the session (its
-    /// subscriptions and its registration in the hub), the channel of commits, and its places in the limits.
-    /// A second call finds nothing left.
+    /// subscriptions and its registration in the hub), the channel of commits, its Yjs rooms and transfers, and its
+    /// places in the limits. A second call finds nothing left.
     fn release(&mut self) {
         self.clear_queues();
+        self.yjs_release();
         self.rerun = None;
         // The channel subscriptions leave the hub's table now; the queue's `Weak` links cover a way out with no release.
         self.channel_subs.clear();
@@ -5382,15 +5399,31 @@ async fn read_until_client_close(socket: &mut Socket, hub: &Hub) {
 /// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`. Once
 /// the hub has dropped the connection (`dropped`, also during the send), only `error` frames go out: no data goes to
 /// a connection that a revoke ended. An `error` carries no row, and it can be the answer that ended the connection (a
-/// refused `token` frame ends its own session).
-async fn send_all(socket: &mut Socket, messages: Vec<ServerMessage>, patience: std::time::Duration, dropped: Option<&AtomicBool>) -> bool {
+/// refused `token` frame ends its own session). The binary Yjs frames `binary` go after the text frames, in order; none
+/// goes to a dropped connection (a binary frame can carry document content).
+async fn send_all(
+    socket: &mut Socket,
+    messages: Vec<ServerMessage>,
+    binary: Vec<Vec<u8>>,
+    patience: std::time::Duration,
+    dropped: Option<&AtomicBool>,
+) -> bool {
+    let is_dropped = || dropped.is_some_and(|dropped| dropped.load(Ordering::SeqCst));
     let send = async {
         for message in messages {
-            if dropped.is_some_and(|dropped| dropped.load(Ordering::SeqCst)) && !matches!(message, ServerMessage::Error { .. }) {
+            if is_dropped() && !matches!(message, ServerMessage::Error { .. }) {
                 continue;
             }
             let Ok(text) = serde_json::to_string(&message) else { return false };
             if socket.send(Message::text(text)).await.is_err() {
+                return false;
+            }
+        }
+        for frame in binary {
+            if is_dropped() {
+                break;
+            }
+            if socket.send(Message::binary(frame)).await.is_err() {
                 return false;
             }
         }
@@ -5419,6 +5452,8 @@ async fn serve(
     let opened = tokio::time::Instant::now();
     let began = std::time::Instant::now();
     let bucket = TokenBucket::new(limits.rate_per_second, limits.rate_burst, began.elapsed());
+    // The binary bucket and the transfer times run on the hub's clock, so a test moves them with no wait.
+    let yjs = ConnYjs::new(&limits.yjs, hub.rooms().now(), limits.commit_buffer);
     let mut connection = Connection {
         id,
         hub,
@@ -5447,6 +5482,7 @@ async fn serve(
         bucket,
         began,
         client,
+        yjs,
     };
     let mut closed = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
@@ -5497,7 +5533,7 @@ async fn serve(
             }
             Some(match frame {
                 QueuedFrame::Text(text) => connection.on_text(&text).await,
-                QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
+                QueuedFrame::Binary(bytes) => connection.on_binary(bytes).await,
             })
         } else {
             None
@@ -5518,6 +5554,14 @@ async fn serve(
         let outgoing = if let Some(outgoing) = queued_work {
             outgoing
         } else {
+            let yjs_due = connection.yjs.due_ms(limits.yjs.transfer_idle);
+            let yjs_clock = connection.hub.rooms().clock();
+            let yjs_wait = async move {
+                match yjs_due {
+                    Some(at_ms) => yjs_clock.sleep_until(at_ms).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
             biased;
             (code, reason) = hub_stopped(&mut stop) => {
@@ -5615,11 +5659,11 @@ async fn serve(
                     }
                     Some(Ok(Message::Text(text))) if busy => connection.on_busy_text(text.as_str()),
                     Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
-                    Some(Ok(Message::Binary(_))) if busy => {
-                        connection.queued_frames.push_back(QueuedFrame::Binary);
+                    Some(Ok(Message::Binary(bytes))) if busy => {
+                        connection.queued_frames.push_back(QueuedFrame::Binary(bytes));
                         Vec::new()
                     }
-                    Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
+                    Some(Ok(Message::Binary(bytes))) => connection.on_binary(bytes).await,
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
             }
@@ -5661,6 +5705,18 @@ async fn serve(
             () = connection.channel_queue.ready(), if connection.queued.is_empty() && connection.commit_wait.is_none() => {
                 connection.channel_frames()
             }
+            // The frames that the rooms send to this connection. The receiver's sender lives in the connection, so the
+            // channel never ends.
+            Some(frame) = connection.yjs.out_rx.recv() => {
+                connection.yjs.pending.push(frame);
+                Vec::new()
+            }
+            // A stalled inbound transfer, or a chunked `state_reply` with no `chunk_ack` in time, on the hub's clock.
+            () = yjs_wait => {
+                let now = connection.hub.rooms().now();
+                connection.yjs_due(now);
+                Vec::new()
+            }
             () = tokio::time::sleep_until(deadline), if reading => {
                 tracing::debug!(reason, "closing an idle connection");
                 close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
@@ -5678,12 +5734,13 @@ async fn serve(
             connection.dropped = Some(feed.dropped);
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
+        let binary = std::mem::take(&mut connection.yjs.pending);
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes
         // first: frames that are ready (the `error` of a refused `token` frame whose end closed this connection) go
         // out before the close.
         let sent = tokio::select! {
             biased;
-            sent = send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()) => sent,
+            sent = send_all(&mut socket, outgoing, binary, limits.idle_timeout, connection.dropped.as_deref()) => sent,
             (code, reason) = hub_stopped(&mut stop) => {
                 close(&mut socket, &mut connection, code, reason).await;
                 break;

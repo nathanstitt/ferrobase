@@ -219,6 +219,18 @@ impl Reassembly {
     pub fn transfer(&self) -> u32 {
         self.first.transfer
     }
+
+    /// The `total_bytes` of the transfer: the bytes that it holds of the budget.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.reserved
+    }
+
+    /// The time of the start or of the last chunk: the transfer is stalled at this time plus `yjs.transferIdleMs`.
+    #[must_use]
+    pub fn last_chunk_at(&self) -> Duration {
+        self.last
+    }
 }
 
 impl Drop for Reassembly {

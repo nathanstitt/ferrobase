@@ -1,0 +1,379 @@
+//! The binary Yjs frames of one connection (spec 2d sections 12.1 to 12.4, 12.6): their bucket, the documents that the
+//! connection has open, its inbound transfers and the senders of its chunked `state_reply` frames.
+//!
+//! - Each binary frame after `hello` takes one token of the binary bucket (`yjs.ratePerSecond`, `yjs.rateBurst`, on the
+//!   hub's clock), which is not the bucket of the text frames. Over it, an `awareness` frame is dropped, and each other
+//!   frame gets `error` `rate_limited` with its `seq`.
+//! - A frame that does not decode, a kind that a client does not send, and a frame for a document that the connection
+//!   has not opened (other than `state_request`) are a JSON `error` `invalid_message`, which names the document as
+//!   `y:<ULID>`. The socket stays open.
+//! - `state_request` opens the room ([`super::Rooms::open`]); `close` leaves it.
+//! - A `chunk` of an inbound transfer is checked and reassembled (`chunks::Reassembly`). One connection holds at most
+//!   `yjs.maxTransferBytes` of the hub's reassembly budget at a time (ruling 41): a start over it is `server_busy`. A
+//!   second transfer of the same document, and a client chunk of a `state_reply`, are refused.
+//! - A `state_reply` over `yjs.chunkBytes` goes as chunks, at most `yjs.chunkWindow` with no `chunk_ack`. A connection
+//!   that acknowledges none for `yjs.transferIdleMs` leaves the room with `closed` `slow_client`.
+use std::{collections::HashMap, time::Duration};
+
+use bytes::Bytes;
+use ferrobase_data::yjs::DocumentId;
+use tokio::sync::mpsc;
+
+use super::{OpenRefusal, RoomConn};
+use crate::{
+    chunks::{ChunkSender, Reassembly},
+    limits::{TokenBucket, YjsLimits},
+    protocol::ServerMessage,
+    server::{Connection, error},
+    yjs_wire::{ChunkHeader, FrameKind, YjsFrame, chunk_ack_payload, decode_frame, encode_frame, error_payload, read_chunk_ack, ulid_text},
+};
+
+/// A chunked frame that the server sends: its sender, and the time of its start or of its last `chunk_ack`.
+#[derive(Debug)]
+struct Outbound {
+    sender: ChunkSender,
+    last: Duration,
+}
+
+/// An inbound transfer: the `seq` of the frame that its chunks make, and its reassembly.
+#[derive(Debug)]
+struct Inbound {
+    seq: u64,
+    reassembly: Reassembly,
+}
+
+/// The Yjs side of one connection.
+pub(crate) struct ConnYjs {
+    /// The binary bucket.
+    bucket: TokenBucket,
+    /// The documents that the connection has open, by the 128 bits of their id.
+    open: HashMap<[u8; 16], DocumentId>,
+    /// The inbound transfers, one for each document at most.
+    inbound: HashMap<[u8; 16], Inbound>,
+    /// The chunked `state_reply` frames that the server sends, one for each document at most.
+    outbound: HashMap<[u8; 16], Outbound>,
+    /// The number of the next outbound transfer.
+    next_transfer: u32,
+    /// The sender of the frames that the rooms send to this connection (`RoomConn::out`).
+    out_tx: mpsc::Sender<Vec<u8>>,
+    /// Their receiver; the task loop drains it.
+    pub(crate) out_rx: mpsc::Receiver<Vec<u8>>,
+    /// The binary frames that go out after the text frames of this turn, in order.
+    pub(crate) pending: Vec<Vec<u8>>,
+}
+
+/// The `id` of a JSON `error` that names a document: `y:` and its ULID text (spec 12.1).
+fn document_ref(document: [u8; 16]) -> String {
+    format!("y:{}", ulid_text(document).as_str())
+}
+
+/// The JSON `error` `invalid_message` for a binary frame of `document`.
+fn invalid(document: [u8; 16], message: &str) -> ServerMessage {
+    error("invalid_message", message, Some(document_ref(document)))
+}
+
+/// A frame of the server with a JSON `{code, message}` payload: an `error` or a `closed`.
+fn coded(kind: FrameKind, document: [u8; 16], seq: u64, code: &str, message: &str) -> Vec<u8> {
+    encode_frame(&YjsFrame { kind, document, seq, payload: Bytes::from(error_payload(code, message)) })
+}
+
+/// A transfer is due at this time: stalled (inbound) or with no `chunk_ack` (outbound).
+fn due_at(last: Duration, idle: Duration) -> Duration {
+    last.saturating_add(idle)
+}
+
+impl ConnYjs {
+    /// The Yjs side of a new connection at `now` on the hub's clock. `queue` bounds the frames that the rooms hold for it.
+    pub(crate) fn new(limits: &YjsLimits, now: Duration, queue: usize) -> ConnYjs {
+        let (out_tx, out_rx) = mpsc::channel(queue.max(1));
+        ConnYjs {
+            bucket: TokenBucket::new(limits.rate_per_second, limits.rate_burst, now),
+            open: HashMap::new(),
+            inbound: HashMap::new(),
+            outbound: HashMap::new(),
+            next_transfer: 1,
+            out_tx,
+            out_rx,
+            pending: Vec::new(),
+        }
+    }
+
+    /// The earliest time, in milliseconds on the hub's clock, at which a transfer stalls or a sender waits too long for its
+    /// `chunk_ack`; `None` with no transfer. A part of a millisecond rounds up: a wake before the due time finds nothing due
+    /// and would wake again at once.
+    pub(crate) fn due_ms(&self, idle: Duration) -> Option<i64> {
+        let inbound = self.inbound.values().map(|inbound| due_at(inbound.reassembly.last_chunk_at(), idle));
+        let outbound = self.outbound.values().map(|outbound| due_at(outbound.last, idle));
+        inbound.chain(outbound).min().map(|at| {
+            let part = u128::from(at.subsec_nanos() % 1_000_000 != 0);
+            i64::try_from(at.as_millis().saturating_add(part)).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// Forgets all: the end of the connection. The drop of the transfers gives their bytes back to the budget.
+    pub(crate) fn clear(&mut self) {
+        self.open.clear();
+        self.inbound.clear();
+        self.outbound.clear();
+        self.pending.clear();
+    }
+
+    /// Forgets the document `document`: its transfers and its place in `open`.
+    fn forget(&mut self, document: [u8; 16]) -> Option<DocumentId> {
+        self.inbound.remove(&document);
+        self.outbound.remove(&document);
+        self.open.remove(&document)
+    }
+
+    /// The bytes of the budget that the inbound transfers of this connection hold.
+    fn held(&self) -> u64 {
+        self.inbound.values().map(|inbound| inbound.reassembly.total_bytes()).fold(0, u64::saturating_add)
+    }
+
+    /// Queues the next chunks of the sender of `document` that the window allows; forgets a sender that is done.
+    fn send_window(&mut self, document: [u8; 16]) {
+        let Some(outbound) = self.outbound.get_mut(&document) else { return };
+        while let Some(frame) = outbound.sender.next_frame() {
+            self.pending.push(encode_frame(&frame));
+        }
+        if outbound.sender.is_done() {
+            self.outbound.remove(&document);
+        }
+    }
+}
+
+impl Connection {
+    /// A binary frame of the client. The answers in text frames are returned; the binary answers are in
+    /// `self.yjs.pending`.
+    pub(crate) async fn on_binary(&mut self, bytes: Bytes) -> Vec<ServerMessage> {
+        if self.session.is_none() {
+            return vec![error("invalid_message", "send hello before a binary frame", None)];
+        }
+        let now = self.hub.rooms().now();
+        let took = self.yjs.bucket.try_take(now);
+        let frame = match decode_frame(&bytes) {
+            Ok(frame) => frame,
+            Err(refused) if took => return vec![error(refused.code(), refused.to_string(), None)],
+            Err(_) => return vec![error("rate_limited", "the connection sent more binary frames than its rate allows", None)],
+        };
+        if !took {
+            // Awareness over the rate is dropped with no error (spec 12.5).
+            if frame.kind != FrameKind::Awareness {
+                tracing::debug!(code = "rate_limited", "refused");
+                let message = "the connection sent more binary frames than its rate allows; send fewer";
+                self.yjs.pending.push(coded(FrameKind::Error, frame.document, frame.seq, "rate_limited", message));
+            }
+            return Vec::new();
+        }
+        let opened = self.yjs.open.contains_key(&frame.document);
+        match frame.kind {
+            FrameKind::StateRequest => self.state_request(frame).await,
+            FrameKind::StateReply | FrameKind::Ack | FrameKind::Error => {
+                vec![invalid(frame.document, "a client does not send a frame of this kind")]
+            }
+            _ if !opened => vec![invalid(frame.document, "the connection has not opened this document; send a state request first")],
+            FrameKind::Close => {
+                if let Some(document) = self.yjs.forget(frame.document) {
+                    self.hub.rooms().leave(self.id, &document);
+                }
+                Vec::new()
+            }
+            FrameKind::Update => {
+                self.yjs_update(frame.document, frame.seq);
+                Vec::new()
+            }
+            FrameKind::Chunk => self.yjs_chunk(&frame, now),
+            FrameKind::ChunkAck => self.yjs_chunk_ack(&frame, now),
+            // Task 11 relays awareness.
+            FrameKind::Awareness => Vec::new(),
+        }
+    }
+
+    /// A whole or reassembled `update` of an open document. The write path is Task 10: until then the update is
+    /// refused, and the client keeps it.
+    fn yjs_update(&mut self, document: [u8; 16], seq: u64) {
+        let message = "this server does not take Yjs updates yet";
+        self.yjs.pending.push(coded(FrameKind::Error, document, seq, "not_allowed", message));
+    }
+
+    /// A `state_request`: the open of the room, then the `state_reply` (whole, or the first chunks of the window), or a
+    /// `closed` with the refusal. A refusal of a document that the connection had open removes it from the room.
+    async fn state_request(&mut self, frame: YjsFrame) -> Vec<ServerMessage> {
+        let Some(session) = self.session.as_ref() else { return Vec::new() };
+        let document = ulid_text(frame.document);
+        let scopes = session.scopes;
+        let conn = RoomConn {
+            id: self.id,
+            user: Some(session.user.clone()),
+            may_write: scopes.is_none_or(|scopes| scopes.write),
+            out: self.yjs.out_tx.clone(),
+        };
+        // A document is data: an API token with no `read` scope opens none.
+        let opened = match scopes {
+            Some(scopes) if !scopes.read => Err(OpenRefusal::NotAllowed),
+            _ => self.hub.rooms().open(&conn, &document, &frame.payload, frame.seq).await,
+        };
+        match opened {
+            Ok((seq, payload)) => {
+                self.yjs.open.insert(frame.document, document);
+                self.yjs.outbound.remove(&frame.document);
+                self.send_state_reply(frame.document, seq, payload);
+            }
+            Err(refusal) => {
+                tracing::debug!(code = refusal.code(), "refused");
+                if let Some(document) = self.yjs.forget(frame.document) {
+                    self.hub.rooms().leave(self.id, &document);
+                }
+                self.yjs.pending.push(coded(FrameKind::Close, frame.document, 0, refusal.code(), refusal.message()));
+            }
+        }
+        Vec::new()
+    }
+
+    /// Queues a `state_reply`: one frame when its payload fits in `yjs.chunkBytes`, else the chunks of the window.
+    fn send_state_reply(&mut self, document: [u8; 16], seq: u64, payload: Vec<u8>) {
+        let limits = self.hub.rooms().limits();
+        if payload.len() <= limits.chunk_bytes {
+            let frame = YjsFrame { kind: FrameKind::StateReply, document, seq, payload: Bytes::from(payload) };
+            self.yjs.pending.push(encode_frame(&frame));
+            return;
+        }
+        let transfer = self.yjs.next_transfer;
+        self.yjs.next_transfer = transfer.wrapping_add(1).max(1);
+        match ChunkSender::new(FrameKind::StateReply, document, seq, transfer, Bytes::from(payload), limits) {
+            Ok(sender) => {
+                let last = self.hub.rooms().now();
+                self.yjs.outbound.insert(document, Outbound { sender, last });
+                self.yjs.send_window(document);
+            }
+            Err(_) => {
+                // A state that needs more than `u32::MAX` chunks: the decode limits keep a state far below it.
+                if let Some(document) = self.yjs.forget(document) {
+                    self.hub.rooms().leave(self.id, &document);
+                }
+                let refusal = OpenRefusal::Storage;
+                self.yjs.pending.push(coded(FrameKind::Close, document, 0, refusal.code(), refusal.message()));
+            }
+        }
+    }
+
+    /// A `chunk_ack` of a chunked `state_reply`: the window moves on.
+    fn yjs_chunk_ack(&mut self, frame: &YjsFrame, now: Duration) -> Vec<ServerMessage> {
+        let Ok((transfer, index)) = read_chunk_ack(&frame.payload) else {
+            return vec![invalid(frame.document, "the payload of a chunk_ack is a transfer and an index of 4 bytes each")];
+        };
+        let acked = self.yjs.outbound.get_mut(&frame.document).map(|outbound| {
+            let acked = outbound.sender.ack(transfer, index);
+            if acked.is_ok() {
+                outbound.last = now;
+            }
+            acked
+        });
+        match acked {
+            Some(Ok(())) => self.yjs.send_window(frame.document),
+            Some(Err(refused)) => {
+                let message = "the chunk_ack names a transfer or a chunk that the server did not send";
+                self.yjs.pending.push(coded(FrameKind::Error, frame.document, 0, refused.code(), message));
+            }
+            None => {
+                let message = "no transfer of the server waits for a chunk_ack of this document";
+                self.yjs.pending.push(coded(FrameKind::Error, frame.document, 0, "transfer_order", message));
+            }
+        }
+        Vec::new()
+    }
+
+    /// A `chunk` of an inbound transfer: its checks, its reassembly, its `chunk_ack`, and the whole frame at its last
+    /// chunk.
+    fn yjs_chunk(&mut self, frame: &YjsFrame, now: Duration) -> Vec<ServerMessage> {
+        let document = frame.document;
+        let (header, data) = match ChunkHeader::read(&frame.payload) {
+            Ok(read) => read,
+            Err(refused) => return vec![invalid(document, &refused.to_string())],
+        };
+        if header.inner == FrameKind::StateReply {
+            return vec![invalid(document, "a client does not send a state reply")];
+        }
+        let refuse =
+            |yjs: &mut ConnYjs, code: &str, message: &str| yjs.pending.push(coded(FrameKind::Error, document, frame.seq, code, message));
+        let limits = self.hub.rooms().limits();
+        // A chunk 0 while a transfer of the document runs is a second transfer: the push below refuses it (`Order`, its
+        // index is not the next), and both go (spec 12.4); the first gives its bytes back.
+        if header.index == 0 && !self.yjs.inbound.contains_key(&document) {
+            // Ruling 41: one connection holds at most `yjs.maxTransferBytes` of the hub's budget at a time.
+            let over_cap = self.yjs.held().saturating_add(header.total_bytes) > limits.max_transfer_bytes;
+            if over_cap && header.total_bytes <= limits.max_transfer_bytes {
+                refuse(&mut self.yjs, "server_busy", "the transfers of this connection hold the most bytes that one connection may hold");
+                return Vec::new();
+            }
+            match Reassembly::start(&header, limits, self.hub.rooms().budget(), now) {
+                Ok(reassembly) => {
+                    self.yjs.inbound.insert(document, Inbound { seq: frame.seq, reassembly });
+                }
+                Err(refused) => {
+                    refuse(&mut self.yjs, refused.code(), &refused.to_string());
+                    return Vec::new();
+                }
+            }
+        }
+        let Some(inbound) = self.yjs.inbound.get_mut(&document) else {
+            refuse(&mut self.yjs, "transfer_order", "no transfer of this document runs; a transfer starts at chunk 0");
+            return Vec::new();
+        };
+        if inbound.seq != frame.seq {
+            self.yjs.inbound.remove(&document);
+            refuse(&mut self.yjs, "transfer_order", "the chunk has another seq than the transfer");
+            return Vec::new();
+        }
+        match inbound.reassembly.push(&header, data, now) {
+            Err(refused) => {
+                self.yjs.inbound.remove(&document);
+                refuse(&mut self.yjs, refused.code(), &refused.to_string());
+            }
+            Ok(whole) => {
+                let ack = YjsFrame {
+                    kind: FrameKind::ChunkAck,
+                    document,
+                    seq: 0,
+                    payload: Bytes::copy_from_slice(&chunk_ack_payload(header.transfer, header.index)),
+                };
+                self.yjs.pending.push(encode_frame(&ack));
+                if whole.is_some() {
+                    self.yjs.inbound.remove(&document);
+                    self.yjs_update(document, frame.seq);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// The transfers whose time is up at `now`: a stalled inbound transfer is dropped with `transfer_order`; a connection
+    /// whose chunked `state_reply` waited `yjs.transferIdleMs` for a `chunk_ack` leaves the room with `closed`
+    /// `slow_client` (the socket stays).
+    pub(crate) fn yjs_due(&mut self, now: Duration) {
+        let idle = self.hub.rooms().limits().transfer_idle;
+        let stalled: Vec<[u8; 16]> =
+            self.yjs.inbound.iter().filter(|(_, inbound)| inbound.reassembly.stalled(now)).map(|(document, _)| *document).collect();
+        for document in stalled {
+            if let Some(inbound) = self.yjs.inbound.remove(&document) {
+                let message = "the transfer had no chunk for the transfer idle time";
+                self.yjs.pending.push(coded(FrameKind::Error, document, inbound.seq, "transfer_order", message));
+            }
+        }
+        let slow: Vec<[u8; 16]> =
+            self.yjs.outbound.iter().filter(|(_, outbound)| now >= due_at(outbound.last, idle)).map(|(document, _)| *document).collect();
+        for document in slow {
+            if let Some(left) = self.yjs.forget(document) {
+                self.hub.rooms().leave(self.id, &left);
+            }
+            let message = "the connection did not acknowledge the chunks of the server in time";
+            self.yjs.pending.push(coded(FrameKind::Close, document, 0, "slow_client", message));
+        }
+    }
+
+    /// The connection leaves each room: the end of the connection.
+    pub(crate) fn yjs_release(&mut self) {
+        self.yjs.clear();
+        self.hub.rooms().leave_all(self.id);
+    }
+}

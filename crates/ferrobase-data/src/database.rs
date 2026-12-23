@@ -9133,8 +9133,12 @@ impl Database {
     }
 
     /// The id of this database: 64 random bits, made when the database was created and stored in
-    /// `_meta('database_id')`. It does not change while the database exists. A client that holds data
-    /// of another database can tell by it.
+    /// `_meta('database_id')`. A client that holds data of another database can tell by it.
+    ///
+    /// The id changes: at an open after an unclean stop (`mark_open`), at a restore, at `ferrobase data new-id`, and in
+    /// the transaction of a migration with a data step (`replace_database_id_in`), which can run while the server serves
+    /// (the hold of a live operation). A reader that keeps the id reads it again to see a change; a Yjs room keeps the
+    /// id of its load until it parks (plan 2d-3 ruling 9).
     ///
     /// # Errors
     ///
