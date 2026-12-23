@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use ferrobase_data::{
     ActorKind, AuditEntry, AuditSet, Authority, CollectionName, Commit, Database, HookError, HookTable, Op, Options, Origin, PackageName,
-    Row, RowId, Schema, SqlValue, TxReply, TxRequest, User, UserId, Value, test_id,
+    Row, RowId, Schema, SqlValue, TxReply, TxRequest, User, UserId, Value, WriteError, test_id,
 };
 use scripted::{Script, Scripted};
 use serde_json::json;
@@ -443,14 +443,16 @@ fn a_write_of_an_unregistered_collection_writes_no_row() {
     assert_eq!(audited(&fx.db), []);
 }
 
-/// The `users` table of the actor check, as the core has its two columns that the check reads: each `(short id,
-/// disabled)` of `users` is one row. The fixture has no auth crate, so the test makes this one static table.
-fn with_users(db: &Database, users: &[(&str, bool)]) {
-    let rows: Vec<(String, bool)> = users.iter().map(|(short, disabled)| (test_id(short), *disabled)).collect();
+/// The `users` table of the actor check, as the core has its three columns that the check reads: each `(short id,
+/// disabled, deleted)` of `users` is one row. The fixture has no auth crate, so the test makes this one static table.
+fn with_users(db: &Database, users: &[(&str, bool, bool)]) {
+    let rows: Vec<(String, bool, bool)> = users.iter().map(|(short, disabled, deleted)| (test_id(short), *disabled, *deleted)).collect();
     db.with_writer(move |conn| {
-        conn.execute_batch("CREATE TABLE users (id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0) STRICT;")?;
-        for (id, disabled) in &rows {
-            conn.execute("INSERT INTO users (id, disabled) VALUES (?1, ?2)", rusqlite::params![id, disabled])?;
+        conn.execute_batch(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0) STRICT;",
+        )?;
+        for (id, disabled, deleted) in &rows {
+            conn.execute("INSERT INTO users (id, disabled, deleted) VALUES (?1, ?2, ?3)", rusqlite::params![id, disabled, deleted])?;
         }
         Ok::<_, rusqlite::Error>(())
     })
@@ -510,7 +512,7 @@ fn a_system_write_of_the_control_socket_records_the_kind_cli() {
 #[test]
 fn a_named_actor_is_recorded_in_place_of_the_caller() {
     let fx = open();
-    with_users(&fx.db, &[("alice", false), ("bob", false)]);
+    with_users(&fx.db, &[("alice", false, false), ("bob", false, false)]);
     let bob = ferrobase_data::test_user(test_id("bob"), "member");
 
     let written = fx
@@ -536,7 +538,7 @@ fn a_named_actor_is_recorded_in_place_of_the_caller() {
 #[test]
 fn a_write_that_names_an_unknown_or_disabled_actor_is_refused() {
     let fx = open();
-    with_users(&fx.db, &[("carol", true)]);
+    with_users(&fx.db, &[("carol", true, false)]);
     let seq = fx.db.seq().unwrap();
 
     for (actor, short) in [("nobody", "u1"), ("carol", "u2")] {
@@ -548,4 +550,26 @@ fn a_write_that_names_an_unknown_or_disabled_actor_is_refused() {
     }
     assert_eq!(fx.db.seq().unwrap(), seq, "no commit");
     assert_eq!(audited(&fx.db), [], "no audit row");
+}
+
+/// A deleted user cannot be the actor (design 4.3, lane user-deleted-state): a write that names a `users` row with
+/// `deleted = true` is refused with `unknown_actor`, also when the row is not disabled. The whole write rolls back: no
+/// record of its two ops, no audit row, no commit. The same write that names an enabled user commits.
+#[test]
+fn a_write_that_names_a_deleted_actor_is_refused() {
+    let fx = open();
+    with_users(&fx.db, &[("dave", false, true), ("alice", false, false)]);
+    let seq = fx.db.seq().unwrap();
+
+    let origin = origin_of(ActorKind::System, None, Some("dave"));
+    let refused = fx.db.write_keyed_with(&Authority::Full, origin, None, vec![insert("d1", "a"), insert("d2", "b")], None);
+
+    assert_eq!(refused.as_ref().err().map(WriteError::code), Some("unknown_actor"), "{refused:?}");
+    for short in ["d1", "d2"] {
+        assert!(fx.db.get_record(&Authority::Full, &items(), &RowId::from(test_id(short))).unwrap().is_none(), "{short}: no record");
+    }
+    assert_eq!(fx.db.seq().unwrap(), seq, "no commit");
+    assert_eq!(audited(&fx.db), [], "no audit row");
+    let origin = origin_of(ActorKind::System, None, Some("alice"));
+    fx.db.write_keyed_with(&Authority::Full, origin, None, vec![insert("a1", "a")], None).expect("an enabled user is an actor");
 }

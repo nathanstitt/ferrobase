@@ -116,18 +116,19 @@ impl AuditActor {
 }
 
 /// Refuses a commit whose actor server code named (`Origin::actor`) when `users` has no row with its id, or the row is
-/// disabled: `unknown_actor`. It runs in the write transaction, so a disable that commits first is seen.
+/// disabled or deleted: `unknown_actor`. It runs in the write transaction, so a disable or a delete that commits first
+/// is seen.
 pub(crate) fn check_actor(conn: &Connection, actor: &AuditActor) -> Result<(), WriteError> {
     let (true, Some(id)) = (actor.named, &actor.user) else {
         return Ok(());
     };
-    let disabled: Option<bool> = conn
-        .query_row("SELECT disabled FROM users WHERE id = ?1", [id], |row| row.get(0))
+    let state: Option<(bool, bool)> = conn
+        .query_row("SELECT disabled, deleted FROM users WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
         .map(Some)
         .or_else(|error| if error == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(error) })
         .map_err(write_storage)?;
-    match disabled {
-        Some(false) => Ok(()),
+    match state {
+        Some((false, false)) => Ok(()),
         _ => Err(WriteError::UnknownActor(id.clone())),
     }
 }

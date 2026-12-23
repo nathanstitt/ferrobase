@@ -58,7 +58,8 @@ fn settings() -> PoolSettings {
     }
 }
 
-/// The server of a test: a database with `users` (alice enabled, carol disabled) whose commits go to the `after`
+/// The server of a test: a database with `users` (alice enabled, carol disabled, dave deleted and not disabled) whose
+/// commits go to the `after`
 /// listener, the pool of `code`, the job runner and the scheduler.
 struct Server {
     _dir: tempfile::TempDir,
@@ -86,11 +87,13 @@ fn server(code: &str) -> Server {
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     // The data layer reads `users` to check an actor; this test server has no core `users` collection, only its table.
-    let users = [(test_id("alice"), 0), (test_id("carol"), 1)];
+    let users = [(test_id("alice"), 0, 0), (test_id("carol"), 1, 0), (test_id("dave"), 0, 1)];
     db.with_writer(move |conn| {
-        conn.execute_batch("CREATE TABLE users (id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0) STRICT")?;
-        for (id, disabled) in users {
-            conn.execute("INSERT INTO users (id, disabled) VALUES (?1, ?2)", rusqlite::params![id, disabled])?;
+        conn.execute_batch(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0) STRICT",
+        )?;
+        for (id, disabled, deleted) in users {
+            conn.execute("INSERT INTO users (id, disabled, deleted) VALUES (?1, ?2, ?3)", rusqlite::params![id, disabled, deleted])?;
         }
         Ok::<(), rusqlite::Error>(())
     })
@@ -188,8 +191,8 @@ async fn the_write_of_an_after_hook_records_the_kind_system() {
 }
 
 /// J3: `db.withActor(alice)` writes a row of `notes/locked` that only full authority may create, and changes it by raw
-/// SQL and in a transaction: each audit row names alice as the user. An unknown id and a disabled user are refused with
-/// `unknown_actor`, and their writes leave no row.
+/// SQL and in a transaction: each audit row names alice as the user. An unknown id, a disabled user and a deleted user
+/// are refused with `unknown_actor`, and their writes leave no row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_of_with_actor_records_the_user_with_full_authority() {
     let code = "jobs.define('named', async ({ payload }) => {
@@ -208,14 +211,15 @@ async fn a_write_of_with_actor_records_the_user_with_full_authority() {
 })
 ";
     let server = server(code);
-    let payload = serde_json::json!({ "user": test_id("alice"), "id": test_id("l1"), "refused": [test_id("nobody"), test_id("carol")] });
+    let refused = [test_id("nobody"), test_id("carol"), test_id("dave")];
+    let payload = serde_json::json!({ "user": test_id("alice"), "id": test_id("l1"), "refused": refused });
     server.enqueue("named", &payload.to_string());
     server.idle().await;
 
-    assert_eq!(server.results(), ["undefined", "unknown_actor", "unknown_actor"]);
+    assert_eq!(server.results(), ["undefined", "unknown_actor", "unknown_actor", "unknown_actor"]);
     let locked = |op: &str| row("notes/locked", op, "user", Some("alice"));
     let own = || row("notes/results", "create", "job", None);
-    assert_eq!(server.audited(), [locked("create"), locked("update"), locked("update"), own(), own(), own()]);
+    assert_eq!(server.audited(), [locked("create"), locked("update"), locked("update"), own(), own(), own(), own()]);
 }
 
 /// J4 (design 4.4): server code with full authority cannot write `audit`: `db.sql` insert, update and delete, `tx.sql`
