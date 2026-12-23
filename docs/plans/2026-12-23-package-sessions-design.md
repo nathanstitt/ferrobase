@@ -143,7 +143,21 @@ for the controller are (Q).
 7. Cookie: only Rust writes `__Host-fb_refresh`; only for the start of this call; browser only with the app Origin.
 8. No secret in logs or events (no code, no token).
 
-## Open questions for the controller
+## Controller answers (2026-12-23)
+
+- Q1 YES. With `proof: 'email'` the server mails the code: `codes.issue({purpose, subject, ttl, proof: 'email',
+  mail: {subject, text}})`; `text` (and `subject`) are the package's, with one `{code}` place that Rust fills. The
+  answer is `{id}` only. Tests: the issue answer and no log line hold the code. Without `{code}` in `text`:
+  `TypeError`.
+- Q2: `sessions` is automatic for an app package, needs `--grant <pkg>:sessions` for an operator package, and shows in
+  the grant listing for both.
+- Q3: no cap. Q4: `ensure` changes no existing user. Q5: R7 rename is blocked for a package session. Q6: later item.
+- Q7: the codes `proof_required`, `mfa_enrolled`, `password_change_required` (reserved), `demo_user_role`,
+  `grant_invalid`, the event `session.package_start` and the kind `package` are added.
+- Required tests: a foreign `Origin` cannot start a browser session (R16); a package session has `proved_at` 0 and
+  each step-up route refuses it.
+
+## Open questions for the controller (answered above)
 
 - Q1 (security). R8: must the server mail an email-proof code itself (code never in JS)? Recommended yes.
 - Q2 (security). App packages are granted automatically (F8). Should `sessions` need an explicit operator grant also
