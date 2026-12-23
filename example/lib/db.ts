@@ -3,7 +3,7 @@ import { type HelpValues, helpValuesLoader } from '@ferrobase/client/packages'
 import { createFerrobaseContext } from '@ferrobase/client/react'
 import { createCollection } from '@tanstack/react-db'
 import { eq, ferrobaseSchema } from '@ferrobase/client/schema'
-import { checkUpdates, running } from '@ferrobase/client/updates'
+import { checkAfterStale, running } from '@ferrobase/client/updates'
 import { createContext, useContext } from 'react'
 import { Platform } from 'react-native'
 import schema from '../packages/notes/schema'
@@ -22,7 +22,9 @@ const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
 // What a native app tells the server of its generation (protocol 7): the update id that it runs, and its platform. When
 // the server closes the connection with 4005 (a package operation changed the server), the app checks for an update at
-// once; it reloads when one was fetched. A page needs none of this: it reads its build from the page, and reloads itself.
+// once; it reloads when one was fetched. When the server names an update that failed on this device, the state is
+// `refused` with `stale: true`: the app waits for the operator. A page needs none of this: it reads its build from the
+// page, and reloads itself.
 const native = Platform.OS === 'ios' || Platform.OS === 'android' ? Platform.OS : null
 const nativeGeneration =
     native === null
@@ -31,7 +33,7 @@ const nativeGeneration =
               build: running.updateId === '' ? null : running.updateId,
               platform: native,
               onStale: () => {
-                  void checkUpdates()
+                  void checkAfterStale()
               },
           }
 

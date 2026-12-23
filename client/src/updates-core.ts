@@ -20,7 +20,9 @@ export type UpdateState =
     | { status: 'current'; updateId: string }
     | { status: 'staged'; updateId: string }
     | { status: 'offline'; code: string; usable: boolean }
-    | { status: 'refused'; reason: RefusalReason; message: string; httpStatus?: number }
+    // `stale`: the sync server refused the bundle that runs (close 4005) and the update that it names is refused on this
+    // device: the app waits for the operator (stateAfterStale).
+    | { status: 'refused'; reason: RefusalReason; message: string; httpStatus?: number; stale?: true }
 
 export type Manifest = { id: string }
 export interface NativeUpdates {
@@ -74,6 +76,11 @@ export interface Updates {
      * that check's result; a check at run time stages a fetched update (`staged`), and the shell calls `applyUpdate`.
      */
     checkUpdates(): Promise<UpdateState>
+    /**
+     * The `onStale` of a native app (the server closed the sync connection with 4005): checkUpdates, then
+     * stateAfterStale. A refused update gives the state `refused` with `stale: true` ("wait"), not "update".
+     */
+    checkAfterStale(): Promise<UpdateState>
     /** `reload()` onto the update when the state is `staged`; else nothing. */
     applyUpdate(): Promise<void>
     disconnectUpdates(): Promise<void>
@@ -110,6 +117,7 @@ export class UpdatesError extends Error {
 }
 
 const BAD_UPDATE_MESSAGE = 'This update failed on this device.'
+const STALE_BAD_UPDATE_MESSAGE = 'This update failed on this device. Wait until the server withdraws it.'
 
 /**
  * The most characters of a message that the module shows or logs: the server's refusal body is at most 1024 bytes
@@ -328,6 +336,19 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * The state after a close 4005 (spec 5c section 14): the sync server refuses the bundle that runs because the server
+ * names another update. When that update is one that this device refused (`E_UPDATES_BAD_UPDATE`: it failed before its
+ * proof, and the launcher rolled back), no update can help: the app waits until the operator withdraws the release
+ * (`ferrobase ota rollback`) or publishes a new one. So a refused update gives the state `refused` with `stale: true` and
+ * a message that says "wait", also when the pair rule opened the app on the bundle that runs. Each other state stays.
+ */
+export function stateAfterStale(state: UpdateState): UpdateState {
+    const refused =
+        (state.status === 'offline' && state.code === 'E_UPDATES_BAD_UPDATE') || (state.status === 'refused' && state.reason === 'bad_update')
+    return refused ? { status: 'refused', reason: 'bad_update', message: STALE_BAD_UPDATE_MESSAGE, stale: true } : state
+}
+
+/**
  * The state of a rejection of check() or fetch(); `usable` is the pair rule. Final review, S1: a refused update
  * (`E_UPDATES_BAD_UPDATE`) follows the pair rule too: with the last current pair the bundle that runs was current with
  * this server, so the state is `offline` with `usable: true` and the app opens on it; with no pair it is `refused` with
@@ -453,7 +474,7 @@ function stateLine(state: UpdateState): string {
         case 'offline':
             return `state offline code=${state.code} usable=${state.usable}`
         case 'refused':
-            return `state refused reason=${state.reason}${state.httpStatus === undefined ? '' : ` httpStatus=${state.httpStatus}`} message=${state.message}`
+            return `state refused reason=${state.reason}${state.httpStatus === undefined ? '' : ` httpStatus=${state.httpStatus}`}${state.stale ? ' stale=true' : ''} message=${state.message}`
         default:
             return `state ${state.status}`
     }
@@ -701,6 +722,11 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             return checkUpdates()
         },
         checkUpdates,
+        async checkAfterStale() {
+            const state = await checkUpdates()
+            const after = stateAfterStale(state)
+            return after === state ? state : setState(after)
+        },
         startGate,
         state: () => last,
         subscribe(listener) {

@@ -143,11 +143,11 @@ A write with no queue that was sent and has no answer may have run. The client k
 
 **Web.** With no `onStale`, the page reloads one time for each build. The key `ferrobase:reloaded-for` of `sessionStorage` holds the build, so an HTML answer from a cache cannot make a loop. A `ready` that proves the page current (the page sent its build or its schema version, and the server accepted it) removes the key, so a later change of the server reloads the page again. The build id is the content of `<meta name="ferrobase-build">`, which the server writes into each HTML answer.
 
-**Native.** Pass `build: running.updateId` and `platform` to `connect`, and an `onStale` that checks for an update. The server releases a new update with the operation, so `checkUpdates()` finds it and reloads the app:
+**Native.** Pass `build: running.updateId` and `platform` to `connect`, and an `onStale` that calls `checkAfterStale()`. The server releases a new update with the operation, so the check finds it and reloads the app. When the update that the server names failed on this device (the launcher rolled it back), no update can help: the state is `refused` with `reason: 'bad_update'` and `stale: true`, and the app shows "wait" until the operator runs `ferrobase ota rollback` or publishes a new release:
 
 ```ts
 import { connect } from '@ferrobase/client'
-import { checkUpdates, running } from '@ferrobase/client/updates'
+import { checkAfterStale, running } from '@ferrobase/client/updates'
 
 const connection = connect({
     url,
@@ -155,7 +155,7 @@ const connection = connect({
     build: running.updateId,
     platform: Platform.OS === 'ios' ? 'ios' : 'android',
     onStale: () => {
-        void checkUpdates()
+        void checkAfterStale()
     },
 })
 ```

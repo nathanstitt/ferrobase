@@ -16,6 +16,7 @@ import {
     parseConnectLink,
     parseRefusal,
     STATE_FILE,
+    stateAfterStale,
     stateOfError,
     type Updates,
     type UpdateState,
@@ -1203,5 +1204,67 @@ describe('running', () => {
         expect(createUpdates(fake.deps).running).toEqual({ updateId: 'u1', embedded: true, fingerprint: 'f'.repeat(20), bytecodeVersion: 99 })
         const unknown = fakeUpdates({ updateId: null, runtimeVersion: null, bytecodeVersion: undefined })
         expect(createUpdates(unknown.deps).running).toEqual({ updateId: '', embedded: false, fingerprint: '', bytecodeVersion: 0 })
+    })
+})
+
+// A close 4005 (`onStale`) while the server still names an update that this device refused: the app runs the update
+// before it (the launch rollback), and the sync server refuses that update until the operator withdraws the release
+// (spec 5c section 14). The state says "wait", not "update".
+describe('after a close 4005', () => {
+    const BAD = () => nativeError('E_UPDATES_BAD_UPDATE', JSON.stringify({ id: 'X', reason: 'Error: throw before the root layout' }))
+    const WAIT: UpdateState = {
+        status: 'refused',
+        reason: 'bad_update',
+        message: 'This update failed on this device. Wait until the server withdraws it.',
+        stale: true,
+    }
+
+    it('the_state_after_a_stale_close_says_wait_only_for_a_refused_update', () => {
+        const vectors: [UpdateState, UpdateState][] = [
+            [{ status: 'offline', code: 'E_UPDATES_BAD_UPDATE', usable: true }, WAIT],
+            [{ status: 'refused', reason: 'bad_update', message: 'This update failed on this device.' }, WAIT],
+            [{ status: 'offline', code: 'E_UPDATES_CHECK', usable: true }, { status: 'offline', code: 'E_UPDATES_CHECK', usable: true }],
+            [{ status: 'staged', updateId: 'X' }, { status: 'staged', updateId: 'X' }],
+            [{ status: 'current', updateId: 'A' }, { status: 'current', updateId: 'A' }],
+            [
+                { status: 'refused', reason: 'update_app', message: 'a new binary' },
+                { status: 'refused', reason: 'update_app', message: 'a new binary' },
+            ],
+            [{ status: 'disabled' }, { status: 'disabled' }],
+        ]
+        for (const [state, after] of vectors) expect(stateAfterStale(state)).toEqual(after)
+        expect(opensScreens(WAIT)).toBe(false)
+    })
+
+    it('a_stale_close_with_the_pair_gives_the_wait_state', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'A', null) } })
+        const updates = createUpdates(fake.deps)
+        fake.native.script.check = [BAD()]
+        // The pair rule opens the app on A (final review, S1)...
+        expect(await updates.checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_BAD_UPDATE', usable: true })
+        // ...and the sync server refuses A with 4005: the check of `onStale` gives the wait state.
+        fake.native.script.check = [BAD()]
+        expect(await updates.checkAfterStale()).toEqual(WAIT)
+        expect(updates.state()).toEqual(WAIT)
+        expect(fake.calls).toEqual(['check', 'check'])
+    })
+
+    it('a_stale_close_with_no_pair_gives_the_wait_state', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [BAD()]
+        expect(await createUpdates(fake.deps).checkAfterStale()).toEqual(WAIT)
+    })
+
+    it('a_stale_close_with_a_new_release_fetches_it', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('B')]
+        fake.native.script.fetch = [fetched('B')]
+        expect(await createUpdates(fake.deps).checkAfterStale()).toEqual({ status: 'staged', updateId: 'B' })
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload'])
+    })
+
+    it('the_web_file_is_disabled_after_a_stale_close', async () => {
+        const web = await import('../src/updates.ts')
+        expect(await web.checkAfterStale()).toEqual({ status: 'disabled' })
     })
 })

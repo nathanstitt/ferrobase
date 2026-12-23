@@ -1016,14 +1016,14 @@ An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `
 | `current` (`updateId`) | The server names the running update. |
 | `staged` (`updateId`) | An update was downloaded at run time; it runs at the next start, or at `applyUpdate()`. |
 | `offline` (`code`, `usable`) | The check failed (no network, a slow server, a hash that failed). `usable` is true only when the server and the running update are the last pair that was `current`. |
-| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). |
+| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). `stale: true` with `bad_update`: the sync server refused the running update with 4005 and the update that it names failed on this device; the app waits until the operator withdraws that release (`checkAfterStale()`). |
 
 - Open the app's screens only for `current`, and for `offline` with `usable: true`. For each other state show a screen with the message and a way to change the server (`opensScreens(state)`). So a bundle of one server never works on the data of another server.
 - At start, call `startGate()`: it gives the state of the check, or after `CHECK_GATE_MS` (3000) the state `offline` with the code `E_UPDATES_GATE` (the check goes on). A check that gives a new update fetches it and reloads one time. The module reloads at most one time for one update id: when the launcher did not start it, the state is `offline` with `E_UPDATES_NOT_APPLIED`.
 - At run time, `watchForeground()` checks again when the app comes to the foreground and the last check is older than 15 minutes (a failed check: 60 seconds). A new update is fetched and `staged`; the module never reloads a running app by itself.
 - When the sync connection stops with `unsupported_protocol`, call `checkUpdates()` at once; it reloads when an update was fetched.
 - A change of server: delete the session and the local data of the old server first, then call `connectUpdates({ server, channel })`. A link gives only a pending request: `connectUpdates(confirmConnect(request))` after the user agreed (see "A change of the update server"). `confirmConnect` is a rule for the app's own code, not a security boundary.
-- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. See "Packages: operations" and `onStale` in `client/README.md`.
+- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. Pass `onStale: () => void checkAfterStale()`. With `usable: true` after `E_UPDATES_BAD_UPDATE` the app opens on the update that runs, but sync refuses it with 4005 until the operator withdraws the bad release; `checkAfterStale()` then gives `refused` with `stale: true` ("wait"). See "Packages: operations" and `onStale` in `client/README.md`.
 
 ### Limits
 
@@ -1349,7 +1349,7 @@ A start marks an operation that a crash left `planned` or `running`: `done_with_
 
 ### Clients and protocol 7
 
-A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkUpdates()` (see "The client module"). The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
+A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkAfterStale()` (see "The client module"): when the update that the server names failed on the device, the state is `refused` with `stale: true`, and the app waits until the operator withdraws that release. The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
 
 With `--native`, an operation builds the native bundles in step 3 and imports them into the update store in step 4. In step 5, inside the writer hold and after the commit, it releases them. So the new update exists before a socket gets 4005, and a native client that gets 4005 can fetch it at once.
 
