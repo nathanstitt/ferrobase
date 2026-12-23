@@ -8,6 +8,9 @@ importers:
 
   .:
     devDependencies:
+      '@ferrobase/playwright':
+        specifier: link:../playwright
+        version: link:../playwright
       '@jridgewell/trace-mapping':
         specifier: ^0.3.31
         version: 0.3.31

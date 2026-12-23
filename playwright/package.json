@@ -1,0 +1,27 @@
+{
+    "name": "@ferrobase/playwright",
+    "version": "0.0.0",
+    "private": true,
+    "type": "module",
+    "engines": {
+        "node": ">=26"
+    },
+    "exports": {
+        ".": "./src/index.ts",
+        "./global-setup": "./src/global-setup.ts"
+    },
+    "scripts": {
+        "typecheck": "tsc --noEmit"
+    },
+    "peerDependencies": {
+        "@playwright/test": ">=1.64"
+    },
+    "dependencies": {
+        "@ferrobase/client": "link:../client"
+    },
+    "devDependencies": {
+        "@playwright/test": "1.65.1",
+        "@types/node": "^26.6.11",
+        "typescript": "^7.0.2"
+    }
+}
