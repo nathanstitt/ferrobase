@@ -231,14 +231,7 @@ impl Default for YjsLimits {
 /// itself also when it is not a number. `ReadLimits` (of the vendored engine) has no `PartialEq` of its own.
 impl PartialEq for YjsLimits {
     fn eq(&self, other: &Self) -> bool {
-        let (a, b) = (&self.read_limits, &other.read_limits);
-        let same_read_limits = a.max_input_bytes == b.max_input_bytes
-            && a.max_structs == b.max_structs
-            && a.max_clients == b.max_clients
-            && a.max_collection_entries == b.max_collection_entries
-            && a.max_any_depth == b.max_any_depth
-            && a.max_content_bytes == b.max_content_bytes;
-        same_read_limits
+        read_limit_values(&self.read_limits) == read_limit_values(&other.read_limits)
             && self.max_documents_per_connection == other.max_documents_per_connection
             && self.max_open_documents == other.max_open_documents
             && self.max_update_bytes == other.max_update_bytes
@@ -265,6 +258,15 @@ impl PartialEq for YjsLimits {
 }
 
 impl Eq for YjsLimits {}
+
+/// Each field of `limits`, in the order of its declaration. The destructure has no `..`: a new field of `ReadLimits`
+/// breaks the build here, so no comparison of read limits (`YjsLimits == …`, the ruling-25 check) leaves it out.
+#[must_use]
+pub fn read_limit_values(limits: &ferrobase_yjs::ReadLimits) -> [usize; 6] {
+    let ferrobase_yjs::ReadLimits { max_input_bytes, max_structs, max_clients, max_collection_entries, max_any_depth, max_content_bytes } =
+        *limits;
+    [max_input_bytes, max_structs, max_clients, max_collection_entries, max_any_depth, max_content_bytes]
+}
 
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only

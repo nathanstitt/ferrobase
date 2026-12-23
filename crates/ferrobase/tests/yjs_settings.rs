@@ -11,7 +11,7 @@ use ferrobase::{
     yjs_settings::{FLAGS, KEYS, YjsFlags, YjsSettings},
 };
 use ferrobase_config::{EnvValues, Layers};
-use ferrobase_sync::limits::YjsLimits;
+use ferrobase_sync::limits::{YjsLimits, read_limit_values};
 
 /// The layers of a start with `toml` as `ferrobase.toml` (no file when it is empty) and `env` as its env.
 fn layers(toml: &str, env: &[(&str, &str)]) -> Layers {
@@ -209,18 +209,8 @@ fn yjs_settings_resolve_and_bound() {
     expected.sort();
     assert_eq!(names, expected, "the keys are the ones of spec 19 and no other");
     let set = resolve("[yjs]\nmaxStateBytes = 1000\n", &[], YjsFlags { yjs_chunk_window: Some(7), ..YjsFlags::default() }).unwrap();
-    let (got, production) = (&set.limits.read_limits, &ferrobase_yjs::PRODUCTION_READ_LIMITS);
-    assert_eq!(
-        (got.max_input_bytes, got.max_structs, got.max_clients, got.max_collection_entries, got.max_any_depth, got.max_content_bytes),
-        (
-            production.max_input_bytes,
-            production.max_structs,
-            production.max_clients,
-            production.max_collection_entries,
-            production.max_any_depth,
-            production.max_content_bytes
-        ),
-    );
+    let production = &ferrobase_yjs::PRODUCTION_READ_LIMITS;
+    assert_eq!(read_limit_values(&set.limits.read_limits), read_limit_values(production), "each field of the decode limits");
     assert_eq!(production.max_input_bytes, 134_217_728, "the bound of ruling 25 is the decode limit");
 }
 

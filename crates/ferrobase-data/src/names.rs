@@ -389,6 +389,35 @@ pub fn is_ulid(text: &str) -> bool {
 /// The alphabet of a ULID: Crockford base 32.
 const ULID_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// The 128 bits of the ULID `text` (big-endian), or `None` when `text` is not a ULID ([`is_ulid`]).
+#[must_use]
+pub fn ulid_bits(text: &str) -> Option<[u8; 16]> {
+    if !is_ulid(text) {
+        return None;
+    }
+    let mut value: u128 = 0;
+    for byte in text.bytes() {
+        let digit = ULID_ALPHABET.iter().position(|letter| *letter == byte)?;
+        // `is_ulid` holds the first character at 0 to 7 (3 bits): 3 + 25 × 5 = 128 bits, so no bit leaves the top.
+        value = (value << 5) | u128::try_from(digit).ok()?;
+    }
+    Some(value.to_be_bytes())
+}
+
+/// The ULID text of 128 bits (big-endian): 26 characters of Crockford base 32 in upper case. Each 16 bytes are a ULID.
+#[must_use]
+pub fn ulid_of_bits(bits: [u8; 16]) -> String {
+    let value = u128::from_be_bytes(bits);
+    (0..26_u32)
+        .rev()
+        .map(|place| {
+            // The low 5 bits of each step: always an index of the alphabet.
+            let digit = (value >> (5 * place)) & 0x1F;
+            char::from(ULID_ALPHABET[usize::try_from(digit).unwrap_or(0)])
+        })
+        .collect()
+}
+
 /// The ULID of the time `now_ms` (milliseconds; only its low 48 bits are used) and 10 random bytes, with the encoding
 /// of `encodeUlid` of the client (`client/src/id.ts`): 10 characters of time, then 16 of the random bytes.
 #[must_use]

@@ -790,7 +790,8 @@ function parseReadyAuth(value: unknown): ReadyAuth | null {
     return { kind: value.kind, mfa: value.mfa, scopes }
 }
 
-/** The seven Yjs limits of `ready.limits` (2d spec section 19). Each is required and a positive safe integer. */
+/** The seven Yjs limits of `ready.limits` (2d spec section 19). Each is required and a positive safe integer, as each
+ * other required limit is (`parseLimits`). */
 type YjsWireLimits = Pick<WireLimits, 'maxDocuments' | 'maxUpdateBytes' | 'chunkBytes' | 'chunkWindow' | 'maxTransferBytes' | 'yjsRatePerSecond' | 'yjsRateBurst'>
 
 function parseYjsLimits(value: Obj): YjsWireLimits | null {
@@ -821,17 +822,17 @@ function parseLimits(value: unknown): WireLimits | null {
     const yjs = parseYjsLimits(value)
     if (
         yjs === null ||
-        typeof maxFrameBytes !== 'number' ||
-        typeof maxLimit !== 'number' ||
-        typeof maxSnapshotRows !== 'number' ||
-        typeof maxSubscriptions !== 'number' ||
-        typeof writeKeyRetentionSeconds !== 'number' ||
-        typeof ratePerSecond !== 'number' ||
-        typeof rateBurst !== 'number' ||
-        typeof callLimitMs !== 'number' ||
-        typeof maxCallsInFlight !== 'number' ||
-        typeof maxChannels !== 'number' ||
-        typeof maxChannelBytes !== 'number'
+        !isPositiveCount(maxFrameBytes) ||
+        !isPositiveCount(maxLimit) ||
+        !isPositiveCount(maxSnapshotRows) ||
+        !isPositiveCount(maxSubscriptions) ||
+        !isPositiveCount(writeKeyRetentionSeconds) ||
+        !isPositiveCount(ratePerSecond) ||
+        !isPositiveCount(rateBurst) ||
+        !isPositiveCount(callLimitMs) ||
+        !isPositiveCount(maxCallsInFlight) ||
+        !isPositiveCount(maxChannels) ||
+        !isPositiveCount(maxChannelBytes)
     ) {
         return null
     }
@@ -853,7 +854,7 @@ function parseLimits(value: unknown): WireLimits | null {
     // constant). Unknown fields are left out too.
     for (const key of ['keyValues', 'keySetBytes', 'connectionKeyValues'] as const) {
         const limit = value[key]
-        if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0) {
+        if (isPositiveCount(limit)) {
             limits[key] = limit
         }
     }

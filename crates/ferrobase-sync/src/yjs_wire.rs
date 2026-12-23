@@ -209,36 +209,14 @@ impl ChunkHeader {
 /// a ULID: the store refuses another id (`yjs::settle`).
 #[must_use]
 pub fn ulid_bytes(id: &RowId) -> Option<[u8; 16]> {
-    let text = id.as_str();
-    if !ferrobase_data::is_ulid(text) {
-        return None;
-    }
-    let mut value: u128 = 0;
-    for byte in text.bytes() {
-        let digit = ULID_ALPHABET.iter().position(|letter| *letter == byte)?;
-        // `is_ulid` holds the first character at 0 to 7 (3 bits): 3 + 25 × 5 = 128 bits, so no bit leaves the top.
-        value = (value << 5) | u128::try_from(digit).ok()?;
-    }
-    Some(value.to_be_bytes())
+    ferrobase_data::ulid_bits(id.as_str())
 }
 
-/// The ULID text of 128 bits: 26 characters of Crockford base 32 in upper case. Each 16 bytes are a ULID.
+/// The ULID text of 128 bits: 26 characters of Crockford base 32 in upper case (`ferrobase_data::ulid_of_bits`).
 #[must_use]
 pub fn ulid_text(bytes: [u8; 16]) -> RowId {
-    let value = u128::from_be_bytes(bytes);
-    let text: String = (0..26_u32)
-        .rev()
-        .map(|place| {
-            // The low 5 bits of each step: always an index of the alphabet.
-            let digit = (value >> (5 * place)) & 0x1F;
-            char::from(ULID_ALPHABET[usize::try_from(digit).unwrap_or(0)])
-        })
-        .collect();
-    RowId::from(text)
+    RowId::from(ferrobase_data::ulid_of_bits(bytes))
 }
-
-/// The alphabet of a ULID: Crockford base 32.
-const ULID_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// The payload of a `state_reply`: `flags` (bit 0: read-only), `sv_len` (u32), the state vector, then the diff.
 ///

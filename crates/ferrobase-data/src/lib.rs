@@ -87,7 +87,7 @@ pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MA
 pub use names::test_id;
 pub use names::{
     APP_PACKAGE, BUILTIN_PACKAGE, CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker,
-    UserId, first_table_word, is_ulid, job_ulid, new_ulid, table_owner,
+    UserId, first_table_word, is_ulid, job_ulid, new_ulid, table_owner, ulid_bits, ulid_of_bits,
 };
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,

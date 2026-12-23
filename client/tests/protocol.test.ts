@@ -184,7 +184,9 @@ describe('parseServerMessage', () => {
         for (const key of Object.keys(limits)) {
             const { [key]: _removed, ...without } = limits as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
-            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: '1' } })), key).toBeNull()
+            for (const bad of ['1', 0, -1, 2.5, null]) {
+                expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: bad } })), `${key} ${String(bad)}`).toBeNull()
+            }
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: null }))).toBeNull()
     })
@@ -200,8 +202,15 @@ describe('parseServerMessage', () => {
                 expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: bad } })), `${key} ${String(bad)}`).toBeNull()
             }
         }
+    })
+
+    it('types a hello with exactly one of token and share (plan 2d-3 Task 8)', () => {
         const share: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, share: 's1', schemaVersion: null, build: null, platform: null }
-        expect(share.t).toBe('hello')
+        // @ts-expect-error a hello with both credentials is not a ClientMessage (tsc --noEmit checks this line)
+        const both: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, token: 'a', share: 'b', schemaVersion: null, build: null, platform: null }
+        // @ts-expect-error a hello with neither credential is not a ClientMessage
+        const neither: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, schemaVersion: null, build: null, platform: null }
+        expect([share, both, neither].map((message) => message.t)).toEqual(['hello', 'hello', 'hello'])
     })
 
     it('reads a callResult in both forms, and refuses one that lacks a field', () => {

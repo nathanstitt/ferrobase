@@ -142,6 +142,7 @@ fn a_short_frame_or_unknown_kind_is_refused() {
     let good = header(1, 0, 1, 1).write(&[5]);
     assert!(ChunkHeader::read(&good).is_ok(), "the twin");
     assert_eq!(ChunkHeader::read(&good[..20]), Err(WireError::ShortChunk(20)));
+    assert_eq!(ChunkHeader::read(&[]), Err(WireError::ShortChunk(0)), "an empty chunk payload has no inner kind to read");
     let reply = ChunkHeader { inner: FrameKind::StateReply, ..header(1, 0, 1, 1) }.write(&[5]);
     assert!(ChunkHeader::read(&reply).is_ok(), "a state reply in chunks");
     for inner in [0_u8, 2, 4, 5, 6, 7, 8, 9, 10] {
@@ -222,20 +223,22 @@ fn over_max_transfer_is_too_large() {
     assert!(big.is_ok(), "a sender splits any payload that its count can hold");
 }
 
-/// X5: a first chunk that is not index 0 or has a count of 0, a chunk out of order, a changed header, data of 0 bytes or
-/// over `chunk_bytes`, data past `total_bytes`, a short last chunk and a chunk after the last are each `transfer_order`.
+/// X5: a first chunk that is not index 0, has a count of 0 or carries a kind that is not chunked, a chunk out of order, a
+/// changed header, data of 0 bytes or over `chunk_bytes`, data past `total_bytes`, a short last chunk, a chunk after a
+/// refused one and a chunk after the last are each `transfer_order`.
 #[test]
 fn out_of_order_or_changed_header_is_order() {
     let limits = small_limits();
     let budget = budget(&limits);
     assert_eq!(ChunkError::Order.code(), "transfer_order");
-    for first in [header(1, 1, 3, 10), header(1, 0, 0, 10), header(1, 0, 11, 10), header(1, 0, 2, 10)] {
+    let awareness = ChunkHeader { inner: FrameKind::Awareness, ..header(1, 0, 1, 1) };
+    for first in [header(1, 1, 3, 10), header(1, 0, 0, 10), header(1, 0, 0, 0), header(1, 0, 11, 10), header(1, 0, 2, 10), awareness] {
         assert_eq!(Reassembly::start(&first, &limits, &budget, at(0)).map(|_| ()), Err(ChunkError::Order), "{first:?}");
         assert_eq!(budget.used(), 0, "a refused start holds no budget");
     }
     // Each case: the chunks that go in well, then the one that is refused.
     let changed_inner = ChunkHeader { inner: FrameKind::StateReply, ..header(1, 1, 3, 10) };
-    let cases: [(&str, Vec<Chunk<'_>>, ChunkHeader, &[u8]); 10] = [
+    let cases: [(&str, Vec<Chunk<'_>>, ChunkHeader, &[u8]); 11] = [
         ("an index that skips", vec![(header(1, 0, 3, 10), b"abcd")], header(1, 2, 3, 10), b"ijkl"),
         ("the same index again", vec![(header(1, 0, 3, 10), b"abcd")], header(1, 0, 3, 10), b"abcd"),
         ("a changed count", vec![(header(1, 0, 3, 10), b"abcd")], header(1, 1, 4, 10), b"efgh"),
@@ -246,6 +249,7 @@ fn out_of_order_or_changed_header_is_order() {
         ("too much data", vec![(header(1, 0, 3, 10), b"abcd")], header(1, 1, 3, 10), b"efghi"),
         ("a short last chunk", vec![(header(1, 0, 3, 10), b"abcd"), (header(1, 1, 3, 10), b"ef")], header(1, 2, 3, 10), b"gh"),
         ("data past the total", vec![(header(1, 0, 3, 6), b"abcd"), (header(1, 1, 3, 6), b"e")], header(1, 2, 3, 6), b"fg"),
+        ("data past the total before the last chunk", vec![(header(1, 0, 3, 6), b"abcd")], header(1, 1, 3, 6), b"efg"),
     ];
     for (name, good, bad, data) in cases {
         let mut transfer = Reassembly::start(&good[0].0, &limits, &budget, at(0)).unwrap();
@@ -254,6 +258,11 @@ fn out_of_order_or_changed_header_is_order() {
         }
         assert_eq!(transfer.push(&bad, data, at(0)), Err(ChunkError::Order), "{name}");
     }
+    // A refused chunk ends the transfer: the chunk that would have been the right next one is refused after it.
+    let mut transfer = Reassembly::start(&header(1, 0, 3, 10), &limits, &budget, at(0)).unwrap();
+    assert_eq!(transfer.push(&header(1, 0, 3, 10), b"abcd", at(0)), Ok(None));
+    assert_eq!(transfer.push(&header(1, 2, 3, 10), b"ijkl", at(0)), Err(ChunkError::Order), "an index that skips");
+    assert_eq!(transfer.push(&header(1, 1, 3, 10), b"efgh", at(0)), Err(ChunkError::Order), "the next chunk after a refusal");
     // A chunk after the last; the twin of each case above is the transfer of X3.
     let mut transfer = Reassembly::start(&header(1, 0, 1, 2), &limits, &budget, at(0)).unwrap();
     assert_eq!(transfer.push(&header(1, 0, 1, 2), b"ab", at(0)), Ok(Some(b"ab".to_vec())));

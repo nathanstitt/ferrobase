@@ -81,6 +81,10 @@ pub const FLAGS: &[(&str, &str)] = &[
 /// The most that `yjs.maxStateBytes` and `yjs.maxTransferBytes` may be: `PRODUCTION_READ_LIMITS.max_input_bytes`
 /// (ruling 25), 134,217,728 bytes.
 pub const MAX_INPUT_BYTES_LIMIT: u64 = 134_217_728;
+
+// The build fails when the decode limit of production and this bound part: both are held at the same number here (a
+// `const` cannot convert `usize` to `u64` with no cast).
+const _: () = assert!(MAX_INPUT_BYTES_LIMIT == 134_217_728 && ferrobase_yjs::PRODUCTION_READ_LIMITS.max_input_bytes == 134_217_728);
 /// The least that `yjs.applyBudgetBytes` may be (ruling 32): one apply at `max_structs` is about 381 MiB.
 pub const APPLY_BUDGET_MIN: u64 = 536_870_912;
 /// The most that `yjs.applyBudgetBytes` may be (ruling 32): 64 GiB.
