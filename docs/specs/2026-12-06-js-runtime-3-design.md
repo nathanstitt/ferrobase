@@ -265,17 +265,24 @@ const rows = await ctx.db.read(async (read) => {
 })
 ```
 
-**Where.** `read` is on each view that acts for a user outside a transaction: `ctx.db` of a route with a caller, `ctx.db`
-of a function of `rpc.define`, `ctx.db` of a function rule of a channel, `ctx.db` of a listener after `authenticate`, `db.as(user)` (in a job, an `after` hook, a registry function) and
-`ctx.admin.db.as(user)`. These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full
-authority has `db.sql`), a guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction
-(`tx.read` and `tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read
-throws `unavailable_here` too; the end of the read and the close of a stream still work.
+**Where.** `read` is on each view that acts for a user outside a transaction:
+
+- `ctx.db` of a route with a caller, of a function of `rpc.define` and of a function rule of a channel;
+- `ctx.db` of a listener, from the call after `ctx.authenticate`, while `ctx.user` is not null (in the call that
+  authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`);
+- `db.as(user)` (in a job, an `after` hook, a registry function as `ctx.as`) and `ctx.admin.db.as(user)`.
+
+These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full authority has `db.sql`), a
+guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction (`tx.read` and
+`tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read throws
+`unavailable_here` too. The end of the read and the close of a stream still work.
 
 **Types** (`client/src/server.d.ts`). `UserReadDb extends UserDb` has `read<T>(fn: (read: Read) => Promise<T>, options?:
-{ holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `RouteContext.db` and
-`ListenerContext.db` are `UserReadDb & ReadDb`, and so are `RpcContext.db` and `ChannelRuleContext.db` (at run time
-each is the route view of the caller). `Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
+{ holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `CallerDb extends
+UserReadDb` adds `transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>`: its `tx` acts
+for the caller. The `db` of `RouteContext`, `ListenerContext`, `RpcContext` and `ChannelRuleContext` is
+`CallerDb & ReadDb`: at run time each is the route view of the caller. `RegistryContext.as` is `UserReadDb | null`.
+`Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
 other types are `Read`, `Fragment` (a brand: only the functions of `read` make one), `ReadAllOptions`,
 `ReadStreamOptions` and `QueryPlanRow`.
 
@@ -315,7 +322,8 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 
 - `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
   values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call (16 MiB
-  by default, `--shared-call-memory-mb`); a larger answer is `too_many_rows`, with a message that names `read.stream`.
+  by default, `--shared-call-memory-mb`). A larger answer is `too_many_rows`, with a message that names `read.stream`.
+  One row that alone is larger than this bound is `too_many_rows` too.
 - `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
   batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
   default 500) and at most 1 MiB; one row alone can pass 1 MiB. A stop of the loop (`break`, `return()`, a throw) closes
@@ -351,7 +359,7 @@ pieces: a fragment is never part of a longer token.
 - So bind each literal value. A literal in the text can be a word that the scan refuses.
 - The read layer of the authorizer allows `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment of the statement
   holds, a `READ` of `json_each` and `json_tree` (one bound JSON value can hold a long list), a `READ` with no column of
-  a name that is no table or view (a CTE: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
+  a name that is no table or view (a CTE of the statement: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
   `natural` are on it). It refuses each other action: a write (`forbidden_sql`, reason `read_only`), each `PRAGMA` (also
   `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a savepoint, and
   each other function (`forbidden_sql`). After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and

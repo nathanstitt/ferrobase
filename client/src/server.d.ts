@@ -248,6 +248,13 @@ declare module 'ferrobase:server' {
          */
         read<T>(fn: (read: Read) => Promise<T>, options?: { readonly holdMs?: number }): Promise<T>
     }
+    /**
+     * `ctx.db` of a route, a function of `rpc.define`, a function rule of a channel and a listener: the view of the caller.
+     * Its transaction acts for the caller too: `tx` has the rules of the caller, and no `read`, `sql` or `as`.
+     */
+    export interface CallerDb extends UserReadDb {
+        transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>
+    }
     export interface Tx extends UserDb {
         /** The same API with the rules of `user` on every read and write. It has no `sql`. */
         as(user: User): UserDb
@@ -501,7 +508,7 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
-        readonly db: UserReadDb & ReadDb
+        readonly db: CallerDb & ReadDb
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
         readonly auth: AuthContext
@@ -543,7 +550,7 @@ declare module 'ferrobase:server' {
          * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
          * write). `read` is a read with SQL as the caller.
          */
-        readonly db: UserReadDb & ReadDb
+        readonly db: CallerDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. */
@@ -576,7 +583,7 @@ declare module 'ferrobase:server' {
         /** The key of the subscription (the text after the `:` of the channel), or null when it has none. */
         readonly key: string | null
         /** The rules of the user: each read of it is one that the user may make. `read` is a read with SQL as the user. */
-        readonly db: UserReadDb & ReadDb
+        readonly db: CallerDb & ReadDb
     }
 
     /**
@@ -647,7 +654,7 @@ declare module 'ferrobase:server' {
         /** The user of the connection, after `authenticate`. Null before. */
         readonly user: Caller | null
         /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
-        readonly db: UserReadDb & ReadDb
+        readonly db: CallerDb & ReadDb
         /** Full authority. */
         readonly admin: { readonly db: AdminDb }
         /**

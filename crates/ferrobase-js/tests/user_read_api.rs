@@ -410,6 +410,31 @@ fn db_as_user_read_works_in_a_job() {
     assert_eq!(server.ran("job"), json!([{ "code": "200" }]));
 }
 
+/// `db.as(user).read` works in an `after` hook, as that user, with the rules: a new member row of alice in c2 lets her
+/// read the lines of c1 and c2 (22); bob in a new company c3 still reads only the lines of c2 (7).
+#[test]
+fn db_as_user_read_works_in_an_after_hook() {
+    let server = server(
+        "hooks.after('books/members', 'create', async ({ record }) => {
+    const rows = await db.as({ id: record.member, role: 'member' }).read(async (read) =>
+        read.all(read.sql`SELECT sum(${read.field('books/lines', 'amount')}) AS total FROM ${read.table('books/lines')}`))
+    await db.create('books/accounts', { code: `${record.member}:${rows[0].total}`, company: 'after' })
+})
+jobs.define('add', async ({ payload }) => {
+    await db.create('books/members', { company: payload.c2, member: payload.alice.id })
+    await db.create('books/members', { company: 'c3', member: payload.bob.id })
+    return 'added'
+})
+jobs.define('totals', async () => (await db.find('books/accounts', {})).filter((row) => row.company === 'after').map((row) => row.code).sort())",
+    );
+    assert_eq!(server.ran("add"), json!("added"));
+    let pool = server.pool.clone();
+    server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.settled()).await.expect("the after runs end") });
+    let mut want = vec![format!("{}:22", test_id("alice")), format!("{}:7", test_id("bob"))];
+    want.sort();
+    assert_eq!(server.ran("totals"), json!(want));
+}
+
 /// Full authority has no `read`, in JS and in Rust.
 #[test]
 fn full_authority_has_no_read() {

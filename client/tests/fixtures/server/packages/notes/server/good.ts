@@ -303,6 +303,13 @@ rpc.define(
     async (_args: null, ctx) => ctx.db.read(async (read) => read.all<{ title: string }>(read.sql`SELECT title FROM ${read.table('notes/notes')}`)),
     { scope: 'read' }
 )
+// The transaction of `ctx.db` acts for the caller: `tx` is a `UserDb`.
+rpc.define('notes.rename', async (args: { id: string; title: string }, ctx) =>
+    ctx.db.transaction(async (tx: UserDb) => {
+        const renamed: Rec<'notes/notes'> = await tx.update('notes/notes', args.id, { title: args.title })
+        return renamed.title
+    })
+)
 channels.define('notes.board', {
     subscribe: async (ctx) => {
         const rows = await ctx.db.read(async (read) => read.all<{ n: number }>(read.sql`SELECT count(*) AS n FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
@@ -396,7 +403,9 @@ listeners.define<{ greeted: boolean; count: number }>('notes.hello', {
             await ctx.write(`OK ${user.id} ${ctx.listener} ${ctx.connection} ${ctx.peer.address} ${ctx.tls?.serverName ?? ''}\r\n`)
             const mine = ctx.user === null ? [] : await ctx.db.find('notes/notes')
             const all = await ctx.admin.db.find('notes/notes')
-            await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')}`), { holdMs: 1000 })
+            // `ctx.db` of the call of the authenticate has no user yet: `read` works from the next call on.
+            const ids = ctx.user === null ? [] : await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')}`), { holdMs: 1000 })
+            log.debug('notes.listener', 'read', { ids: ids.length })
             return { state: { greeted: true, count: count + mine.length + all.length }, next: frames[count % 3] }
         }
         if (line === 'QUIT') {

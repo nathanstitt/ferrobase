@@ -884,3 +884,19 @@ fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
         "the scope of the thread: {drawn}; the call load draws a scope in [2000, 3000)"
     );
 }
+
+/// `ctx.db.read` of a function (plan user-sql-read): a read with SQL as the caller, with the read rule of the caller. The
+/// twin: `ctx.admin.db` sees both notes.
+#[test]
+fn a_function_reads_with_sql_as_its_caller() {
+    let server = server(
+        "rpc.define('notes.titles', async (args, ctx) => {
+    await ctx.db.create('notes/notes', { title: 'mine', owner: ctx.user.id })
+    await ctx.admin.db.create('notes/notes', { title: 'theirs', owner: args.other })
+    const own = await ctx.db.read(async (read) => read.all(read.sql`SELECT title FROM ${read.table('notes/notes')} ORDER BY title`))
+    return { own: own.map((row) => row.title), all: (await ctx.admin.db.find('notes/notes', {})).length }
+})",
+    );
+    let answer = server.ok("notes.titles", json!({ "other": test_id("bob") }));
+    assert_eq!(answer.value, json!({ "own": ["mine"], "all": 2 }));
+}
