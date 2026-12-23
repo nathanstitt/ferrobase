@@ -77,6 +77,7 @@ pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use cron::Cron;
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
+pub use engine::load_backstop;
 pub use error::{LoadError, RegistryRefusal};
 // The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
 pub use ferrobase_config::{CronError, CronSpec};

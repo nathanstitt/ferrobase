@@ -63,8 +63,9 @@ impl Pool {
             tracing::warn!(route = %pattern, "frame_ancestors_failed: pool_retired: the generation has ended, so no origin can frame the page");
             return FrameAncestors::None;
         }
-        // The call runs on the generation whose table gave the match, or not at all (as a route, ruling 31).
-        let Some(place) = self.route_place(limits.wait, matched.generation, false).await else {
+        // The call runs on the generation whose table gave the match, or not at all (as a route, ruling 31). It keeps the
+        // memory of a call: only routes and `rpc.define` functions get the `routeMemoryMb` of their package.
+        let Some(place) = self.route_place(limits.wait, matched.generation, false, None).await else {
             tracing::warn!(route = %pattern, "frame_ancestors_failed: server_busy: no place came in time, so no origin can frame the page");
             return FrameAncestors::None;
         };

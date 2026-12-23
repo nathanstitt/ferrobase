@@ -200,6 +200,7 @@ mod tests {
             grants: ferrobase_data::PackageGrants::default(),
             build_id: String::new(),
             step_modules: Default::default(),
+            route_memory: Default::default(),
         })
     }
 

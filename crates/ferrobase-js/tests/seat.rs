@@ -157,6 +157,7 @@ fn bundle(hooked: bool) -> Bundle {
         grants: Default::default(),
         build_id: "seat".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

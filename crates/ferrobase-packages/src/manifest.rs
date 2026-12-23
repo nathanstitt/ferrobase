@@ -221,7 +221,8 @@ pub struct HelpTokenSource {
     pub setting: String,
 }
 
-/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always.
+/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always
+/// but `routeMemoryMb`, which is written only when it has a value.
 ///
 /// `migrations` is `None` (`null`) when the manifest gives no path and the directory `migrations` is absent
 /// (ruling 6: a path that the manifest omits gets its default only when the file or directory exists).
@@ -266,6 +267,12 @@ pub struct CompiledManifest {
     pub client: ClientParts,
     /// The native modules of the client.
     pub native_modules: Vec<String>,
+    /// The memory limit of the call of each route and `rpc.define` function of the package, in MiB (`routeMemoryMb`);
+    /// `None` keeps the memory of a
+    /// call of a shared thread (`--shared-call-memory-mb`). The only key that a manifest with no value leaves out, so that
+    /// it stores the JSON of an older binary (ruling 26 of user-sql-read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_memory_mb: Option<u32>,
 }
 
 impl CompiledManifest {
@@ -337,6 +344,10 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     let csp = check_csp(&ctx, raw.csp.unwrap_or_default())?;
     check_client(&ctx, &client, &config)?;
     let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
+    // The operator maximum (`--call-memory-max-mb`) is not known here: the package operation checks it.
+    if raw.route_memory_mb == Some(0) {
+        return Err(ctx.err("manifest_field", "routeMemoryMb", "must be a whole number of MiB of at least 1"));
+    }
 
     Ok(CompiledManifest {
         format_version: MANIFEST_FORMAT,
@@ -357,6 +368,7 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
         csp,
         client,
         native_modules,
+        route_memory_mb: raw.route_memory_mb,
     })
 }
 
@@ -388,6 +400,7 @@ struct RawManifest {
     csp: Option<RawCsp>,
     client: Option<ClientParts>,
     native_modules: Option<Vec<String>>,
+    route_memory_mb: Option<u32>,
 }
 
 /// `capabilities` as given: `sql` keeps `false` apart from absent, so that a given `false` can be refused.

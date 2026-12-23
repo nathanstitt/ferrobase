@@ -349,6 +349,7 @@ impl BackendInputs {
             && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && self.bundle.step_modules == other.bundle.step_modules
             && self.bundle.grants == other.bundle.grants
+            && self.bundle.route_memory == other.bundle.route_memory
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
             && self.package_config == other.package_config
@@ -1626,7 +1627,15 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
+    Ok(Bundle {
+        modules,
+        packages,
+        access: access_of(app)?,
+        grants: app.grants(),
+        build_id: build_id.to_string(),
+        step_modules,
+        route_memory: app.route_memory(),
+    })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -1647,8 +1656,15 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Dur
     // The catalogue of the Rust packages: server code that provides a registry of one of them must load. The settings of
     // the packages are not needed to load. The check runs no call, so it gets counts of its own; `serve` never runs it.
     let settings = app.pool_settings(settings, Arc::default(), &ferrobase_js::EngineCounts::new())?;
-    let pool = start_pool(bundle, app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
+    let pool = start_pool(without_route_memory(bundle), app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
     ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
+}
+
+/// `bundle` for a pool that runs no route call and no `rpc.define` call (the check load, the data steps of
+/// `migrate down`): with no route memory. The pool of such a check does not know the operator maximum
+/// (`--call-memory-max-mb`), so a cut there would log a false `route_memory_cut`; the serving pool cuts and logs.
+pub(crate) fn without_route_memory(bundle: Bundle) -> Bundle {
+    Bundle { route_memory: std::collections::BTreeMap::new(), ..bundle }
 }
 
 /// The migrations of core, of the app itself (`<app>/migrations`, also with no file: a ledger row of the app with no file
@@ -2008,6 +2024,42 @@ mod tests {
         assert_eq!(client.read_close().await, Some((code, reason.into())));
     }
 
+    /// Ruling 16 of user-sql-read: the check load of `dev` and `build` (`check_load`) runs no call, so it cuts no route
+    /// memory and logs no `route_memory_cut`. The operator maximum of the serving pool (for example
+    /// `--call-memory-max-mb 512`) can allow 300 MiB, and the check pool does not know it. The bundle keeps the value of
+    /// the manifest for the serving pool.
+    #[tokio::test]
+    async fn the_check_load_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let log = ferrobase_testlog::Capturing::start();
+        let inputs = load(&app).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
+        let notes = ferrobase_data::PackageName::parse("notes").unwrap();
+        assert_eq!(inputs.bundle.route_memory.get(&notes), Some(&(300 * 1024 * 1024)));
+    }
+
+    /// The twin of the test above for the pool of the data steps of `migrate down` (`migrate::steps_pool`): it runs no
+    /// route call, so it cuts no route memory and logs no `route_memory_cut`.
+    #[tokio::test]
+    async fn the_data_step_pool_of_migrate_down_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let data = ferrobase_testlog::private_tempdir();
+        let log = ferrobase_testlog::Capturing::start();
+        let pool = crate::migrate::steps_pool(&app, data.path()).await.unwrap();
+        ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
+    }
+
     /// Part 3a in the backend that `dev` starts again in the process (spec 15 of part 5d): a client write runs the hooks
     /// of the server code on the pool of the backend (the `before` hook of `notes/authors` enqueues the job
     /// `note-digest`), and after a restart the job waits in `_jobs` for the runner of the new backend. The copy delays the
@@ -2302,6 +2354,7 @@ mod tests {
             csp: ManifestCsp::default(),
             client: ClientParts::default(),
             native_modules: Vec::new(),
+            route_memory_mb: None,
         };
         Package {
             name: ferrobase_data::PackageName::parse("crm").unwrap(),
