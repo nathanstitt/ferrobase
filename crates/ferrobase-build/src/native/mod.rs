@@ -185,7 +185,7 @@ pub enum NativeFingerprint {
     Given(String),
     /// The build computes the value after the bundle (`serve --native`): for iOS
     /// [`crate::update_fingerprint`] with the bundle's link set, so no `ios/one-link-set.json` is read; for Android
-    /// [`crate::fingerprint`]. Both with [`BYTECODE_VERSION`].
+    /// [`crate::fingerprint`](fn@crate::fingerprint). Both with [`BYTECODE_VERSION`].
     OfApp,
 }
 

@@ -1,5 +1,5 @@
 //! `LOCK` and `UNLOCK` of a file, a folder or the root folder of a file entry (spec 13.4; RFC 4918 sections 9.10 and
-//! 9.11), and the lock check that each write method calls before its hook ([`check`]).
+//! 9.11), and the lock check that each write method calls before its hook (`check`).
 //!
 //! - A LOCK with a `lockinfo` body makes a lock: 200 on a resource that exists, with a write privilege of the user on it
 //!   (else 403: a reader cannot block the writers); 201 on a name that does not exist, which first gets an empty file row

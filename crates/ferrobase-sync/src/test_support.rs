@@ -2475,7 +2475,7 @@ impl Client {
 /// - `labels` (forward) and `tasks` (back, `note` indexed, `cascade`) are dependent: a user reads them for the
 ///   projects that a `members` row of the user names.
 ///
-/// An insert always gets an id that no row of the case had before ([`Fresh`]). A row is never deleted and
+/// An insert always gets an id that no row of the case had before (`Fresh`). A row is never deleted and
 /// inserted again with the same id: a real client makes a new ULID for each row, and the version rule of the
 /// client (spec 2b, section 11.4) cannot tell a new row from an old copy of the deleted one.
 pub mod notes_harness {

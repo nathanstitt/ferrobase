@@ -1,7 +1,7 @@
 //! The user, session, key, settings and event operations of spec 26.2 (decision P5): one function for each op, which
 //! the control socket and the CLI call with the actor `cli` (and the admin routes of later tasks with a user). Each
 //! write of `users` is a system write on the writer, with its event in the same transaction; an abort of the
-//! last-superuser trigger is the code `last_superuser` ([`map_guard`]).
+//! last-superuser trigger is the code `last_superuser` (`map_guard`).
 use std::{
     fmt,
     net::Ipv4Addr,
@@ -456,7 +456,7 @@ impl Auth {
     }
 
     /// The change of `patch` to the user `id` (R43 and the CLI ops), in one system write of `users`: the check of the
-    /// actor for each field ([`allow`](crate::manage::allow)), then each field that changes, with its event (`old` and
+    /// actor for each field ([`allow`]), then each field that changes, with its event (`old` and
     /// `new` in the detail; none for `disabled`), and the end of the sessions when `disabled` becomes true. A field that
     /// has its value already writes nothing. Returns the view and the count of the sessions that ended.
     ///

@@ -1,6 +1,6 @@
 //! The checks of each request to `/api/auth` (spec 11, 11.1, 14.2) and the extractors that the routes share.
 //!
-//! [`guard`] runs before each route: it finds the client address, counts class G, and for each method other than GET
+//! `guard` runs before each route: it finds the client address, counts class G, and for each method other than GET
 //! checks the content type, the `Origin`, `Sec-Fetch-Site` and the body size. Check 4 of spec 11.1 (a cookie needs an
 //! `Origin`) is [`cookie_needs_origin`], which the cookie routes call.
 use std::{
@@ -36,7 +36,7 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 /// The most characters of a user agent that the server keeps (spec 5.2).
 pub const USER_AGENT_CHARS: usize = 256;
 
-/// The client address that [`guard`] found, in the extensions of the request.
+/// The client address that `guard` found, in the extensions of the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientAddress(pub IpAddr);
 
@@ -289,7 +289,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Bearer {
 /// whether it is a browser (the request has an `Origin`).
 #[derive(Debug, Clone)]
 pub struct ClientInfo {
-    /// The client address of [`guard`].
+    /// The client address of `guard`.
     pub ip: IpAddr,
     /// The user agent, cut.
     pub user_agent: String,

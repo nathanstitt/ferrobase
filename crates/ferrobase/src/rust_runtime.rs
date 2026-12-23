@@ -210,7 +210,7 @@ impl RustRoutes {
         self.by_name.get(name)
     }
 
-    /// The route of the declared top-level path that serves `path` ([`served_by`]).
+    /// The route of the declared top-level path that serves `path` (`served_by`).
     #[must_use]
     pub fn top_level(&self, path: &str) -> Option<&RustRoute> {
         self.by_name.get(self.top_level_owner(path)?)
@@ -237,7 +237,7 @@ impl RustRoutes {
     }
 
     /// Sends `request` to `route`: a router gets it with its full path and with no parameter of an outer route
-    /// ([`crate::outer_route::without_outer_route`]); an inactive package answers 503.
+    /// (`crate::outer_route::without_outer_route`); an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
             RustRoute::Active(router) => match router.clone().oneshot(crate::outer_route::without_outer_route(request)).await {
@@ -632,7 +632,7 @@ pub struct RustStart<'a> {
     /// The bound sockets of the listeners of each package, by package and short name, with the mode of each.
     pub listeners: Sockets,
     /// The server code of the data handles of the packages, read at each write (plan dav-1b, ruling 4). In `serve` it is
-    /// [`pinned_code`] of the live generation, so that a write names the generation of its code.
+    /// `pinned_code` of the live generation, so that a write names the generation of its code.
     pub code: CodeSource,
     /// The files service, for `PackageContext::files` (spec 8.3).
     pub files: Option<Arc<Files>>,

@@ -112,7 +112,7 @@ fn name_part(text: &str) -> Option<String> {
 }
 
 /// The email name of a new profile (ruling 28): the local part of `email`, else `username`, else `user`, as
-/// [`name_part`] gives it. When `taken` holds the name, or the name is a reserved name, the first free name of the name
+/// `name_part` gives it. When `taken` holds the name, or the name is a reserved name, the first free name of the name
 /// with `2`, `3`, … appended up to [`MAX_NAME_SUFFIX`].
 ///
 /// # Errors

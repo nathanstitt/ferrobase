@@ -236,7 +236,7 @@ impl Live {
         Arc::new(move || live.current().pool.clone())
     }
 
-    /// The pool of the current generation as a weak [`PoolSource`]: the Rust packages and the claimed paths reach the pool of
+    /// The pool of the current generation as a weak [`PoolSource`](ferrobase_packages::rust_package::PoolSource): the Rust packages and the claimed paths reach the pool of
     /// the live generation, not the pool of the start (row 55 of the pre-flight), and the source does not keep `serve` alive.
     pub(crate) fn weak_pool_source(self: &Arc<Self>) -> ferrobase_packages::rust_package::PoolSource {
         let live = Arc::downgrade(self);

@@ -29,7 +29,7 @@ use crate::state::DavState;
 /// The text before the parts of a token.
 const PREFIX: &str = "urn:ferrobase:dav:sync:";
 
-/// `urn:ferrobase:dav:sync:<database id>:<entry>:<scope id>:<seq>` **[hard]**
+/// `urn:ferrobase:dav:sync:<database id>:<entry>:<scope id>:<seq>` **\[hard\]**
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncToken {
     /// The id of the database.
@@ -333,7 +333,7 @@ fn read_changes(changes: &PackageChanges, scope: &SyncScope, token: Option<&str>
 /// Spec 17.2: the members since `token` (or all, with no token), the new token, and `truncated` when a limit cut it.
 ///
 /// One answer has at most `limit` (at most 1000) changes, cut on the end of a commit; a cut answer's token is the number
-/// of its last change. Each changed row is read again as `user` ([`reread`]): a row that is hidden, soft-deleted or no
+/// of its last change. Each changed row is read again as `user` (`reread`): a row that is hidden, soft-deleted or no
 /// longer in the folder is gone. A member that a departure and a newer row both name is changed.
 ///
 /// # Errors

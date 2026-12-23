@@ -455,7 +455,7 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str, jsx_in_js: b
 }
 
 /// Whether the catch rule of `catch_capture.rs` runs. Only a test turns it off
-/// ([`compile_without_catch_rule_for_tests`]).
+/// (`compile_without_catch_rule_for_tests`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatchRule {
     On,

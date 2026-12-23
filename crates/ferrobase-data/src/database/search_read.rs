@@ -156,7 +156,7 @@ impl Database {
     /// The rows among `ids` that `search_window` with the same arguments gives: the id query of the change feed. No row limit.
     /// All chunks of ids together run under `budget`.
     ///
-    /// The ids are sorted and made distinct, and bound in chunks of [`ID_CHUNK`], all in one read transaction. Each row asks
+    /// The ids are sorted and made distinct, and bound in chunks of `ID_CHUNK`, all in one read transaction. Each row asks
     /// the index (`Scope::Ids`).
     ///
     /// # Errors
@@ -292,7 +292,7 @@ fn snippet_column(field: &str) -> String {
     format!("\"__s_{field}\"")
 }
 
-/// SELECT r."<field>", ..., r."_version"[, <snippet> AS "__s_<field>" ...] FROM {source} WHERE {sql} ORDER BY {order_by}[ LIMIT ?]
+/// `SELECT r."<field>", ..., r."_version"[, <snippet> AS "__s_<field>" ...] FROM {source} WHERE {sql} ORDER BY {order_by}[ LIMIT ?]`
 /// The values: those of the snippets (they are in the select list, before the source), then `condition.params`, then the limit.
 fn search_select(
     condition: &Condition<'_>,

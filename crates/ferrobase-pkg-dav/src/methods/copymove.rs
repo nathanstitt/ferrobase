@@ -2,10 +2,10 @@
 //! coordinator correction of Task 9).
 //!
 //! The order of the checks: the source (a file or a folder row; else 403), `Depth` and `Overwrite` (400 for a bad value),
-//! the `Destination` ([`destination`]), a target that is the source or lies below it (403), the place at the target (a
+//! the `Destination` (`destination`), a target that is the source or lies below it (403), the place at the target (a
 //! missing parent is 409, a shown name is 409, a row there with `Overwrite: F` is 412), the lock check of the write
 //! (spec 13.4: 412 or 423; a MOVE drops the locks of its source), the rule of the write as the user (403
-//! `need-privileges`), the `beforeWrite` hook of the target, and with `Overwrite: T` the checks of a DELETE of the row that is there ([`crate::methods::delete::removal`]). The removal
+//! `need-privileges`), the `beforeWrite` hook of the target, and with `Overwrite: T` the checks of a DELETE of the row that is there (`crate::methods::delete::removal`). The removal
 //! goes into the transaction of the write; a removed folder gets the durable walk of a DELETE.
 //!
 //! - COPY of a file: a new row with a `duplicate` of the stored file (one blob, two `_files` rows). COPY of a folder

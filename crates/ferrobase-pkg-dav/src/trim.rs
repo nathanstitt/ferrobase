@@ -350,7 +350,7 @@ const FIRST: Duration = Duration::from_secs(60 * 60);
 /// The time between two trims.
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The trim one time a day, the first one [`FIRST`] after the start. The stop of the package ends it (its task is one of
+/// The trim one time a day, the first one `FIRST` after the start. The stop of the package ends it (its task is one of
 /// [`crate::tree::Walks`]). A trim that fails is logged; the next one comes a day later.
 pub async fn daily(state: Arc<DavState>) {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + FIRST, EVERY);

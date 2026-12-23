@@ -400,7 +400,7 @@ pub struct SeedContext {
     files: Option<PackageFiles>,
     /// Set by the run when the seed ends.
     ended: Arc<AtomicBool>,
-    /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
+    /// One sender for each clone: the run's [`SeedEnd::wait_stopped`] ends when the last clone drops. It never sends.
     _live: mpsc::Sender<()>,
 }
 

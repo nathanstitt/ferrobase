@@ -73,7 +73,7 @@ pub struct ServerCodeSettings {
     /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 0.
     pub shared_idle_runtimes: usize,
     /// True when a flag, the env, the `.env` file or the configuration file gave `shared_idle_runtimes`. A given value
-    /// always wins over [`IDLE_RUNTIMES_WITH_LISTENERS`] (plan 3c-2, ruling 20).
+    /// always wins over `IDLE_RUNTIMES_WITH_LISTENERS` (plan 3c-2, ruling 20).
     pub shared_idle_runtimes_given: bool,
     /// `--server-sessions`: the write runtimes that server sessions hold at one time, half of the write runtimes, at
     /// least 1.
@@ -170,7 +170,7 @@ const fn size_key(key: &'static str) -> KeySpec {
 
 impl ServerCodeSettings {
     /// The 27 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
-    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool are keys
+    /// (`routes.*`, `fetch.*`, named in `ROUTE_FLAGS`), each a deployment value. The five sizes of the pool are keys
     /// of the shard.
     pub const KEYS: &'static [KeySpec] = &[
         size_key("serverCode.writeRuntimes"),
@@ -213,7 +213,7 @@ impl ServerCodeSettings {
     ];
 
     /// The flag of each key, by key: for `serverCode.*` the kebab-case of the last part (`serverCode.jobRetryBaseMs` is
-    /// `--job-retry-base-ms`), for the others the line of [`ROUTE_FLAGS`].
+    /// `--job-retry-base-ms`), for the others the line of `ROUTE_FLAGS`.
     #[must_use]
     pub fn flag_names() -> BTreeMap<String, String> {
         Self::KEYS
