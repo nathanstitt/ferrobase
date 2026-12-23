@@ -34,6 +34,7 @@ use crate::seed::{SeedRunInfo, SeedServices};
 use crate::shared::SharedTestCounts;
 use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
+use crate::user_reads::SchemaNames;
 use crate::watchdog;
 use crate::{Bundle, EngineCounts, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
@@ -424,6 +425,9 @@ pub(crate) struct Shared {
     pub(crate) seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
     /// The counts of the start of the server: each runtime that restarts gets them.
     pub(crate) counts: Arc<EngineCounts>,
+    /// The schema names of the pool (ruling 1 of plan user-sql-read): each runtime that restarts gets them. The schema
+    /// and the peers of a pool do not change in its life.
+    pub(crate) schema_names: Arc<SchemaNames>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
@@ -533,7 +537,12 @@ impl Shared {
 
     /// What each thread of the pool gets at its start: a restarted thread gets the same as the first one.
     pub(crate) fn shares(&self) -> PoolShares {
-        PoolShares { package_config: self.package_config.clone(), seed: self.seed.clone(), counts: self.counts.clone() }
+        PoolShares {
+            package_config: self.package_config.clone(),
+            seed: self.seed.clone(),
+            counts: self.counts.clone(),
+            schema_names: self.schema_names.clone(),
+        }
     }
 }
 
@@ -561,7 +570,7 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
 /// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
 fn load(
     bundle: Bundle,
-    schema: &Schema,
+    (schema, names): (&Schema, &Arc<SchemaNames>),
     settings: &PoolSettings,
     timer: &Arc<dyn HookTimer>,
     dispatch: &tracing::Dispatch,
@@ -585,6 +594,7 @@ fn load(
                     package_config: settings.package_config.clone(),
                     seed: settings.seed.clone(),
                     counts: settings.counts.clone(),
+                    schema_names: names.clone(),
                 };
                 ferrobase_log::spawn_scoped(scope, move || {
                     tracing::dispatcher::with_default(dispatch, || {
@@ -758,7 +768,8 @@ impl Pool {
             return Err(PoolError::Settings(refusal));
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let Loaded { write, shared: shared_threads, generation } = load(bundle, &schema, &settings, &timer, &dispatch, 0)?;
+        let names = Arc::new(SchemaNames::new(schema.clone(), Arc::new(bundle.access.clone()), &settings.guard_limits));
+        let Loaded { write, shared: shared_threads, generation } = load(bundle, (&schema, &names), &settings, &timer, &dispatch, 0)?;
         let egress = Arc::new(Egress::new(&settings.egress)?);
         let watch = Arc::new(tokio::sync::Notify::new());
         for thread in write.iter().chain(&shared_threads) {
@@ -789,6 +800,7 @@ impl Pool {
             package_config: settings.package_config.clone(),
             seed: settings.seed.clone(),
             counts: settings.counts.clone(),
+            schema_names: names,
             seed_turn_limit: settings.seed_turn_limit,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
@@ -881,7 +893,7 @@ impl Pool {
         }
         // The load holds no lock of the queue or of the shared threads: calls go on while it runs.
         let Loaded { write, shared: shared_threads, generation } =
-            load(bundle, &self.schema, &self.settings, &shared.timer, &shared.dispatch, number)?;
+            load(bundle, (&self.schema, &shared.schema_names), &self.settings, &shared.timer, &shared.dispatch, number)?;
         for thread in write.iter().chain(&shared_threads) {
             thread.on_turn(shared.watch.clone());
         }
@@ -1855,6 +1867,17 @@ impl Pool {
     /// The attached database.
     pub(crate) fn database(&self) -> Option<Arc<Database>> {
         self.database.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The memory limit of a call on a shared thread: the byte cap of the answer of `read.all` (ruling 17 of plan
+    /// user-sql-read).
+    pub(crate) fn call_memory_bytes(&self) -> usize {
+        self.settings.shared_call_memory_bytes
+    }
+
+    /// The default work budget of a statement of a read as a user (`HookLimits::read_statement`).
+    pub(crate) fn read_statement(&self) -> Duration {
+        self.guard_limits.read_statement
     }
 
     /// The clock that the calls of the pool use for their timers: the clock of the database, or, for the seed pool of an

@@ -1496,7 +1496,11 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services, call, &call_package);
+        let cancels = crate::user_reads::ReadCancels::default();
+        let context = self.side_context(services, call, &call_package, cancels.clone());
+        // The reads as a user of this call (`ctx.db.read`, ruling 3 of plan user-sql-read), beside its writer scope. Their
+        // drop at the end of the attempt ends each read: it rolls back and gives its reader back to the pool.
+        let mut reads = crate::user_reads::UserReads::new(cancels);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1572,7 +1576,7 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()), package);
+                    let primitive = self.primitive((&mut scope, &mut reads), call, deadline, &text, (claim.clone(), job.clone()), package);
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1708,7 +1712,13 @@ impl Place {
     /// What the side requests of an attempt of this place use. The seed requests have the package and the run of the
     /// call, only when the call is a seed (plan 4d, Task 4). The listener requests have the connection of the call, only
     /// when the call is a listener call (plan 3c-2, ruling 16): never a connection that a request names.
-    fn side_context(&self, services: AttachedServices, call: &TopCall, package: &PackageName) -> SideContext {
+    fn side_context(
+        &self,
+        services: AttachedServices,
+        call: &TopCall,
+        package: &PackageName,
+        reads: crate::user_reads::ReadCancels,
+    ) -> SideContext {
         let seed = match &call.target {
             TopTarget::Seed { package, run } => {
                 Some(crate::seed::SeedAttempt { package: package.clone(), run: run.clone(), services: services.seed.clone() })
@@ -1735,6 +1745,7 @@ impl Place {
                 package: Some(package.clone()),
                 grants: self.generation.grants.of(package).cloned().unwrap_or_default(),
             }),
+            reads,
         }
     }
 
@@ -1782,7 +1793,7 @@ impl Place {
     /// with the claim of the request and the job run of the attempt.
     async fn primitive(
         &self,
-        scope: &mut CallScope,
+        (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
         text: &str,
@@ -1825,7 +1836,7 @@ impl Place {
             seed,
             seq,
         };
-        let answer = serve_outside(scope, &outside, text).await;
+        let answer = serve_outside((scope, reads), &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;
