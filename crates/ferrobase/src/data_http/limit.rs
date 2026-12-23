@@ -6,9 +6,34 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrobase_sync::limits::{MAX_CALLS_IN_FLIGHT, RATE_BURST, RATE_PER_SECOND, TokenBucket};
+
+/// The time source of the limits. It is monotonic, as the socket's `Instant`: a step back of the wall clock does not
+/// stop the refill of a bucket, and a step forward does not fill it.
+pub trait LimitTime: Send + Sync {
+    /// The time since a fixed start.
+    fn elapsed(&self) -> Duration;
+}
+
+/// The time since the start of the API, from `Instant`.
+#[derive(Debug, Clone, Copy)]
+pub struct SinceStart(Instant);
+
+impl SinceStart {
+    /// The source that starts now.
+    #[must_use]
+    pub fn now() -> SinceStart {
+        SinceStart(Instant::now())
+    }
+}
+
+impl LimitTime for SinceStart {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
 
 /// The numbers of the limit. They are constants of the server, not settings (the plan adds no settings key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

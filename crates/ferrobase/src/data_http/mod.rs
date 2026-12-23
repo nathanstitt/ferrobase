@@ -39,7 +39,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use self::errors::ApiError;
-use self::limit::{CredentialLimits, InFlight, LimitSettings};
+use self::limit::{CredentialLimits, InFlight, LimitSettings, LimitTime, SinceStart};
 use ferrobase_packages::package_auth::BearerRefusal;
 use zeroize::Zeroizing;
 
@@ -86,6 +86,8 @@ pub struct DataApi {
     plain_http: PlainHttpPeers,
     clock: Arc<dyn Clock>,
     limits: CredentialLimits,
+    /// The time of the limits: monotonic, not the clock of the database.
+    limit_time: Arc<dyn LimitTime>,
     next_request: AtomicU64,
     /// The file service of the two file paths; with none, each file path is `503 server_busy`.
     files: Option<Arc<FileService>>,
@@ -93,7 +95,7 @@ pub struct DataApi {
 
 impl DataApi {
     /// The API on `backend`, with the caller source `caller`, the rule of plain HTTP `plain_http` and the clock of the
-    /// limits `clock`.
+    /// body waits `clock`. The limits read the time since this call (`Instant`), not `clock`.
     #[must_use]
     pub fn new(backend: BackendSource, caller: Arc<dyn RouteCaller>, plain_http: PlainHttpPeers, clock: Arc<dyn Clock>) -> DataApi {
         DataApi {
@@ -102,6 +104,7 @@ impl DataApi {
             plain_http,
             clock,
             limits: CredentialLimits::new(LimitSettings::STANDARD),
+            limit_time: Arc::new(SinceStart::now()),
             next_request: AtomicU64::new(1),
             files: None,
         }
@@ -121,14 +124,21 @@ impl DataApi {
         self
     }
 
+    /// The API with the time source `time` for the limits in place of the time since the start (for a test).
+    #[must_use]
+    pub fn with_limit_time(mut self, time: Arc<dyn LimitTime>) -> DataApi {
+        self.limit_time = time;
+        self
+    }
+
     /// The id of the next request, as `api-1`.
     fn request_id(&self) -> String {
         format!("api-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// The time of the clock, for the bucket of a credential.
+    /// The monotonic time, for the bucket of a credential.
     fn now(&self) -> Duration {
-        Duration::from_millis(u64::try_from(self.clock.now_ms()).unwrap_or(0))
+        self.limit_time.elapsed()
     }
 }
 
@@ -636,6 +646,43 @@ mod tests {
         let none = LimitSettings { in_flight: 0, ..LimitSettings::STANDARD };
         let api = api_of(none, TestClock::at(0));
         assert_eq!(answer_of(&api, query()).await, (429, Some("rate_limited".to_owned()), Some("1".to_owned())));
+    }
+
+    /// A limit time that moves only when the test moves it.
+    #[derive(Clone, Default)]
+    struct StepTime(Arc<std::sync::Mutex<Duration>>);
+
+    impl StepTime {
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += by;
+        }
+    }
+
+    impl LimitTime for StepTime {
+        fn elapsed(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// M1: the limit reads the monotonic time of the API, not the clock of the database. With 1 request a second and
+    /// a burst of 1: a step of the clock of one hour forward gives no refill; one second of the monotonic time gives
+    /// one (the twin).
+    #[tokio::test]
+    async fn the_limit_reads_the_monotonic_time() {
+        let one = LimitSettings { rate_per_second: 1, burst: 1, ..LimitSettings::STANDARD };
+        let clock = TestClock::at(1_000_000);
+        let time = StepTime::default();
+        let backend: BackendSource = Arc::new(|| None);
+        let api = DataApi::new(backend, Arc::new(OneToken), PlainHttpPeers::loopback_only(), Arc::new(clock.clone()))
+            .with_limits(one)
+            .with_limit_time(Arc::new(time.clone()));
+        let api = Arc::new(api);
+        assert_eq!(answer_of(&api, query()).await.0, 503, "the burst");
+        assert_eq!(answer_of(&api, query()).await.0, 429, "the bucket is empty");
+        clock.advance(Duration::from_secs(3600));
+        assert_eq!(answer_of(&api, query()).await.0, 429, "a step of the clock gives no refill");
+        time.advance(Duration::from_secs(1));
+        assert_eq!(answer_of(&api, query()).await.0, 503, "one second of the monotonic time gives one request");
     }
 
     /// M2: a GET path that does not decode to UTF-8 is the JSON `invalid_request`, after the caller check.
