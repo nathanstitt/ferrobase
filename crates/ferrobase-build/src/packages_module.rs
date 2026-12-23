@@ -163,8 +163,8 @@ fn slot_lists(packages: &[ClientPackage]) -> BTreeMap<String, Vec<(&str, &Client
 }
 
 /// Who may give an entry to which slot (ruling 2 and 10): the definer is the package itself or one of its peers, and an
-/// installed definer declares the slot. A definer that is not installed may only be an optional peer; its entries are
-/// then left out.
+/// installed definer declares the slot. A definer that is not installed may only be an optional peer
+/// (`absent_optional_peers`); its entries are then left out.
 ///
 /// # Errors
 /// `BuildError::SlotNotAPeer` and `BuildError::SlotUnknown`, for the first entry in package name order.
@@ -175,8 +175,7 @@ fn check_slots(sorted: &[&ClientPackage]) -> Result<(), BuildError> {
             let unknown = || BuildError::SlotUnknown { package: package.name.clone(), slot: entry.slot.clone() };
             let Some((definer, name)) = entry.slot.split_once('.') else { return Err(unknown()) };
             let peer = |list: &[String]| list.iter().any(|peer| peer == definer);
-            let optional = peer(&package.optional_peers);
-            if definer != package.name && !peer(&package.required_peers) && !optional {
+            if definer != package.name && !peer(&package.required_peers) && !peer(&package.optional_peers) {
                 return Err(BuildError::SlotNotAPeer {
                     package: package.name.clone(),
                     slot: entry.slot.clone(),
@@ -185,7 +184,8 @@ fn check_slots(sorted: &[&ClientPackage]) -> Result<(), BuildError> {
             }
             match by_name.get(definer) {
                 Some(found) if found.slot_types.contains_key(name) => {}
-                None if optional => {}
+                // Only an optional definer that is not installed; one that is installed with no client part declares no slot.
+                None if peer(&package.absent_optional_peers) => {}
                 _ => return Err(unknown()),
             }
         }

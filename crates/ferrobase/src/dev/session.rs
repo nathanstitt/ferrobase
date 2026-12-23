@@ -3504,6 +3504,7 @@ mod client_dirs_tests {
             schema: None,
             required_peers: Vec::new(),
             optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
             slot_types: BTreeMap::from([("cards".to_string(), "slots/types#Card".to_string())]),
             slots: vec![entry("slots/one"), entry("./slots/two")],
             help_tokens: BTreeMap::new(),

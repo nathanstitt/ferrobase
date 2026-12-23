@@ -80,6 +80,9 @@ pub struct ClientPackage {
     pub required_peers: Vec<String>,
     /// The optional peers, sorted.
     pub optional_peers: Vec<String>,
+    /// The optional peers that are not installed, sorted: the entries to their slots are left out (spec 14.5). An entry
+    /// to any other definer that is not in the set stops the build with `slot_unknown`.
+    pub absent_optional_peers: Vec<String>,
     /// The slots that the package declares (`client.slotTypes`): the type of each, `<path>#<Type>`, by slot name.
     pub slot_types: BTreeMap<String, String>,
     /// The entries that the package gives to slots (`client.slots`), in slot order, then in manifest order.
@@ -486,6 +489,7 @@ mod native_module_tests {
             schema: None,
             required_peers: Vec::new(),
             optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
             slot_types: BTreeMap::new(),
             slots: Vec::new(),
             help_tokens: BTreeMap::new(),
@@ -539,6 +543,7 @@ mod companion_tests {
             schema: None,
             required_peers: Vec::new(),
             optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
             slot_types: BTreeMap::new(),
             slots: Vec::new(),
             help_tokens: BTreeMap::new(),

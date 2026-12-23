@@ -55,6 +55,7 @@ fn bare(name: &str, dir: PathBuf) -> ClientPackage {
         schema: None,
         required_peers: Vec::new(),
         optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
         slot_types: BTreeMap::new(),
         slots: Vec::new(),
         help_tokens: BTreeMap::new(),
@@ -79,6 +80,7 @@ fn slot_set() -> Vec<ClientPackage> {
     };
     let drive = ClientPackage {
         optional_peers: vec!["ghost".into(), "notes".into()],
+        absent_optional_peers: vec!["ghost".into()],
         slots: vec![
             entry("ghost.x", "slots/ghost", 0),
             entry("notes.cards", "slots/a", 0),
@@ -147,6 +149,13 @@ fn the_set_checks_who_may_give_and_what() {
     set[2].slots = vec![entry("mail.cards", "slots/c", 0)];
     let Err(error) = PackagesModules::of(app, &set) else { panic!("the required definer mail is not installed") };
     assert_eq!(error.code(), "slot_unknown");
+
+    // The optional definer dav is installed but has no client part (a Rust package): not absent, so slot_unknown.
+    let mut set = slot_set();
+    set[0].optional_peers = vec!["dav".into(), "ghost".into(), "notes".into()];
+    set[0].slots.push(entry("dav.x", "slots/dav", 0));
+    let Err(error) = PackagesModules::of(app, &set) else { panic!("the installed definer dav declares no slot x") };
+    assert!(matches!(&error, BuildError::SlotUnknown { package, slot } if package == "drive" && slot == "dav.x"));
 
     // Twin: the set as it is passes.
     PackagesModules::of(app, &slot_set()).unwrap();

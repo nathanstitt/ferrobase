@@ -36,6 +36,7 @@ fn package(name: &str, tokens: &[(&str, &str)], bools: &[&str]) -> ClientPackage
         schema: None,
         required_peers: Vec::new(),
         optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
         slot_types: std::collections::BTreeMap::new(),
         slots: Vec::new(),
         help_tokens: tokens.iter().map(|(token, key)| ((*token).to_string(), (*key).to_string())).collect(),

@@ -18,6 +18,7 @@ fn package(name: &str) -> ClientPackage {
         schema: None,
         required_peers: Vec::new(),
         optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
         slot_types: BTreeMap::new(),
         slots: Vec::new(),
         help_tokens: BTreeMap::new(),

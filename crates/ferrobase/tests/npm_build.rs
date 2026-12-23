@@ -404,6 +404,7 @@ fn crm_client(case: &Case) -> ferrobase_build::ClientPackage {
         schema: None,
         required_peers: Vec::new(),
         optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
         slot_types: std::collections::BTreeMap::new(),
         slots: Vec::new(),
         help_tokens: std::collections::BTreeMap::new(),

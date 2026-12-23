@@ -109,7 +109,7 @@ const ONLY_SLOTS: &str = "export default {
     version: '1.0.0',
     description: 'Slot entries',
     peerVersions: { ferrobase: '*', notes: '^1', zeta: '*', alpha: '*' },
-    optionalPeers: ['zeta', 'alpha'],
+    optionalPeers: ['zeta', 'notes', 'alpha'],
     client: {
         slots: {
             'notes.setupSteps': ['setup/b', { module: 'setup/a', order: -5 }],
@@ -148,7 +148,10 @@ async fn the_slots_and_the_optional_peers_of_a_package_are_read() {
         ]
     );
     assert!(extra.slot_types.is_empty());
-    assert_eq!(extra.optional_peers, ["alpha", "zeta"]);
+    assert_eq!(extra.optional_peers, ["alpha", "notes", "zeta"]);
+    // The installed optional peer notes is not absent.
+    assert_eq!(extra.absent_optional_peers, ["alpha", "zeta"]);
+    assert!(notes.absent_optional_peers.is_empty());
     assert!(extra.has_client_parts());
 }
 

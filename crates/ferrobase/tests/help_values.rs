@@ -263,6 +263,7 @@ fn package(name: &str, bools: &[&str], tokens: &[(&str, &str)], app: &Path) -> C
         schema: None,
         required_peers: Vec::new(),
         optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
         slot_types: BTreeMap::new(),
         slots: Vec::new(),
         help_tokens: tokens.iter().map(|(token, key)| ((*token).to_string(), (*key).to_string())).collect(),
