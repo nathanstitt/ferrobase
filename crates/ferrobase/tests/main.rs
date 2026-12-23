@@ -67,6 +67,7 @@ mod dav_props;
 mod dav_signin;
 mod dav_sync_files;
 mod dev_auth;
+mod dev_auth_paths;
 mod dev_backend;
 mod dev_command;
 mod dev_lan;
