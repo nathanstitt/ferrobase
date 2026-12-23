@@ -151,9 +151,36 @@ The parent branch gives all rows of the deleted record, with their values, to ea
 
 ## 8. Cost
 
-Measured on brokkr in Task 10 of the plan: the time of one update of a registered collection with and without the registration. The result is written here.
+Measured on brokkr (2026-12-22) with `cargo run --release -p ferrobase-data --example audit_cost` (`crates/ferrobase-data/examples/audit_cost.rs`).
 
-## 9. Security rules
+The setup:
+
+- A collection of 12 fields with 1000 records.
+- 10 000 updates of one bool field, each one `Database::system_write`, after 2000 warm-up updates.
+- Two modes, each with its own file database in a temp dir (WAL, `synchronous = NORMAL`, as the server): no registration, and a registration of 7 fields that include the bool field. In the second mode, each update captures the old row and inserts one audit row.
+- The trim: one age step of the trim timer (`audit::trim_step`, 1000 deletes, captured) through `system_write`, on the 13 000 audit rows of the second mode.
+
+The results of three runs (the load average of brokkr was 3.1, 3.1 and 4.3 at the start of the runs):
+
+| Run | Mean, no audit | Mean, audit | Mean difference | p99, no audit | p99, audit | p99 difference | Trim step of 1000 rows (mean, max) |
+|---|---|---|---|---|---|---|---|
+| 1 | 304 µs | 508 µs | +205 µs (+67 %) | 350 µs | 755 µs | +406 µs | 17.7 ms, 28.9 ms |
+| 2 | 321 µs | 513 µs | +193 µs (+60 %) | 384 µs | 752 µs | +368 µs | 17.1 ms, 21.9 ms |
+| 3 | 320 µs | 510 µs | +189 µs (+59 %) | 383 µs | 715 µs | +333 µs | 17.4 ms, 22.4 ms |
+
+So:
+
+- A registration adds approximately 0.2 ms to each update of a registered collection: approximately 60 % of the time of a write of one row.
+- The p99 increases by 0.33 to 0.41 ms.
+- One trim step holds the writer for approximately 17 ms (29 ms at most). The trim deletes 1000 rows in each step, so it does not hold the writer for a long time.
+- The example does not measure an update of a collection with no registration in a database where another collection has one.
+
+## 9. Open items
+
+- Mail drafts: the owner ruled (2026-12-22) that drafts are shared, as in TinyCld: each writer of the mailbox reads and edits a draft, and each reader sees it. So the history of a deleted draft, readable through the parent (the mailbox), is not a leak. A separate mail lane changes the draft rules.
+- Mail-6 (IMAP STORE, MOVE, COPY, EXPUNGE): each write that the user of an IMAP connection causes passes that user as the actor (`delete_message` requires one). Before it calls `delete_message`, mail-6 checks the user's right to delete in that mailbox, because `delete_message` writes with system authority.
+
+## 10. Security rules
 
 - No path but the core writes `audit` (4.4).
 - No field with a read rule is ever recorded (3.3).
