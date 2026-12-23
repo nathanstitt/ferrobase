@@ -43,6 +43,8 @@ interface Check {
     diagnostics: Diagnostic[]
     /** The files that tsc read, by base name. */
     files: string[]
+    /** The files that tsc read, by full path. */
+    paths: string[]
     output: string
 }
 
@@ -54,6 +56,7 @@ function check(file: string): Check {
     const output = `${result.stdout}${result.stderr}`
     const diagnostics: Diagnostic[] = []
     const files: string[] = []
+    const paths: string[] = []
     for (const line of output.split('\n')) {
         const match = /^(.+)\((\d+),\d+\): error (TS\d+): (.*)$/.exec(line)
         const last = diagnostics.at(-1)
@@ -61,12 +64,13 @@ function check(file: string): Check {
             diagnostics.push({ file: basename(match[1] ?? ''), line: Number(match[2]), code: match[3] ?? '', message: match[4] ?? '' })
         } else if (line.startsWith('/')) {
             files.push(basename(line.trim()))
+            paths.push(line.trim())
         } else if (line.startsWith(' ') && last !== undefined) {
             // The chain of a diagnostic: the lines under it that say why.
             last.message += `\n${line.trim()}`
         }
     }
-    return { status: result.status, diagnostics, files, output }
+    return { status: result.status, diagnostics, files, paths, output }
 }
 
 /** The line (from 1) of the one mark in a fixture file of `server/`. */
@@ -93,6 +97,10 @@ describe('the declarations of ferrobase:server', () => {
         expect(result.files, result.output).toEqual(expect.arrayContaining(['good.ts', 'server.d.ts', 'filter.ts', ...shared.map((file) => basename(file))]))
         expect(result.diagnostics, result.output).toEqual([])
         expect(result.status, result.output).toBe(0)
+        // The server types take the audit log types from the leaf module `auth/events.ts`: the app's own compiler options
+        // apply to each `.ts` source that tsc reads, so the connection and the auth client must stay out of the program.
+        const client = result.paths.filter((path) => /\/src\/(connection\.ts|auth\/(?!events\.ts$)[^/]+)$/.test(path))
+        expect(client, result.output).toEqual([])
     })
 
     // Each refusal: the file, the code of its one error, and a part of the error's text that gives the reason.

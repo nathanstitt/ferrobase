@@ -15,7 +15,7 @@
 // sandbox. Install only packages that you trust.
 
 declare module 'ferrobase:server' {
-    import type { EventFilter, EventPage } from '@ferrobase/client/auth'
+    import type { EventFilter, EventPage } from '@ferrobase/client/auth/events'
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
     import type { RpcFunction } from '@ferrobase/client/rpc'
     import type { CollectionHandle, ferrobaseSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
@@ -352,7 +352,8 @@ declare module 'ferrobase:server' {
          * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
          * a manager may read). The answer is the JSON of R48.
          *
-         * A filter field of a wrong type throws a `TypeError` (no code). An unknown field or a bad value throws
+         * A filter that is not a plain object (such as a string), or a filter field of a wrong type, throws a `TypeError`
+         * (no code); `undefined` and `null` are no filter. An unknown field or a bad value throws
          * `invalid_request`. Other codes: `forbidden` (no manager or superuser, or an API token caller), `rate_limited`
          * (600 calls in 5 minutes for each user), `session_ended` (the caller's session ended), `server_busy`, and
          * `unavailable_here` (a public route with no caller, or a server with no auth service).

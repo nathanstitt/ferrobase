@@ -381,10 +381,10 @@ async fn a_role_change_row_does_not_mark() {
     assert_eq!(marks(&auth, "user.role_changed", Some(&member.id)), [0]);
 }
 
-/// The quoted names of the union `AuthEventName` of the client (`client/src/auth/http.ts`): the text from
+/// The quoted names of the union `AuthEventName` of the client (`client/src/auth/events.ts`): the text from
 /// `export type AuthEventName =` to the first blank line. Empty when the file has no such union.
 fn client_event_names() -> BTreeSet<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/src/auth/http.ts");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/src/auth/events.ts");
     let source = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let Some((_, after)) = source.split_once("export type AuthEventName =") else { return BTreeSet::new() };
     let union = after.split("\n\n").next().unwrap_or_default();
@@ -396,5 +396,5 @@ fn client_event_names() -> BTreeSet<String> {
 fn the_client_union_of_event_names_equals_events() {
     let events: BTreeSet<String> = EVENTS.iter().map(|name| (*name).to_string()).collect();
     assert_eq!(events.len(), EVENTS.len(), "EVENTS has no name two times");
-    assert_eq!(client_event_names(), events, "AuthEventName of client/src/auth/http.ts and EVENTS");
+    assert_eq!(client_event_names(), events, "AuthEventName of client/src/auth/events.ts and EVENTS");
 }
