@@ -323,6 +323,28 @@ pub fn write_request(url: &str, token: &str, key: Option<&str>, body: &Value) ->
     (status, serde_json::from_str(&text).expect("a JSON body"))
 }
 
+/// The status and the JSON body of `POST records/write` sent as raw HTTP/1.1 bytes, with the bearer `token`, each
+/// header line of `headers` (a name may come two times, which an HTTP client of a test does not send), and the JSON
+/// `body`.
+pub fn raw_write(url: &str, token: &str, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
+    let host = url.strip_prefix("http://").expect("a plain URL of a test server");
+    let mut stream = TcpStream::connect(host).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let body = body.to_string();
+    let extra: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+    let head = format!(
+        "POST /api/ferrobase/v1/records/write HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body.as_bytes())).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let text = String::from_utf8_lossy(&answer);
+    let status = text.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or_else(|| panic!("no status line: {text}"));
+    let json = text.split_once("\r\n\r\n").map_or("", |(_, json)| json);
+    (status, serde_json::from_str(json).unwrap_or_else(|_| panic!("the answer body is not one JSON value: {text}")))
+}
+
 /// A private home where the user `name` is signed in to `app` as the context `main` with `extra` login flags.
 pub fn signed_in_home(app: &RemoteApp, name: &str, extra: &[&str]) -> tempfile::TempDir {
     let home = private_tempdir();

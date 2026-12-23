@@ -80,9 +80,16 @@ async fn the_socket_and_http_give_the_same_result() {
             "bob" => (&mut bob_socket, &bob),
             _ => (&mut reader_socket, &bob_reader),
         };
-        let over_socket = outcome_of_socket(&socket.write(&format!("w{index}"), socket_ops).await);
+        let socket_answer = socket.write(&format!("w{index}"), socket_ops).await;
+        let over_socket = outcome_of_socket(&socket_answer);
         let key = format!("s1-case-key-{index:04}");
-        let over_http = outcome_of_http(write_request(app.url(), token, Some(&key), &json!({"ops": http_ops})));
+        let (status, http_answer) = write_request(app.url(), token, Some(&key), &json!({"ops": http_ops}));
+        // No answer shows the field that no user reads: not the value of the hook, nor a value that a case wrote.
+        for answer in [&socket_answer, &http_answer] {
+            let text = answer.to_string();
+            assert!(!text.contains("\"secret\"") && !text.contains("s1-") && !text.contains("hidden-"), "{case}: {text}");
+        }
+        let over_http = outcome_of_http((status, http_answer));
         assert_eq!(over_socket, over_http, "{case}");
         results.push((case, over_http));
     }

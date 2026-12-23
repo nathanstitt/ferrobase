@@ -6,18 +6,29 @@ use std::collections::BTreeSet;
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
-use crate::remote_support::{RemoteApp, document, guard_lines_until, request, run, signed_in_home, write_request};
+use crate::remote_support::{RemoteApp, document, guard_lines_until, raw_write, request, run, signed_in_home, write_request};
 
 /// The `--data` of an item of ann with `title`.
 fn item(title: &str) -> String {
     json!({"title": title, "owner": RemoteApp::user_id("ann")}).to_string()
 }
 
-/// The rows of `_jobs`, read from the database file in read-only mode while the server runs.
-fn jobs(app: &RemoteApp) -> i64 {
+/// The rows of `_jobs` as (job id, the payload), read from the database file in read-only mode while the server runs.
+fn jobs(app: &RemoteApp) -> BTreeSet<(String, String)> {
     let path = app.data.path().join("db/data.sqlite");
     let connection = ferrobase_data::connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    connection.query_row("SELECT count(*) FROM _jobs", [], |row| row.get(0)).unwrap()
+    let mut statement = connection.prepare("SELECT id, payload FROM _jobs").unwrap();
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// The `item` of the payload of each job of `rows` that `before` does not have.
+fn new_job_items(rows: &BTreeSet<(String, String)>, before: &BTreeSet<(String, String)>) -> BTreeSet<String> {
+    rows.difference(before)
+        .map(|(_, payload)| {
+            let payload: Value = serde_json::from_str(payload).unwrap_or_else(|_| panic!("a job payload is not JSON: {payload}"));
+            payload["item"].as_str().unwrap_or_else(|| panic!("a job payload has no item: {payload}")).to_owned()
+        })
+        .collect()
 }
 
 /// The ids of the items that `token` reads, and the `seq` of the page.
@@ -46,16 +57,17 @@ fn a_dry_run_commits_nothing() {
     assert_eq!((&doc["dryRun"], &doc["record"]["stamp"]), (&json!(true), &json!("before")), "{doc}");
     assert!(doc.get("seq").is_none(), "a dry run has no seq: {doc}");
     assert_eq!(items_and_seq(&app, &reader), (ids.clone(), seq), "no row and no commit");
-    assert_eq!(jobs(&app), jobs_before, "no job");
+    assert_eq!(jobs(&app), jobs_before, "no new job");
 
     let real = run(&mut app.remote(home.path(), &["record", "create", "rmt/items", "--data", &item("with-job"), "--json"]));
     assert_eq!(real.status.code(), Some(0), "the real write: {}", String::from_utf8_lossy(&real.stderr));
     let (after, later) = items_and_seq(&app, &reader);
     assert!(later > seq, "the real write commits");
+    let real_id = document(&real)["id"].as_str().expect("the id").to_owned();
     let mut expected = ids;
-    expected.insert(document(&real)["id"].as_str().expect("the id").to_owned());
+    expected.insert(real_id.clone());
     assert_eq!(after, expected, "the new row");
-    assert!(jobs(&app) > jobs_before, "the real write enqueues the job");
+    assert_eq!(new_job_items(&jobs(&app), &jobs_before), BTreeSet::from([real_id]), "the real write enqueues the job of its row");
 }
 
 /// W7: the titles `guard-no` (the guard) and `commit-no` (the `beforeCommit` hook) give the same code with and without
@@ -123,5 +135,36 @@ fn the_key_rules_of_a_write() {
 
     let (status, answer) = write_request(app.url(), &token, Some("0123456789abcdef"), &json!({"ops": insert}));
     assert_eq!(status, 200, "a key of 16 characters: {answer}");
+    assert_eq!(items_and_seq(&app, &token).0, BTreeSet::from([id]), "the row");
+}
+
+/// W9b (rulings 5 and 6; review of Task 14, I1 and M3): with a valid key, an insert with no `id` is `invalid_request`,
+/// an op whose address does not parse is `unknown_collection` (as on the socket), and two `Idempotency-Key` headers are
+/// `invalid_request`; none writes a row. Twin: the same insert with an `id` and one key commits.
+#[test]
+fn the_form_rules_of_a_write() {
+    let app = RemoteApp::start();
+    let token = app.scoped_token("ann", &["read", "write"]);
+    let owner = RemoteApp::user_id("ann");
+    let code = |answer: &Value| answer["error"]["code"].as_str().map(str::to_owned);
+
+    let no_id = json!({"ops": [{"op": "insert", "collection": "rmt/items", "row": {"title": "w9b", "owner": owner}}]});
+    let (status, answer) = write_request(app.url(), &token, Some("w9b-key-no-id-0001"), &no_id);
+    assert_eq!((status, code(&answer).as_deref()), (400, Some("invalid_request")), "an insert with no id: {answer}");
+
+    let row = json!({"id": test_id("w9bbad"), "title": "w9b", "owner": owner});
+    let bad_address = json!({"ops": [{"op": "insert", "collection": "Bad Name", "row": row}]});
+    let (status, answer) = write_request(app.url(), &token, Some("w9b-key-address-01"), &bad_address);
+    assert_eq!((status, code(&answer).as_deref()), (404, Some("unknown_collection")), "an address that does not parse: {answer}");
+
+    let id = test_id("w9bitem");
+    let insert = json!({"ops": [{"op": "insert", "collection": "rmt/items", "row": {"id": id, "title": "w9b", "owner": owner}}]});
+    let two = [("Idempotency-Key", "w9b-key-first-0001"), ("Idempotency-Key", "w9b-key-second-001")];
+    let (status, answer) = raw_write(app.url(), &token, &two, &insert);
+    assert_eq!((status, code(&answer).as_deref()), (400, Some("invalid_request")), "two keys: {answer}");
+    assert_eq!(items_and_seq(&app, &token).0, BTreeSet::new(), "no row");
+
+    let (status, answer) = raw_write(app.url(), &token, &two[..1], &insert);
+    assert_eq!(status, 200, "one key: {answer}");
     assert_eq!(items_and_seq(&app, &token).0, BTreeSet::from([id]), "the row");
 }

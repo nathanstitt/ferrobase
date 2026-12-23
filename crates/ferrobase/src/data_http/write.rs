@@ -87,6 +87,10 @@ fn op_id(op: &Op) -> Option<String> {
 pub fn prepare(bytes: &Bytes, headers: &HeaderMap) -> Result<Prepared, ApiError> {
     let body: WriteBody =
         serde_json::from_slice(bytes).map_err(|error| ApiError::invalid_request(&format!("the write is not of the form: {error}")))?;
+    // Two keys name no one write: the first one must not win in silence (review of Task 14, M3).
+    if headers.get_all(IDEMPOTENCY_KEY).iter().nth(1).is_some() {
+        return Err(ApiError::invalid_request("a write has one Idempotency-Key header"));
+    }
     let key = match headers.get(IDEMPOTENCY_KEY) {
         Some(value) => Some(value.to_str().map_err(|_| ApiError::invalid_request("the Idempotency-Key header is not text"))?),
         None => None,
@@ -145,7 +149,7 @@ pub fn write(backend: &ApiBackend, (user, mark): (&User, Option<CommitMark>), pr
             Ok(answer)
         }
         Ok(ClientWritten::DryRun(rows)) => {
-            let records: Vec<Value> = rows.iter().map(|row| row_json(row.as_ref())).collect();
+            let records: Vec<Value> = rows.iter().map(|row| row_json(row.as_ref(), &logged_id)).collect();
             Ok(json!({"dryRun": true, "ids": ids, "records": records}))
         }
         Err(error) => Err(of_write(&error, &logged_id)),
@@ -161,7 +165,7 @@ fn read_after(backend: &ApiBackend, user: &User, targets: &[(CollectionName, Row
     targets
         .iter()
         .map(|(collection, id)| match backend.database.get_record(&authority, collection, id) {
-            Ok(row) => row_json(row.as_ref()),
+            Ok(row) => row_json(row.as_ref(), request_id),
             Err(error) => {
                 tracing::error!(target: "ferrobase::data_api", %error, request_id, "the read after a write failed");
                 Value::Null
@@ -170,7 +174,13 @@ fn read_after(backend: &ApiBackend, user: &User, targets: &[(CollectionName, Row
         .collect()
 }
 
-/// The JSON of a record as the user reads it; `null` for a row that the user cannot read.
-fn row_json(row: Option<&Row>) -> Value {
-    row.map_or(Value::Null, |row| serde_json::to_value(row).unwrap_or(Value::Null))
+/// The JSON of a record as the user reads it; `null` for a row that the user cannot read. A row that does not serialize
+/// is `null` too, with an `error` line in the log: a real write is committed then, so its answer must still give its
+/// number, and a dry run keeps the same rule so that both answers have one form.
+fn row_json(row: Option<&Row>, request_id: &str) -> Value {
+    let Some(row) = row else { return Value::Null };
+    serde_json::to_value(row).unwrap_or_else(|error| {
+        tracing::error!(target: "ferrobase::data_api", %error, request_id, "a record of a write answer did not serialize");
+        Value::Null
+    })
 }

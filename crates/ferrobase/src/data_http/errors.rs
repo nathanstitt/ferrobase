@@ -108,8 +108,8 @@ pub fn write_status(code: &str) -> u16 {
 }
 
 /// The answer of a refused or failed write: the body of `write_failure_body` (the socket's body, so a `storage` or
-/// `server_error` failure has a fixed message and its detail goes to the log) with the status of its code. A
-/// `server_busy` answer has `Retry-After: 1`.
+/// `server_error` failure has a fixed message and its detail goes to the log) with the status of its code. Each 503
+/// (`server_busy`, `hook_timeout`, `read_only`) has `Retry-After: 1`, as a 503 of a read has.
 #[must_use]
 pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
     let body = write_failure_body(error, request_id);
@@ -117,7 +117,7 @@ pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
     let mut answer = ApiError::new(status, &body.code, &body.message);
     answer.field = body.field;
     answer.reason = body.reason;
-    if body.code == "server_busy" {
+    if status == 503 {
         answer.retry_after = Some(1);
     }
     answer
@@ -151,6 +151,72 @@ mod tests {
         let storage = of_query(&QueryError::Storage("disk I/O error in /secret/path".into()));
         assert!(!storage.message.contains("secret"), "the message of a fault is fixed");
         assert_eq!(of_query(&QueryError::Stopped).retry_after, Some(1));
+    }
+
+    /// The status, the code and the wait of one `WriteError`: each variant of `database.rs` at this time has a row, so
+    /// the status of each is a decision, not the default 500 (review of Task 14, M6). A new variant needs a row here and
+    /// a value in [`each_write_error_variant_has_its_status`]. Each 503 has `Retry-After: 1`, as a 503 of a read has
+    /// (M1).
+    fn expected(error: &WriteError) -> (u16, &'static str, Option<u64>) {
+        match error {
+            WriteError::UnknownCollection(_) => (404, "unknown_collection", None),
+            WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } | WriteError::Forbidden => (403, "rule_denied", None),
+            WriteError::InvalidRow { .. } => (422, "invalid_row", None),
+            WriteError::Rejected { .. } => (422, "rejected", None),
+            WriteError::ServerError(_) => (500, "server_error", None),
+            WriteError::HookTimeout { .. } => (503, "hook_timeout", Some(1)),
+            WriteError::Busy => (503, "server_busy", Some(1)),
+            WriteError::NotFound { .. } => (404, "not_found", None),
+            WriteError::Referenced { .. } | WriteError::Taken { .. } | WriteError::Conflict { .. } => (409, "conflict", None),
+            WriteError::Stale { .. } => (409, "stale", None),
+            WriteError::NotAPeer(_) => (403, "sql_not_a_peer", None),
+            WriteError::PackageScope(_) => (403, "package_scope", None),
+            // A seed write never comes from a client: its code is unknown to the API, which fails closed.
+            WriteError::SeedPut { code, .. } => (500, code, None),
+            WriteError::Storage(_) => (500, "storage", None),
+            WriteError::KeyReused => (409, "key_reused", None),
+            // A stored refusal has the status of its stored code.
+            WriteError::Stored { code, .. } => (write_status(code), code, (write_status(code) == 503).then_some(1)),
+            WriteError::ReadOnly => (503, "read_only", Some(1)),
+            // `WriteError` is `#[non_exhaustive]`, so this crate needs a wildcard: a value with no row above fails the
+            // test on its status 0.
+            _ => (0, "a variant with no row in this test", None),
+        }
+    }
+
+    /// M6 and M1: one value of each `WriteError` variant gives the status, the code and the wait of [`expected`].
+    #[test]
+    fn each_write_error_variant_has_its_status() {
+        let items = CollectionName::parse("rmt/items").expect("an address");
+        let id = ferrobase_data::RowId::from("r1".to_owned());
+        let every = [
+            WriteError::UnknownCollection(items.clone()),
+            WriteError::RuleDenied { collection: items.clone(), op: "create" },
+            WriteError::FieldDenied { collection: items.clone(), field: "secret".into() },
+            WriteError::InvalidRow { collection: items.clone(), message: "bad".into(), field: None },
+            WriteError::Rejected { reason: "no".into(), message: "no".into(), field: None },
+            WriteError::Forbidden,
+            WriteError::ServerError("x".into()),
+            WriteError::HookTimeout { limit: ferrobase_data::Limit::Guard },
+            WriteError::Busy,
+            WriteError::NotFound { collection: items.clone(), id: id.clone() },
+            WriteError::Referenced { collection: items.clone(), id: id.clone() },
+            WriteError::Stale { collection: items.clone(), id: id.clone() },
+            WriteError::Conflict { collection: items.clone(), id },
+            WriteError::Taken { collection: items, fields: vec!["title".into()] },
+            WriteError::NotAPeer("no".into()),
+            WriteError::PackageScope("no".into()),
+            WriteError::SeedPut { code: "seed_ended", message: "no".into() },
+            WriteError::Storage("x".into()),
+            WriteError::KeyReused,
+            WriteError::Stored { code: "rejected", message: "no".into(), field: None, reason: None },
+            WriteError::Stored { code: "server_busy", message: "no".into(), field: None, reason: None },
+            WriteError::ReadOnly,
+        ];
+        for error in every {
+            let answer = of_write(&error, "api-1");
+            assert_eq!((answer.status, answer.code.as_str(), answer.retry_after), expected(&error), "{error}");
+        }
     }
 
     /// The status of each code of a refused write; a stored refusal has the status of its stored code; a storage fault
