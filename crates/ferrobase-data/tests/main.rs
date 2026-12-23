@@ -34,6 +34,7 @@ mod aggregate_differential;
 mod audit;
 mod audit_drop;
 mod audit_guard;
+mod audit_log;
 mod audit_read;
 mod audit_registration;
 mod audit_uninstall;

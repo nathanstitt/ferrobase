@@ -21,6 +21,7 @@ CREATE INDEX "ix_audit:collection,parent,at" ON "audit" ("collection", "parent",
 CREATE INDEX "ix_audit:at,_seq" ON "audit" ("at", "_seq");
 CREATE INDEX "ix_audit:collection,at,_seq" ON "audit" ("collection", "at", "_seq");
 CREATE INDEX "ix_audit:actor,at,_seq" ON "audit" ("actor", "at", "_seq");
+CREATE INDEX "ix_audit:kind,at,_seq" ON "audit" ("kind", "at", "_seq");
 CREATE INDEX "ix_audit:_seq" ON "audit" ("_seq");
 -- down
 -- This step loses the data of: audit

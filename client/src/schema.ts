@@ -1582,14 +1582,16 @@ export const ferrobaseTables: {
         // server does.
         rules: { read: () => auditTarget() },
         // The history of one record, the history under one parent, the newest rows first (also the trim by age), the
-        // newest rows of one collection, and the newest rows of one actor. The pages read in (`at`, `_seq`, `id`) order:
-        // the ids of one ms have no order, and the rows of one commit share `_seq`.
+        // newest rows of one collection, the newest rows of one actor, and the newest events of one kind (a filter of a
+        // kind that few rows have must not read each row). The pages read in (`at`, `_seq`, `id`) order: the ids of one
+        // ms have no order, and the rows of one commit share `_seq`.
         indexes: [
             { fields: ['collection', 'record', 'at'] },
             { fields: ['collection', 'parent', 'at'] },
             { fields: ['at', '_seq'] },
             { fields: ['collection', 'at', '_seq'] },
             { fields: ['actor', 'at', '_seq'] },
+            { fields: ['kind', 'at', '_seq'] },
         ],
     }),
 })

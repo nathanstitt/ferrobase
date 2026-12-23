@@ -164,6 +164,15 @@ pub const AUDIT_COLLECTION: &str = "audit";
 /// The `op` of an event row of a package (the other ops are those of a record row: `create`, `update`, `delete`).
 pub const AUDIT_EVENT_OP: &str = "event";
 
+/// True when `text` is a kind of an event: `^[a-z][a-z0-9_.-]{0,63}$`.
+#[must_use]
+pub fn is_event_kind(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    matches!(bytes.first(), Some(b'a'..=b'z'))
+        && bytes.len() <= 64
+        && bytes.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
 /// True when `name` is the built-in collection `audit`.
 #[must_use]
 pub fn is_audit(name: &CollectionName) -> bool {

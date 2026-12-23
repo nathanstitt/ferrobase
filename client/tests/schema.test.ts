@@ -122,6 +122,7 @@ const CORE_COMPILED = {
                 { fields: ['at', '_seq'], unique: false },
                 { fields: ['collection', 'at', '_seq'], unique: false },
                 { fields: ['actor', 'at', '_seq'], unique: false },
+                { fields: ['kind', 'at', '_seq'], unique: false },
             ],
             rules: { read: { _auditTarget: {} }, create: null, update: null, delete: null },
         },

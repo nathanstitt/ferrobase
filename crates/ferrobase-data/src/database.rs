@@ -4041,6 +4041,9 @@ pub struct Database {
     read_only: crate::ReadOnly,
     /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
     seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
+    /// The check of the reader of a user of the audit log (`Database::attach_audit_reader`); `None` until the auth service
+    /// attaches one.
+    pub(crate) audit_reader: Mutex<Option<crate::audit_read::AuditReaderCheck>>,
 }
 
 /// See `Database::use_state`.
@@ -6443,6 +6446,7 @@ impl Database {
             owner_role,
             read_only,
             seat_code: Mutex::new(None),
+            audit_reader: Mutex::new(None),
         })
     }
 

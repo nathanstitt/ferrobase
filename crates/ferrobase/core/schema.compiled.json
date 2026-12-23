@@ -443,6 +443,14 @@
             "_seq"
           ],
           "unique": false
+        },
+        {
+          "fields": [
+            "kind",
+            "at",
+            "_seq"
+          ],
+          "unique": false
         }
       ],
       "rules": {
