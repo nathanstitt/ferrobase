@@ -239,6 +239,8 @@ The differences go in the two directions and are in the noise of this load. So a
 - Mail drafts: the owner ruled (2026-12-22) that drafts are shared, as in TinyCld: each writer of the mailbox reads and edits a draft, and each reader sees it. So the history of a deleted draft, readable through the parent (the mailbox), is not a leak. A separate mail lane changes the draft rules.
 - Mail-6 (IMAP STORE, MOVE, COPY, EXPUNGE): each write that the user of an IMAP connection causes passes that user as the actor (`delete_message` requires one). Before it calls `delete_message`, mail-6 checks the user's right to delete in that mailbox, because `delete_message` writes with system authority.
 - Later: keep the audit history across a collection rename. Today a rename deletes the rows of the old name (ruling 16, fail closed). To move the rows to the new name, the migration generator must record the rename in the migration (for example a file step, as for the rename of a `file` field), so that the runner knows the old and the new name. Then the runner can update `collection` in the same transaction.
+- Later: a core migration that changes or rebuilds `audit`. The `read_only_layer` refuses each write of `audit`, also the DDL of a later core migration. Before such a migration can run, core must have an entry point that gives that migration a pass.
+- Later: a table drop in an up Rust `DataStep`. This step runs after the snapshot diff, so a table drop in it does not delete the audit rows of the collection. No production Rust `DataStep` exists today. A JS step cannot run DDL.
 
 ## 10. Security rules
 
