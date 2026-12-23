@@ -940,7 +940,7 @@ impl Plugin for NativePlugin {
         }
         let found = {
             let entry = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner);
-            crate::packages_module::load_module(args.id, &entry.packages_code, &entry.help_modules)
+            crate::packages_module::load_module(args.id, &entry.packages_code, &entry.schemas_code, &entry.help_modules)
         };
         if let Some(code) = found {
             return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));

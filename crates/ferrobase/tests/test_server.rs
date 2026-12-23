@@ -76,6 +76,7 @@ fn harness() -> &'static Harness {
             "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n",
         )
         .unwrap();
+        common::remove_drive_slot_entry(&app);
         let app_arg = app.to_str().unwrap();
         run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
         run_ok(&["types", "--app", app_arg]);

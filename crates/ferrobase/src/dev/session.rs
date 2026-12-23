@@ -1388,7 +1388,12 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
             package: package.name.clone(),
             routes: package.routes.clone(),
             help: package.help.clone(),
-            components: package.settings.iter().map(|screen| screen.component.clone()).collect(),
+            components: package
+                .settings
+                .iter()
+                .map(|screen| screen.component.clone())
+                .chain(package.slots.iter().map(|entry| entry.module.clone()))
+                .collect(),
         })
         .collect()
 }
@@ -3484,5 +3489,69 @@ async fn lazy_chunk(clients: &Clients, lazy: &mpsc::Sender<LazyRequest>, query: 
         Ok(LazyAnswer::Failed) => module(FAILED_ROUTE.to_string()),
         // The loop ended.
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod client_dirs_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use ferrobase_build::{ClientPackage, ClientSettings, ClientSlotEntry};
+
+    use super::*;
+
+    /// The package `shelf` with the settings screen `settings/general` and the slot entries `slots/one` and `slots/two`.
+    fn shelf() -> ClientPackage {
+        let entry = |module: &str| ClientSlotEntry { slot: "shelf.cards".into(), module: module.into(), order: 0 };
+        ClientPackage {
+            name: "shelf".into(),
+            version: "1.0.0".into(),
+            dir: PathBuf::from("/w/app/packages/shelf"),
+            companion: None,
+            companion_missing: None,
+            routes: None,
+            nav: None,
+            settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::from([("cards".to_string(), "slots/types#Card".to_string())]),
+            slots: vec![entry("slots/one"), entry("./slots/two")],
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        }
+    }
+
+    /// G32, spec 14.5: a slot entry file that comes or goes is a Routes change (a full build resolves the lazy import
+    /// again), as a settings screen is; an edit of it is a web change (Fast Refresh).
+    #[test]
+    fn a_slot_entry_that_comes_or_goes_is_a_routes_change() {
+        let layout = Layout {
+            app: PathBuf::from("/w/app"),
+            client: client_dirs_of(&vec![shelf()]),
+            scan_dirs: [PathBuf::from("/w/app/packages")].into(),
+            ..Layout::default()
+        };
+        let rows: &[(&str, ChangeKind, Classes)] = &[
+            ("slots/one.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/two.web.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/one.tsx", ChangeKind::Delete, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/one.tsx", ChangeKind::Update, Classes { web: true, style: true, ..Classes::default() }),
+            ("slots/other.tsx", ChangeKind::Create, Classes { web: true, style: true, ..Classes::default() }),
+            ("settings/general.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter_map(|(file, kind, expected)| {
+                let path = PathBuf::from("/w/app/packages/shelf").join(file);
+                let got = classify(&layout, &FileChange { path, kind: *kind });
+                (got != *expected).then(|| format!("{file} {kind:?}: {got:?}, expected {expected:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

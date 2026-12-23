@@ -534,6 +534,22 @@ The master spec says that after an upgrade the server refuses an old client. Par
 - The plan of an operator operation compares the native modules of the new set with the list of the current release. A new module is refused (`native_modules_changed`) unless the operator gives `--new-store-binary`. Then each phone with the old binary gets "update the app" (426, 5c).
 - An operation changes the bundle id and the update id of each platform. The OTA release of step 7 makes the new bundle the one that the server names.
 
+### 14.5 Client slots (plan 2026-12-22 client-slots, G32)
+
+- **Declare.** `client.slotTypes: { '<name>': '<path>#<Type>' }` declares the slot `<package>.<name>`. `<name>` matches `^[a-z][a-zA-Z0-9]{0,63}$` (the name rule of RPC names and registries). `<path>` is a file of the package (the rule of a settings `component`, no hidden part and no empty part: `a//b` and `a/` are refused). `<Type>` is an exported type of that file, `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`. At most 64 slots. Only packages declare slots: the app has no slot.
+- **Give.** `client.slots: { '<definer>.<name>': <entry> | <entry>[] }`, with `<entry>` = `'<path>'` or `{ module: '<path>', order?: <int> }`. At most 64 keys, and 1 to 16 entries for a key (an empty list is refused). A path given two times in one key is refused. `order` is −1 000 000 to 1 000 000, default 0. A key `app.<name>` is refused. A bad key or value is `manifest_client`. The compiled manifest always writes `slotTypes` and `slots`, each entry as `{ module, order }`.
+- **Who may give.** `<definer>` is the package itself, a required peer or an optional peer. Else `slot_not_a_peer`. An installed definer that does not declare `<name>` is `slot_unknown`, also one with no client part (a Rust package with no companion: `ClientPackage.absent_optional_peers` holds only the optional peers that are not installed); a required definer that is not installed is `slot_unknown` too. An optional definer that is not installed: the entries of that key are left out, and none of their files is in the build. The definer has no allow list: a package is trusted code (owner, S1). Each client build runs these checks over the set, in `PackagesModules::of`, and stops at the first entry in package name order.
+- **Read.** `ferrobase:packages` exports `slots` (one key for each slot of an installed definer, an empty list when no entry) and `slot(name)` (the list, or an empty list for a name that no installed package declares, `__proto__` included). `slots` is a frozen null-prototype object; each list and each entry is frozen too. An entry is `{ slot, package, order, load }`; `load()` gives the module (`{ default }`), as a settings screen does. Order: `order`, then package name, then the place in the manifest. A package with only slot types or slot entries is not in `packages`.
+- **Lazy.** Each entry is a lazy import of `ferrobase:packages/file/<package>/<path>`, with the purpose `Slot`: on web its own chunk, out of the first chunk; native and dev as a settings screen. An entry whose path does not resolve is `slot_entry_missing`, which names the file that declares the entry. A target in another package is `client_cross_package_import`; a target that is no script, outside its package or hidden is `file_refused`, as for a settings screen. A path that is both a settings component and a slot entry of one package gives `settings_component_missing`. In `dev`, a Create or a Delete of an entry file is a full build of the routes; an edit is a Fast Refresh.
+- **Types.** `ferrobase types` writes `ferrobase-slots.ts` at the root of each package that declares a slot or gives an entry to an installed definer, and at the app root when an installed package declares a slot. A package file augments `interface SlotTypes` of `ferrobase:packages` with each slot of the package, of its required peers and of its installed optional peers, and checks each own entry of those slots with `<default export> satisfies <Type>`. The app file augments each slot and checks nothing. A type file resolves as `<path>`, `.ts`, `.tsx`, `.d.ts`, `/index.ts`, `/index.tsx`; the import carries the resolved extension. An entry file resolves as `<path>`, `.ts`, `.tsx`, `.js`, `.jsx`, then `/index` with each of these; with none, the generated file imports and checks the first of `.web.tsx` and `.web.ts` and the first of `.native.tsx` and `.native.ts`, each that exists. A type file that does not exist is `slot_type_missing`, and the command then writes no file. An npm package gets no file. A file that is no longer due and has the generated first line is removed. `slot('x.y')` is typed by `SlotTypes` (`unknown` for a slot that no file declares). The file is a source file: commit it. `serve` without `--prebuilt` writes the files at start and only warns when it cannot. `build` does not check them (no build reads them).
+- **Collections by name.** The virtual module `ferrobase:packages/schemas` exports `schemas` (also the default), a frozen null-prototype object. It holds, by package name, the default export of the `schema` module of each JS package with a schema and a client part. A client part is routes, nav, settings, help, slot types or slots. A server-only package has no `collectionByName` address (owner, S2). A `schema` file that does not resolve is `file_refused`. `createFerrobaseContext(connection, userId, { schemas, builtins })` gives `collectionByName(address)`. The address is `<package>/<collection>`, or `<collection>` for a built-in. `builtins` is a record of handles, default `ferrobaseSchema.collections`. An app with `users.ts` gives `{ ...ferrobaseSchema.collections, users: appUsers.users }`. A collection is read from `schemas[<package>].collections` with `Object.hasOwn`, never from the schema object itself: a `Schema` also has the keys `compiled` and `collections`. The result is the same collection object that `collection({ package, collection: handle })` gives, or `undefined` for an unknown address (also `ferrobase/<x>`, an address with more than one `/`, `__proto__` and `constructor`). `useCollectionByName(address)` is the hook. Access does not change: the rules of the collection decide.
+- **Server.** Slots and `ferrobase:packages/schemas` are client only; server code that imports them fails the server bundle, as for `ferrobase:packages`. The server counterpart is G5 (registries); a slot name and a registry name have the same grammar and separate name spaces.
+
+**Open items.**
+
+- R1. Slots for a Rust package: `ClientDecl` has no slot fields, so the companion of a Rust package can neither declare a slot nor give an entry. A later, separate item.
+- R2. A Rust package has no `collectionByName` address: its `ClientPackage.schema` is `None`, and the `@ferrobase/<name>-schema` npm package of 12.3 does not exist yet. The address comes with that package.
+
 ## 15. Seed data
 
 Changed by plan 4d, see section 26.
@@ -1184,3 +1200,36 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 **The example (spec 19)**
 
 - Ruling 18: `example/packages/notes` has routes, a settings screen and help topics, and the shell has the navigation, the settings pages and the help hub, and mounts `FerrobaseProvider`. No shell file names a package.
+
+The plan of client slots (G32) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-22-client-slots.md`; "ruling n" is a ruling of that plan or of its ledger. Section 14.5 has the rules; the README sections "Client slots" and "Collections by name" have the guide.
+
+**Client slots (14.5)**
+
+- Ruling 1: the definer declares each slot in `client.slotTypes`; the slot name is `<definer>.<name>`, so a typo fails the build.
+- Ruling 2: only the package itself or a peer (required or optional) gives an entry, as for imports (14.4.3, from the plan of package imports).
+- Ruling 3: a value is one path, an object with `order`, or a list of at most 16.
+- Ruling 4: the order is `order` (default 0), then package name, then the place in the manifest.
+- Ruling 5: each entry is lazy; there is no eager entry.
+- Ruling 6: an entry uses `ferrobase:packages/file/<p>/<path>` and `PackageIds::check`, with the `FileRequest` purpose `Slot`.
+- Ruling 7: `tsc` checks the type of an entry through the generated `ferrobase-slots.ts` (a `.ts`, because `skipLibCheck` skips `.d.ts` errors).
+- Ruling 8: `ferrobase:packages/schemas` is a separate eager module, and `collectionByName` is sync.
+- Ruling 9 (owner, S2): `schemas` holds only the packages with a client part and a `schema`; a Rust package is not in it (open item R2).
+- Ruling 10: the checks `slot_not_a_peer` and `slot_unknown` run over the set in `PackagesModules::of`.
+- Ruling 11: `ClientPackage` gets `optional_peers`, `slot_types` and `slots`; `PackageImports` does not change.
+- Ruling 12: `slots` is a null-prototype object read with `Object.hasOwn`, so `slot('__proto__')` gives `[]`.
+- Ruling 13: the compiled manifest always writes the keys `slotTypes` and `slots`. At the first start after the upgrade, `record_base_set` writes each app row of `_packages` again one time. This is accepted: there is no live install to keep.
+- Ruling 14: `builtins` is a record of handles, default `ferrobaseSchema.collections`. The shell gives its `users.ts` handle, because the client caches a collection by its handle.
+- Owner, S1: a definer has no allow list; any package that names it as a peer can give an entry, and the entry runs in the screens of the definer.
+- Ruling 15: an empty entry list (`'core.x': []`) is `manifest_client`.
+- Ruling 16: a key `app.<name>` is refused; only packages define slots.
+- Ruling 17: a package with only slot types or slot entries is not in `packages`; code reads its slots through `slots` and `slot()`.
+- Ruling 18: a required definer that is not installed is `slot_unknown` (the set solver usually refuses the missing peer first).
+- Ruling 19: a path that is both a settings component and a slot entry gives `settings_component_missing` when it is missing.
+- Ruling 20: `slots`, each list and each entry are frozen, so one reader cannot change the list of another.
+- Ruling 21: a `schema` file that does not resolve for `ferrobase:packages/schemas` is `file_refused` (the manifest load already checks that it exists).
+- Ruling 23: the imports of `ferrobase-slots.ts` carry the resolved extension, as in `ferrobase-rpc.ts`.
+- Ruling 24: the slot files take no part in the stale warnings of `build`; `serve` writes them at start and only warns when it cannot.
+- Dev (Task 6): a Create or a Delete of an entry file is a full build of the routes; an edit is a Fast Refresh.
+- Ruling 25: the unit test of `client_dirs_of` (session.rs) guards the dev rule above; the dev test of a Create checks the result that the user sees.
+- The example (Task 7): the slot `notes.cards` with an entry of `drive`, so `drive` requires `notes`.
+- Ruling 26: a test runs the generated `ferrobase:packages` module in QuickJS to check `slot()`, because a built chunk cannot run alone. One e2e test in `e2e/packages.spec.ts` opens the cards page.

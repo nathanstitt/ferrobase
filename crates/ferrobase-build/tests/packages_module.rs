@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
 use ferrobase_build::{
-    BuildOptions, Bytecode, Cancel, ClientNav, ClientPackage, ClientSettings, CompileWatch, DevNative, Diagnostic, HelpTopic,
-    NativeOptions, NativeOutput, Platform, build_native, build_web, help_module_for_tests, packages_module_for_tests, read_help_topics,
+    BuildOptions, Bytecode, Cancel, ClientNav, ClientPackage, ClientSettings, ClientSlotEntry, CompileWatch, DevNative, Diagnostic,
+    HelpTopic, NativeOptions, NativeOutput, Platform, build_native, build_web, help_module_for_tests, packages_module_for_tests,
+    read_help_topics,
 };
 use native_app::{App, options};
 
@@ -75,6 +76,10 @@ fn notes(dir: &Path) -> ClientPackage {
         native_modules: Vec::new(),
         schema: None,
         required_peers: Vec::new(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: BTreeMap::new(),
         config_bools: Vec::new(),
     }
@@ -236,6 +241,11 @@ export const packages = [
     ],
   },
 ]
+export const slots = Object.freeze(Object.assign(Object.create(null), {
+}))
+export function slot(name) {
+  return Object.hasOwn(slots, name) ? slots[name] : []
+}
 export default packages
 "#;
     assert_eq!(packages_module_for_tests(&packages, &topics), expected);
@@ -835,4 +845,185 @@ async fn tokens_and_conditions_stop_the_build() {
     let (_out, _, code) =
         native(&native_fixture.root, Platform::Ios, vec![declared(&native_fixture.root.join("packages/notes"))]).await.unwrap();
     assert!(code.contains("hiddenWhen: \"pkg.notes.hideTips\""));
+}
+
+/// A route that loads each entry of the slot `notes.cards`.
+const SLOT_PROBE: &str = "import { slot } from 'ferrobase:packages'\nexport default function Cards() {\n  return slot('notes.cards').map((entry) => entry.load())\n}\n";
+
+/// `notes` with the slot `cards`; `drive` (optional peer `notes`, no other part) gives it the entry `module`; `extra`.
+fn slot_packages(root: &Path, module: &str) -> Vec<ClientPackage> {
+    let notes = ClientPackage {
+        slot_types: [("cards".to_string(), "lib/slots#Card".to_string())].into_iter().collect(),
+        ..notes(&root.join("packages/notes"))
+    };
+    let drive = ClientPackage {
+        name: "drive".into(),
+        optional_peers: vec!["notes".into()],
+        slots: vec![ClientSlotEntry { slot: "notes.cards".into(), module: module.into(), order: 0 }],
+        ..extra(&root.join("packages/drive"))
+    };
+    vec![notes, drive, extra(&root.join("packages/extra"))]
+}
+
+/// The files of the slot fixture: `notes`, the entry `slots/card` of `drive` and the probe route.
+fn write_slots(root: &Path) {
+    write_notes(&root.join("packages/notes"));
+    write(root, "packages/drive/slots/card.tsx", "export default function Card() { return 'MARKER_SLOT_CARD' }\n");
+    write(root, "app/cards.tsx", SLOT_PROBE);
+}
+
+/// Spec 14.5, lazy: on the web a slot entry is in a chunk of its own, neither the entry chunk nor the chunk of the
+/// list; a native build has it in its bundle.
+#[tokio::test]
+async fn a_slot_entry_is_a_lazy_chunk() {
+    let fixture = web_app();
+    write_slots(&fixture.root);
+    let (out, manifest) = web(&fixture.root, slot_packages(&fixture.root, "slots/card")).await.unwrap();
+    let entry = manifest["entry"].as_str().unwrap().to_string();
+    let files = texts(out.path());
+    let holding = |marker: &str| -> Vec<&String> {
+        files.iter().filter(|(name, text)| name.ends_with(".js") && text.contains(marker)).map(|(name, _)| name).collect()
+    };
+    let card = holding("MARKER_SLOT_CARD");
+    let list = holding("Object.hasOwn(slots, name)");
+    assert_eq!(card.len(), 1, "{card:?}");
+    assert!(!list.is_empty() && *card[0] != entry && !list.contains(&card[0]), "card {card:?}, list {list:?}, entry {entry}");
+
+    let fixture = native_app();
+    write_slots(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, slot_packages(&fixture.root, "slots/card")).await.unwrap();
+    assert!(code.contains("MARKER_SLOT_CARD") && code.contains("\"notes.cards\""));
+}
+
+/// An entry whose module resolves to no file stops the web and the native build with `slot_entry_missing`, which names
+/// the slot, the module and the manifest that gives it. Twin: the file of the entry builds.
+#[tokio::test]
+async fn a_missing_slot_entry_is_an_error() {
+    let fixtures = [web_app(), native_app()];
+    for (index, fixture) in fixtures.iter().enumerate() {
+        write_slots(&fixture.root);
+        let build = async |module: &str| match index {
+            0 => web(&fixture.root, slot_packages(&fixture.root, module)).await.map(|_| ()),
+            _ => native(&fixture.root, Platform::Ios, slot_packages(&fixture.root, module)).await.map(|_| ()),
+        };
+        let errors = build("slots/none").await.unwrap_err();
+        assert_first(&errors, "slot_entry_missing", &["notes.cards", "slots/none", "packages/drive/manifest.ts"]);
+        assert_eq!(errors[0].file.as_deref(), Some("packages/drive/manifest.ts"), "{errors:#?}");
+        build("slots/card").await.unwrap_or_else(|errors| panic!("{index}: {errors:#?}"));
+    }
+}
+
+/// A slot entry is judged as a file of its package, as a settings component is: a link to a file of another package is
+/// `client_cross_package_import`, a hidden file `file_refused`, and the target text is in no error. Twin: the own file
+/// builds.
+#[tokio::test]
+async fn a_slot_entry_link_out_of_its_package_is_refused() {
+    let fixtures = [web_app(), native_app()];
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let root = &fixture.root;
+        write_slots(root);
+        let dir = root.join("packages/drive");
+        write(root, "packages/extra/x.tsx", "export default function X() { return 'MARKER_EXTRA' }\n");
+        write(&dir, "slots/.hidden.tsx", "export default function H() { return 'MARKER_HIDDEN' }\n");
+        let link = dir.join("slots/link.tsx");
+        let build = async || match index {
+            0 => web(root, slot_packages(root, "slots/link")).await.map(|_| ()),
+            _ => native(root, Platform::Ios, slot_packages(root, "slots/link")).await.map(|_| ()),
+        };
+        for (target, code, marker) in [
+            (root.join("packages/extra/x.tsx"), "client_cross_package_import", "MARKER_EXTRA"),
+            (dir.join("slots/.hidden.tsx"), "file_refused", "MARKER_HIDDEN"),
+        ] {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let errors = build().await.unwrap_err();
+            assert_first(&errors, code, &["ferrobase:packages"]);
+            assert!(!format!("{errors:?}").contains(marker), "{errors:#?}");
+            assert!(!format!("{errors:?}").contains(root.to_str().unwrap()), "{errors:#?}");
+        }
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("slots/card.tsx"), &link).unwrap();
+        build().await.unwrap_or_else(|errors| panic!("{index}: {errors:#?}"));
+    }
+}
+
+/// A route that reads a collection of `ferrobase:packages/schemas`.
+const SCHEMAS_PROBE: &str =
+    "import { schemas } from 'ferrobase:packages/schemas'\nexport default function Names() {\n  return schemas.notes.notes.name\n}\n";
+
+/// `notes` with the schema `schema.ts`, and `secret`: a schema and no client part (owner rule S2).
+fn schema_packages(root: &Path) -> Vec<ClientPackage> {
+    let notes = ClientPackage { schema: Some("schema.ts".into()), ..notes(&root.join("packages/notes")) };
+    let secret = ClientPackage { name: "secret".into(), schema: Some("schema.ts".into()), ..extra(&root.join("packages/secret")) };
+    vec![notes, secret]
+}
+
+/// The files of the schemas fixture: `notes`, the two schemas (plain objects of the shape of a `Schema`) and the probe.
+fn write_schemas(root: &Path) {
+    write_notes(&root.join("packages/notes"));
+    let handle = "{ name: 'MARKER_NOTES_COLLECTION' }";
+    write(
+        root,
+        "packages/notes/schema.ts",
+        &format!("const notes = {handle}\nexport default {{ compiled: {{}}, collections: {{ notes }}, notes }}\n"),
+    );
+    write(root, "packages/secret/schema.ts", "export default { compiled: { rule: 'MARKER_SECRET_SCHEMA' }, collections: {} }\n");
+    write(root, "app/schemas.tsx", SCHEMAS_PROBE);
+}
+
+/// Spec 14.5 and owner rule S2: a web build of a route that imports `ferrobase:packages/schemas` has the schema of
+/// `notes`; the schema of `secret`, a package with no client part, is in no file of the output. The native bundle the
+/// same.
+#[tokio::test]
+async fn the_schemas_module_holds_only_the_client_packages() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    let (out, _) = web(&fixture.root, schema_packages(&fixture.root)).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let files = texts(out.path());
+    assert!(files.values().any(|text| text.contains("MARKER_NOTES_COLLECTION")), "no file has the schema of notes");
+    let leaked: Vec<&String> = files.iter().filter(|(_, text)| text.contains("MARKER_SECRET_SCHEMA")).map(|(name, _)| name).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+
+    let fixture = native_app();
+    write_schemas(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, schema_packages(&fixture.root)).await.unwrap();
+    assert!(code.contains("MARKER_NOTES_COLLECTION") && !code.contains("MARKER_SECRET_SCHEMA"));
+}
+
+/// A schema must be a script: a manifest `schema` that names another file is `file_refused`. Twin: `schema.ts` builds.
+#[tokio::test]
+async fn a_schema_that_is_no_script_is_refused() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    write(&fixture.root, "packages/notes/schema.css", ".a { color: red }\n");
+    let mut packages = schema_packages(&fixture.root);
+    packages[0].schema = Some("schema.css".into());
+    let errors = web(&fixture.root, packages).await.map(|_| ()).unwrap_err();
+    assert_first(&errors, "file_refused", &["ferrobase:packages/schemas", "is no script"]);
+    web(&fixture.root, schema_packages(&fixture.root)).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+}
+
+/// A dev page can import `ferrobase:packages/schemas` lazily: its proxy has a virtual id, which the page gets as a token.
+#[tokio::test]
+async fn a_dev_page_imports_the_schemas_lazily() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    write(&fixture.root, "app/index.tsx", "export default function Home() { return import('ferrobase:packages/schemas') }\n");
+    let watch = CompileWatch::default().with_client_packages(schema_packages(&fixture.root));
+    let (dev, first) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    first.build.unwrap();
+    dev.register_client("c1").await;
+    let Ok(home) = dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await else { panic!("the home route does not compile") };
+    let ids = lazy_ids_of(&home.code);
+    assert!(ids.iter().all(|id| !id.contains("ferrobase:packages")), "{ids:?}");
+    let mut text = String::new();
+    for id in ids {
+        match dev.lazy(&id, "c1").await {
+            Ok(chunk) => text.push_str(&chunk.code),
+            Err(LazyError::Failed(errors)) => panic!("{id}: {errors:#?}"),
+            Err(LazyError::Unknown) => panic!("{id} is unknown"),
+        }
+    }
+    assert!(text.contains("MARKER_NOTES_COLLECTION") && !text.contains("MARKER_SECRET_SCHEMA"), "{text}");
+    dev.close().await.unwrap();
 }

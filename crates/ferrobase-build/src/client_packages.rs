@@ -36,6 +36,17 @@ pub struct ClientSettings {
     pub component: String,
 }
 
+/// One entry that a package gives to a slot (spec 14.5 `client.slots`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSlotEntry {
+    /// The slot, `<definer>.<name>`.
+    pub slot: String,
+    /// The module path, relative to the package directory.
+    pub module: String,
+    /// The place in the slot.
+    pub order: i64,
+}
+
 /// The client parts of one package of the set, as the caller read them (ruling 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientPackage {
@@ -67,6 +78,15 @@ pub struct ClientPackage {
     pub schema: Option<String>,
     /// The required peers, sorted.
     pub required_peers: Vec<String>,
+    /// The optional peers, sorted.
+    pub optional_peers: Vec<String>,
+    /// The optional peers that are not installed, sorted: the entries to their slots are left out (spec 14.5). An entry
+    /// to any other definer that is not in the set stops the build with `slot_unknown`.
+    pub absent_optional_peers: Vec<String>,
+    /// The slots that the package declares (`client.slotTypes`): the type of each, `<path>#<Type>`, by slot name.
+    pub slot_types: BTreeMap<String, String>,
+    /// The entries that the package gives to slots (`client.slots`), in slot order, then in manifest order.
+    pub slots: Vec<ClientSlotEntry>,
     /// The help tokens of the package: token name to the full setting key `pkg.<name>.<key>` (ruling 23).
     pub help_tokens: BTreeMap<String, String>,
     /// The full keys `pkg.<name>.<key>` of the `bool` settings of the package: the names that a `hiddenWhen` may use
@@ -75,10 +95,16 @@ pub struct ClientPackage {
 }
 
 impl ClientPackage {
-    /// Whether the package has a part that `ferrobase:packages` lists (routes, nav, a settings screen or help).
+    /// Whether the package has a part that `ferrobase:packages` lists (routes, nav, a settings screen, help, a slot or a
+    /// slot entry).
     #[must_use]
     pub fn has_client_parts(&self) -> bool {
-        self.routes.is_some() || self.nav.is_some() || !self.settings.is_empty() || self.help.is_some()
+        self.routes.is_some()
+            || self.nav.is_some()
+            || !self.settings.is_empty()
+            || self.help.is_some()
+            || !self.slot_types.is_empty()
+            || !self.slots.is_empty()
     }
 }
 
@@ -485,6 +511,10 @@ mod native_module_tests {
             native_modules: vec![module.into()],
             schema: None,
             required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::new(),
+            slots: Vec::new(),
             help_tokens: BTreeMap::new(),
             config_bools: Vec::new(),
         }]
@@ -535,6 +565,10 @@ mod companion_tests {
             native_modules: Vec::new(),
             schema: None,
             required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::new(),
+            slots: Vec::new(),
             help_tokens: BTreeMap::new(),
             config_bools: Vec::new(),
         }
