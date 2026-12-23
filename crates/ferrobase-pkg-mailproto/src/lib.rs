@@ -20,6 +20,7 @@ pub mod route;
 mod rows;
 pub mod seed;
 pub mod settings;
+pub mod smtp;
 pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_support;

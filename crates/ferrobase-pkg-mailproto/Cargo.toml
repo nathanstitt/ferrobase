@@ -21,6 +21,11 @@ test-support = [
     "dep:tempfile",
     "dep:ferrobase-testlog",
     "dep:zeroize",
+    # The TLS of `SmtpClient::starttls`.
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:rustls-pki-types",
+    "dep:ferrobase-tls",
 ]
 
 # Cargo warns about an unused dependency, and CI denies warnings. Each task adds the dependency that it first uses.
@@ -65,6 +70,14 @@ hickory-resolver.workspace = true
 mail-parser.workspace = true
 # The auth checks of an inbound message (spec 12.4, mail-3 ruling 2).
 mail-auth.workspace = true
+# The commands of an SMTP session and its replies (mail-3 ruling 4).
+smtp-proto.workspace = true
+# The client end of the STARTTLS handshake of `SmtpClient` (feature `test-support`), with the `ring` provider.
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+# The `ring` provider of the workspace for that handshake (`ferrobase_tls::provider`).
+ferrobase-tls = { path = "../ferrobase-tls", optional = true }
 # The sanitizer of the HTML body (spec 10.5, ruling 18) and the text of an HTML body (ruling 20).
 ammonia.workspace = true
 # The answer body of a part, of a raw blob and of the HTML cache: the decoded chunks, one frame at a time, with the blob

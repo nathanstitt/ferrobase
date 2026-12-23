@@ -92,6 +92,9 @@ mail-parser = { version = "=1.0.6", features = ["full_encoding"] }
 # name server and fills the caches of the crate from `Dns` (mail-3 Task 1, B1). `arc` turns on the ARC check. Apache-2.0
 # OR MIT.
 mail-auth = { version = "=0.17.3", default-features = false, features = ["rust-crypto", "dns-hickory", "arc"] }
+# The SMTP command parser and the reply writer of the mailproto session (mail-3 ruling 4). No default features: no `serde`
+# and no `rkyv`. Its one dependency is `memchr`. Apache-2.0 OR MIT.
+smtp-proto = { version = "=0.2.5", default-features = false }
 # The HTML sanitizer of the mailproto package (spec 10.5, ruling 18). It brings `cssparser` (MPL-2.0, owner-approved
 # 2026-12-21, used unchanged from crates.io).
 ammonia = "=4.2.6"

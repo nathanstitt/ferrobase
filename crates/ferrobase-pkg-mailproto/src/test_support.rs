@@ -497,3 +497,142 @@ pub fn test_convert() -> PackageConvert {
     let command = WorkerCommand { program: std::path::PathBuf::from("/nonexistent/ferrobase-convert-worker"), args: Vec::new() };
     PackageConvert::new(Arc::new(Convert::new(ConvertSettings::default(), command)), BackgroundGate::new())
 }
+
+/// The limit of one read of [`SmtpClient`]: it fires only when the server does not answer (a failure of the test).
+const CLIENT_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The stream of an [`SmtpClient`].
+enum ClientStream {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+/// An SMTP client of the tests (mail-3 Task 2): it sends bytes as they are and reads one reply at a time.
+pub struct SmtpClient {
+    stream: ClientStream,
+    /// The bytes that the server sent and the client did not read yet.
+    buffer: Vec<u8>,
+}
+
+impl std::fmt::Debug for SmtpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpClient").field("buffered", &self.buffer.len()).finish_non_exhaustive()
+    }
+}
+
+impl SmtpClient {
+    /// A plain connection to `addr`. It reads nothing: the greeting is the first [`SmtpClient::reply`].
+    ///
+    /// # Panics
+    /// When the connection fails: this is a test helper.
+    pub async fn connect(addr: std::net::SocketAddr) -> SmtpClient {
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("the client connects");
+        SmtpClient { stream: ClientStream::Plain(stream), buffer: Vec::new() }
+    }
+
+    /// Sends `bytes` in one write and flushes them.
+    ///
+    /// # Panics
+    /// When the write fails: this is a test helper.
+    pub async fn send(&mut self, bytes: &[u8]) {
+        use tokio::io::AsyncWriteExt as _;
+        let written = match &mut self.stream {
+            ClientStream::Plain(stream) => {
+                async {
+                    stream.write_all(bytes).await?;
+                    stream.flush().await
+                }
+                .await
+            }
+            ClientStream::Tls(stream) => {
+                async {
+                    stream.write_all(bytes).await?;
+                    stream.flush().await
+                }
+                .await
+            }
+        };
+        written.expect("the client writes");
+    }
+
+    /// Reads more bytes into the buffer; 0 at the end of the stream. A reset of the connection is an end too: the server
+    /// closed with bytes of the client that it did not read.
+    async fn fill(&mut self) -> usize {
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = [0_u8; 4096];
+        let read = async {
+            match &mut self.stream {
+                ClientStream::Plain(stream) => stream.read(&mut chunk).await,
+                ClientStream::Tls(stream) => stream.read(&mut chunk).await,
+            }
+        };
+        let count = match tokio::time::timeout(CLIENT_HANG_GUARD, read).await.expect("the server answers in the hang guard") {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => 0,
+            Err(error) => panic!("the client read failed: {error}"),
+        };
+        self.buffer.extend_from_slice(&chunk[..count]);
+        count
+    }
+
+    /// The next reply: its code, and the text of each of its lines (after the code and the separator) with a `\n`
+    /// between.
+    ///
+    /// # Panics
+    /// When the stream ends before a full reply, or a line is not a reply line: this is a test helper.
+    pub async fn reply(&mut self) -> (u16, String) {
+        let mut texts = Vec::new();
+        loop {
+            let line = loop {
+                if let Some(end) = self.buffer.windows(2).position(|pair| pair == b"\r\n") {
+                    let line: Vec<u8> = self.buffer.drain(..end + 2).collect();
+                    break String::from_utf8(line[..end].to_vec()).expect("a reply line is UTF-8");
+                }
+                assert!(
+                    self.fill().await > 0,
+                    "the stream ended before a full reply; it holds {:?}",
+                    String::from_utf8_lossy(&self.buffer)
+                );
+            };
+            let code: u16 = line.get(..3).and_then(|code| code.parse().ok()).unwrap_or_else(|| panic!("not a reply line: {line:?}"));
+            let separator = line.as_bytes().get(3).copied();
+            texts.push(line.get(4..).unwrap_or_default().to_string());
+            match separator {
+                Some(b'-') => {}
+                None | Some(b' ') => return (code, texts.join("\n")),
+                Some(_) => panic!("not a reply line: {line:?}"),
+            }
+        }
+    }
+
+    /// The bytes that the server sends up to the end of the stream (empty when it closed with nothing more).
+    pub async fn rest(&mut self) -> Vec<u8> {
+        while self.fill().await > 0 {}
+        std::mem::take(&mut self.buffer)
+    }
+
+    /// Sends `STARTTLS`, reads the `220` reply, and runs the handshake for `name`, with the root `ca` (a DER
+    /// certificate).
+    ///
+    /// # Panics
+    /// When the reply is not `220`, the server sent more than its reply, or the handshake fails: this is a test helper.
+    pub async fn starttls(mut self, ca: &[u8], name: &str) -> SmtpClient {
+        self.send(b"STARTTLS\r\n").await;
+        let (code, text) = self.reply().await;
+        assert_eq!(code, 220, "the STARTTLS reply: {text}");
+        assert!(self.buffer.is_empty(), "the server sent bytes after the STARTTLS reply");
+        let ClientStream::Plain(tcp) = self.stream else { panic!("the client is TLS already") };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(ca.to_vec())).expect("the root certificate");
+        let config = rustls::ClientConfig::builder_with_provider(ferrobase_tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("the protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = rustls_pki_types::ServerName::try_from(name.to_string()).expect("a server name");
+        let connect = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp);
+        let tls =
+            tokio::time::timeout(CLIENT_HANG_GUARD, connect).await.expect("the handshake ends in the hang guard").expect("the handshake");
+        SmtpClient { stream: ClientStream::Tls(Box::new(tls)), buffer: Vec::new() }
+    }
+}
