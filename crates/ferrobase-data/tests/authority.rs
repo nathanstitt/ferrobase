@@ -644,6 +644,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "deletes the core rows of one package (not a row of a collection) in the migration transaction of an uninstall, in the system scope; its downs drop the tables",
         ),
     ),
+    (
+        "uninstall::delete_audit_rows_on",
+        Bound::Unruled(
+            "deletes the audit rows of one collection whose table a package migration dropped or renamed (ruling 15), in the migration transaction, in the system scope: a fixed delete of `audit` rows, no row of another collection",
+        ),
+    ),
     ("uninstall::count_rows_on", Bound::Unruled("counts the cells of a table that the package owns by `dbstat`: it returns no row")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     (
