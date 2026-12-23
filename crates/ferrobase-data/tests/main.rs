@@ -83,6 +83,7 @@ mod packages_table;
 mod projection;
 mod raw_sql;
 mod read_only;
+mod read_scan;
 mod route_codes;
 mod scalar_json;
 mod schema;

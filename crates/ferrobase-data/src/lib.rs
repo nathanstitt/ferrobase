@@ -29,6 +29,7 @@ pub mod package_scope;
 pub mod packages;
 mod raw_sql;
 pub mod read_only;
+pub mod read_scan;
 pub mod restore_marker;
 mod route_codes;
 pub mod rule;
