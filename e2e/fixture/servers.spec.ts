@@ -1,6 +1,6 @@
 import { testId } from '../test-id'
 import { ann } from './example'
-import { expect, test, useServerClock } from './fixture'
+import { expect, test } from './fixture'
 
 // `servers.start(options)`: one more server in a test, from the same build, with its own port and data; the fixture
 // stops it at the end of the test. Here it has another seed environment (`dev`: thirteen notes), and a page signs in
@@ -16,7 +16,6 @@ test('a second server in one test has its own data and its own seed environment'
     expect(await server.records.get('notes/notes', testId('other-note'))).toBeNull()
 
     await signInPage(page, ann, { server: other })
-    await useServerClock(page, other)
     await page.goto(other.url)
     await expect(page.getByTestId('notes-count')).toHaveText('14')
 })
@@ -34,4 +33,16 @@ test('the settings of servers.start add to the settings of the worker option', a
     // The invite template of the worker option is still set on this server.
     const [mail] = await other.mail({ to: email, kind: 'invite' })
     expect((mail?.link ?? '').startsWith(`${other.url}/invite#token=fb_invite_`)).toBe(true)
+
+    // The added setting applies: the reset mail of a seeded user has the link of `auth.urls.reset` on this server.
+    const requested = await fetch(`${other.url}/api/auth/password/reset/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: ann }),
+    })
+    expect(requested.status).toBe(202)
+    await requested.body?.cancel()
+    const resets = (await other.mail({ to: ann })).filter((sent) => sent.link?.includes('fb_reset_'))
+    expect(resets).toHaveLength(1)
+    expect((resets[0]?.link ?? '').startsWith(`${other.url}/reset#token=fb_reset_`)).toBe(true)
 })

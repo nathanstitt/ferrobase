@@ -1,14 +1,12 @@
 import { ann, bob } from './example'
-import { addNote, expect, noteRow, test, useServerClock } from './fixture'
+import { addNote, expect, noteRow, test } from './fixture'
 
 // `newContext()`: a new browser context on the server of the worker (its `baseURL`), closed at the end of the test.
-test('two contexts: a note that B adds shows in A', async ({ newContext, server, signInPage }) => {
+test('two contexts: a note that B adds shows in A', async ({ newContext, signInPage }) => {
     const a = await (await newContext()).newPage()
     const b = await (await newContext()).newPage()
     await signInPage(a, ann)
     await signInPage(b, bob)
-    await useServerClock(a, server)
-    await useServerClock(b, server)
     await a.goto('/')
     await b.goto('/')
     await expect(a.getByTestId('notes-count')).toHaveText('3')
@@ -24,9 +22,14 @@ test('browserLog has the console messages and page errors of the pages of the te
     const other = await (await newContext()).newPage()
     await other.goto('/')
     await other.evaluate(() => console.warn('probe of a new context'))
-    await other.evaluate(() => setTimeout(() => {
-        throw new Error('page error probe')
-    }))
+    // An uncaught error of an event listener, not of a timer: the clock of a `newContext` context is at the server time
+    // (`browserClock: 'server'`), and Playwright's fake clock reports an error of a timer as a console error instead.
+    await other.evaluate(() => {
+        window.addEventListener('probe', () => {
+            throw new Error('page error probe')
+        })
+        window.dispatchEvent(new Event('probe'))
+    })
     const texts = () => browserLog.entries.map((entry) => `${entry.type}: ${entry.text}`)
     await expect.poll(texts).toContain('error: probe of the default page')
     await expect.poll(texts).toContain('warning: probe of a new context')

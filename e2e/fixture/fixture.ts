@@ -1,18 +1,9 @@
-import { type TestServer, withFerrobase } from '@ferrobase/playwright'
+import { withFerrobase } from '@ferrobase/playwright'
 import { test as base, expect, type Page } from '@playwright/test'
 
 // The one line of a consumer: the fixtures of `@ferrobase/playwright` on the `test` of its own Playwright.
 export const test = withFerrobase(base)
 export { expect }
-
-/**
- * Sets the browser clock of the context of `page` to the time of `server`, before the page opens the app. The server
- * starts at the seed clock (2026-01-01 for the example) and ends its access tokens on it; the web client compares them
- * with the browser clock, which the harness does not move, and would take each token for ended.
- */
-export async function useServerClock(page: Page, server: TestServer): Promise<void> {
-    await page.clock.setSystemTime(await server.clock.now())
-}
 
 /** Adds a public note with the form of the notes page. */
 export async function addNote(page: Page, title: string): Promise<void> {

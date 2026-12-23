@@ -38,10 +38,8 @@ The package builds on `@ferrobase/client/testing` (see the "Tests" section of `c
 ```ts
 import { expect, test } from './fixture'
 
-test('Ann sees her notes', async ({ page, server, signInPage }) => {
+test('Ann sees her notes', async ({ page, signInPage }) => {
     await signInPage(page, 'ann@example.test')
-    // The server starts at the seed clock; the browser clock must agree with it.
-    await page.clock.setSystemTime(await server.clock.now())
     await page.goto('/')
     await expect(page.getByTestId('notes-count')).toHaveText('3')
 })
@@ -60,8 +58,11 @@ test('Ann sees her notes', async ({ page, server, signInPage }) => {
 | `settings` | none | Settings of the server, each one as `--set <key>=<value>`. A link template can start with `{origin}`. |
 | `reset` | `test` | `test`: the server goes back to its seed before each test. `file`: before the first test of each file. `never`: no reset. |
 | `binary` | `FERROBASE_BIN`, else `ferrobase` on the PATH | The `ferrobase` binary. |
+| `browserClock` | `server` | `server`: `signInPage` and `newContext` set the browser clock of their context to the time of the server. `real`: they leave it. See "The clocks". |
 
-A server that no test used yet is at its seed, so the first test of a worker gets no reset. When a test fails, Playwright starts a new worker, which gets a new server.
+A value of `reset` or `browserClock` that is not in the table stops the worker at its start, before a test.
+
+A server that no test used yet is at its seed, so the first test of a worker gets no reset. The reset before each test is an automatic fixture that uses the worker's server. So each worker of a project with this `test` starts its server, also for a test that uses no fixture of Ferrobase. When a test fails, Playwright starts a new worker, which gets a new server.
 
 ## The fixtures
 
@@ -69,13 +70,13 @@ A server that no test used yet is at its seed, so the first test of a worker get
 - `servers.start(options?)` (test): one more server, from the same build, with its own port and data. The options are `env`, `settings` and `throttles`. The `settings` are added to the `settings` of the worker option. The fixture stops each such server at the end of the test.
 - `newContext(options?)` (test): a new browser context with the `baseURL` and the `contextOptions` of the project. The options of the call come last. The fixture closes each such context at the end of the test.
 - `signInPage(page, email, { server? })` (test): signs the context of `page` in as the user with `email`, with no form. It gives `{ id, token }`. See below.
-- `browserLog` (test): the console messages and the page errors of the default context and of the contexts of `newContext()`. `browserLog.entries` has each entry, the oldest first: `{ type, text, url }`, where `type` is the console type (`log`, `error`, `warning`, ...) or `pageerror`. `browserLog.errors()` gives the entries of type `error` and `pageerror`. When a test fails, the log is attached to its report. In Chromium, a CSP refusal is a console error.
+- `browserLog` (test): the console messages and the page errors of the default context and of the contexts of `newContext()`. `browserLog.entries` has each entry, the oldest first: `{ type, text, url }`, where `type` is the console type (`log`, `error`, `warning`, ...) or `pageerror`. `browserLog.errors()` gives the entries of type `error` and `pageerror`. When a test fails and the log has entries, the log is attached to its report as `browser log`: plain text, one line for each entry (`<type>: <text> (<url>)`). In Chromium, a CSP refusal is a console error.
 
 The fixtures do not change the built-in `page` and `context`.
 
 ## signInPage
 
-`signInPage` posts `/_test/session` with `cookie: true` through the `request` of the context of `page`. The answer sets the refresh cookie of a browser sign-in (`__Host-fb_refresh`), which auth code writes, in the cookie jar of the context. The fixture also writes the user id into localStorage, as the last user of the web client, by an init script of the context. At its start, the web client refreshes with the cookie only when it has a last user. The init script does not write when the page has a last user or the sign-out mark already.
+`signInPage` makes the session in Node with `server.sessionClaim(email)`, which sends the control token. The browser context gets only the single-use claim code: the fixture posts `/_test/claim` with the code, and no control token, through the `request` of the context of `page`. The answer sets the refresh cookie of a browser sign-in (`__Host-fb_refresh`), which auth code writes, in the cookie jar of the context. So the control token is never in a request of the browser, nor in a trace or a report. The refresh cookie of the test user can be in a trace. The project `trace-check` of `e2e/playwright.fixture.config.ts` reads the trace of a failing spec and proves this. The fixture also writes the user id into localStorage, as the last user of the web client, by an init script of the context. At its start, the web client refreshes with the cookie only when it has a last user. The init script does not write when the page has a last user or the sign-out mark already.
 
 Rules:
 
@@ -87,11 +88,9 @@ Rules:
 
 ## The clocks
 
-The server starts at the seed clock (with no seed, at the real time). Auth reads the server clock, so the access tokens end on it. The browser clock does not follow the server clock. The web client compares the end of its access token with the browser clock. With a seed clock in the past, set the browser clock before the page opens the app:
+The server starts at the seed clock (with no seed, at the real time). Auth reads the server clock, so the access tokens end on it. The web client judges the end of each access token on the server clock (it reads the issue time of the token). So a browser clock far from the server clock does not end its tokens.
 
-```ts
-await page.clock.setSystemTime(await server.clock.now())
-```
+With `browserClock: 'server'` (the default), `signInPage` and `newContext` set the browser clock of their context to the time of the server, so that the app shows the dates of the seed clock. The built-in `context` is not set: for it, call `syncBrowserClock(pageOrContext, server)` before the page opens the app. After `server.clock.advance()`, the browser clock is behind the server clock until the next `syncBrowserClock`. That is harmless for auth. The set clock is the fake clock of Playwright: in such a context, an uncaught error in a timer callback (`setTimeout`) shows in `browserLog` as a console `error`, not as a `pageerror`. `browserLog.errors()` has both types.
 
 ## The build
 

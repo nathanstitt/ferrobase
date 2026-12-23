@@ -1,5 +1,5 @@
 import { testId } from '../test-id'
-import { expect, test, useServerClock } from './fixture'
+import { expect, test } from './fixture'
 
 // The mail link of an invite: an admin invites with `sendMail`, the server captures the mail (it sends none), and the
 // link of the mail opens the example's invite page on the server's own origin (`{origin}` of the worker option). The
@@ -18,7 +18,6 @@ test('the link of an invite mail opens the invite page, and the person is signed
     const link = mails[0]?.link ?? ''
     expect(link.startsWith(`${server.url}/invite#token=fb_invite_`)).toBe(true)
 
-    await useServerClock(page, server)
     await page.goto(link)
     await expect(page.getByTestId('invite')).toBeVisible()
     await page.getByTestId('invite-name').fill('Invited Person')

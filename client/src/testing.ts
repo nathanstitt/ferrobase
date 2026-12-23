@@ -49,13 +49,6 @@ export interface TestServer {
     reset(options?: { throttles?: boolean }): Promise<ResetAnswer>
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
-    /**
-     * The header of the control token (`{ [CONTROL_HEADER]: token }`), for a control call that must go through another
-     * HTTP client: `@ferrobase/playwright` posts `/_test/session` through the `request` of a browser context, so that the
-     * cookie of the answer lands in the jar of that context. The token is a secret of the run: do not log it or attach it
-     * to a report. Throws when the ready line had no `controlToken`.
-     */
-    controlHeaders(): Readonly<Record<string, string>>
     readonly jobs: {
         /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
         idle(): Promise<void>
@@ -93,6 +86,14 @@ export interface TestServer {
      * refreshes the session with it. Rejects as `signInAs` does.
      */
     session(email: string, options: { cookie: true }): Promise<BrowserSession>
+    /**
+     * As `session(email, { cookie: true })`, but the cookie stays on the server: the answer has `claim`, a code that
+     * `POST /_test/claim` with the body `{"code": claim}` (JSON, no control token) takes one time, within 30 s of the server
+     * clock, for the `Set-Cookie` of this session. A browser context posts the code through its own `request`, so the cookie
+     * lands in its jar and the control token is never in a request of the browser (nor in a Playwright trace).
+     * `@ferrobase/playwright` does this in `signInPage`. Rejects as `signInAs` does.
+     */
+    sessionClaim(email: string): Promise<ClaimedSession>
     /**
      * The mails that the server captured (it sends none), the oldest first, only those to `to` and of `kind` when they are
      * given. The server keeps the last 1,000; `reset()` empties them. A mail of auth (an invite, a reset link) goes through a
@@ -168,6 +169,15 @@ export interface BrowserSession extends SignedIn {
     /** The `Set-Cookie` value of the refresh token of the session. */
     readonly setCookie: string
 }
+
+/** A session of `TestServer.sessionClaim`. */
+export interface ClaimedSession extends SignedIn {
+    /** The single-use code of `/_test/claim` for the refresh cookie of the session. */
+    readonly claim: string
+}
+
+/** The path of the claim route of `TestServer.sessionClaim`. */
+export const CLAIM_PATH = '/_test/claim'
 
 /** A mail that the server captured. */
 export interface CapturedMail {
@@ -592,10 +602,6 @@ export async function startServer(options: {
             return current
         },
         fetch: (path, init) => fetch(new URL(path, url), init),
-        controlHeaders() {
-            if (target.token === undefined) throw new Error('the ready line of the server has no controlToken')
-            return { [CONTROL_HEADER]: target.token }
-        },
         jobs: {
             async idle() {
                 await control(target, '/_test/jobs-idle', {})
@@ -622,6 +628,13 @@ export async function startServer(options: {
             const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response))
             if (setCookie === null) throw new Error('/_test/session answered no Set-Cookie')
             return { ...user, setCookie }
+        },
+        async sessionClaim(email) {
+            const answer = await control(target, '/_test/session', { email, cookie: true, claim: true })
+            const user = signedIn(url, '/_test/session', answer)
+            const claim = typeof answer === 'object' && answer !== null && 'claim' in answer ? answer.claim : undefined
+            if (typeof claim !== 'string') throw new Error('/_test/session answered no claim')
+            return { ...user, claim }
         },
         async mail(filter) {
             const answer = await control(target, '/_test/mail', { to: filter?.to, kind: filter?.kind, settle: filter?.settle ?? true })

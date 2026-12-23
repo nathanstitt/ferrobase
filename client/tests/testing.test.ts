@@ -4,7 +4,7 @@ import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, syml
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
-import { startServer, type TestServer } from '../src/testing.ts'
+import { CLAIM_PATH, startServer, type TestServer } from '../src/testing.ts'
 import { startServer as startServe } from './server.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -296,17 +296,20 @@ it('a control call with no control token or a wrong one is refused', async () =>
     expect((await server.signIn()).id).toMatch(/^[0-9A-Z]{26}$/)
 })
 
-it('controlHeaders gives the header of the control token, which another HTTP client sends', async () => {
+it('sessionClaim gives a code that /_test/claim takes one time, with no control token, for the refresh cookie', async () => {
     const server = await start()
-    const headers = server.controlHeaders()
-    expect(Object.keys(headers)).toEqual(['x-ferrobase-control'])
-    const answer = await fetch(`${server.url}/_test/clock`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ advanceMs: 0 }),
-    })
-    expect(answer.status).toBe(200)
-    expect(await answer.json()).toMatchObject({ now: expect.any(Number) })
+    const member = await server.signIn()
+    const claimed = await server.sessionClaim(`${member.id.toLowerCase()}@example.test`)
+    expect(claimed.id).toBe(member.id)
+    const claim = () =>
+        fetch(`${server.url}${CLAIM_PATH}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: claimed.claim }) })
+    const first = await claim()
+    expect(first.status).toBe(200)
+    expect(first.headers.get('set-cookie')).toMatch(/^__Host-fb_refresh=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict/)
+    await first.body?.cancel()
+    const second = await claim()
+    expect(second.status).toBe(403)
+    await second.body?.cancel()
 })
 
 it('serve has no /_test/user', async () => {
