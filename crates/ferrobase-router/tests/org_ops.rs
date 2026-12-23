@@ -1288,6 +1288,56 @@ fn g14_a_failed_restore_keeps_the_org_closed_until_a_restore_ends() {
     });
 }
 
+/// G14 (B1, final review): the restore of the next start never goes over a write. While a failed restore keeps the
+/// operation `restoring`, the org does not open, so a write gets 503 and lands nowhere. The start restores the copy;
+/// then the write lands (the owner's reset link sets a password), and a later start keeps it: the new password signs
+/// in and the link is used.
+#[test]
+fn g14_the_restore_of_the_start_never_goes_over_a_write() {
+    let parent = Arc::new(private_dir());
+    let new_password = "a long new passphrase for the owner 42";
+    let first = runtime();
+    let token = first.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), true).await;
+        let answer = world.create("acme", "basic").await;
+        let token = token_of(&answer["owner"]);
+        world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap();
+        world.gate("fail-build");
+        world.ops.fail_next_restore();
+        let error = world.run(package_op("acme", PackageCommand::Upgrade, &[&world.spec("extra-1.1.0")])).await.unwrap_err();
+        assert_eq!(error.code, "operation_failed", "{error}");
+        assert_eq!(world.store.open_operations().await.unwrap().len(), 1, "the operation stays restoring");
+        // With no fault of the build, only the open operation keeps the org closed.
+        std::fs::remove_file(world.gates.join("fail-build")).unwrap();
+        let body = json!({ "token": token, "password": new_password });
+        let write = world.http("acme", "POST", "/api/auth/password/reset/confirm", Some(&body)).await;
+        assert_eq!(write.0, 503, "the org does not open while the operation is restoring: {write:?}");
+        token
+    });
+    drop(first);
+    wait_stopped_children(parent.path());
+    let body = json!({ "token": token, "password": new_password });
+    let sign_in = json!({ "name": OWNER, "password": new_password });
+    let second = runtime();
+    second.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        assert!(world.store.open_operations().await.unwrap().is_empty(), "the start restored the operation");
+        let write = world.http("acme", "POST", "/api/auth/password/reset/confirm", Some(&body)).await;
+        assert_eq!(write.0, 204, "the write lands after the restore: {write:?}");
+        tokio::time::timeout(HANG_GUARD, world.shards.stop_all(Duration::from_secs(30))).await.expect("the shards stopped");
+    });
+    drop(second);
+    wait_stopped_children(parent.path());
+    let third = runtime();
+    third.block_on(async {
+        let world = World::start_in(Mode::Direct, Arc::clone(&parent), false).await;
+        let signed = world.http("acme", "POST", "/api/auth/sign-in", Some(&sign_in)).await;
+        assert_eq!(signed.0, 200, "the write is still there after the next start: {signed:?}");
+        let again = world.http("acme", "POST", "/api/auth/password/reset/confirm", Some(&body)).await;
+        assert_ne!(again.0, 204, "the link stays used: {again:?}");
+    });
+}
+
 /// G14 (B1): a second operation over an operation that a failed restore left open is refused with 409
 /// `operation_open`: it does not copy the data that was not restored and does not open the org. The twin: the first
 /// operation of the org passed.
