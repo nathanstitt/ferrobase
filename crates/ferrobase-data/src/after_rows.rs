@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value as Json, json};
 
-use crate::audit::AuditCommit;
 use crate::capture::{HookedChange, hooked_changes};
-use crate::database::{Feed, WriteError, write_storage};
+use crate::database::{CommitTools, Feed, WriteError, write_storage};
 use crate::jobs::{AfterRow, insert_after_on, new_after_id};
 use crate::names::{CollectionName, PackageName};
 use crate::session::{HookAuthority, Operation, Origin, RecordChange, WriteSource};
@@ -143,8 +142,10 @@ struct Run<'a> {
 /// order of the changes and then of the hooks. Call it after the stamp, so that each record has its last `_version`.
 /// Returns the number of rows; more than 0 wakes the after runner after the commit.
 ///
-/// A change whose row cannot be read writes no row: `after_hook_skipped` is logged and the commit stays. A commit at or
-/// above the hook depth limit (`AuditCommit::depth_limit`) writes no row and logs `after_hook_depth`.
+/// An old row that cannot be read gives only its id, as the listener of the JS runtime gives it: the `record` of a
+/// delete and the `old` of an update are `{ "id" }`. A change whose new row cannot be read, or whose collection the
+/// schema or the columns do not know, writes no row: `after_hook_skipped` is logged and the commit stays. A commit at
+/// or above the hook depth limit (`CommitTools::depth_limit`) writes no row and logs `after_hook_depth`.
 ///
 /// # Errors
 ///
@@ -154,7 +155,7 @@ pub(crate) fn write_rows(
     feed: &Feed<'_>,
     origin: &Origin,
     authority: HookAuthority,
-    commit: AuditCommit<'_>,
+    commit: CommitTools<'_>,
     seq: i64,
     at: i64,
 ) -> Result<usize, WriteError> {

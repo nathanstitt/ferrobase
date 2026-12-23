@@ -20,8 +20,8 @@ use ferrobase_data::{
 use scripted::Scripted;
 use serde_json::{Value as Json, json};
 
-/// `lines` belong to a note and go with it (`cascade`). The text `memo` of a line can hold bytes that are not UTF-8
-/// when a test writes them on the raw connection.
+/// `lines` belong to a note and go with it (`cascade`); `tags` lose their note (`setNull`). The text `memo` of a line
+/// or a tag can hold bytes that are not UTF-8 when a test writes them on the raw connection.
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
     "collections": {
@@ -33,6 +33,14 @@ const SCHEMA: &str = r#"{
         "lines": {
             "fields": {
                 "note": { "type": "relation", "target": "notes", "required": true, "onDelete": "cascade" },
+                "memo": { "type": "text", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "tags": {
+            "fields": {
+                "note": { "type": "relation", "target": "notes", "required": false, "onDelete": "setNull" },
                 "memo": { "type": "text", "required": false }
             },
             "indexes": [],
@@ -212,7 +220,7 @@ fn a_client_batch_writes_one_row_for_each_hook_and_change() {
     let fx = open();
     fx.db.set_after_hooks(create_hooks(), 1);
     let (mut after_wake, job_wake) = (fx.db.after_wake(), fx.db.job_wake());
-    // A change of a collection with no hook writes no row and wakes no runner.
+    // The create of n0 has two hooks; the create of l0 (a collection with no hook) has none.
     client_write(&fx, "c0", vec![insert_note("n0", "zero"), insert_line("l0", "n0")]);
     after_wake.mark_unchanged();
     let start = rows(&fx).len();
@@ -382,39 +390,169 @@ fn a_batch_with_no_net_change_writes_no_row() {
 }
 
 #[test]
-fn an_unreadable_row_writes_no_row_and_the_commit_stays() {
+fn a_commit_to_a_collection_with_no_hook_writes_no_row_and_leaves_after_wake() {
+    let fx = open();
+    fx.db.set_after_hooks(create_hooks(), 1);
+    client_write(&fx, "c0", vec![insert_note("n0", "zero")]);
+    assert_eq!(rows(&fx).len(), 2);
+    let mut after_wake = fx.db.after_wake();
+    after_wake.mark_unchanged();
+    client_write(&fx, "c1", vec![insert_line("l0", "n0")]);
+    assert_eq!(rows(&fx).len(), 2, "a create of lines, which has no hook, wrote an after row");
+    assert!(!after_wake.has_changed().unwrap(), "a commit with no after row woke the after runner");
+    // The twin: a create of notes wakes it.
+    client_write(&fx, "c2", vec![insert_note("n1", "one")]);
+    assert!(after_wake.has_changed().unwrap());
+}
+
+/// Puts bytes that are not UTF-8 in the `memo` of the row `short` of `table`, on the writer's raw connection: a stored
+/// value that its text field cannot hold.
+fn break_memo(fx: &Fx, table: &'static str, short: &str) {
+    let row_id = test_id(short);
+    let changed = fx
+        .db
+        .with_writer(move |conn| {
+            let sql = match table {
+                "lines" => "UPDATE notes_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?1",
+                _ => "UPDATE notes_tags SET memo = CAST(x'ff' AS TEXT) WHERE id = ?1",
+            };
+            conn.execute(sql, [row_id])
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// The `after_hook_skipped` events of the write with the request id `request_id`.
+fn skipped(request_id: &str) -> Vec<events::Logged> {
+    events::with_field("request_id", request_id)
+        .into_iter()
+        .filter(|event| event.fields.get("message").is_some_and(|m| m.starts_with("after_hook_skipped")))
+        .collect()
+}
+
+#[test]
+fn an_unreadable_old_row_of_a_delete_writes_a_row_with_its_id() {
     let fx = open();
     fx.db.set_after_hooks(
         after_set(vec![("notes", Operation::Delete, vec![hook(0, "fn")]), ("lines", Operation::Delete, vec![hook(0, "fl")])]),
         1,
     );
     client_write(&fx, "c0", vec![insert_note("n1", "one"), insert_line("l1", "n1")]);
-    // Bytes that are not UTF-8 in the memo of l1, on the writer's raw connection: a value that its text field cannot hold.
-    let line = test_id("l1");
-    let changed = fx
-        .db
-        .with_writer(move |conn| conn.execute("UPDATE notes_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?1", [line]))
-        .unwrap()
-        .unwrap();
-    assert_eq!(changed, 1);
+    break_memo(&fx, "lines", "l1");
     // The delete of n1 deletes l1 by its cascade: the old row of l1 cannot be read.
-    let seq = client_write(&fx, "unreadable", vec![delete_note("n1")]);
+    let seq = client_write(&fx, "unreadable-old-delete", vec![delete_note("n1")]);
+    assert_eq!(fx.db.seq().unwrap(), seq, "the commit stays");
+    let found = rows(&fx);
+    let names: BTreeSet<&str> = found.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["notes/lines:delete:0", "notes/notes:delete:0"].into_iter().collect());
+    let line = found.iter().find(|row| row.name == "notes/lines:delete:0").unwrap();
+    assert_eq!(line.payload["record"], json!({ "id": test_id("l1") }), "the record of the delete is its id only");
+    assert!(line.payload.get("old").is_none(), "a delete has no old");
+    assert!(skipped("unreadable-old-delete").is_empty());
+}
+
+#[test]
+fn an_unreadable_old_row_of_an_update_writes_old_with_its_id() {
+    let fx = open();
+    fx.db.set_after_hooks(after_set(vec![("lines", Operation::Update, vec![hook(0, "fu")])]), 1);
+    client_write(&fx, "c0", vec![insert_note("n1", "one"), insert_line("l1", "n1")]);
+    break_memo(&fx, "lines", "l1");
+    // In one transaction, raw SQL repairs the memo, then a record update changes it: the change of l1 is an update whose
+    // old row (from before the repair) cannot be read, and whose new row can.
+    let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
+    let tx = scripted::full_transaction(&fx.db, Origin::new("unreadable-old-update".into(), None), session).unwrap();
+    let repair = TxRequest::Sql {
+        text: "UPDATE notes_lines SET memo = 'fixed' WHERE id = ?".into(),
+        params: vec![SqlValue::Text(test_id("l1"))],
+        scope: None,
+    };
+    let repaired = tx.request(repair);
+    assert!(matches!(repaired, TxReply::SqlRows(_)), "the repair: {repaired:?}");
+    let set = Op::Update { collection: name("lines"), id: id("l1"), set: [("memo".to_string(), text("record"))].into() };
+    assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![set] }), TxReply::Written(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    let found = rows(&fx);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].payload["old"], json!({ "id": test_id("l1") }), "the old row is its id only");
+    assert_eq!(found[0].payload["record"]["memo"], json!("record"));
+}
+
+#[test]
+fn an_unreadable_new_row_writes_no_row_and_the_commit_stays() {
+    let fx = open();
+    fx.db.set_after_hooks(
+        after_set(vec![("notes", Operation::Delete, vec![hook(0, "fn")]), ("tags", Operation::Update, vec![hook(0, "ft")])]),
+        1,
+    );
+    let tag: Row = [("id".to_string(), text(&test_id("t1"))), ("note".to_string(), text(&test_id("n1")))].into();
+    client_write(&fx, "c0", vec![insert_note("n1", "one"), Op::Insert { collection: name("tags"), row: tag }]);
+    break_memo(&fx, "tags", "t1");
+    // The delete of n1 sets the note of t1 to null: an update whose old and new rows both keep the memo that cannot be read.
+    let seq = client_write(&fx, "unreadable-new", vec![delete_note("n1")]);
     assert_eq!(fx.db.seq().unwrap(), seq, "the commit stays");
     assert!(fx.db.get_record(&Authority::Full, &name("notes"), &id("n1")).unwrap().is_none());
     let found = rows(&fx);
-    assert_eq!(
-        found.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
-        vec!["notes/notes:delete:0"],
-        "only the readable change has a row"
-    );
-    assert_eq!(found[0].payload["record"]["id"], json!(test_id("n1")));
-    let skipped: Vec<_> = events::with_field("request_id", "unreadable")
-        .into_iter()
-        .filter(|event| event.fields.get("message").is_some_and(|m| m.starts_with("after_hook_skipped")))
-        .collect();
+    assert_eq!(found.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), vec!["notes/notes:delete:0"], "the tag has no row");
+    let skipped = skipped("unreadable-new");
     assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert_eq!(skipped[0].fields.get("collection").map(String::as_str), Some("notes/lines"));
-    assert_eq!(skipped[0].fields.get("operation").map(String::as_str), Some("delete"));
+    assert_eq!(skipped[0].fields.get("collection").map(String::as_str), Some("notes/tags"));
+    assert_eq!(skipped[0].fields.get("operation").map(String::as_str), Some("update"), "an update is not logged as a delete");
+}
+
+/// The `origin`, `mark_session`, `mark_actor` and `mark_user` of an after row.
+type MarkColumns = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+#[test]
+fn an_impersonation_write_stores_its_mark_on_the_after_row() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = crate::auth_fixture::open(dir.path(), true);
+    db.system_write(vec![crate::auth_fixture::insert_user("alice", &[])], |_| Ok(())).unwrap();
+    let demo = PackageName::parse("demo").unwrap();
+    let hooks = BTreeMap::from([(
+        (crate::auth_fixture::notes(), Operation::Create),
+        vec![HookRef { package: demo, ordinal: 0, fingerprint: "fm".into() }],
+    )]);
+    db.set_after_hooks(Arc::new(AfterSet::new(hooks)), 1);
+    let alice = ferrobase_data::test_user(crate::auth_fixture::id("alice").as_str(), "member");
+    let acting = User {
+        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
+        ..alice.clone()
+    };
+    let note = |short: &str, owner: &User| {
+        let row = crate::auth_fixture::row(&[
+            ("id", crate::auth_fixture::text(&crate::auth_fixture::id(short))),
+            ("title", crate::auth_fixture::text("t")),
+            ("owner", crate::auth_fixture::text(owner.id.as_str())),
+        ]);
+        Op::Insert { collection: crate::auth_fixture::notes(), row }
+    };
+    let mark = ferrobase_data::CommitMark {
+        session: "s1".into(),
+        actor: crate::auth_fixture::id("root").into(),
+        user: crate::auth_fixture::id("alice").into(),
+    };
+    let origin = Origin::new("marked".into(), Some(acting.clone()));
+    let key = ferrobase_data::WriteKey::parse("0123456789abcde1").unwrap();
+    db.write_keyed_marked_with(&Authority::User(acting.clone()), origin, Some(&key), vec![note("n1", &acting)], None, Some(mark)).unwrap();
+    // The twin: a write of the plain user has no mark.
+    let plain = Origin::new("plain".into(), Some(alice.clone()));
+    db.write_keyed_with(&Authority::User(alice.clone()), plain, None, vec![note("n2", &alice)], None).unwrap();
+    let marks: Vec<MarkColumns> = db
+        .with_writer(|conn| {
+            let mut statement =
+                conn.prepare("SELECT origin, mark_session, mark_actor, mark_user FROM _jobs WHERE kind = 'after' ORDER BY id").unwrap();
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        })
+        .unwrap();
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        marks,
+        vec![
+            (some("marked"), some("s1"), some(&crate::auth_fixture::id("root")), some(&crate::auth_fixture::id("alice"))),
+            (some("plain"), None, None, None),
+        ]
+    );
 }
 
 #[test]

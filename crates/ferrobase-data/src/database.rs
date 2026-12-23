@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     after_rows::AfterSet,
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
-    audit::{ActorKind, AuditActor, AuditCommit, AuditSet},
+    audit::{ActorKind, AuditActor, AuditSet},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     authorizer,
     capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
@@ -2190,24 +2190,73 @@ pub(crate) struct Tools<'t> {
     pub(crate) next_job: &'t AtomicU64,
     /// Goes up by one after each commit that added a job (`Database::job_wake`).
     pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
-    /// Goes up by one after each commit that wrote an `after` row (`Database::after_wake`); `finish_batch` raises it.
+    /// Goes up by one after each commit that wrote an `after` row (`Database::after_wake`).
     pub(crate) after_wake: &'t tokio::sync::watch::Sender<u64>,
     /// Where a commit of server code writes the mark of its origin (`Origin::mark`); `None` with no guard.
     pub(crate) marks: MarksTable<'t>,
 }
 
 impl Tools<'_> {
-    /// Wakes the job runner after a commit that added `jobs_added` jobs (none: no wake).
+    /// Wakes the job runner after an enqueue outside a transaction that added `jobs_added` jobs (none: no wake). A
+    /// commit wakes the runners in `finish_batch` (`CommitTools::wake`).
     pub(crate) fn wake_jobs(&self, jobs_added: usize) {
         if jobs_added > 0 {
             self.wake.send_modify(|count| *count += 1);
         }
     }
 
-    /// What the audit rows and the `after` rows of a commit of `actor` need: `schema`, the id source of the jobs, the hook
-    /// depth limit and the wake of the after runner.
-    pub(crate) fn audit<'a>(&'a self, schema: &'a Schema, actor: &'a AuditActor) -> AuditCommit<'a> {
-        AuditCommit { schema, actor, seed: self.seed, next_id: self.next_job, depth_limit: self.limits.depth, after_wake: self.after_wake }
+    /// What the commit step of a commit of `actor` needs ([`CommitTools`]), with `schema`.
+    pub(crate) fn audit<'a>(&'a self, schema: &'a Schema, actor: &'a AuditActor) -> CommitTools<'a> {
+        CommitTools {
+            schema,
+            actor,
+            seed: self.seed,
+            next_id: self.next_job,
+            depth_limit: self.limits.depth,
+            jobs_added: 0,
+            job_wake: self.wake,
+            after_wake: self.after_wake,
+        }
+    }
+}
+
+/// What the commit step (`finish_batch`) needs beside the capture: the schema (the field types of a captured row), the
+/// actor of the commit (its audit rows), the source of the row ids (as for a job id: a seed run makes the same ids at
+/// each run), the hook depth limit (its `after` rows), and the wakes of the job runner and of the after runner.
+#[derive(Clone, Copy)]
+pub(crate) struct CommitTools<'a> {
+    /// Read for the field types only. The registered collections come from `Feed::audit`, which is the `Schema::audit` of
+    /// this same schema: one source.
+    pub(crate) schema: &'a Schema,
+    pub(crate) actor: &'a AuditActor,
+    pub(crate) seed: Option<&'a SeedSource>,
+    pub(crate) next_id: &'a AtomicU64,
+    /// The deepest hook chain (`HookLimits::depth`): a commit at this depth or deeper writes no `after` row.
+    pub(crate) depth_limit: u8,
+    /// The jobs that the transaction added (`Batch::jobs_added`; 0 for raw SQL, which does not count them).
+    jobs_added: usize,
+    /// Goes up by one after each commit that added a job (`Database::job_wake`).
+    job_wake: &'a tokio::sync::watch::Sender<u64>,
+    /// Goes up by one after each commit that wrote an `after` row (`Database::after_wake`).
+    after_wake: &'a tokio::sync::watch::Sender<u64>,
+}
+
+impl CommitTools<'_> {
+    /// The same, for a transaction that added `jobs_added` jobs.
+    #[must_use]
+    pub(crate) fn with_jobs(self, jobs_added: usize) -> Self {
+        CommitTools { jobs_added, ..self }
+    }
+
+    /// Wakes the job runner when the transaction added a job, and the after runner when the commit wrote `after_rows`
+    /// rows. Call it after the commit only: a runner that wakes before it finds no row.
+    fn wake(&self, after_rows: usize) {
+        if self.jobs_added > 0 {
+            self.job_wake.send_modify(|count| *count += 1);
+        }
+        if after_rows > 0 {
+            self.after_wake.send_modify(|count| *count += 1);
+        }
     }
 }
 
@@ -2995,9 +3044,8 @@ fn write_batch(
     let stored = StoredAnswer { answer: answer.as_deref(), created: created.as_deref() };
     write_mark(&tx, mark, batch.seq, at)?;
     let actor = AuditActor::of(origin);
-    let seq =
-        finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, tools.audit(schema, &actor), origin, HookAuthority::of(authority))?;
-    tools.wake_jobs(batch.jobs_added);
+    let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added);
+    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim, audit, origin, HookAuthority::of(authority))?;
     Ok((Applied::Committed(seq), records))
 }
 
@@ -3071,7 +3119,8 @@ fn audit_refused() -> Result<(), WriteError> {
 /// commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`). `audit` has the actor of
 /// the commit and what its audit rows and its `after` rows need (`crate::audit::write_rows`,
 /// `crate::after_rows::write_rows`). `origin` and `authority` are those of the commit: its `after` rows store them for
-/// the context of their runs. A commit that wrote an `after` row wakes the after runner.
+/// the context of their runs. After the commit, the job runner wakes when the transaction added a job
+/// (`CommitTools::with_jobs`), and the after runner wakes when the commit wrote an `after` row.
 #[expect(clippy::too_many_arguments, reason = "each argument is one part of the commit; a struct would only rename them")]
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
@@ -3082,7 +3131,7 @@ pub(crate) fn finish_batch(
     stored_answer: StoredAnswer<'_>,
     end: StampEnd<'_>,
     claim: Option<&WriteClaim>,
-    audit: AuditCommit<'_>,
+    audit: CommitTools<'_>,
     origin: &Origin,
     authority: HookAuthority,
 ) -> Result<u64, WriteError> {
@@ -3116,9 +3165,7 @@ pub(crate) fn finish_batch(
     // The last step before the commit: from here the write is decided.
     claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
-    if after_rows > 0 {
-        audit.after_wake.send_modify(|count| *count += 1);
-    }
+    audit.wake(after_rows);
     tracing::debug!(seq, stamped, tombstones, departures, after_rows, "commit");
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
 }
@@ -3321,7 +3368,7 @@ fn system_batch(
         return Ok((number(seq - 1)?, false));
     }
     let actor = AuditActor::of(&origin);
-    let audit = tools.audit(schema, &actor);
+    let audit = tools.audit(schema, &actor).with_jobs(batch.jobs_added);
     let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, audit, &origin, HookAuthority::Full)?;
     tracing::debug!(seq, "system commit");
     Ok((seq, true))

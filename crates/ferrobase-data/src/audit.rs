@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::atomic::AtomicU64;
 
 use rusqlite::{
     Connection,
@@ -11,13 +10,12 @@ use rusqlite::{
 };
 
 use crate::{
-    database::{Feed, WriteError, write_storage},
+    database::{CommitTools, Feed, WriteError, write_storage},
     expr::Expr,
     names::{CollectionName, PackageName},
     rule::RowRule,
     scalar::{Row, Value},
     schema::{Field, FieldType, Schema},
-    seed::SeedSource,
     session::{Operation, Origin, RecordChange},
 };
 
@@ -571,23 +569,6 @@ fn each_user_reads(rule: Option<&RowRule>) -> bool {
     matches!(rule, Some(RowRule::Pure(expr)) if always(expr))
 }
 
-/// What a commit needs to write its audit rows and its `after` rows (`crate::after_rows`) beside the capture: the schema
-/// (the field types of a captured row), the actor of the commit, the source of the row ids (as for a job id: a seed run
-/// makes the same ids at each run), the hook depth limit, and the wake of the after runner.
-#[derive(Clone, Copy)]
-pub(crate) struct AuditCommit<'a> {
-    /// Read for the field types only. The registered collections come from `Feed::audit`, which is the `Schema::audit` of
-    /// this same schema: one source.
-    pub(crate) schema: &'a Schema,
-    pub(crate) actor: &'a AuditActor,
-    pub(crate) seed: Option<&'a SeedSource>,
-    pub(crate) next_id: &'a AtomicU64,
-    /// The deepest hook chain (`HookLimits::depth`): a commit at this depth or deeper writes no `after` row.
-    pub(crate) depth_limit: u8,
-    /// Goes up by one after each commit that wrote an `after` row (`Database::after_wake`).
-    pub(crate) after_wake: &'a tokio::sync::watch::Sender<u64>,
-}
-
 /// One audit row before its insert.
 struct AuditRow {
     op: Operation,
@@ -606,7 +587,7 @@ struct AuditRow {
 ///
 /// `storage` when an insert fails or a value does not convert to JSON text; `storage` with `audit_unrecordable` when a
 /// changed row of a registered collection cannot be read (`capture::audit_changes`).
-pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: AuditCommit<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
+pub(crate) fn write_rows(conn: &Connection, feed: &Feed<'_>, commit: CommitTools<'_>, seq: i64, at: i64) -> Result<(), WriteError> {
     if feed.audit.is_empty() {
         return Ok(());
     }
