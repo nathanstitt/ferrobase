@@ -25,13 +25,15 @@ export function sessionOfToken(token: string): string | null {
 }
 
 /**
- * The server time minus the local time, in ms, from an access token that came just now: its `iat` (the second of the
- * server clock when the server issued it) minus `now`. The `expiresAt` of a token is on the server clock, so the client
- * judges it at `Date.now() + offset`: a browser whose clock is far from the server's (a test server on a seed clock, a
- * wrong device clock) neither takes a fresh token for ended nor keeps an ended one. The delay of the answer makes the
- * offset smaller by that delay. A token with no numeric `iat` gives 0: the local clock judges, as before.
+ * The server time minus the local time, in ms, from an access token that came just now: the end of its `iat` second (the
+ * server cuts the time of issue down to the second, so it issued the token before `(iat + 1) * 1000`) minus `now`. The
+ * `expiresAt` of a token is on the server clock, so the client judges it at `Date.now() + offset`: a browser whose clock
+ * is far from the server's (a test server on a seed clock, a wrong device clock) neither takes a fresh token for ended
+ * nor keeps an ended one. The start of the second would make a token whose life is the margin live until a local
+ * millisecond passed. The delay of the answer still makes the offset smaller by that delay. A token with no numeric
+ * `iat` gives 0: the local clock judges, as before.
  */
 export function clockOffsetOf(token: string, now: number): number {
     const iat = claimsOf(token)?.iat
-    return typeof iat === 'number' && Number.isFinite(iat) ? iat * 1000 - now : 0
+    return typeof iat === 'number' && Number.isFinite(iat) ? (iat + 1) * 1000 - now : 0
 }
