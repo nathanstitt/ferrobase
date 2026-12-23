@@ -1879,6 +1879,8 @@ impl Place {
             _ => None,
         };
         let seq = call.seq.clone();
+        // The memory for which the place was given: the one of the runtime of the call.
+        let memory_bytes = self.memory.unwrap_or_else(|| pool.call_memory_bytes());
         let outside = Outside {
             database,
             pool,
@@ -1893,6 +1895,7 @@ impl Place {
             registrations,
             seed,
             seq,
+            memory_bytes,
         };
         let answer = serve_outside((scope, reads), &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread

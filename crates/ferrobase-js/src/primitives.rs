@@ -150,6 +150,10 @@ pub(crate) struct Outside {
     /// The commit sequence of a call of `rpc.define`: each commit of the call records its sequence here. `None` for each
     /// other call.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
+    /// The memory limit of the runtime of the call: the route memory of its package for a route call of a package with
+    /// `routeMemoryMb`, else the memory of a call on a shared thread (`PoolSettings::shared_call_memory_bytes`). It is
+    /// the cap of a `read.all` of the call (ruling 17 of user-sql-read).
+    pub(crate) memory_bytes: usize,
 }
 
 impl Outside {
@@ -1308,6 +1312,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserReads), outside: &Outside, request: &str) -> String {
+    #[cfg(feature = "test-support")]
+    if let Some(answer) = test_memory(outside, request) {
+        return answer;
+    }
     let schema = outside.database.schema();
     let ruled = match parse(request, Some(&schema), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
@@ -1343,6 +1351,14 @@ pub(crate) async fn serve_outside((scope, reads): (&mut CallScope, &mut UserRead
         }
         Err(_) => text,
     }
+}
+
+/// The answer to the request `{"op":"test.memory"}` of the tests (feature `test-support`): the memory limit of the
+/// call, `{"memoryBytes": n}`. `None` for each other request.
+#[cfg(feature = "test-support")]
+fn test_memory(outside: &Outside, request: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(request).ok()?;
+    (value.get("op")?.as_str()? == "test.memory").then(|| json!({ "memoryBytes": outside.memory_bytes }).to_string())
 }
 
 /// The answer to a request of a call outside a hook.
@@ -1469,7 +1485,8 @@ async fn serve_read(reads: &mut UserReads, outside: &Outside, name: &str, view: 
             let scope = SqlScope { package: package.clone(), access: outside.access.clone() };
             let options = ReadOptions {
                 hold: hold.unwrap_or_else(|| outside.pool.read_hold(DEFAULT_READ_HOLD)),
-                cap_bytes: outside.pool.call_memory_bytes(),
+                // A raised route call reads as much as its memory holds (ruling 17 of user-sql-read).
+                cap_bytes: outside.memory_bytes,
             };
             let id = user.id.clone();
             // A new read can open a reader connection: not on an async worker.
