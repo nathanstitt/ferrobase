@@ -188,7 +188,6 @@ CREATE TABLE "mailproto_states" (
     "received_at" INTEGER NOT NULL CONSTRAINT "ck_mailproto_states_received_at" CHECK ("received_at" BETWEEN -8640000000000000 AND 8640000000000000),
     "seen" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_mailproto_states_seen" CHECK ("seen" IN (0, 1)),
     "thread" TEXT REFERENCES "mailproto_threads"("id") ON DELETE CASCADE,
-    "user" TEXT REFERENCES "users"("id") ON DELETE CASCADE,
     "_version" INTEGER NOT NULL DEFAULT 1,
     "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
@@ -196,7 +195,6 @@ CREATE UNIQUE INDEX "ix_mailproto_states:message" ON "mailproto_states" ("messag
 CREATE INDEX "ix_mailproto_states:folder,received_at" ON "mailproto_states" ("folder", "received_at");
 CREATE INDEX "ix_mailproto_states:mailbox,received_at" ON "mailproto_states" ("mailbox", "received_at");
 CREATE INDEX "ix_mailproto_states:thread" ON "mailproto_states" ("thread");
-CREATE INDEX "ix_mailproto_states:user" ON "mailproto_states" ("user");
 CREATE INDEX "ix_mailproto_states:_seq" ON "mailproto_states" ("_seq");
 CREATE TABLE "mailproto_thread_states" (
     "id" TEXT PRIMARY KEY NOT NULL,
