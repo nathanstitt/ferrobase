@@ -421,7 +421,7 @@ pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
 
 /// The message of type arguments that make a Flow file with no `@flow` comment fail ([`needs_flow_strip_by_parse`]).
 const AMBIGUOUS_TYPE_ARGUMENTS: &str =
-    "type arguments in a file with Flow types and no `@flow` comment: Metro's Babel reads them as comparisons";
+    "type arguments in a file with Flow types and no `@flow` comment: Metro's Babel reads them as comparisons or refuses the file";
 
 /// Whether a script of `node_modules` that [`needs_flow_strip`] does not take gets the Flow strip, as Metro gives it:
 /// Metro's Babel preset (`@react-native/babel-preset` main.js:259-264) runs `@babel/plugin-transform-flow-strip-types`
@@ -1571,7 +1571,8 @@ mod tests {
         })
         .unwrap_err();
         let text = error.to_string();
-        assert!(text.contains("node_modules/p/a.js") && text.contains("line 2, column 2") && text.contains("comparisons"), "{text}");
+        assert!(text.contains("node_modules/p/a.js") && text.contains("line 2, column 2"), "{text}");
+        assert!(text.ends_with("Metro's Babel reads them as comparisons or refuses the file"), "{text}");
         assert!(text.contains("column 2: type arguments in a file"), "{text}");
     }
 

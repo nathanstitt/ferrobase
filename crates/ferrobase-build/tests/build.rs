@@ -343,7 +343,7 @@ async fn an_app_below_a_folder_named_node_modules_keeps_the_rules_of_app_source(
 }
 
 /// A Flow package with no `@flow` comment and type arguments of a call fails on the web, as on native (Metro's Babel
-/// reads them as comparisons), with the web step's error and the file's name.
+/// reads them as comparisons or refuses the file), with the web step's error and the file's name.
 #[tokio::test]
 async fn a_flow_package_with_type_arguments_fails_on_the_web() {
     let index = "export const n: number = 1\nexport const m = new Map<string, number>()\n";

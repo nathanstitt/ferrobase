@@ -315,7 +315,7 @@ async fn a_broken_script_in_node_modules_still_fails_with_its_name() {
     assert_eq!(error.code(), "native_build_failed", "{error:?}");
 }
 
-/// Type arguments of a `new` in a Flow file with no `@flow` comment: Metro's Babel reads comparisons, SWC's strip a
+/// Type arguments of a `new` in a Flow file with no `@flow` comment: Metro's Babel refuses the file, SWC's strip gives a
 /// call, so the build fails with the file's name.
 #[tokio::test]
 async fn a_flow_package_with_type_arguments_fails_with_its_name() {
