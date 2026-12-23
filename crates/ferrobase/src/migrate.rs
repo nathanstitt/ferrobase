@@ -672,6 +672,8 @@ async fn steps_pool(app: &Path, data: &Path) -> anyhow::Result<std::sync::Arc<fe
     // The catalogue only: a data step loads against it; the settings of the packages are not needed. `migrate down` runs
     // with no server, so its pool has counts of its own.
     let settings = app.pool_settings(settings, Default::default(), &ferrobase_js::EngineCounts::new())?;
+    // The data steps run on the write runtimes, never as a route call: the pool has no route memory to cut.
+    let bundle = crate::backend::without_route_memory(bundle);
     crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
 }
 
