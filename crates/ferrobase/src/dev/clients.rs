@@ -430,7 +430,8 @@ impl Clients {
     ///   knows the page when it judges the request.
     /// - [`PageWait::Refused`]: a `hello` of the id was refused during the wait; the page reloads with another id. A
     ///   `hello` refused before the request came does not end its wait (ruling R3 is of a wait that exists): the
-    ///   request waits for its limit, then gets 404.
+    ///   request waits for its limit, then gets 404. The exception: when another request of the id still waits, the
+    ///   id keeps its refusal, and the new request ends `Refused` at once. Both give 404.
     /// - [`PageWait::Limit`]: no `hello` within [`LAZY_HOLD_LIMIT`] (in a test build: until
     ///   [`Clients::fire_lazy_hold_limit`]).
     /// - [`PageWait::Full`]: [`MAX_HELD_LAZY_PER_PAGE`] requests of the id, or [`MAX_HELD_LAZY`] in all, wait already.
@@ -723,10 +724,17 @@ fn admit(logs: &mut LogLimit, platform: ClientPlatform, client: &str) -> bool {
 
 /// One line on stderr for a `log` frame (spec 9). The line is escaped already ([`terminal_line`]).
 fn write_line(line: &str) {
-    use std::io::Write;
+    // In a test build the line goes through `eprintln!`, which the test harness captures: a test's lines are shown only
+    // with its failure, not among the results of each run.
+    #[cfg(feature = "test-support")]
+    eprintln!("{line}");
+    #[cfg(not(feature = "test-support"))]
+    {
+        use std::io::Write;
 
-    // A stderr that cannot be written has no one to tell.
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+        // A stderr that cannot be written has no one to tell.
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
 }
 
 /// How the socket of a page that joined ended.

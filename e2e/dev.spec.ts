@@ -492,13 +492,17 @@ test('13 a route opens when the dev socket says hello after the lazy request', a
     const errors = collectErrors(page)
     await open(page, server, '/notes')
     await expect(page.getByTestId('notes-ready')).toHaveText('ready')
-    // The client ids of the lazy requests, and the `hello` that waits for one of them; the second event sends it.
+    // The client ids of the lazy requests, and the `hello` that waits for one of them with the page frames after it (in
+    // their order); the second event sends them. `sent` counts the `hello` frames that went through the route.
     const asked = new Set<string>()
-    let kept: { client: string; send: () => void } | undefined
+    let kept: { client: string; frames: (string | Buffer)[]; send: (frame: string | Buffer) => void } | undefined
+    let sent = 0
     const release = () => {
         if (kept !== undefined && asked.has(kept.client)) {
-            kept.send()
+            const { frames, send } = kept
             kept = undefined
+            sent += 1
+            for (const frame of frames) send(frame)
         }
     }
     page.on('request', (request) => {
@@ -513,15 +517,19 @@ test('13 a route opens when the dev socket says hello after the lazy request', a
     await page.routeWebSocket(/\/__ferrobase\/dev\/ws$/, (socket) => {
         const toServer = socket.connectToServer()
         let first = true
+        let held: (string | Buffer)[] | undefined
         socket.onMessage((message) => {
             if (!first) {
-                toServer.send(message)
+                // A frame after a `hello` that waits goes after it.
+                if (kept !== undefined && kept.frames === held) kept.frames.push(message)
+                else toServer.send(message)
                 return
             }
             first = false
             const hello = JSON.parse(String(message)) as { t: string; client: string }
             expect(hello.t).toBe('hello')
-            kept = { client: hello.client, send: () => toServer.send(message) }
+            held = [message]
+            kept = { client: hello.client, frames: held, send: (frame) => toServer.send(frame) }
             release()
         })
     })
@@ -530,6 +538,7 @@ test('13 a route opens when the dev socket says hello after the lazy request', a
     await loaded
     await expect(page.getByTestId('notes-ready')).toHaveText('ready')
     expect(kept).toBeUndefined()
+    expect(sent).toBe(1)
     expect(errors).toEqual([])
 })
 
