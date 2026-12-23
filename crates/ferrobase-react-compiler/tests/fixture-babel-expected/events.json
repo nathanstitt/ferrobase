@@ -1270,6 +1270,26 @@
             ]
         }
     ],
+    "e2e-native/fixture/app/live.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                35,
+                1
+            ],
+            "name": "Count",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                40,
+                16
+            ],
+            "name": "LiveScreen",
+            "memoSlots": 2
+        }
+    ],
     "e2e-native/fixture/app/location.tsx": [
         {
             "kind": "compiled",
@@ -1361,11 +1381,11 @@
         {
             "kind": "compiled",
             "function": [
-                27,
+                52,
                 16
             ],
             "name": "NativeViews",
-            "memoSlots": 26
+            "memoSlots": 28
         }
     ],
     "e2e-native/fixture/app/packages.tsx": [

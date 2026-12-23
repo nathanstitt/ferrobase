@@ -174,6 +174,26 @@ async fn a_linked_package_out_of_the_app_resolves_bare_imports_from_the_app() {
     }
 }
 
+/// G47: Metro's main fields on native are `react-native`, `browser` and `main`, with no `module`. A package with
+/// no `exports` and only a `module` field resolves its `index` file, as under Metro.
+#[tokio::test]
+async fn a_package_with_only_a_module_field_resolves_its_index_as_metro() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "fx-mod",
+        &[
+            ("package.json", r#"{"name":"fx-mod","module":"esm.js"}"#),
+            ("esm.js", "export default 'MARKER_MOD_ESM'\n"),
+            ("index.js", "export default 'MARKER_MOD_INDEX'\n"),
+        ],
+    );
+    std::fs::write(app.join("app/fxmod.tsx"), "import mod from 'fx-mod'\nexport default function FxMod() { return mod }\n").unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap_or_else(|e| panic!("ios: {e:?}"));
+    let found: std::collections::BTreeSet<_> = ["MARKER_MOD_INDEX", "MARKER_MOD_ESM"].into_iter().filter(|m| code.contains(m)).collect();
+    assert_eq!(found, std::collections::BTreeSet::from(["MARKER_MOD_INDEX"]), "ios: the files of fx-mod in the bundle");
+}
+
 #[tokio::test]
 async fn native_bundle_has_no_block_scoped_loop() {
     let (_work, app) = app();
@@ -181,6 +201,41 @@ async fn native_bundle_has_no_block_scoped_loop() {
     // The check ran on a real bundle: React Native and One are in it.
     assert!(code.len() > 100_000, "the bundle has {} bytes", code.len());
     assert!(!has_block_scoped_loop(&code));
+}
+
+/// G39: an async generator of the app and one of a package build to Hermes bytecode (hermesc refuses async generators),
+/// with and without minify, and the plain JavaScript has none.
+#[tokio::test]
+async fn async_generators_build_to_hermes_bytecode() {
+    let (_work, app) = app();
+    std::fs::write(
+        app.join("app/agen.tsx"),
+        "import { Text } from 'react-native'\nimport { stream } from 'agen-pkg'\nasync function* numbers() { yield 1 }\nexport default function Agen() { return <Text onPress={() => { numbers().next(); stream([1]).next() }}>agen</Text> }\n",
+    )
+    .unwrap();
+    add_package(
+        &app,
+        "agen-pkg",
+        &[
+            ("package.json", "{\"name\": \"agen-pkg\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export async function* stream(s) { for await (const e of s) yield e }\n"),
+        ],
+    );
+    let hermesc = repo_root().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        for minify in [false, true] {
+            let work = ferrobase_testlog::private_tempdir();
+            let hermes =
+                NativeOptions { minify, bytecode: Bytecode::Hermes(HermesCompiler { path: hermesc.clone() }), ..options(platform) };
+            let built = build_native(&app, &work.path().join("hbc"), &hermes).await;
+            assert!(built.is_ok(), "{name}, minify {minify}: {:?}", built.err());
+        }
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("\"agen\""), "{name}: the route is not in the bundle");
+        assert!(!code.contains("async function*"), "{name}: the plain JavaScript has an async generator");
+    }
 }
 
 #[tokio::test]
@@ -712,6 +767,27 @@ async fn the_example_queue_is_on_sqlite_on_native() {
     }
 }
 
+/// G47: the example's native bundle has one copy of TanStack DB. The example's client imports `@tanstack/db` from the app
+/// and `@tanstack/react-db` imports it from its own files: both get the file of the `import` condition, also when a
+/// tsconfig alias maps `@tanstack/db` to its directory (the main fields would give its CommonJS build). The call of
+/// `InvalidSourceError` ("Invalid source for live query") to its coded message is in each build of TanStack DB once;
+/// its text is not, because a production build drops it.
+const TANSTACK_DB_MARK: &str = "codedMessage(44,";
+
+#[tokio::test]
+async fn the_example_native_bundle_has_one_copy_of_tanstack_db() {
+    let app = repo_root().join("example");
+    assert!(
+        app.join("node_modules/@tanstack/db/package.json").is_file(),
+        "the example has no @tanstack/db in node_modules; run `pnpm install --frozen-lockfile` in example/"
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        let copies = code.matches(TANSTACK_DB_MARK).count();
+        assert_eq!(copies, 1, "{}: the bundle has {copies} copies of TanStack DB", platform.as_str());
+    }
+}
+
 /// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install, under the lock of that
 /// tree while it lives.
 fn fixture() -> ferrobase_build::fixture_lock::NativeFixture {
@@ -721,6 +797,29 @@ fn fixture() -> ferrobase_build::fixture_lock::NativeFixture {
         "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
     );
     app
+}
+
+/// The fixture's tsconfig aliases `@tanstack/db` to the package directory (G47), and its page app/live.tsx imports it
+/// through the alias while `@tanstack/react-db` imports it bare. The bundle of each platform has one copy of TanStack
+/// DB; with the directory's `main` file for the alias it had two, and the live query of the flow `live` failed.
+#[tokio::test]
+async fn the_fixture_native_bundle_has_one_copy_of_tanstack_db() {
+    let app = fixture();
+    assert!(
+        app.join("node_modules/@tanstack/react-db/package.json").is_file(),
+        "the native fixture has no @tanstack/react-db; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    let tsconfig = std::fs::read_to_string(app.join("tsconfig.json")).unwrap();
+    assert!(
+        tsconfig.contains(r#""@tanstack/db": ["./node_modules/@tanstack/db"]"#),
+        "e2e-native/fixture/tsconfig.json no longer has the G47 alias of @tanstack/db"
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        assert!(code.contains("MARKER_LIVE"), "{}: the bundle has no page app/live.tsx", platform.as_str());
+        let copies = code.matches(TANSTACK_DB_MARK).count();
+        assert_eq!(copies, 1, "{}: the bundle has {copies} copies of TanStack DB", platform.as_str());
+    }
 }
 
 /// Whether `code` still calls `codegenNativeComponent` with a component name: the call of a spec file
@@ -876,6 +975,10 @@ async fn fixture_bundle_builds_for_each_platform() {
         // is checked on the installed file below.
         assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // G41: the list probes of app/native-views.tsx (e2e-native/maestro/native-views.yaml).
+        for probe in ["\"flatlist\"", "\"sectionlist\""] {
+            assert!(code.contains(probe), "{name}: the probe {probe} is not in the bundle");
+        }
         // G42 (e2e-native/maestro/safe-area.yaml): the routes of One's <Stack> and <Tabs> are in the bundle, and the
         // fixture, which does not list react-native-safe-area-context, gets One's copy and no view of the npm package.
         for marker in ["MARKER_SAFE_AREA_STACK", "MARKER_SAFE_AREA_TABS"] {

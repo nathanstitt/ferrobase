@@ -8,8 +8,9 @@
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
 #   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
 # Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages
-# safe-area (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of the safe area
-# package; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
+# safe-area live (q6 = the 13 uniwind steps; safe-area = One's <Stack> and <Tabs> with One's copy of the safe area
+# package; live = a live query of @tanstack/react-db with the app's @tanstack/db through a tsconfig alias; memo =
+# the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two steps of
 # op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
 # writes with no server, then a start of the app with the runner's server; packages = the nav entry, the help topic
 # and the route of the fixture's package notes). The flow ota must be the only flow of its
@@ -19,6 +20,11 @@
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example app's node_modules (the default
 # update server and the server of the flow queue are `ferrobase serve` of example/), and the release binary of
 # e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
+# Other devices of the machine (lib/maestro.sh): on iOS Maestro cannot reach any adb or emulator port. On Android,
+# Maestro 2.6.1 asks each device of the adb server on port 5037 for its properties before it takes the run's device,
+# so an Android run talks to the emulators of other sessions too. There is no clean way to stop this: Maestro's adb
+# library has the server port 5037 fixed (ANDROID_ADB_SERVER_PORT is not read), and a private adb server would
+# connect to each emulator of the machine as well.
 #
 # What it does:
 #  1. Builds target/release/ferrobase when a source of crates/ or the Hermes compiler is newer than it.
@@ -110,7 +116,7 @@ source "$HERE/lib/record.sh"
 # flow is one more check. Then the number of steps and checks of a whole run of all flows.
 expected_checks() {
     case "$1" in
-        smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 5 ;;
+        smoke | native-views | gesture | deep-link | live | q6-dark | q6-portrait) echo 5 ;;
         sqlite | sqlite-again | safe-area) echo 6 ;;
         queue-write) echo 8 ;;
         queue-read) echo 9 ;;
@@ -124,12 +130,12 @@ expected_checks() {
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages safe-area)
-EXPECTED_STEPS_ALL=30
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue packages safe-area live)
+EXPECTED_STEPS_ALL=31
 # 10 checks before the device (ota patch --check, bytecode, native.json, warnings, React Compiler on, the build with
-# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 243 of the
-# 30 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=258
+# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 249 of the
+# 31 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=264
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -177,6 +183,14 @@ read_window() {
     fi
 }
 
+# windows_begin: no step has a window yet, and the first window starts at the runner's begin marker (written next).
+# Call it after log_reader_start (also lib/ota.sh).
+windows_begin() {
+    STEP_LOGS=()
+    PREV_MARKER="e2e-runner begin $NONCE"
+    PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+}
+
 # check_lines <name> <messages file> <check ...>: runs the checker; an exit other than "all evaluated" (0: all pass,
 # 3: one failed) is a failed check.
 check_lines() {
@@ -201,6 +215,10 @@ echo "== tools"
 MAESTRO=$(command -v maestro || true)
 [ -n "$MAESTRO" ] || MAESTRO="$HOME/.maestro/bin/maestro"
 [ -x "$MAESTRO" ] || fail_setup "Maestro not found (on PATH or in ~/.maestro/bin)"
+# Maestro talks only to $DEVICE (lib/maestro.sh): on iOS in a sandbox that refuses the adb and emulator ports.
+# shellcheck source=lib/maestro.sh
+source "$HERE/lib/maestro.sh"
+[ "$PLATFORM" != ios ] || [ -x /usr/bin/sandbox-exec ] || fail_setup "no /usr/bin/sandbox-exec (Maestro runs in a sandbox on iOS)"
 [ -n "${JAVA_HOME:-}" ] || fail_setup "set JAVA_HOME to a JDK 17 (Maestro)"
 JAVA_RELEASE=$(sed -n 's/^JAVA_VERSION="\(.*\)"$/\1/p' "$JAVA_HOME/release" 2> /dev/null || true)
 case "$JAVA_RELEASE" in
@@ -415,10 +433,10 @@ OFF_UPDATE_ID=$(sed -n 3p <<< "$COMPILER_FACTS")
 echo "== the release binary"
 BINARY_RV=$(binary_runtime_version) || fail_setup "cannot read the runtime version of $BINARY"
 [ -n "$BINARY_RV" ] || fail_setup "no release binary of the fixture for $PLATFORM: run e2e-native/build-binaries.sh $PLATFORM"
-[ -f "$RECORD" ] || fail_setup "the release binary has no record $RECORD: run e2e-native/build-binaries.sh $PLATFORM"
+[ -f "$BINARY.record" ] || fail_setup "the release binary has no record $BINARY.record: run e2e-native/build-binaries.sh $PLATFORM"
 binary_record "$PLATFORM" "$RV" "$RUN/bundle" > "$RUN/binary.record" || fail_setup "cannot compute the binary record of this build"
-if ! cmp -s "$RECORD" "$RUN/binary.record"; then
-    diff "$RECORD" "$RUN/binary.record" > "$RUN/binary.record.diff" || true
+if ! cmp -s "$BINARY.record" "$RUN/binary.record"; then
+    diff "$BINARY.record" "$RUN/binary.record" > "$RUN/binary.record.diff" || true
     fail_setup "the release binary is stale: its record differs from this build ($(grep -c '^[<>]' "$RUN/binary.record.diff") lines, \
 first: $(grep -m1 '^[<>]' "$RUN/binary.record.diff"); see $RUN/binary.record.diff); run e2e-native/build-binaries.sh $PLATFORM"
 fi
@@ -528,8 +546,7 @@ install_clean "$RUN/copy"
 # bound of the first iOS read; the windows are cut at the markers, and the next lower bound is the store's own time
 # of the last marker.
 log_reader_start
-PREV_MARKER="e2e-runner begin $NONCE"
-PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+windows_begin
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
 start_line() { # start_line <update id>: the start line of an embedded launch of that bundle (a regex)
@@ -543,7 +560,6 @@ MARK=0
 LAUNCHES=0
 STEPS_RUN=0
 STOPPED=
-STEP_LOGS=()
 
 # step <name> <flow> <launches: 0|1> [NAME=value ...] -- <check ...>
 # Each flow gets QUERY, the query of the start link (maestro/open.yaml); QUERY=<text> sets it for the step only.
@@ -581,7 +597,7 @@ step() {
     [ -z "$scheme" ] || appearance "$scheme"
     local began
     began=$(date +%s)
-    if (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
+    if (cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
         > "$RUN/maestro-$name.log" 2>&1; then
         record ok "$name: Maestro flow $flow ($(($(date +%s) - began)) s)"
     else
@@ -728,6 +744,7 @@ run_flow() {
         # HOST: the host of the server address that the build inlines (lib/server-url.ts), which the help topic shows.
         packages) step packages packages 1 "HOST=$HOST_LOOPBACK:$QUEUE_PORT" -- ;;
         safe-area) step safe-area safe-area 1 -- 'line:^\[fixture\] safe-area same=true$' 'noline:RNCSafeArea' ;;
+        live) step live live 1 -- 'noline:^\[fixture-live\] err' ;;
         *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]}; ota alone)" ;;
     esac
 }

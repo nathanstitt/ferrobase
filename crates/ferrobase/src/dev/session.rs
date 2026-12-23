@@ -1222,6 +1222,7 @@ async fn start_rust(
         channels: backend.rust_channels.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
+        convert_background: backend.convert_background.clone(),
         supervised: None,
     })
     .await?;
@@ -1549,6 +1550,7 @@ impl DevSession {
                 kind,
                 env,
                 start_ms: on.start_ms,
+                utc_offset_minutes: on.utc_offset_minutes,
                 limit: on.limit,
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
@@ -1603,9 +1605,9 @@ impl DevSession {
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };
-        let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map(|lan| lan.devices).unwrap_or_default());
+        let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map_or_default(|lan| lan.devices));
         let pool = Arc::new(RwLock::new(Some(backend.pool.clone())));
-        let rust = Arc::new(RwLock::new(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default()));
+        let rust = Arc::new(RwLock::new(backend.rust.as_ref().map_or_default(|running| running.routes.clone())));
         let callers = {
             let callers = DevCallers::default();
             callers.set(Some(&backend.auth));
@@ -2390,7 +2392,7 @@ impl DevSession {
 
     /// The paths that the session knows, for the merge: the modules of the engine and the files of the classes.
     fn known(&self) -> BTreeSet<PathBuf> {
-        let mut known = self.web.as_ref().map(DevWeb::module_files).unwrap_or_default();
+        let mut known = self.web.as_ref().map_or_default(DevWeb::module_files);
         known.extend(self.layout.server_read.iter().cloned());
         known.extend(self.layout.style_read.iter().cloned());
         known.extend(self.native_modules());
@@ -2858,7 +2860,7 @@ impl DevSession {
         self.shared.hub.set(HubState::Running(backend.hub.clone()));
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
-        self.shared.set_rust(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default());
+        self.shared.set_rust(backend.rust.as_ref().map_or_default(|running| running.routes.clone()));
         // Each good load of the backend reads the help topics and the settings again (ruling 36).
         self.shared.set_help_values(Arc::new(crate::help_values::help_values_for(&inputs.app, &inputs.package_config).await));
         self.trim = Some(begin_trim(&self.threads, &backend.files));
@@ -2908,7 +2910,7 @@ impl DevSession {
     fn backend_failed_with(&mut self, message: String) {
         let message = self.printable_message(&message);
         tracing::error!("error: the backend: {message}");
-        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        let schema_version = self.backend.as_ref().map_or_default(|backend| backend.schema_version.clone());
         self.show_backend_error(ErrorKind::Backend, "backend_failed", &message);
         self.backend_event = Some(Event::Backend { state: BackendState::Failed, schema_version, message: Some(message) });
     }
@@ -2917,7 +2919,7 @@ impl DevSession {
     fn backend_pending(&mut self, text: String) {
         let message = self.printable_message(&text);
         tracing::warn!("the schemas have a change with no migration file: {message}");
-        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        let schema_version = self.backend.as_ref().map_or_default(|backend| backend.schema_version.clone());
         self.show_backend_error(ErrorKind::Schema, "schema_pending", &message);
         self.backend_event = Some(Event::Backend { state: BackendState::Pending, schema_version, message: Some(message) });
     }
@@ -3144,7 +3146,7 @@ impl DevSession {
                 self.shared.clients.send(client, frame);
             }
         }
-        let mut warnings = task.map(|task| task.warnings.clone()).unwrap_or_default();
+        let mut warnings = task.map_or_default(|task| task.warnings.clone());
         warnings.extend(self.sheet.iter().filter(|_| css_changed).flat_map(|sheet| sheet.warnings.clone()));
         log_warnings(&warnings);
         // A build with no task of the engine (a stylesheet only) compiled nothing: the state of the engine, and no counts

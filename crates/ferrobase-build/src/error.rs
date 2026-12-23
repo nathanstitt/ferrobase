@@ -150,18 +150,20 @@ pub enum BuildError {
         npm: String,
     },
     /// A client build resolved two copies of one package of which it has one copy (React and its renderers, the client,
-    /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
-    /// to the app.
+    /// TanStack DB): two roots (an npm package that holds its own copy, for example; each copy is named by its link path
+    /// relative to the app), or two or more files of one entry (a `require()` and an `import` of a dual package, or a
+    /// tsconfig alias to one of its files; each file is named with its importers, all in the order of their names).
     #[error(
         "client_package_two_copies: the build has two copies of {package}: {copies} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
     )]
     ClientPackageTwoCopies {
         /// The npm name.
         package: String,
-        /// The copy that the build resolved first and the other copy: `<first> and <second>` (one field, so that the error
-        /// type stays small).
+        /// The copy that the build resolved first and the other copy: `<first> and <second>`; for files of one entry,
+        /// `<file A> (imported by <importers of A>) and … and <last file>` (one field, so that the error type stays small).
         copies: String,
-        /// The file whose import resolved to the other copy.
+        /// The file whose import resolved to the other copy; for files of one entry, the importers of the last file (at
+        /// most five, then how many more).
         importer: String,
     },
     /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:
@@ -217,7 +219,7 @@ pub enum BuildError {
     /// name of Node's built-in list that no package of `node_modules` has.
     #[error(
         "the server bundle imports the Node built-in module {module}{} (import chain: {}); server code runs in Ferrobase's runtime, which has no Node built-ins and no polyfills",
-        package.as_ref().map(|p| format!(" in the package {p}")).unwrap_or_default(),
+        package.as_ref().map_or_default(|p| format!(" in the package {p}")),
         chain.join(" > ")
     )]
     ServerNodeBuiltin {
@@ -655,6 +657,17 @@ pub enum BuildError {
         /// What is wrong, with the line and column when SWC gives them.
         reason: String,
     },
+    /// An SWC pass of the web build cannot read a module: the `'worklet'` directives before React Compiler or the
+    /// worklets transform, or a module of Reanimated or worklets in an app with no `react-native-worklets`.
+    #[error("{file}: the web step {step} failed: {reason}")]
+    WebTransform {
+        /// The step: `worklet-directives` or `worklets`.
+        step: &'static str,
+        /// The file as the app shows it (relative to the app, or from its `node_modules` part).
+        file: String,
+        /// What is wrong, with the line and column when SWC gives them.
+        reason: String,
+    },
     /// A file that one of One's dependency patches must change (`depfix.rs`) no longer holds the text
     /// that the patch replaces: the package changed, so the patch must be reviewed for its new version.
     #[error(
@@ -858,6 +871,7 @@ impl BuildError {
             BuildError::SettingsComponentMissing { .. } => "settings_component_missing",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
+            BuildError::WebTransform { .. } => "web_transform",
             BuildError::StalePatch { .. } => "stale_patch",
             BuildError::PatchPackage { .. } => "patch_package",
             BuildError::NativeAsset { .. } => "native_asset",
@@ -921,6 +935,7 @@ impl BuildError {
             | BuildError::ManifestImport { file, .. }
             | BuildError::ManifestBundle { file, .. }
             | BuildError::NativeTransform { file, .. }
+            | BuildError::WebTransform { file, .. }
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
@@ -1131,6 +1146,7 @@ mod tests {
             BuildError::SettingsComponentMissing { package: text(), id: text(), component: text(), file: text().into() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
+            BuildError::WebTransform { step: "worklets", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
             BuildError::PatchPackage { file: text(), reason: text() },
             BuildError::NativeAsset { file: text(), reason: text() },
@@ -1214,6 +1230,7 @@ mod tests {
                 | BuildError::SettingsComponentMissing { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
+                | BuildError::WebTransform { .. }
                 | BuildError::StalePatch { .. }
                 | BuildError::PatchPackage { .. }
                 | BuildError::NativeAsset { .. }

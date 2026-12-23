@@ -2,6 +2,8 @@ auth.accessTokenSeconds Start Org false - dev
 auth.apiTokenPrefix Start Org false - dev
 auth.apiTokens.defaultDays Start Org false - dev
 auth.apiTokens.maxPerUser Start Org false - dev
+auth.app.link Start Org false - dev
+auth.app.scheme Start Org false - dev
 auth.argon2.iterations Start Org false - dev
 auth.argon2.lanes Start Org false - dev
 auth.argon2.memoryKiB Start Org false - dev
@@ -54,6 +56,7 @@ channels.maxMessageBytes Deployment Org false --channels-max-message-bytes ignor
 channels.maxSubscriptions Deployment Org false --channels-max-subscriptions ignored
 channels.publishPerSecond Deployment Org false --channels-publish-per-second ignored
 channels.queueMessages Deployment Org false --channels-queue-messages ignored
+convert.backgroundWorkers Deployment Shard false --convert-background-workers ignored
 convert.cpuMs Deployment Shard false --convert-cpu-ms ignored
 convert.memoryMb Deployment Shard false --convert-memory-mb ignored
 convert.requireLandlock Deployment Shard false --convert-require-landlock ignored
@@ -130,6 +133,7 @@ rpc.maxInFlight Deployment Org false --rpc-max-in-flight ignored
 seed.clock Start Org false - dev
 seed.env Start Org false - dev
 seed.limitMs Start Org false - dev
+seed.utcOffsetMinutes Start Org false - dev
 serverCode.afterHookBacklog Deployment Org false --after-hook-backlog ignored
 serverCode.afterHookConcurrency Deployment Org false --after-hook-concurrency ignored
 serverCode.beforeCommitLimitMs Deployment Org false --before-commit-limit-ms ignored

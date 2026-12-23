@@ -174,8 +174,7 @@ fn field_order(compiled: &str) -> anyhow::Result<Vec<(String, Vec<String>)>> {
     Ok(collections
         .iter()
         .map(|(name, collection)| {
-            let fields =
-                collection.get("fields").and_then(serde_json::Value::as_object).map(|f| f.keys().cloned().collect()).unwrap_or_default();
+            let fields = collection.get("fields").and_then(serde_json::Value::as_object).map_or_default(|f| f.keys().cloned().collect());
             (name.clone(), fields)
         })
         .collect())

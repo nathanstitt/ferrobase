@@ -90,6 +90,7 @@ BuildError::NativeTransform { step: &'static str, file: String, reason: String }
 
 **Rules:**
 - Rolldown: input `virtual:one-entry-native`, `Platform::Neutral`, `OutputFormat::Iife`, no code splitting, `.js` as JSX, JSX automatic, target `es2020`, the prelude as `intro` with `__PLATFORM__` replaced, `keep_names: !minify`. `bundler.generate()`: this task writes no file.
+  - Later (G39): target `es2020` keeps async generators, and Hermes refuses them. Thus `render_chunk` also lowers all async functions and async generators on the chunk, as Metro's preset does.
 - Resolve: extensions for prefix in `[".<platform>", ".native", ""]` × `[.tsx, .ts, .jsx, .js]`, then `.mjs`, `.cjs`, `.json`; conditions `["react-native", "require"]`; main fields `["react-native", "browser", "main", "module"]`; alias fields `[["react-native"], ["browser"]]`, and the absorbed alias (G42).
 - Defines: the list of `spike native.rs` 285-301, with `ONE_APP_NAME` from the same source as the web build (`env::client_defines`), and the app's `FERROBASE_PUBLIC_` values. Refactor `env.rs` so that the platform is a parameter; the web values do not change.
 - Entry: routes from `routes::scan_routes` with a platform parameter. For native, a file with a `.web` suffix is not a route, and `.native`, `.ios` or `.android` (the platform's own) wins over the plain file. `+api` files are not routes.
@@ -458,3 +459,7 @@ These tasks need the iOS simulator and the Android emulator of `spike/answers2/V
 
 - Spec coverage: design section 8 steps 3, 5, 8, 9 and "Hermes bytecode" → Tasks 1 to 6; "Styling" on native → Tasks 9 to 12; fingerprint → Task 8; section 11 native e2e → Tasks 13, 14; Linux and the same id → Task 7. The spike's task list (`SUMMARY.md` 5b 1 to 16): 1 → Task 3; 2, 3 → Task 4; 4 to 9 → Tasks 9 to 12 and 14; 10 (dev mode) → out, Decision 8; 11 → Task 8; 12 → Tasks 13, 14; 13 → Task 13; 14 → out, Decision 8; 15, 16 → Tasks 6, 7.
 - Names: `Platform`, `NativeOptions`, `Bytecode`, `HermesCompiler`, `NativeManifest`, `build_native`, `fingerprint` are the same in every task that uses them.
+
+## Note: G47
+
+G47 (nb-g47): main fields are now Metro's `react-native`, `browser`, `main`; a tsconfig alias to a package directory resolves through `exports`, because the main fields gave a second copy of a dual package.

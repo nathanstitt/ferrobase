@@ -1383,7 +1383,8 @@ impl Pool {
             return Err(CallError::UnknownJob("seed_needs_seed_pool".to_string()));
         }
         let Some(place) = self.place(Class::Job).await else { return Err(CallError::Recreated("thread_ended")) };
-        let input = serde_json::json!({ "env": run.env.as_str(), "run": run.run }).to_string();
+        let clock = serde_json::json!({ "day": run.clock.day, "utcOffsetMinutes": run.clock.utc_offset_minutes });
+        let input = serde_json::json!({ "env": run.env.as_str(), "run": run.run, "clock": clock }).to_string();
         let call = TopCall {
             target: crate::TopTarget::Seed { package: package.clone(), run },
             input,

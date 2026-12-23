@@ -35,7 +35,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -281,6 +281,16 @@ struct Probe {
     joins: Arc<tokio::sync::RwLock<()>>,
     /// The `hello`s that wait at that gate now.
     at_join: AtomicUsize,
+    /// Each client text or binary frame takes a read guard between its read (from the socket or from the queue of
+    /// frames) and its handling; `Hub::hold_frame_handles` holds the write guard.
+    frames: Arc<tokio::sync::RwLock<()>>,
+    /// The client frames that wait at that gate now.
+    at_frame: AtomicUsize,
+    /// Each decision of a channel function rule takes a read guard between its join and its handling;
+    /// `Hub::hold_rule_decisions` holds the write guard.
+    decisions: Arc<tokio::sync::RwLock<()>>,
+    /// The decisions that wait at that gate now.
+    at_decision: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -297,6 +307,30 @@ async fn wait_at_join(hub: &Hub) {
     hub.slots.changed();
     drop(probe.joins.read().await);
     probe.at_join.fetch_sub(1, Ordering::SeqCst);
+    hub.slots.changed();
+}
+
+/// Waits while a test holds the gate of the frames (`Hub::hold_frame_handles`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_frame(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    wait_at_gate(hub, &probe.frames, &probe.at_frame).await;
+}
+
+/// Waits while a test holds the gate of the rule decisions (`Hub::hold_rule_decisions`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_decision(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    wait_at_gate(hub, &probe.decisions, &probe.at_decision).await;
+}
+
+/// Waits while a test holds `gate`, with one more in `count` for the time of the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_gate(hub: &Hub, gate: &tokio::sync::RwLock<()>, count: &AtomicUsize) {
+    count.fetch_add(1, Ordering::SeqCst);
+    hub.slots.changed();
+    drop(gate.read().await);
+    count.fetch_sub(1, Ordering::SeqCst);
     hub.slots.changed();
 }
 
@@ -421,6 +455,11 @@ struct Feed {
     /// leave a client that waits for commits that never come. (`Hub::close_all` reaches each task through its own
     /// watch, `Hub::stop`.)
     closer: oneshot::Sender<HubClose>,
+    /// True once the hub has taken the connection out of its index (a revoke, a raise, `Hub::close_all`, a connection
+    /// that fell behind, the end of the task). `Index::remove` sets it under the lock of the index, so a task that reads
+    /// it after the call that dropped it returned sees the drop. The task reads it before it handles each client frame
+    /// and each queued item, before it sends (`HubEnd::now`, `serve`), and before it publishes (`Connection::publish_now`).
+    dropped: Arc<AtomicBool>,
     /// The user of the connection, for the index.
     user: UserId,
     /// The session or the API token of the connection.
@@ -436,6 +475,8 @@ struct Feed {
 struct FeedReceiver {
     commits: mpsc::Receiver<Arc<Commit>>,
     closed: oneshot::Receiver<HubClose>,
+    /// `Feed::dropped`.
+    dropped: Arc<AtomicBool>,
 }
 
 /// The connections that receive commits, and the indexes of 1c spec section 9.4: from a session id, an API token id
@@ -482,8 +523,10 @@ impl Index {
         self.feeds.insert(id, feed);
     }
 
+    /// Each way out of the index goes through here, under its lock: so each sets the connection's drop flag.
     fn remove(&mut self, id: u64) -> Option<Feed> {
         let feed = self.feeds.remove(&id)?;
+        feed.dropped.store(true, Ordering::SeqCst);
         match &feed.binding {
             Binding::Session(session) => unlink(&mut self.by_session, session, id),
             Binding::ApiToken(token) => unlink(&mut self.by_token, token, id),
@@ -519,7 +562,7 @@ where
     K: std::hash::Hash + Eq + std::borrow::Borrow<Q>,
     Q: std::hash::Hash + Eq + ?Sized,
 {
-    map.get(key).map(|set| set.iter().copied().collect()).unwrap_or_default()
+    map.get(key).map_or_default(|set| set.iter().copied().collect())
 }
 
 /// The connections of one server and the database they use. Each commit goes to every connection
@@ -999,6 +1042,37 @@ impl Hub {
         self.slots.probe.at_join.load(Ordering::SeqCst)
     }
 
+    /// Makes each client text or binary frame wait between its read (from the socket or from the queue of frames) and
+    /// its handling, until the guard is dropped. A test hook: a revoke in that gap must still refuse the frame.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_frame_handles(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.frames.clone().write_owned().await
+    }
+
+    /// The client frames that wait at the gate of [`Hub::hold_frame_handles`] now. A test reading; [`Hub::until`] sees
+    /// each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn frames_at_handle(&self) -> usize {
+        self.slots.probe.at_frame.load(Ordering::SeqCst)
+    }
+
+    /// Makes each decision of a channel function rule wait between its join and its handling (the publish of the `chpub`
+    /// frames that waited for it, or the `chready` of a `chsub`), until the guard is dropped. A test hook: a revoke in that
+    /// gap must still discard the waiting publishes.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_rule_decisions(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.decisions.clone().write_owned().await
+    }
+
+    /// The rule decisions that wait at the gate of [`Hub::hold_rule_decisions`] now. A test reading; [`Hub::until`] sees
+    /// each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn rule_decisions_at_handle(&self) -> usize {
+        self.slots.probe.at_decision.load(Ordering::SeqCst)
+    }
+
     /// The connection tasks that wait at the gate of [`Hub::hold_closes`] now: each has sent its close frame. A test
     /// reading; [`Hub::until`] sees each change.
     #[cfg(feature = "test-support")]
@@ -1378,15 +1452,22 @@ impl Hub {
     ) -> Result<(Registration, FeedReceiver, u64), (u16, &'static str)> {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
         let mut index = locked(&self.connections);
         if let Some(stopped) = self.stopped() {
             return Err(stopped);
         }
         let joined = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.clone(), hello: hello.clone(), joined });
+        let feed =
+            Feed { commits, closer, dropped: dropped.clone(), user: user.clone(), binding: binding.clone(), hello: hello.clone(), joined };
+        index.insert(id, feed);
         let revokes = index.revokes;
         drop(index);
-        Ok((Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }, revokes))
+        Ok((
+            Registration { connections: self.connections.clone(), id },
+            FeedReceiver { commits: commits_receiver, closed, dropped },
+            revokes,
+        ))
     }
 
     /// Closes each connection that `ids` finds in the index, under its lock, with `close`.
@@ -2222,6 +2303,8 @@ pub(crate) struct Connection {
     pub(crate) session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
+    /// `Feed::dropped` of the feed that the task loop took from `new_commits` (the same `hello` as its `closed`).
+    dropped: Option<Arc<AtomicBool>>,
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
     /// The commits that came while a pending query (of a `sub`, an `agg` or a `keys`) waited for its permit or
@@ -3078,6 +3161,12 @@ impl Connection {
     /// Publishes `data` from the subscription `id`, whose checks passed: `from` is the user of the connection (spec 9.2
     /// step 3), and the subscription itself does not get it.
     fn publish_now(&self, id: &str, data: serde_json::Value) {
+        // A connection that the hub dropped publishes nothing: the `chpub` frames that waited for a function rule's
+        // decision (handled in a later turn) would else reach the other subscribers after the revoke returned. They are
+        // discarded; the next turn closes with the hub's code.
+        if self.dropped.as_deref().is_some_and(|dropped| dropped.load(Ordering::SeqCst)) {
+            return;
+        }
         let (Some(session), Some(subscription)) = (self.session.as_ref(), self.channel_subs.get(id)) else { return };
         let from = Some(session.user.id.as_str().to_string());
         self.hub.publish(&subscription.channel, subscription.key.as_deref(), data, from, Some((self.id, id.to_string())));
@@ -4200,7 +4289,7 @@ impl Connection {
                 let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
                 span.record("node_rows", node_rows(expanded.as_deref()));
                 // The user's own terms only (1d spec 8.2, decision 30): the member leaks nothing.
-                let ignored = search.as_ref().map(|search| search.ignored().to_vec()).unwrap_or_default();
+                let ignored = search.as_ref().map_or_default(|search| search.ignored().to_vec());
                 (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded, ignored }, window)
             }
             Answer::Delta { since, delta, window } => {
@@ -5037,6 +5126,51 @@ async fn close_dropped(socket: &mut Socket, connection: &mut Connection, revoke:
     }
 }
 
+/// An end of a connection that the hub made, read with no wait: the ends of the first arms of the loop of `serve`
+/// (`hub_stopped`, `generation_closed`, `dropped_by_hub`), in their order.
+enum HubEnd {
+    Stopped(u16, &'static str),
+    Generation,
+    Dropped(Option<HubClose>),
+}
+
+impl HubEnd {
+    /// The end that the hub made, or `None`. Each call of the hub that has returned is seen: `Hub::close_all` and
+    /// `Hub::close_generation` set their watch, and each drop from the index (a revoke, a raise, a connection that fell
+    /// behind) sets `dropped` under the lock of the index.
+    fn now(
+        stop: &watch::Receiver<Option<(u16, &'static str)>>,
+        generation_closes: &watch::Receiver<u64>,
+        dropped: Option<&AtomicBool>,
+        closed: &mut Option<oneshot::Receiver<HubClose>>,
+        connections: &Connections,
+    ) -> Option<HubEnd> {
+        if let Some((code, reason)) = *stop.borrow() {
+            return Some(HubEnd::Stopped(code, reason));
+        }
+        // An error is a hub that has gone, which cannot be while this task holds it.
+        if generation_closes.has_changed().unwrap_or(false) {
+            return Some(HubEnd::Generation);
+        }
+        if !dropped.is_some_and(|dropped| dropped.load(Ordering::SeqCst)) {
+            return None;
+        }
+        // The flag is set before the close is sent, both under the lock of the index: once the lock is free, the close
+        // of a revoke is in the channel. A feed dropped with no close (one that fell behind) gives none.
+        drop(locked(connections));
+        Some(HubEnd::Dropped(closed.as_mut().and_then(|closed| closed.try_recv().ok())))
+    }
+
+    /// Closes the socket with the code and the reason of this end, as the arm of the loop does.
+    async fn close(self, socket: &mut Socket, connection: &mut Connection, commit_buffer: usize) {
+        match self {
+            HubEnd::Stopped(code, reason) => close(socket, connection, code, reason).await,
+            HubEnd::Generation => close(socket, connection, GENERATION_CHANGED.code, GENERATION_CHANGED.reason).await,
+            HubEnd::Dropped(revoke) => close_dropped(socket, connection, revoke, commit_buffer).await,
+        }
+    }
+}
+
 fn log_dropped(commit_buffer: usize) {
     tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
 }
@@ -5168,10 +5302,16 @@ async fn read_until_client_close(socket: &mut Socket, hub: &Hub) {
     }
 }
 
-/// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`.
-async fn send_all(socket: &mut Socket, messages: Vec<ServerMessage>, patience: std::time::Duration) -> bool {
+/// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`. Once
+/// the hub has dropped the connection (`dropped`, also during the send), only `error` frames go out: no data goes to
+/// a connection that a revoke ended. An `error` carries no row, and it can be the answer that ended the connection (a
+/// refused `token` frame ends its own session).
+async fn send_all(socket: &mut Socket, messages: Vec<ServerMessage>, patience: std::time::Duration, dropped: Option<&AtomicBool>) -> bool {
     let send = async {
         for message in messages {
+            if dropped.is_some_and(|dropped| dropped.load(Ordering::SeqCst)) && !matches!(message, ServerMessage::Error { .. }) {
+                continue;
+            }
             let Ok(text) = serde_json::to_string(&message) else { return false };
             if socket.send(Message::text(text)).await.is_err() {
                 return false;
@@ -5200,6 +5340,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         hub,
         session: None,
         new_commits: None,
+        dropped: None,
         commits: None,
         queued: VecDeque::new(),
         pending: None,
@@ -5235,6 +5376,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_frame = opened;
     loop {
+        // An end of the hub that came during the last turn (while an arm of the select below ran, or after the select had
+        // polled its first arms) closes now, before the queued work: no queued commit or frame is handled after it.
+        if let Some(end) = HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections) {
+            end.close(&mut socket, &mut connection, commit_buffer).await;
+            break;
+        }
         // A socket with no session must send a valid `hello` within the pre-hello time of its opening,
         // whatever else it sends; after that, the idle time runs from the last frame.
         let (deadline, reason) = match connection.session {
@@ -5253,6 +5400,14 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         let queued_work = if let Some(commit) = connection.next_queued_commit() {
             Some(connection.handle_commit(commit).await)
         } else if let Some(frame) = connection.next_queued_frame() {
+            #[cfg(feature = "test-support")]
+            wait_at_frame(&connection.hub).await;
+            if let Some(end) =
+                HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
+            {
+                end.close(&mut socket, &mut connection, commit_buffer).await;
+                break;
+            }
             Some(match frame {
                 QueuedFrame::Text(text) => connection.on_text(&text).await,
                 QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
@@ -5339,6 +5494,19 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
+                let client_frame = matches!(frame, Some(Ok(Message::Text(_) | Message::Binary(_))));
+                #[cfg(feature = "test-support")]
+                if client_frame {
+                    wait_at_frame(&connection.hub).await;
+                }
+                // The biased select polled the arms of the hub first, and they were pending; an end that came after
+                // that poll (a revoke that returned while this frame was read) must still refuse the frame.
+                if client_frame
+                    && let Some(end) = HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
+                {
+                    end.close(&mut socket, &mut connection, commit_buffer).await;
+                    break;
+                }
                 match frame {
                     None | Some(Ok(Message::Close(_))) => break,
                     Some(Err(failure)) => {
@@ -5380,6 +5548,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // The decision of a function rule: of a `chsub` (its `chready` or its refusal), or of the first `chpub` of a
             // subscription (the publishes that waited for it, or their refusals).
             Some(ended) = connection.channel_rules.join_next(), if !connection.channel_rules.is_empty() => {
+                #[cfg(feature = "test-support")]
+                wait_at_decision(&connection.hub).await;
                 connection.channel_decided(ended)
             }
             // The ping before the channel queue: on a busy channel the queue can be ready at each turn, and a silent client
@@ -5413,6 +5583,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         if let Some(feed) = connection.new_commits.take() {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
+            connection.dropped = Some(feed.dropped);
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes
@@ -5420,7 +5591,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         // out before the close.
         let sent = tokio::select! {
             biased;
-            sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
+            sent = send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()) => sent,
             (code, reason) = hub_stopped(&mut stop) => {
                 close(&mut socket, &mut connection, code, reason).await;
                 break;

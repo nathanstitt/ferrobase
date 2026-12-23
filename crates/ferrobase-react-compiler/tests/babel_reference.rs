@@ -288,7 +288,7 @@ fn babel_summary(file: &str, events: &[Value]) -> Value {
     let (mut opted_out, mut skipped, mut notes) = (0, SkippedSummary::new(), BTreeSet::new());
     for event in events {
         let category = event["category"].as_str().unwrap_or("pipeline-error").to_string();
-        let places: Vec<(u64, u64)> = event["places"].as_array().map(|list| list.iter().filter_map(place).collect()).unwrap_or_default();
+        let places: Vec<(u64, u64)> = event["places"].as_array().map_or_default(|list| list.iter().filter_map(place).collect());
         match event["kind"].as_str() {
             Some("compiled") => {}
             Some("opted-out") => opted_out += 1,

@@ -124,7 +124,7 @@ fn compile_all(root: &Path, files: &[PathBuf]) -> Vec<(String, FileOutcome)> {
 
 fn compile_one(name: &str, source: &str) -> FileOutcome {
     let reasons = |skipped: Vec<ferrobase_react_compiler::Skipped>| -> Vec<String> {
-        skipped.into_iter().map(|s| s.diagnostics.first().map(|d| d.reason.clone()).unwrap_or_default()).collect()
+        skipped.into_iter().map(|s| s.diagnostics.first().map_or_default(|d| d.reason.clone())).collect()
     };
     match compile(&Input { name, source, map: false, options: OPTIONS }) {
         Outcome::Compiled { code, skipped, .. } => FileOutcome::Compiled { caches: cache_sizes(&code), skipped: reasons(skipped) },

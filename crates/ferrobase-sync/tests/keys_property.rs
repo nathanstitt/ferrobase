@@ -912,7 +912,7 @@ impl Reference {
             let key = segment_key(parent_collection, &parent_paths, segment);
             let set = self.set_index(&key);
             let capped: BTreeSet<String> =
-                node.get("capped").and_then(Value::as_array).map(|ids| ids.iter().filter_map(text).collect()).unwrap_or_default();
+                node.get("capped").and_then(Value::as_array).map_or_default(|ids| ids.iter().filter_map(text).collect());
             for parent in &parents {
                 if let Some(value) = link_value(parent, segment)
                     && !capped.contains(&value)
@@ -990,8 +990,7 @@ impl Reference {
         for set in 0..self.sets.len() {
             let new: Vec<String> = needed
                 .get(&set)
-                .map(|counts| counts.keys().filter(|value| !self.sets[set].values.contains_key(*value)).cloned().collect())
-                .unwrap_or_default();
+                .map_or_default(|counts| counts.keys().filter(|value| !self.sets[set].values.contains_key(*value)).cloned().collect());
             for value in &new {
                 self.kept.remove(&(set, value.clone()));
             }
@@ -1707,17 +1706,13 @@ impl Run<'_> {
         let mut truth = Truth::default();
         for (id, root) in &reference.roots {
             let fresh = self.server().rows_of(user, NOTES, &root.filter).unwrap();
-            let held: BTreeMap<String, Value> = reference
-                .store
-                .get("notes")
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter(|(_, entry)| entry.holders.contains(&Holder::Root(id.clone())))
-                        .map(|(row, entry)| (row.clone(), entry.row.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let held: BTreeMap<String, Value> = reference.store.get("notes").map_or_default(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, entry)| entry.holders.contains(&Holder::Root(id.clone())))
+                    .map(|(row, entry)| (row.clone(), entry.row.clone()))
+                    .collect()
+            });
             assert!(held == fresh, "{ROOT} {who} root {id} {:?}: {DIFFERS}:\nheld  {held:?}\nfresh {fresh:?}", root.filter);
             let rows: Vec<Value> = fresh.values().cloned().collect();
             truth.rows.entry("notes").or_default().extend(fresh);
@@ -1747,17 +1742,13 @@ impl Run<'_> {
             }
             let fresh: BTreeMap<String, Value> =
                 self.query_keys(user, &state.key, &values).iter().map(|row| (id_of(row), comparable(state.key.collection, row))).collect();
-            let held: BTreeMap<String, Value> = reference
-                .store
-                .get(state.key.collection)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter(|(_, entry)| entry.holders.iter().any(|holder| matches!(holder, Holder::Key(of, _) if *of == set)))
-                        .map(|(row, entry)| (row.clone(), comparable(state.key.collection, &entry.row)))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let held: BTreeMap<String, Value> = reference.store.get(state.key.collection).map_or_default(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, entry)| entry.holders.iter().any(|holder| matches!(holder, Holder::Key(of, _) if *of == set)))
+                    .map(|(row, entry)| (row.clone(), comparable(state.key.collection, &entry.row)))
+                    .collect()
+            });
             assert!(held == fresh, "{KEY_ROWS} {who} key set {:?}: {DIFFERS}:\nheld  {held:?}\nfresh {fresh:?}", state.key);
         }
         let collections: BTreeSet<&str> = reference.store.keys().chain(truth.rows.keys()).copied().collect();
@@ -1765,8 +1756,7 @@ impl Run<'_> {
             let held: BTreeMap<String, Value> = reference
                 .store
                 .get(collection)
-                .map(|entries| entries.iter().map(|(id, entry)| (id.clone(), comparable(collection, &entry.row))).collect())
-                .unwrap_or_default();
+                .map_or_default(|entries| entries.iter().map(|(id, entry)| (id.clone(), comparable(collection, &entry.row))).collect());
             let due = truth.rows.get(collection).cloned().unwrap_or_default();
             assert!(held == due, "{STORE} {who} the store of {collection}: {DIFFERS}:\nheld  {held:?}\ntruth {due:?}");
         }
@@ -1886,7 +1876,7 @@ impl Run<'_> {
         let reference = &self.conns[conn].reference;
         let me = self.conns[conn].user.id.as_str().to_string();
         let rows = |collection: &str| -> Vec<Value> {
-            reference.store.get(collection).map(|entries| entries.values().map(|entry| entry.row.clone()).collect()).unwrap_or_default()
+            reference.store.get(collection).map_or_default(|entries| entries.values().map(|entry| entry.row.clone()).collect())
         };
         let (notes, comments) = (rows("notes"), rows("comments"));
         let candidates: Vec<&Value> = notes

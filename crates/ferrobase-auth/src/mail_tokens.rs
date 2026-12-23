@@ -5,7 +5,15 @@
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use zeroize::Zeroizing;
 
-use crate::{AuthError, AuthResult, random, service::Actor, service::Auth, sessions::storage, settings::AuthSettings};
+use crate::{
+    AuthError, AuthResult,
+    app_link::{AppPage, open_url},
+    random,
+    service::Actor,
+    service::Auth,
+    sessions::storage,
+    settings::AuthSettings,
+};
 
 /// The kind of a mail token (spec 15.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +51,17 @@ impl MailTokenKind {
         }
     }
 
+    /// The page of the hand-off to the app of this kind.
+    #[must_use]
+    pub fn page(self) -> AppPage {
+        match self {
+            MailTokenKind::Reset => AppPage::Reset,
+            MailTokenKind::Verify => AppPage::Verify,
+            MailTokenKind::EmailChange => AppPage::EmailChange,
+            MailTokenKind::Invite => AppPage::Invite,
+        }
+    }
+
     /// The life of a token of this kind, in milliseconds (spec 15.3, 24.3).
     #[must_use]
     pub fn life_ms(self, settings: &AuthSettings) -> i64 {
@@ -57,9 +76,14 @@ impl MailTokenKind {
 }
 
 /// The link of `token` of `kind`: the URL template of the kind (`auth.urls.*`) with the token after `#`; `None` when the
-/// app set no template, and the mail then holds the bare token (spec 15.2).
+/// app set no template, and the mail then holds the bare token (spec 15.2). With the hand-off to the app on
+/// (`auth.app.*`), the link is the page of the server that offers the app, with or without a template: a mail never
+/// holds the token in a link of the app scheme.
 #[must_use]
 pub fn link(kind: MailTokenKind, settings: &AuthSettings, token: &str) -> Option<String> {
+    if settings.app.is_some() {
+        return Some(open_url(&settings.public_origin(), kind.page(), token));
+    }
     let urls = &settings.urls;
     let template = match kind {
         MailTokenKind::Reset => urls.reset.as_ref(),

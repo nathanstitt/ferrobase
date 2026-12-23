@@ -20,6 +20,8 @@ mod generate_app;
 #[path = "common/key_routes.rs"]
 mod key_routes;
 mod log_lines;
+#[path = "common/mailproto_server.rs"]
+mod mailproto_server;
 #[path = "../../ferrobase-build/tests/support/native_app.rs"]
 #[allow(dead_code, reason = "this binary uses a part of the native app helpers")]
 mod native_app;
@@ -101,6 +103,12 @@ mod logs_cli;
 mod mail_app;
 mod mail_serve;
 mod mail_smtp;
+mod mailproto;
+mod mailproto_extract;
+mod mailproto_migration;
+mod mailproto_reads;
+mod mailproto_search;
+mod mailproto_seed;
 mod memory_check;
 mod migrate;
 mod migrate_peers;
@@ -188,3 +196,4 @@ mod two_apps;
 mod types_command;
 mod types_packages;
 mod user_fields;
+mod utc_zone;

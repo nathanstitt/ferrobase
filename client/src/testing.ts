@@ -13,6 +13,13 @@ export interface TestServer {
      * port, plain (no TLS). A test connects with `node:net`: `net.connect(server.listeners['notes.hello'])`.
      */
     readonly listeners: Readonly<Record<string, ListenerAddress>>
+    /**
+     * The start of the seed clock, when the app has a seed (else `undefined`): `day` is its UTC day `YYYY-MM-DD` and
+     * `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day; midnight of
+     * `2026-01-01` for `fixed`); `utcOffsetMinutes` is `seed.utcOffsetMinutes` (0 by default). A test anchors its expected
+     * dates on it.
+     */
+    readonly seed?: SeedStart
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
@@ -49,6 +56,17 @@ export interface ListenerAddress {
     readonly host: string
     readonly port: number
 }
+
+/** The `seed` of a `TestServer`. */
+export interface SeedStart {
+    readonly day: string
+    readonly startMs: number
+    /** `seed.utcOffsetMinutes`: the minutes that the seed's local midnight comes before UTC midnight, -840 to 840. */
+    readonly utcOffsetMinutes: number
+}
+
+/** The most minutes of `seed.utcOffsetMinutes` either side of UTC. */
+const MAX_UTC_OFFSET_MINUTES = 840
 
 /** A user that `TestServer.signIn` made. */
 export interface SignedIn {
@@ -102,11 +120,38 @@ function listenersOf(event: object): Record<string, ListenerAddress> {
     return listeners
 }
 
+/**
+ * The `seed` of a ready line (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes}`), or
+ * `undefined` when the line has none. A value of another shape throws: the harness does not guess the day of a seed.
+ */
+function seedOf(event: object): SeedStart | undefined {
+    if (!('seed' in event) || event.seed === undefined) return undefined
+    const given = event.seed
+    if (
+        typeof given !== 'object' ||
+        given === null ||
+        !('day' in given) ||
+        typeof given.day !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(given.day) ||
+        !('startMs' in given) ||
+        typeof given.startMs !== 'number' ||
+        !Number.isSafeInteger(given.startMs) ||
+        !('utcOffsetMinutes' in given) ||
+        typeof given.utcOffsetMinutes !== 'number' ||
+        !Number.isInteger(given.utcOffsetMinutes) ||
+        Math.abs(given.utcOffsetMinutes) > MAX_UTC_OFFSET_MINUTES
+    ) {
+        throw new Error(`the ready line has a seed that is not {day, startMs, utcOffsetMinutes}: ${JSON.stringify(given)}`)
+    }
+    return { day: given.day, startMs: given.startMs, utcOffsetMinutes: given.utcOffsetMinutes }
+}
+
 /** What `launch` gives once the child printed its ready line. */
 interface Launched {
     child: ChildProcess
     url: string
     listeners: Record<string, ListenerAddress>
+    seed: SeedStart | undefined
     exited: Promise<Exit>
     stderr: () => string
 }
@@ -149,14 +194,16 @@ function launch(binary: string, args: string[]): Promise<Launched> {
             }
             if (!isReady(event)) return
             let listeners: Record<string, ListenerAddress>
+            let seed: SeedStart | undefined
             try {
                 listeners = listenersOf(event)
+                seed = seedOf(event)
             } catch (error) {
                 child.kill('SIGTERM')
                 rejectStart(error)
                 return
             }
-            resolveStart({ child, url: event.url, listeners, exited, stderr: () => stderr })
+            resolveStart({ child, url: event.url, listeners, seed, exited, stderr: () => stderr })
         })
     })
 }
@@ -205,10 +252,11 @@ export async function startServer(options: { app: string; prebuilt?: string; env
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
-    const { child, url, listeners, exited, stderr } = await launch(binary, args)
+    const { child, url, listeners, seed, exited, stderr } = await launch(binary, args)
     return {
         url,
         listeners,
+        seed,
         fetch: (path, init) => fetch(new URL(path, url), init),
         jobs: {
             async idle() {

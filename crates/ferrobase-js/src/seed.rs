@@ -47,13 +47,25 @@ impl SeedEnv {
     }
 }
 
-/// What a seed call knows of its run: the environment and the run number of `_seed_runs`.
+/// What a seed call knows of its run: the environment, the run number of `_seed_runs` and the anchor of the seed clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedRunInfo {
     /// The environment of the run.
     pub env: SeedEnv,
     /// The number of the run in `_seed_runs`.
     pub run: i64,
+    /// The anchor of `ctx.clock`: the same for each package of the run.
+    pub clock: SeedClockInfo,
+}
+
+/// The anchor of the seed clock of a run (plan seed dates, ruling 10). A JS seed gets it as `ctx.clock`; the JS checks
+/// each value again when a seed calls `ctx.clock.at` or `ctx.clock.dayAt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedClockInfo {
+    /// The anchor day, `YYYY-MM-DD`: the UTC day of the start of the seed clock.
+    pub day: String,
+    /// Midnight of the anchor day is UTC midnight minus this number of minutes (`seed.utcOffsetMinutes`).
+    pub utc_offset_minutes: i16,
 }
 
 /// A future that the seed services give.

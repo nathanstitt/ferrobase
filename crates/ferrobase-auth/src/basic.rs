@@ -883,9 +883,9 @@ mod write_tests {
     async fn run_sql(auth: &TestAuth, sql: &'static str, delete: Option<String>) {
         let database = auth.database().clone();
         ferrobase_spawn::spawn_blocking(move || {
-            let ops = delete
-                .map(|id| vec![Op::Delete { collection: CollectionName::parse("app_passwords").expect("the name"), id: id.into() }])
-                .unwrap_or_default();
+            let ops = delete.map_or_default(|id| {
+                vec![Op::Delete { collection: CollectionName::parse("app_passwords").expect("the name"), id: id.into() }]
+            });
             database.system_write(ops, move |tx| {
                 if !sql.is_empty() {
                     tx.execute(sql, [])?;
