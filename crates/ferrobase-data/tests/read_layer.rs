@@ -4,28 +4,37 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use ferrobase_data::{
-    CollectionName, Database, DbError, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Options, PackageAccess, PackageName, Piece, Schema, SqlRow,
-    SqlScope, SqlValue, Statement, User, test_id, test_user,
+    CollectionName, Database, DbError, MAX_READ_PIECES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Options, PackageAccess, PackageName, Piece,
+    Schema, SqlRow, SqlScope, SqlValue, Statement, User, test_id, test_user,
 };
 
 use crate::{auth_fixture, support};
 
-/// `notes` (no rule) and `mine` (the rows of the user).
-const APP: &str = r#"{
+/// `notes` (no rule), `mine` (the rows of the user; its field `books_notes` has the name of a table) and `wide` (60
+/// fields of long names: a long fragment).
+fn app() -> String {
+    let wide: Vec<String> = (0..60).map(|n| format!(r#""f{n:02}_{}": {{ "type": "text", "required": false }}"#, "x".repeat(120))).collect();
+    format!(
+        r#"{{
     "formatVersion": 6,
-    "collections": {
-        "notes": {
-            "fields": { "title": { "type": "text", "required": false }, "n": { "type": "int", "required": false } },
+    "collections": {{
+        "notes": {{
+            "fields": {{ "title": {{ "type": "text", "required": false }}, "n": {{ "type": "int", "required": false }} }},
             "indexes": [],
-            "rules": { "read": {} }
-        },
-        "mine": {
-            "fields": { "owner": { "type": "text", "required": false }, "body": { "type": "text", "required": false } },
+            "rules": {{ "read": {{}} }}
+        }},
+        "mine": {{
+            "fields": {{ "owner": {{ "type": "text", "required": false }}, "body": {{ "type": "text", "required": false }},
+                "books_notes": {{ "type": "text", "required": false }} }},
             "indexes": [],
-            "rules": { "read": { "owner": { "_eq": { "_user": "id" } } } }
-        }
-    }
-}"#;
+            "rules": {{ "read": {{ "owner": {{ "_eq": {{ "_user": "id" }} }} }} }}
+        }},
+        "wide": {{ "fields": {{ {} }}, "indexes": [], "rules": {{ "read": {{}} }} }}
+    }}
+}}"#,
+        wide.join(", ")
+    )
+}
 
 fn books() -> PackageName {
     PackageName::parse("books").unwrap()
@@ -36,7 +45,7 @@ fn name(address: &str) -> CollectionName {
 }
 
 fn schema() -> Schema {
-    Schema::from_compiled(&books(), APP).unwrap()
+    Schema::from_compiled(&books(), &app()).unwrap()
 }
 
 /// The scope of code of `books`, with no peer.
@@ -242,6 +251,25 @@ fn the_sizes_of_a_statement_are_bounded() {
     }
     let message = refused(read(&db, &pieces, &[]), "forbidden_sql", None, "made statement");
     assert!(message.contains("longer than 2097152 bytes"), "{message}");
+    // The assembly stops as soon as the text passes 2 MiB: a piece list (at the piece limit) whose fragments would make
+    // hundreds of MB is refused while it is made, not after.
+    let (wide, _) = db.fragment_for_tests(&user("u1"), &name("books/wide")).unwrap();
+    let mut pieces = vec![text("SELECT 1 AS a FROM "), table("books/wide")];
+    while pieces.len() < MAX_READ_PIECES {
+        pieces.push(text(","));
+        pieces.push(table("books/wide"));
+    }
+    pieces.truncate(MAX_READ_PIECES);
+    let tables = pieces.iter().filter(|piece| matches!(piece, Piece::Table(_))).count();
+    assert!(tables * wide.len() > 400_000_000, "{} bytes", tables * wide.len());
+    let message = refused(read(&db, &pieces, &[]), "forbidden_sql", None, "wide");
+    assert!(message.contains("longer than 2097152 bytes while it is made"), "{message}");
+    // The pieces of one statement: at most 65,536.
+    let mut pieces = vec![text("SELECT 1 AS a")];
+    pieces.resize(MAX_READ_PIECES + 1, text(""));
+    refused(read(&db, &pieces, &[]), "invalid_request", None, "pieces");
+    pieces.truncate(MAX_READ_PIECES);
+    assert_eq!(read(&db, &pieces, &[]).unwrap().len(), 1);
     // Values: at most 32,766, the values of the fragments included.
     let values = |count: usize| -> (Vec<Piece>, Vec<SqlValue>) {
         let mut pieces = vec![text("SELECT 1 AS a WHERE 1 NOT IN (")];
@@ -274,6 +302,7 @@ fn a_like_pattern_is_at_most_1000_bytes() {
     let like = |pattern: String| read(&db, &[text("SELECT 'a' LIKE "), Piece::Value(0), text(" AS m")], &[SqlValue::Text(pattern)]);
     assert_eq!(like("a".repeat(1000)).unwrap()[0]["m"], 0);
     let failure = like("a".repeat(1001)).unwrap_err();
+    assert_eq!(failure.code, "storage", "{failure:?}");
     assert!(failure.message.contains("LIKE or GLOB pattern too complex"), "{failure:?}");
 }
 
@@ -313,6 +342,11 @@ fn each_name_of_a_piece_is_checked_in_rust() {
         (alias("books_notes"), "invalid_request"),
         (alias("BOOKS_NOTES"), "invalid_request"),
         (alias("a\"b"), "invalid_request"),
+        (alias("_x"), "invalid_request"),
+        (alias("_"), "invalid_request"),
+        (alias("sqlite_x"), "invalid_request"),
+        (alias("SQLITE_SCHEMA"), "invalid_request"),
+        (field("books/mine", "books_notes"), "invalid_request"),
         (Piece::Value(3), "invalid_request"),
         (table("other/things"), "collection_not_a_peer"),
         (field("other/things", "title"), "collection_not_a_peer"),
@@ -346,10 +380,48 @@ fn a_piece_never_joins_the_token_of_the_text_beside_it() {
     // `"a"` and `"b"` joined would be one name `a"b`.
     let pieces = [text("SELECT 1 AS "), Piece::Alias("a".into()), text("\"b\"")];
     let joined = read(&db, &pieces, &[]);
-    assert!(joined.as_ref().map_or(true, |rows| !rows[0].contains_key("a\"b")), "an alias and a quoted name stay two names: {joined:?}");
+    let failure = joined.expect_err("an alias and a quoted name stay two names, a syntax error");
+    assert_eq!(failure.code, "storage", "{failure:?}");
+    assert!(failure.message.contains("syntax error"), "{failure:?}");
     // With the spaces, the pieces work beside text.
     let pieces = [text("SELECT "), Piece::Value(0), text("+5 AS "), Piece::Alias("n".into()), text("")];
     assert_eq!(read(&db, &pieces, &[SqlValue::Int(1)]).unwrap()[0]["n"], 6);
+}
+
+/// Two text pieces side by side never join: a word, a string, a quoted name or a blob cannot span two pieces. Joined, the
+/// first case would read the raw table of a fragment of the statement, with no rule and no mask.
+#[test]
+fn adjacent_text_pieces_never_join() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let cases = [
+        (
+            "a table word split over two pieces",
+            vec![text("SELECT count(*) AS c FROM main.books_"), text("notes, "), table("books/notes"), text(" AS x")],
+        ),
+        ("X and a string", vec![text("SELECT length(X"), text("'ab') AS n")]),
+        ("two strings", vec![text("SELECT 'a'"), text("'b' AS s")]),
+    ];
+    let joined: Vec<(&str, Vec<SqlRow>)> =
+        cases.iter().filter_map(|(what, pieces)| read(&db, pieces, &[]).ok().map(|rows| (*what, rows))).collect();
+    assert!(joined.is_empty(), "these joined into one token: {joined:?}");
+}
+
+/// The error of a statement that SQLite cannot prepare holds SQLite's message, never the made text: the fragment SQL
+/// (the rule and the facts of the user that it holds) does not reach server code, which can forward the error.
+#[test]
+fn a_prepare_error_holds_no_text_of_a_fragment() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = open(dir.path());
+    let pieces = [text("SELECT FROM "), table("books/mine"), text(" AS x")];
+    for result in [read(&db, &pieces, &[]), db.explain_once_for_tests(&user("u1"), &scope(), &pieces, &[])] {
+        let failure = result.expect_err("a syntax error");
+        assert_eq!(failure.code, "storage", "{failure:?}");
+        assert!(failure.message.contains("syntax error"), "{failure:?}");
+        for part in ["main.\"", "r.\"", "owner", "books_mine", " at offset"] {
+            assert!(!failure.message.contains(part), "{part}: {}", failure.message);
+        }
+    }
 }
 
 /// The fragment of a collection holds the read rule of the user: a statement reads only the rows that the user may read.

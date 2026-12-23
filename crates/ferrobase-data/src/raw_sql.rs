@@ -758,8 +758,9 @@ pub(crate) fn stopped_read(stopped: Option<&Arc<AtomicBool>>, error: &rusqlite::
 /// The error of a failed prepare. The progress handler runs during a prepare too: a prepare that it stopped is the
 /// fatal `hook_timeout` of a stopped step (the time of the transaction is over, so its next request would fail at
 /// once). A text longer than SQLite's limit (`max_text` bytes) is `forbidden_sql`. Any other failure (a syntax error,
-/// an unknown table) is a `storage` refusal: nothing ran, and the transaction goes on.
-fn prepare_error(error: &rusqlite::Error, limit: Limit, max_text: usize) -> RawFailure {
+/// an unknown table) is a `storage` refusal: nothing ran, and the transaction goes on; `detail` gives the text of its
+/// cause.
+fn prepare_error(error: &rusqlite::Error, limit: Limit, max_text: usize, detail: Detail) -> RawFailure {
     match error.sqlite_error_code() {
         Some(ErrorCode::OperationInterrupted) => {
             tracing::error!(
@@ -770,8 +771,28 @@ fn prepare_error(error: &rusqlite::Error, limit: Limit, max_text: usize) -> RawF
             RawFailure::Fatal(WriteError::HookTimeout { limit })
         }
         Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {max_text} bytes")),
-        _ => refused("storage", format!("the statement cannot be prepared: {error}{}", sqlite_codes(error)), None),
+        _ => refused("storage", format!("the statement cannot be prepared: {}", detail(error)), None),
     }
+}
+
+/// How the cause of a failure of SQLite becomes text.
+pub(crate) type Detail = fn(&rusqlite::Error) -> String;
+
+/// The whole error with SQLite's codes. rusqlite's text of a prepare error holds the statement (`… in <sql> at offset
+/// N`): right for raw SQL, whose text is the text of server code.
+pub(crate) fn whole_detail(error: &rusqlite::Error) -> String {
+    format!("{error}{}", sqlite_codes(error))
+}
+
+/// SQLite's message and codes only, never the statement or an offset into it: for a text that holds more than the text
+/// of its caller (the fragments of a read as a user, with their rules and the facts of the user).
+pub(crate) fn message_detail(error: &rusqlite::Error) -> String {
+    let message = match error {
+        rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
+        rusqlite::Error::SqliteFailure(failure, message) => message.clone().unwrap_or_else(|| failure.to_string()),
+        _ => "SQLite failed".to_string(),
+    };
+    format!("{message}{}", sqlite_codes(error))
 }
 
 /// SQLite's primary and extended code of `error`, for the cause of a `storage` error (empty for an error that is not
@@ -840,7 +861,7 @@ pub(crate) fn prepare_raw<'c>(
     if !auth_triggers.is_empty() && writes_users && has_replace_keyword(text) {
         return Err(forbidden(REPLACE_OF_A_USER));
     }
-    let mut statement = first_statement(first, stopped, end.limit, MAX_SQL_TEXT_BYTES)?;
+    let mut statement = first_statement(first, stopped, (end.limit, MAX_SQL_TEXT_BYTES), whole_detail)?;
     one_statement(&mut batch, actions)?;
     let count = statement.parameter_count();
     if count != params.len() {
@@ -878,7 +899,7 @@ pub(crate) fn check_text(text: &str, who: &str) -> Result<(), RawFailure> {
 }
 
 /// The first statement of a text, from the first step of its `Batch`. `max_text`: the length limit of the text, for the
-/// message of SQLite's `TOOBIG`.
+/// message of SQLite's `TOOBIG`. `detail`: the text of the cause of a `storage` error.
 ///
 /// # Errors
 ///
@@ -888,8 +909,8 @@ pub(crate) fn check_text(text: &str, who: &str) -> Result<(), RawFailure> {
 pub(crate) fn first_statement<'c>(
     first: rusqlite::Result<Option<Statement<'c>>>,
     stopped: Option<&Arc<AtomicBool>>,
-    limit: Limit,
-    max_text: usize,
+    (limit, max_text): (Limit, usize),
+    detail: Detail,
 ) -> Result<Statement<'c>, RawFailure> {
     match first {
         Ok(Some(statement)) => Ok(statement),
@@ -897,7 +918,7 @@ pub(crate) fn first_statement<'c>(
         Err(error) if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) => {
             Err(forbidden(authorizer::take_last_refusal().unwrap_or_else(|| "the authorizer refused the statement".to_string())))
         }
-        Err(error) => Err(stopped_read(stopped, &error).unwrap_or_else(|| prepare_error(&error, limit, max_text))),
+        Err(error) => Err(stopped_read(stopped, &error).unwrap_or_else(|| prepare_error(&error, limit, max_text, detail))),
     }
 }
 
@@ -1341,15 +1362,15 @@ mod tests {
     fn a_stopped_prepare_is_the_hook_timeout_of_its_limit() {
         let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         assert_eq!(
-            prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record, MAX_SQL_TEXT_BYTES),
+            prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record })
         );
         assert!(matches!(
-            prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record, MAX_SQL_TEXT_BYTES),
+            prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Refused(DbError { code: "forbidden_sql", .. })
         ));
         assert!(matches!(
-            prepare_error(&failure(rusqlite::ffi::SQLITE_ERROR), Limit::Record, MAX_SQL_TEXT_BYTES),
+            prepare_error(&failure(rusqlite::ffi::SQLITE_ERROR), Limit::Record, MAX_SQL_TEXT_BYTES, whole_detail),
             RawFailure::Refused(DbError { code: "storage", .. })
         ));
     }

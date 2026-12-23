@@ -4,15 +4,27 @@
 //! Server code sends pieces, not text: text, bound values, the fragment of a collection (`read.table`), a checked field
 //! (`read.field`) and a checked alias (`read.alias`). [`assemble`] makes the statement:
 //!
-//! 1. The text pieces together are at most [`MAX_READ_TEXT_BYTES`]. Every text piece (also the separator of
-//!    `read.join`, which comes as text) goes through `read_scan::scan_pieces`, with the table and view names of the
-//!    read's connection (`sqlite_schema` and `sqlite_temp_schema`).
+//! 1. A statement has at most [`MAX_READ_PIECES`] pieces, and its text pieces together are at most
+//!    [`MAX_READ_TEXT_BYTES`]. Every text piece (also the separator of `read.join`, which comes as text) goes through
+//!    `read_scan::scan_pieces`, with the table and view names of the read's connection (`sqlite_schema` and
+//!    `sqlite_temp_schema`).
 //! 2. A value becomes a numbered parameter `?N`; a collection becomes its fragment (`read_fragment`), with the read
 //!    rule and the field rules of the user. The columns of a fragment are `id` and the fields of the collection: a
 //!    fragment has no `_version` column. A field and an alias are checked by Rust again (an unknown name is
-//!    `invalid_request`, ruling 21), and a collection that the package cannot address is `collection_not_a_peer`.
-//! 3. Rust puts one space before and after each piece that is not text, so that a text piece never joins the token of
-//!    the piece before it or after it (`?3` and `5` would be `?35`; `"a"` and `"b"` would be one name).
+//!    `invalid_request`, ruling 21), and a collection that the package cannot address is `collection_not_a_peer`. A
+//!    field name and an alias get the name check of a word of the scan too: a table or view name, or a name that starts
+//!    with `sqlite_` or `_`, is `invalid_request`. So a field whose name is the name of a table cannot be named with
+//!    `read.field` (accepted: it would name a raw table that a fragment of the statement holds).
+//! 3. Rust puts one space between each two pieces, two text pieces too, so that no word, string, quoted name, blob or
+//!    comment spans two pieces (`?3` and `5` would be `?35`; `"a"` and `"b"` one name; `main.books_` and `notes` the
+//!    raw table of a fragment of the statement, with no rule).
+//! 4. The made text is at most [`MAX_READ_STATEMENT_BYTES`]: the assembly stops as soon as it passes it.
+//!
+//! The error of a statement that SQLite cannot prepare or run holds SQLite's message only, never the made text: the text
+//! holds the rules of the fragments and the facts of the user that they fold, and server code can forward an error.
+//! `EXPLAIN` (in `read.all`) and `read.explain` show the structure of the fragments (their tables, indexes and
+//! subqueries). That is accepted: the code that asks has full authority over its own package and its peers, and the
+//! plan holds no row value.
 //!
 //! The grant reads and the folded `exists` reads of the fragments run on the read's own connection, inside its
 //! transaction (the snapshot of the read), before the read layer is on.
@@ -33,21 +45,21 @@ use std::{
 };
 
 use rusqlite::{
-    Batch, Connection,
+    Batch, Connection, ErrorCode,
     hooks::{AuthAction, AuthContext},
     limits::Limit as SqlLimit,
 };
 
 use crate::{
     authorizer,
-    database::{Deadline, HookTimer, QueryError, storage},
+    database::{Deadline, HookTimer, QueryError, storage, write_storage},
     names::CollectionName,
     raw_sql::{
         ALLOWED_SQL_FUNCTIONS, Fence, MAX_SQL_RESULT_BYTES, RawFailure, SqlRow, SqlScope, SqlValue, check_text, first_statement, forbidden,
-        json_value, one_statement, refused, step_error, stopped_read, value_size,
+        json_value, message_detail, one_statement, refused, step_error, stopped_read, value_size,
     },
     read_fragment::{ReadScope, fragment},
-    read_scan::{ScanRefusal, TableNames, scan_pieces},
+    read_scan::{ScanRefusal, TableNames, name_check, scan_pieces},
     scalar::User,
     schema::Schema,
     session::{DbError, Limit},
@@ -58,6 +70,10 @@ pub const MAX_READ_TEXT_BYTES: usize = 512 * 1024;
 
 /// The most bytes of a made statement (`SQLITE_LIMIT_SQL_LENGTH`).
 pub const MAX_READ_STATEMENT_BYTES: usize = 2 * 1_048_576;
+
+/// The most pieces of one statement (a ruling of the controller: the design gives no count). With the limit of the made
+/// text, it bounds the work of an assembly before any SQLite limit is reached.
+pub const MAX_READ_PIECES: usize = 65_536;
 
 /// The most bound values of one statement, the values of the fragments included (`SQLITE_LIMIT_VARIABLE_NUMBER`).
 pub const MAX_READ_VALUES: usize = 32_766;
@@ -185,6 +201,9 @@ fn alias_shape(alias: &str) -> bool {
 /// statement never runs without its rule).
 pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadContext<'_>) -> Result<Statement, DbError> {
     ctx.read.next_statement();
+    if pieces.len() > MAX_READ_PIECES {
+        return Err(invalid(format!("the statement has more than {MAX_READ_PIECES} pieces")));
+    }
     let mut texts = Vec::new();
     let mut indexes = Vec::new();
     for (index, piece) in pieces.iter().enumerate() {
@@ -202,20 +221,23 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
     let mut tables = BTreeSet::new();
     let mut collections = BTreeSet::new();
     for (index, piece) in pieces.iter().enumerate() {
+        // One space between each two pieces, two text pieces too: no token spans two pieces.
+        if index > 0 {
+            text.push(' ');
+        }
         match piece {
             Piece::Text(part) => text.push_str(part),
             Piece::Value(at) => {
                 let value =
                     values.get(*at).ok_or_else(|| invalid(format!("piece {index} names the value {at}, which the call does not give")))?;
                 let number = ctx.read.number(value.clone());
-                let _ = write!(text, " ?{number} ");
+                let _ = write!(text, "?{number}");
             }
             Piece::Table(collection) => {
                 ctx.collection(collection)?;
-                let made = fragment(ctx.conn, &ctx.schema, collection, &mut ctx.read).map_err(|error| DbError::from(&error))?;
-                text.push(' ');
+                let made =
+                    fragment(ctx.conn, &ctx.schema, collection, &mut ctx.read).map_err(|error| fragment_error(collection, &error))?;
                 text.push_str(&made.sql);
-                text.push(' ');
                 tables.extend(made.tables);
                 collections.extend(made.collections);
             }
@@ -223,22 +245,43 @@ pub(crate) fn assemble(pieces: &[Piece], values: &[SqlValue], ctx: &mut ReadCont
                 if !ctx.collection(collection)?.fields.contains_key(field) {
                     return Err(invalid(format!("the collection {collection} has no field \"{field}\"")));
                 }
+                if name_check(field, ctx.names()?).is_some() {
+                    return Err(invalid(format!(
+                        "the field \"{field}\" of {collection} has the name of a table or an internal name: read.field cannot name it"
+                    )));
+                }
                 // A field name of the schema, validated: safe as a quoted identifier.
-                let _ = write!(text, " \"{field}\" ");
+                let _ = write!(text, "\"{field}\"");
             }
             Piece::Alias(alias) => {
                 if !alias_shape(alias) {
                     return Err(invalid(format!("the alias of piece {index} must match [A-Za-z_][A-Za-z0-9_]{{0,63}}")));
                 }
-                if ctx.names()?.contains(alias) {
-                    return Err(invalid(format!("the alias \"{alias}\" is the name of a table or view")));
+                if name_check(alias, ctx.names()?).is_some() {
+                    return Err(invalid(format!("the alias \"{alias}\" is the name of a table or view, or starts with sqlite_ or _")));
                 }
                 // Checked against its pattern: safe as a quoted identifier.
-                let _ = write!(text, " \"{alias}\" ");
+                let _ = write!(text, "\"{alias}\"");
             }
+        }
+        // Stopped as soon as it passes the limit: a piece list cannot make the server build a text of any size.
+        if text.len() > MAX_READ_STATEMENT_BYTES {
+            return Err(error("forbidden_sql", format!("the statement is longer than {MAX_READ_STATEMENT_BYTES} bytes while it is made")));
         }
     }
     Ok(Statement { text, values: ctx.read.values().to_vec(), tables, collections })
+}
+
+/// The error of a fragment that cannot be made. A `storage` cause can hold the SQL of a grant read (the rule): it goes to
+/// the log of the server, and server code gets a message with no SQL.
+fn fragment_error(collection: &CollectionName, failure: &QueryError) -> DbError {
+    match failure {
+        QueryError::Storage(cause) => {
+            tracing::error!(event = "read_fragment_failed", collection = %collection, cause = %cause, "the fragment of a read cannot be made");
+            error("storage", format!("the rule of the collection {collection} cannot be read: the cause is in the log of the server"))
+        }
+        other => DbError::from(other),
+    }
 }
 
 /// What the read layer saw while a statement was prepared.
@@ -367,7 +410,7 @@ pub(crate) fn prepare_read<'c>(
     if let Some(message) = denied {
         return Err(if write { read_only(message) } else { forbidden(message) });
     }
-    let mut prepared = first_statement(first, Some(stopped), end.limit, MAX_READ_STATEMENT_BYTES)?;
+    let mut prepared = first_statement(first, Some(stopped), (end.limit, MAX_READ_STATEMENT_BYTES), message_detail)?;
     one_statement(&mut batch, actions)?;
     require_read_only(&prepared)?;
     let count = prepared.parameter_count();
@@ -404,11 +447,11 @@ pub(crate) fn run_all(statement: ReadStatement<'_>, cap: usize) -> Result<Vec<Sq
         let row = match rows.next() {
             Ok(Some(row)) => row,
             Ok(None) => break,
-            Err(error) => return Err(stopped_read(Some(&stopped), &error).unwrap_or_else(|| step_error(error, limit))),
+            Err(error) => return Err(stopped_read(Some(&stopped), &error).unwrap_or_else(|| read_step_error(error, limit))),
         };
         let mut object = SqlRow::new();
         for (index, name) in names.iter().enumerate() {
-            let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(crate::database::write_storage(error)))?;
+            let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
             bytes = bytes.saturating_add(name.len() + 4 + value_size(value));
             if bytes > cap {
                 return Err(refused(
@@ -422,6 +465,16 @@ pub(crate) fn run_all(statement: ReadStatement<'_>, cap: usize) -> Result<Vec<Sq
         out.push(object);
     }
     Ok(out)
+}
+
+/// The error of a failed step of a read statement: the time limit and SQLite's length limit as for raw SQL
+/// (`raw_sql::step_error`, whose messages hold no text of SQLite); any other failure is a fatal `storage` error whose
+/// message is SQLite's message only (`raw_sql::message_detail`), never the statement.
+fn read_step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::OperationInterrupted | ErrorCode::TooBig) => step_error(error, limit),
+        _ => RawFailure::Fatal(write_storage(format!("a read statement failed: {}", message_detail(&error)))),
+    }
 }
 
 /// The rows of `EXPLAIN QUERY PLAN` of `statement` (`id`, `parent`, `detail`), prepared under the read layer as

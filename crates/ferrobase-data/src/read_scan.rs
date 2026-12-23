@@ -201,7 +201,7 @@ fn is_write_word(word: &str, after: &str) -> bool {
 }
 
 /// Why `name` (a word or a quoted name) is refused, if it is.
-fn name_check(name: &str, names: &TableNames) -> Option<ScanWhy> {
+pub(crate) fn name_check(name: &str, names: &TableNames) -> Option<ScanWhy> {
     let lower = name.to_ascii_lowercase();
     if names.0.contains(&lower) {
         Some(ScanWhy::TableName)

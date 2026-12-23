@@ -119,7 +119,7 @@ pub use session::{
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
-pub use user_read::{MAX_READ_STATEMENT_BYTES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Piece, Statement};
+pub use user_read::{MAX_READ_PIECES, MAX_READ_STATEMENT_BYTES, MAX_READ_TEXT_BYTES, MAX_READ_VALUES, Piece, Statement};
 pub use users_fields::{MergedUsers, merge_user_fields};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
