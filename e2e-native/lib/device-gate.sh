@@ -52,7 +52,7 @@ load_max() {
         return 0
     fi
     local cpus
-    cpus=$(load_cpus)
+    cpus=$(load_cpus) || cpus=
     if ! [[ "$cpus" =~ ^[1-9][0-9]*$ ]]; then
         echo "error: cannot read the CPU count of the host ('$cpus'): set FERROBASE_E2E_LOAD_MAX" >&2
         return 1
@@ -64,14 +64,20 @@ load_pause() {
     sleep "$LOAD_GATE_POLL"
 }
 
+load_now() {
+    date +%s
+}
+
 # load_gate <label>: returns when the load is below the limit; 1 with an error line when the limit or the load cannot
 # be read.
 load_gate() {
-    local label=$1 max load pauses=0
+    local label=$1 max load pauses=0 began
     max=$(load_max) || { echo "error: load gate ($label): no limit" >&2; return 1; }
     [ "$max" != 0 ] || return 0
+    began=$(load_now)
     while :; do
-        load=$(load_read)
+        # An unread load is empty, so the number check below names it (also where `set -e` acts in this function).
+        load=$(load_read) || load=
         if ! [[ "$load" =~ $LOAD_NUMBER ]]; then
             echo "error: load gate ($label): cannot read the 1-min load of the host ('$load')" >&2
             return 1
@@ -81,15 +87,16 @@ load_gate() {
         load_pause || { echo "error: load gate ($label): the pause failed" >&2; return 1; }
         pauses=$((pauses + 1))
     done
-    [ "$pauses" = 0 ] || echo "load gate ($label): 1-min load $load < $max, go on after $((pauses * LOAD_GATE_POLL)) s"
+    [ "$pauses" = 0 ] || echo "load gate ($label): 1-min load $load < $max, go on after $(($(load_now) - began)) s"
 }
 
 # system_dialog_parse: reads a window list (`dumpsys window windows`) on stdin and prints each distinct title of a
 # system dialog window, one a line: `Application Not Responding: <process>` (AOSP AppNotRespondingDialog) or
 # `Application Error: <process>` (AppErrorDialog, "keeps stopping"). The titles are not localized. Only a window
 # entry `Window{<hash> u<user> <title>}` counts (a `Window #` line or `mCurrentFocus=`), not a logcat `ANR in` line.
+# Exit 0 also when it finds no title (grep's exit 1); not 0 when grep fails (exit 2) or sed or sort fails.
 system_dialog_parse() {
-    grep -oE 'Window\{[0-9a-f]+ u[0-9]+ (Application Not Responding|Application Error): [^} ]+' \
+    { grep -oE 'Window\{[0-9a-f]+ u[0-9]+ (Application Not Responding|Application Error): [^} ]+' || [ $? = 1 ]; } \
         | sed -E 's/^Window\{[0-9a-f]+ u[0-9]+ //' | sort -u
 }
 
@@ -105,10 +112,14 @@ device_dialog_check() {
         [ -z "${RESULT:-}" ] || echo "  FAIL $label: cannot read the windows of the device; the run stops" >> "$RESULT"
         exit 1
     fi
-    titles=$(printf '%s\n' "$windows" | system_dialog_parse)
+    if ! titles=$(printf '%s\n' "$windows" | system_dialog_parse); then
+        echo "error: $label: cannot read the dialogs in the window list of $DEVICE (system_dialog_parse failed). The run stops." >&2
+        [ -z "${RESULT:-}" ] || echo "  FAIL $label: cannot read the dialogs in the window list of the device; the run stops" >> "$RESULT"
+        exit 1
+    fi
     [ -n "$titles" ] || return 0
     file="$RUN/windows-$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' _).txt"
-    printf '%s\n' "$windows" > "$file"
+    printf '%s\n' "$windows" > "$file" || echo "error: $label: cannot write the window list to $file" >&2
     quoted=$(printf '%s\n' "$titles" | sed 's/.*/"&"/' | paste -sd , - | sed 's/,/, /g')
     echo "error: $label: a system dialog covers the screen of $DEVICE: $quoted. The run does not dismiss it. The window list is in $file. The run stops." >&2
     [ -z "${RESULT:-}" ] || echo "  FAIL $label: a system dialog covers the screen: $quoted; the run stops" >> "$RESULT"

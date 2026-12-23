@@ -63,6 +63,8 @@ load_read() {
     sed -n "${n}p" "$WORK/loads" | grep . || return 1
 }
 load_pause() { echo x >> "$WORK/pauses"; }
+# The clock: 17 s go by in each pause (not LOAD_GATE_POLL, so that a go-on line of pauses x poll shows).
+load_now() { echo $((1000 + 17 * $(wc -l < "$WORK/pauses"))); }
 gate() { # gate <label> <load>...: runs load_gate with the loads; sets code, out, err, pauses
     local label=$1
     shift
@@ -89,8 +91,8 @@ check "the first wait line names step-x, 40 and 28 ($line1)" \
     "$([ "$line1" = 'load gate (step-x): 1-min load 40, waits for < 28 (FERROBASE_E2E_LOAD_MAX overrides)' ] && echo 0)"
 check "the second wait line names step-x, 30 and 28 ($line2)" \
     "$([ "$line2" = 'load gate (step-x): 1-min load 30, waits for < 28 (FERROBASE_E2E_LOAD_MAX overrides)' ] && echo 0)"
-check "the go-on line names 27.9 and the wait of 30 s ($line3)" \
-    "$([ "$line3" = 'load gate (step-x): 1-min load 27.9 < 28, go on after 30 s' ] && echo 0)"
+check "the go-on line names 27.9 and the real time of the wait, 34 s ($line3)" \
+    "$([ "$line3" = 'load gate (step-x): 1-min load 27.9 < 28, go on after 34 s' ] && echo 0)"
 check "load_gate prints 3 lines and no error ($(wc -l <<< "$out"), $err)" \
     "$([ "$(wc -l <<< "$out" | tr -d ' ')" = 3 ] && [ -z "$err" ] && echo 0)"
 
@@ -235,6 +237,81 @@ check "device_gate with an unreadable load exits 1 ($code, $err)" \
     "$([ "$code" = 1 ] && [[ "$err" == *'1-min load'* ]] && echo 0)"
 load_read() { echo 1; }
 
+# --- the gates in the shell mode of the runners: a subshell with `set -euo pipefail`, the gate called bare (not as the
+# condition of an `if` or in a `||` list, where `set -e` does not act), then a line that must run. The subshell itself
+# is not in a `||` list either, for the same reason. strict <fixture> <gate|check> <label>: sets code, out, err.
+: > "$WORK/empty.txt"
+strict() {
+    local fixture=$1 gate=$2 label=$3
+    : > "$RESULT"
+    (
+        set -euo pipefail
+        system_dialog_windows() { cat "$WORK/$fixture"; }
+        if [ "$gate" = gate ]; then
+            device_gate "$label"
+        else
+            device_dialog_check "$label"
+        fi
+        echo after
+    ) > "$WORK/out" 2> "$WORK/err"
+    code=$?
+    out=$(cat "$WORK/out")
+    err=$(cat "$WORK/err")
+}
+strict normal.txt gate strict-n
+check "set -euo pipefail: device_gate with no dialog and the load below the limit goes on ($code, '$out', '$err')" \
+    "$([ "$code" = 0 ] && [ "$out" = after ] && [ -z "$err" ] && [ ! -s "$RESULT" ] && echo 0)"
+strict normal.txt check strict-c
+check "set -euo pipefail: device_dialog_check after a failed flow with no dialog goes on ($code, '$out', '$err')" \
+    "$([ "$code" = 0 ] && [ "$out" = after ] && [ -z "$err" ] && echo 0)"
+strict empty.txt gate strict-e
+check "set -euo pipefail: device_gate with an empty window list goes on ($code, '$out', '$err')" \
+    "$([ "$code" = 0 ] && [ "$out" = after ] && [ -z "$err" ] && echo 0)"
+strict anr.txt gate strict-a
+check "set -euo pipefail: device_gate with an ANR stops with its error, and the next line does not run ($code, '$out')" \
+    "$([ "$code" = 1 ] && [ -z "$out" ] && [[ "$err" == *'"Application Not Responding: com.android.systemui"'* ]] \
+        && echo 0)"
+
+# A grep that fails (exit 2, not "no line") is no "no dialog": the run stops with an error that names it.
+mkdir -p "$WORK/bad-grep"
+printf '#!/bin/sh\nexit 2\n' > "$WORK/bad-grep/grep"
+chmod +x "$WORK/bad-grep/grep"
+(
+    set -euo pipefail
+    system_dialog_windows() { cat "$WORK/normal.txt"; }
+    PATH="$WORK/bad-grep:$PATH"
+    device_gate strict-g
+    echo after
+) > "$WORK/out" 2> "$WORK/err"
+code=$?
+out=$(cat "$WORK/out")
+err=$(cat "$WORK/err")
+check "set -euo pipefail: device_gate with a grep error exits 1 and names it ($code, '$out', '$err')" \
+    "$([ "$code" = 1 ] && [ -z "$out" ] && [[ "$err" == *strict-g* ]] && [[ "$err" == *'cannot read the dialogs'* ]] \
+        && echo 0)"
+
+# The load gate waits, then goes on, in the same shell mode.
+printf '%s\n' 40 27.9 > "$WORK/loads"
+echo 0 > "$WORK/reads"
+: > "$WORK/pauses"
+(
+    set -euo pipefail
+    load_read() {
+        local n
+        n=$(($(cat "$WORK/reads") + 1))
+        echo "$n" > "$WORK/reads"
+        sed -n "${n}p" "$WORK/loads" | grep . || return 1
+    }
+    system_dialog_windows() { cat "$WORK/normal.txt"; }
+    device_gate strict-w
+    echo after
+) > "$WORK/out" 2> "$WORK/err"
+code=$?
+last=$(tail -1 "$WORK/out")
+err=$(cat "$WORK/err")
+check "set -euo pipefail: device_gate after a wait for the load goes on ($code, '$last', '$err')" \
+    "$([ "$code" = 0 ] && [ "$last" = after ] && [ -z "$err" ] && echo 0)"
+
 # --- the platform readers: iOS prints nothing; Android asks adb (a stub) for the window list of $DEVICE. The
 # platform files set their paths from HERE, so HERE is the work dir there and LIB is this directory.
 LIB=$HERE
@@ -246,6 +323,19 @@ out=$(
     device_gate flow-y 2>&1
 ) || code=$?
 check "on iOS device_gate exits 0 with no output ($code, '$out')" "$([ "$code" = 0 ] && [ -z "$out" ] && echo 0)"
+(
+    set -euo pipefail
+    HERE=$WORK
+    # shellcheck source=SCRIPTDIR/ios.sh
+    source "$LIB/ios.sh"
+    device_gate flow-y
+    echo after
+) > "$WORK/out" 2> "$WORK/err"
+code=$?
+out=$(cat "$WORK/out")
+err=$(cat "$WORK/err")
+check "set -euo pipefail: on iOS (an empty reader) device_gate goes on ($code, '$out', '$err')" \
+    "$([ "$code" = 0 ] && [ "$out" = after ] && [ -z "$err" ] && echo 0)"
 
 cat > "$WORK/adb" << 'SH'
 #!/bin/sh
@@ -268,8 +358,8 @@ check "on Android system_dialog_windows asks adb of the device for its windows (
 # it, a `load_gate`/`device_gate` command (at the start of its line, so not in a subshell) must come before another
 # device line or the start of its function (an if/else with a device line in each branch has a gate in each branch).
 RUNNERS=(run.sh run-dev.sh trust-check.sh lib/ota.sh)
-scan_runner() { # scan_runner <file>: prints `gated|ungated<TAB><file>:<trimmed device line>` for each device line
-    awk -v file="$1" '
+scan_runner() { # scan_runner <dir> <file>: prints `gated|ungated<TAB><file>:<trimmed device line>` for each device line
+    awk -v file="$2" '
         function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         function is_func(t) { return t ~ /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ }
         function is_device(t) {
@@ -291,10 +381,91 @@ scan_runner() { # scan_runner <file>: prints `gated|ungated<TAB><file>:<trimmed 
                 }
                 print (gated ? "gated" : "ungated") "\t" file ":" line[i]
             }
-        }' "$E2E/$1"
+        }' "$1/$2"
 }
+INNER_GATE='[($`|&] *(load_gate|device_gate|device_dialog_check)([^A-Za-z0-9_]|$)'
+# gate_failures <dir> <file>...: one message for each device line with no gate before it, and for each gate in a
+# subshell, a substitution or a pipeline (its exit would not stop the runner); nothing when each device line is gated.
+gate_failures() {
+    local dir=$1 f
+    shift
+    for f in "$@"; do
+        scan_runner "$dir" "$f" | awk -F '\t' '$1 == "ungated" { print "no gate before the device line " $2 }'
+        grep -nE "$INNER_GATE" "$dir/$f" | sed "s|^|a gate in a subshell, a substitution or a pipeline: $f:|"
+    done
+}
+
+# The self-test of the scan: small runner files, each with one defect (or none), and the set of messages of each.
+FIX="$WORK/scan-fixtures"
+mkdir -p "$FIX"
+cat > "$FIX/good.sh" << 'SH'
+# install_clean in a comment is no device line
+step() {
+    device_gate "$1"
+
+    install_clean "$RUN/copy"
+}
+load_gate boot || fail_setup "the load gate failed"
+device_start
+if [ "$PLATFORM" = ios ]; then
+    device_gate install
+    xcrun simctl launch "$DEVICE" "$APP_ID"
+else
+    device_gate install
+    adb_device shell am start -W -n "$APP_ID/.MainActivity"
+fi
+SH
+cat > "$FIX/missing.sh" << 'SH'
+step() {
+    record ok "$1"
+    install_clean "$RUN/copy"
+}
+SH
+cat > "$FIX/subshell.sh" << 'SH'
+step() {
+    (device_gate "$1")
+    install_clean "$RUN/copy"
+}
+SH
+cat > "$FIX/true.sh" << 'SH'
+step() {
+    true "$1"
+    maestro_on_device test "$1"
+}
+SH
+cat > "$FIX/branch.sh" << 'SH'
+if [ "$PLATFORM" = ios ]; then
+    device_gate install
+    xcrun simctl launch "$DEVICE" "$APP_ID"
+else
+    adb_device shell am start -W -n "$APP_ID/.MainActivity"
+fi
+SH
+# scan_case <file>: the messages of the scan of the fixture are the set of the lines on stdin (none: no message).
+scan_case() {
+    local file=$1 got want
+    got=$(gate_failures "$FIX" "$file" | LC_ALL=C sort)
+    want=$(LC_ALL=C sort)
+    check "the scan of the fixture $file gives the set: $(tr '\n' ';' <<< "${want:-no message}") (got: $(tr '\n' ';' <<< "${got:-no message}"))" \
+        "$([ "$got" = "$want" ] && echo 0)"
+}
+scan_case good.sh < /dev/null
+scan_case missing.sh << 'TXT'
+no gate before the device line missing.sh:install_clean "$RUN/copy"
+TXT
+scan_case subshell.sh << 'TXT'
+no gate before the device line subshell.sh:install_clean "$RUN/copy"
+a gate in a subshell, a substitution or a pipeline: subshell.sh:2:    (device_gate "$1")
+TXT
+scan_case true.sh << 'TXT'
+no gate before the device line true.sh:maestro_on_device test "$1"
+TXT
+scan_case branch.sh << 'TXT'
+no gate before the device line branch.sh:adb_device shell am start -W -n "$APP_ID/.MainActivity"
+TXT
+
 : > "$WORK/scan.txt"
-for f in "${RUNNERS[@]}"; do scan_runner "$f" >> "$WORK/scan.txt" || check "the scan of $f runs" 1; done
+for f in "${RUNNERS[@]}"; do scan_runner "$E2E" "$f" >> "$WORK/scan.txt" || check "the scan of $f runs" 1; done
 # The device lines of the runners (file:trimmed line). A new device step gets a gate and a line here.
 cat > "$WORK/want-keys.txt" << 'TXT'
 lib/ota.sh:(cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} \
@@ -334,7 +505,7 @@ while IFS="$(printf '\t')" read -r state key; do
 done < "$WORK/scan.txt"
 
 # No gate runs in a subshell or a command substitution: its exit would not stop the runner.
-inner=$(cd "$E2E" && grep -nE '[($`|&] *(load_gate|device_gate|device_dialog_check)([^A-Za-z0-9_]|$)' "${RUNNERS[@]}")
+inner=$(cd "$E2E" && grep -nE "$INNER_GATE" "${RUNNERS[@]}")
 check "no gate is in a subshell, a substitution or a pipeline (${inner:-none})" "$([ -z "$inner" ] && echo 0)"
 
 # After a failed Maestro flow the runner checks for a system dialog, so that the failure is named.

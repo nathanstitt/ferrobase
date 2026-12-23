@@ -60,6 +60,19 @@ code=$?
 check "exit 0 ($code)" "$([ "$code" = 0 ] && echo 0)"
 check "nothing is made" "$([ ! -e "$WORK/none" ] && echo 0)"
 
+echo "== in the shell mode of build-binaries.sh (set -euo pipefail, a bare call), a missing pod or Pods dir is no failure"
+rm -rf "$PODS"
+mkdir -p "$PODS/React-Core-prebuilt"
+(
+    set -euo pipefail
+    ios_prebuilt_flavor_unknown "$PODS" > /dev/null
+    ios_prebuilt_flavor_unknown "$WORK/none" > /dev/null
+    echo after
+) > "$WORK/out" 2>&1
+code=$?
+check "the line after the calls runs ($code, $(tr '\n' ';' < "$WORK/out"))" \
+    "$([ "$code" = 0 ] && [ "$(cat "$WORK/out")" = after ] && echo 0)"
+
 echo "== build-binaries.sh calls it in the iOS branch before xcodebuild"
 BUILD="$HERE/../build-binaries.sh"
 call=$(grep -nE '^[[:space:]]+ios_prebuilt_flavor_unknown "[$]FIXTURE/ios/Pods"' "$BUILD" | cut -d: -f1)
