@@ -544,3 +544,55 @@ fn a_crash_after_the_commit_with_a_gone_source_is_cleaned_with_files_gone() {
     assert_eq!(crashed_state(fixture.data()), [vec!["done_with_errors".to_string(), "interrupted_after_commit".to_string()]]);
     assert_eq!(objects(fixture.data(), "extra_"), Vec::<String>::new());
 }
+
+/// What the route of `planner` answers on a server that starts on the data directory: the count of `calendar`, or -1.
+fn planner_count(fixture: &Fixture) -> Value {
+    let server = start_app(&fixture.app(), fixture.data());
+    let body = ureq::get(&format!("{}/api/planner/count", server.url)).call().unwrap().into_string().unwrap();
+    serde_json::from_str(&body).unwrap_or_else(|error| panic!("{error}: {body}"))
+}
+
+/// The schema, the package rows and the ledger: the database apart from `_package_ops`.
+fn schema_and_rows(data: &Path) -> Vec<Vec<String>> {
+    let conn = database(data);
+    let mut rows = strings(&conn, "SELECT type, name, sql FROM sqlite_schema ORDER BY name", []);
+    rows.extend(strings(
+        &conn,
+        "SELECT name, kind, origin, version, source, manifest, CAST(updated_at AS TEXT) FROM _packages ORDER BY name",
+        [],
+    ));
+    rows.extend(strings(&conn, "SELECT package, name FROM _migrations ORDER BY package, name", []));
+    rows
+}
+
+/// Spec 14.4.4 and 14.4.8: an optional peer comes and goes with operations on a data directory that no server holds (each
+/// builds the server bundle only), and the importer's route follows it. An upgrade of the peer that removes an export
+/// that the importer uses stops at the build, before the migration, and changes nothing but its own failed record.
+#[test]
+fn an_optional_peer_comes_and_goes_and_a_removed_export_stops_the_build() {
+    let fixture = Fixture::started();
+    fixture.op(&["install", &fixture.spec("planner-1.0.0")]).done();
+    assert_eq!(planner_count(&fixture), json!(-1), "no calendar");
+    fixture.op(&["install", &fixture.spec("calendar-1.0.0")]).done();
+    assert_eq!(planner_count(&fixture), json!(3), "the count of calendar 1.0.0");
+    fixture.op(&["uninstall", "calendar"]).done();
+    assert_eq!(planner_count(&fixture), json!(-1), "calendar is gone again");
+    fixture.op(&["install", &fixture.spec("calendar-1.0.0")]).done();
+
+    let before = fixture.state();
+    let rows_before = schema_and_rows(fixture.data());
+    let run = fixture.op(&["upgrade", &fixture.spec("calendar-1.1.0")]);
+    let value = run.json();
+    assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("failed")), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(value["error"]["code"], "build_failed", "{value}");
+    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("package_export_missing") && message.contains("count"), "{value}");
+
+    let (_, _, ops, backups) = fixture.state();
+    assert_eq!(backups, before.3, "the failed upgrade keeps no backup");
+    assert_eq!(&ops[1..], before.2.as_slice(), "the earlier records stay");
+    assert_eq!(ops[0][1..], ["upgrade".to_string(), "failed".into(), "cli".into()], "{ops:?}");
+    assert_eq!(schema_and_rows(fixture.data()), rows_before, "the schema, the package rows and the ledger stay");
+    assert_eq!(package_row(fixture.data(), "calendar")[0][3], "1.0.0");
+    assert_eq!(planner_count(&fixture), json!(3), "the server still serves calendar 1.0.0");
+}
