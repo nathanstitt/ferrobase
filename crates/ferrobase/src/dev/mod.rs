@@ -277,7 +277,9 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// Runs the dev server until SIGINT or SIGTERM. Prints each event as one JSON line on stdout.
 ///
 /// The order: SIGINT and SIGTERM are caught (from here on a signal stops the server in order), the file watcher starts
-/// (so that a change during the first build is not lost), the listener binds `127.0.0.1:<port>`, the session starts
+/// (so that a change during the first build is not lost), the listener binds `127.0.0.1:<port>` (with `--lan`, the LAN
+/// address on the same port too: with a given port the LAN address binds first, with port 0 the loopback address binds
+/// first; see `bind_with_lan`), the session starts
 /// (the lock of the data directory, the backend, the first web build), the `ready` line goes to stdout, and then the
 /// server and the loop of the session run.
 ///
