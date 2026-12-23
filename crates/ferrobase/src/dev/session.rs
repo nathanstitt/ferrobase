@@ -176,7 +176,7 @@ impl Default for ThreadHooks {
 
 impl BackendThreads {
     /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
-    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// it as the final stop, within `STOP_LIMIT`. The lock of the data directory is free after it (when the session
     /// holds it no more).
     ///
     /// # Errors

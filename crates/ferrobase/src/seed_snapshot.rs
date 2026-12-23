@@ -3,9 +3,9 @@
 //! A start that seeds (`ferrobase dev --seed`, and `test-server` in a later task) finds one of two databases. An empty one
 //! gets the snapshot of its environment: made one time by a fresh seed run under a lock, kept in `<cache>/seed/<key>/`, and
 //! copied into the data directory with a new database id. A database that holds data gets an in-place run on the first
-//! backend: the caller runs it with the environment that [`seed_at_start`] gives back.
+//! backend: the caller runs it with the environment that `seed_at_start` gives back.
 //!
-//! The cache is a value of the start ([`SeedCache`]); no state is global. The lock `<cache>/seed/lock` is a file lock, so
+//! The cache is a value of the start (`SeedCache`); no state is global. The lock `<cache>/seed/lock` is a file lock, so
 //! two processes of one app share one make: the second waits, then reuses the snapshot.
 use std::{
     future::Future,
@@ -37,7 +37,7 @@ use crate::{
 
 /// What a start seeds (rulings 20, 21): the environment, the cache directory (`<app>/.ferrobase/cache`), the first day of
 /// the seed clock, and the call limit of a seed. The caller resolves each one from its flag and its settings
-/// ([`on_start_of`]).
+/// (`on_start_of`).
 #[derive(Debug, Clone)]
 pub struct SeedOnStart {
     /// The environment.

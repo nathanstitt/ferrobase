@@ -1,6 +1,6 @@
 //! The mailer (spec 15.1, decision P9): the trait [`Mailer`] and its one implementation in part 1c, the
 //! [`CaptureMailer`], which sends nothing. It adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode
-//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last [`KEPT`] mails
+//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last `KEPT` mails
 //! in memory, for the tests in the process; a server keeps none.
 //! A mail holds a live link or token, so its text and its link never go to a log line.
 #[cfg(feature = "test-support")]

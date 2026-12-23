@@ -304,8 +304,8 @@ pub struct TestServerArgs {
     /// gives comes from the layers, as for `serve`. Each JS listener that no `--listen` names is bound on 127.0.0.1 with a
     /// free port (ruling 5).
     pub listeners: crate::listener_settings::ListenerFlags,
-    /// Each `--set <key>=<value>` (ruling 6): any key except those that test-server owns ([`OWNED_KEYS`]). In the value of
-    /// a link template ([`ORIGIN_KEYS`]) a leading `{origin}` is the origin of the test server (ruling 6a).
+    /// Each `--set <key>=<value>` (ruling 6): any key except those that test-server owns (`OWNED_KEYS`). In the value of
+    /// a link template (`ORIGIN_KEYS`) a leading `{origin}` is the origin of the test server (ruling 6a).
     pub set: Vec<(String, String)>,
 }
 
@@ -1479,11 +1479,11 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...], "dropped": [...]}`, `/_test/push` `{}` answers
 /// `{"pushes": [...]}`, `/_test/stats` `{}` answers `{"openSockets": n, "droppedMails": n}`, and `/_test/record`
 /// `{"op", "collection", "id"?, "data"?}` reads or writes one record with full authority. A body of these four that does
-/// not read is 400 `bad_request`. A body over 1 MiB is 413. Each route is behind [`control_guard`]. `port` is the port
+/// not read is 400 `bad_request`. A body over 1 MiB is 413. Each route is behind `control_guard`. `port` is the port
 /// that the server listens on, and `token` the control token of the process, which each request sends in
 /// [`CONTROL_HEADER`].
 ///
-/// [`CLAIM_PATH`] is the one route with another guard ([`claim_guard`]): the checks of [`control_guard`] but the control
+/// [`CLAIM_PATH`] is the one route with another guard (`claim_guard`): the checks of `control_guard` but the control
 /// token, since a claim code stands in its place (see [`Claims`]). The claim codes of the router are its own, so each
 /// instance (each reset) starts with none.
 pub fn control_router(control: Arc<dyn Control>, port: u16, token: ControlToken) -> Router {

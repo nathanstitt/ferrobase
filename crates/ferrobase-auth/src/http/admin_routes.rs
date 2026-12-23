@@ -6,7 +6,7 @@
 //! org settings of spec 24.2; R50 with step-up), and R51 to R53 (the provider rows of spec 20.1; R52 and R53 with
 //! step-up). Each route
 //! first requires a manager or a superuser (spec 6); the op then checks the actor on the target
-//! ([`allow`](crate::manage::allow)).
+//! ([`crate::manage::allow`]).
 use std::collections::HashMap;
 
 use axum::{

@@ -181,7 +181,7 @@ impl MailService {
     /// Opens the capture file or starts the sender. It is synchronous and runs in the start of a backend, under the lock
     /// of the data directory. `clock` is the clock of the database: the window of `mail.sendsPerMinute` runs on it.
     /// `keep` is the number of the last captured mails that the service keeps in memory for `/_test/mail`: only a start of
-    /// `ferrobase test-server` gives one ([`crate::test_server::mail_kept`]); `None` keeps none.
+    /// `ferrobase test-server` gives one (`crate::test_server::mail_kept`); `None` keeps none.
     ///
     /// # Errors
     /// The capture file cannot be opened, the settings fail the checks of the sender, or the sender does not start. The

@@ -11,7 +11,7 @@
 //!
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.
 //! Exit 0 for a build, 1 for a failure; the exit code 2 is for a usage error and comes from the argument
-//! parser. See [`render`].
+//! parser. See `render_report` and `render_failure`.
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -41,7 +41,7 @@ pub struct BuildArgs {
     /// The output directory.
     pub out: PathBuf,
     /// `--data`: build the package set of a data directory with the options of the build of `serve` (see
-    /// [`data_options`]); `source_maps`, `minify` and `react_compiler` are then not read.
+    /// `data_options`);`source_maps`, `minify` and `react_compiler` are then not read.
     pub data: Option<DataBuild>,
     /// The directory for the source maps; none means no source maps.
     pub source_maps: Option<PathBuf>,

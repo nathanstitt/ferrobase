@@ -49,10 +49,10 @@ pub struct Common {
     /// FERROBASE_HTTP_PUBLIC_URL.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
-    /// With no server: the .env file of the settings; the default is <data>/.env when it exists.
+    /// With no server: the .env file of the settings; the default is `<data>/.env` when it exists.
     #[arg(long, value_name = "PATH")]
     pub env_file: Option<PathBuf>,
-    /// With no server: the configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it
+    /// With no server: the configuration file (TOML) of the settings; the default is `<data>/ferrobase.toml` when it
     /// exists.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -209,7 +209,7 @@ pub enum AuthCommand {
         /// --key-out first. Set FERROBASE_SECRET_KEY to it (or give that file as --env-file) before the next start.
         #[arg(long)]
         to_env: bool,
-        /// With --to-env: a new file (mode 0600) for the line FERROBASE_SECRET_KEY=<key>, written before the rotation.
+        /// With --to-env: a new file (mode 0600) for the line `FERROBASE_SECRET_KEY=<key>`, written before the rotation.
         #[arg(long)]
         key_out: Option<PathBuf>,
     },
@@ -317,7 +317,7 @@ pub enum AppPasswordCommand {
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
     /// Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client
-    /// secret comes from stdin or a file, never from an argument; FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET of the
+    /// secret comes from stdin or a file, never from an argument; `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` of the
     /// server's environment wins over it.
     #[command(group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])))]
     Set {
@@ -329,7 +329,7 @@ pub enum ProviderCommand {
         /// `oidc` or `github`.
         #[arg(long)]
         kind: String,
-        /// The issuer URL (oidc), such as https://accounts.google.com.
+        /// The issuer URL (oidc), such as <https://accounts.google.com>.
         #[arg(long)]
         issuer: Option<String>,
         /// The client id at the provider.

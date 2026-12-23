@@ -1117,7 +1117,7 @@ impl Auth {
         }
     }
 
-    /// Ends when each job of [`Auth::after_commit`] that was queued so far has ended: the mails of the flows, and the
+    /// Ends when each job of `Auth::after_commit` that was queued so far has ended: the mails of the flows, and the
     /// lookup of R13. It waits for an event, not for a time.
     pub async fn mails_settled(&self) {
         self.outbox.lookups_settled().await;

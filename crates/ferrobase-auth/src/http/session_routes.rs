@@ -258,11 +258,11 @@ pub(super) fn session_response(answer: SessionAnswer, browser: bool, idle_days: 
     session_response_with(answer, browser, idle_days, None)
 }
 
-/// The answer of a session to a browser, as a sign-in gives it ([`session_response`] for a browser): the refresh token in
+/// The answer of a session to a browser, as a sign-in gives it (`session_response` for a browser): the refresh token in
 /// the cookie of spec 7.2, with the idle time of the sessions of `auth`, and not in the body.
 ///
 /// Only the route `/_test/session` of `ferrobase test-server` may call it (plan test-e2e, owner answer 3): it gives a test
-/// browser the session of a user with no password. The routes of `/api/auth` use [`session_response`], which stays private.
+/// browser the session of a user with no password. The routes of `/api/auth` use `session_response`, which stays private.
 #[must_use]
 pub fn browser_session_response(auth: &Auth, answer: SessionAnswer) -> Response {
     session_response(answer, true, auth.settings().session_idle_days)
