@@ -49,8 +49,12 @@ private final class SaveState {
     // Nitro can make the module on any thread. The init touches no main-thread state.
     nonisolated init() {}
 
-    // A second save while a dialog is open (or its private copy is being made) gives Busy.
+    // A second save while a picker is on screen (or the private copy is being made) gives Busy. A picker that left
+    // the screen with no delegate call (a dismiss by app code that onGone did not see) is settled here as saved
+    // false, so Busy does not stay for good. No timer is needed.
     func begin(path: String, suggestedName: String, promise: Promise<SaveResult>) {
+        // When it settles, finish clears `open`.
+        open?.settleIfStale()
         if open != nil {
             promise.reject(withError: SaveFiles.jsError(SaveError(.busy, "a save dialog is open")))
             return
@@ -74,18 +78,27 @@ private final class SaveState {
 // viewDidDisappear and after the next turn of the main loop. So onGone is not called after a dismiss by the picker
 // itself: it would resolve saved false for a file that the system saved. The async hop lets a delegate method that
 // comes in the same turn settle first (finish is idempotent). Task 8 logs the real order on a device.
+// The flag is set only for a dismiss of the picker itself (SaveRules.marksSelfDismiss): a dismiss call that closes a
+// child of the picker leaves the picker on screen. When app code dismisses the picker itself, onGone does not come;
+// the next save then finds the picker stale (SaveDialog.settleIfStale).
 private final class SavePicker: UIDocumentPickerViewController {
     var onGone: (() -> Void)?
     private var dismissingItself = false
 
     override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
-        dismissingItself = true
+        if SaveRules.marksSelfDismiss(hasPresentedChild: presentedViewController != nil) {
+            dismissingItself = true
+        }
         super.dismiss(animated: flag, completion: completion)
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if !dismissingItself && (isBeingDismissed || presentingViewController == nil) {
+        let gone = SaveRules.reportsGone(
+            dismissingItself: dismissingItself, isBeingDismissed: isBeingDismissed,
+            hasPresenter: presentingViewController != nil
+        )
+        if gone {
             DispatchQueue.main.async { [weak self] in
                 self?.onGone?()
             }
@@ -96,8 +109,8 @@ private final class SavePicker: UIDocumentPickerViewController {
 // One dialog: it owns the promise, the private copy and the picker. The picker holds its delegate weakly, so the
 // dialog holds itself (keepAlive) until it settles; then the module can be released while a dialog is open, and the
 // promise still settles. The close of the picker settles the promise, exactly once (finish): a cancel, a pick, a
-// swipe down, a dismiss by app code (SavePicker.onGone), or a present that UIKit refused. Each of them removes the
-// private copy.
+// swipe down, a dismiss by app code (SavePicker.onGone), a present that UIKit refused, or a stale picker that the next
+// save finds (settleIfStale). Each of them removes the private copy.
 @MainActor
 private final class SaveDialog: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private let promise: Promise<SaveResult>
@@ -141,6 +154,21 @@ private final class SaveDialog: NSObject, UIDocumentPickerDelegate, UIAdaptivePr
         // method will come.
         if picker.presentingViewController == nil {
             finish(.failure(SaveError(.unsupported, "the save dialog could not be presented")))
+        }
+    }
+
+    // At a new save: settles this dialog as saved false when its picker was shown and is no longer on screen
+    // (SaveRules.isStalePicker). Then no delegate method will come. finish removes the private copy.
+    func settleIfStale() {
+        guard !settled else {
+            return
+        }
+        let stale = SaveRules.isStalePicker(
+            shown: picker != nil, hasPresenter: picker?.presentingViewController != nil,
+            inWindow: picker?.viewIfLoaded?.window != nil
+        )
+        if stale {
+            finish(.success(SaveResult(saved: false, uri: nil)))
         }
     }
 

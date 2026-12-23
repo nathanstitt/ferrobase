@@ -25,6 +25,14 @@ private final class Checks {
 
 private let checks = Checks()
 
+private func isTrue(_ value: Bool, line: UInt = #line) {
+    checks.check(value, "expected true", line: line)
+}
+
+private func isFalse(_ value: Bool, line: UInt = #line) {
+    checks.check(!value, "expected false", line: line)
+}
+
 private func passes(_ what: String = "", line: UInt = #line, _ body: () throws -> Void) {
     do {
         try body()
@@ -119,6 +127,29 @@ private let cases: [(String, () -> Void)] = [
     }),
     ("aRelativeRootAllowsNothing", {
         failsWith(.invalidPath) { try SaveRules.checkCanonicalPath("Library/a.pdf", roots: ["Library"]) }
+    }),
+
+    // The picker state (iOS only: these rules decide from the flags that UIKit gives)
+    ("onlyADismissOfThePickerItselfMarksASelfDismiss", {
+        isTrue(SaveRules.marksSelfDismiss(hasPresentedChild: false))
+        // The picker dismisses a child that it presented: it stays on screen.
+        isFalse(SaveRules.marksSelfDismiss(hasPresentedChild: true))
+    }),
+    ("goneIsReportedOnlyForADismissThatThePickerDidNotStart", {
+        isTrue(SaveRules.reportsGone(dismissingItself: false, isBeingDismissed: true, hasPresenter: true))
+        isTrue(SaveRules.reportsGone(dismissingItself: false, isBeingDismissed: false, hasPresenter: false))
+        isFalse(SaveRules.reportsGone(dismissingItself: true, isBeingDismissed: true, hasPresenter: false))
+        isFalse(SaveRules.reportsGone(dismissingItself: true, isBeingDismissed: false, hasPresenter: false))
+        // Another controller covers the picker: it is still presented.
+        isFalse(SaveRules.reportsGone(dismissingItself: false, isBeingDismissed: false, hasPresenter: true))
+    }),
+    ("aShownPickerWithNoPresenterAndNoWindowIsStale", {
+        isTrue(SaveRules.isStalePicker(shown: true, hasPresenter: false, inWindow: false))
+        isFalse(SaveRules.isStalePicker(shown: true, hasPresenter: true, inWindow: false))
+        isFalse(SaveRules.isStalePicker(shown: true, hasPresenter: false, inWindow: true))
+        isFalse(SaveRules.isStalePicker(shown: true, hasPresenter: true, inWindow: true))
+        // While the private copy is made, there is no picker yet: the save is Busy.
+        isFalse(SaveRules.isStalePicker(shown: false, hasPresenter: false, inWindow: false))
     }),
 
     // The suggested name

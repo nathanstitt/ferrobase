@@ -71,8 +71,31 @@ enum SaveRules {
         // As SaveRules.kt: Android's /proc/self/fd gives this suffix when the name of the open file was removed. A
         // file name with this end fails on both platforms.
         if Array(canonical.utf8).reversed().starts(with: Array(deletedSuffix.utf8).reversed()) {
-            throw SaveError(.invalidPath, "the file was deleted")
+            throw SaveError(.invalidPath, "the file name ends in ' (deleted)' or the file was deleted")
         }
+    }
+
+    // The picker state, iOS only (Android has no picker object). The module reads the flags from UIKit on the main
+    // thread and asks these rules.
+
+    // A dismiss call on the picker closes the picker itself only when it has no presented child. With a child, the
+    // dismiss closes the child, and the picker stays on screen.
+    static func marksSelfDismiss(hasPresentedChild: Bool) -> Bool {
+        !hasPresentedChild
+    }
+
+    // In viewDidDisappear: the picker left the screen, and no delegate method will follow, when the picker did not
+    // dismiss itself and it is dismissed or has no presenter. A dismiss by the picker itself (a pick or a cancel) is
+    // followed by a delegate method, which can come late.
+    static func reportsGone(dismissingItself: Bool, isBeingDismissed: Bool, hasPresenter: Bool) -> Bool {
+        !dismissingItself && (isBeingDismissed || !hasPresenter)
+    }
+
+    // At a new save while a dialog is open: the open dialog is stale when its picker was shown and now has no
+    // presenter and no window. Then no delegate method will come, and the new save settles it as saved false. While
+    // the private copy is made there is no picker yet, so the dialog is not stale (Busy).
+    static func isStalePicker(shown: Bool, hasPresenter: Bool, inWindow: Bool) -> Bool {
+        shown && !hasPresenter && !inWindow
     }
 
     // 1-255 bytes of UTF-8, not `.` or `..`, with no `/`, `\`, NUL or control character. A Swift String is always

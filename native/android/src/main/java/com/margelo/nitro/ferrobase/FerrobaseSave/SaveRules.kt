@@ -55,7 +55,7 @@ object SaveRules {
         // The module also checks the path of the open file (/proc/self/fd), which has this suffix when the name of
         // the file was removed. A file name with this end also fails.
         if (canonical.endsWith(DELETED_SUFFIX)) {
-            throw SaveException(ErrorCode.InvalidPath, "the file was deleted")
+            throw SaveException(ErrorCode.InvalidPath, "the file name ends in ' (deleted)' or the file was deleted")
         }
     }
 
