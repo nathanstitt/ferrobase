@@ -45,6 +45,18 @@ pub const LOG_BUDGET_BYTES: usize = 1024 * 1024;
 /// backstop of the load limit (two times the limit), and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
 pub const THREAD_GRACE: Duration = Duration::from_secs(2);
 
+/// The end of the wait of the host for the first load of a thread spawned at `spawned` under `limit`: the wall
+/// backstop of the load plus [`THREAD_GRACE`]. The backstop counts from the start of the limits of the load (`armed`,
+/// see `Control::arm_first_load`) once they started, and from the spawn before that, so that a load whose glue never
+/// ends is still abandoned. `None`: the wait has no end.
+fn first_load_wait_end(spawned: Instant, limit: Duration, armed: Option<Option<Instant>>) -> Option<Instant> {
+    let backstop = match armed {
+        Some(backstop) => backstop,
+        None => crate::engine::load_backstop(limit).and_then(|backstop| spawned.checked_add(backstop)),
+    };
+    backstop.and_then(|end| end.checked_add(THREAD_GRACE))
+}
+
 /// The most runtimes that one start of the server keeps aside at their drop (spec 7.4): the bound of one
 /// [`EngineCounts`].
 pub const MAX_KEPT_RUNTIMES: usize = 8;
@@ -317,6 +329,10 @@ pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>, Option<Package
 struct ControlState {
     /// The call whose JS runs now, and the end of its turn.
     running: Option<(u64, Instant)>,
+    /// The wall backstop of the first load of the thread on the real clock, from the start of its limits (the entry
+    /// module): `None` before that start, `Some(None)` for a backstop that never comes. The host waits for the load
+    /// until this end plus `THREAD_GRACE`.
+    first_load: Option<Option<Instant>>,
     /// The calls that the owner cut and whose cut the thread did not serve yet.
     cut: HashSet<u64>,
     /// The events channel of each call that the thread took and did not end.
@@ -524,6 +540,15 @@ impl Control {
         let taken = std::mem::take(&mut state.taken);
         drop(state);
         drop(taken);
+    }
+
+    /// Sets the wall backstop of the first load of the thread, on the real clock, at the start of its limits.
+    pub(crate) fn arm_first_load(&self, backstop: Option<Instant>) {
+        self.state().first_load = Some(backstop);
+    }
+
+    fn first_load(&self) -> Option<Option<Instant>> {
+        self.state().first_load
     }
 
     /// Sets the call whose JS runs now, and wakes each waker of `on_turn` when a turn starts.
@@ -745,6 +770,7 @@ impl RuntimeThread {
         #[cfg(feature = "test-support")]
         let (test_sender, test_ended) = std::sync::mpsc::channel::<()>();
         let settings = start.settings;
+        let spawned = Instant::now();
         let answer_limit = match start.kind {
             RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
             RuntimeKind::Write => settings.memory_bytes,
@@ -773,11 +799,17 @@ impl RuntimeThread {
             ended_for_tests: Mutex::new(Some(test_ended)),
         };
         // The engine ends the load at its CPU limit or at its wall backstop, both from the start of the entry module; a
-        // native loop that never polls is abandoned at the backstop plus the grace, counted from here.
-        let answer = match crate::engine::load_backstop(settings.load_limit).and_then(|backstop| backstop.checked_add(THREAD_GRACE)) {
-            Some(wait) => load_result.recv_timeout(wait),
-            // A limit too large for a `Duration` is a limit that never comes.
-            None => load_result.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        // native loop that never polls is abandoned at the backstop plus the grace. The end of the wait moves when the
+        // limits of the load start during it.
+        let answer = loop {
+            let end = first_load_wait_end(spawned, settings.load_limit, runtime.control.first_load());
+            // A limit too large for an `Instant` is a limit that never comes.
+            let Some(end) = end else { break load_result.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+            match load_result.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Err(RecvTimeoutError::Timeout)
+                    if first_load_wait_end(spawned, settings.load_limit, runtime.control.first_load()) != Some(end) => {}
+                answer => break answer,
+            }
         };
         match answer {
             Ok(Ok(raw)) => Ok((runtime, raw)),
@@ -1986,4 +2018,25 @@ pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), 
         })));
     }
     Ok((runtime, deadline, interrupted))
+}
+
+#[cfg(test)]
+mod first_load_wait_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{THREAD_GRACE, first_load_wait_end};
+
+    /// Review item I2 of Task 6: a load whose limits start late (a slow thread start or glue) is waited for until its
+    /// own backstop plus the grace, not the backstop counted from the spawn. Before the start of the limits the wait
+    /// counts from the spawn.
+    #[test]
+    fn the_wait_for_a_first_load_ends_at_its_backstop_plus_the_grace() {
+        let spawned = Instant::now();
+        let limit = Duration::from_millis(500);
+        let late = spawned + Duration::from_secs(3) + 2 * limit;
+        assert_eq!(first_load_wait_end(spawned, limit, None), Some(spawned + 2 * limit + THREAD_GRACE));
+        assert_eq!(first_load_wait_end(spawned, limit, Some(Some(late))), Some(late + THREAD_GRACE));
+        assert_eq!(first_load_wait_end(spawned, limit, Some(None)), None);
+        assert_eq!(first_load_wait_end(spawned, Duration::MAX, None), None);
+    }
 }

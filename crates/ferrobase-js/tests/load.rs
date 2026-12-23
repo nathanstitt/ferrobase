@@ -1136,24 +1136,43 @@ fn a_load_that_waits_off_the_cpu_past_its_limit_under_the_wall_backstop_loads() 
     assert_eq!(scripted_load(&[zero, zero, zero, over]), (Ok(6), 4));
 }
 
-/// Ruling 14 (b): a load that runs on the CPU (`for (;;) {}` in the entry module) ends `timeout` at its CPU limit, on
-/// the real clocks of the system: the interrupt handler reads the thread CPU clock. The result does not depend on the
-/// load of the machine: the loop uses the CPU. The handler reads the CPU clock at its first poll after one limit of
-/// wall time, before the wall backstop at two limits; a limit of 100 ms keeps that window large on a loaded machine.
+/// A clock on which the wall time of a runtime thread (named `ferrobase-js`) is its real CPU time; each other thread
+/// sees the start. So the wall clock of the runtime thread moves only while it runs, and never passes its CPU clock.
+struct CpuAsWall(std::time::Instant);
+
+impl HookTimer for CpuAsWall {
+    fn now(&self) -> std::time::Instant {
+        if std::thread::current().name() == Some("ferrobase-js") {
+            return self.0 + ferrobase_data::SystemTimer.thread_cpu().unwrap_or_default();
+        }
+        self.0
+    }
+
+    fn thread_cpu(&self) -> Option<Duration> {
+        ferrobase_data::SystemTimer.thread_cpu()
+    }
+}
+
+/// Ruling 14 (b): a load that runs on the CPU (`for (;;) {}` in the entry module) ends at its CPU limit: the interrupt
+/// handler reads the thread CPU clock and the CPU end fires. The load of a call runtime is on the clock of the timer;
+/// on `CpuAsWall` the wall time of the runtime thread is its CPU time, so the CPU end (one limit) comes before the
+/// wall backstop (two limits) by one limit of executed JS, in which the handler polls many times. Time off the CPU
+/// moves neither clock, so the load of the machine cannot change the result. The first load of the thread runs
+/// while the flag is off, so it loads.
 #[test]
 fn a_load_that_runs_on_the_cpu_ends_at_its_cpu_limit() {
+    let timer = Arc::new(CpuAsWall(std::time::Instant::now()));
     let counts = ferrobase_js::EngineCounts::new();
-    let settings = RuntimeSettings { load_limit: Duration::from_millis(100), ..RuntimeSettings::default() };
-    let result = RuntimeThread::start_counted(
-        &bundle("for (;;) {}\n"),
-        &settings,
-        ferrobase_js::RuntimeKind::Write,
-        Arc::new(ferrobase_data::SystemTimer),
-        counts.clone(),
-    );
-    let error = result.err();
-    assert!(matches!(error, Some(LoadError::Timeout(limit)) if limit == Duration::from_millis(100)), "{error:?}");
-    assert!(counts.interrupt_cpu_reads() > 0, "the interrupt handler read no CPU clock");
+    let settings = RuntimeSettings { load_limit: Duration::from_millis(50), ..RuntimeSettings::default() };
+    let code = "import { jobs } from 'ferrobase:server'\njobs.define('j', () => 'ok')\nif (__test.flag('spin')) { for (;;) {} }\n";
+    let started = RuntimeThread::start_counted(&bundle(code), &settings, crate::support::shared(), timer.clone(), counts.clone());
+    let (thread, _) = started.unwrap();
+    thread.set_flag_for_tests("spin", true);
+    let reads = counts.interrupt_cpu_reads();
+    let mut driver = crate::support::Driver::new(timer);
+    driver.begin(&thread, 1, crate::support::job(0));
+    assert_eq!(driver.run(1), ferrobase_js::CallEnd::Timeout(ferrobase_js::TimeoutOf::Load));
+    assert!(counts.interrupt_cpu_reads() > reads, "the interrupt handler read no CPU clock");
 }
 
 #[test]

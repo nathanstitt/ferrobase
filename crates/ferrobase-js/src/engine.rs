@@ -383,16 +383,16 @@ impl Unit {
     ///
     /// The limits start when the glue `ferrobase:runtime` settled, as the entry module of the first package starts
     /// (ruling 14 of the plan of hook limits that count CPU time): the CPU limit `limit` on the thread CPU clock, and
-    /// the wall backstop ([`load_backstop`]). `armed` gets the backstop on the clock of `timer` then, for
-    /// `RuntimeThread::running`. After the evaluation and after the job drain, a load past one of them fails (a long
-    /// native call does not stop at the interrupt).
+    /// the wall backstop ([`load_backstop`]). `armed` gets the meter of the limits then, for the ends that
+    /// `RuntimeThread::running` and the host read. After the evaluation and after the job drain, a load past one of
+    /// them fails (a long native call does not stop at the interrupt).
     async fn load(
         &self,
         bundle: &Bundle,
         limit: Duration,
         timer: &dyn HookTimer,
         deadline: Option<Instant>,
-        armed: impl FnOnce(Option<Instant>),
+        armed: impl FnOnce(&LoadMeter),
     ) -> Result<Vec<RawRegistration>, LoadError> {
         let real_clock = deadline.is_none();
         self.arm(deadline, None, None, real_clock);
@@ -411,7 +411,7 @@ impl Unit {
             let _glue_settled = timer.now();
             let meter = LoadMeter::start(limit, timer, real_clock);
             self.arm_load(&meter);
-            armed(meter.backstop_end());
+            armed(&meter);
             // The packages load one after the other, in the order of the bundle (dependency order): the jobs of a package
             // run before the next package loads.
             for package in &bundle.packages {
@@ -873,8 +873,10 @@ impl Engine {
         };
         let unit = Unit::create(memory, &control, start).await?;
         control.loads.fetch_add(1, Ordering::SeqCst);
-        // The host waits for this load with its own limit (`RuntimeThread::start`), not through `running()`.
-        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None, |_| {}).await;
+        // The host waits for this load until its wall backstop on the real clock plus the grace
+        // (`RuntimeThread::start`), not through `running()`.
+        let armed = |meter: &LoadMeter| control.arm_first_load(meter.ends_backstop());
+        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None, armed).await;
         let raw = match loaded {
             Ok(raw) => raw,
             Err(error) => {
@@ -1062,7 +1064,7 @@ impl Engine {
         // `running()` names the call from the start of its limits, with the earlier of the wall backstop of the load and
         // the deadline of the call.
         let control = &self.control;
-        let armed = |backstop: Option<Instant>| control.set_running(Some((id, backstop.map_or(deadline, |load| load.min(deadline)))));
+        let armed = |meter: &LoadMeter| control.set_running(Some((id, meter.backstop_end().map_or(deadline, |load| load.min(deadline)))));
         let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline), armed).await;
         self.control.set_running(None);
         unit.state.call.set(None);
@@ -1114,8 +1116,8 @@ impl Engine {
         // The load runs bundle JS: from the start of its limits, `running()` shows it (call 0, the load) with the end of
         // the wall backstop, so that the watchdog sees a native loop in it.
         let control = &self.control;
-        let armed = |backstop: Option<Instant>| {
-            control.set_running(backstop.map(|end| (LOAD_CALL, end)));
+        let armed = |meter: &LoadMeter| {
+            control.set_running(meter.backstop_end().map(|end| (LOAD_CALL, end)));
             // The test event of the start of the limits of a reload: its end is set, so a test can move its clock past it.
             #[cfg(feature = "test-support")]
             control.reload_starts.note();
@@ -1613,5 +1615,44 @@ mod table_key_tests {
         assert_eq!(canonical(&base), canonical(&route()));
         let nan = RawRegistration { public: Some(f64::NAN), ..route() };
         assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}
+
+#[cfg(test)]
+mod load_meter_tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use ferrobase_data::HookTimer;
+
+    use super::LoadMeter;
+
+    /// A clock whose wall time the test moves and whose thread CPU clock cannot be read.
+    struct NoCpu {
+        base: Instant,
+        wall: Mutex<Duration>,
+    }
+
+    impl HookTimer for NoCpu {
+        fn now(&self) -> Instant {
+            self.base + *self.wall.lock().unwrap()
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    /// Review item I3 of Task 6, ruling 4: when the thread CPU clock cannot be read, the CPU limit of a load counts
+    /// wall time (fail closed). The load is past at `limit` of wall time, before the wall backstop of two limits.
+    #[test]
+    fn a_load_whose_cpu_clock_cannot_be_read_ends_at_its_limit_of_wall_time() {
+        let limit = Duration::from_millis(10);
+        let timer = NoCpu { base: Instant::now(), wall: Mutex::new(Duration::ZERO) };
+        let meter = LoadMeter::start(limit, &timer, false);
+        *timer.wall.lock().unwrap() = limit - Duration::from_nanos(1);
+        assert!(!meter.past(&timer));
+        *timer.wall.lock().unwrap() = limit;
+        assert!(meter.past(&timer));
     }
 }
