@@ -77,7 +77,8 @@ impl ExportsFallback {
     /// copy must be inside it. When it has none, the error stays if the target is a directory with a `package.json`
     /// (always so for the package root: [`ends_the_lookup`]). Else each farther copy on the lookup path is tried in
     /// order, as Metro does: with its `exports`, then with its own fallback; its file must be inside it, and the same
-    /// stop rule applies to it.
+    /// stop rule applies to it. A farther copy is resolved from the `node_modules` directory of the lookup path that
+    /// holds it, so a copy that is a link to a directory outside every `node_modules` (pnpm `link:`) resolves too.
     pub(crate) fn resolve(&self, origin: &Path, specifier: &str, kind: ImportKind, error: &ResolveError) -> Option<ResolveReturn> {
         let name = crate::sources::package_name(specifier)?;
         let named = match error {
@@ -93,7 +94,7 @@ impl ExportsFallback {
                 dir.canonicalize().ok()?
             }
             None => {
-                let dir = self.package_copies(origin, name).into_iter().next()?;
+                let dir = self.package_copies(origin, name).into_iter().next()?.dir;
                 // The guards of a read in a resolve hook (no link, no FIFO, a size cap), with the package as the only root.
                 let text = crate::resolve::read_package_json(&dir.join("package.json"), std::slice::from_ref(&dir))?;
                 let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
@@ -112,11 +113,12 @@ impl ExportsFallback {
             return None;
         }
         let copies = self.package_copies(origin, name);
-        let start = copies.iter().position(|copy| *copy == package)?;
-        for copy in &copies[start + 1..] {
-            // The `node_modules` directory as the importer: the lookup starts at its parent, so this copy is the first
-            // candidate (Metro's next `nodeModulesPath`).
-            let modules = copy.ancestors().nth(name.split('/').count()).filter(|dir| dir.ends_with("node_modules"))?;
+        let start = copies.iter().position(|copy| copy.dir == package)?;
+        for PackageCopy { modules, dir: copy } in &copies[start + 1..] {
+            // The `node_modules` directory of the lookup path as the importer: the lookup starts at its parent, so this
+            // copy is the first candidate (Metro's next `nodeModulesPath`), also when its real path is outside every
+            // `node_modules` (a link).
+            let modules = modules.as_path();
             let found = match self.with_exports.resolve(Some(modules), specifier, kind, false) {
                 Ok(found) => inside(copy, Ok(found)),
                 Err(error) if exports_error_package(&error).is_some() || matches!(error, ResolveError::NotFound(_)) => {
@@ -135,24 +137,33 @@ impl ExportsFallback {
     }
 
     /// Each `node_modules/<name>` directory with a `package.json` on the lookup path of a bare import from `origin`,
-    /// canonical, nearest first, each once: each directory from the real directory of `origin` up, then the app's own
-    /// `node_modules`, in the order of the `modules` of [`native_resolve_options`].
-    fn package_copies(&self, origin: &Path, name: &str) -> Vec<PathBuf> {
+    /// nearest first, each real directory once: each directory from the real directory of `origin` up, then the app's
+    /// own `node_modules`, in the order of the `modules` of [`native_resolve_options`].
+    fn package_copies(&self, origin: &Path, name: &str) -> Vec<PackageCopy> {
         let Some(dir) = origin.parent().and_then(|dir| dir.canonicalize().ok()) else { return Vec::new() };
-        let mut copies: Vec<PathBuf> = Vec::new();
+        let mut copies: Vec<PackageCopy> = Vec::new();
         let candidates = dir.ancestors().map(|dir| dir.join("node_modules")).chain(std::iter::once(self.app.join("node_modules")));
-        for candidate in candidates.map(|modules| modules.join(name)) {
+        for modules in candidates {
+            let candidate = modules.join(name);
             if !candidate.join("package.json").is_file() {
                 continue;
             }
             if let Ok(copy) = candidate.canonicalize()
-                && !copies.contains(&copy)
+                && !copies.iter().any(|known| known.dir == copy)
             {
-                copies.push(copy);
+                copies.push(PackageCopy { modules, dir: copy });
             }
         }
         copies
     }
+}
+
+/// A copy of a package on the lookup path of a bare import.
+struct PackageCopy {
+    /// The `node_modules` directory of the lookup path that holds the copy, as the lookup names it (not canonical).
+    modules: PathBuf,
+    /// The real directory of the copy: its identity, and the directory that a file of the copy must be inside.
+    dir: PathBuf,
 }
 
 /// The package path that an `exports` error of oxc names, other than `NotFound`; `None` for any other error.
@@ -464,6 +475,93 @@ mod tests {
                 mismatches.push(format!("{case}: fallback {got:?}, wanted {wanted:?}"));
             }
         }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Plan nb-nb5, review m1: farther copies on the lookup path of `fx-fb-deep`, which is nested in `fx-fb-lib`. Its
+    /// own copy of `fx-fb-shadow` has a missing `exports` target for `./extra` and no file. Metro walks the importer's
+    /// `node_modules` directories (metro-resolver src/resolve.js:245-279), so a copy that is a link to a directory
+    /// outside every `node_modules` (pnpm `link:`) resolves (probe c12), and a linked copy with no file does not end the
+    /// walk. A middle copy whose `extra` is a directory with a `package.json` and no file throws (:752-757, probe c13).
+    #[test]
+    fn farther_copies_resolve_from_the_lookup_path_and_keep_the_stop_rule() {
+        let (_dir, app) = project();
+        write(&app.join("package.json"), r#"{"name":"tiny"}"#);
+        let lib = app.join("node_modules/fx-fb-lib");
+        write(&lib.join("package.json"), r#"{"name":"fx-fb-lib","main":"./index.js"}"#);
+        let deep = lib.join("node_modules/fx-fb-deep");
+        write(&deep.join("package.json"), r#"{"name":"fx-fb-deep","main":"./index.js"}"#);
+        write(&deep.join("index.js"), "export {}\n");
+        let origin = deep.join("index.js");
+        let first = deep.join("node_modules/fx-fb-shadow");
+        write(&first.join("package.json"), r#"{"name":"fx-fb-shadow","exports":{"./extra":"./gone.js"}}"#);
+        let middle = lib.join("node_modules/fx-fb-shadow");
+        let outer = app.join("node_modules/fx-fb-shadow");
+        let linked = app.join("linked/fx-fb-shadow");
+        let linked_middle = app.join("linked/fx-fb-shadow-middle");
+        let outer_exports = r#""main":"./main.js","exports":{"./extra":"./exp.js"}"#;
+        let plain = {
+            use oxc_resolver::FileSystem as _;
+            rolldown_resolver::Resolver::new(
+                rolldown_fs::OsFileSystem::new(false),
+                app.clone(),
+                rolldown_common::Platform::Neutral,
+                &rolldown_common::TsConfig::Auto(false),
+                native_resolve_options(Platform::Ios, &app),
+            )
+        };
+        let error = match plain.resolve(Some(&origin), "fx-fb-shadow/extra", ImportKind::Import, false) {
+            Ok(found) => panic!("the first copy resolved with exports: {}", found.path),
+            Err(error) => error,
+        };
+        let reset = || {
+            for dir in [&middle, &outer, &linked, &linked_middle] {
+                if dir.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    std::fs::remove_file(dir).unwrap();
+                } else if dir.exists() {
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            }
+        };
+        let link = |target: &Path, at: &Path| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, at).unwrap();
+        };
+        // A copy of `fx-fb-shadow` at `dir` with `fields` and the marker files.
+        let copy = |dir: &Path, fields: &str| {
+            write(&dir.join("package.json"), &format!(r#"{{"name":"fx-fb-shadow",{fields}}}"#));
+            for (file, suffix) in [("main.js", "MAIN"), ("exp.js", "EXP")] {
+                write(&dir.join(file), &format!("export const m = 'MARKER_{suffix}'\n"));
+            }
+        };
+        let mut mismatches = Vec::new();
+        let mut check = |case: &str, wanted: Option<PathBuf>| {
+            let fallback = ExportsFallback::new(&app, Platform::Ios);
+            let got = fallback
+                .resolve(&origin, "fx-fb-shadow/extra", ImportKind::Import, &error)
+                .and_then(|found| Path::new(found.path.as_str()).canonicalize().ok());
+            if got != wanted {
+                mismatches.push(format!("{case}: fallback {got:?}, wanted {wanted:?}"));
+            }
+        };
+
+        reset();
+        copy(&linked, outer_exports);
+        link(&linked, &outer);
+        check("the outer copy is a link out of node_modules", Some(linked.join("exp.js")));
+
+        reset();
+        copy(&linked_middle, r#""exports":{"./extra":"./gone.js"}"#);
+        link(&linked_middle, &middle);
+        copy(&outer, outer_exports);
+        check("a linked middle copy with no file", Some(outer.join("exp.js")));
+
+        reset();
+        copy(&middle, r#""exports":{"./extra":"./gone.js"}"#);
+        write(&middle.join("extra/package.json"), "{}\n");
+        copy(&outer, outer_exports);
+        check("the middle copy's extra has a package.json and no file", None);
+
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 }
