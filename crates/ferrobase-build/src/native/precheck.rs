@@ -202,6 +202,7 @@ mod tests {
             "const a = { b: 1 }, T = 1, x = 2;\nmodule.exports = a?.b<T>(x);\n",
             "var a = 1, b = 2, c = 3, x;\nx = a < b >\n c;\n",
             "const a = 1, b = 2;\nmodule.exports = a ? (b) : c => c;\n",
+            "var a = 1, b = 2, c = 3, d = 4, e = 5, f = 6;\nmodule.exports = a ? b ? (c) : d => e : f;\n",
             "class A { m() {} static n() {} get g() { return 1 } }\n",
         ] {
             let script = ScriptText::new(code);
