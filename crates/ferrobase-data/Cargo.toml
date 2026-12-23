@@ -9,7 +9,8 @@ autotests = false
 
 [features]
 # `names::test_id`, a fixed ULID for a short name, for the tests of this crate and of the crates that use it.
-test-support = []
+# `rusqlite/trace`: `Database::trace_reads_for_tests` (ruling 27 of plan user-sql-read).
+test-support = ["rusqlite/trace"]
 
 [dependencies]
 tracing.workspace = true

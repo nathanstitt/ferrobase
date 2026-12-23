@@ -73,6 +73,7 @@ mod keys;
 mod kv;
 mod masked_query;
 mod operation_hold;
+mod optimize_plans;
 mod order;
 mod order_differential;
 mod package_lock;

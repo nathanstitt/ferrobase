@@ -176,6 +176,10 @@ pub const DEFAULT_FAILED_JOB_RETENTION: Duration = Duration::from_secs(7 * 24 * 
 /// The writer trims tombstones and write keys before a write batch at most once in this time: 1 hour.
 pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// The writer runs `PRAGMA optimize` before a write batch at most once in this time: 24 hours (design 9 of plan
+/// user-sql-read). A day with no write needs no new statistics.
+pub const OPTIMIZE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
 /// The time of the writer: for the `at` of tombstones and write keys, for the trim, and for the job runner (plan 2, E1).
 pub trait Clock: Send + Sync {
     /// The current time in milliseconds since the Unix epoch. It can go back; the trim stays correct.
@@ -485,6 +489,18 @@ pub struct TrimReport {
     pub write_keys: usize,
     /// The horizon after the trim: a reconnect from a lower sequence number takes a snapshot.
     pub horizon: u64,
+}
+
+/// What a run of `PRAGMA optimize` did (`Database::optimize_now`): the rows of `sqlite_stat1` before and after it, and its
+/// time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OptimizeReport {
+    /// The rows of `sqlite_stat1` before the run (0 when the table does not exist).
+    pub stat_rows_before: u64,
+    /// The rows of `sqlite_stat1` after the run.
+    pub stat_rows_after: u64,
+    /// The time of the run.
+    pub duration: Duration,
 }
 
 /// The result of a query.
@@ -3420,6 +3436,11 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<TrimReport, WriterError>>,
     },
+    /// `PRAGMA optimize` at once (`Database::optimize_now`), outside change capture.
+    Optimize {
+        span: crate::TraceContext,
+        reply: Sender<Result<OptimizeReport, WriterError>>,
+    },
     /// A command of the job runner (spec 11.3 and 11.5): a claim, the end of a run, or the recovery after a stop. Each
     /// is its own small transaction on `_jobs`, at the writer's time.
     Jobs {
@@ -3531,6 +3552,7 @@ impl WriterCommand {
             | WriterCommand::Run { .. }
             | WriterCommand::Operation { .. }
             | WriterCommand::Trim { .. }
+            | WriterCommand::Optimize { .. }
             | WriterCommand::Jobs { .. }
             | WriterCommand::StoreRefusal { .. }
             | WriterCommand::System { .. }
@@ -3556,6 +3578,7 @@ impl WriterCommand {
             WriterCommand::Run { .. } => "run",
             WriterCommand::Operation { .. } => "operation",
             WriterCommand::Trim { .. } => "trim",
+            WriterCommand::Optimize { .. } => "optimize",
             WriterCommand::Jobs { .. } => "jobs",
             WriterCommand::StoreRefusal { .. } => "store_refusal",
             WriterCommand::System { .. } => "system",
@@ -3598,6 +3621,9 @@ impl WriterCommand {
                 let _ = done.send(Err(WriterError::ReadOnly));
             }
             WriterCommand::Trim { reply, .. } => {
+                let _ = reply.send(Err(WriterError::ReadOnly));
+            }
+            WriterCommand::Optimize { reply, .. } => {
                 let _ = reply.send(Err(WriterError::ReadOnly));
             }
             WriterCommand::Jobs { reply, .. } => {
@@ -3736,6 +3762,9 @@ pub(crate) struct Reads {
     /// (`Database::script_reads_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     script: std::collections::VecDeque<bool>,
+    /// The trace of each statement of the reads (`Database::trace_reads_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    trace: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
 }
 
 struct RunningRead {
@@ -4401,6 +4430,46 @@ fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, r
     }
 }
 
+/// The rows of `sqlite_stat1`; 0 when the table does not exist (no `ANALYZE` ran yet).
+fn stat_rows(conn: &Connection) -> rusqlite::Result<u64> {
+    let tables: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'sqlite_stat1'", [], |row| row.get(0))?;
+    if tables == 0 {
+        return Ok(0);
+    }
+    let rows: i64 = conn.query_row("SELECT count(*) FROM sqlite_stat1", [], |row| row.get(0))?;
+    Ok(u64::try_from(rows).unwrap_or(0))
+}
+
+/// `PRAGMA optimize` on the writer (design 9 of plan user-sql-read), outside a write batch: it writes only
+/// `sqlite_stat1`, which the change capture does not see (no preupdate hook and no trigger runs on it), so it makes no
+/// change row, no sequence number and no commit. `analysis_limit` bounds the rows that `ANALYZE` reads per index. It runs
+/// in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a value and
+/// an `ANALYZE` of a private table. The batch is not cached, so nothing that the scope let pass is found again outside it.
+fn optimize(conn: &Connection, scope: &ScopeFlag) -> rusqlite::Result<OptimizeReport> {
+    let started = Instant::now();
+    let stat_rows_before = stat_rows(conn)?;
+    {
+        let _scope = scope.enter();
+        conn.execute_batch("PRAGMA analysis_limit = 1000; PRAGMA optimize;")?;
+    }
+    let stat_rows_after = stat_rows(conn)?;
+    let duration = started.elapsed();
+    tracing::info!(event = "sql_optimize", duration_ms = millis(duration), stat_rows_before, stat_rows_after, "sql_optimize");
+    Ok(OptimizeReport { stat_rows_before, stat_rows_after, duration })
+}
+
+/// Runs `optimize` at most once in [`OPTIMIZE_INTERVAL`], before a write. A clock that went back runs it at once.
+fn optimize_when_due(conn: &Connection, scope: &ScopeFlag, last_optimize: &mut i64, now: i64) {
+    if now < *last_optimize || now - *last_optimize >= millis(OPTIMIZE_INTERVAL) {
+        *last_optimize = now;
+        if let Err(error) = optimize(conn, scope) {
+            // The write still runs: old statistics give the plans of yesterday, which are still correct.
+            tracing::error!(error = %error, "the optimize failed");
+        }
+    }
+}
+
 /// Sends the commit `seq` of the capture's changes to `on_commit`, then moves the commit watch to `seq`. The commit
 /// is done: a failing listener must not turn it into an error, and the watch moves also after a panic of the listener.
 fn publish(
@@ -4523,6 +4592,10 @@ fn writer_loop(
     };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
+    // The time of the last `PRAGMA optimize`: the open, so that a database whose owner runs `optimize_now` after its
+    // migrations (the server's start) runs no second one at its first write, and a database that no one optimizes runs
+    // its first one a day after the open.
+    let mut last_optimize: i64 = clock.now_ms();
     let capture = Capture::default();
     capture.install(&conn);
     let triggers = TriggerMap::default();
@@ -4596,6 +4669,7 @@ fn writer_loop(
                 }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
+                optimize_when_due(&conn, &scope, &mut last_optimize, now);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed {
@@ -4769,6 +4843,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
+                optimize_when_due(&conn, &scope, &mut last_optimize, now);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4823,6 +4898,7 @@ fn writer_loop(
                 }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
+                optimize_when_due(&conn, &scope, &mut last_optimize, now);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4951,6 +5027,11 @@ fn writer_loop(
                 let now = clock.now_ms();
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention, &watched).map_err(WriterError::Storage));
+            }
+            WriterCommand::Optimize { span, reply } => {
+                let _entered = span.enter();
+                last_optimize = clock.now_ms();
+                let _ = reply.send(optimize(&conn, &scope).map_err(WriterError::Storage));
             }
             WriterCommand::System { in_scope, quiet_unchanged, first, ops, also, span, reply } => {
                 let _entered = span.enter();
@@ -6976,6 +7057,30 @@ impl Database {
         }
     }
 
+    /// Sends each statement of the next reads on reader connections to `trace` (`SQLITE_TRACE_STMT`), from their
+    /// `BEGIN` to their `ROLLBACK`; `None` ends it. The trace runs on the thread of the read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trace_reads_for_tests(&self, trace: Option<fn(rusqlite::trace::TraceEvent<'_>)>) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.trace = trace;
+        }
+    }
+
+    /// Runs `PRAGMA optimize` (with `analysis_limit = 1000`) at once, on the writer thread, outside change capture: it
+    /// writes `sqlite_stat1` only, with no change row, no sequence number and no commit. It logs one `sql_optimize`
+    /// event. The server runs it after its migrations; the writer also runs it before a write batch when
+    /// [`OPTIMIZE_INTERVAL`] has passed since the last run.
+    ///
+    /// # Errors
+    ///
+    /// A stopped writer, the read-only mode ([`WriterError::ReadOnly`]), or a SQLite failure ([`WriterError::Storage`]).
+    pub fn optimize_now(&self) -> Result<OptimizeReport, WriterError> {
+        self.not_on_writer()?;
+        let (reply, answer) = mpsc::channel();
+        self.writer.send(WriterCommand::Optimize { span: crate::TraceContext::capture(), reply }).map_err(|_| WriterError::Stopped)?;
+        answer.recv().map_err(|_| WriterError::Stopped)?
+    }
+
     /// Runs `work` as a read on a reader connection, as each read of the database runs; the error of `work` becomes a
     /// [`QueryError`] as the errors of the database's own reads do.
     ///
@@ -7505,6 +7610,12 @@ impl Database {
             reader.guarded = true;
         }
         let conn = &reader.conn;
+        #[cfg(any(test, feature = "test-support"))]
+        let traced = self.reads.lock().map_err(storage)?.trace;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(trace) = traced {
+            conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let entry = {
             let mut reads = self.reads.lock().map_err(storage)?;
@@ -7533,6 +7644,10 @@ impl Database {
             Ok(mut reads) => reads.running.remove(&entry),
             Err(poisoned) => poisoned.into_inner().running.remove(&entry),
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if traced.is_some() {
+            conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
         // A connection that failed to end its transaction is not safe to reuse.
         if !conn.is_autocommit() || self.lock_use().closing {
             return result;

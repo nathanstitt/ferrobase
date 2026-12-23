@@ -44,7 +44,7 @@ fn account(c: usize, a: usize) -> String {
 }
 
 /// The ledger: the user `u000` is a member of the big company `c00` and of two more.
-fn fill(db: &Database) {
+pub(crate) fn fill(db: &Database) {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut rows = Vec::new();
     let mut members = 0;
