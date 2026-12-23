@@ -1,6 +1,6 @@
 import type { BrowserContext, Page, TestInfo } from '@playwright/test'
 
-// The browser states of the isolation guards (isolation.spec.ts, isolation-control.spec.ts): each one with how a test
+// The browser states of the isolation guards (isolation.spec.ts): each one with how a test
 // sets it on the built-in `page` and how a later test finds it. Each name, key and value is the guards' own, so that a
 // write of the example app or of the fixture is never read as a leak.
 
@@ -97,10 +97,14 @@ export const pageStates: readonly GuardState[] = [
                     const registration = await navigator.serviceWorker.register(path, { scope })
                     const worker = registration.installing ?? registration.waiting ?? registration.active
                     if (worker === null || worker.state === 'activated') return
-                    await new Promise<void>((resolve) => {
-                        worker.addEventListener('statechange', () => {
+                    // A worker that fails to install or activate becomes `redundant` and never activates.
+                    await new Promise<void>((resolve, reject) => {
+                        const check = () => {
                             if (worker.state === 'activated') resolve()
-                        })
+                            if (worker.state === 'redundant') reject(new Error('the guard service worker became redundant'))
+                        }
+                        worker.addEventListener('statechange', check)
+                        check()
                     })
                 },
                 { path: WORKER_PATH, scope: WORKER_SCOPE }
@@ -155,11 +159,23 @@ export const pageStates: readonly GuardState[] = [
         // A Playwright fake clock is state of the context (`page.clock` is `context.clock`).
         name: 'fake clock',
         set: (page) => page.clock.setFixedTime(FAKE_TIME),
-        // A real clock is near the clock of Node; the fake one is in 2001.
+        // A real clock is near the clock of Node; the fake one is in 2001. A clock that is installed at the real time is
+        // the state `installed clock`.
         present: async (page) => Math.abs((await page.evaluate(() => Date.now())) - Date.now()) > 3_600_000,
     },
 ]
 
+/**
+ * A fake clock installed with no time (`clock.install()`): its time is the real one, so only its global shows it. The
+ * init script of the clock of Playwright and Flashwright sets `globalThis.__pwClock` in each document (flashwright-core
+ * lib/coreBundle.js, `_installIfNeeded`). A test sets this state on its own, before `fake clock`, so that its check
+ * proves that the probe sees an installed clock with no fixed time.
+ */
+export const installedClockState: GuardState = {
+    name: 'installed clock',
+    set: (page) => page.clock.install(),
+    present: (page) => page.evaluate(() => '__pwClock' in globalThis),
+}
 /**
  * Offline is its own state: while it is on, no navigation loads, so the guards read it on the document that the page
  * has (`navigator.onLine` needs none of the origin) and set it last.

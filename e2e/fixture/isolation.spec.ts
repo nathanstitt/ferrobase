@@ -1,5 +1,5 @@
 import { expect, test } from './fixture'
-import { chromiumContextId, expectsRecycled, GUARD_PATH, offlineState, pageStates, statesWhere } from './isolation-states'
+import { chromiumContextId, expectsRecycled, GUARD_PATH, installedClockState, offlineState, pageStates, statesWhere } from './isolation-states'
 
 // The isolation guards of the built-in `page` (ruling 16). Under Flashwright's default `isolation: 'recycled'` (Chromium
 // only), a worker keeps one browser context and gives each test a new tab in it after a reset; under stock Playwright,
@@ -9,6 +9,8 @@ import { chromiumContextId, expectsRecycled, GUARD_PATH, offlineState, pageState
 // cannot see its state fails A, not passes B. Under 'recycled' Flashwright also starts Chromium with
 // --renderer-process-limit=1: the tab of B runs in the renderer process of the tab of A.
 test.describe.configure({ mode: 'serial' })
+// The check that B ran in the context of A reads the Chromium context id over CDP.
+test.skip(({ browserName }) => browserName !== 'chromium', 'CDP context id')
 
 const earlier: { origin?: string; contextId?: string } = {}
 
@@ -16,6 +18,11 @@ test('A: a test leaves every guarded state in its context and page', async ({ pa
     await page.goto(GUARD_PATH)
     earlier.origin = new URL(page.url()).origin
     earlier.contextId = await chromiumContextId(page)
+    // The installed clock on its own first: `fake clock` below sets the same global, so only this check proves that the
+    // probe sees a clock with no fixed time.
+    await installedClockState.set(page, page.context())
+    await page.goto(GUARD_PATH)
+    expect(await installedClockState.present(page, page.context()), 'the probe sees a clock installed with no time').toBe(true)
     for (const state of pageStates) await state.set(page, page.context())
     // A new document, as B has: the init script runs only from the next document on.
     await page.goto(GUARD_PATH)
@@ -30,7 +37,7 @@ test('B: the next test of the worker has none of the states of A', async ({ page
     expect(await statesWhere([offlineState], page, true), 'states left by A').toEqual([])
     await page.goto(GUARD_PATH)
     expect(new URL(page.url()).origin).toBe(earlier.origin)
-    expect(await statesWhere(pageStates, page, true), 'states left by A').toEqual([])
+    expect(await statesWhere([installedClockState, ...pageStates], page, true), 'states left by A').toEqual([])
     // The guard proves something only if B ran in the recycled context of A under Flashwright, and in a new one under
     // stock Playwright.
     expect(earlier.contextId === (await chromiumContextId(page)), 'B is in the Chromium context of A').toBe(expectsRecycled(info, browserName))
