@@ -84,13 +84,22 @@ function callerContext(P, inputUser) {
 }
 
 /**
+ * `ctx.client` of a route and of an RPC function: the client address that the server computed by its rule (with its
+ * trusted proxies), frozen, so the code cannot change it; `null` when the call has no peer address.
+ */
+function clientOf(input) {
+    return input.client === null ? null : ObjectFreeze({ __proto__: null, address: input.client.address, network: input.client.network })
+}
+
+/**
  * The call of a function of `rpc.define`: `handler(args, ctx)`. The context has the caller, `ctx.db` (the caller's rights),
- * `ctx.admin.db` (full authority), the id of the call and `ctx.limit` (`kv.limit`); no `params` and no `route`. The result goes to Rust as JSON text
+ * `ctx.admin.db` (full authority), the id of the call, `ctx.client` and `ctx.limit` (`kv.limit`); no `params` and no `route`. The result goes to Rust as JSON text
  * (`undefined` is `null`); a value that JSON cannot write throws, which is a `server_error`.
  */
 async function runRpc(entry, input) {
     const base = callerContext(entry.P, input.user)
-    const ctx = { user: base.user, db: base.db, admin: base.admin, call: ObjectFreeze({ id: input.call.id }), limit: entry.P.kv.limit }
+    const call = ObjectFreeze({ id: input.call.id })
+    const ctx = { user: base.user, db: base.db, admin: base.admin, call, client: clientOf(input), limit: entry.P.kv.limit }
     const value = await entry.run(input.args, ctx)
     const result = JSONStringify(value === undefined ? null : value)
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
@@ -113,7 +122,7 @@ async function runChannelRule(entry, input) {
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
     // The client address that the server computed by its rule; the route cannot change it.
-    const client = input.client === null ? null : ObjectFreeze({ __proto__: null, address: input.client.address, network: input.client.network })
+    const client = clientOf(input)
     // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
     const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin, client, limit: entry.P.kv.limit }
     const value = await entry.run(routeRequest(input.request), ctx)

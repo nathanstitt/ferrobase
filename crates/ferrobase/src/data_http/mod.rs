@@ -15,7 +15,7 @@ pub mod limit;
 pub mod records;
 pub mod write;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -344,7 +344,7 @@ async fn checked(
     body: &mut Option<Body>,
     logged: &mut Logged,
 ) -> Result<Response, Refusal> {
-    admit_request(api.caller.as_ref(), &api.plain_http, &parts.headers, &parts.extensions, peer.ip())?;
+    let client = admit_request(api.caller.as_ref(), &api.plain_http, &parts.headers, &parts.extensions, peer.ip())?;
     let identity = caller_of(api, &parts.headers, route.need(), request_id).await?;
     let credential = credential_of(&identity);
     logged.user = Some(identity.user.id.as_str().to_owned());
@@ -379,7 +379,7 @@ async fn checked(
             let (mark, request_id) = (identity.mark.clone(), request_id.to_owned());
             (Box::new(move |backend, user| write::write(backend, (user, mark), prepared, reads, request_id)), named)
         }
-        Route::Call => return called(api, request_id, parts, body, (identity, place), logged).await,
+        Route::Call => return called(api, request_id, parts, body, (identity, place), client, logged).await,
         Route::Upload | Route::Download => return filed(api, (route, request_id), parts, peer, body, place).await,
         Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
@@ -401,12 +401,14 @@ async fn checked(
 
 /// The rest of `POST call/{name}` after the caller check with `read` and the limit (ruling 30): the name, the body, the
 /// function (none: `404 unknown_function`), the need of its scope, then the call, which holds `place` until it ends.
+/// `client` is the address of the client that `admit_request` computed for this request.
 async fn called(
     api: &Arc<DataApi>,
     request_id: &str,
     parts: &axum::http::request::Parts,
     body: &mut Option<Body>,
     (identity, place): (Identity, InFlight),
+    client: IpAddr,
     logged: &mut Logged,
 ) -> Result<Response, Refusal> {
     let name = call::name_of(parts.uri.path()).map_err(|error| Box::new(error.response()))?;
@@ -421,7 +423,7 @@ async fn called(
     if let Some(scope) = RouteScopes::lacking(scopes, call::need_of(scope)) {
         return Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}"))));
     }
-    let request = call::request_of(name, args, request_id, identity);
+    let request = call::request_of(name, args, request_id, identity, client);
     Ok(call::run(place, backend.calls.call(request), request_id).await)
 }
 

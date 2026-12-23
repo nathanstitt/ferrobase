@@ -407,6 +407,12 @@ declare module 'ferrobase:server' {
         readonly admin: { readonly db: Db }
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
+        /**
+         * The client address of the call; frozen. The server computes it one time by its rule (the socket peer, or, behind a
+         * trusted proxy, the forwarded client): at the upgrade of the sync socket, or for the request of the data API. No
+         * later message changes it. `null` for a call with no socket peer.
+         */
+        readonly client: ClientAddress | null
         /** `kv.limit` of the package (the same function). */
         readonly limit: typeof kv.limit
     }

@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::TraceContext;
 use crate::pool::{Pool, RouteHold};
-use crate::route_call::{Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report};
+use crate::route_call::{
+    ClientAddress, Reported, RouteChannels, RouteIdentity, RouteLimits, RouteResponse, answer_of, is_server_error, report,
+};
 use crate::shared::{CallError, TopCall, TopTarget};
 use crate::trace::{Outcome, record_end, route_span};
 
@@ -126,6 +128,9 @@ pub struct RpcRequest {
     pub request_id: String,
     /// The caller.
     pub identity: RouteIdentity,
+    /// The client address of the call (`ctx.client`), which the server computed by its rule at the upgrade of the socket
+    /// or for the request of the data API; `None` for a call with no socket peer.
+    pub client: Option<ClientAddress>,
 }
 
 /// The answer of a call that ended with a value.
@@ -234,13 +239,14 @@ impl Pool {
         };
         // The place keeps the thread of the generation from here on.
         drop(hold);
-        let RpcRequest { args, call_id, request_id, identity } = request;
+        let RpcRequest { args, call_id, request_id, identity, client } = request;
         let user = identity.user.clone();
         let mark = identity.mark.clone();
         let input = json!({
             "args": args,
             "user": { "id": user.id.as_str(), "role": user.role },
             "call": { "id": call_id },
+            "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let name = entry.full_name();
         let span = route_span(&entry.package, "RPC", &name, &request_id, Some(user.id.as_str()), &place);

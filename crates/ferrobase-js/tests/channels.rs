@@ -673,6 +673,7 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
             call_id: "call-1".to_string(),
             request_id: "request-1".to_string(),
             identity: identity("alice"),
+            client: None,
         },
     );
     let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
@@ -776,7 +777,13 @@ impl Server {
     /// Starts the function `function` for alice with `args`, as a task.
     fn spawn_call(&self, function: &str, args: serde_json::Value) -> tokio::task::JoinHandle<serde_json::Value> {
         let found = self.pool.find_function(function).unwrap_or_else(|| panic!("no function {function}"));
-        let request = RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity: identity("alice") };
+        let request = RpcRequest {
+            args,
+            call_id: "call-1".to_string(),
+            request_id: "request-1".to_string(),
+            identity: identity("alice"),
+            client: None,
+        };
         let pool = self.pool.clone();
         ferrobase_log::spawn_on(self.runtime.handle(), async move {
             match pool.rpc(found, request, limits()).await {

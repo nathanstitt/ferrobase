@@ -14,8 +14,8 @@ use std::time::Duration;
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageName, Schema, User, Value, test_id};
 use ferrobase_js::rpc::{FunctionScope, RpcAnswer, RpcFailure, RpcRequest};
 use ferrobase_js::{
-    Bundle, CallError, CallerCheck, CallerGone, LoadError, Pool, PoolSettings, RawRegistration, Recheck, Registrations, RouteIdentity,
-    RouteLimits, RouteScopes, RuntimeSettings, RuntimeThread, TokenKey,
+    Bundle, CallError, CallerCheck, CallerGone, ClientAddress, LoadError, Pool, PoolSettings, RawRegistration, Recheck, Registrations,
+    RouteIdentity, RouteLimits, RouteScopes, RuntimeSettings, RuntimeThread, TokenKey,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -138,17 +138,23 @@ impl TokenKey for FixedKey {
 }
 
 fn request(args: Json, identity: RouteIdentity) -> RpcRequest {
-    RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity }
+    RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity, client: None }
 }
 
 impl Server {
     /// Calls `name` with `args` as `identity`; a call that gives no answer in `HANG_GUARD` fails the test.
     fn call(&self, name: &str, args: Json, identity: RouteIdentity) -> Result<RpcAnswer, RpcFailure> {
+        self.call_from(name, args, identity, None)
+    }
+
+    /// The same, from the client address `client`.
+    fn call_from(&self, name: &str, args: Json, identity: RouteIdentity, client: Option<ClientAddress>) -> Result<RpcAnswer, RpcFailure> {
         let found = self.pool.find_function(name);
         assert!(found.is_some(), "the pool finds no function {name}");
         let (pool, found) = (self.pool.clone(), found.unwrap_or_else(|| panic!("no function {name}")));
+        let request = RpcRequest { client, ..request(args, identity) };
         self.runtime.block_on(async move {
-            match tokio::time::timeout(HANG_GUARD, pool.rpc(found, request(args, identity), limits())).await {
+            match tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await {
                 Ok(answer) => answer,
                 Err(_) => panic!("the call did not answer in {HANG_GUARD:?}"),
             }
@@ -252,9 +258,24 @@ fn ctx_has_the_route_fields_and_the_call_id() {
     let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
     assert_eq!(
         answer.value,
-        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "call", "db", "limit", "user"], "args": { "a": [1, 2] } })
+        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "call", "client", "db", "limit", "user"], "args": { "a": [1, 2] } })
     );
     assert_eq!(answer.seq, None);
+}
+
+/// G19: `ctx.client` of an RPC function is the client address that the server gave the call, frozen; `null` for a call
+/// with no socket peer.
+#[test]
+fn an_rpc_call_gives_ctx_client_or_null() {
+    let server = server(
+        "rpc.define('notes.client', (args, ctx) => ({ client: ctx.client, frozen: ctx.client === null || Object.isFrozen(ctx.client) }))",
+    );
+    let address: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+    let client = ClientAddress { address, network: "203.0.113.9/32".parse().unwrap() };
+    let given = server.call_from("notes.client", Json::Null, alice(), Some(client)).expect("the call answers");
+    assert_eq!(given.value, json!({ "client": { "address": "203.0.113.9", "network": "203.0.113.9/32" }, "frozen": true }));
+    let none = server.call_from("notes.client", Json::Null, alice(), None).expect("the call answers");
+    assert_eq!(none.value, json!({ "client": null, "frozen": true }));
 }
 
 /// G19, ruling 6: `ctx.limit` of an RPC function is the same function object as `kv.limit`.

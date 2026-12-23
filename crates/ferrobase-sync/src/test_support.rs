@@ -1709,7 +1709,7 @@ async fn listen(hub: &Arc<Hub>) -> (u16, Listening, CurrentHub) {
             let current = current.clone();
             move |request: axum::extract::Request| {
                 let hub = current.lock().unwrap().clone();
-                upgrade_on(hub, request)
+                upgrade_on(hub, None, request)
             }
         }),
     );
