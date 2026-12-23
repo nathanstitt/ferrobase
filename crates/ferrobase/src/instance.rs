@@ -103,7 +103,7 @@ pub struct Instance {
     /// The hourly trim of the files. Ended at the close, before the database closes.
     trim: files_http::TrimGuard,
     /// The hourly retention trim of the audit log. Dropped at the close, before the database closes.
-    audit_trim: ferrobase_sync::time::Every,
+    audit_trim: crate::audit_trim::AuditTrim,
     /// The auth service: the mail queue of auth closes at the stop.
     mail: Arc<Auth>,
     operations: Option<Arc<operation::live::Operations>>,
@@ -751,7 +751,8 @@ impl Instance {
             backup.end().await;
         }
         trim.end().await;
-        // No new run of the audit trim starts; a step that runs ends with its write, before the writer closes.
+        // No new run of the audit trim starts, and a run on the way starts no further step; a step that runs ends with its
+        // write, before the writer closes.
         drop(audit_trim);
         control.stop().await;
         if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(close_code, reason)).await.is_err() {

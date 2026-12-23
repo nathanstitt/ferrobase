@@ -246,21 +246,30 @@ const TRIM_AGE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
     SELECT \"id\" FROM \"audit\" WHERE \"at\" < ?1 ORDER BY \"at\" LIMIT ?2
 )";
 
-/// The statement of one step of the per-record cap of the retention trim (design 6): at most `?2` rows past the newest
-/// `?1` rows of their (collection, record), newest by `at` and then `id`. The records with more than `?1` rows come from
-/// the index on (collection, record, at), with no read of the table; the window function reads the rows of those records
-/// only. The table is a constant.
-const TRIM_CAP: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
-    SELECT \"id\" FROM (
-        SELECT \"a\".\"id\" AS \"id\", row_number() OVER (
-            PARTITION BY \"a\".\"collection\", \"a\".\"record\" ORDER BY \"a\".\"at\" DESC, \"a\".\"id\" DESC
-        ) AS \"n\"
-        FROM (
-            SELECT \"collection\", \"record\" FROM \"audit\" GROUP BY \"collection\", \"record\" HAVING count(*) > ?1
-        ) AS \"crowded\"
-        JOIN \"audit\" AS \"a\" ON \"a\".\"collection\" = \"crowded\".\"collection\" AND \"a\".\"record\" = \"crowded\".\"record\"
-    ) WHERE \"n\" > ?1 LIMIT ?2
+/// The page of the per-record cap (design 6): at most `?3` rows after the watermark (`?1`, `?2`), in the order of
+/// (`_seq`, rowid), through the index on `_seq`. Only the (collection, record) of a row is read. The table is a constant.
+const CAP_PAGE: &str = "SELECT \"_seq\", rowid, \"collection\", \"record\" FROM \"audit\"
+    WHERE \"_seq\" > ?1 OR (\"_seq\" = ?1 AND rowid > ?2) ORDER BY \"_seq\", rowid LIMIT ?3";
+
+/// The rows of one record, through the index range on (collection, record, at). The table is a constant.
+const CAP_COUNT: &str = "SELECT count(*) FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2";
+
+/// At most `?3` rows of one record past its newest `?4`, newest by `at` and then `id`, newest of them first. The table is
+/// a constant.
+const CAP_DELETE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
+    SELECT \"id\" FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2
+    ORDER BY \"at\" DESC, \"id\" DESC LIMIT ?3 OFFSET ?4
 )";
+
+/// The place in the order of (`_seq`, rowid) of `audit` up to which the per-record cap has checked each record. The
+/// default is before the first row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Watermark {
+    /// The `_seq` of the last row that was checked.
+    pub seq: i64,
+    /// The rowid of the last row that was checked.
+    pub rowid: i64,
+}
 
 /// Which rows one step of the retention trim deletes (design 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,28 +279,93 @@ pub enum TrimCut {
         /// A row with an earlier `at` goes.
         before: i64,
     },
-    /// The rows past the newest `keep` rows of their (collection, record), newest by `at` and then `id`.
-    PerRecord {
+    /// The records of the rows after `after` (one page of at most `limit` rows): the rows of each past its newest `keep`,
+    /// newest by `at` and then `id`. A record gets more rows only by an insert, which has a new `_seq`, so a record with
+    /// no row after the watermark is not over the cap of a run before.
+    Cap {
+        /// The watermark of the run before.
+        after: Watermark,
         /// The rows of each record that stay.
         keep: u32,
     },
 }
 
+/// What one step of the trim did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrimStep {
+    /// The rows that it deleted.
+    pub deleted: usize,
+    /// The records whose rows it counted (the cap only).
+    pub examined: usize,
+    /// The new watermark of the cap: the end of the page when each record of the page is done, else the watermark that
+    /// the step got. The age cut gives the default.
+    pub through: Watermark,
+    /// True when another step of the same cut can find more: the step deleted `limit` rows, or its page was full.
+    pub more: bool,
+}
+
 /// One step of the retention trim of the audit log, for the `also` step of a [`crate::Database::system_write`] (design
-/// 6): it deletes at most `limit` rows of `cut`, and gives the count. The deletes are captured, so each subscriber drops
-/// the rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove audit rows: a
-/// fixed statement under an [`AuditPass`], with its values bound.
+/// 6): it deletes at most `limit` rows of `cut`. The cap reads at most `limit` rows of its page and counts each record
+/// of them once, so the work of a step is bounded by `limit`, not by the table. The deletes are captured, so each
+/// subscriber drops the rows and each row leaves a tombstone. It is the one way for code outside the data layer to remove
+/// audit rows: fixed statements, the deletes under an [`AuditPass`], with their values bound.
 ///
 /// # Errors
 ///
-/// `storage` when the statement fails.
-pub fn trim_step(tx: &rusqlite::Transaction<'_>, cut: TrimCut, limit: u32) -> Result<usize, WriteError> {
-    let _pass = AuditPass::enter();
-    let deleted = match cut {
-        TrimCut::Age { before } => tx.execute(TRIM_AGE, rusqlite::params![before, limit]),
-        TrimCut::PerRecord { keep } => tx.execute(TRIM_CAP, rusqlite::params![keep, limit]),
-    };
-    deleted.map_err(|e| write_storage(format!("a trim step of audit: {e}")))
+/// `storage` when a statement fails.
+pub fn trim_step(tx: &rusqlite::Transaction<'_>, cut: TrimCut, limit: u32) -> Result<TrimStep, WriteError> {
+    let storage = |e: rusqlite::Error| write_storage(format!("a trim step of audit: {e}"));
+    let full = usize::try_from(limit).unwrap_or(usize::MAX);
+    match cut {
+        TrimCut::Age { before } => {
+            let _pass = AuditPass::enter();
+            let deleted = tx.execute(TRIM_AGE, rusqlite::params![before, limit]).map_err(storage)?;
+            Ok(TrimStep { deleted, more: deleted >= full, ..TrimStep::default() })
+        }
+        TrimCut::Cap { after, keep } => cap_step(tx, after, keep, limit).map_err(storage),
+    }
+}
+
+/// The cap of one page (see [`TrimCut::Cap`]).
+fn cap_step(tx: &rusqlite::Transaction<'_>, after: Watermark, keep: u32, limit: u32) -> rusqlite::Result<TrimStep> {
+    let mut page = tx.prepare(CAP_PAGE)?;
+    let rows = page
+        .query_map(rusqlite::params![after.seq, after.rowid, limit], |row| {
+            Ok((Watermark { seq: row.get(0)?, rowid: row.get(1)? }, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(page);
+    let full = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut step = TrimStep { through: after, more: rows.len() >= full, ..TrimStep::default() };
+    let mut seen = BTreeSet::new();
+    let mut count = tx.prepare(CAP_COUNT)?;
+    for (_, collection, record) in &rows {
+        if !seen.insert((collection.as_str(), record.as_str())) {
+            continue;
+        }
+        step.examined += 1;
+        let rows_of: i64 = count.query_row(rusqlite::params![collection, record], |row| row.get(0))?;
+        let over = usize::try_from(rows_of.saturating_sub(i64::from(keep))).unwrap_or(0);
+        if over == 0 {
+            continue;
+        }
+        let budget = full.saturating_sub(step.deleted);
+        let take = over.min(budget);
+        let deleted = {
+            let _pass = AuditPass::enter();
+            tx.execute(CAP_DELETE, rusqlite::params![collection, record, i64::try_from(take).unwrap_or(i64::MAX), keep])?
+        };
+        step.deleted += deleted;
+        if take < over {
+            // The budget of the step ran out inside this record: the next step reads the same page again.
+            step.more = true;
+            return Ok(step);
+        }
+    }
+    if let Some((last, _, _)) = rows.last() {
+        step.through = *last;
+    }
+    Ok(step)
 }
 
 /// The most bytes of the JSON text of one recorded value. A longer value is stored as `{"_truncated": <bytes>}`.

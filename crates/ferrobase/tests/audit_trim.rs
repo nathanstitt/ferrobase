@@ -10,14 +10,11 @@ use std::{sync::Arc, time::Duration};
 use ferrobase::{
     AuthStart,
     audit_settings::AuditSettings,
-    audit_trim::{self, AuditTrimReport, STEP_ROWS, TRIM_PERIOD, TrimReport},
+    audit_trim::{self, AuditTrim, AuditTrimReport, STEP_ROWS, TRIM_PERIOD, TrimReport, TrimState},
     serve_settings::{self, ServeGiven},
 };
 use ferrobase_data::{AuditRegistration, PackageName};
-use ferrobase_sync::{
-    test_support::{Client, HANG_GUARD, Held, TestClock, TestServer, start_with_clock, test_id},
-    time::Every,
-};
+use ferrobase_sync::test_support::{Client, HANG_GUARD, Held, TestClock, TestServer, start_with_clock, test_id};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -54,7 +51,7 @@ async fn serve() -> (TestServer, TestClock) {
 }
 
 /// The timer of the trim on `clock`, and the receiver of its reports.
-fn start_trim(server: &TestServer, clock: &TestClock, settings: AuditSettings) -> (Every, UnboundedReceiver<AuditTrimReport>) {
+fn start_trim(server: &TestServer, clock: &TestClock, settings: AuditSettings) -> (AuditTrim, UnboundedReceiver<AuditTrimReport>) {
     let (send, receive) = unbounded_channel();
     let every = audit_trim::start(&server.database, Arc::new(clock.clone()), settings, Some(send)).unwrap();
     (every, receive)
@@ -183,6 +180,89 @@ async fn a_subscriber_gets_the_deletes() {
     assert_eq!(report.aged, [1]);
     dave.apply_until_commit(&mut held, report.seq).await;
     assert_eq!(records(&held), [json!(test_id("m2")).to_string()], "the client dropped the trimmed row");
+}
+
+/// The cap counts only the records that got a row since the run before: a second run with no write counts none, and a
+/// write of one record makes the next run count that record only.
+#[tokio::test]
+async fn a_record_behind_the_watermark_is_not_counted_again() {
+    let (server, clock) = serve().await;
+    full(&server, json!([insert("m1", "a"), insert("m2", "b"), insert("m3", "c")]));
+    let (_trim, mut reports) = start_trim(&server, &clock, settings(180, 10));
+    assert_eq!(run(&clock, &mut reports).await.examined, 3, "the first run counts each record");
+    assert_eq!(run(&clock, &mut reports).await.examined, 0, "no row since the run before");
+    full(&server, json!([retitle("m2", "b2")]));
+    assert_eq!(run(&clock, &mut reports).await.examined, 1, "only m2 got a row");
+}
+
+/// The watermark is in memory: the first run after a restart counts each record again.
+#[tokio::test]
+async fn the_first_run_after_a_restart_counts_each_record() {
+    let (mut server, clock) = serve().await;
+    full(&server, json!([insert("m1", "a"), insert("m2", "b"), insert("m3", "c")]));
+    let (trim, mut reports) = start_trim(&server, &clock, settings(180, 10));
+    assert_eq!(run(&clock, &mut reports).await.examined, 3);
+    assert_eq!(run(&clock, &mut reports).await.examined, 0);
+    drop(trim);
+    server.restart_in_process().await;
+    let (_trim, mut reports) = start_trim(&server, &clock, settings(180, 10));
+    assert_eq!(run(&clock, &mut reports).await.examined, 3, "a full pass after the restart");
+}
+
+/// The cap reads `audit` in pages of at most `STEP_ROWS` rows: 2500 records take three steps.
+#[tokio::test]
+async fn the_cap_reads_the_table_in_pages() {
+    let (server, clock) = serve().await;
+    for batch in 0..5 {
+        let ops: Vec<Value> = (0..500).map(|n| insert(&format!("p{batch}-{n}"), "x")).collect();
+        full(&server, Value::Array(ops));
+    }
+    let (_trim, mut reports) = start_trim(&server, &clock, settings(180, 10));
+    let report = run(&clock, &mut reports).await;
+    assert_eq!((report.capped, report.examined), (vec![0, 0, 0], 2500));
+}
+
+/// A record with more rows past the cap than one step deletes: the next step reads the same page again and goes on.
+/// The first run (cap 100000) moves the watermark past 1015 rows of m1; one more row makes a page of one row, whose
+/// record has 1006 rows past the cap of 10.
+#[tokio::test]
+async fn a_record_past_the_budget_of_a_step_takes_two_steps() {
+    let (server, clock) = serve().await;
+    full(&server, json!([insert("m1", "0")]));
+    for n in 1..1015 {
+        clock.advance(Duration::from_millis(1));
+        full(&server, json!([retitle("m1", &n.to_string())]));
+    }
+    let state = Arc::new(TrimState::new());
+    let trim = |keep: u32| {
+        let (state, database) = (state.clone(), server.database.clone());
+        ferrobase_log::spawn_blocking(move || state.trim(&database, settings(180, keep)))
+    };
+    let first = trim(100_000).await.unwrap().unwrap();
+    assert_eq!(first.capped, [0, 0], "two pages, nothing past the cap");
+    clock.advance(Duration::from_millis(1));
+    full(&server, json!([retitle("m1", "1015")]));
+    let second = trim(10).await.unwrap().unwrap();
+    assert_eq!((second.capped, second.examined), (vec![1000, 6], 2), "one record, counted in each of two steps");
+    let left: Vec<i64> = audit_rows(&server).into_iter().map(|(_, at)| at).collect();
+    assert_eq!(left, (T0 + 1006..T0 + 1016).collect::<Vec<_>>(), "the newest 10 stay");
+}
+
+/// After a stop (the drop of the timer), a run starts no further step: the rows stay.
+#[tokio::test]
+async fn after_a_stop_no_further_step_runs() {
+    let (server, clock) = serve().await;
+    full(&server, json!([insert("m1", "old")]));
+    clock.advance(2 * DAY);
+    let (trim, _reports) = start_trim(&server, &clock, settings(1, 1000));
+    let state = trim.state();
+    let database = server.database.clone();
+    let before = database.seq().unwrap();
+    drop(trim);
+    let report = ferrobase_log::spawn_blocking(move || state.trim(&database, settings(1, 1000))).await.unwrap().unwrap();
+    assert!(report.stopped && report.aged.is_empty() && report.capped.is_empty(), "{report:?}");
+    assert_eq!(server.database.seq().unwrap(), before, "no step committed");
+    assert_eq!(audit_rows(&server).len(), 1);
 }
 
 /// A start whose `--set` gives each key in `set`.

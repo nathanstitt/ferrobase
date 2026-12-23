@@ -15,7 +15,7 @@ use std::{
 use ferrobase_data::{
     AuditEntry, AuditSet, Authority, CollectionName, Commit, Database, Op, Options, Origin, PackageAccess, PackageName, Peers, Row, Schema,
     SqlValue, Value, WriteError,
-    audit::{TrimCut, trim_step},
+    audit::{TrimCut, Watermark, trim_step},
     package_scope::{PackageDb, PackageScope},
     test_id, test_user,
 };
@@ -318,8 +318,9 @@ fn the_audit_writer_and_the_trim_still_write() {
     assert_eq!(fx.audit_rows(), [all("create"), all("update"), all("update")]);
 
     // A cap of one row: the newest row of the record stays, the two older ones go.
-    let (seq, deleted) = fx.db.system_write(Vec::new(), |tx| trim_step(tx, TrimCut::PerRecord { keep: 1 }, 1000)).unwrap();
-    assert_eq!(deleted, 2);
+    let cap = TrimCut::Cap { after: Watermark::default(), keep: 1 };
+    let (seq, step) = fx.db.system_write(Vec::new(), move |tx| trim_step(tx, cap, 1000)).unwrap();
+    assert_eq!((step.deleted, step.examined, step.more), (2, 1, false));
     assert_eq!(fx.audit_rows(), [all("update")]);
     let commits = fx.commits.lock().unwrap().clone();
     let commit = commits.iter().find(|commit| commit.seq == seq).expect("the trim commits");
@@ -327,8 +328,8 @@ fn the_audit_writer_and_the_trim_still_write() {
     assert_eq!(gone, 2, "each deleted row reaches the subscribers");
 
     // Each row is older than the end of time; the limit takes one.
-    let (_, deleted) = fx.db.system_write(Vec::new(), |tx| trim_step(tx, TrimCut::Age { before: i64::MAX }, 1)).unwrap();
-    assert_eq!(deleted, 1);
+    let (_, step) = fx.db.system_write(Vec::new(), |tx| trim_step(tx, TrimCut::Age { before: i64::MAX }, 1)).unwrap();
+    assert_eq!(step.deleted, 1);
     assert_eq!(fx.audit_rows(), []);
 }
 
