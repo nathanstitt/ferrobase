@@ -18,6 +18,12 @@ namespace margelo::nitro::ferrobase { struct DownloadResult; }
 namespace margelo::nitro::ferrobase { struct Header; }
 // Forward declaration of `HybridFerrobaseDownloadSpec` to properly resolve imports.
 namespace margelo::nitro::ferrobase { class HybridFerrobaseDownloadSpec; }
+// Forward declaration of `HybridFerrobaseSaveSpec` to properly resolve imports.
+namespace margelo::nitro::ferrobase { class HybridFerrobaseSaveSpec; }
+// Forward declaration of `SaveRequest` to properly resolve imports.
+namespace margelo::nitro::ferrobase { struct SaveRequest; }
+// Forward declaration of `SaveResult` to properly resolve imports.
+namespace margelo::nitro::ferrobase { struct SaveResult; }
 
 // Include C++ defined types
 #include "DownloadDir.hpp"
@@ -25,6 +31,9 @@ namespace margelo::nitro::ferrobase { class HybridFerrobaseDownloadSpec; }
 #include "DownloadResult.hpp"
 #include "Header.hpp"
 #include "HybridFerrobaseDownloadSpec.hpp"
+#include "HybridFerrobaseSaveSpec.hpp"
+#include "SaveRequest.hpp"
+#include "SaveResult.hpp"
 #include <NitroModules/Promise.hpp>
 #include <NitroModules/Result.hpp>
 #include <exception>
@@ -46,6 +55,8 @@ namespace margelo::nitro::ferrobase { class HybridFerrobaseDownloadSpec; }
 // Forward declarations of Swift defined types
 // Forward declaration of `HybridFerrobaseDownloadSpec_cxx` to properly resolve imports.
 namespace FerrobaseNative { class HybridFerrobaseDownloadSpec_cxx; }
+// Forward declaration of `HybridFerrobaseSaveSpec_cxx` to properly resolve imports.
+namespace FerrobaseNative { class HybridFerrobaseSaveSpec_cxx; }
 
 // Include Swift defined types
 #if __has_include("FerrobaseNative-Swift.h")

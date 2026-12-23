@@ -11,6 +11,7 @@
 #import <type_traits>
 
 #include "HybridFerrobaseDownloadSpecSwift.hpp"
+#include "HybridFerrobaseSaveSpecSwift.hpp"
 
 @interface FerrobaseNativeAutolinking : NSObject
 @end
@@ -25,6 +26,13 @@
     "FerrobaseDownload",
     []() -> std::shared_ptr<HybridObject> {
       std::shared_ptr<HybridFerrobaseDownloadSpec> hybridObject = FerrobaseNative::FerrobaseNativeAutolinking::createFerrobaseDownload();
+      return hybridObject;
+    }
+  );
+  HybridObjectRegistry::registerHybridObjectConstructor(
+    "FerrobaseSave",
+    []() -> std::shared_ptr<HybridObject> {
+      std::shared_ptr<HybridFerrobaseSaveSpec> hybridObject = FerrobaseNative::FerrobaseNativeAutolinking::createFerrobaseSave();
       return hybridObject;
     }
   );

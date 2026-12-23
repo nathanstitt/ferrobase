@@ -34,8 +34,10 @@ target_sources(
   ../nitrogen/generated/android/FerrobaseNativeOnLoad.cpp
   # Shared Nitrogen C++ sources
   ../nitrogen/generated/shared/c++/HybridFerrobaseDownloadSpec.cpp
+  ../nitrogen/generated/shared/c++/HybridFerrobaseSaveSpec.cpp
   # Android-specific Nitrogen C++ sources
   ../nitrogen/generated/android/c++/JHybridFerrobaseDownloadSpec.cpp
+  ../nitrogen/generated/android/c++/JHybridFerrobaseSaveSpec.cpp
 )
 
 # From node_modules/react-native/ReactAndroid/cmake-utils/folly-flags.cmake

@@ -17,6 +17,7 @@
 
 #include "JHybridFerrobaseDownloadSpec.hpp"
 #include "JFunc_void_double_double.hpp"
+#include "JHybridFerrobaseSaveSpec.hpp"
 #include <NitroModules/DefaultConstructableObject.hpp>
 
 namespace margelo::nitro::ferrobase {
@@ -35,6 +36,14 @@ struct JHybridFerrobaseDownloadSpecImpl: public jni::JavaClass<JHybridFerrobaseD
     return javaPart->getJHybridFerrobaseDownloadSpec();
   }
 };
+struct JHybridFerrobaseSaveSpecImpl: public jni::JavaClass<JHybridFerrobaseSaveSpecImpl, JHybridFerrobaseSaveSpec::JavaPart> {
+  static constexpr auto kJavaDescriptor = "Lcom/margelo/nitro/ferrobase/HybridFerrobaseSave;";
+  static std::shared_ptr<JHybridFerrobaseSaveSpec> create() {
+    static const auto constructorFn = javaClassStatic()->getConstructor<JHybridFerrobaseSaveSpecImpl::javaobject()>();
+    jni::local_ref<JHybridFerrobaseSaveSpec::JavaPart> javaPart = javaClassStatic()->newObject(constructorFn);
+    return javaPart->getJHybridFerrobaseSaveSpec();
+  }
+};
 
 void registerAllNatives() {
   using namespace margelo::nitro;
@@ -43,12 +52,19 @@ void registerAllNatives() {
   // Register native JNI methods
   margelo::nitro::ferrobase::JHybridFerrobaseDownloadSpec::CxxPart::registerNatives();
   margelo::nitro::ferrobase::JFunc_void_double_double_cxx::registerNatives();
+  margelo::nitro::ferrobase::JHybridFerrobaseSaveSpec::CxxPart::registerNatives();
 
   // Register Nitro Hybrid Objects
   HybridObjectRegistry::registerHybridObjectConstructor(
     "FerrobaseDownload",
     []() -> std::shared_ptr<HybridObject> {
       return JHybridFerrobaseDownloadSpecImpl::create();
+    }
+  );
+  HybridObjectRegistry::registerHybridObjectConstructor(
+    "FerrobaseSave",
+    []() -> std::shared_ptr<HybridObject> {
+      return JHybridFerrobaseSaveSpecImpl::create();
     }
   );
 }

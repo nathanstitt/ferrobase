@@ -34,6 +34,10 @@
         "./ferrobase-download": {
             "react-native": "./src/ferrobase-download.native.ts",
             "default": "./src/ferrobase-download.ts"
+        },
+        "./ferrobase-save": {
+            "react-native": "./src/ferrobase-save.native.ts",
+            "default": "./src/ferrobase-save.ts"
         }
     },
     "imports": {

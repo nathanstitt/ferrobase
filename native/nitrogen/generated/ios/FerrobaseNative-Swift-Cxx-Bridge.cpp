@@ -10,6 +10,7 @@
 // Include C++ implementation defined types
 #include "FerrobaseNative-Swift-Cxx-Umbrella.hpp"
 #include "HybridFerrobaseDownloadSpecSwift.hpp"
+#include "HybridFerrobaseSaveSpecSwift.hpp"
 #include <NitroModules/NitroDefines.hpp>
 
 namespace margelo::nitro::ferrobase::bridge::swift {
@@ -51,6 +52,30 @@ namespace margelo::nitro::ferrobase::bridge::swift {
     }
     #endif
     FerrobaseNative::HybridFerrobaseDownloadSpec_cxx& swiftPart = swiftWrapper->getSwiftPart();
+    return swiftPart.toUnsafe();
+  }
+  
+  // pragma MARK: std::function<void(const SaveResult& /* result */)>
+  Func_void_SaveResult create_Func_void_SaveResult(void* NON_NULL swiftClosureWrapper) noexcept {
+    auto swiftClosure = FerrobaseNative::Func_void_SaveResult::fromUnsafe(swiftClosureWrapper);
+    return [swiftClosure = std::move(swiftClosure)](const SaveResult& result) mutable -> void {
+      swiftClosure.call(result);
+    };
+  }
+  
+  // pragma MARK: std::shared_ptr<HybridFerrobaseSaveSpec>
+  std::shared_ptr<HybridFerrobaseSaveSpec> create_std__shared_ptr_HybridFerrobaseSaveSpec_(void* NON_NULL swiftUnsafePointer) noexcept {
+    FerrobaseNative::HybridFerrobaseSaveSpec_cxx swiftPart = FerrobaseNative::HybridFerrobaseSaveSpec_cxx::fromUnsafe(swiftUnsafePointer);
+    return std::make_shared<margelo::nitro::ferrobase::HybridFerrobaseSaveSpecSwift>(swiftPart);
+  }
+  void* NON_NULL get_std__shared_ptr_HybridFerrobaseSaveSpec_(std__shared_ptr_HybridFerrobaseSaveSpec_ cppType) {
+    std::shared_ptr<margelo::nitro::ferrobase::HybridFerrobaseSaveSpecSwift> swiftWrapper = std::dynamic_pointer_cast<margelo::nitro::ferrobase::HybridFerrobaseSaveSpecSwift>(cppType);
+    #ifdef NITRO_DEBUG
+    if (swiftWrapper == nullptr) [[unlikely]] {
+      throw std::runtime_error("Class \"HybridFerrobaseSaveSpec\" is not implemented in Swift!");
+    }
+    #endif
+    FerrobaseNative::HybridFerrobaseSaveSpec_cxx& swiftPart = swiftWrapper->getSwiftPart();
     return swiftPart.toUnsafe();
   }
 

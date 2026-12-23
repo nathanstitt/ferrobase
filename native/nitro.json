@@ -22,6 +22,16 @@
                 "language": "kotlin",
                 "implementationClassName": "HybridFerrobaseDownload"
             }
+        },
+        "FerrobaseSave": {
+            "ios": {
+                "language": "swift",
+                "implementationClassName": "HybridFerrobaseSave"
+            },
+            "android": {
+                "language": "kotlin",
+                "implementationClassName": "HybridFerrobaseSave"
+            }
         }
     },
     "ignorePaths": [

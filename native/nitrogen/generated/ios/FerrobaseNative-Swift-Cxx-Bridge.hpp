@@ -14,15 +14,23 @@ namespace margelo::nitro::ferrobase { struct DownloadResult; }
 namespace margelo::nitro::ferrobase { struct Header; }
 // Forward declaration of `HybridFerrobaseDownloadSpec` to properly resolve imports.
 namespace margelo::nitro::ferrobase { class HybridFerrobaseDownloadSpec; }
+// Forward declaration of `HybridFerrobaseSaveSpec` to properly resolve imports.
+namespace margelo::nitro::ferrobase { class HybridFerrobaseSaveSpec; }
+// Forward declaration of `SaveResult` to properly resolve imports.
+namespace margelo::nitro::ferrobase { struct SaveResult; }
 
 // Forward declarations of Swift defined types
 // Forward declaration of `HybridFerrobaseDownloadSpec_cxx` to properly resolve imports.
 namespace FerrobaseNative { class HybridFerrobaseDownloadSpec_cxx; }
+// Forward declaration of `HybridFerrobaseSaveSpec_cxx` to properly resolve imports.
+namespace FerrobaseNative { class HybridFerrobaseSaveSpec_cxx; }
 
 // Include C++ defined types
 #include "DownloadResult.hpp"
 #include "Header.hpp"
 #include "HybridFerrobaseDownloadSpec.hpp"
+#include "HybridFerrobaseSaveSpec.hpp"
+#include "SaveResult.hpp"
 #include <NitroModules/Promise.hpp>
 #include <NitroModules/PromiseHolder.hpp>
 #include <NitroModules/Result.hpp>
@@ -186,6 +194,61 @@ namespace margelo::nitro::ferrobase::bridge::swift {
   }
   inline Result_void_ create_Result_void_(const std::exception_ptr& error) noexcept {
     return Result<void>::withError(error);
+  }
+  
+  // pragma MARK: std::shared_ptr<Promise<SaveResult>>
+  /**
+   * Specialized version of `std::shared_ptr<Promise<SaveResult>>`.
+   */
+  using std__shared_ptr_Promise_SaveResult__ = std::shared_ptr<Promise<SaveResult>>;
+  inline std::shared_ptr<Promise<SaveResult>> create_std__shared_ptr_Promise_SaveResult__() noexcept {
+    return Promise<SaveResult>::create();
+  }
+  inline PromiseHolder<SaveResult> wrap_std__shared_ptr_Promise_SaveResult__(std::shared_ptr<Promise<SaveResult>> promise) noexcept {
+    return PromiseHolder<SaveResult>(std::move(promise));
+  }
+  
+  // pragma MARK: std::function<void(const SaveResult& /* result */)>
+  /**
+   * Specialized version of `std::function<void(const SaveResult&)>`.
+   */
+  using Func_void_SaveResult = std::function<void(const SaveResult& /* result */)>;
+  /**
+   * Wrapper class for a `std::function<void(const SaveResult& / * result * /)>`, this can be used from Swift.
+   */
+  class Func_void_SaveResult_Wrapper final {
+  public:
+    explicit Func_void_SaveResult_Wrapper(std::function<void(const SaveResult& /* result */)>&& func): _function(std::make_unique<std::function<void(const SaveResult& /* result */)>>(std::move(func))) {}
+    inline void call(SaveResult result) const noexcept {
+      _function->operator()(result);
+    }
+  private:
+    std::unique_ptr<std::function<void(const SaveResult& /* result */)>> _function;
+  } SWIFT_NONCOPYABLE;
+  Func_void_SaveResult create_Func_void_SaveResult(void* NON_NULL swiftClosureWrapper) noexcept;
+  inline Func_void_SaveResult_Wrapper wrap_Func_void_SaveResult(Func_void_SaveResult value) noexcept {
+    return Func_void_SaveResult_Wrapper(std::move(value));
+  }
+  
+  // pragma MARK: std::shared_ptr<HybridFerrobaseSaveSpec>
+  /**
+   * Specialized version of `std::shared_ptr<HybridFerrobaseSaveSpec>`.
+   */
+  using std__shared_ptr_HybridFerrobaseSaveSpec_ = std::shared_ptr<HybridFerrobaseSaveSpec>;
+  std::shared_ptr<HybridFerrobaseSaveSpec> create_std__shared_ptr_HybridFerrobaseSaveSpec_(void* NON_NULL swiftUnsafePointer) noexcept;
+  void* NON_NULL get_std__shared_ptr_HybridFerrobaseSaveSpec_(std__shared_ptr_HybridFerrobaseSaveSpec_ cppType);
+  
+  // pragma MARK: std::weak_ptr<HybridFerrobaseSaveSpec>
+  using std__weak_ptr_HybridFerrobaseSaveSpec_ = std::weak_ptr<HybridFerrobaseSaveSpec>;
+  inline std__weak_ptr_HybridFerrobaseSaveSpec_ weakify_std__shared_ptr_HybridFerrobaseSaveSpec_(const std::shared_ptr<HybridFerrobaseSaveSpec>& strong) noexcept { return strong; }
+  
+  // pragma MARK: Result<std::shared_ptr<Promise<SaveResult>>>
+  using Result_std__shared_ptr_Promise_SaveResult___ = Result<std::shared_ptr<Promise<SaveResult>>>;
+  inline Result_std__shared_ptr_Promise_SaveResult___ create_Result_std__shared_ptr_Promise_SaveResult___(const std::shared_ptr<Promise<SaveResult>>& value) noexcept {
+    return Result<std::shared_ptr<Promise<SaveResult>>>::withValue(value);
+  }
+  inline Result_std__shared_ptr_Promise_SaveResult___ create_Result_std__shared_ptr_Promise_SaveResult___(const std::exception_ptr& error) noexcept {
+    return Result<std::shared_ptr<Promise<SaveResult>>>::withError(error);
   }
 
 } // namespace margelo::nitro::ferrobase::bridge::swift

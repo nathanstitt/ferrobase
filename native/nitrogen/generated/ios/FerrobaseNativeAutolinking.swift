@@ -23,4 +23,16 @@ public final class FerrobaseNativeAutolinking {
   public static func isFerrobaseDownloadRecyclable() -> Bool {
     return HybridFerrobaseDownload.self is any RecyclableView.Type
   }
+  
+  public static func createFerrobaseSave() -> bridge.std__shared_ptr_HybridFerrobaseSaveSpec_ {
+    let hybridObject = HybridFerrobaseSave()
+    return { () -> bridge.std__shared_ptr_HybridFerrobaseSaveSpec_ in
+      let __cxxWrapped = hybridObject.getCxxWrapper()
+      return __cxxWrapped.getCxxPart()
+    }()
+  }
+  
+  public static func isFerrobaseSaveRecyclable() -> Bool {
+    return HybridFerrobaseSave.self is any RecyclableView.Type
+  }
 }
