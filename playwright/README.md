@@ -62,7 +62,17 @@ test('Ann sees her notes', async ({ page, signInPage }) => {
 
 A value of `reset` or `browserClock` that is not in the table stops the worker at its start, before a test.
 
+A reset keeps the process, the URL and the ports of the server. It closes the instance (open sync sockets close with 1012), opens a new instance on a new data directory from the snapshot, with the same build, and deletes the old directory.
+
 A server that no test used yet is at its seed, so the first test of a worker gets no reset. The reset before each test is an automatic fixture that uses the worker's server. So each worker of a project with this `test` starts its server, also for a test that uses no fixture of Ferrobase. When a test fails, Playwright starts a new worker, which gets a new server.
+
+## The cost of a reset
+
+A reset takes about 1.8 s, the same time as a start with `--prebuilt`. So `reset: 'test'` adds about 1.8 s to each test after the first test of a worker, and `reset: 'file'` adds it to each file. For a suite with many short tests, use `reset: 'file'`, or `'never'` with rows that each test owns.
+
+The measurement: brokkr (Linux x86_64, 24 cores, load average 5.6 at the start), the release binary, the example app with its seed in the cache, a prebuilt build, 2026-12-23. A Node script started one server with `startServer`. Then 50 times it wrote one record (`server.records.create`) and timed `await server.reset()` with `performance.now()`. The result: median 1,757 ms, minimum 1,726 ms, 90th percentile 1,881 ms, maximum 1,888 ms. A start of a server in the same conditions took 1,781 ms. A first run, at a load average of 20, gave a median of 1,858 ms.
+
+The log of one reset shows where the time goes. About 1.55 s is the check of the snapshot key: at each open, the server reads its own binary (214 MB) and computes its SHA-256 again. The close of the old instance, the copy of the snapshot and the open of the new instance take about 0.2 s.
 
 ## The fixtures
 
@@ -88,7 +98,7 @@ Rules:
 
 ## The clocks
 
-The server starts at the seed clock (with no seed, at the real time). Auth reads the server clock, so the access tokens end on it. The web client judges the end of each access token on the server clock (it reads the issue time of the token). So a browser clock far from the server clock does not end its tokens.
+The server starts at the seed clock (with no seed, at the real time). Each reset sets the server clock again in the same way. Auth reads the server clock, so the access tokens end on it. The web client judges the end of each access token on the server clock (it reads the issue time of the token). So a browser clock far from the server clock does not end its tokens.
 
 With `browserClock: 'server'` (the default), `signInPage` and `newContext` set the browser clock of their context to the time of the server, so that the app shows the dates of the seed clock. The built-in `context` is not set: for it, call `syncBrowserClock(pageOrContext, server)` before the page opens the app. After `server.clock.advance()`, the browser clock is behind the server clock until the next `syncBrowserClock`. That is harmless for auth. The set clock is the fake clock of Playwright: in such a context, an uncaught error in a timer callback (`setTimeout`) shows in `browserLog` as a console `error`, not as a `pageerror`. `browserLog.errors()` has both types.
 
@@ -96,7 +106,7 @@ With `browserClock: 'server'` (the default), `signInPage` and `newContext` set t
 
 Without `FERROBASE_PREBUILT`, the global setup of `defineFerrobaseConfig` runs `ferrobase build` one time into a private temporary directory (mode 0700) and sets `FERROBASE_PREBUILT` for the workers. Each server then starts with `--prebuilt`. The teardown removes the directory. `ferrobase test e2e` sets `FERROBASE_PREBUILT` itself, and the global setup then does nothing.
 
-`ferrobase test e2e --app <app> -- <playwright args>` builds one time and then runs `<app>/node_modules/.bin/playwright test` with `FERROBASE_BIN`, `FERROBASE_APP` and `FERROBASE_PREBUILT` in env (see "Web e2e" in the README of the repository). It removes the build when Playwright has ended. It sends a SIGTERM on to Playwright. It sends no SIGINT: a Ctrl-C of a terminal reaches Playwright from the terminal. So a SIGINT to the pid of `ferrobase` alone does not stop the run: send it to the process group.
+`ferrobase test e2e --app <app> -- <playwright args>` builds one time and then runs `<app>/node_modules/.bin/playwright test` with `FERROBASE_BIN`, `FERROBASE_APP` and `FERROBASE_PREBUILT` in env (see "Web e2e" in the README of the repository). Playwright gets the `TZ` of the caller, as under `playwright test` alone, and the test servers run on UTC. The command removes the build when Playwright has ended. It sends a SIGTERM on to Playwright. It sends no SIGINT: a Ctrl-C of a terminal reaches Playwright from the terminal. So a SIGINT to the pid of `ferrobase` alone does not stop the run: send it to the process group.
 
 A run builds one app: the global setup refuses projects with two apps or two binaries. A file that sets another app with `test.use` gets the build of the config's app.
 
@@ -110,6 +120,23 @@ Flashwright's default `isolation: 'recycled'` (Chromium only) keeps one browser 
 - Flashwright does not reset these states: the storage of an origin that no frame of the test visited, the state of the whole renderer process (for example the memory cache of Blink), and a SharedWorker until its last page closes.
 
 Under 'recycled', the tabs of a context share one renderer process (`--renderer-process-limit=1`), so a crash of one tab ends the others too.
+
+## Flashwright and the way back to stock Playwright
+
+The suites of `e2e/` run under Flashwright. `e2e/package.json` has the npm alias `"@playwright/test": "npm:flashwright-test@1.64.1-flashwright.19"`, with an exact version. The specs, the configs and this package import only `@playwright/test`, so no import names Flashwright. `e2e/stock/` runs the specs of `e2e/fixture/` under stock `@playwright/test` 1.65.1 in CI, so the way back is tested.
+
+To go back to stock Playwright:
+
+1. In `e2e/package.json`, replace the alias with a stock version, for example `"@playwright/test": "1.65.1"`. Do the same in `playwright/package.json`, so that this package is checked against the types that `e2e/` runs.
+2. Run `pnpm install` in `e2e/` and in `playwright/`, so that the two locks change.
+3. Change `tools/check-playwright-image.sh`. Its step 3 fails when a lock of `e2e/` or `playwright/` has stock Playwright.
+4. Remove `isolation: 'strict'` from the project `chromium-own-renderer` of `e2e/playwright.storage.config.ts`: the types of stock Playwright have no `isolation`.
+
+What changes:
+
+- Each test gets a new browser context, the isolation of stock Playwright. There is no 'recycled' isolation, and no shared renderer process.
+- Stock Playwright has no `testOrder` and ignores it. The `testOrder: 'file'` of `e2e/playwright.fixture.config.ts` is a spread, so the stock types accept it.
+- The fixtures, the reset modes, `signInPage` and the clocks do not change.
 
 ## No orphans
 

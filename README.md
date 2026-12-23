@@ -5008,7 +5008,7 @@ An other form is `listener_needs_tls`: a JS listener has no TLS until a later ve
 
 `ferrobase dev` and `ferrobase test-server` bind each JS listener that no `--listen` value names on `127.0.0.1` with a free port. A `--listen` value wins. `test-server` binds on `127.0.0.1` only: a `--listen` value with another address is refused. The line `listener_bound` has `source`: `value` for a `--listen` value and `default` for an automatic bind. In `@ferrobase/client/testing`, `server.listeners['notes.hello']` is `{ host, port }`, and a test connects with `node:net`. In `test-server`, the idle limit and the frame limit of a connection run on the clock of the harness, so `server.clock.advance(ms)` moves them. The call limit runs on the real timer. A port below 1024 needs the capability `CAP_NET_BIND_SERVICE` on Linux (see "Rust packages", "Ports below 1024"); the error is `listener_bind`.
 
-**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file.
+**The settings.** Each key is a flag of `serve`, `dev` and `test-server`, and a key of the env, the `.env` file and the configuration file. `test-server` has a new data directory, so it reads no `.env` file and no configuration file.
 
 | Key | Flag | Default | Largest | Meaning |
 |---|---|---|---|---|
