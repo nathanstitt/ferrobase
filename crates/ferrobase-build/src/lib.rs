@@ -2,6 +2,7 @@
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod absorbed;
 mod assets;
+mod build_identity;
 mod client_packages;
 #[cfg(feature = "test-support")]
 pub mod compiler_bounds;
@@ -43,6 +44,10 @@ mod uniwind;
 pub mod walk;
 mod web;
 
+pub use build_identity::{
+    BUILD_COMMIT_ENV, CommitSource, GIT_SMALL_CAP, IdentityEnv, IdentityPackage, PACKED_REFS_CAP, SOURCE_DATE_EPOCH_ENV, git_head,
+    read_build_identity,
+};
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};

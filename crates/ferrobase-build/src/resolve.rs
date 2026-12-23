@@ -581,7 +581,7 @@ pub(crate) fn failed_import_reads(
 }
 
 /// The most bytes of a `package.json` that [`missing_paths`] and [`AliasEntries`] read: a larger file is not read.
-const PACKAGE_JSON_CAP: u64 = 1 << 20;
+pub(crate) const PACKAGE_JSON_CAP: u64 = 1 << 20;
 
 /// The most (importer, specifier) pairs that one [`MissingImports`] keeps (plan nb-g40, R3).
 pub(crate) const MISSING_IMPORTS_CAP: usize = 1024;
