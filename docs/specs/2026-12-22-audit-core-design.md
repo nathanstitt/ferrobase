@@ -160,7 +160,9 @@ The setup:
 - Two modes, each with its own file database in a temp dir (WAL, `synchronous = NORMAL`, as the server): no registration, and a registration of 7 fields that include the bool field. In the second mode, each update captures the old row and inserts one audit row.
 - The trim: one age step of the trim timer (`audit::trim_step`, 1000 deletes, captured) through `system_write`, on the 13 000 audit rows of the second mode.
 
-The results of three runs (the load average of brokkr was 3.1, 3.1 and 4.3 at the start of the runs):
+### 8.1 First measurement
+
+The results of three runs at commit 759a4b42 (the load average of brokkr was 3.1, 3.1 and 4.3 at the start of the runs):
 
 | Run | Mean, no audit | Mean, audit | Mean difference | p99, no audit | p99, audit | p99 difference | Trim step of 1000 rows (mean, max) |
 |---|---|---|---|---|---|---|---|
@@ -168,12 +170,56 @@ The results of three runs (the load average of brokkr was 3.1, 3.1 and 4.3 at th
 | 2 | 321 µs | 513 µs | +193 µs (+60 %) | 384 µs | 752 µs | +368 µs | 17.1 ms, 21.9 ms |
 | 3 | 320 µs | 510 µs | +189 µs (+59 %) | 383 µs | 715 µs | +333 µs | 17.4 ms, 22.4 ms |
 
+### 8.2 Where the time goes
+
+Temporary timers in the writer (not committed) measured each part of the additional time of one update with an audit row. The values are means over 10 000 updates, at a load average of 9 to 23, so each value is approximate:
+
+| Part | Time |
+|---|---|
+| `capture::audit_changes` (the merge of the captured changes, and the conversion of the old and the new row) | 13 µs |
+| `row_of` (the comparison of the 7 fields, and the JSON values of `changes`) | 6 µs |
+| `serde_json::to_string` of `changes` | 0.5 µs |
+| The prepare of the audit insert (not cached, under the pass) | 25 µs |
+| The audit insert (the row, the primary key and 4 indexes, the CHECK constraints, and the capture of the row) | 35 µs |
+| The stamp of the audit row: the read of a tombstone of its id (prepared again, because a system write empties the statement cache) | 22 µs |
+| The stamp of the audit row: the prepare and the run of its `UPDATE` of `_seq` and `_version` (the row and the `_seq` index again, and a second capture) | 26 µs |
+| The commit: more pages go into the WAL (the table, the primary key and 4 indexes) | 30 to 45 µs |
+| Other (the loop of the stamp, `check_actor` with no actor, the writer around `finish_batch`) | approximately 10 µs |
+
+The `UPDATE` and the tombstone read of the stamp were waste: the audit writer knows the `_seq` of the commit and can read the tombstone in its insert.
+
+### 8.3 The change
+
+- The audit insert writes the final `_seq` (the number of the commit) and the final `_version` at once. The `_version` comes from a subquery in the same statement: one above the version of a tombstone of the same id in `audit`, else 1. This is the value that the stamp gave a row of a raw insert (test `an_audit_row_gets_the_number_of_its_commit_and_a_version_above_a_tombstone_of_its_id`).
+- The stamp does not touch an audit row that has the number of the commit. Only the core writes `audit` (the authorizer refuses all other writes), and no core path updates an audit row. So such a row is always one that the audit writer inserted in this commit.
+- The insert is prepared once for all the audit rows of a commit, not once for each row. It stays outside the statement cache.
+
+The security of the write does not change: the same fixed statements run under the same pass, and no statement prepared under the pass goes into a cache.
+
+### 8.4 Measurement after the change
+
+The before binary (commit 410f2ec6) and the after binary (commit f10b311e) ran one after the other, in pairs, so that each pair had the same load. The results of three pairs (the load average of brokkr is at the start of each run, before / after):
+
+| Pair | Load | Mean, audit, before | Mean, audit, after | Mean difference to no audit, after | p99, audit, before | p99, audit, after | Trim step, after (mean, max) |
+|---|---|---|---|---|---|---|---|
+| 1 | 6.5 / 5.7 | 769 µs (noise) | 457 µs | +145 µs (+47 %) | 1860 µs | 641 µs | 17.9 ms, 23.0 ms |
+| 2 | 5.2 / 4.7 | 492 µs | 457 µs | +144 µs (+46 %) | 679 µs | 640 µs | 17.5 ms, 22.1 ms |
+| 3 | 4.1 / 3.8 | 499 µs | 485 µs | +185 µs (+62 %) | 681 µs | 724 µs | 18.3 ms, 23.8 ms |
+
+The mean with no audit was 300 to 318 µs in all runs. In 4 more pairs at a load of 4 to 5.6, the mean with audit was lower after the change in each pair (the quietest pair: 510 µs before, 458 µs after).
+
 So:
 
-- A registration adds approximately 0.2 ms to each update of a registered collection: approximately 60 % of the time of a write of one row.
-- The p99 increases by 0.33 to 0.41 ms.
-- One trim step holds the writer for approximately 17 ms (29 ms at most). The trim deletes 1000 rows in each step, so it does not hold the writer for a long time.
+- A registration now adds approximately 0.15 ms to each update of a registered collection (before: approximately 0.19 ms): approximately 45 % of the time of a write of one row.
+- The p99 increases by 0.24 to 0.36 ms (before: 0.33 to 0.41 ms). The p99 is noisy at these loads, so this result is not certain.
+- One trim step holds the writer for approximately 18 ms (24 ms at most). The trim deletes 1000 rows in each step, so it does not hold the writer for a long time.
 - The example does not measure an update of a collection with no registration in a database where another collection has one.
+
+### 8.5 What stays, and why
+
+- The prepare of the audit insert (approximately 25 µs). A statement that the writer keeps for all commits would remove it. But a `rusqlite::Statement` borrows its `Connection`, and the writer takes the connection as `&mut` for each transaction. To keep a statement, the writer must begin its transactions in a different way, or use `unsafe`, which is forbidden. A shared cache is not safe: other code that prepares the same text would get a statement that has the write right of the pass. Also, each system write empties the statement cache.
+- The indexes. Each has a query: (`collection`, `record`, `at`) the reads of the history of a record and the per-record cap; (`collection`, `parent`, `at`) the reads of the history by parent; (`at`) the age trim; (`_seq`) the sync reads and the page of the cap. The primary key on `id` is the key of all collections. A `WITHOUT ROWID` table would remove one b-tree, but the cap uses the rowid in its watermark.
+- `audit_changes` converts all fields of the old and the new row, not only the registered fields. A conversion of only the registered fields would save some microseconds, but then a field that is not registered and cannot be read would not fail the commit. That changes the fail-closed rule (D2), so it stays.
 
 ## 9. Open items
 
