@@ -52,7 +52,8 @@ const manager = () => inList(user.role, [MANAGER_ROLES_MARKER])
 const notAGuest = () => ne(user.role, 'guest')
 
 /** A user of mail: not a guest and not deleted. The delete of a user (core spec 6a) keeps its `members` rows and sets its
- * role to the empty text, which core never gives a live user; core also ends its sessions. The test costs no `exists`. */
+ * role to the empty text, which core never gives a live user; core also ends its sessions. The test costs no `exists`.
+ * It relies on that empty role: the test `a_deleted_user_has_the_empty_role` fails if core stops writing it. */
 const aMailUser = () => and(notAGuest(), ne(user.role, ''))
 
 /** A user of mail who is a member of `mailbox` with any role: the read test of the mailbox's rows [3]. */

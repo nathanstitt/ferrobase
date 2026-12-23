@@ -957,6 +957,37 @@ async fn a_draft_stays_when_its_author_is_deleted() {
     assert_eq!(stored(&fx, STATES, &fx.draft_state, "flagged"), Some(Value::Bool(true)));
 }
 
+/// D8 (core spec 6a): the rule term of a user of mail (`aMailUser` in `schema.ts`) reads the empty role that the core
+/// delete gives a deleted user. If core stops writing it, this test fails first.
+#[tokio::test]
+async fn a_deleted_user_has_the_empty_role() {
+    let fx = fixture().await;
+    let role = |id: &str| fx.system().get("users", id).expect("a read").expect("the user row").get("role").cloned();
+    assert_eq!(role(&fx.dan), Some(text("member")), "the twin: a live user has its role");
+    fx.h.delete_user(&fx.dan).await;
+    let stored = fx.system().get("users", &fx.dan).expect("a read").expect("the row stays");
+    assert_eq!(stored.get("deleted"), Some(&Value::Bool(true)), "the row is in the state deleted");
+    assert_eq!(role(&fx.dan), Some(text("")), "the delete gives the empty role");
+}
+
+/// D9 (core spec 6a): a deleted user who keeps a direct `owner` row writes no `members` row of the mailbox. `dan` owns
+/// `sales` by a direct row. The twin: before the delete, dan adds `cat` to `sales`. After the delete, the same insert
+/// is refused: it needs no read, so only the `owner` test refuses it.
+#[tokio::test]
+async fn a_deleted_owner_writes_no_member_row() {
+    let fx = fixture().await;
+    let dan_row =
+        row(&[("id", text(&test_id("m-dan-sales"))), ("mailbox", text(&fx.sales)), ("user", text(&fx.dan)), ("role", text("owner"))]);
+    fx.system().insert(MEMBERS, dan_row).expect("dan owns sales");
+    let cat_row =
+        || row(&[("id", text(&test_id("m-cat-sales"))), ("mailbox", text(&fx.sales)), ("user", text(&fx.cat)), ("role", text("member"))]);
+    passed(fx.as_stored(&fx.dan).insert(MEMBERS, cat_row()), "the twin: dan adds cat");
+    fx.system().delete(MEMBERS, &test_id("m-cat-sales"), None).expect("the twin row goes");
+    fx.h.delete_user(&fx.dan).await;
+    refused(fx.as_stored(&fx.dan).insert(MEMBERS, cat_row()), "deleted dan adds cat");
+    assert!(fx.system().get(MEMBERS, &test_id("m-cat-sales")).expect("a read").is_none(), "no row of cat");
+}
+
 /// D7 (core spec 6a): a deleted user keeps its direct `members` rows, but reads no draft and changes no state row of one.
 /// `dan` has a direct `member` row of `support`, and `bob` is a member through `team`. The core delete takes bob's
 /// `group_members` row; the test puts it back, so that the rules alone refuse a deleted user in a group too. Each handle
