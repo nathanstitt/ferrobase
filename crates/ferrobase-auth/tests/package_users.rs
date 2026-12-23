@@ -189,6 +189,31 @@ async fn admins_lists_the_managers() {
     assert_eq!(admins(&auth).await, Vec::<String>::new(), "the empty default lists no manager");
 }
 
+/// Spec 6a ("Lists"): a manager deleted through the op is not in `admins`; its row stays in the state "deleted". The twin:
+/// the manager is listed before the delete.
+#[tokio::test]
+async fn admins_leaves_out_a_deleted_manager() {
+    let auth = TestAuth::start(settings()).await;
+    let owner = auth.make_user("owner").await;
+    let admin = auth.make_user("admin").await;
+    let mut both = vec![owner.id.clone(), admin.id.clone()];
+    both.sort();
+    assert_eq!(admins(&auth).await, both, "the positive control: the admin is listed before the delete");
+    let (service, id) = (auth.auth().clone(), admin.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::System, &id))
+        .await
+        .expect("the delete ends")
+        .expect("the delete passes");
+    auth.user_changes_settled().await;
+    let id = admin.id.clone();
+    let kept: bool = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("the row stays");
+    assert!(kept, "the row is in the state deleted");
+    assert_eq!(admins(&auth).await, vec![owner.id.clone()], "the deleted admin is not listed");
+}
+
 /// U6 `a_reason_is_checked`: a reason is 1 to 200 characters with no control character; a refused reason changes
 /// nothing. The twin: 200 characters pass.
 #[tokio::test]

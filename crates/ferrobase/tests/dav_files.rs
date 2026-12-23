@@ -5,6 +5,7 @@
 //! end of a process. No password and no `Authorization` header goes into a failure message: each assert names a status,
 //! a header of the answer or a body of the answer.
 #![cfg(unix)]
+use crate::common;
 use crate::dav_support;
 
 use std::collections::BTreeMap;
@@ -438,6 +439,25 @@ fn a_restart_in_the_middle_of_the_walk_marks_every_row() {
 
     let dav = dav.restart(&[]);
     marks_when(&dav, |marks| tree.iter().all(|id| marks.get(id) == Some(&mark)));
+}
+
+/// Core spec 6a: the walk of a user who is deleted before it ends is dropped at the next start, not run with the row of
+/// the deleted user (no role, `disabled` true). The server does no step of Ann's walk below `Documents/Shared/` (the test
+/// seam); the delete of Ann keeps her row as deleted; the next start drops the walk. The twin, a walk of a live user that
+/// runs to the end after a start: `a_restart_in_the_middle_of_the_walk_marks_every_row`.
+#[test]
+fn the_walk_of_a_deleted_user_is_dropped() {
+    let dav = DavApp::start_env(without_the_drive_job, &[(WALK_STEPS, "0")]);
+    let answer = dav.client(ANN).send("DELETE", &format!("{}/Shared/", docs(&dav)), &[], b"");
+    assert_eq!(answer.status, 204, "{}", shown(&answer));
+    let deleted = common::auth_json(dav.data.path(), &["delete-user", "--user", &dav.seeded.ann], "");
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    let (dav, log) = dav.restart_logged(&[]);
+    let line = log.first_of(&["dav_walk_dropped", "dav_walk_done"]);
+    assert_eq!(line["fields"]["event"], "dav_walk_dropped", "{line}");
+    assert!(line["fields"]["message"].as_str().is_some_and(|message| message.contains("the user of a walk")), "{line}");
+    let lines = log.stop(dav);
+    assert!(lines.iter().all(|line| line["fields"]["event"] != "dav_walk_done"), "no walk ran: {lines:?}");
 }
 
 /// F7b (plan ruling 13): Ann's sync write of `trashed_at` on `Documents/Shared` (the web path) marks each row below it
