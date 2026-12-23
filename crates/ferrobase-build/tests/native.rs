@@ -860,7 +860,7 @@ async fn an_import_of_a_require_only_export_fails_on_native() {
 /// `__commonJSMin(` wrapper of the bundle. This app is the one of `native_hermes::the_order_change_keeps_the_bundle_id`
 /// (the same `Spec` and the same `example/node_modules`), so this file of nanoid is the input that changes
 /// `fixture-native-bundle-ids.txt` with NB-1. The native bundle has no `//#region` lines, so the test finds, for each
-/// copy of nanoid's alphabet, the nearest module wrapper before it.
+/// copy of nanoid's alphabet, the nearest module wrapper before it, which must be nanoid's own ES wrapper.
 #[tokio::test]
 async fn the_generated_app_takes_the_import_file_of_nanoid() {
     const ALPHABET: &str = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
@@ -868,18 +868,23 @@ async fn the_generated_app_takes_the_import_file_of_nanoid() {
     let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     let copies: Vec<usize> = code.match_indices(ALPHABET).map(|(at, _)| at).collect();
     assert!(!copies.is_empty(), "the bundle has no copy of nanoid");
-    let common_js: Vec<String> = copies
+    // Each copy's nearest wrapper must be nanoid's own (`init_non_secure` or `require_non_secure`) and an ES one.
+    let wrong: Vec<String> = copies
         .iter()
         .filter_map(|&at| {
             let before = &code[..at];
             let common = before.rfind("__commonJSMin(");
             let esm = before.rfind("__esmMin(");
-            let wrapper = common.max(esm)?;
+            let Some(wrapper) = common.max(esm) else { return Some("a copy with no module wrapper before it".to_string()) };
             let line_start = before[..wrapper].rfind('\n').map_or(0, |n| n + 1);
-            (common == Some(wrapper)).then(|| code[line_start..wrapper + "__commonJSMin(".len()].to_string())
+            let is_common_js = common == Some(wrapper);
+            let name = if is_common_js { "__commonJSMin(" } else { "__esmMin(" };
+            let line = &code[line_start..wrapper + name.len()];
+            (is_common_js || !line.contains("non_secure")).then(|| line.to_string())
         })
         .collect();
-    assert!(common_js.is_empty(), "copies of nanoid in a CommonJS wrapper: {common_js:?}");
+    assert!(wrong.is_empty(), "copies of nanoid in a CommonJS wrapper or in a wrapper of another module: {wrong:?}");
+    assert!(!code.contains("require_non_secure"), "the bundle has the CommonJS wrapper of nanoid/non-secure");
 }
 
 /// The example's offline queue is on SQLite on native (`sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on
