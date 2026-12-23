@@ -560,9 +560,10 @@ fn probe(url: &str, method: &str, path: &str) -> (u16, Option<String>, String) {
 
 /// X4, X9, X10 and item C of the Task 5 review: `serve` has none of the control routes of test-server (product build:
 /// `control_paths` and `RESET_PATH`). The routes of the feature `test-support` (`/_test/convert*`, `/_test/log/*`,
-/// `/_test/live`) are not control routes and are left out: this test binary has that feature, a product build does not. For each of them, a `GET` and a `POST` with the headers of a control call get what a path that does not
-/// exist gets (the page of the app for a `GET`, 405 and `Allow: GET, HEAD` for a `POST`), never 401 or 403, and
-/// no answer has the error code `forbidden` of the control guard.
+/// `/_test/live`) are not control routes and are left out: this test binary has that feature, a product build does not.
+/// For each control route, a `GET` and a `POST` with the headers of a control call get what a path that does not exist
+/// gets (the page of the app for a `GET`, 405 and `Allow: GET, HEAD` for a `POST`), never 401 or 403, and no answer has
+/// the error code `forbidden` of the control guard.
 #[test]
 fn the_control_paths_are_not_on_serve() {
     let harness = harness();
@@ -1790,5 +1791,77 @@ fn an_invite_expires_on_the_shifted_clock() {
     assert!(
         (before + 7 * DAY_MS..=after + 7 * DAY_MS).contains(&expires_at),
         "the invite ends 7 days after the clock of the reset: {expires_at} not in {before}..={after} + 7 days"
+    );
+}
+
+/// A new superuser of `server` (`/_test/user`), in the role `member` that each fixture app has.
+fn superuser_of(server: &TestServer) -> Value {
+    let (status, boss) = post_user(server, "{\"role\":\"member\",\"superuser\":true}");
+    assert_eq!(status, 200, "{boss}");
+    boss
+}
+
+/// The times of the `password.set` events of the user `id` (R48, by a new superuser), newest first.
+fn password_set_times(server: &TestServer, id: &str) -> Vec<i64> {
+    let boss = superuser_of(server);
+    let url = format!("{}/api/auth/admin/events?user={id}&event=password.set", server.url);
+    let (status, page) = get_with(&url, boss["token"].as_str());
+    assert_eq!(status, 200, "{page}");
+    page["events"].as_array().unwrap().iter().map(|event| event["at"].as_i64().unwrap()).collect()
+}
+
+/// Fix round 1 of Task 5b (one rule: the auth writes of a seed use the clock that auth reads in that process). The make of
+/// the snapshot is a fresh run, and its auth reads the seed clock: the user that the seed made has its password set at the
+/// start of the seed clock (`startMs`, plus the few ms that the run moves it), not at the real time of the make.
+#[test]
+fn the_auth_rows_of_a_fresh_seed_run_are_on_the_seed_clock() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let start = server.ready["seed"]["startMs"].as_i64().unwrap();
+    let times = password_set_times(&server, &seed_user_id("ann@example.test"));
+    assert_eq!(times.len(), 1, "{times:?}");
+    assert!((start..start + 60_000).contains(&times[0]), "the seed set the password at {}, not at the seed start {start}", times[0]);
+}
+
+/// Fix round 1 of Task 5b: an in-place seed run (`ferrobase seed` through the control socket of a running test-server, the
+/// op `seed.run`) writes with the auth of that server, so on its shifted clock: 30 days after the start, a user that the run
+/// makes again has its password set at the moved time, not at the real time.
+#[test]
+fn the_auth_rows_of_an_in_place_seed_run_are_on_the_server_clock() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
+    let ann = seed_user_id("ann@example.test");
+    let boss = superuser_of(&server);
+    let (status, body) = answer_of(
+        ureq::delete(&format!("{}/api/auth/admin/users/{ann}", server.url))
+            .set("Authorization", &format!("Bearer {}", boss["token"].as_str().unwrap()))
+            .set("Content-Type", "application/json")
+            .call(),
+    );
+    assert_eq!(status, 204, "{body}");
+    advance(&server, 30 * DAY_MS);
+    let before = now_of(&server);
+
+    let data = data_of(tmp.path());
+    let output = exit_output(&mut ferrobase(&[
+        "seed",
+        "--data",
+        data.to_str().unwrap(),
+        "--app",
+        app.path().to_str().unwrap(),
+        "--env",
+        "test",
+        "--json",
+    ]));
+    assert!(output.status.success(), "the in-place run: {}", String::from_utf8_lossy(&output.stderr));
+    let after = now_of(&server);
+
+    let times = password_set_times(&server, &ann);
+    assert_eq!(times.len(), 2, "the seed of the snapshot and the in-place run each set the password: {times:?}");
+    let newest = times[0];
+    assert!(
+        (before..=after).contains(&newest),
+        "the run set the password at {newest}, not on the server clock {before}..={after}: {times:?}\n{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }

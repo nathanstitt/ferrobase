@@ -253,8 +253,8 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
                 bail!("seed_dir_not_empty: {} holds a database already; a fresh seed run needs an empty directory", dir.display());
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
-            let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts, timer }, terms).await
+            let auth = FreshAuth { settings: auth, env_values, secret_keys };
+            fresh(inputs, dir, auth, FreshPool { settings, counts: &counts, timer }, terms).await
         }
         RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, terms).await,
     }
@@ -280,10 +280,24 @@ pub(crate) fn off_the_workers<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// The `AuthInputs` of a data directory: the master key as the directory and the env give it.
+/// Auth reads the system time: the clock of auth in a process with no shifted clock (`serve`, `dev`, the commands).
 pub(crate) fn auth_inputs_of(dir: &Path, settings: AuthSettings, env: EnvValues, secret_keys: Vec<String>) -> anyhow::Result<AuthInputs> {
+    auth_inputs_on(dir, FreshAuth { settings, env_values: env, secret_keys }, Arc::new(ferrobase_sync::time::SystemTimer))
+}
+
+/// [`auth_inputs_of`] with auth on `timer`.
+fn auth_inputs_on(dir: &Path, auth: FreshAuth, timer: Arc<dyn ferrobase_sync::time::Timer>) -> anyhow::Result<AuthInputs> {
+    let FreshAuth { settings, env_values, secret_keys } = auth;
     let wrapped = crate::rust_packages::wrapped_tables()?;
-    let master = MasterKey::load(dir, &env, &wrapped).map_err(|error| anyhow!(error.message))?;
-    Ok(AuthInputs::new(dir, settings, env, secret_keys, master, wrapped, Arc::new(ferrobase_sync::time::SystemTimer)))
+    let master = MasterKey::load(dir, &env_values, &wrapped).map_err(|error| anyhow!(error.message))?;
+    Ok(AuthInputs::new(dir, settings, env_values, secret_keys, master, wrapped, timer))
+}
+
+/// The auth parts of a fresh run, before its seed clock exists: the run makes its `AuthInputs` on that clock.
+struct FreshAuth {
+    settings: AuthSettings,
+    env_values: EnvValues,
+    secret_keys: Vec<String>,
 }
 
 /// The settings of the backend of a fresh run, the engine counts that its seed pool gets, and the timer of its hook limits
@@ -294,17 +308,14 @@ struct FreshPool<'a> {
     timer: Arc<dyn HookTimer>,
 }
 
-async fn fresh(
-    inputs: &BackendInputs,
-    dir: &Path,
-    auth_inputs: &AuthInputs,
-    pool: FreshPool<'_>,
-    terms: Terms,
-) -> anyhow::Result<SeedReport> {
+async fn fresh(inputs: &BackendInputs, dir: &Path, auth: FreshAuth, pool: FreshPool<'_>, terms: Terms) -> anyhow::Result<SeedReport> {
     let FreshPool { settings, counts, timer } = pool;
     let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
     let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
+    // One rule (Task 5b fix round 1): the auth writes of a seed use the clock that auth reads in that process. A fresh run's
+    // database is on the seed clock, so its auth is too: users, keys and tokens of the snapshot carry seed-clock times.
+    let auth_inputs = &auth_inputs_on(dir, auth, source.clock())?;
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let base = seed_pool_settings(settings.server_code.pool(&inputs.app), source.clone(), true, limit.time);
     let pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;

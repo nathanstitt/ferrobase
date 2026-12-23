@@ -72,6 +72,15 @@ impl Timer for ferrobase_data::ShiftedClock {
     }
 }
 
+/// The timer of the auth of a fresh seed run (plan test-e2e, Task 5b fix round 1): the time and the absolute waits of the
+/// seed clock, so each auth row of the snapshot carries a seed-clock time. A relative wait (the period of the trim) stays
+/// on tokio's monotonic clock.
+impl Timer for ferrobase_data::seed::SeedClock {
+    fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(tokio::time::sleep(length))
+    }
+}
+
 /// Sleeps on tokio's clock in steps of at most [`MAX_STEP`] until the wall clock of `clock` reaches `at_ms`: the
 /// absolute wait of a clock that reads a wall clock ([`Clock::sleep_until`]).
 pub async fn wall_sleep_until(clock: impl Clock, at_ms: i64) {
