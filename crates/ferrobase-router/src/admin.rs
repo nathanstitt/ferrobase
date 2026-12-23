@@ -576,12 +576,7 @@ impl Admin {
                 if confirm != slug {
                     return Err(AdminError::new("confirm_mismatch", 400, "org purge needs --confirm with the slug of the org"));
                 }
-                let _lock = self.lock_slug(&slug).await;
-                // B3: a purge that a failed hook cut stays `purging`, and a second `org purge` runs it again.
-                let from = [OrgStatus::Archived, OrgStatus::Purging];
-                let org = self.move_status(&slug, "org purge", &from, OrgStatus::Purging, "purging").await?;
-                hooked(self.hooks.on_purge(&org).await)?;
-                Ok(json!({ "org": org_view(&org), "note": PURGE_NOTE }))
+                self.purge(&slug).await
             }
             AdminOp::OrgPlan { slug, plan, now } => self.set_plan(&slug, &plan, now).await,
         }
@@ -634,6 +629,27 @@ impl Admin {
             }
             let operation = hooks.on_package(&org, &op).await?;
             Ok::<Value, AdminError>(json!({ "org": org_view(&org_of(&store, &slug).await?), "operation": operation }))
+        });
+        task.await.map_err(|error| op_stopped(&error))?
+    }
+
+    /// `org purge` of an `archived` or `purging` org: the status `purging`, then the hook `on_purge`. B3: a purge that a
+    /// failed hook cut stays `purging`, and a second `org purge` runs it again.
+    async fn purge(&self, slug: &str) -> Result<Value, AdminError> {
+        let lock = self.lock_slug(slug).await;
+        let (store, hooks, timer, slug) = (self.store.clone(), Arc::clone(&self.hooks), Arc::clone(&self.timer), slug.to_owned());
+        // Re-review M1, as M6 for a package: the lock of the slug goes with the task of the purge, so a client that goes
+        // away does not free the slug while the delete runs, and a second purge waits for it.
+        let task = ferrobase_spawn::spawn(async move {
+            let _lock = lock;
+            let org = org_of(&store, &slug).await?;
+            if org.purged || !matches!(org.status, OrgStatus::Archived | OrgStatus::Purging) {
+                return Err(AdminError::bad_status(&org, "org purge", "archived or purging"));
+            }
+            store.change_org(&slug, OrgChange::Status(OrgStatus::Purging), "purging", timer.now_ms(), None).await?;
+            let org = org_of(&store, &slug).await?;
+            hooked(hooks.on_purge(&org).await)?;
+            Ok::<Value, AdminError>(json!({ "org": org_view(&org), "note": PURGE_NOTE }))
         });
         task.await.map_err(|error| op_stopped(&error))?
     }

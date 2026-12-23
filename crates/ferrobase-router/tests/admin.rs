@@ -716,6 +716,78 @@ async fn a6_a_hook_runs_under_the_lock_of_its_slug() {
     assert!(!admin.slug_locked("acme") && !admin.slug_locked("beta"), "each lock is free at the end");
 }
 
+/// A hook of the test whose `on_purge` waits for a gate and counts its calls; each other hook records its call.
+struct PurgeGated {
+    record: Recording,
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+    purges: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for PurgeGated {
+    fn default() -> PurgeGated {
+        PurgeGated {
+            record: Recording::default(),
+            entered: tokio::sync::Notify::new(),
+            gate: tokio::sync::Semaphore::new(0),
+            purges: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl AdminHooks for PurgeGated {
+    fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_suspend", org)
+    }
+
+    fn on_delete<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_delete", org)
+    }
+
+    fn on_purge<'a>(&'a self, _org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            let _pass = self.gate.acquire().await;
+            self.purges.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.record.record("on_plan_now", org)
+    }
+}
+
+/// Re-review M1 (as M6): the lock of the slug goes with the task of a purge. A client that goes away while `on_purge`
+/// runs does not free the slug: a second `org purge` waits for the lock, and runs after the first purge ended.
+#[tokio::test]
+async fn a6_a_purge_keeps_its_slug_locked_after_its_client_goes_away() {
+    let fixture = Fixture::new().await;
+    fixture.org("acme", OrgStatus::Archived).await;
+    let settings = RouterSettings::load(fixture.root.path()).unwrap();
+    let hooks = Arc::new(PurgeGated::default());
+    let admin = Arc::new(Admin::start(fixture.store.clone(), &settings, hooks.clone(), Arc::new(fixture.clock.clone())).await.unwrap());
+    let purge = || AdminOp::OrgPurge { slug: "acme".to_owned(), confirm: "acme".to_owned() };
+    let first = ferrobase_spawn::spawn({
+        let (admin, op) = (Arc::clone(&admin), purge());
+        async move { admin.run(op).await }
+    });
+    tokio::time::timeout(HANG_GUARD, hooks.entered.notified()).await.expect("on_purge runs");
+    first.abort();
+    let _ = first.await;
+    assert!(admin.slug_locked("acme"), "the purge task keeps the lock after its client went away");
+    let second = ferrobase_spawn::spawn({
+        let (admin, op) = (Arc::clone(&admin), purge());
+        async move { admin.run(op).await }
+    });
+    tokio::time::timeout(HANG_GUARD, admin.lock_waits(2)).await.expect("the second purge waits for the lock");
+    assert_eq!(hooks.purges.load(std::sync::atomic::Ordering::SeqCst), 0);
+    hooks.gate.add_permits(2);
+    tokio::time::timeout(HANG_GUARD, second).await.expect("the second purge ends").unwrap().unwrap();
+    assert_eq!(hooks.purges.load(std::sync::atomic::Ordering::SeqCst), 2, "the purges ran one after the other");
+    assert!(!admin.slug_locked("acme"));
+}
+
 /// B2: the retry of the failed restores calls `on_retry_restore` for each `restoring` operation whose slug no op
 /// holds. While an op holds the slug (the gate of `on_plan_now`), the retry does not touch it; an operation in another
 /// state is not tried. After the op ends, the retry tries it.
