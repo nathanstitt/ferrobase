@@ -1203,7 +1203,7 @@ Run the command after each change of a `schema.ts`. It writes only a file whose 
 
 Commit the files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas and the peers: the same input gives the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
-Do not format the three files. Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*` and `packages/*/server/tsconfig.json` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*` and `!packages/*/server/tsconfig.json`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+Do not format the three files, or the files `ferrobase-slots.ts` (at the root of a package and of the app). Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts` and `ferrobase-slots.ts` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*`, `!packages/*/server/tsconfig.json`, `!packages/*/ferrobase-slots.ts` and `!ferrobase-slots.ts`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
 
 A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
 
@@ -2176,7 +2176,7 @@ client: { slots: { 'notes.cards': 'slots/card' } },
 **Who can give an entry.** `<definer>` must be the package itself, a required peer or an optional peer. Each client build checks the entries over the whole set:
 
 - A definer that is not the package or one of its peers is `slot_not_a_peer`.
-- An installed definer that does not declare the slot is `slot_unknown`. A required definer that is not installed is `slot_unknown` too (the set solver usually refuses the missing peer first).
+- An installed definer that does not declare the slot is `slot_unknown`, also an installed package with no client part (a Rust package with no companion). A required definer that is not installed is `slot_unknown` too (the set solver usually refuses the missing peer first).
 - An optional definer that is not installed: the build leaves out the entries for its slots. None of their files is in the build.
 - The definer has no list of the packages that it accepts. An entry is trusted code: it runs in the screens of the definer, as other package code does.
 
