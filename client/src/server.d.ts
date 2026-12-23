@@ -474,13 +474,20 @@ declare module 'ferrobase:server' {
              *
              * It works only in a route call of the method `POST`, `PUT`, `PATCH` or `DELETE`, outside a transaction, before
              * the route answers, and one time for each call (else `unavailable_here`; `invalid_request` for another method;
-             * a second start is `conflict`). Other codes: `capability_missing`, `invalid_request`, `origin_refused` (a
-             * browser request whose origin is not the app's own), `not_found` (no such user, or a deleted one),
-             * `user_disabled`, `invalid_target` (a superuser, a manager role, the first role, or a role that is not in
-             * `sessions.start`), `proof_required`, `mfa_enrolled` (the user has a second factor), `mfa_required` (the org
-             * requires a second factor), `insecure_transport` and `rate_limited`. A `userId` or a `reason` that is not a
-             * string, options that are not a plain object, and a `ttlMs` that is not a whole number throw a `TypeError`
-             * (no code).
+             * a second start is `conflict`). Other codes:
+             * - `capability_missing`: the package has no capability `sessions`.
+             * - `invalid_request`: a bad option, `reason` or `ttlMs`.
+             * - `origin_refused`: a browser request whose origin is not the app's own.
+             * - `not_found`: no such user, or a deleted one.
+             * - `user_disabled`.
+             * - `invalid_target`: a superuser, a manager role, the first role, or a role that is not in `sessions.start`.
+             * - `proof_required`: no email proof of the user in this call, and no demo start.
+             * - `mfa_enrolled`: the user has a second factor.
+             * - `mfa_required`: the org requires a second factor.
+             * - `insecure_transport` and `rate_limited`.
+             *
+             * A `userId` or a `reason` that is not a string, options that are not a plain object, and a `ttlMs` that is
+             * not a whole number throw a `TypeError` (no code).
              */
             start(
                 userId: string,

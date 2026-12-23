@@ -72,7 +72,9 @@ export interface AdminHelpers {
      * or a superuser grant of a user with the marker to one of those is `demo_user_role` (409). */
     update(
         id: string,
-        patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean } | { demoPackage: string | null },
+        patch:
+            | { name?: string; role?: string; disabled?: boolean; superuser?: boolean; demoPackage?: never }
+            | { demoPackage: string | null; name?: never; role?: never; disabled?: never; superuser?: never },
     ): Promise<UserView>
     /** R44: deletes a user, with a fresh proof. */
     remove(id: string): Promise<void>
