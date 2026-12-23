@@ -567,6 +567,24 @@ interface PendingWrite {
  */
 export const RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([250, 500, 1000, 2000, 5000, 10_000])
 
+/**
+ * The waits of the back-off of `connect`: {@link RECONNECT_DELAYS_MS} when `given` is left out, else a copy of `given`
+ * (a later change of the caller's array does not reach the connection). A list that is empty or holds a value that is
+ * not a finite number of 0 or more throws a `RangeError`: the back-off would have no wait to take, or a wait that
+ * `setTimeout` reads as another one.
+ */
+function reconnectDelaysOf(given: readonly number[] | undefined): readonly number[] {
+    if (given === undefined) return RECONNECT_DELAYS_MS
+    if (!Array.isArray(given) || given.length === 0) {
+        throw new RangeError('connect: reconnectDelaysMs must be a list of at least one wait in ms')
+    }
+    const bad = given.findIndex((wait) => typeof wait !== 'number' || !Number.isFinite(wait) || wait < 0)
+    if (bad >= 0) {
+        throw new RangeError(`connect: each wait of reconnectDelaysMs must be a finite number of 0 or more ms, not ${String(given[bad])}`)
+    }
+    return Object.freeze([...given])
+}
+
 /** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
 export const RECONNECT_JITTER = 0.2
 
@@ -708,7 +726,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate } | KeyUnanswered
     >()
     const random = options.random ?? Math.random
-    const reconnectDelays = options.reconnectDelaysMs ?? RECONNECT_DELAYS_MS
+    const reconnectDelays = reconnectDelaysOf(options.reconnectDelaysMs)
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // An error with no id that came before `ready` on the current socket: the server's refusal of the `hello`
