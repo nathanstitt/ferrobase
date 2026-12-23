@@ -92,6 +92,7 @@ impl CallTarget {
             CallTarget::Hook { kind: HookKind::Guard, index } => ("guard", index),
             CallTarget::Hook { kind: HookKind::Before, index } => ("before", index),
             CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
+            CallTarget::Hook { kind: HookKind::Offboard, index } => ("offboard", index),
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
             CallTarget::Route { index } => ("route", index),

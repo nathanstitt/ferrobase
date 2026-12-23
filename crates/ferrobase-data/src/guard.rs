@@ -170,9 +170,16 @@ impl ScopeFlag {
         let before = self.0.swap(true, Ordering::SeqCst);
         InScope { flag: self.0.clone(), before }
     }
+
+    /// Clears the scope until the value is dropped; then the scope is as it was before. A stage of a system write that
+    /// runs code of packages (the offboard of a user delete) uses it, so that the guard holds for that code.
+    pub(crate) fn leave(&self) -> InScope {
+        let before = self.0.swap(false, Ordering::SeqCst);
+        InScope { flag: self.0.clone(), before }
+    }
 }
 
-/// The auth scope of a connection, set while this value lives.
+/// The auth scope of a connection, set (or cleared, [`ScopeFlag::leave`]) while this value lives.
 #[derive(Debug)]
 pub(crate) struct InScope {
     flag: Arc<AtomicBool>,

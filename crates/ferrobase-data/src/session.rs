@@ -15,6 +15,7 @@ use crate::{
     expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, PackageName, RowId},
+    offboard::{OffboardCounts, OffboardInput, OffboardPhase},
     order::OrderTerm,
     raw_sql::{SqlRow, SqlScope, SqlValue},
     scalar::{Row, User},
@@ -82,16 +83,19 @@ pub enum HookKind {
     Before,
     /// A `beforeCommit` hook (spec section 9.3).
     BeforeCommit,
+    /// The offboard hook of a package (`hooks.offboard`), in the transaction of a user delete.
+    Offboard,
 }
 
 impl HookKind {
-    /// The name of the kind: `guard`, `before` or `before_commit`.
+    /// The name of the kind: `guard`, `before`, `before_commit` or `offboard`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             HookKind::Guard => "guard",
             HookKind::Before => "before",
             HookKind::BeforeCommit => "before_commit",
+            HookKind::Offboard => "offboard",
         }
     }
 }
@@ -107,6 +111,11 @@ pub struct HookTable {
     pub before_commit: Vec<(usize, CollectionName)>,
     /// The `after` hooks of each collection and operation. The write path does not run them (they run after the commit).
     pub after: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+    /// The offboard hook of each package that registered one (`hooks.offboard`, at most one for each package).
+    pub offboard: BTreeMap<PackageName, usize>,
+    /// The `before` offboard hook of each package that registered one (`hooks.offboard.before`, at most one for each
+    /// package): it runs before the core reassign.
+    pub offboard_before: BTreeMap<PackageName, usize>,
 }
 
 /// One record that a transaction changed, as a `beforeCommit` hook gets it.
@@ -146,6 +155,14 @@ pub enum HookInput {
         /// One entry for each changed record.
         changes: Vec<RecordChange>,
     },
+    /// An offboard hook of a user delete.
+    Offboard {
+        /// The phase of the hook.
+        phase: OffboardPhase,
+        /// The leaver, the new owner, the actor, the options and the marks of the delete. Boxed: it is much larger than
+        /// the input of the other kinds.
+        input: Box<OffboardInput>,
+    },
 }
 
 /// One hook call that the writer sends to a session.
@@ -157,7 +174,7 @@ pub struct HookCall {
     pub index: usize,
     /// The collection of the registration.
     pub collection: CollectionName,
-    /// The operation of the registration; `None` for a `beforeCommit` hook.
+    /// The operation of the registration; `None` for a `beforeCommit` hook and an offboard hook.
     pub operation: Option<Operation>,
     /// The input of the call.
     pub input: HookInput,
@@ -172,6 +189,8 @@ pub enum HookReply {
     Done,
     /// The record as a create or update hook left it.
     Record(Row),
+    /// The counts that an offboard hook returned (ruling C2); an offboard hook that returned nothing answers `Done`.
+    Counts(OffboardCounts),
 }
 
 /// A limit of hook time (spec sections 8.7 and 8.9).
@@ -571,6 +590,16 @@ pub trait ServerCode: Send + Sync {
     /// its generation changed since. `None` (the default): this value is the server code, and the write has no check.
     fn pinned(&self) -> Option<(std::sync::Arc<dyn ServerCode>, u64)> {
         None
+    }
+
+    /// A session for the offboard hooks of a user delete, when a package of the server code has one; `None` (the
+    /// default) when none has.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`] when no runtime is free in time.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
     }
 }
 

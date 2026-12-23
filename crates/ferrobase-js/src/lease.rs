@@ -270,6 +270,7 @@ impl Lease {
             HookKind::Guard => hook_span!("ferrobase.guard", "guard"),
             HookKind::Before => hook_span!("ferrobase.before", "before"),
             HookKind::BeforeCommit => hook_span!("ferrobase.before_commit", "before_commit"),
+            HookKind::Offboard => hook_span!("ferrobase.offboard", "offboard"),
         }
     }
 
@@ -307,6 +308,10 @@ impl Lease {
         tx: &mut dyn TxServer,
         deadline: HookDeadline,
     ) -> (Result<HookReply, HookError>, Option<Outcome>, Option<Duration>) {
+        // The runtime has no offboard hook yet: a call fails, so the delete fails closed.
+        if call.kind == HookKind::Offboard {
+            return (Err(HookError::Failed(OFFBOARD_NOT_BUILT.to_string())), None, None);
+        }
         let input = match input_text(&call) {
             Ok(input) => input,
             Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None, None),
@@ -513,6 +518,9 @@ impl Drop for Lease {
 /// The message of `NoRuntime::call`.
 const NO_RUNTIME: &str = "a session with no runtime got a hook call";
 
+/// The failure of an offboard hook call, until the runtime runs `hooks.offboard`.
+const OFFBOARD_NOT_BUILT: &str = "offboard is not built";
+
 /// The session of a transaction that no hook can need (spec section 8.5): the table of the pool, and no runtime.
 pub(crate) struct NoRuntime {
     /// The table with no guard, no `before` hook and no `beforeCommit` hook.
@@ -546,6 +554,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
                 None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             },
             HookKind::Guard | HookKind::Before | HookKind::BeforeCommit => Ok(HookReply::Done),
+            HookKind::Offboard => Err(HookError::Failed(OFFBOARD_NOT_BUILT.to_string())),
         },
         CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
             (Some("rejected"), Some(reason)) => Err(HookError::Rejected { reason, message, field }),
@@ -623,6 +632,8 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
+        // `call_now` refuses an offboard call before its input is made: the runtime has no offboard hook yet.
+        HookInput::Offboard { .. } => {}
     }
     serde_json::to_string(&Value::Object(context))
 }

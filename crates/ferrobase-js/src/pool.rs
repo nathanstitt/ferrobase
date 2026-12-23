@@ -2098,8 +2098,8 @@ impl Pool {
                 batch_wall = batch_wall.saturating_add(self.shared.timer.now().saturating_duration_since(started));
                 match outcome.reply {
                     Ok(HookReply::Done) => {}
-                    Ok(HookReply::Record(_)) => {
-                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a record");
+                    Ok(HookReply::Record(_) | HookReply::Counts(_)) => {
+                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a value");
                         return Err(WriteError::ServerError(format!(
                             "collection \"{collection}\", {}: a guard returned a value; it can only reject",
                             operation.as_str()

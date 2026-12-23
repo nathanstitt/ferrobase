@@ -375,4 +375,24 @@ impl PackageScope {
             Err(Scoped::Failed(error)) => Err(error),
         }
     }
+
+    /// Runs `work` on `conn` (the open transaction of the writer) with the layer of this scope pushed, with the tables
+    /// that the package can address (the read of an offboard step, `crate::offboard::OffboardTx::read`). A refusal gives
+    /// `WriteError::PackageScope`, also when `work` ignored the error of the refused statement.
+    pub(crate) fn run_on<T>(
+        self: &Arc<Self>,
+        conn: &Connection,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, WriteError> {
+        match self.run(conn, Reach::Addressable, || work(conn)) {
+            Ok(value) => Ok(value),
+            Err(Scoped::Refused(message)) => Err(WriteError::PackageScope(refusal_text(message))),
+            Err(Scoped::Failed(error)) => Err(crate::database::write_storage(error)),
+        }
+    }
+
+    /// True when the package of this scope may write `collection`: the reach rule of the layer, for one record write.
+    pub(crate) fn can_write(&self, collection: &CollectionName) -> bool {
+        self.access.can_address(&self.package, self.access.owner_of(&collection.table()))
+    }
 }
