@@ -29,13 +29,17 @@ run() { # run <name> <command>...
     fi
 }
 
+# The runners run with macOS's /bin/bash (3.2), so on macOS the tests do too: a bash 4+ construct in a sourced file then
+# fails here. Elsewhere the bash of PATH.
+if [ "$(uname -s)" = Darwin ]; then test_bash=/bin/bash; else test_bash=bash; fi
+
 for test in "$lib"/*-test.sh; do
     name=$(basename "$test")
     case "$name" in
         maestro-test.sh) continue ;;
         ios-network-config-test.sh | lock-test.sh | wait-test.sh) [ "$(uname -s)" = Darwin ] || continue ;;
     esac
-    run "$name" bash "$test"
+    run "$name" "$test_bash" "$test"
 done
 for test in "$lib"/*-test.py; do
     name=$(basename "$test")
@@ -58,9 +62,9 @@ done < <(cd "$root/e2e-native" && find . -name '*.sh' -not -path './fixture/*' -
 # The `source=lib/...` directives of the files are relative to the directory e2e-native.
 shellcheck_e2e_native() {
     [ "${#shell_files[@]}" -gt 0 ] || { echo "no shell file found in e2e-native" >&2; return 1; }
-    (cd "$root/e2e-native" && shellcheck -x "${shell_files[@]}")
+    (cd "$root/e2e-native" && shellcheck -x "${shell_files[@]}") && (cd "$root" && shellcheck -x tools/check-e2e-native-harness.sh)
 }
-run "shellcheck -x (${#shell_files[@]} files of e2e-native)" shellcheck_e2e_native
+run "shellcheck -x (${#shell_files[@]} files of e2e-native, and this script)" shellcheck_e2e_native
 
 if [ -n "$failed" ]; then
     echo "error: e2e-native harness checks failed:$failed" >&2
