@@ -51,10 +51,25 @@ routes.post('/forms', async (request, ctx) => {
 
 const FORMS_SCHEMA: &str = "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    forms: collection({ fields: { token: text(), origins: text() }, rules: { read: () => and(), create: () => and(), update: () => and() } }),\n})\n";
 
+/// The frame function of the package `notes` of the example (e2e/frames.spec.ts): one line of its server code.
+const EXAMPLE_FRAME: &str =
+    "pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')\n";
+
+/// Takes the frame function of `notes` out of the copy `app` of the example: the package `forms` registers the same
+/// pattern, and two patterns of one shape refuse the load (`frame_conflict`). The line must be there, so that a change
+/// of the example shows here and does not leave a second function in the app.
+fn remove_example_frame_function(app: &std::path::Path) {
+    let index = app.join("packages/notes/server/index.ts");
+    let code = std::fs::read_to_string(&index).unwrap();
+    assert_eq!(code.matches(EXAMPLE_FRAME).count(), 1, "the frame function of the example is one line: {EXAMPLE_FRAME}");
+    std::fs::write(&index, code.replace(EXAMPLE_FRAME, "")).unwrap();
+}
+
 /// A copy of the example with the package `forms` (a table with a migration, a public HTML file below `/p/forms/`) and
 /// the server code `code`.
 fn example_with_forms_code(code: &str) -> tempfile::TempDir {
     let app = example_copy();
+    remove_example_frame_function(app.path());
     common::manifest::write_manifest(app.path(), "forms", &[]);
     std::fs::write(app.path().join("packages/forms/schema.ts"), FORMS_SCHEMA).unwrap();
     let migrated = exit_output(&mut ferrobase(&[

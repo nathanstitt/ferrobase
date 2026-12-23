@@ -1,4 +1,4 @@
-import { hooks, jobs, kv, log, reject } from 'ferrobase:server'
+import { hooks, jobs, kv, log, pages, reject } from 'ferrobase:server'
 import { and, eq } from '@ferrobase/client/filter'
 import { fields } from './ferrobase-fields'
 import './routes'
@@ -55,6 +55,9 @@ jobs.define<{ author: string | null }>('note-digest', async ({ payload, db }) =>
     }
     await kv.set('digest:last', Date.now())
 })
+
+// The origins that may frame the form page of a token: the list that `POST /embeds` (`routes.ts`) stored, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
 
 hooks.before('notes/authors', 'create', async ({ record }) => {
     await jobs.enqueue('note-digest', { author: record.id }, { key: `digest:${record.id}`, delay: 1000 })

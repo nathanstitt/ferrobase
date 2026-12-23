@@ -55,6 +55,21 @@ routes.get(
     { public: true }
 )
 
+// A private route: the list of origins that may frame the form page `/p/forms/<token>` (`'any'`, or a list of origins).
+// The frame function of `index.ts` reads it. The server checks each origin of the list when it makes the header: one
+// origin that is not valid gives `'none'`.
+routes.post('/embeds', async (request) => {
+    const body: unknown = await request.json().catch(() => null)
+    const token = typeof body === 'object' && body !== null && 'token' in body ? body.token : null
+    const origins = typeof body === 'object' && body !== null && 'origins' in body ? body.origins : null
+    const listed = Array.isArray(origins) && origins.every((origin) => typeof origin === 'string')
+    if (typeof token !== 'string' || token === '' || (origins !== 'any' && !listed)) {
+        throw reject('invalid_embed', 'Send {"token": "<text>", "origins": "any" | ["<origin>", …]}')
+    }
+    await kv.set(`embed:${token}`, origins)
+    return Response.json({ token })
+})
+
 // The time of the last digest run, in milliseconds, or null before the first run.
 routes.get('/digest/last', async () => Response.json({ at: await kv.get<number>('digest:last') }), { public: true })
 

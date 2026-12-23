@@ -27,6 +27,7 @@ const PUBLIC: &[(&str, &[u8], &str)] = &[
     ("data.json", b"{}", "application/json; charset=utf-8"),
     ("clip.mp4", b"\0\0\0\x18ftypmp42", "video/mp4"),
     ("blob.unknown", b"abc", "application/octet-stream"),
+    ("embed.js", b"globalThis.embedded = true\n", "text/javascript; charset=utf-8"),
 ];
 
 /// The server code of the prebuilt app: its marker must never reach a client.
@@ -317,6 +318,17 @@ fn content_types_follow_the_table() {
     if let Some(style) = style {
         assert_eq!(get(&started.server, &format!("/{style}")).header("content-type"), Some("text/css; charset=utf-8"));
     }
+}
+
+/// F7: `serve` sends no `Cross-Origin-Resource-Policy` and no CORS header with a static file, so a page of another site
+/// can load a public script with `<script src>`; a `fetch` in CORS mode gets no `Access-Control-Allow-Origin`.
+#[test]
+fn a_public_script_has_no_corp_and_no_cors_header() {
+    let started = start_prebuilt(prebuilt());
+    let reply = request(&started.server, "GET", "/embed.js", &[("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site")]);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("cross-origin-resource-policy"), None);
+    assert_eq!(reply.header("access-control-allow-origin"), None);
 }
 
 #[test]
