@@ -87,6 +87,8 @@ struct Server {
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    /// The after runner of the pair (`Jobs::start_pair`): the job runner with `wait_for_after` waits for it.
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     events: Events,
@@ -124,7 +126,6 @@ fn server_before(
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
         failed_job_retention: job_settings.failed_retention,
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -133,8 +134,13 @@ fn server_before(
     before(&db);
     let db = Arc::new(db);
     pool.attach(db.clone());
-    let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, events }
+    let source: ferrobase_js::JobsPoolSource = {
+        let pool = pool.clone();
+        Arc::new(move || pool.clone())
+    };
+    let after_settings = job_settings.for_after_of(&settings);
+    let (jobs, after) = Jobs::start_pair(source, db.clone(), job_settings, after_settings).unwrap();
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, events }
 }
 
 impl Server {
@@ -163,6 +169,7 @@ impl Server {
         if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
             panic!("the jobs did not become idle in {HANG_GUARD:?}; rows: {:?}", self.job_rows());
         }
+        support::settle(&self.after).await;
     }
 
     fn advance(&self, by: Duration) {
@@ -1188,7 +1195,9 @@ async fn enqueue_with_the_runner_held(server: &Server, name: &str) {
 /// enqueued, with no place step): the runner's first turn gets the place and passes the hold before the hold is on,
 /// and its claim waits for a blocking thread. A current-thread runtime with one blocking thread, which the test keeps
 /// until its first wait, forces that order. Red with no place step: the claim of the first turn gets the job, and the
-/// job starts before the hold.
+/// job starts before the hold. The runner does not wait for the `after` runs (`wait_for_after` false): that wait reads
+/// the `after` rows of the database (g88) on a blocking thread before the place, so with the one blocking thread kept the
+/// first turn would never get the place, and the order under test would not come.
 #[test]
 fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() {
     let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
@@ -1197,10 +1206,7 @@ fn the_runner_is_held_before_the_job_also_when_its_first_turn_passed_the_hold() 
         let keeper = ferrobase_log::spawn_blocking(move || {
             let _ = busy.recv();
         });
-        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| JobSettings {
-            wait_for_after: true,
-            ..job_settings
-        });
+        let server = server_with(SCHEMA, AFTER_AND_JOB, PoolSettings { serial: true, ..settings() }, |job_settings| job_settings);
         // The grant is in the runner's task: when the test sees it, that poll has passed the hold and waits for its claim.
         let placed = async {
             while !server.pool.requests_for_tests().iter().any(|request| request == "place:Job") {

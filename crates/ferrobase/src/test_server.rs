@@ -24,7 +24,7 @@ use axum::{
 };
 use ferrobase_auth::{Actor, Auth, AuthError, ops, ops::UserCreate, random};
 use ferrobase_data::ShiftedClock;
-use ferrobase_js::{Cron, Jobs, Pool};
+use ferrobase_js::{Cron, Jobs};
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
@@ -33,8 +33,9 @@ use crate::{Ends, Serve, Settings, build_command::json_line};
 
 /// What the control routes act on.
 pub trait Control: Send + Sync {
-    /// Resolves when no `after` hook runs or waits.
-    fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Resolves when no `after` run runs and none is due (a run that waits for a later retry does not hold it), with
+    /// the counts of the failures of the after runner (ruling 18 of g88).
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Settled> + Send>>;
     /// Resolves when no schedule is due, no job runs and no job is due.
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
@@ -44,6 +45,16 @@ pub trait Control: Send + Sync {
     fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
     /// Makes a session of the user that has `email` (a seeded user, whose password the test does not need).
     fn session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
+}
+
+/// What `/_test/settled` answers (ruling 18 of g88): the counts of the after runner since the start of the server. A
+/// test that expects no failed hook asserts that both are 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// The `after` runs that ended `failed` (`after_hook_failed`).
+    pub after_failed: u64,
+    /// The failed attempts of the `after` runs, the last attempt of a `failed` run too.
+    pub after_attempts_failed: u64,
 }
 
 /// A user that `/_test/user` made: its id and an access token of a new session of it.
@@ -221,11 +232,11 @@ async fn stdin_ended() {
     let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut tokio::io::sink()).await;
 }
 
-/// The real target of the control routes. The job runner and the scheduler are weak, so that an idle server stops them (their
-/// drop) before the database closes; a request that waits for them holds them until it answers.
+/// The real target of the control routes. The job runner, the after runner and the scheduler are weak, so that an idle
+/// server stops them (their drop) before the database closes; a request that waits for them holds them until it answers.
 pub(crate) struct Running {
-    pub(crate) pool: Arc<Pool>,
     pub(crate) jobs: Weak<Jobs>,
+    pub(crate) after: Weak<Jobs>,
     /// `None` for a backend that runs no scheduler (a seed run starts none).
     pub(crate) cron: Option<Weak<Cron>>,
     pub(crate) clock: Arc<ShiftedClock>,
@@ -233,8 +244,15 @@ pub(crate) struct Running {
 }
 
 impl Control for Running {
-    fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(self.pool.settled())
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Settled> + Send>> {
+        let after = self.after.clone();
+        // An after runner that ended with the server ends the wait, with no count.
+        Box::pin(async move {
+            let Some(after) = after.upgrade() else { return Settled::default() };
+            after.idle().await;
+            let (after_failed, after_attempts_failed) = after.after_failures();
+            Settled { after_failed, after_attempts_failed }
+        })
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -362,7 +380,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
     false
 }
 
-/// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
+/// The control routes, all `POST` with a JSON body: `/_test/settled` answers `{"afterFailed": n, "afterAttemptsFailed": m}`
+/// when it holds (ruling 18 of g88), `/_test/jobs-idle` answers `{}` when it holds,
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none). Each route is behind [`control_guard`].
@@ -424,8 +443,8 @@ async fn guard(State(port): State<u16>, ConnectInfo(peer): ConnectInfo<SocketAdd
 }
 
 async fn settled(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {
-    control.settled().await;
-    Json(json!({}))
+    let settled = control.settled().await;
+    Json(json!({"afterFailed": settled.after_failed, "afterAttemptsFailed": settled.after_attempts_failed}))
 }
 
 async fn jobs_idle(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {

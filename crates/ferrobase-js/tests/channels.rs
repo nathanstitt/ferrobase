@@ -73,6 +73,7 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<ferrobase_js::Jobs>,
     timer: Arc<TestTimer>,
     runtime: tokio::runtime::Runtime,
     events: support::Events,
@@ -98,7 +99,6 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -107,7 +107,11 @@ fn server_on(bundle: Bundle, settings: PoolSettings) -> Server {
     let db = Arc::new(db);
     pool.attach(db.clone());
     let runtime = tokio_runtime_with(&events);
-    Server { _dir: dir, db, pool, timer, runtime, events }
+    let after = {
+        let _in = runtime.enter();
+        support::after_runner(&pool, &db)
+    };
+    Server { _dir: dir, db, pool, after, timer, runtime, events }
 }
 
 impl Server {
@@ -849,12 +853,7 @@ fn a_publish_outside_a_transaction_is_delivered() {
     assert_eq!(recorder.seen().len(), 3);
     // An after hook of a write and a job publish too.
     server.note("n1", "alice");
-    let pool = server.pool.clone();
-    server.runtime.block_on(async move {
-        if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
-            panic!("the after hook did not end in {HANG_GUARD:?}");
-        }
-    });
+    server.runtime.block_on(support::settle(&server.after));
     let pool = server.pool.clone();
     let ran = server
         .runtime

@@ -223,7 +223,6 @@ fn stack(notes: &str, crm: &str) -> Stack {
         durability: Durability::Off,
         hook_timer: timer,
         clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(access())),
         ..Options::default()
     };

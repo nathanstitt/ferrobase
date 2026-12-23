@@ -217,6 +217,9 @@ pub struct ClaimedJob {
     /// The impersonation mark of the write that enqueued the job (`Origin::mark`): each write of its runs carries it.
     /// `None` for a job that no impersonation write enqueued.
     pub mark: Option<CommitMark>,
+    /// The time of the enqueue in ms (`_jobs.created_at`): for an `after` row, the time of its commit. The ids that an
+    /// `after` run makes take their time part from it (an `after` id is no ULID), so each attempt makes the same ids.
+    pub created_at_ms: i64,
 }
 
 /// How a run of a job ends (spec 11.4).
@@ -269,12 +272,12 @@ pub(crate) enum JobAnswer {
 /// The claim of spec 11.3 for the job runner, a constant: the due waiting job with the lowest `run_at`, then id.
 const CLAIM_JOB: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE kind = 'job' AND state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
+     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
 
 /// The claim of the after runner, a constant: the due waiting `after` row with the lowest `run_at`, then id.
 const CLAIM_AFTER: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE kind = 'after' AND state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
+     RETURNING id, kind, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user, created_at";
 
 /// The claim statement of the kind `kind`.
 fn claim_of(kind: JobKind) -> &'static str {
@@ -324,6 +327,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         attempts: row.get(5)?,
                         origin: row.get(6)?,
                         mark: mark_of(row.get(7)?, row.get(8)?, row.get(9)?),
+                        created_at_ms: row.get(10)?,
                     })
                 })
                 .optional()
@@ -469,6 +473,16 @@ pub(crate) fn next_run_at(conn: &Connection, kind: JobKind) -> rusqlite::Result<
         JobKind::After => NEXT_AFTER,
     };
     conn.query_row(sql, [], |row| row.get(0))
+}
+
+/// The count of the waiting after rows, with a bound: a constant, with the bound as a bound value.
+const WAITING_AFTER: &str = "SELECT count(*) FROM (SELECT 1 FROM _jobs WHERE kind = 'after' AND state = 'waiting' LIMIT ?1)";
+
+/// The count of the `waiting` after rows, at most `at_most`.
+pub(crate) fn waiting_after(conn: &Connection, at_most: usize) -> rusqlite::Result<usize> {
+    let bound = i64::try_from(at_most).unwrap_or(i64::MAX);
+    let count: i64 = conn.query_row(WAITING_AFTER, [bound], |row| row.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
 /// Deletes each `failed` or `replaced` row (a final state) whose last change is before `before_ms` (the trim; spec

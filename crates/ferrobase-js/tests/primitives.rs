@@ -145,8 +145,8 @@ fn server(body: &str) -> Server {
     server_with(body, settings(), options())
 }
 
-/// The server with the pool `settings` and the database `options`; the commits of the database go to the `after`
-/// listener of the pool. The pool and the writer get one held timer.
+/// The server with the pool `settings` and the database `options`; the commits of the database store the `after` runs
+/// of the pool, which `settle` runs. The pool and the writer get one held timer.
 fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
     events::start();
     let timer = TestTimer::held();
@@ -155,7 +155,7 @@ fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = ferrobase_testlog::private_tempdir();
-    let options = Options { on_commit: Box::new(pool.after_listener()), hook_timer: timer.clone(), ..options };
+    let options = Options { hook_timer: timer.clone(), ..options };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -212,11 +212,13 @@ impl Server {
         self.get(&notes(), id).and_then(|row| row.get("title").cloned())
     }
 
-    /// The rows of `_jobs`: id, name, payload, key and `run_at`, in the order of their creation.
+    /// The rows of `_jobs` of the kind `job` (not the `after` runs of the commits): id, name, payload, key and `run_at`,
+    /// in the order of their creation.
     fn job_rows(&self) -> Vec<(String, String, String, Option<String>, i64)> {
         self.db
             .read_for_tests(|conn| {
-                let mut statement = conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs ORDER BY created_at, id")?;
+                let mut statement =
+                    conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs WHERE kind = 'job' ORDER BY created_at, id")?;
                 statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
             })
             .unwrap()
@@ -709,18 +711,21 @@ jobs.define('enqueue', async () => {{
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(id, Ok(serde_json::json!(rows[0].0)));
     // The write of the job fires the `after` hook: its run writes a1.
-    settle(&server.pool);
+    settle(&server);
     assert_eq!((server.title("a2"), server.title("a1")), (Some(text("job")), Some(text("after:job"))));
     // A client write fires it too: its run writes a3.
     server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
-    settle(&server.pool);
+    settle(&server);
     assert_eq!((server.title("n1"), server.title("a3")), (Some(text("x")), Some(text("after:x"))));
 }
 
-/// Waits for `Pool::settled()`; a wait past `HANG_GUARD` fails the test with the counts of the pool.
-fn settle(pool: &Arc<Pool>) {
-    let settled = tokio_runtime().block_on(async { tokio::time::timeout(support::HANG_GUARD, pool.settled()).await });
-    assert!(settled.is_ok(), "the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, pool.counts());
+/// Runs the `after` rows of the commits of `server` until none runs or is due: an after runner on a runtime of this
+/// wait (ruling 8 of g88), which stops at the end of the wait. A wait past `HANG_GUARD` fails the test.
+fn settle(server: &Server) {
+    tokio_runtime().block_on(async {
+        let after = support::after_runner(&server.pool, &server.db);
+        support::settle(&after).await;
+    });
 }
 
 #[test]
@@ -1862,6 +1867,6 @@ jobs.define('same', (ctx) => ctx.db === db)
     assert_eq!(server.run("same", "null"), Ok("true".to_string()));
     server.seed(vec![insert(note("n2", "bob", true, "private"))]);
     server.write(&alice(), vec![insert(note("a1", "alice", false, "x"))]).unwrap();
-    settle(&server.pool);
+    settle(&server);
     assert_eq!(server.get(&authors(), "au").and_then(|row| row.get("name").cloned()), Some(text("true:2")));
 }

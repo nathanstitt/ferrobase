@@ -650,6 +650,30 @@ pub fn pool_timed(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTim
     }
 }
 
+/// Starts the after runner of `pool` on `db` (ruling 8 of g88): it runs the `after` rows that the commits of `db` store,
+/// with `JobSettings::for_after` of the pool's settings. Call it in a tokio runtime.
+pub fn after_runner(pool: &Arc<Pool>, db: &Arc<ferrobase_data::Database>) -> Arc<ferrobase_js::Jobs> {
+    after_runner_with(pool, db, ferrobase_js::JobSettings::for_after(pool.settings()))
+}
+
+/// `after_runner` with `settings` (a test of the attempts or the backlog level gives its own).
+pub fn after_runner_with(
+    pool: &Arc<Pool>,
+    db: &Arc<ferrobase_data::Database>,
+    settings: ferrobase_js::JobSettings,
+) -> Arc<ferrobase_js::Jobs> {
+    ferrobase_js::Jobs::start(pool.clone(), db.clone(), settings)
+        .unwrap_or_else(|error| panic!("the after runner did not start: {error:?}"))
+}
+
+/// Waits until `after` has no `after` row that runs or is due (`server.hooks.settled()`); a wait past `HANG_GUARD`
+/// fails the test.
+pub async fn settle(after: &ferrobase_js::Jobs) {
+    if tokio::time::timeout(HANG_GUARD, after.idle()).await.is_err() {
+        panic!("the after runs did not settle in {HANG_GUARD:?}");
+    }
+}
+
 /// The collection `notes/notes`.
 pub fn notes() -> CollectionName {
     CollectionName::parse("notes/notes").unwrap()

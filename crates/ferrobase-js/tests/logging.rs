@@ -84,14 +84,15 @@ fn settings() -> PoolSettings {
     }
 }
 
-/// The server of a test: a database whose commits go to the `after` listener of the pool, the pool attached to it, and
-/// the job runner (concurrency 2). The capture of the log starts before the pool, so each thread of the pool sends its
-/// events to it.
+/// The server of a test: a database whose commits store the `after` runs of the pool, the pool attached to it, the job
+/// runner (concurrency 2) and the after runner. The capture of the log starts before the pool, so each thread of the
+/// pool sends its events to it.
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
     jobs: Arc<Jobs>,
+    after: Arc<Jobs>,
     clock: TestClock,
     timer: Arc<TestTimer>,
     logs: Capturing,
@@ -110,7 +111,6 @@ fn server(code: &str) -> Server {
         durability: Durability::Off,
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -120,7 +120,8 @@ fn server(code: &str) -> Server {
     pool.attach(db.clone());
     let job_settings = JobSettings { concurrency: 2, ..JobSettings::for_pool(&settings()) };
     let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
-    Server { _dir: dir, db, pool, jobs, clock, timer, logs }
+    let after = support::after_runner(&pool, &db);
+    Server { _dir: dir, db, pool, jobs, after, clock, timer, logs }
 }
 
 /// A client write of alice with the request id `request_id`, as the sync server makes it: the session, the guards,
@@ -154,7 +155,7 @@ impl Server {
     }
 
     async fn settle(&self) {
-        if tokio::time::timeout(HANG_GUARD, self.pool.settled()).await.is_err() {
+        if tokio::time::timeout(HANG_GUARD, self.after.idle()).await.is_err() {
             panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", self.pool.counts());
         }
     }

@@ -112,7 +112,6 @@ fn server_setup(code: &str, setup: &Setup) -> Server {
         durability: Durability::Off,
         hook_timer: timer.clone(),
         clock: Arc::new(clock),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();

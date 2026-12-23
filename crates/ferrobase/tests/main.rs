@@ -39,6 +39,7 @@ mod server_code;
 mod tls;
 
 // The test files.
+mod after_durable;
 mod audit;
 mod audit_trim;
 mod auth_api_token_cli;

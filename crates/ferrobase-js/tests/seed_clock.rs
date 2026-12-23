@@ -70,7 +70,6 @@ fn seeded(seed_body: &str) -> Seeded {
         hook_timer: timer,
         clock: source.clock(),
         seed: Some(source),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();

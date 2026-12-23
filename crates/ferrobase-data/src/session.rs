@@ -621,13 +621,6 @@ pub trait HookSession: Send {
     /// `HookError::Timeout` of that kind; the call does not wait for the hook to stop. The reply is the hook's refusal
     /// or failure, the memory limit, or an end of the deadline when the hook did not give a result.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome;
-
-    /// The generation of the server code of the session (a number of the pool; spec 7.6), which the writer puts in the
-    /// `Commit` of its write: the `after` hooks of the commit are those of this generation. `None` when the session
-    /// belongs to no generation (a test session).
-    fn generation(&self) -> Option<u64> {
-        None
-    }
 }
 
 /// No runtime was free in time (spec section 7.5).

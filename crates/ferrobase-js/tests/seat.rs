@@ -216,7 +216,6 @@ fn server_with(rows: Vec<Op>, hooked: bool, sizes: PoolSettings) -> Server {
     let options = Options {
         durability: Durability::Off,
         hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(access())),
         ..Options::default()
     };

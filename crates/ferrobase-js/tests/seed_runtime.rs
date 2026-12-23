@@ -198,7 +198,6 @@ jobs.define('issue', async () => codes.issue({ purpose: 'login', subject: 'u', t
         durability: Durability::Off,
         hook_timer: timer,
         clock: Arc::new(TestClock::at(SEED_EPOCH_MS)),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), Schema::clone(&schema), options).unwrap_or_else(|error| panic!("{error:?}"));

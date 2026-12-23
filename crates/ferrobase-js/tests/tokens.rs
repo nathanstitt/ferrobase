@@ -108,7 +108,6 @@ fn server_with(code: &str, key: Option<Arc<dyn TokenKey>>) -> Server {
         durability: Durability::Off,
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();

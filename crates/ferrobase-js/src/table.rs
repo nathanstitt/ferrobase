@@ -216,6 +216,17 @@ pub struct Registration {
     pub position: String,
 }
 
+/// The fingerprint of an `after` hook (ruling 2 of g88): the hex SHA-256 of its registration site, the module path and
+/// the position of its `hooks.after` call in the original source (`Registration::position`, mapped through the source
+/// map). The engine gives no source text of a function: a native build runs Hermes bytecode, whose functions show no
+/// source. So a change of the body of a hook that does not move its `hooks.after` call keeps its fingerprint.
+#[must_use]
+pub fn after_fingerprint(registration: &Registration) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(registration.position.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// One schedule of `cron.schedule`, checked.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CronEntry {
@@ -298,6 +309,50 @@ impl Registrations {
     #[must_use]
     pub fn package_of(&self, index: usize) -> Option<&PackageName> {
         self.all.get(index).map(|registration| &registration.package)
+    }
+
+    /// The index of the `after` hook of `package` for `collection` and `operation` that the reference (`ordinal`,
+    /// `fingerprint`) of a stored run names (ruling 2 of g88): the hook at the place `ordinal` among the `after` hooks of
+    /// that package for that pair, when its fingerprint is `fingerprint`; else the first of those hooks, in registration
+    /// order, whose fingerprint is `fingerprint`. `None` when no hook of the package matches: the run never runs a hook of
+    /// another package, of another pair or of another kind.
+    #[must_use]
+    pub fn after_of(
+        &self,
+        package: &PackageName,
+        collection: &CollectionName,
+        operation: Operation,
+        ordinal: u32,
+        fingerprint: &str,
+    ) -> Option<usize> {
+        let indexes = self.hooks.after.get(&(collection.clone(), operation))?;
+        let own: Vec<usize> = indexes.iter().copied().filter(|&index| self.package_of(index) == Some(package)).collect();
+        let matches = |index: &usize| self.all.get(*index).is_some_and(|registration| after_fingerprint(registration) == fingerprint);
+        let at = usize::try_from(ordinal).ok().and_then(|ordinal| own.get(ordinal));
+        at.filter(|index| matches(index)).or_else(|| own.iter().find(|index| matches(index))).copied()
+    }
+
+    /// The `after` hooks of the table as the writer reads them (ruling 4 of g88): for each collection and operation, a
+    /// reference of each hook in registration order, with its ordinal among the hooks of its package for that pair.
+    #[must_use]
+    pub fn after_set(&self) -> ferrobase_data::AfterSet {
+        let mut set = BTreeMap::new();
+        for (pair, indexes) in &self.hooks.after {
+            let mut ordinals: BTreeMap<&PackageName, u32> = BTreeMap::new();
+            let mut refs = Vec::with_capacity(indexes.len());
+            for &index in indexes {
+                let Some(registration) = self.all.get(index) else { continue };
+                let ordinal = ordinals.entry(&registration.package).or_insert(0);
+                refs.push(ferrobase_data::HookRef {
+                    package: registration.package.clone(),
+                    ordinal: *ordinal,
+                    fingerprint: after_fingerprint(registration),
+                });
+                *ordinal = ordinal.saturating_add(1);
+            }
+            set.insert(pair.clone(), refs);
+        }
+        ferrobase_data::AfterSet::new(set)
     }
 
     /// Checks the raw table of a load against `schema`, with each position mapped through `map`

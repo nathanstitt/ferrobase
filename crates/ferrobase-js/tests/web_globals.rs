@@ -67,7 +67,6 @@ fn server(body: &str) -> Server {
     let clock = TestClock::at(0);
     let options = Options {
         durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
         ..Options::default()

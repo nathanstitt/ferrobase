@@ -1,10 +1,14 @@
-//! `after` hooks (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.4, 7.5, 7.7 and 9.4; plan 2, Task 1): the
-//! listener of the commits puts one run in the pool's backlog for each change with an `after` hook, and the dispatcher
-//! of the pool runs each one on a place of a shared thread.
+//! `after` hooks (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.4, 7.5, 7.7 and 9.4; plan g88): each commit
+//! stores one row of `_jobs` (kind `after`) for each change with an `after` hook, in the transaction of the write, and
+//! the after runner (a `Jobs` of the kind `After`) runs each row on a place of a shared thread, with the attempts of a
+//! job. A row names its hook by its package, its ordinal and its fingerprint (the hash of the call site of
+//! `hooks.after`); the runner runs it on the current generation.
 //!
-//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
-//! `Pool::settled()`, on `Pool::wait_for_counts`, on a request that the pool's test server recorded, or on a gate that
-//! it opens. `HANG_GUARD` is a failure path only.
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on the
+//! after runner (`Jobs::idle`, a hold of the runner), on `Pool::wait_for_counts`, on a request that the pool's test
+//! server recorded, or on a gate that it opens. `HANG_GUARD` is a failure path only. Each server has a `TestClock` that
+//! only the test moves, and the tests run on a runtime of two workers: the runner is a task of the test's runtime, and a
+//! test thread that blocks on a wait must not stop it.
 use crate::data_support;
 use crate::support;
 
@@ -13,9 +17,9 @@ use std::time::Duration;
 
 use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookLimits, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode,
-    SqlValue, User, Value, WriteError, Written, test_id,
+    SqlValue, TestClock, User, Value, WriteError, Written, test_id,
 };
-use ferrobase_js::{Pool, PoolSettings};
+use ferrobase_js::{JobSettings, Jobs, JobsPoolSource, Pool, PoolSettings};
 use support::{CALL_MEMORY, Events, HANG_GUARD, TestTimer, bundle, collect_events, seen, wait_for};
 
 const SCHEMA: &str = r#"{
@@ -58,6 +62,9 @@ hooks.after('notes/notes', 'delete', async ({ record }) => {
 })
 ";
 
+/// The start of the clock of the database.
+const START_MS: i64 = 1_000_000;
+
 fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
 }
@@ -91,15 +98,21 @@ fn insert_note(id: &str, title: &str, owner: &str) -> Op {
     }
 }
 
-/// The server of a test: a database in a temporary directory whose commits go to the `after` listener of the pool, and
-/// the pool, attached to it. The events of the log of the pool's threads are in `events`. The pool and the writer
-/// share `timer`, a held timer (`TestTimer::held`): no limit comes by real time. A test about a limit moves the timer.
+/// The server of a test: a database in a temporary directory on a `TestClock`, the pool attached to it (so its commits
+/// store the `after` runs of the pool), and the after runner. The events of the log of the pool's threads and of the
+/// runner are in `events`. The pool and the writer share `timer`, a held timer (`TestTimer::held`): no limit comes by
+/// real time. A test about a limit moves the timer; a test about a retry moves the clock.
 struct Server {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    after: Arc<Jobs>,
+    clock: TestClock,
     events: Events,
     timer: Arc<TestTimer>,
+    limits: HookLimits,
+    settings: PoolSettings,
+    jobs: JobSettings,
 }
 
 /// The settings of the tests: two write runtimes, one shared thread of 8 places, the default limits (which the held
@@ -122,28 +135,55 @@ fn server(schema_json: &str, code: &str) -> Server {
 
 /// A server with the pool `settings` and the hook limits `limits` for the pool and the database, on one held timer.
 fn server_with(schema_json: &str, code: &str, settings: PoolSettings, limits: HookLimits) -> Server {
+    let jobs = JobSettings::for_after(&settings);
+    server_full(schema_json, code, settings, limits, jobs)
+}
+
+/// `server_with` with the settings `jobs` of the after runner.
+fn server_full(schema_json: &str, code: &str, settings: PoolSettings, limits: HookLimits, jobs: JobSettings) -> Server {
     assert_eq!(schema_json, SCHEMA, "the tests of this file have one schema");
+    let dir = ferrobase_testlog::private_tempdir();
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool =
-        match Pool::start_with_timer(bundle(code), Arc::new(schema()), PoolSettings { guard_limits: limits, ..settings }, timer.clone()) {
-            Ok(pool) => pool,
-            Err(error) => panic!("the pool did not start: {error}"),
-        };
-    let dir = ferrobase_testlog::private_tempdir();
+    let clock = TestClock::at(START_MS);
+    let (db, pool, after) = open(&dir, code, &settings, limits, jobs, &timer, &clock, true);
+    Server { dir, db, pool, after, clock, events, timer, limits, settings, jobs }
+}
+
+/// Opens the database of `dir` (with the tables of the schema when `fresh`), starts the pool of `code`, attaches it, and
+/// starts the after runner with `jobs`.
+#[allow(clippy::too_many_arguments)]
+fn open(
+    dir: &tempfile::TempDir,
+    code: &str,
+    settings: &PoolSettings,
+    limits: HookLimits,
+    jobs: JobSettings,
+    timer: &Arc<TestTimer>,
+    clock: &TestClock,
+    fresh: bool,
+) -> (Arc<Database>, Arc<Pool>, Arc<Jobs>) {
+    let pool_settings = PoolSettings { guard_limits: limits, ..settings.clone() };
+    let pool = match Pool::start_with_timer(bundle(code), Arc::new(schema()), pool_settings, timer.clone()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
     let options = Options {
         durability: Durability::Off,
         hook_limits: limits,
         hook_timer: timer.clone(),
-        on_commit: Box::new(pool.after_listener()),
+        clock: Arc::new(clock.clone()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    let ddl = data_support::ddl(&schema());
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    if fresh {
+        let ddl = data_support::ddl(&schema());
+        db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    }
     let db = Arc::new(db);
     pool.attach(db.clone());
-    Server { _dir: dir, db, pool, events, timer }
+    let after = support::after_runner_with(&pool, &db, jobs);
+    (db, pool, after)
 }
 
 impl Server {
@@ -156,6 +196,18 @@ impl Server {
             self.pool.guard(session.as_mut(), user, &origin, &ops, &old)?;
         }
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
+    }
+
+    /// Stops the after runner, the pool and the database, and opens them again on the same directory with `code`: a
+    /// stop and a start of the server.
+    fn restart(self, code: &str) -> Server {
+        let Server { dir, db, pool, after, clock, events, timer, limits, settings, jobs } = self;
+        drop(after);
+        drop(pool);
+        db.shutdown().unwrap();
+        drop(db);
+        let (db, pool, after) = open(&dir, code, &settings, limits, jobs, &timer, &clock, false);
+        Server { dir, db, pool, after, clock, events, timer, limits, settings, jobs }
     }
 
     /// The names of the rows of `notes/authors`, in order.
@@ -182,16 +234,29 @@ impl Server {
         self.db.get_record(&Authority::Full, collection, &RowId::from(test_id(id))).unwrap()
     }
 
+    /// The `after` rows of `_jobs`, as (id, name, state, attempts), in the order of their ids.
+    fn after_rows(&self) -> Vec<(String, String, String, i64)> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT id, name, state, attempts FROM _jobs WHERE kind = 'after' ORDER BY id")?;
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
+            })
+            .unwrap()
+    }
+
     /// The events of the log whose message starts with `name`.
     fn events(&self, name: &str) -> Vec<ferrobase_testlog::Event> {
         self.events.named(name)
     }
-}
 
-/// Waits for `Pool::settled()`; a wait past `HANG_GUARD` fails the test with the counts of the pool.
-async fn settle(pool: &Pool) {
-    if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
-        panic!("the after runs did not settle in {HANG_GUARD:?}; counts {:?}", pool.counts());
+    /// Waits until the after runner has no row that runs or is due.
+    async fn settle(&self) {
+        support::settle(&self.after).await;
+    }
+
+    /// Swaps the code of the pool to `code`: a new generation, whose `after` hooks the commits store from now on.
+    fn swap(&self, code: &str) {
+        self.pool.swap(bundle(code)).unwrap();
     }
 }
 
@@ -200,17 +265,23 @@ fn field(event: &ferrobase_testlog::Event, name: &str) -> String {
     event.field(name).unwrap_or_else(|| panic!("the event has no field {name}: {event:?}")).to_string()
 }
 
-#[tokio::test]
+/// After runner settings with `attempts` and the retry delay `retry_base` (0: a retry is due at once).
+fn attempts(attempts: u32, retry_base: Duration) -> JobSettings {
+    JobSettings { attempts, retry_base, ..JobSettings::for_after(&settings()) }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_hook_runs_after_the_commit_with_record_user_and_seq() {
     let server = server(SCHEMA, BUNDLE);
     let written = server.write(&alice(), vec![insert_note("n1", "first", "alice")]).unwrap();
-    server.pool.settled().await;
+    server.settle().await;
     let authors = server.db.find_records(&Authority::Full, &authors(), None, &[], None).unwrap();
-    assert_eq!(authors.len(), 1);
+    assert_eq!(authors.len(), 1, "{:?} {:?}", server.after_rows(), server.events.all());
     assert_eq!(authors[0]["name"], text(&format!("first:{}:{}", test_id("alice"), written.seq)));
+    assert!(server.after_rows().is_empty(), "a done run deletes its row");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_write_result_does_not_wait_for_the_after_hook() {
     let server = server(
         SCHEMA,
@@ -225,13 +296,13 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     server.write(&alice(), vec![insert_note("n1", "first", "alice")]).unwrap();
     seen(&server.pool, "wait:hold");
     assert!(server.names().is_empty());
-    assert_eq!(server.pool.counts().after_running, 1);
+    assert_eq!(server.after.running(), 1);
     server.pool.open_for_tests("hold");
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.names(), ["first"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_gets_the_deleted_record_and_an_update_gets_old() {
     let server = server(
         SCHEMA,
@@ -249,55 +320,65 @@ hooks.after('notes/notes', 'delete', async ({ record, old }) => {
     let set: Row = [("title".to_string(), text("b"))].into();
     server.write(&alice(), vec![Op::Update { collection: notes(), id: id.clone(), set }]).unwrap();
     server.write(&alice(), vec![Op::Delete { collection: notes(), id }]).unwrap();
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.names(), ["a->b", "deleted:b:no old"]);
 }
 
-#[tokio::test]
-async fn a_run_beyond_the_backlog_is_dropped_with_its_event() {
-    let settings = PoolSettings { after_backlog: 2, after_calls: 1, ..settings() };
-    let server = server_with(
-        SCHEMA,
-        "import { hooks, db } from 'ferrobase:server'
+/// The code of the backlog tests: a hook at a gate, so the first run holds the one permit of the runner.
+const GATED: &str = "import { hooks, db } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
     await __test.wait('hold')
     await db.create('notes/authors', { name: record.title })
 })
-",
-        settings,
-        HookLimits::default(),
-    );
-    // Each commit is seen in the counts before the next: the run of the first holds the one place, the runs of the
-    // next two wait in the backlog.
-    let mut seqs = vec![server.write(&alice(), vec![insert_note("n1", "n1", "alice")]).unwrap().seq];
-    wait_for(&server.pool, |counts| counts.after_running == 1);
-    seqs.push(server.write(&alice(), vec![insert_note("n2", "n2", "alice")]).unwrap().seq);
-    wait_for(&server.pool, |counts| counts.after_queued == 1);
-    seqs.push(server.write(&alice(), vec![insert_note("n3", "n3", "alice")]).unwrap().seq);
-    wait_for(&server.pool, |counts| counts.after_queued == 2);
-    // The fourth commit has two notes: both runs are beyond the backlog. The log gets one summary for the commit, not
-    // one event for each run (Task 1 review, item 3).
-    let fourth = server.write(&alice(), vec![insert_note("n4", "n4", "alice"), insert_note("n5", "n5", "alice")]).unwrap().seq;
-    let dropped = server.events("after_hook_dropped");
-    assert_eq!(dropped.len(), 1, "{dropped:?}");
-    let summary = (field(&dropped[0], "runs"), field(&dropped[0], "first_seq"), field(&dropped[0], "last_seq"));
-    assert_eq!(summary, ("2".to_string(), fourth.to_string(), fourth.to_string()));
-    assert_eq!(field(&dropped[0], "collections"), "notes/notes");
-    assert_eq!(dropped[0].level, tracing::Level::ERROR);
-    assert_eq!(server.pool.counts().after_queued, 2);
+";
+
+/// Ruling 10 of g88: above the backlog level the runner logs `after_hook_backlog` (`warn`, with the count and the level)
+/// one time in its period, and drops no run. Mutation: a check of the level at each claim, with no period → three or
+/// more events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_backlog_warning_is_logged_once_above_the_level() {
+    let pool_settings = PoolSettings { after_backlog: 2, after_calls: 1, ..settings() };
+    let jobs = JobSettings::for_after(&pool_settings);
+    let server = server_full(SCHEMA, GATED, pool_settings, HookLimits::default(), jobs);
+    server.write(&alice(), vec![insert_note("n1", "n1", "alice")]).unwrap();
+    seen(&server.pool, "wait:hold");
+    for id in ["n2", "n3", "n4", "n5"] {
+        server.write(&alice(), vec![insert_note(id, id, "alice")]).unwrap();
+    }
     server.pool.open_for_tests("hold");
-    settle(&server.pool).await;
-    let ran = server.names();
-    assert_eq!(ran, ["n1", "n2", "n3"]);
-    let dropped_runs: usize = field(&dropped[0], "runs").parse().unwrap();
-    assert!(dropped_runs > 0);
-    assert_eq!(ran.len() + dropped_runs, seqs.len() + 2, "each run ran or is counted as dropped");
-    assert_eq!(server.count(&notes()), 5, "each write stays");
+    server.settle().await;
+    let backlog = server.events("after_hook_backlog");
+    assert_eq!(backlog.len(), 1, "{backlog:?}");
+    assert_eq!(backlog[0].level, tracing::Level::WARN);
+    assert_eq!(field(&backlog[0], "level"), "2");
+    let waiting: usize = field(&backlog[0], "waiting").parse().unwrap();
+    assert!(waiting > 2, "the warning names a count above the level: {waiting}");
 }
 
-#[tokio::test]
-async fn a_throw_and_a_timeout_keep_the_write_and_are_logged_with_no_retry() {
-    let server = server(
+/// Ruling 10 of g88: no run is dropped above the backlog level; each of them runs. Mutation: a run above the level is
+/// dropped (the old backlog) → fewer authors than notes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_run_is_dropped_above_the_backlog_level() {
+    let pool_settings = PoolSettings { after_backlog: 2, after_calls: 1, ..settings() };
+    let jobs = JobSettings::for_after(&pool_settings);
+    let server = server_full(SCHEMA, GATED, pool_settings, HookLimits::default(), jobs);
+    server.write(&alice(), vec![insert_note("n1", "n1", "alice")]).unwrap();
+    seen(&server.pool, "wait:hold");
+    let ops: Vec<Op> = (2..=10).map(|index| insert_note(&format!("n{index}"), &format!("n{index}"), "alice")).collect();
+    server.write(&alice(), ops).unwrap();
+    server.pool.open_for_tests("hold");
+    server.settle().await;
+    assert_eq!(server.names().len(), 10, "{:?}", server.names());
+    assert!(server.events("after_hook_dropped").is_empty());
+    assert!(server.after_rows().is_empty());
+}
+
+/// With one attempt (ruling 9 of g88: the attempts of a job), a throw and a time-out keep the write, end the row
+/// `failed` and log `after_hook_failed` with the outcome and the reason. Each hook wrote one row at its start: no run was
+/// made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throw_and_a_timeout_keep_the_write_and_fail_the_row_at_the_last_attempt() {
+    let server = server_full(
         SCHEMA,
         "import { hooks, db, reject } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
@@ -308,6 +389,9 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     if (record.title === 'reject') throw reject('no_way', 'the hook rejects')
 })
 ",
+        settings(),
+        HookLimits::default(),
+        attempts(1, Duration::from_secs(10)),
     );
     let loop_gate = server.pool.shared_gate_for_tests(0, "loop");
     let mut outcomes = Vec::new();
@@ -324,7 +408,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
             seen(&server.pool, "wait:never");
             server.pool.end_limits_for_tests();
         }
-        settle(&server.pool).await;
+        server.settle().await;
         let failed: Vec<_> =
             server.events("after_hook_failed").into_iter().filter(|event| event.field("seq") == Some(&seq.to_string())).collect();
         assert_eq!(failed.len(), 1, "{title}: {failed:?}");
@@ -341,13 +425,355 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
             ("wait", "timeout".to_string(), "call".to_string()),
         ]
     );
-    // Each hook wrote one row at its start: no run was made again.
     assert_eq!(server.names(), ["loop", "reject", "throw", "wait"]);
     assert_eq!(server.count(&notes()), 4, "each write stays");
-    assert!(server.events("after_hook_lost").is_empty());
+    let states: Vec<String> = server.after_rows().into_iter().map(|(_, _, state, _)| state).collect();
+    assert_eq!(states, ["failed", "failed", "failed", "failed"]);
+    assert_eq!(server.after.after_failures(), (4, 4));
 }
 
-#[tokio::test]
+/// Ruling 9 of g88: a run that throws at its first attempt runs again at the retry time, and the effect of the second
+/// attempt is there. The test moves the clock past `retry_base`. Mutation: a failed attempt ends the row `failed` →
+/// no `second` author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_that_throws_once_runs_again_and_its_effect_is_there() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record, run }) => {
+    if (run.attempt === 1) throw new Error('the first attempt throws')
+    await db.create('notes/authors', { name: `second:${record.title}` })
+})
+",
+    );
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    let again = server.events("after_hook_attempt_failed");
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].level, tracing::Level::WARN);
+    assert!(server.names().is_empty());
+    server.clock.advance(JobSettings::for_after(&settings()).retry_base);
+    server.settle().await;
+    assert_eq!(server.names(), ["second:one"]);
+    assert!(server.after_rows().is_empty());
+    assert!(server.events("after_hook_failed").is_empty());
+}
+
+/// Ruling 9 of g88: a hook that always throws ends `failed` after the attempts of the runner: `after_hook_failed` one
+/// time and `after_hook_attempt_failed` for each attempt before the last. Mutation: the last attempt logs
+/// `after_hook_attempt_failed` → three of them and no `after_hook_failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_that_always_throws_ends_failed_after_job_attempts() {
+    let server = server_full(
+        SCHEMA,
+        "import { hooks } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', () => { throw new Error('always') })
+",
+        settings(),
+        HookLimits::default(),
+        attempts(3, Duration::ZERO),
+    );
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    let rows = server.after_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].2.as_str(), rows[0].3), ("failed", 3));
+    assert_eq!(server.events("after_hook_failed").len(), 1);
+    assert_eq!(server.events("after_hook_attempt_failed").len(), 2);
+    assert_eq!(server.after.after_failures(), (1, 3));
+    assert_eq!(server.count(&notes()), 1, "the write stays");
+}
+
+/// Ruling 8 of g88: the `after` rows are on disk. The runner holds its first claim (a row `running`) with 100 rows that
+/// wait; the server stops and starts again; each of the 101 runs runs. Mutation: no recovery of the `running` rows of
+/// the kind `after` at the start → 100 authors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_rows_survive_a_restart() {
+    let code = "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: record.title }) })
+";
+    let server = server(SCHEMA, code);
+    server.after.hold_claims_for_tests();
+    let ops: Vec<Op> = (1..=101).map(|index| insert_note(&format!("n{index}"), &format!("n{index:03}"), "alice")).collect();
+    server.write(&alice(), ops).unwrap();
+    if tokio::time::timeout(HANG_GUARD, server.after.held_claims_for_tests(1)).await.is_err() {
+        panic!("the runner made no claim in {HANG_GUARD:?}");
+    }
+    let states: Vec<String> = server.after_rows().into_iter().map(|(_, _, state, _)| state).collect();
+    assert_eq!(states.iter().filter(|state| *state == "running").count(), 1);
+    assert_eq!(states.iter().filter(|state| *state == "waiting").count(), 100);
+    let server = server.restart(code);
+    server.settle().await;
+    assert_eq!(server.names().len(), 101, "each run ran after the restart");
+    assert!(server.after_rows().is_empty());
+    assert_eq!(server.events("after_hook_recovered").len(), 1);
+}
+
+/// Ruling 7 of g88: the writes of an `after` run have keys of the run (`run.id`), so a retried run does not repeat an
+/// insert that committed at an earlier attempt. Mutation: an `after` run has no run id (`jobRun` false) → a second
+/// author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_run_does_not_repeat_a_committed_insert() {
+    let server = server_full(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record, run }) => {
+    await db.create('notes/authors', { name: record.title })
+    if (run.attempt === 1) throw new Error('after the insert')
+})
+",
+        settings(),
+        HookLimits::default(),
+        attempts(2, Duration::ZERO),
+    );
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    assert_eq!(server.events("after_hook_attempt_failed").len(), 1);
+    assert_eq!(server.names(), ["one"], "the second attempt did not insert again");
+    assert!(server.after_rows().is_empty(), "the second attempt ended the row");
+}
+
+/// The context of an `after` run has `run: { id, attempt }`: the id of its row, the same at each attempt; the field of
+/// the ULID of its ids is not in it. Mutation: the runner gives no `run` → the hook throws a `TypeError` at each attempt,
+/// and no mark is seen. Mutation: `runCall` keeps `__afterIds` → the marks end in `true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_context_has_run_id_and_attempt() {
+    let server = server(
+        SCHEMA,
+        "import { hooks } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', (context) => {
+    const run = context.run
+    __test.mark(`run:${run.id}:${run.attempt}:${'__afterIds' in context}`)
+    if (run.attempt === 1) throw new Error('again')
+})
+",
+    );
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    let rows = server.after_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let id = rows[0].0.clone();
+    seen(&server.pool, &format!("mark:run:{id}:1:false"));
+    server.clock.advance(JobSettings::for_after(&settings()).retry_base);
+    server.settle().await;
+    seen(&server.pool, &format!("mark:run:{id}:2:false"));
+}
+
+/// Ruling 11 of g88: `settled` holds only for a row that runs or is due; a row that waits for a later retry does not hold
+/// it. Mutation: `idle` counts each `waiting` row → the wait fails at its hang guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_ignores_a_row_that_waits_for_a_later_retry() {
+    let server = server(
+        SCHEMA,
+        "import { hooks } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', () => { throw new Error('later') })
+",
+    );
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.settle().await;
+    let rows = server.after_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].2.as_str(), rows[0].3), ("waiting", 1));
+}
+
+/// The helpers of the fingerprint tests: each call of `hooks.after` is on its own line, so its fingerprint is the same
+/// in each bundle that keeps these lines; the last line picks the hooks and their order.
+const FIRST_SECOND: &str = "import { hooks, db } from 'ferrobase:server'
+const first = () => hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: `first:${record.title}` }) })
+const second = () => hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: `second:${record.title}` }) })
+";
+
+/// Ruling 3 of g88: a row runs the hook of its fingerprint in the current generation, also when the new table has
+/// another hook at its ordinal. The row of `first` (ordinal 0) waits at the swap to a table of `second` then `first`.
+/// Mutation: the runner takes the hook of the ordinal alone → `second:one`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reordered_hook_runs_by_fingerprint() {
+    let server = server(SCHEMA, &format!("{FIRST_SECOND}first()\n"));
+    server.after.hold_claims_for_tests();
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    if tokio::time::timeout(HANG_GUARD, server.after.held_claims_for_tests(1)).await.is_err() {
+        panic!("the runner made no claim in {HANG_GUARD:?}");
+    }
+    server.swap(&format!("{FIRST_SECOND}second(); first()\n"));
+    server.after.release_claims_for_tests();
+    server.settle().await;
+    assert_eq!(server.names(), ["first:one"]);
+}
+
+/// Ruling 3 of g88: a hook whose call site moved (an edit above it) has another fingerprint: its pending row ends `done`
+/// with `after_hook_gone`, and no hook runs. Mutation: a row with no hook of its fingerprint takes the hook of its
+/// ordinal → `moved:one`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edited_hook_ends_its_pending_row_as_gone() {
+    let hook = "hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: `moved:${record.title}` }) })\n";
+    let server = server(SCHEMA, &format!("import {{ hooks, db }} from 'ferrobase:server'\n{hook}"));
+    server.after.hold_claims_for_tests();
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    if tokio::time::timeout(HANG_GUARD, server.after.held_claims_for_tests(1)).await.is_err() {
+        panic!("the runner made no claim in {HANG_GUARD:?}");
+    }
+    server.swap(&format!("import {{ hooks, db }} from 'ferrobase:server'\n// a line above the hook\n{hook}"));
+    server.after.release_claims_for_tests();
+    server.settle().await;
+    assert!(server.names().is_empty(), "{:?}", server.names());
+    assert!(server.after_rows().is_empty(), "the gone run is done");
+    let gone = server.events("after_hook_gone");
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert_eq!((field(&gone[0], "collection"), field(&gone[0], "operation"), field(&gone[0], "ordinal")), (
+        "notes/notes".to_string(),
+        "create".to_string(),
+        "0".to_string()
+    ));
+}
+
+/// Ruling 3 of g88: a row whose hook the current table no longer has ends `done` with `after_hook_gone` (`info`, with
+/// the package, the collection, the operation and the ordinal): it never runs again and is not failed. Mutation: an
+/// unknown hook ends the row `failed` → a `failed` row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_hook_ends_done_with_after_hook_gone() {
+    let server = server(SCHEMA, BUNDLE);
+    server.after.hold_claims_for_tests();
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    if tokio::time::timeout(HANG_GUARD, server.after.held_claims_for_tests(1)).await.is_err() {
+        panic!("the runner made no claim in {HANG_GUARD:?}");
+    }
+    server.swap("import { hooks } from 'ferrobase:server'\n");
+    server.after.release_claims_for_tests();
+    server.settle().await;
+    assert!(server.after_rows().is_empty(), "{:?}", server.after_rows());
+    let gone = server.events("after_hook_gone");
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert_eq!(gone[0].level, tracing::Level::INFO);
+    assert_eq!(field(&gone[0], "package"), "notes");
+    assert_eq!(server.after.after_failures(), (0, 0));
+    assert!(server.names().is_empty());
+}
+
+/// Ruling 8 of g88: a job runner claims only rows of the kind `job`, so it never runs an `after` row; the after runner
+/// does. Mutation: a claim of any kind → the job runner runs the row, and the author is there before the after runner
+/// starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_runner_never_runs_an_after_row() {
+    let server = server(
+        SCHEMA,
+        "import { hooks, db, jobs } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: record.title }) })
+jobs.define('tick', () => {})
+",
+    );
+    // Only the job runner runs: the after runner of the server stops first.
+    let Server { dir, db, pool, after, clock, events: _events, timer: _timer, .. } = server;
+    drop(after);
+    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    let ops = vec![insert_note("n1", "one", "alice")];
+    db.write_keyed_with(&Authority::Full, Origin::new("kind".to_string(), None), None, ops, None).unwrap();
+    let job = ferrobase_data::NewJob { package: "notes".into(), name: "tick".into(), payload: "{}".into(), key: None, delay_ms: 0 };
+    db.enqueue_job(&Origin::new("kind".to_string(), None), job, None).unwrap();
+    if tokio::time::timeout(HANG_GUARD, jobs.ended_for_tests(1)).await.is_err() {
+        panic!("the job did not run in {HANG_GUARD:?}");
+    }
+    support::settle(&jobs).await;
+    let state: (String, i64) = db
+        .read_for_tests(|conn| conn.query_row("SELECT state, attempts FROM _jobs WHERE kind = 'after'", [], |row| Ok((row.get(0)?, row.get(1)?))))
+        .unwrap();
+    assert_eq!(state, ("waiting".to_string(), 0), "the job runner did not claim the after row");
+    assert!(db.find_records(&Authority::Full, &authors(), None, &[], None).unwrap().is_empty());
+    // The twin: the after runner runs it.
+    let after = support::after_runner(&pool, &db);
+    support::settle(&after).await;
+    assert_eq!(db.find_records(&Authority::Full, &authors(), None, &[], None).unwrap().len(), 1);
+    drop((jobs, after, pool, db, clock, dir));
+}
+
+/// Ruling 8 of g88: the due time of the job runner is that of the rows of the kind `job`. A due `after` row does not
+/// make a job runner claim again and again: it is idle while the row waits, with no claim of it. Mutation: the job runner
+/// reads the due time of each kind → it claims at once again after each empty claim, and `idle` never holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_after_row_does_not_wake_the_job_runner_in_a_loop() {
+    let server = server(SCHEMA, BUNDLE);
+    let Server { dir, db, pool, after, clock, events, timer: _timer, .. } = server;
+    drop(after);
+    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    let ops = vec![insert_note("n1", "one", "alice")];
+    db.write_keyed_with(&Authority::Full, Origin::new("due".to_string(), None), None, ops, None).unwrap();
+    support::settle(&jobs).await;
+    assert_eq!(jobs.ended(), 0);
+    assert!(events.named("job_claim_failed").is_empty());
+    let waiting: i64 =
+        db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs WHERE kind = 'after' AND state = 'waiting'", [], |row| row.get(0))).unwrap();
+    assert_eq!(waiting, 1, "the row of the create hook waits, unclaimed");
+    drop((jobs, pool, db, clock, dir));
+}
+
+/// Ruling 45 and ruling 4 of g88: a pool that defers its `after` hooks (the seed pool of an in-place run) does not
+/// replace the set of the database at its attach: the commits store the runs of the hooks of the pool of the backend.
+/// Mutation: `attach` publishes also when the pool defers → the row names the hook of the seed pool's line 4, which the
+/// pool of the backend does not have, and the run ends gone with no author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_in_place_seed_pool_does_not_replace_the_after_set() {
+    let server = server(SCHEMA, BUNDLE);
+    let seed_code = "import { hooks, db } from 'ferrobase:server'
+// the hook of the seed pool is on a line
+// where the code of the backend has no hook
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/authors', { name: 'seed-pool' }) })
+";
+    let seed_pool = Pool::start_with_timer(bundle(seed_code), Arc::new(schema()), settings(), server.timer.clone()).unwrap();
+    seed_pool.defer_after_hooks();
+    seed_pool.attach(server.db.clone());
+    let written = server.write(&alice(), vec![insert_note("n1", "first", "alice")]).unwrap();
+    server.settle().await;
+    assert_eq!(server.names(), [format!("first:{}:{}", test_id("alice"), written.seq)]);
+    drop(seed_pool);
+}
+
+/// Ruling 30 of plan 4c with ruling 8 of g88: the drain of an old pool waits for the `after` runs on it
+/// (`Jobs::ended_on`), and a run that starts after the source gives the new pool runs there. Mutation: `ended_on` does
+/// not count the runs of the after runner → it resolves while the run waits at its gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drain_of_an_old_pool_waits_for_its_after_runs() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let timer = TestTimer::held();
+    let clock = TestClock::at(START_MS);
+    let old = Pool::start_with_timer(bundle(GATED), Arc::new(schema()), settings(), timer.clone()).unwrap();
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock.clone()), ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    old.attach(db.clone());
+    let current = Arc::new(std::sync::Mutex::new(old.clone()));
+    let source: JobsPoolSource = {
+        let current = current.clone();
+        Arc::new(move || current.lock().unwrap().clone())
+    };
+    let after = Jobs::start_with_source(source, db.clone(), JobSettings::for_after(&settings())).unwrap();
+    db.write_keyed_with(&Authority::Full, Origin::new("drain".to_string(), None), None, vec![insert_note("n1", "one", "alice")], None)
+        .unwrap();
+    seen(&old, "wait:hold");
+    let new = Pool::start_with_timer(bundle(BUNDLE), Arc::new(schema()), settings(), timer.clone()).unwrap();
+    new.defer_after_hooks();
+    new.attach(db.clone());
+    *current.lock().unwrap() = new.clone();
+    new.publish_after_hooks();
+    let mut drained = Box::pin(after.ended_on(&old));
+    assert!(futures_util::FutureExt::now_or_never(&mut drained).is_none(), "the drain did not wait for the run on the old pool");
+    assert_eq!(after.running_on(&old), 1);
+    old.open_for_tests("hold");
+    if tokio::time::timeout(HANG_GUARD, drained).await.is_err() {
+        panic!("the drain did not end in {HANG_GUARD:?}");
+    }
+    support::settle(&after).await;
+    let names: Vec<Value> = db
+        .find_records(&Authority::Full, &authors(), None, &[], None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| row.get("name").cloned())
+        .collect();
+    assert_eq!(names, [text("one")]);
+    drop((after, old, new, db, dir));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_by_raw_sql_only_fires_no_after_hook_and_a_cascaded_row_fires_one() {
     let server = server(
         SCHEMA,
@@ -373,21 +799,21 @@ hooks.after('notes/comments', 'delete', async ({ record }) => {
         &[SqlValue::Text("raw".to_string()), SqlValue::Text(test_id("n1"))],
     );
     assert!(raw.is_ok(), "{raw:?}");
-    settle(&server.pool).await;
+    server.settle().await;
     assert!(server.names().is_empty(), "a change by raw SQL fired an after hook: {:?}", server.names());
     assert_eq!(server.get(&notes(), "n1").and_then(|row| row.get("title").cloned()), Some(text("raw")));
     // The twin: a record write of the same row fires the hook.
     let set: Row = [("title".to_string(), text("b"))].into();
     server.write(&alice(), vec![Op::Update { collection: notes(), id: RowId::from(test_id("n1")), set }]).unwrap();
     server.write(&alice(), vec![Op::Delete { collection: notes(), id: RowId::from(test_id("n1")) }]).unwrap();
-    settle(&server.pool).await;
+    server.settle().await;
     assert!(server.get(&comments(), "c1").is_none(), "the foreign key deleted the comment");
     assert_eq!(server.names(), ["cascade:hi", "updated:b"]);
 }
 
 /// Review Focus 4. Mutation: the depth not passed from the commit to the run (the run's origin keeps the depth of the
 /// commit) → each run writes at depth 0, the chain never ends, and the test fails at the hang guard of `settle`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_hook_that_writes_its_own_collection_stops_at_the_depth_limit() {
     let limits = HookLimits { depth: 3, ..HookLimits::default() };
     let server = server_with(
@@ -399,15 +825,15 @@ hooks.after('notes/notes', 'create', ({ record }) => db.create('notes/notes', { 
         limits,
     );
     server.write(&alice(), vec![insert_note("n1", "loop", "alice")]).unwrap();
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.count(&notes()), 4, "the notes of the depths 0 to 3; {:?}", server.events("after_hook_failed"));
     let depth = server.events("after_hook_depth");
     assert_eq!(depth.len(), 1, "{depth:?}");
     assert_eq!(depth[0].level, tracing::Level::ERROR);
     assert_eq!(field(&depth[0], "chain").matches("notes/notes").count(), 4, "{depth:?}");
     assert!(server.events("after_hook_failed").is_empty(), "{:?}", server.events("after_hook_failed"));
-    let counts = server.pool.counts();
-    assert_eq!((counts.after_running, counts.after_queued), (0, 0));
+    assert!(server.events("after_hook_attempt_failed").is_empty(), "{:?}", server.events("after_hook_attempt_failed"));
+    assert!(server.after_rows().is_empty());
 }
 
 /// The guard of part 1c in a small form: the marks table and the changes table that `guard_auth` needs.
@@ -423,7 +849,7 @@ const GUARD: ferrobase_data::AuthGuard = ferrobase_data::AuthGuard {
 
 /// Ruling 3 of the merge of 3a into 1c: the writes of an `after` hook of an impersonation write carry its mark, so
 /// the commit of the hook has a row of the marks table too.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() {
     let server = server(SCHEMA, BUNDLE);
     let ddl = "CREATE TABLE _marks (seq INTEGER PRIMARY KEY NOT NULL, session TEXT NOT NULL, actor TEXT NOT NULL, \
@@ -438,7 +864,7 @@ async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() 
     let session = server.pool.session(&ops).unwrap_or_else(|_| panic!("no session"));
     let origin = Origin::new("marked".to_string(), Some(acting.clone()));
     let written = server.db.write_keyed_marked_with(&Authority::User(acting), origin, None, ops, session, Some(mark)).unwrap();
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.count(&authors()), 1, "the after hook ran");
     let seqs: Vec<i64> = server
         .db
@@ -451,7 +877,7 @@ async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() 
 /// Task 1 review, item 1 (spec 9.2): the `user` of an `after` hook is the user of the commit, and its writes have full
 /// authority with no caller: the `before` hook of such a write and the `after` hook of its commit get `user` = `null`.
 /// Mutation: the run's origin keeps the commit's caller → the names are `one:user>user` and `nested:user`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_writes_of_an_after_hook_have_no_user_for_their_hooks() {
     let owner = test_id("alice");
     let server = server(
@@ -471,62 +897,18 @@ hooks.after('notes/authors', 'create', async ({{ user }}) => {{
         ),
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.names(), ["one:user>null"]);
     let rows = server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap();
     let titles: Vec<Value> = rows.into_iter().filter_map(|row| row.get("title").cloned()).collect();
     assert!(titles.contains(&text("nested:null")), "{titles:?}");
 }
 
-/// Task 1 review, item 2 (spec 7.5): a run whose task is dropped before its first poll is lost with its event, and the
-/// counts and `settled()` see its end. The test hook does what the dispatcher does and drops the task unpolled (a test
-/// cannot force the drop of the dispatcher's runtime at that moment). Mutation: the guard of a run made inside its task
-/// (the old place) → no event, `after_running` stays 1, and `settle` fails at its hang guard.
-#[tokio::test]
-async fn a_run_whose_task_never_ran_is_lost_with_its_event() {
-    let server = server(SCHEMA, BUNDLE);
-    assert!(server.pool.drop_an_after_run_unpolled_for_tests(comments()).await, "the pool ended");
-    let lost = server.events("after_hook_lost");
-    assert_eq!(lost.len(), 1, "{lost:?}");
-    assert_eq!((field(&lost[0], "collection"), field(&lost[0], "reason")), ("notes/comments".to_string(), "stopped".to_string()));
-    assert_eq!(server.pool.counts().after_running, 0);
-    settle(&server.pool).await;
-}
-
-/// Task 1 review, item 4: the last `Arc` of the pool can be the one that a request of an `after` run holds, on the
-/// runtime of the watchdog's thread; its drop (which joins the threads of the pool) must not run there. The `after` run
-/// writes an author, whose `before` hook needs a write runtime; the test holds both write runtimes, drops its own `Arc`
-/// of the pool, and then frees the runtimes. Mutation: no hand-over of that last `Arc` → the pool drops on
-/// `ferrobase-js-watchdog`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_last_drop_of_the_pool_is_not_on_the_watchdog_thread() {
-    let settings = PoolSettings { queue_wait: Duration::from_secs(3600), ..settings() };
-    let server = server_with(
-        SCHEMA,
-        "import { hooks, db } from 'ferrobase:server'
-hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: record.title }) })
-hooks.before('notes/authors', 'create', () => {})
-",
-        settings,
-        HookLimits::default(),
-    );
-    let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
-    let dropped_on = server.pool.drop_thread_for_tests();
-    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
-    server.pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
-    let Server { _dir: dir, db, pool, events: _events, timer: _timer } = server;
-    drop(pool);
-    drop(held);
-    let thread = dropped_on.recv_timeout(HANG_GUARD).expect("the pool dropped in the guard time");
-    assert_ne!(thread, "ferrobase-js-watchdog");
-    drop((db, dir));
-}
-
 /// Races, item 6: the chain of `after_hook_depth` is exact also when a request branches at one depth. One commit has a
 /// note and an author; the `after` hook of each writes a note, so two chains of one request run at depth 1, and each goes
 /// on through notes to the depth limit (2). Each commit at the limit logs the chain of its own branch. Mutation: the
 /// run's origin does not carry the chain (an empty chain) → the chains name `notes/notes` only.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_chain_of_the_depth_event_is_exact_when_a_request_branches() {
     let limits = HookLimits { depth: 2, ..HookLimits::default() };
     let owner = test_id("alice");
@@ -544,14 +926,14 @@ hooks.after('notes/authors', 'create', () => db.create('notes/notes', {{ title: 
     let author =
         Op::Insert { collection: authors(), row: [("id".to_string(), text(&test_id("a1"))), ("name".to_string(), text("ann"))].into() };
     server.write(&alice(), vec![insert_note("n1", "first", "alice"), author]).unwrap();
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.count(&notes()), 5, "n1, and two notes on each branch");
     let mut chains: Vec<String> = server.events("after_hook_depth").iter().map(|event| field(event, "chain")).collect();
     chains.sort();
     assert_eq!(chains, ["notes/authors > notes/notes > notes/notes", "notes/notes > notes/notes > notes/notes"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runs_of_one_commit_can_run_at_the_same_time_on_one_shared_thread() {
     let server = server(
         SCHEMA,
@@ -563,89 +945,50 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 ",
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice"), insert_note("n2", "two", "alice")]).unwrap();
-    wait_for(&server.pool, |counts| counts.after_running == 2);
+    seen(&server.pool, "wait:one");
+    seen(&server.pool, "wait:two");
     assert_eq!(server.pool.calls_of_shared_for_tests(), [2]);
     server.pool.open_for_tests("one");
     server.pool.open_for_tests("two");
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.names(), ["one", "two"]);
 }
 
-#[tokio::test]
-async fn a_dropped_pool_loses_its_queued_runs_and_the_row_stays() {
-    let settings = PoolSettings { after_calls: 1, ..settings() };
-    let server = server_with(
-        SCHEMA,
-        "import { hooks, db } from 'ferrobase:server'
-hooks.after('notes/notes', 'create', async ({ record }) => {
-    await __test.wait('hold')
-    await db.create('notes/authors', { name: record.title })
-})
-",
-        settings,
-        HookLimits::default(),
-    );
-    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
-    wait_for(&server.pool, |counts| counts.after_running == 1);
-    let queued = server.write(&alice(), vec![insert_note("n2", "two", "alice")]).unwrap().seq;
-    wait_for(&server.pool, |counts| counts.after_queued == 1);
-    let settled = server.pool.settled();
-    let Server { _dir, db, pool, events, timer: _timer } = server;
-    drop(pool);
-    if tokio::time::timeout(HANG_GUARD, settled).await.is_err() {
-        panic!("settled() did not resolve after the drop of the pool in {HANG_GUARD:?}");
-    }
-    let lost: Vec<_> =
-        events.named("after_hook_lost").into_iter().filter(|event| event.field("seq") == Some(&queued.to_string())).collect();
-    assert_eq!(lost.len(), 1, "{lost:?}");
-    assert_eq!(field(&lost[0], "reason"), "stopped");
-    for id in ["n1", "n2"] {
-        assert!(db.get_record(&Authority::Full, &notes(), &RowId::from(test_id(id))).unwrap().is_some(), "the note {id} stays");
-    }
-    assert!(db.find_records(&Authority::Full, &authors(), None, &[], None).unwrap().is_empty(), "no run ran to its end");
-}
-
-/// Mutation: a lost run is put back in the backlog → the run of note 1 runs again and waits at the gate, and the test
-/// fails at the hang guard of `settle`.
-#[tokio::test]
-async fn an_after_run_whose_thread_ends_is_lost_with_its_event_and_the_pool_settles() {
+/// Ruling 9 of g88: an `after` run whose thread ends (a panic in a primitive) has a failed attempt, as each run on that
+/// thread, and runs again at its retry time. Mutation: a run whose thread ends is lost (the old backlog) → no author
+/// after the retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_after_run_whose_thread_ends_runs_again() {
     let server = server(
         SCHEMA,
         "import { hooks, db } from 'ferrobase:server'
-hooks.after('notes/notes', 'create', async ({ record }) => {
-    if (record.title === 'two') __test.panic()
-    await __test.wait('hold')
+hooks.after('notes/notes', 'create', async ({ record, run }) => {
+    if (record.title === 'two' && run.attempt === 1) __test.panic()
+    if (run.attempt === 1) await __test.wait('hold')
     await db.create('notes/authors', { name: record.title })
 })
 ",
     );
-    let one = server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap().seq;
-    wait_for(&server.pool, |counts| counts.after_running == 1);
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     seen(&server.pool, "wait:hold");
-    let two = server.write(&alice(), vec![insert_note("n2", "two", "alice")]).unwrap().seq;
-    settle(&server.pool).await;
-    let lost = server.events("after_hook_lost");
-    assert_eq!(lost.len(), 2, "{lost:?}");
-    let mut seqs: Vec<String> = lost.iter().map(|event| field(event, "seq")).collect();
-    seqs.sort();
-    let mut expected = vec![one.to_string(), two.to_string()];
-    expected.sort();
-    assert_eq!(seqs, expected);
-    for event in &lost {
-        assert_eq!(field(event, "reason"), "panic");
-        assert_eq!(event.level, tracing::Level::ERROR);
-        assert_eq!((field(event, "collection"), field(event, "operation")), ("notes/notes".to_string(), "create".to_string()));
-    }
+    server.write(&alice(), vec![insert_note("n2", "two", "alice")]).unwrap();
+    server.settle().await;
+    let again = server.events("after_hook_attempt_failed");
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert!(again.iter().all(|event| event.field("reason") == Some("panic")), "{again:?}");
     assert!(server.events("after_hook_failed").is_empty());
     assert_eq!(server.count(&notes()), 2, "the two notes stay");
     assert!(server.names().is_empty());
     wait_for(&server.pool, |counts| counts.shared_recreations == 1);
+    server.clock.advance(JobSettings::for_after(&settings()).retry_base);
+    server.settle().await;
+    assert_eq!(server.names(), ["one", "two"]);
 }
 
-/// Mutation: the dispatcher reads `OutOfMemory` as a lost run → the log has `after_hook_lost`.
-#[tokio::test]
+/// Mutation: the runner reads `OutOfMemory` as a cut of the thread → the run of `one` has a failed attempt too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_run_that_fills_its_memory_fails_alone() {
-    let settings = PoolSettings { shared_call_memory_bytes: 16 * 1024 * 1024, ..settings() };
+    let pool_settings = PoolSettings { shared_call_memory_bytes: 16 * 1024 * 1024, ..settings() };
     let server = server_with(
         SCHEMA,
         "import { hooks, db } from 'ferrobase:server'
@@ -655,24 +998,25 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     await db.create('notes/authors', { name: record.title })
 })
 ",
-        settings,
+        pool_settings,
         HookLimits::default(),
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     seen(&server.pool, "wait:hold");
     let two = server.write(&alice(), vec![insert_note("n2", "two", "alice")]).unwrap().seq;
-    wait_for(&server.pool, |counts| counts.after_running == 1 && counts.after_queued == 0);
-    let failed = server.events("after_hook_failed");
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!((field(&failed[0], "seq"), field(&failed[0], "outcome")), (two.to_string(), "out_of_memory".to_string()));
-    assert!(server.events("after_hook_lost").is_empty(), "{:?}", server.events("after_hook_lost"));
+    if tokio::time::timeout(HANG_GUARD, server.after.ended_for_tests(1)).await.is_err() {
+        panic!("the run of two did not end in {HANG_GUARD:?}");
+    }
+    let again = server.events("after_hook_attempt_failed");
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!((field(&again[0], "seq"), field(&again[0], "outcome")), (two.to_string(), "out_of_memory".to_string()));
     assert_eq!(server.pool.counts().shared_recreations, 0);
     server.pool.open_for_tests("hold");
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.names(), ["one"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hooked_write_of_an_after_hook_takes_a_server_session() {
     let server = server(
         SCHEMA,
@@ -690,6 +1034,6 @@ hooks.before('notes/authors', 'create', async ({ record }) => {
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
     server.pool.open_for_tests("author");
-    settle(&server.pool).await;
+    server.settle().await;
     assert_eq!(server.names(), ["one:hooked"]);
 }

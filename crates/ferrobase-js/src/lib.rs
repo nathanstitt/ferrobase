@@ -77,7 +77,7 @@ pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
 // The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
 pub use ferrobase_config::{CronError, CronSpec};
-pub use jobs::{JobSettings, Jobs, JobsPoolSource};
+pub use jobs::{JobSettings, Jobs, JobsPoolSource, RunnerKind};
 pub use lease::Lease;
 pub use listener_call::{
     ConnIdentity, ListenerAnswer, ListenerAuth, ListenerAuthError, ListenerCallFailure, ListenerCallInput, ListenerOutput, ListenerSlot,
@@ -110,7 +110,7 @@ pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
+    MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry, after_fingerprint,
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;

@@ -12,12 +12,11 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Commit, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
+    Authority, Busy, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
     HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
     TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
-use crate::after::{self, Backlog};
 use crate::auth_events::AppAuthEvents;
 use crate::channels::AppChannels;
 use crate::convert::AppConvert;
@@ -76,7 +75,8 @@ pub struct PoolSettings {
     pub queue_wait: Duration,
     /// The write runtimes that server sessions hold at one time: half of `write_runtimes`, at least 1.
     pub server_sessions: usize,
-    /// The `after` runs that wait: 10,000.
+    /// The `waiting` after runs above which the after runner logs `after_hook_backlog` (ruling 10 of g88; no run is
+    /// dropped): 10,000. `JobSettings::for_after` reads it.
     pub after_backlog: usize,
     /// The `after` runs at one time: half of the places of the shared threads, at least 1.
     pub after_calls: usize,
@@ -293,10 +293,6 @@ pub struct PoolCounts {
     pub shared_calls: usize,
     /// The calls that wait for a place (Task 12C).
     pub waiting_calls: usize,
-    /// The `after` runs that run (plan 2, Task 1).
-    pub after_running: usize,
-    /// The `after` runs that wait (plan 2, Task 1).
-    pub after_queued: usize,
     /// The recreations of the write runtimes, with the new threads of slots whose thread ended.
     pub write_recreations: u64,
     /// The shared threads that were started again (Task 12C).
@@ -326,10 +322,8 @@ pub(crate) struct Generation {
     pub(crate) access: Arc<PackageAccess>,
     /// The capabilities of each package, from the bundle. A swap may change them (plan 4f, ruling 9).
     pub(crate) grants: Arc<ferrobase_data::PackageGrants>,
-    /// The holds on the generation: each write lease of it and each of its `after` runs that waits in the backlog. An
-    /// old shared thread of the generation ends only when it has no call and the generation has no hold: a commit of an
-    /// old lease, and a run that waits, run the `after` hooks of their generation on it (the ruling after review 6 of
-    /// 3a).
+    /// The holds on the generation: each write lease of it and each matched route request (`RouteHold`). An old shared
+    /// thread of the generation ends only when it has no call and the generation has no hold.
     pub(crate) holds: AtomicUsize,
 }
 
@@ -410,11 +404,11 @@ pub(crate) struct Shared {
     pub(crate) timer: Arc<dyn HookTimer>,
     /// The id of the next call; an id is not used again in the pool.
     next_call: AtomicU64,
-    /// The current generation: each new lease, place and `after` run takes it. Its lock is held while a swap installs
-    /// a new generation (the last step of `Pool::swap_then`).
+    /// The current generation: each new lease and place takes it. Its lock is held while a swap installs a new
+    /// generation (the last step of `Pool::swap_then`), and while the pool publishes the `after` hooks of a generation.
     current: Mutex<Arc<Generation>>,
-    /// Each generation that was loaded, as a weak reference: the listener of the commits finds the generation of a
-    /// commit here (`Commit::generation`). A swap drops the entries of generations that are gone.
+    /// Each generation that was loaded, as a weak reference (`Pool::kept_for_tests` counts those that live). A swap drops
+    /// the entries of generations that are gone.
     generations: Mutex<Vec<Weak<Generation>>>,
     /// The limits of a write runtime.
     runtime: RuntimeSettings,
@@ -447,8 +441,6 @@ pub(crate) struct Shared {
     /// The pool, for the primitives of the calls on the shared threads (the server sessions, the guards and the
     /// database). Weak: a call does not keep the pool alive.
     pub(crate) pool: OnceLock<Weak<Pool>>,
-    /// The `after` runs that wait or run.
-    pub(crate) after: Backlog,
     /// The HTTP client of `fetch` and its limits: one for the pool.
     pub(crate) egress: Arc<Egress>,
     /// The pauses of the watchdog that a test asked for (`Pool::pause_watchdog_for_tests`).
@@ -481,13 +473,7 @@ impl Shared {
         self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The generation with the number `number`, while something still holds it.
-    pub(crate) fn generation_of(&self, number: u64) -> Option<Arc<Generation>> {
-        let generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
-        generations.iter().filter_map(Weak::upgrade).find(|generation| generation.number == number)
-    }
-
-    /// Adds `generation` to the generations that the listener can find, and drops the entries of those that are gone.
+    /// Adds `generation` to the generations of the pool, and drops the entries of those that are gone.
     fn register(&self, generation: &Arc<Generation>) {
         let mut generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
         generations.retain(|weak| weak.strong_count() > 0);
@@ -699,6 +685,9 @@ pub struct Pool {
     guard_limits: HookLimits,
     call_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
+    /// True while the pool publishes the `after` hooks of its current generation to its database (ruling 4 of g88): at
+    /// `attach` and at each swap. `Pool::defer_after_hooks` turns it off, `Pool::publish_after_hooks` on again.
+    after_hooks: AtomicBool,
     /// The key of tokens and codes (`attach_token_key`).
     token_key: Mutex<Option<Arc<dyn TokenKey>>>,
     /// The files service of `files` (`attach_files`).
@@ -802,7 +791,6 @@ impl Pool {
             swaps: tokio::sync::watch::Sender::new(0),
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
-            after: Backlog::new(settings.after_backlog, settings.call_limit),
             egress,
             #[cfg(feature = "test-support")]
             watchdog_pause: Mutex::new(None),
@@ -816,6 +804,7 @@ impl Pool {
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
             database: Mutex::new(None),
+            after_hooks: AtomicBool::new(true),
             token_key: Mutex::new(None),
             files: Mutex::new(None),
             mail: Mutex::new(None),
@@ -838,25 +827,38 @@ impl Pool {
         Ok(pool)
     }
 
-    /// The listener for `Options::on_commit`. It puts the runs of a commit in the backlog and returns; it never waits.
-    /// For each change of the commit that a record write made (or a foreign-key action of one), and each `after` hook
-    /// of its collection and operation, one run. A commit at or above the hook depth limit (`guard_limits.depth`)
-    /// makes no run and logs `after_hook_depth`; a run beyond `after_backlog` is dropped and logs `after_hook_dropped`.
-    /// The listener holds no `Arc` of the pool: after the drop of the pool it does nothing.
-    pub fn after_listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
-        let (shared, depth) = (self.shared.clone(), self.guard_limits.depth);
-        move |commit: Arc<Commit>| {
-            tracing::dispatcher::with_default(&shared.dispatch, || {
-                // The runs keep the generation of the commit to their end (the ruling after review 6 of 3a): the
-                // generation of the session of the write, which the writer holds until this listener returns; with no
-                // session, the current one. The lock of the current generation is held while the runs are queued, so a
-                // swap cannot end the shared threads of their generation before their holds count.
-                let current = shared.current_locked();
-                let generation = commit.generation.and_then(|number| shared.generation_of(number)).unwrap_or_else(|| current.clone());
-                after::listen(&shared, &generation, depth, &commit);
-                drop(current);
-            });
+    /// Stops the publication of the `after` hooks of this pool (ruling 4 of g88): `attach` and a swap then leave the
+    /// set of the database as it is. For a pool that is not the pool of the commits of its database: the seed pool of
+    /// an in-place seed run (its `after` runs belong to the pool of the backend, ruling 45), and the next pool of an
+    /// operation of `serve` until its swap (`Pool::publish_after_hooks`). Call it before `attach`.
+    pub fn defer_after_hooks(&self) {
+        self.after_hooks.store(false, Ordering::SeqCst);
+    }
+
+    /// Makes this pool the one whose `after` hooks the commits of its database store (ruling 4 of g88): it publishes the
+    /// set of its current generation now, when a database is attached, and again at each swap.
+    pub fn publish_after_hooks(&self) {
+        self.after_hooks.store(true, Ordering::SeqCst);
+        self.send_after_hooks();
+    }
+
+    /// Sends the `after` hooks of the current generation to the attached database, under the lock of the current
+    /// generation, with a new stamp of the database: a swap cannot install a newer generation between the read of the
+    /// table and the send. The send does not wait for the writer (`Database::set_after_hooks`). No database, or a pool
+    /// whose publication is off, sends nothing.
+    fn send_after_hooks(&self) {
+        let current = self.shared.current_locked();
+        self.send_after_hooks_of(&current);
+    }
+
+    /// As `send_after_hooks`, for `current`, which the caller holds under the lock of the current generation.
+    fn send_after_hooks_of(&self, current: &Generation) {
+        if !self.after_hooks.load(Ordering::SeqCst) {
+            return;
         }
+        let Some(database) = self.database() else { return };
+        let set = Arc::new(current.registrations.after_set());
+        database.set_after_hooks(set, database.next_after_stamp());
     }
 
     /// Loads `bundle` into a new generation (its write runtimes and its shared threads), checks its table, and makes it
@@ -896,6 +898,8 @@ impl Pool {
             let old_write = shared.queue.retire_and_add(write, &generation);
             let old_shared = shared.threads.retire_and_add(shared_threads, &generation);
             *current = generation;
+            // Before any new call can take it: each commit after this point stores the runs of the new table.
+            self.send_after_hooks_of(&current);
             last();
             (old_write, old_shared)
         };
@@ -971,17 +975,6 @@ impl Pool {
     #[must_use]
     pub fn current_bundle(&self) -> Bundle {
         self.shared.current().bundle.clone()
-    }
-
-    /// Resolves when no `after` run is queued or running.
-    pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
-        self.shared.after.settled()
-    }
-
-    /// True while an `after` run is queued or running.
-    pub(crate) fn after_open(&self) -> bool {
-        let (running, queued) = self.shared.after.counts();
-        running.saturating_add(queued) > 0
     }
 
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
@@ -1250,13 +1243,6 @@ impl Pool {
         receiver
     }
 
-    /// What the dispatcher of the `after` runs does for one run, and then the drop of the task before its first poll: the
-    /// run of the label collection `label` must be lost with its event and leave the counts (Task 1 review, item 2).
-    /// `false` when the pool ended.
-    #[cfg(feature = "test-support")]
-    pub async fn drop_an_after_run_unpolled_for_tests(&self, label: ferrobase_data::CollectionName) -> bool {
-        after::drop_a_run_unpolled_for_tests(&self.shared, label).await
-    }
 
     /// Sets or clears a hold of the attempts of the shared calls before they handle the end of their thread (the events
     /// of the call closed): a step of a test that forces the order of a thread end and the restart of its slot.
@@ -1343,9 +1329,12 @@ impl Pool {
         crate::runtime::set_process_flag_for_tests(name, on);
     }
 
-    /// Gives the pool the database that its primitives use outside a transaction, and that `guard` reads.
+    /// Gives the pool the database that its primitives use outside a transaction, and that `guard` reads. The pool then
+    /// publishes the `after` hooks of its current generation to it (ruling 4 of g88), unless `defer_after_hooks` ran.
     pub fn attach(&self, database: Arc<Database>) {
         *self.database.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
+        // The commits of the database store the runs of the hooks of this pool, unless the pool defers them.
+        self.send_after_hooks();
     }
 
     /// Gives the pool the key of `tokens` and `codes` (ruling 23). With no key attached, each of the four throws
@@ -1822,7 +1811,6 @@ impl Pool {
     pub fn counts(&self) -> PoolCounts {
         let queue = self.shared.queue.counts();
         let threads = self.shared.threads.counts();
-        let (after_running, after_queued) = self.shared.after.counts();
         PoolCounts {
             free_write: queue.free,
             waiting_sessions: queue.waiting,
@@ -1833,8 +1821,6 @@ impl Pool {
             write_recreations: queue.recreations,
             shared_recreations: threads.recreations,
             abandoned: threads.abandoned,
-            after_running,
-            after_queued,
             old_write: queue.old,
             old_shared: threads.old,
         }
@@ -1891,17 +1877,15 @@ impl Pool {
 impl Pool {
     /// Stops the pool while other holders keep its `Arc` (ruling 30 of plan 4c): the work of the drop. The stop flag is
     /// set, the queues close, the threads are joined, and each new call is refused (a route call with `pool_retired`, a
-    /// session or a place with no runtime). The `after` runs that wait are lost, each with `after_hook_lost`. A second
-    /// call, and the drop after it, do nothing more. It joins threads: call it on a blocking thread, never on an async
-    /// worker.
+    /// session or a place with no runtime). An `after` run that it cuts stays `running` on disk, and the next start runs
+    /// it again (ruling 8 of g88). A second call, and the drop after it, do nothing more. It joins threads: call it on a
+    /// blocking thread, never on an async worker.
     pub fn retire(&self) {
         if self.shared.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
         self.shared.watch.notify_one();
-        let lost = self.shared.after.close();
         tracing::dispatcher::with_default(&self.shared.dispatch, || {
-            after::log_lost_at_stop(&lost);
             // The count of refusals of a full queue whose period has not ended (review 5 of 3a, item 7).
             self.shared.queue.log_full_when_due(self.shared.queue_limit, self.shared.timer.now(), true);
         });
@@ -1913,14 +1897,13 @@ impl Pool {
     }
 
     /// Blocks until no call of the pool runs (no place of a shared thread is held, no session or lease of a write runtime
-    /// is held or waited for, and no `after` run is queued or running), until `limit`, or until `cancel` is true: true when
-    /// the pool is idle. The caller that sets `cancel` calls [`Pool::wake_waits`]. The drain of an old pool (ruling 30 of
-    /// plan 4c) runs it on a blocking thread before it retires the pool.
+    /// is held or waited for), until `limit`, or until `cancel` is true: true when the pool is idle. The caller that sets
+    /// `cancel` calls [`Pool::wake_waits`]. The drain of an old pool (ruling 30 of plan 4c) runs it on a blocking thread
+    /// before it retires the pool, after the after runner and the job runner end their runs on it (`Jobs::ended_on`).
     pub fn wait_idle(&self, limit: Duration, cancel: &AtomicBool) -> bool {
         let idle = || {
             let threads = self.shared.threads.counts();
-            let (after_running, after_queued) = self.shared.after.counts();
-            threads.calls == 0 && threads.waiting == 0 && after_running == 0 && after_queued == 0 && self.shared.queue.all_free()
+            threads.calls == 0 && threads.waiting == 0 && self.shared.queue.all_free()
         };
         self.shared.changes.wait_until(|| cancel.load(Ordering::SeqCst) || idle(), limit) && idle()
     }
@@ -1956,8 +1939,7 @@ impl Pool {
 impl Drop for Pool {
     /// Drops each thread of the pool ([`Pool::retire`], when no retire ran before): the stop flag of a thread stops a call
     /// that runs before the join. A lease that still exists keeps its place in the queue until its own drop, and its
-    /// calls fail. The `after` runs that wait in the backlog are lost (spec 9.4), each with the `error` event
-    /// `after_hook_lost`; the dispatcher ends, and with it each run that runs.
+    /// calls fail. An `after` run that the drop cuts stays `running` on disk, and the next start runs it again.
     fn drop(&mut self) {
         #[cfg(feature = "test-support")]
         if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {

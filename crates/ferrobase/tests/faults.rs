@@ -6,7 +6,7 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The limits of the pool and of the hooks are
 //! held by `LimitTimer`, which only the test moves; the jobs have a `TestClock`. A test ends on an event: a frame, a
-//! gate, `Pool::settled()`, `Jobs::idle()` or a count of the pool. `HANG_GUARD` is a failure path only: a test whose
+//! gate, `Jobs::idle()` of the job runner or of the after runner, or a count of the pool. `HANG_GUARD` is a failure path only: a test whose
 //! mutation (named in its comment) hangs ends there.
 //!
 //! The `__test` gates of server code: a gate of a hook on a write runtime is shut by `Pool::gate_hooks_for_tests`, and a
@@ -197,9 +197,9 @@ async fn idle(built: &Built) {
     tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
 }
 
-/// `Pool::settled()`, with the hang guard as its failure path.
+/// `Jobs::idle()` of the after runner (`server.hooks.settled()`), with the hang guard as its failure path.
 async fn settled(built: &Built) {
-    tokio::time::timeout(HANG_GUARD, built.pool.settled()).await.expect("the after hooks did not settle");
+    tokio::time::timeout(HANG_GUARD, built.after.idle()).await.expect("the after hooks did not settle");
 }
 
 /// The events named `name`: the message starts with it, or the field `event` is it.
@@ -385,14 +385,16 @@ fn enqueue_work(built: &Built, spec: serde_json::Value) -> String {
     built.server.database.enqueue_job(&origin(), job, None).unwrap()
 }
 
-/// F4 (spec 16.4): a stop between the commit and an `after` hook. The `after` hook waits at a gate and would write a
-/// `ran` row; a `before` hook of the same write enqueues a job that writes a `job-ran` row. After the commit, the server
-/// stops with the gate still closed and starts again: the note is there, the `ran` row never comes, and the job ran
+/// F4 (spec 16.4, with ruling 8 of g88): a stop between the commit and an `after` hook. The `after` hook waits at a gate
+/// and would write a `ran` row; a `before` hook of the same write enqueues a job that writes a `job-ran` row. After the
+/// commit, the server stops with the gate still closed and starts again: the note is there, the `after` row of the commit
+/// runs again after the start (the test opens the gate of the new pool), its `ran` row comes one time, and the job ran
 /// exactly one time. The twin has no stop and opens the gate: it has the `ran` row, and a write that a later hook
 /// rejected left no job.
 /// Ends by: `settled()` and `idle()`.
 /// Mutation: the `before` hook's enqueue is made outside the transaction of the write (a separate small write) → the
-/// rejected write of the twin leaves a second `job-ran` row.
+/// rejected write of the twin leaves a second `job-ran` row. Mutation: no recovery of the `after` rows at the start → the
+/// run waits at no gate, and `requested` fails at its hang guard.
 #[test]
 fn f4_a_stop_between_the_commit_and_an_after_hook() {
     run(|_| async {
@@ -405,10 +407,12 @@ fn f4_a_stop_between_the_commit_and_an_after_hook() {
         let database_id = built.server.database.database_id().unwrap();
         let built = built.restart().await;
         assert_eq!(built.server.database.database_id().unwrap(), database_id, "an orderly stop keeps the id of the database");
+        requested(&built.pool, "wait:f4-after", 1).await;
+        built.pool.open_for_tests("f4-after");
         idle(&built).await;
         settled(&built).await;
         assert_eq!(note_ids(&built), [test_id("n1")], "the commit is there");
-        assert_eq!(runs_of(&built, "ran"), 0, "the after run is not made again");
+        assert_eq!(runs_of(&built, "ran"), 1, "the after run ran again after the start, one time");
         assert_eq!(runs_of(&built, "job-ran"), 1, "the job of the same transaction ran one time");
         assert_eq!(job_rows(&built), 0);
         drop(built);

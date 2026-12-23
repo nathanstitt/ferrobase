@@ -110,7 +110,6 @@ fn server_with(body: &str, settings: PoolSettings) -> Server {
     let dir = ferrobase_testlog::private_tempdir();
     let options = Options {
         durability: Durability::Off,
-        on_commit: Box::new(pool.after_listener()),
         hook_timer: timer.clone(),
         ..Options::default()
     };

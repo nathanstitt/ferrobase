@@ -230,10 +230,6 @@ impl HookSession for Lease {
         let cpu = used.unwrap_or_else(|| self.shared.timer.now().saturating_duration_since(timer_started));
         HookOutcome { reply, cpu }
     }
-
-    fn generation(&self) -> Option<u64> {
-        Some(self.generation.number)
-    }
 }
 
 impl Lease {

@@ -17,7 +17,7 @@ use std::{
 
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
-use ferrobase::test_server::{Control, NewUser, UserRefusal, control_router};
+use ferrobase::test_server::{Control, NewUser, Settled, UserRefusal, control_router};
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use serde_json::{Value, json};
 
@@ -261,9 +261,39 @@ fn settled_waits_for_the_after_hook_of_a_write() {
         }
         assert!(!settled.is_finished(), "settled answered while the hook waits at its gate");
         assert_eq!(server.post("/api/notes/open/w1")["opened"], true);
-        assert_eq!(settled.join().unwrap(), json!({}));
+        assert_eq!(settled.join().unwrap(), json!({"afterFailed": 0, "afterAttemptsFailed": 0}));
     });
     assert_eq!(server.get("/api/notes/mark/w1")["value"], "done", "the after hook ended before settled answered");
+}
+
+/// Ruling 18 of g88: `/_test/settled` answers the counts of the after runner. With two attempts, a hook that always
+/// throws has one failed attempt at the first answer (its row waits for a retry, which does not hold `settled`), and a
+/// failed run and two failed attempts after the clock moves past the retry. Mutation: the counts of the job runner →
+/// zeros.
+#[test]
+fn settled_counts_a_failed_after_run_and_its_failed_attempts() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let harness = harness();
+    let attempts = ("FERROBASE_SERVER_CODE_JOB_ATTEMPTS", "2");
+    let server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[NO_CALL_LIMIT, attempts]);
+    assert_eq!(server.post("/api/notes/write-failing/f1")["written"], true);
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({"afterFailed": 0, "afterAttemptsFailed": 1}));
+    // Past the longest retry delay (`--job-retry-max-ms`, 1 h): the retry is due.
+    server.control("/_test/clock", &json!({"advanceMs": 3_600_000}));
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({"afterFailed": 1, "afterAttemptsFailed": 2}));
+}
+
+/// Ruling 18 of g88, the twin: a server whose hooks all end well answers zeros. Mutation: the counts start at 1 → not
+/// zeros.
+#[test]
+fn settled_counts_are_zero_when_no_hook_failed() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let harness = harness();
+    let server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[NO_CALL_LIMIT]);
+    assert_eq!(server.post("/api/notes/open/z1")["opened"], true);
+    assert_eq!(server.post("/api/notes/write/z1")["written"], true);
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({"afterFailed": 0, "afterAttemptsFailed": 0}));
+    assert_eq!(server.get("/api/notes/mark/z1")["value"], "done");
 }
 
 /// `test-server` reads a setting of server code from its environment, as `serve` does: the start event of the settings
@@ -446,8 +476,8 @@ fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
 struct Stub;
 
 impl Control for Stub {
-    fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async {})
+    fn settled(&self) -> Pin<Box<dyn Future<Output = Settled> + Send>> {
+        Box::pin(async { Settled { after_failed: 1, after_attempts_failed: 2 } })
     }
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -529,6 +559,9 @@ async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_o
     let host = format!("127.0.0.1:{port}");
     let (_, text) = post(port, "/_test/clock", "{\"advanceMs\":5}", Some(&host), "application/json").await;
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"now": 1_005}));
+    // The counts of `settled` are the names of ruling 18 of g88.
+    let (_, text) = post(port, "/_test/settled", "{}", Some(&host), "application/json").await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"afterFailed": 1, "afterAttemptsFailed": 2}));
     let (status, _) = post(port, "/_test/clock", "{\"advanceMs\":-1}", Some(&host), "application/json").await;
     assert_eq!(status, 400, "a negative advance is refused");
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);

@@ -544,6 +544,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     // G88, Task 2: the wake of the after runner, and the `after` hooks that a commit reads; no row of a collection.
     ("database::Database::after_wake", Bound::NoRows),
     ("database::Database::set_after_hooks", Bound::NoRows),
+    // G88, Task 3: the stamp of an after set and the count of the waiting after rows; no row of a collection.
+    ("database::Database::next_after_stamp", Bound::NoRows),
+    ("database::Database::waiting_after_rows", Bound::NoRows),
     ("database::Database::commit_wake", Bound::NoRows),
     // The commands of the job runner read and write `_jobs` only (plan 2, Task 3).
     ("database::Database::claim_job", Bound::NoRows),

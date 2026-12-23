@@ -120,6 +120,8 @@ pub struct Instance {
     files: Arc<ferrobase_data::files::Files>,
     cron: Option<Arc<Cron>>,
     jobs: Arc<Jobs>,
+    /// The after runner (ruling 8 of g88).
+    after: Arc<Jobs>,
     database: Arc<Database>,
     live: Arc<live::Live>,
     /// The log delivery. Before `lock`, so that it drops (and stops) before the lock is released.
@@ -298,6 +300,7 @@ impl Instance {
             live,
             operations,
             jobs,
+            after,
             cron,
             reloader,
             ota,
@@ -405,10 +408,9 @@ impl Instance {
         // The control routes of `ferrobase test-server`, and no other command (ruling 26). The check at the top of the
         // open makes the test server standalone, so it has a port.
         let harness_control = harness.zip(listener_port).map(|(harness, port)| {
-            // `test-server` runs no operation: the pool of its start serves to its end.
             let running = test_server::Running {
-                pool: live.current().pool.clone(),
                 jobs: Arc::downgrade(&jobs),
+                after: Arc::downgrade(&after),
                 cron: cron.as_ref().map(Arc::downgrade),
                 clock: harness.clock,
                 auth: mail.clone(),
@@ -546,6 +548,7 @@ impl Instance {
             files,
             cron,
             jobs,
+            after,
             database,
             live,
             log,
@@ -685,6 +688,13 @@ impl Instance {
         self.jobs.clone()
     }
 
+    /// The after runner of the app (ruling 8 of g88), for the waits of a test (`Jobs::idle`, `Jobs::after_failures`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn after_for_tests(&self) -> Arc<Jobs> {
+        self.after.clone()
+    }
+
     /// The listeners of a standalone instance, one time: `serve_until` serves them until the stop.
     pub(crate) fn take_serving(&mut self) -> Option<Serving> {
         self.serving.take()
@@ -752,6 +762,7 @@ impl Instance {
             files,
             cron,
             jobs,
+            after,
             database,
             live,
             log,
@@ -822,6 +833,7 @@ impl Instance {
         drop(hub);
         drop(cron);
         drop(jobs);
+        drop(after);
         drop(operations);
         let closed = ferrobase_log::spawn_blocking(move || database.close()).await;
         match closed {

@@ -64,11 +64,16 @@ impl Class {
 /// The function of a top-level call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TopTarget {
-    /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
-    /// generation of its commit, so the index stays valid for each attempt.
+    /// An `after` hook, by the reference that its stored run holds (ruling 2 of g88): each attempt finds the hook in the
+    /// table of the generation of its own place (`Registrations::after_of`), or fails with `CallError::UnknownJob`. It
+    /// never runs a hook of another package, of another collection or operation, or of another kind.
     After {
-        /// The index of the registration.
-        index: usize,
+        /// The package, the ordinal and the fingerprint of the hook.
+        hook: ferrobase_data::HookRef,
+        /// The collection of the change.
+        collection: ferrobase_data::CollectionName,
+        /// The operation of the change.
+        operation: ferrobase_data::Operation,
     },
     /// A job function, by its package and its name: each attempt finds it in the table of the generation of its own place,
     /// so a job that a thread end moved to a new generation runs its own function there, or fails with
@@ -1361,12 +1366,11 @@ impl Place {
                             Waiting::count(&shared, &mut state, class, true)
                         }
                     };
-                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
-                    // call on the generation whose table it matched (ruling 31), a registry entry on the generation of its
-                    // consumer call (ruling 7), and a listener call on the generation of its connection (spec 8.9); a job
-                    // goes to the current generation.
-                    let only = (class == Class::After || class.is_route() || class == Class::Registry || class == Class::Listener)
-                        .then_some(self.generation.number);
+                    // A route call stays on the generation whose table it matched (ruling 31), a registry entry on the
+                    // generation of its consumer call (ruling 7), and a listener call on the generation of its connection
+                    // (spec 8.9); a job and an `after` run go to the current generation (ruling 3 of g88).
+                    let only =
+                        (class.is_route() || class == Class::Registry || class == Class::Listener).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
@@ -1390,7 +1394,16 @@ impl Place {
     async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
         let shared = &self.shared;
         let target = match &call.target {
-            TopTarget::After { index } => CallTarget::After { index: *index },
+            // The table of this place's generation: the hook of the reference there, or the call fails closed.
+            TopTarget::After { hook, collection, operation } => {
+                match self.generation.registrations.after_of(&hook.package, collection, *operation, hook.ordinal, &hook.fingerprint) {
+                    Some(index) => CallTarget::After { index },
+                    None => {
+                        let name = format!("after {collection}:{}:{}", operation.as_str(), hook.ordinal);
+                        return Attempt::Ended(Err(CallError::UnknownJob(name)));
+                    }
+                }
+            }
             // The table of this place's generation, not the one of the first place of the call.
             TopTarget::Job { package, name } => match self.generation.registrations.job_of(package, name) {
                 Some(index) => CallTarget::Job { index },

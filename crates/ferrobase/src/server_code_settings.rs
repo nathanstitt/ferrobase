@@ -356,6 +356,8 @@ impl ServerCodeSettings {
     #[must_use]
     pub fn jobs(&self) -> JobSettings {
         JobSettings {
+            kind: ferrobase_js::RunnerKind::Job,
+            backlog_level: self.after_hook_backlog,
             concurrency: self.job_concurrency,
             attempts: self.job_attempts,
             retry_base: self.job_retry_base,

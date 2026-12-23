@@ -124,7 +124,6 @@ fn stack(notes: &str, crm: &str, grants: PackageGrants) -> Stack {
         durability: Durability::Off,
         hook_timer: timer,
         clock: Arc::new(TestClock::at(START_MS)),
-        on_commit: Box::new(pool.after_listener()),
         packages: Some(Arc::new(access())),
         ..Options::default()
     };

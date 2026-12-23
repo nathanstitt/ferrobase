@@ -76,7 +76,6 @@ fn server_on(schema_json: &str, code: &str, settings: PoolSettings) -> Server {
         durability: Durability::Off,
         hook_timer: timer.clone(),
         clock: Arc::new(clock.clone()),
-        on_commit: Box::new(pool.after_listener()),
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
@@ -605,8 +604,9 @@ async fn kv_in_an_after_hook_is_its_own_write() {
         jobs.define('j', async () => { await db.create('notes/notes', { title: 'a' }) })
         ",
     );
+    let after = support::after_runner(&server.pool, &server.db);
     server.run("j", "{}").await;
-    server.pool.settled().await;
+    support::settle(&after).await;
     assert_eq!(server.kv_rows(), vec![row("after:a", "\"a\"")]);
 }
 

@@ -167,10 +167,6 @@ pub struct Commit {
     /// How the write or the explicit transaction at depth 0 of the commit ran: the `authority` of its `after` hooks.
     /// `Full` for a raw statement and a system write, which run no rule.
     pub authority: HookAuthority,
-    /// The generation of the server code whose session served the write (`HookSession::generation`); `None` for a
-    /// write with no session. The `after` hooks of the commit are those of this generation (the ruling after review 6
-    /// of 3a).
-    pub generation: Option<u64>,
 }
 
 /// How long a tombstone is kept by default: 7 days. A client that was away longer takes snapshots.
@@ -4106,6 +4102,9 @@ pub struct Database {
     wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// The wake of the after runner: the writer raises it after a commit that wrote an `after` row (`finish_batch`).
     after_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The last stamp that `Database::next_after_stamp` gave. It belongs to the database, so that the pools of one
+    /// database (a `serve` replaces its pool at an operation) give stamps in one order.
+    after_stamp: AtomicU64,
     /// The commit watch (`Database::commit_wake`): the writer sets it to the `_meta.seq` of a commit after `on_commit`,
     /// and to the new `_meta.seq` after a closure that moved it (a raise after changes with no `_seq`, `raise_unstamped`:
     /// a row change of the closure, a down, an uninstall, `Database::raise_horizon`).
@@ -4553,12 +4552,12 @@ fn publish(
     feed: &Feed<'_>,
     schema: &Schema,
     (on_commit, commit_wake): (&(dyn Fn(Arc<Commit>) + Send), &tokio::sync::watch::Sender<u64>),
-    (seq, generation): (u64, Option<u64>),
+    seq: u64,
     (origin, authority): (&Origin, HookAuthority),
 ) {
     let raw = capture.take();
     let changes = to_changes(raw, schema, feed.tables, feed.columns);
-    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), authority, generation });
+    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), authority });
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
@@ -4793,7 +4792,6 @@ fn writer_loop(
                     seat,
                 };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
-                let generation = session.as_ref().and_then(|session| session.generation());
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a batch; the writer stops");
                     died = true;
@@ -4820,10 +4818,8 @@ fn writer_loop(
                         Ok(Written { seq, records })
                     }
                     Ok((Applied::Committed(seq), records)) => {
-                        // The session lives until the listeners have the commit: its generation is still held when
-                        // the `after` hooks of the commit are queued.
                         let commit_of = (&origin, HookAuthority::of(&authority));
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), commit_of);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok(Written { seq, records })
@@ -5002,7 +4998,6 @@ fn writer_loop(
                 let changes_from = changes_before(&conn, auth);
                 let open = Open { origin: &origin, authority, session: session.as_mut(), requests, begun, ended, at: now };
                 let end = serve_transaction(&mut conn, &schema, &feed, tools, open);
-                let generation = session.generation();
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
                     died = true;
@@ -5012,7 +5007,7 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         // The session lives until then, as for a batch.
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, generation), (&origin, authority));
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, (&origin, authority));
                         published = seq;
                         wal.after_commit();
                         drop(session);
@@ -5068,7 +5063,7 @@ fn writer_loop(
                     Ok((Some(seq), rows)) => {
                         // Raw SQL needs full authority (spec section 6.5).
                         let commit_of = (&command.origin, HookAuthority::Full);
-                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                         published = seq;
                         wal.after_commit();
                         Ok((Some(seq), rows))
@@ -5209,7 +5204,7 @@ fn writer_loop(
                     Ok(Ok((seq, committed))) => {
                         if committed {
                             let commit_of = (&plain_origin(None), HookAuthority::Full);
-                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                            publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), seq, commit_of);
                             published = seq;
                             wal.after_commit();
                             Ok(seq)
@@ -6546,6 +6541,7 @@ impl Database {
             life,
             wake,
             after_wake,
+            after_stamp: AtomicU64::new(0),
             commit_wake,
             next_job,
             owner_role,
@@ -7180,6 +7176,23 @@ impl Database {
     /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
     pub fn next_job_at(&self, kind: crate::jobs::JobKind) -> Result<Option<i64>, QueryError> {
         self.with_reader(|conn| crate::jobs::next_run_at(conn, kind).map_err(storage))
+    }
+
+    /// The count of the `waiting` after rows, at most `at_most` (read on a reader connection): the read stops at
+    /// `at_most`, so that a long queue costs no more than the level that the caller checks (ruling 10 of g88).
+    ///
+    /// # Errors
+    ///
+    /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
+    pub fn waiting_after_rows(&self, at_most: usize) -> Result<usize, QueryError> {
+        self.with_reader(|conn| crate::jobs::waiting_after(conn, at_most).map_err(storage))
+    }
+
+    /// A new stamp for [`Database::set_after_hooks`]: each call gives a larger one. A pool takes it under the lock of its
+    /// current generation, just before it sends its set, so that the set of the pool that took the later stamp stays.
+    #[must_use]
+    pub fn next_after_stamp(&self) -> u64 {
+        self.after_stamp.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
 
     /// Sends one command of the job runner to the writer and waits for its answer.

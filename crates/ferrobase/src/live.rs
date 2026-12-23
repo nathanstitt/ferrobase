@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock, Weak},
 };
 
-use ferrobase_data::{Busy, Commit, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants};
+use ferrobase_data::{Busy, HookSession, Op, PackageRow, Row, ServerCode, User, WriteError, grants::Grants};
 use ferrobase_js::{Bundle, Pool};
 
 use crate::backend::{BackendInputs, Ledger};
@@ -254,51 +254,6 @@ impl Live {
     #[cfg(feature = "test-support")]
     pub(crate) fn note_retired(&self, number: u64, pool: Arc<Pool>) {
         self.retired.lock().unwrap_or_else(PoisonError::into_inner).push((number, pool));
-    }
-}
-
-/// The per-instance cell that `on_commit` reads at each commit (ruling 16, row 74): the pool whose `after` listener gets
-/// the commit. The swap of an operation replaces it. It holds the pool weakly: the database holds this cell (through its
-/// `on_commit`), and the pool holds the database, so a strong hold would make a cycle that keeps both open.
-pub(crate) struct CommitCell {
-    pool: RwLock<Weak<Pool>>,
-    /// True after the first [`CommitCell::set`]: a pool that is gone from then on is a lost `after` run, which is logged.
-    was_set: std::sync::atomic::AtomicBool,
-}
-
-impl CommitCell {
-    /// A cell with no pool: a commit runs no `after` hook until [`CommitCell::set`].
-    pub(crate) fn new() -> Arc<CommitCell> {
-        Arc::new(CommitCell { pool: RwLock::new(Weak::new()), was_set: std::sync::atomic::AtomicBool::new(false) })
-    }
-
-    /// The pool of the next commits.
-    pub(crate) fn set(&self, pool: &Arc<Pool>) {
-        *self.pool.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(pool);
-        self.was_set.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// The pool now, when one is set and runs.
-    pub(crate) fn pool(&self) -> Option<Arc<Pool>> {
-        self.pool.read().unwrap_or_else(PoisonError::into_inner).upgrade()
-    }
-
-    /// The listener of `Options::on_commit`: the `after` listener of the pool of the cell at each commit. It never waits.
-    pub(crate) fn listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
-        let cell = self.clone();
-        move |commit: Arc<Commit>| {
-            if let Some(pool) = cell.pool() {
-                (pool.after_listener())(commit);
-            } else if cell.was_set.load(std::sync::atomic::Ordering::SeqCst) {
-                // The generation holds the pool while it serves, so this is a stop or a defect: the `after` runs of the
-                // commit are lost, and the log says so.
-                tracing::warn!(
-                    event = "after_hooks_lost",
-                    seq = commit.seq,
-                    "after_hooks_lost: the pool of the commits is gone; no after hook runs for this commit"
-                );
-            }
-        }
     }
 }
 

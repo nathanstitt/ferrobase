@@ -316,9 +316,10 @@ async fn a_batch_with_no_hooked_collection_takes_no_runtime() {
     drop(held);
 }
 
-/// `start_with_pool` gives the commits to the hub and to the `after` listener of the pool (plan 2, Task 1): a client
-/// write runs its `after` hook, and the subscription of the client gets the row that the hook wrote.
-#[tokio::test]
+/// `start_with_pool` attaches the pool, so the commits store the `after` runs of the pool (plan g88, ruling 4), and the
+/// after runner of the test runs them: a client write runs its `after` hook, and the subscription of the client gets the
+/// row that the hook wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_write_runs_its_after_hook_and_the_hub_gets_the_commit_of_the_hook() {
     let bundle = "import { hooks, db } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
@@ -327,6 +328,8 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 ";
     // Two write runtimes: a bundle with an `after` hook needs a server session (review 8 of 3a, item 3).
     let (server, pool) = start_with_pool(SCHEMA, bundle, settings(2)).await;
+    let after = ferrobase_js::Jobs::start(pool.clone(), server.database.clone(), ferrobase_js::JobSettings::for_after(pool.settings()))
+        .expect("the after runner starts");
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
     let snapshot = loop {
@@ -338,7 +341,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
     let written = alice.write("w1", insert("n1", "hi", "alice")).await;
     assert_eq!(written["ok"], true, "{written}");
-    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, pool.settled()).await.expect("the after runs settle");
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, after.idle()).await.expect("the after runs settle");
     loop {
         let message = alice.next().await;
         if message.to_string().contains("after:hi") {

@@ -125,7 +125,7 @@ fn log_skipped(collection: &CollectionName, operation: Operation, origin: &Origi
         operation = operation.as_str(),
         seq,
         request_id = %origin.request_id,
-        "after_hook_skipped: the record of a change does not convert; its after hooks do not run"
+        "after_hook_skipped: the record of a change cannot be read (it does not convert, or the schema does not know its collection); its after hooks do not run"
     );
 }
 
