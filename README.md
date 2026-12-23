@@ -218,6 +218,8 @@ The dev server has the auth of `serve`: make each user with `ferrobase auth crea
 
 A new or changed file that no module of the app uses (a Markdown note, a script, a file that a native build writes) starts no build: the page and the phone stay as they are, with no error. A new file that a failed import names starts a build, so a missing file repairs the import when you create it, with no edit of the importing file. These repairs need an edit of the importing file (or a restart of `dev`): a new package below `node_modules` with no change of `package.json` or the lockfile (`node_modules` is not watched; an install that changes those files makes the engines new), a new file outside the app and its linked packages, and a new platform file that shadows a used module (for example `x.ios.ts` beside `x.ts`, or `x.web.ts` on web).
 
+`dev` does not watch `ios`, `android` and `.expo` directly below the app, a linked package or a companion. These are the native projects and the local state of the Expo CLI, and a native debug build writes tens of thousands of files there. A JS file that you keep there gets no rebuild when it changes: the next build of another change reads it, or restart `dev`. A directory with one of these names deeper down (for example `src/ios`) is watched.
+
 ### Flags
 
 | Flag | Meaning |
