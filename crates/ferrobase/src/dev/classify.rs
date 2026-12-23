@@ -343,6 +343,9 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let beside_server_read = layout.server_read.iter().any(|file| file.parent() == change.path.parent());
     let fix_of_failed_load =
         layout.backend_failed && change.kind == ChangeKind::Create && ((top == "packages" && parts.len() >= 2) || beside_server_read);
+    // Also while the last load passed, a new file can change the file of an import that it resolved (Task 10a of plan
+    // package-imports).
+    let new_resolution = change.kind == ChangeKind::Create && changes_a_resolution(&layout.server_read, &change.path);
     // The mail templates of the app (plan 1e-3, fact B9): a file that changed is in `server_read`; a file that comes or
     // goes is not there yet (or no more), and it changes the templates that the backend loads.
     let mail = top == "mail";
@@ -354,7 +357,8 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
         || server_read
-        || fix_of_failed_load;
+        || fix_of_failed_load
+        || new_resolution;
     // The web build never reads a config file of the root, the server code (its guard refuses an import of it) or a
     // migration. A public file can be a module that web code imports: the engine ignores a path that is no module of
     // its graph.
@@ -366,6 +370,23 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
         if package && parts.len() >= 3 { client_effect(layout, parts[1], &parts[2..], change.kind) } else { ClientEffect::default() };
     let style = (web && scanned && !client.help_only) || style_read;
     Classes { config, routes: routes || client.routes, public, server, web, style }
+}
+
+/// Whether a new file at `path` can change the file of an import that the server build resolved to a file of `read`
+/// (Task 10a of plan package-imports). The resolver tries the server extensions in order, and a file before the `index`
+/// file of a directory (also an `exports` target with no extension). So the new file has a server extension, and its path
+/// with no extension is the path with no extension of a file of `read` (`norm.ts` beside `norm.js`, `index.ts` beside
+/// `index.js`), or a directory that holds a file of `read` (`norm.ts` beside `norm/index.ts`). The rule reads paths only:
+/// it is the same for a file of the app, of a package, and of a peer that an import by npm name reaches, with or without
+/// client parts. It can give an extra build (the import named the file in full); it misses none of these cases.
+fn changes_a_resolution(read: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    let Some(extension) = path.extension() else { return false };
+    let extension = fold(&extension.to_string_lossy());
+    if !ferrobase_build::SERVER_EXTENSIONS.iter().any(|known| known.trim_start_matches('.') == extension) {
+        return false;
+    }
+    let stem = path.with_extension("");
+    read.iter().any(|file| file.with_extension("") == stem || file.parent() == Some(stem.as_path()))
 }
 
 /// A name that is never a file of the app's code: a temporary name of an editor ([`is_editor_temporary`]), a hidden
@@ -801,6 +822,36 @@ mod tests {
             // Not a Create, or not in a server path.
             ("packages/notes/helpers/a.ts", Update, "web style"),
             ("lib/new.ts", Create, "web style"),
+        ];
+        let wrong = wrong_rows(&layout, rows);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Task 10a of plan package-imports: a Create that can change the file of an import that the last server build
+    /// resolved is `server`, also while that build passed. It is a file of the same path with another server extension
+    /// (the resolver tries the extensions in order), or a file whose path with no extension is a directory that the build
+    /// read a file of (a file comes before the `index` file of a directory). The same rule for the files of the app, of
+    /// a package and of a peer that an import by npm name reaches: each is a path of `server_read`.
+    #[test]
+    fn a_create_that_can_change_a_server_resolution_is_server() {
+        use ChangeKind::{Create, Update};
+        let mut layout = layout();
+        layout.server_read.extend(
+            ["/w/app/packages/notes/lib/norm/index.ts", "/w/app/lib/data.json", "/w/linked/notes/shared/x/index.ts"].map(PathBuf::from),
+        );
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            ("packages/notes/lib/norm.ts", Create, "server web style"),
+            ("packages/notes/lib/norm.mjs", Create, "server web style"),
+            ("packages/notes/lib/norm/index.js", Create, "server web style"),
+            ("lib/data.ts", Create, "server web style"),
+            ("/w/linked/notes/shared/x.tsx", Create, "server web style"),
+            // No server extension, a platform file (the server build has none), another stem, or no Create.
+            ("packages/notes/lib/norm.md", Create, "web style"),
+            ("packages/notes/lib/norm.css", Create, "web"),
+            ("packages/notes/lib/norm.web.ts", Create, "web style"),
+            ("packages/notes/lib/norm/other.ts", Create, "web style"),
+            ("packages/notes/lib/other.ts", Create, "web style"),
+            ("packages/notes/lib/norm.ts", Update, "web style"),
         ];
         let wrong = wrong_rows(&layout, rows);
         assert!(wrong.is_empty(), "{wrong:#?}");

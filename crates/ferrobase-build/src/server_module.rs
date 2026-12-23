@@ -545,8 +545,9 @@ struct ServerModulePlugin {
     members: crate::package_imports::MemberCheck,
 }
 
-/// The resolve extensions of the server build.
-const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
+/// The resolve extensions of the server build, in the order that the resolver tries them. The dev session reads them too:
+/// a new file with one of them can change the file of an import that the last build resolved.
+pub const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
 
 /// The names that a relative import of the field module can end in: the file with no extension, or with the extension
 /// of the source or of its output (`tsc` maps `.js` to `.ts`).
