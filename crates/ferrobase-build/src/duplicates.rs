@@ -28,10 +28,15 @@
 //! namespace body; a catch parameter against a function in its catch block; the Rule B pairs in a file whose only
 //! module syntax is `import x = N.b` or an `export` inside a `namespace` or `declare namespace` body (Babel takes both
 //! as module syntax, the judge does not).
-#![cfg_attr(not(test), expect(dead_code, reason = "the client plugins call it from NB-2 Task 3"))]
+//!
+//! Both client plugins judge each TypeScript module as it was loaded, never as a Ferrobase step changed it (R1): the
+//! worklets strip hides a duplicate and makes an enum a `var`, React Compiler adds an import and the dev footer adds
+//! `import.meta`. When the `transform` hook changed a module, [`judge_transformed`] parses the loaded text; else
+//! [`judge_ast`] judges Rolldown's own AST of it in `transform_ast`, with no second parse. Each module is judged once.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use oxc::{
     allocator::Allocator,
@@ -45,6 +50,7 @@ use oxc::{
     span::Span,
     syntax::scope::ScopeFlags,
 };
+use rolldown::{ModuleType, plugin::HookTransformAstArgs};
 
 use crate::diagnostic::printable;
 use crate::env::position;
@@ -101,6 +107,45 @@ pub(crate) fn check_text(app: &Path, id: &str, source: &str) -> Option<BuildErro
         return None;
     }
     check(app, id, &parsed.program, source)
+}
+
+/// The modules that a plugin's `transform` hook judged (by id), which its `transform_ast` hook then skips.
+pub(crate) type Judged = Mutex<HashSet<String>>;
+
+/// Whether the module `id` of `module_type` is TypeScript code that the check judges (a `.d.ts` file is not).
+fn is_typescript(id: &str, module_type: &ModuleType) -> bool {
+    matches!(module_type, ModuleType::Ts | ModuleType::Tsx) && !id.ends_with(".d.ts")
+}
+
+/// In a `transform` hook, after its steps: when they `changed` the TypeScript module `id`, judges its loaded text
+/// `code` and records the id in `judged`; else forgets the id, so that `transform_ast` judges Rolldown's AST (a dev
+/// build transforms a module again after each change).
+pub(crate) fn judge_transformed(
+    judged: &Judged,
+    app: &Path,
+    id: &str,
+    module_type: &ModuleType,
+    code: &str,
+    changed: bool,
+) -> Option<BuildError> {
+    let judge = changed && is_typescript(id, module_type);
+    {
+        let mut judged = judged.lock().unwrap_or_else(PoisonError::into_inner);
+        if judge {
+            judged.insert(id.to_string());
+        } else {
+            judged.remove(id);
+        }
+    }
+    if judge { check_text(app, id, code) } else { None }
+}
+
+/// In a `transform_ast` hook: judges Rolldown's AST of a TypeScript module that the `transform` hook left as loaded.
+pub(crate) fn judge_ast(judged: &Judged, app: &Path, args: &HookTransformAstArgs<'_>) -> Option<BuildError> {
+    if !is_typescript(args.id, args.module_type) || judged.lock().unwrap_or_else(PoisonError::into_inner).contains(args.id) {
+        return None;
+    }
+    check(app, args.id, args.ast.program(), args.ast.source())
 }
 
 #[derive(Clone, Copy)]
