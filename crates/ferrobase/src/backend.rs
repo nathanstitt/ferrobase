@@ -1390,9 +1390,11 @@ fn after_open(
     let version = schema_version::schema_version(&app.compiled, &ledger);
     tracing::info!(schema_version = %version, "schema version");
     // After the migrations committed: the statistics of the reads (design 9 of plan user-sql-read). A failure does not
-    // stop the start: the plans without new statistics are still correct.
-    if let Err(error) = database.optimize_now() {
-        tracing::error!(error = %error, "the optimize after the migrations failed");
+    // stop the start: the plans without new statistics are still correct. In the read-only mode the writer writes
+    // nothing, `sqlite_stat1` too: there is no optimize to run, and no failure to log.
+    match database.optimize_now() {
+        Ok(_) | Err(ferrobase_data::WriterError::ReadOnly) => {}
+        Err(error) => tracing::error!(error = %error, "the optimize after the migrations failed"),
     }
     let seq = database.seq().map_err(|e| StartFailure::After(anyhow::anyhow!("cannot read the sequence number: {e}")))?;
     Ok((version, ledger, seq))
