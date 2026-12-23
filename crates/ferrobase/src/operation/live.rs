@@ -1338,10 +1338,12 @@ impl Operations {
         let app = &planned.new_app;
         let server_entries = backend::server_entries_of(app);
         let client_packages = app.client_packages();
+        let package_imports = app.package_imports();
         let inputs = crate::ota::NativeBuildInputs {
             data: &self.parts.data,
             server_entries: &server_entries,
             client_packages: &client_packages,
+            package_imports: &package_imports,
             schema_version: &native.schema_version,
         };
         crate::ota::build_native_for(&app.dir, &native.build, &ops_dir.join("native"), inputs).await.map_err(|error| format!("{error:#}"))

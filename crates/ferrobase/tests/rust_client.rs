@@ -202,6 +202,14 @@ async fn client_packages(app: &Path) -> Vec<ClientPackage> {
         .client_packages()
 }
 
+/// The watch of a dev engine of `app`, as the binary gives it: the client packages and the map of the imports between
+/// packages (the example's `drive` imports an entry of `notes`).
+async fn watch_of(app: &Path) -> CompileWatch {
+    let rust = ferrobase::rust_packages::compiled_in().unwrap();
+    let loaded = App::load(app, &ferrobase::core_package::ManagerRoles::NONE, rust).await.unwrap();
+    CompileWatch::default().with_client_packages(loaded.client_packages()).with_package_imports(loaded.package_imports())
+}
+
 fn fbclient(packages: &[ClientPackage]) -> &ClientPackage {
     packages.iter().find(|package| package.name == "fbclient").expect("fbclient is a client package")
 }
@@ -287,8 +295,7 @@ async fn the_compiler_reads_the_companion() {
 async fn the_dev_engines_mount_the_companion() {
     for layout in LAYOUTS {
         let client = client_app(layout);
-        let packages = client_packages(client.path()).await;
-        let watch = CompileWatch::default().with_client_packages(packages);
+        let watch = watch_of(client.path()).await;
         let (dev, first) = DevWeb::start(client.path(), DevOptions { watch: watch.clone(), ..DevOptions::default() }).await.unwrap();
         first.build.unwrap_or_else(|errors| panic!("{layout:?}: {errors:#?}"));
         let ids = dev.lazy_ids();
@@ -428,7 +435,7 @@ async fn a_full_build_checks_the_companion() {
         })
         .collect();
 
-    let watch = CompileWatch::default().with_client_packages(packages.clone());
+    let watch = watch_of(client.path()).await;
     let (dev, first) = DevWeb::start(client.path(), DevOptions { watch: watch.clone(), ..DevOptions::default() }).await.unwrap();
     first.build.unwrap_or_else(|errors| panic!("{errors:#?}"));
     watch.set_client_packages(gone.clone());
@@ -436,7 +443,7 @@ async fn a_full_build_checks_the_companion() {
     assert_client_missing(&error);
     dev.close().await.unwrap();
 
-    let watch = CompileWatch::default().with_client_packages(packages);
+    let watch = watch_of(client.path()).await;
     let (dev, first) = DevNative::start(client.path(), native_dev_options(watch.clone())).await.unwrap();
     first.build.unwrap_or_else(|errors| panic!("{errors:#?}"));
     watch.set_client_packages(gone);
@@ -623,6 +630,12 @@ async fn a_companion_cannot_import_server_code() {
     let (output, result) = web_build(client.path(), &web);
     assert_eq!(output.status.code(), Some(0), "{result}\nstderr: {}", stderr(&output));
     assert!(texts(&web).iter().any(|(_, text)| text.contains("MARKER_COMPANION_SERVER_DIR")));
+    // Fix round 1 of Task 10b: the same on native, where the guard reads the same set.
+    let native = out.path().join("native");
+    let output = native_build(client.path(), &native);
+    assert_eq!(output.status.code(), Some(0), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    let bundle = std::fs::read_to_string(native.join("bundle.js")).unwrap();
+    assert!(bundle.contains("MARKER_COMPANION_SERVER_DIR"), "the native bundle has no companion server/ file");
 
     write(
         &client.companion,
@@ -688,8 +701,9 @@ async fn a_companion_cannot_import_a_js_package() {
     }
 }
 
-/// The other way: a JS package that imports a file of the companion by its npm name is `client_cross_package_import`, and
-/// a companion that imports a file of the shell (`lib/`) is refused the same way (ruling 7). The twin is RC1.
+/// The other way: a JS package that imports a file of the companion by its npm name is `package_not_a_peer` (spec
+/// 14.4.3: the companion's npm name is in the map, with no entries, and `fbclient` is not a peer of `notes`), and a
+/// companion that imports a file of the shell (`lib/`) is `client_cross_package_import` (ruling 7). The twin is RC1.
 #[tokio::test]
 async fn a_js_package_and_a_companion_keep_to_their_files() {
     let client = client_app(Layout::InApp);
@@ -702,7 +716,7 @@ async fn a_js_package_and_a_companion_keep_to_their_files() {
     let out = ferrobase_testlog::private_tempdir();
     let (output, result) = web_build(client.path(), &out.path().join("web"));
     assert_ne!(output.status.code(), Some(0));
-    assert_eq!(result["error"]["code"], "client_cross_package_import", "{result}");
+    assert_eq!(result["error"]["code"], "package_not_a_peer", "{result}");
     let message = result["error"]["message"].as_str().unwrap();
     assert!(message.contains("notes") && message.contains("fbclient"), "{message}");
 

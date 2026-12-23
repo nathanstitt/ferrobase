@@ -204,6 +204,11 @@ export const docsNav: DocSection[] = [
                 description: 'Add client code and help topics to a package.',
             },
             {
+                slug: 'imports-between-packages',
+                label: 'Imports between packages',
+                description: 'Import the published modules of a peer by its npm name.',
+            },
+            {
                 slug: 'rust-packages',
                 label: 'Rust packages',
                 description: 'Write a package in Rust.',
