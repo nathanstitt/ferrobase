@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Database, Durability, HookError, HookLimits, HookReply, HookSession, HookTimer, Limit, Op, Options, ServerCode,
-    SessionKindValue, SessionValues, User, Value, WriteError, test_id,
+    Authority, Database, Durability, HookError, HookLimits, HookReply, HookTimer, Limit, Op, Options, ServerCode, SessionKindValue,
+    SessionValues, TimeoutKind, User, Value, WriteError, test_id,
 };
 use ferrobase_js::{Lease, Pool, PoolSettings};
 use support::{
-    MemoryTx, Nest, alice, before_at, before_commit_at, before_create, call_on_thread, far, guard_at, note, notes, on_thread, pool_schema,
-    pool_settings, pool_timed, pool_with, seen, within_guard,
+    CallUntil, MemoryTx, Nest, alice, before_at, before_commit_at, before_create, call_on_thread, far, guard_at, note, notes, on_thread,
+    pool_schema, pool_settings, pool_timed, pool_with, seen, within_guard,
 };
 
 /// A lease for the test; a refusal fails it.
@@ -53,11 +53,11 @@ hooks.beforeCommit('notes/notes', () => {{ __test.mark('loop'); for (;;) {{}} }}
         pool.wait_for_requests_for_tests("mark:loop", count + 1);
         timer.advance(SHORT);
         let (result, ..) = within_guard(&running, "the end of a loop");
-        assert_eq!(result, Err(HookError::Timeout), "{kind:?}");
+        assert_eq!(result, Err(HookError::Timeout(TimeoutKind::Wall)), "{kind:?}");
     }
     // The runtime thread serves its mailbox in order, so this call ends after each loop stopped. A runtime whose loop
     // never stops makes this call end at its hang guard, not with its result.
-    let result = lease(&pool).call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
+    let result = lease(&pool).call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
     assert_eq!(result, Ok(HookReply::Done), "the runtime did not serve a call after the loops");
     assert_eq!(pool.counts().write_recreations, 3);
 }
@@ -66,7 +66,7 @@ hooks.beforeCommit('notes/notes', () => {{ __test.mark('loop'); for (;;) {{}} }}
 fn a_call_that_awaits_a_promise_that_nothing_resolves_fails_at_once() {
     let pool = pool_with("hooks.before('notes/notes', 'create', async () => { await new Promise(() => {}) })\n", pool_settings(1));
     // The deadline does not come on the held timer: the result comes at once, or the call ends at its hang guard.
-    let result = lease(&pool).call(before_create(note("n", "x")), &mut MemoryTx::default(), far());
+    let result = lease(&pool).call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far());
     match result {
         Err(HookError::Failed(message)) => assert!(message.contains("nothing resolves"), "{message}"),
         other => panic!("expected a failure, got {other:?}"),
@@ -86,9 +86,9 @@ fn a_hook_that_fills_memory_gives_the_memory_error_and_a_recreated_runtime() {
         settings,
     );
     // The memory limit ends the fill; no time limit comes on the held timer.
-    let result = lease(&pool).call(before_at(1, note("n", "x")), &mut MemoryTx::default(), far());
+    let result = lease(&pool).call_until(before_at(1, note("n", "x")), &mut MemoryTx::default(), far());
     assert_eq!(result, Err(HookError::OutOfMemory));
-    let next = lease(&pool).call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
+    let next = lease(&pool).call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
     assert_eq!(next, Ok(HookReply::Done));
     assert_eq!(pool.counts().write_recreations, 1);
 }
@@ -103,7 +103,7 @@ hooks.before('notes/notes', 'create', ({ record }) => { count++; throw new Error
     );
     let mut session = lease(&pool);
     for expected in ["plain 1", "plain 2"] {
-        match session.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
+        match session.call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
             Err(HookError::Threw { message, .. }) => assert!(message.contains(expected), "{message}"),
             other => panic!("expected a failure, got {other:?}"),
         }
@@ -129,12 +129,12 @@ hooks.before('notes/notes', 'update', () => { __test.mark('nested'); for (;;) {}
     seen(&pool, "mark:nested");
     timer.advance(SHORT);
     let (outer, _, tx) = within_guard(&running, "the end of the outer call");
-    assert_eq!(tx.nested(), vec![Err(HookError::Timeout)], "the nested call did not end at its own deadline");
+    assert_eq!(tx.nested(), vec![Err(HookError::Timeout(TimeoutKind::Wall))], "the nested call did not end at its own deadline");
     // A nested call stopped inside its turn ends each call of its write runtime, which is made again (spec 7.3): the
     // outer call does not go on (its write fails with `hook_timeout` in the writer too).
-    assert_eq!(outer, Err(HookError::Timeout));
+    assert_eq!(outer, Err(HookError::Timeout(TimeoutKind::Wall)));
     assert_eq!(pool.counts().write_recreations, 1);
-    let next = lease(&pool).call(before_create(note("n", "y")), &mut MemoryTx::default(), far());
+    let next = lease(&pool).call_until(before_create(note("n", "y")), &mut MemoryTx::default(), far());
     match next {
         Ok(HookReply::Record(record)) => assert_eq!(record.get("title"), Some(&Value::Text("outer".to_string()))),
         other => panic!("the call on the runtime made again gave {other:?}"),
@@ -257,7 +257,7 @@ hooks.before('notes/notes', 'create', ({ user }) => { throw rejectWith('input', 
     }
     let mut call = before_at(1, note("n", "t"));
     call.origin.caller = Some(alice_in(SessionKindValue::User, true));
-    match session.call(call, &mut MemoryTx::default(), far()) {
+    match session.call_until(call, &mut MemoryTx::default(), far()) {
         Err(HookError::Rejected { message, .. }) => assert_eq!(message, alice_json("user", true)),
         other => panic!("expected the rejection of the before hook, got {other:?}"),
     }

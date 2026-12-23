@@ -35,9 +35,11 @@ impl HookTimer for LimitTimer {
         self.base + *self.offset.lock().unwrap()
     }
 
-    /// Moves with the wall clock.
+    /// Moves with the wall clock on a runtime thread (named `ferrobase-js`) only: the CPU clock of a serving thread does
+    /// not move, so a move counts once.
     fn thread_cpu(&self) -> Option<std::time::Duration> {
-        Some(*self.offset.lock().unwrap())
+        let on_runtime = std::thread::current().name().is_some_and(|name| name.starts_with("ferrobase-js"));
+        Some(if on_runtime { *self.offset.lock().unwrap() } else { std::time::Duration::ZERO })
     }
 
     fn held(&self) -> bool {

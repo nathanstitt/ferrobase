@@ -340,6 +340,9 @@ impl ServerCodeSettings {
             record: self.hook_limit,
             commit: self.before_commit_limit,
             transaction: self.transaction_hook_limit,
+            // The wall limit for hooks follows the transaction limit for hooks, so that the worst hold of the writer
+            // does not grow.
+            wall: self.transaction_hook_limit,
             db_transaction: self.transaction_limit,
             guard: self.guard_limit,
             depth: self.hook_depth,

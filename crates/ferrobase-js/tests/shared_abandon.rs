@@ -11,9 +11,8 @@ use crate::support;
 
 use std::time::Duration;
 
-use ferrobase_data::HookSession;
 use ferrobase_js::{CallError, PoolSettings};
-use support::{collect_events, in_child, job_result, pool_timed, run_child, seen, shared_settings, spawn_job, tokio_runtime};
+use support::{CallUntil, collect_events, in_child, job_result, pool_timed, run_child, seen, shared_settings, spawn_job, tokio_runtime};
 
 const NAME: &str = "a_native_loop_on_a_shared_thread_abandons_the_thread_and_answers_each_call";
 
@@ -100,7 +99,7 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
         let mut update = support::guard_at(1, support::note("n", "x"));
         update.operation = Some(ferrobase_data::Operation::Update);
-        let filled = lease.call(update, &mut support::MemoryTx::default(), support::far());
+        let filled = lease.call_until(update, &mut support::MemoryTx::default(), support::far());
         if filled == Err(ferrobase_data::HookError::OutOfMemory) {
             println!("hook out of memory");
         }
@@ -113,7 +112,7 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         drop(lease);
         let mut next = pool.lease().unwrap_or_else(|_| panic!("no write runtime after the abandonment"));
         let guard = support::guard_at(0, support::note("n", "x"));
-        if next.call(guard, &mut support::MemoryTx::default(), support::far()) == Ok(ferrobase_data::HookReply::Done) {
+        if next.call_until(guard, &mut support::MemoryTx::default(), support::far()) == Ok(ferrobase_data::HookReply::Done) {
             println!("next lease done");
         }
         return;

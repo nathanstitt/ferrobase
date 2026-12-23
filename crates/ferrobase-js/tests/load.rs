@@ -1066,12 +1066,19 @@ fn the_registrations_survive_polluted_prototypes() {
 struct ScriptedTimer {
     base: std::time::Instant,
     offsets: Mutex<std::collections::VecDeque<Duration>>,
+    /// The offset that `now` gave last (zero before the first read).
+    last: Mutex<Duration>,
     reads: std::sync::atomic::AtomicUsize,
 }
 
 impl ScriptedTimer {
     fn new(offsets: &[Duration]) -> Arc<ScriptedTimer> {
-        Arc::new(ScriptedTimer { base: std::time::Instant::now(), offsets: Mutex::new(offsets.iter().copied().collect()), reads: 0.into() })
+        Arc::new(ScriptedTimer {
+            base: std::time::Instant::now(),
+            offsets: Mutex::new(offsets.iter().copied().collect()),
+            last: Mutex::new(Duration::ZERO),
+            reads: 0.into(),
+        })
     }
 }
 
@@ -1080,12 +1087,14 @@ impl HookTimer for ScriptedTimer {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut offsets = self.offsets.lock().unwrap();
         let offset = if offsets.len() > 1 { offsets.pop_front().unwrap() } else { offsets[0] };
+        *self.last.lock().unwrap() = offset;
         self.base + offset
     }
 
-    /// Moves with the wall clock: the offset of the next read. A read of it is not a read of `now`.
+    /// Moves with the wall clock: the offset that `now` gave last, never a later one, so the CPU clock does not pass
+    /// the wall clock. A read of it is not a read of `now`.
     fn thread_cpu(&self) -> Option<Duration> {
-        self.offsets.lock().unwrap().front().copied()
+        Some(*self.last.lock().unwrap())
     }
 }
 

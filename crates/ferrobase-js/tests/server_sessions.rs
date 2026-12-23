@@ -14,10 +14,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{Busy, CollectionName, HookError, HookReply, HookSession, HookTimer, Op, Value, test_id};
+use ferrobase_data::{Busy, CollectionName, HookError, HookReply, HookTimer, Op, TimeoutKind, Value, test_id};
 use ferrobase_js::{Lease, Pool, PoolSettings, SessionFor};
 use support::{
-    MemoryTx, POOL_PRELUDE, TestTimer, before_create, bundle, far, note, notes, on_thread, pool_schema, pool_settings, within_guard,
+    CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, before_create, bundle, far, note, notes, on_thread, pool_schema, pool_settings,
+    within_guard,
 };
 
 /// The `before` hook of each bundle: a create of `notes/notes` waits at the gate `g`.
@@ -77,7 +78,7 @@ fn hold(pool: &Arc<Pool>) -> Held {
         let Ok(mut lease) = pool.lease() else {
             return;
         };
-        let _ = lease.call(before_create(note("held", "x")), &mut tx, far());
+        let _ = lease.call_until(before_create(note("held", "x")), &mut tx, far());
         drop(lease);
     });
     assert_eq!(within_guard(&at_gate, "the held hook at its gate"), "wait:g");
@@ -293,7 +294,7 @@ fn a_server_session_runs_a_hook_by_its_index_on_its_write_runtime() {
         settings(2, 1, 10),
         &timer,
     );
-    let title_of = |lease: &mut Lease| match lease.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
+    let title_of = |lease: &mut Lease| match lease.call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
         Ok(HookReply::Record(record)) => record.get("title").cloned(),
         other => panic!("the hook gave {other:?}"),
     };
@@ -340,7 +341,7 @@ fn a_session_with_no_runtime_has_the_table_of_the_pool_and_refuses_a_call() {
     assert_eq!(session.table(), &pool.registrations().hooks);
     assert_eq!(session.table().after.values().map(Vec::len).sum::<usize>(), 1);
     assert_eq!(
-        session.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()),
+        session.call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far()),
         Err(HookError::Failed("a session with no runtime got a hook call".to_string()))
     );
     assert_eq!(pool.counts().free_write, 2, "the session took a runtime");
@@ -425,7 +426,7 @@ hooks.before('notes/notes', 'create', () => { __test.mark('inner'); for (;;) {} 
     support::seen(&pool, "mark:inner");
     timer.advance(limit);
     let (outer, session, tx) = within_guard(&running, "the end of the outer call");
-    assert_eq!(tx.nested(), vec![Err(HookError::Timeout)], "the nested call");
+    assert_eq!(tx.nested(), vec![Err(HookError::Timeout(TimeoutKind::Wall))], "the nested call");
     assert!(outer.is_err(), "the outer call went on after the remake: {outer:?}");
     assert_eq!(pool.counts().write_recreations, 1);
     drop(session);

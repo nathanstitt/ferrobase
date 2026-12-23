@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
-    CollectionName, HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin, PackageName, Row,
-    Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
+    CollectionName, HookCall, HookDeadline, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin,
+    PackageName, Row, Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
 };
 use ferrobase_js::{
     Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, EngineCounts, Pool, PoolCounts, PoolSettings, RuntimeKind,
@@ -503,7 +503,7 @@ impl TxServer for MemoryTx {
         match request {
             TxRequest::Sql { text, .. } if text == "wait:nest" => {
                 if let Some(nest) = self.nest.take() {
-                    let result = session.call(nest.call, self, nest.deadline);
+                    let result = session.call_until(nest.call, self, nest.deadline);
                     self.nested.push(result);
                 }
                 TxReply::Done
@@ -661,8 +661,21 @@ pub fn far() -> Instant {
     Instant::now() + HANG_GUARD
 }
 
-/// Runs the hook call `call` of `session` on `tx` with `deadline` on a new thread: the test moves the timer while the
-/// call runs. The receiver gets the result, the session and the server.
+/// A hook call with a wall end only, and no CPU budget: the deadline of the tests of a lease whose limits come from a
+/// moved timer.
+pub trait CallUntil {
+    /// Runs `call` on `tx` until `wall` (on the clock of the deadlines of the session) and gives its reply.
+    fn call_until(&mut self, call: HookCall, tx: &mut dyn TxServer, wall: Instant) -> Result<HookReply, HookError>;
+}
+
+impl<S: HookSession + ?Sized> CallUntil for S {
+    fn call_until(&mut self, call: HookCall, tx: &mut dyn TxServer, wall: Instant) -> Result<HookReply, HookError> {
+        self.call(call, tx, HookDeadline { cpu: None, wall }).reply
+    }
+}
+
+/// Runs the hook call `call` of `session` on `tx` with the wall end `deadline` on a new thread: the test moves the timer
+/// while the call runs. The receiver gets the result, the session and the server.
 pub fn call_on_thread<S: HookSession + Send + 'static>(
     mut session: S,
     call: HookCall,
@@ -670,7 +683,7 @@ pub fn call_on_thread<S: HookSession + Send + 'static>(
     deadline: Instant,
 ) -> Receiver<(Result<HookReply, HookError>, S, MemoryTx)> {
     on_thread(move || {
-        let result = session.call(call, &mut tx, deadline);
+        let result = session.call_until(call, &mut tx, deadline);
         (result, session, tx)
     })
 }

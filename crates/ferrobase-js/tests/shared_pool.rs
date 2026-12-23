@@ -10,11 +10,11 @@ use crate::support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{HookReply, HookSession, HookTimer};
+use ferrobase_data::{HookReply, HookTimer};
 use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, TimeoutOf};
 use support::{
-    CALL_MEMORY, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note, pool_schema, pool_with,
-    seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
+    CALL_MEMORY, CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note, pool_schema,
+    pool_with, seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
 };
 
 /// One hour: the limit of a call that must not end by time.
@@ -80,7 +80,7 @@ fn a_write_session_gets_its_runtime_while_each_place_is_taken() {
     let c = spawn_job(&runtime, &pool, "ok", HOUR);
     wait_for(&pool, |counts| counts.waiting_calls == 1);
     let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime while the places were taken"));
-    assert_eq!(lease.call(guard_call(&pool), &mut MemoryTx::default(), far()), Ok(HookReply::Done));
+    assert_eq!(lease.call_until(guard_call(&pool), &mut MemoryTx::default(), far()), Ok(HookReply::Done));
     drop(lease);
     pool.open_for_tests("a");
     assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
@@ -130,7 +130,7 @@ fn a_loop_on_a_shared_thread_holds_only_the_calls_of_that_thread_until_the_turn_
     let b = spawn_job(&runtime, &pool, "loop", HOUR);
     seen(&pool, "mark:loop");
     let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
-    assert_eq!(lease.call(guard_call(&pool), &mut MemoryTx::default(), far()), Ok(HookReply::Done));
+    assert_eq!(lease.call_until(guard_call(&pool), &mut MemoryTx::default(), far()), Ok(HookReply::Done));
     timer.advance(turn_limit);
     assert_eq!(job_result(&b, "the loop"), Err(CallError::Timeout(TimeoutOf::Turn)));
     pool.open_for_tests("a");
@@ -172,7 +172,7 @@ hooks.before('notes/notes', 'create', async () => { await __test.wait('hook') })
     let (mut tx, hook_gate) = MemoryTx::with_gate("hook");
     let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
     let before = support::before_at(hook_index(&pool, ferrobase_data::HookKind::Before), note("n", "x"));
-    let hook = support::on_thread(move || lease.call(before, &mut tx, far()));
+    let hook = support::on_thread(move || lease.call_until(before, &mut tx, far()));
     let a = spawn_job(&runtime, &pool, "hold", HOUR);
     seen(&pool, "wait:a");
     let b = spawn_job(&runtime, &pool, "fill", HOUR);

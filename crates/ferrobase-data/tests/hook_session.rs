@@ -10,15 +10,15 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ferrobase_data::{
-    AggregateFn, AggregateQuery, Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind,
-    HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpenError, Operation, Options, Origin, PackageName, RequestFault,
-    Row, Schema, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
+    AggregateFn, AggregateQuery, Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookInput,
+    HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpenError, Operation, Options, Origin, PackageName,
+    RequestFault, Row, Schema, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
 };
-use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of};
+use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
 
 /// `notes`: the create rule refuses the title `frozen`; `secret` is written only by an admin; `count` has no
@@ -126,7 +126,7 @@ fn before(entries: &[(&str, Operation, &[usize])]) -> HookTable {
 }
 
 fn script(
-    f: impl Fn(&HookCall, &mut dyn ferrobase_data::TxServer, &mut dyn HookSession, Instant) -> Result<HookReply, HookError>
+    f: impl Fn(&HookCall, &mut dyn ferrobase_data::TxServer, &mut dyn HookSession, HookDeadline) -> Result<HookReply, HookError>
     + Send
     + Sync
     + 'static,
@@ -435,11 +435,11 @@ fn a_batch_of_500_inserts_passes_and_each_record_gets_a_new_record_limit() {
     write(&fx, ops, session).unwrap();
     let calls = seen.calls();
     assert_eq!(calls.len(), 500);
-    for pair in calls.windows(2) {
-        assert!(pair[1].1 > pair[0].1, "each record gets its own deadline");
+    for (_, deadline, _) in &calls {
+        assert_eq!(deadline.cpu, Some(HookLimits::default().record), "each record gets the whole record limit of CPU time");
     }
     for (_, deadline, at) in &calls {
-        assert!(*deadline <= *at + HookLimits::default().record);
+        assert!(deadline.wall <= *at + HookLimits::default().wall);
     }
     assert_eq!(state(&fx).notes.len(), 500);
 }
@@ -688,13 +688,14 @@ fn hooks_slow_is_logged_once() {
         hook_timer: timer.clone(),
         ..Options::default()
     });
-    // A slow hook: it moves the hook timer by 30 ms, above one fifth of the transaction limit for hooks. No real
-    // time passes, so the result does not depend on the speed of the machine.
+    // A slow hook: it uses 30 ms of CPU time on the hook timer, above one fifth of the transaction limit for hooks. No
+    // real time passes, so the result does not depend on the speed of the machine.
+    let mover = timer.clone();
     let slow = script(move |call, _, _, _| {
-        timer.advance(Duration::from_millis(30));
+        mover.advance_writer(Duration::from_millis(30));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
-    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![slow]);
+    let (session, seen) = Scripted::timed(before(&[("notes", Operation::Create, &[0])]), vec![slow], timer);
     fx.db.write_keyed_with(&as_alice(), origin("slow-request"), None, vec![note("a", "a"), note("b", "b")], Some(session)).unwrap();
     assert_eq!(seen.count(), 2);
     let slow_events: Vec<_> = events::with_field("request_id", "slow-request");
@@ -713,22 +714,148 @@ fn hooks_slow_is_logged_once() {
 fn a_batch_whose_hook_time_is_used_up_calls_no_more_hooks() {
     let timer = Arc::new(TestTimer::default());
     let fx = open_options(Options {
-        hook_limits: HookLimits { record: Duration::from_secs(7200), transaction: Duration::from_secs(3600), ..HookLimits::default() },
+        hook_limits: HookLimits {
+            record: Duration::from_secs(7200),
+            transaction: Duration::from_secs(3600),
+            wall: Duration::from_secs(7200),
+            ..HookLimits::default()
+        },
         hook_timer: timer.clone(),
         ..Options::default()
     });
     let before_state = state(&fx);
-    // The hook of op 1 uses the whole transaction limit for hooks, as the timer says.
+    // The hook of op 1 uses the whole transaction limit for hooks in CPU time, as the timer says.
+    let mover = timer.clone();
     let slow = script(move |call, _, _, _| {
-        timer.advance(Duration::from_secs(3600));
+        mover.advance_writer(Duration::from_secs(3600));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
-    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![slow]);
+    let (session, seen) = Scripted::timed(before(&[("notes", Operation::Create, &[0])]), vec![slow], timer);
     let error = write(&fx, vec![note("a", "a"), note("b", "b")], session).unwrap_err();
     assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
     assert_eq!(seen.count(), 1, "the hook of op 2 is not called");
     assert_eq!(state(&fx), before_state);
     assert_writer_serves(&fx, "next");
+}
+
+/// A fixture with a hook timer that only the test moves, and the limits `limits`.
+fn open_timed(limits: HookLimits) -> (Fx, Arc<TestTimer>) {
+    events::start();
+    let timer = Arc::new(TestTimer::default());
+    (open_options(Options { hook_limits: limits, hook_timer: timer.clone(), ..Options::default() }), timer)
+}
+
+/// Limits whose wall limit for hooks is long: a test of a CPU limit does not end by wall time.
+fn cpu_limits(record: Duration, transaction: Duration) -> HookLimits {
+    HookLimits { record, transaction, wall: Duration::from_secs(3600), ..HookLimits::default() }
+}
+
+/// The events named `name` of the request `request_id`.
+fn limit_events(request_id: &str, name: &str) -> Vec<events::Logged> {
+    events::with_field("request_id", request_id).into_iter().filter(|e| e.fields.get("event").is_some_and(|n| n == name)).collect()
+}
+
+/// The record limit counts CPU time: a hook that waits off the CPU past the record limit does not use it up, and the
+/// next hook of the op gets the rest of the record limit (spec section 8.7).
+#[test]
+fn a_hook_that_waits_past_the_record_limit_off_the_cpu_passes() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(cpu_limits(ms(100), Duration::from_secs(5)));
+    let table = before(&[("notes", Operation::Create, &[0, 1])]);
+    let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(10), ms(150)), keeps()], timer.clone());
+    write(&fx, vec![note("a", "a")], session).unwrap();
+    let calls = seen.calls();
+    assert_eq!(calls.len(), 2, "the second hook of the op is called");
+    assert_eq!(calls[0].1.cpu, Some(ms(100)), "the first hook gets the record limit");
+    assert_eq!(calls[1].1.cpu, Some(ms(90)), "the second hook gets the record limit less the CPU time of the first");
+}
+
+/// A hook whose CPU time reaches the record limit ends with `hook_timeout` and the limit `record`: the session got a
+/// CPU budget equal to the record limit.
+#[test]
+fn a_hook_whose_cpu_time_reaches_the_record_limit_fails_with_the_record_limit() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(cpu_limits(ms(100), Duration::from_secs(5)));
+    let start = state(&fx);
+    let table = before(&[("notes", Operation::Create, &[0])]);
+    let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(100), ms(100))], timer.clone());
+    let error = write(&fx, vec![note("a", "a"), note("b", "b")], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Record });
+    assert_eq!(seen.count(), 1);
+    assert_eq!(seen.calls()[0].1.cpu, Some(ms(100)));
+    assert_eq!(state(&fx), start);
+}
+
+/// The transaction limit for hooks is a sum of the CPU time of the outermost calls of the batch: each op's hook gets the
+/// smaller of the record limit and the rest of it.
+#[test]
+fn the_cpu_time_of_a_batch_passes_the_transaction_limit_for_hooks() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(cpu_limits(ms(100), ms(150)));
+    let start = state(&fx);
+    let table = before(&[("notes", Operation::Create, &[0])]);
+    let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(60), ms(60))], timer.clone());
+    let error = write(&fx, vec![note("a", "a"), note("b", "b"), note("c", "c")], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    let budgets: Vec<Option<Duration>> = seen.calls().iter().map(|(_, deadline, _)| deadline.cpu).collect();
+    assert_eq!(budgets, vec![Some(ms(100)), Some(ms(90)), Some(ms(30))]);
+    assert_eq!(state(&fx), start);
+}
+
+/// The wall limit for hooks is a sum of the wall time of the outermost calls of the batch, also when they use no CPU
+/// time: a batch of hooks that wait ends with `hook_timeout` and the limit `hook_wall` (log field `limit`).
+#[test]
+fn the_wall_time_of_a_batch_passes_the_wall_limit_for_hooks() {
+    let ms = Duration::from_millis;
+    let (fx, timer) =
+        open_timed(HookLimits { record: ms(100), transaction: Duration::from_secs(5), wall: ms(150), ..HookLimits::default() });
+    let start = state(&fx);
+    let table = before(&[("notes", Operation::Create, &[0])]);
+    let (session, seen) = Scripted::timed(table, vec![spends(&timer, Duration::ZERO, ms(75))], timer.clone());
+    let ops = vec![note("a", "a"), note("b", "b"), note("c", "c")];
+    let error = fx.db.write_keyed_with(&as_alice(), origin("wall-sum"), None, ops, Some(session)).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!((error.code(), DbError::from(&error).reason.as_deref()), ("hook_timeout", Some("hook_wall")));
+    assert_eq!(seen.count(), 2, "the hook of op 3 is not called: the wall limit for hooks is used up");
+    let logged = limit_events("wall-sum", "hook_timeout");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("hook_wall"));
+    assert_eq!(state(&fx), start);
+}
+
+/// The deadline that a session gets: its CPU budget is the earliest CPU limit, and its wall end the earliest wall end.
+#[test]
+fn the_deadline_of_a_hook_has_the_earliest_cpu_limit_and_the_earliest_wall_end() {
+    let ms = Duration::from_millis;
+    let table = || before(&[("notes", Operation::Create, &[0])]);
+    for (limits, cpu) in [
+        (
+            HookLimits { record: ms(40), transaction: Duration::from_secs(5), wall: Duration::from_secs(60), ..HookLimits::default() },
+            ms(40),
+        ),
+        (HookLimits { record: ms(100), transaction: ms(50), wall: Duration::from_secs(60), ..HookLimits::default() }, ms(50)),
+    ] {
+        let fx = open_with(limits);
+        let (session, seen) = Scripted::boxed(table(), vec![keeps()]);
+        write(&fx, vec![note("a", "a")], session).unwrap();
+        let (_, deadline, called) = seen.calls()[0].clone();
+        assert_eq!(deadline.cpu, Some(cpu), "{limits:?}");
+        assert!(deadline.wall <= called + Duration::from_secs(60), "the wall end is the wall limit for hooks: {limits:?}");
+    }
+}
+
+/// `hooks_slow` reads the CPU time of the hooks (spec section 8.7): hooks that wait off the CPU for longer than one
+/// fifth of the transaction limit for hooks, with little CPU time, do not log it.
+#[test]
+fn hooks_slow_counts_cpu_time_and_not_wall_time() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(cpu_limits(ms(100), ms(100)));
+    let table = before(&[("notes", Operation::Create, &[0])]);
+    let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(5), Duration::from_secs(1))], timer.clone());
+    fx.db.write_keyed_with(&as_alice(), origin("slow-wall"), None, vec![note("a", "a"), note("b", "b")], Some(session)).unwrap();
+    assert_eq!(seen.count(), 2);
+    let slow = limit_events("slow-wall", "hooks_slow");
+    assert!(slow.is_empty(), "{slow:?}");
 }
 
 /// A test failure point on the writer connection: for a request that `matches`, it runs `ROLLBACK` when `roll_back`

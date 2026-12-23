@@ -14,8 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, PackageName, Row, TxServer, User,
-    Value as RowValue,
+    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation, PackageName, Row,
+    TimeoutKind, TxServer, User, Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -173,16 +173,21 @@ impl HookSession for Lease {
         &self.generation.registrations.hooks
     }
 
-    /// Runs one hook on the runtime of the lease. The deadline is on the real clock (the writer gives `Deadline::real`);
-    /// the call gets the same instant on the clock of the pool's timer. At the deadline the call is cut, and `call`
-    /// returns `HookError::Timeout` with no wait for the JS to stop. With a held timer (`HookTimer::held`) the deadline
+    /// Runs one hook on the runtime of the lease. The wall end is on the real clock (the writer gives `Deadline::real`);
+    /// the call gets the same instant on the clock of the pool's timer. With a held timer (`HookTimer::held`) the wall end
     /// is on the timer's clock, and the call gets it as it is.
-    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError> {
+    ///
+    /// Transitional: the call ends at the earlier of the wall end and the CPU budget read as wall time from now (the old
+    /// behavior), and its CPU time is its wall time on the clock of the pool's timer. At that end the call is cut, and the
+    /// reply is `HookError::Timeout` of the kind of the end, with no wait for the JS to stop.
+    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome {
         let span = self.span_of(&call);
         let started = Instant::now();
-        let (result, outcome) = span.in_scope(|| self.call_in_span(call, tx, deadline));
+        let timer_started = self.shared.timer.now();
+        let until = self.until(deadline);
+        let (reply, outcome) = span.in_scope(|| self.call_in_span(call, tx, until));
         record_end(&span, started, outcome);
-        result
+        HookOutcome { reply, cpu: self.shared.timer.now().saturating_duration_since(timer_started) }
     }
 
     fn generation(&self) -> Option<u64> {
@@ -229,8 +234,8 @@ impl Lease {
 
     /// The body of `HookSession::call`, in the span of the call: the result and the outcome of the span. A rejection
     /// is a normal answer: a `debug` event (spec 12.2, item 5).
-    fn call_in_span(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Outcome) {
-        let (result, outcome) = self.call_now(call, tx, deadline);
+    fn call_in_span(&mut self, call: HookCall, tx: &mut dyn TxServer, until: Until) -> (Result<HookReply, HookError>, Outcome) {
+        let (result, outcome) = self.call_now(call, tx, until);
         let outcome = match (&result, outcome) {
             (_, Some(outcome)) => outcome,
             (Ok(_), None) => Outcome::OK,
@@ -241,7 +246,7 @@ impl Lease {
             // A refusal of a rule or of a value that the hook did not catch: a normal answer to the client too.
             (Err(HookError::Denied | HookError::InvalidRow { .. }), None) => Outcome::REJECTED,
             (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
-            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::Timeout(_)), None) => Outcome { outcome: "timeout", reason: Some("call") },
             (Err(HookError::Failed(_) | HookError::Threw { .. }), None) => Outcome::ERROR,
         };
         (result, outcome)
@@ -249,7 +254,7 @@ impl Lease {
 
     /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
     /// thread that ended).
-    fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
+    fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, until: Until) -> (Result<HookReply, HookError>, Option<Outcome>) {
         let input = match input_text(&call) {
             Ok(input) => input,
             Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
@@ -260,15 +265,15 @@ impl Lease {
             _ => CallScope::Hook,
         };
         let target = CallTarget::Hook { kind: call.kind, index: call.index };
-        let (ended, outcome) = self.drive(target, input, call.origin.clone(), &scope, tx, deadline);
-        let result = ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation));
+        let (ended, outcome) = self.drive(target, input, call.origin.clone(), &scope, tx, until);
+        let result = ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation, until.kind));
         (result, outcome)
     }
 
     /// One top-level call of `target` with the context `input` (JSON text), served by `tx` on the calling thread until its
-    /// end or `deadline`. The `deadline` is on the real clock; with a held timer (`HookTimer::held`) it is on the timer's
+    /// end or `until.at`. That end is on the real clock; with a held timer (`HookTimer::held`) it is on the timer's
     /// clock. It is the body of `HookSession::call` for each kind of target: the end of the call, and the outcome of its
-    /// span when the result alone does not give it.
+    /// span when the result alone does not give it. A time-out has the kind `until.kind`.
     fn drive(
         &mut self,
         target: CallTarget,
@@ -276,12 +281,13 @@ impl Lease {
         origin: ferrobase_data::Origin,
         scope: &CallScope,
         tx: &mut dyn TxServer,
-        deadline: Instant,
+        until: Until,
     ) -> (Result<CallEnd, HookError>, Option<Outcome>) {
+        let Until { at: deadline, kind } = until;
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
         if now >= deadline {
-            return (Err(HookError::Timeout), None);
+            return (Err(HookError::Timeout(kind)), None);
         }
         // The package of the call is the package of the registration of its target (ruling 5 of plan 4a-2): a request of a
         // global (the shared natives) has no package of its own, and is served for this one.
@@ -336,7 +342,7 @@ impl Lease {
             }
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
-                (Err(HookError::Timeout), None)
+                (Err(HookError::Timeout(kind)), None)
             }
             Waited::Gone => {
                 self.gone = true;
@@ -356,7 +362,8 @@ impl Lease {
     /// # Errors
     ///
     /// `HookError::Threw` (with the stack mapped through the source map) or `HookError::Failed` for a throw,
-    /// `HookError::Timeout` at the deadline, `HookError::OutOfMemory`, and `HookError::Failed` for the other ends.
+    /// `HookError::Timeout` (of the kind `Wall`) at the deadline, `HookError::OutOfMemory`, and `HookError::Failed` for the
+    /// other ends.
     pub fn call_target(
         &mut self,
         target: CallTarget,
@@ -368,19 +375,31 @@ impl Lease {
         let started = Instant::now();
         let package = self.generation.package_of(target).map(|package| package.as_str().to_string());
         let span = tracing::debug_span!("ferrobase.migration_step", package, build_id = self.generation.build_id());
-        let (ended, outcome) = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, deadline));
+        let until = Until { at: deadline, kind: TimeoutKind::Wall };
+        let (ended, outcome) = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, until));
         let outcome = match (&ended, outcome) {
             (_, Some(outcome)) => outcome,
             (Ok(_), None) => Outcome::OK,
-            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::Timeout(_)), None) => Outcome { outcome: "timeout", reason: Some("call") },
             (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
             (Err(_), None) => Outcome::ERROR,
         };
         record_end(&span, started, outcome);
         ended.and_then(|end| match end_of(&end) {
             CallEnd::Done { result, .. } => Ok(result.clone()),
-            _ => result_of(HookKind::BeforeCommit, None, end, &self.generation).map(|_| String::new()),
+            _ => result_of(HookKind::BeforeCommit, None, end, &self.generation, TimeoutKind::Wall).map(|_| String::new()),
         })
+    }
+
+    /// The end of a hook call with `deadline` (transitional, until the engine counts CPU time): the earlier of the wall end
+    /// and the CPU budget from now, both on the clock of the wait (the real clock, or the timer's when it is held). On a
+    /// tie, or when the budget does not fit in an `Instant`, the wall end.
+    fn until(&self, deadline: HookDeadline) -> Until {
+        let now = if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() };
+        match deadline.cpu.and_then(|cpu| now.checked_add(cpu)) {
+            Some(at) if at < deadline.wall => Until { at, kind: TimeoutKind::Cpu },
+            _ => Until { at: deadline.wall, kind: TimeoutKind::Wall },
+        }
     }
 
     /// The timer of the pool: the clock of the deadline of `deadline_after`, for the work that a call serves on its own.
@@ -395,6 +414,13 @@ impl Lease {
     pub fn deadline_after(&self, limit: Duration) -> Instant {
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() + limit } else { Instant::now() + limit }
     }
+}
+
+/// The end of a call of a lease: the instant on the clock of its wait, and the kind of a time-out at it.
+#[derive(Clone, Copy)]
+struct Until {
+    at: Instant,
+    kind: TimeoutKind,
 }
 
 /// The end inside a `Floating` end.
@@ -442,14 +468,20 @@ impl HookSession for NoRuntime {
 
     /// Never reached: the session is made only for a table with no guard, no `before` hook and no `beforeCommit` hook
     /// (`Pool::no_hooks_session` asserts it), so the writer has no hook to call.
-    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-        Err(HookError::Failed(NO_RUNTIME.to_string()))
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: Err(HookError::Failed(NO_RUNTIME.to_string())), cpu: Duration::ZERO }
     }
 }
 
 /// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
-/// the source map of `shared`'s bundle (spec 12.3).
-fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generation: &Generation) -> Result<HookReply, HookError> {
+/// the source map of `shared`'s bundle (spec 12.3). A time-out has the kind `timeout`, the kind of the end of the call.
+fn result_of(
+    kind: HookKind,
+    operation: Option<Operation>,
+    end: CallEnd,
+    generation: &Generation,
+    timeout: TimeoutKind,
+) -> Result<HookReply, HookError> {
     match end {
         CallEnd::Done { result, record } => match kind {
             HookKind::Guard if result != "null" => Err(HookError::Failed("a guard returned a value; it can only reject".to_string())),
@@ -470,9 +502,9 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
             _ => Err(HookError::Threw { message, stack: generation.map_stack(&stack) }),
         },
         CallEnd::OutOfMemory => Err(HookError::OutOfMemory),
-        CallEnd::Timeout(_) => Err(HookError::Timeout),
+        CallEnd::Timeout(_) => Err(HookError::Timeout(timeout)),
         CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
-        CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation),
+        CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation, timeout),
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }

@@ -9,6 +9,9 @@ use ferrobase_data::HookTimer;
 /// The name of each runtime thread (`ferrobase_log::thread` in `ferrobase-js`): `advance` moves its CPU clock.
 const RUNTIME_THREAD: &str = "ferrobase-js";
 
+/// The name of the writer thread (`ferrobase_spawn::thread` in `database.rs`): a hook of a scripted session runs on it.
+const WRITER_THREAD: &str = "ferrobase-writer";
+
 /// The time is the time of its creation plus what the test added with `advance` or `advance_wall`. The CPU clock of a
 /// thread is zero plus what the test added for the name of the thread with `advance` or `advance_cpu_of`.
 pub struct TestTimer {
@@ -36,6 +39,13 @@ impl TestTimer {
         let mut clocks = self.clocks.lock().unwrap();
         clocks.wall += by;
         clocks.cpu.push((RUNTIME_THREAD.to_owned(), by));
+    }
+
+    /// Moves the wall clock and the CPU clock of the writer thread forward by `by`: the time of a hook of a scripted
+    /// session (`Scripted::timed`), which runs on the writer thread, on the CPU.
+    pub fn advance_writer(&self, by: Duration) {
+        self.advance_wall(by);
+        self.advance_cpu_of(WRITER_THREAD, by);
     }
 
     /// Moves only the wall clock forward by `by`: the time of a hook that waits off the CPU.

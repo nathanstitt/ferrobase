@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
-    Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User,
-    WriteError, write_error,
+    Authority, Busy, Commit, Database, DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable,
+    HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest,
+    TxServer, User, WriteError, write_error,
 };
 
 use crate::after::{self, Backlog};
@@ -2070,7 +2070,8 @@ impl Pool {
                     input: HookInput::Guard { user: user.clone(), values: values.clone(), old: stored.clone() },
                     origin: origin.clone(),
                 };
-                match session.call(call, &mut reader, deadline) {
+                // Transitional: the guards of a client batch keep their wall deadline, with no CPU budget.
+                match session.call(call, &mut reader, HookDeadline { cpu: None, wall: deadline }).reply {
                     Ok(HookReply::Done) => {}
                     Ok(HookReply::Record(_)) => {
                         tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a record");
@@ -2081,7 +2082,7 @@ impl Pool {
                     }
                     Err(error) => {
                         let thrown = error.thrown();
-                        let error = write_error(error, limit, collection);
+                        let error = write_error(error, (limit, limit), collection);
                         match (&error, thrown) {
                             (WriteError::HookTimeout { limit }, _) => {
                                 tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");
