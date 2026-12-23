@@ -290,7 +290,6 @@ async fn a_copy_has_its_rows() {
     assert_eq!(text_of(&thread_row, "subject"), "the plan");
 
     let state = fx.one(STATES, eq("message", &meta.id));
-    assert_eq!(state.get("user"), Some(&Value::Null), "a received copy is shared: no user");
     assert_eq!(text_of(&state, "folder"), fx.specials(&fx.ann_box).inbox);
     assert_eq!(text_of(&state, "mailbox"), fx.ann_box);
     assert_eq!(text_of(&state, "thread"), thread);
@@ -854,8 +853,8 @@ fn reads(fx: &Fx, user: &str, collection: &str, id: &str) -> bool {
     fx.h.as_user(user).get(collection, id).ok().flatten().is_some()
 }
 
-/// DS1: a copy to a mailbox with two members writes one state row (no `user`) and one `thread_states` row; both members
-/// read that one row. A reply in the thread adds one state row, and the thread keeps one summary.
+/// DS1: a copy to a mailbox with two members writes one state row and one `thread_states` row; both members read that
+/// one row. A reply in the thread adds one state row, and the thread keeps one summary.
 #[tokio::test]
 async fn a_copy_writes_one_state_and_one_summary() {
     let fx = fixture().await;
@@ -863,7 +862,6 @@ async fn a_copy_writes_one_state_and_one_summary() {
     let first = fx.copy(&message("o1@x", "One", None, &[], "one"), &inbox(&fx.ann_box), &meta("o1", T0)).await.expect("the copy");
     let thread = fx.thread_of(&first);
     let state = fx.one(STATES, eq("message", &test_id("o1")));
-    assert_eq!(state.get("user"), Some(&Value::Null), "a shared row has no user");
     let state_id = text_of(&state, "id").to_string();
     for user in [&fx.ann, &fx.bob] {
         assert!(reads(&fx, user, STATES, &state_id), "each member reads the one state row");
@@ -880,11 +878,11 @@ async fn a_copy_writes_one_state_and_one_summary() {
     assert_eq!(fx.rows(THREAD_STATES, eq("mailbox", &fx.ann_box)).len(), 1, "one summary for each thread");
 }
 
-/// DS2: a draft is its author's: its state has `user` = the author, it is in Drafts, and it has no thread. The quota
-/// counts it. A received copy of the same bytes is not a duplicate of the draft; a second draft of the same bytes by its
-/// author is; a draft of another member is not.
+/// DS2 and D5: a draft is shared by the members of its mailbox: its state row is in Drafts and has no thread, and each
+/// member reads the draft and its state row. The quota counts it. A received copy of the same bytes is not a duplicate of
+/// the draft; a second draft of the same bytes is, by its author and by another member.
 #[tokio::test]
-async fn a_draft_is_its_authors_and_has_no_thread() {
+async fn a_draft_is_shared_and_has_no_thread() {
     let fx = fixture().await;
     add_bob_to_ann(&fx);
     let raw = message("dr1@x", "Draft", None, &[], "a draft");
@@ -895,21 +893,41 @@ async fn a_draft_is_its_authors_and_has_no_thread() {
     let row = fx.get(MESSAGES, &test_id("dr1")).expect("the draft row");
     assert_eq!((row.get("thread"), text_of(&row, "direction")), (Some(&Value::Null), "draft"));
     let state = fx.one(STATES, eq("message", &test_id("dr1")));
-    assert_eq!(text_of(&state, "user"), fx.ann, "the state of a draft is its author's");
     assert_eq!(state.get("thread"), Some(&Value::Null));
     assert_eq!(text_of(&state, "folder"), fx.specials(&fx.ann_box).drafts);
+    assert_eq!(state.get("draft"), Some(&Value::Bool(true)), "the stored draft flag of a draft");
     assert!(fx.rows(THREADS, eq("mailbox", &fx.ann_box)).is_empty(), "a draft makes no thread");
     let mailbox = fx.mailbox(&fx.ann_box);
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size_i64(&blob), 1));
-    assert!(reads(&fx, &fx.ann, MESSAGES, &test_id("dr1")), "the author reads the draft");
-    assert!(!reads(&fx, &fx.bob, MESSAGES, &test_id("dr1")), "another member does not");
+    let state_id = text_of(&state, "id").to_string();
+    for user in [&fx.ann, &fx.bob] {
+        assert!(reads(&fx, user, MESSAGES, &test_id("dr1")), "each member reads the draft");
+        assert!(reads(&fx, user, STATES, &state_id), "each member reads its state row");
+    }
 
     let received = fx.copy(&raw, &inbox(&fx.ann_box), &meta("in1", T0 + 1)).await.expect("a received copy");
     assert!(matches!(&received, CopyOutcome::Stored { message, .. } if *message == test_id("in1")), "{received:?}");
     let again = fx.copy(&raw, &drafts, &draft_meta("dr2", &fx.ann, T0 + 2)).await.expect("the same draft again");
     assert_eq!(again, CopyOutcome::Duplicate { message: test_id("dr1") });
     let bobs = fx.copy(&raw, &drafts, &draft_meta("dr3", &fx.bob, T0 + 3)).await.expect("bob's draft");
-    assert_eq!(bobs, CopyOutcome::Stored { message: test_id("dr3"), thread: None }, "a draft of another author is not a duplicate");
+    assert_eq!(bobs, CopyOutcome::Duplicate { message: test_id("dr1") }, "a draft of another member of the mailbox is a duplicate");
+}
+
+/// D5, the scope: a draft is a duplicate only of a draft of its own mailbox. A draft in bob's mailbox with the bytes of a
+/// draft in ann's mailbox is stored, and does not answer with the id of ann's draft. The twin: a second draft of the same
+/// bytes in ann's mailbox is a duplicate.
+#[tokio::test]
+async fn a_draft_in_another_mailbox_is_not_a_duplicate() {
+    let fx = fixture().await;
+    let raw = message("dm1@x", "Draft", None, &[], "a draft");
+    let ann_drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
+    let first = fx.copy(&raw, &ann_drafts, &draft_meta("dm1", &fx.ann, T0)).await.expect("ann's draft");
+    assert_eq!(first, CopyOutcome::Stored { message: test_id("dm1"), thread: None });
+    let bob_drafts = target_in(&fx.bob_box, SpecialFolder::Drafts, true);
+    let other = fx.copy(&raw, &bob_drafts, &draft_meta("dm2", &fx.bob, T0 + 1)).await.expect("bob's draft");
+    assert_eq!(other, CopyOutcome::Stored { message: test_id("dm2"), thread: None }, "a draft of another mailbox is stored");
+    let again = fx.copy(&raw, &ann_drafts, &draft_meta("dm3", &fx.ann, T0 + 2)).await.expect("ann's draft again");
+    assert_eq!(again, CopyOutcome::Duplicate { message: test_id("dm1") }, "the twin");
 }
 
 /// DS3: a draft writes no thread and no summary, also when it replies to a message of a thread.
@@ -1003,10 +1021,10 @@ async fn a_delete_removes_the_message_for_each_member_and_frees_the_quota() {
     assert_eq!(fx.one(THREAD_STATES, eq("thread", &thread)), summary, "a draft delete changes no summary");
 }
 
-/// DS6 (S2 review F4): on each store path (a delivery, a Sent copy, a draft) `states.user` is `sent_by` exactly when the
-/// message is a draft, and null otherwise.
+/// DS6 and D7: on each store path (a delivery, a Sent copy, a draft) the state row has no thread exactly when its message
+/// is a draft (`thread` null is the draft marker of a state row).
 #[tokio::test]
-async fn the_state_user_is_the_author_only_of_a_draft() {
+async fn a_state_has_no_thread_exactly_for_a_draft() {
     let fx = fixture().await;
     let received = fx.copy(&message("v1@x", "In", None, &[], "in"), &inbox(&fx.ann_box), &meta("v1", T0)).await;
     assert!(matches!(received, Ok(CopyOutcome::Stored { .. })), "{received:?}");
@@ -1018,9 +1036,13 @@ async fn the_state_user_is_the_author_only_of_a_draft() {
 
     let states = fx.rows(STATES, eq("mailbox", &fx.ann_box));
     assert_eq!(states.len(), 3, "a state row for each path: {states:?}");
-    for state in &states {
-        let message = fx.get(MESSAGES, text_of(state, "message")).expect("the message");
-        let expected = if text_of(&message, "direction") == "draft" { message.get("sent_by").cloned() } else { Some(Value::Null) };
-        assert_eq!(state.get("user").cloned(), expected, "{message:?}");
-    }
+    let no_thread: BTreeSet<String> = states
+        .iter()
+        .filter(|state| state.get("thread") == Some(&Value::Null))
+        .map(|state| text_of(state, "message").to_string())
+        .collect();
+    let drafts: BTreeSet<String> =
+        fx.rows(MESSAGES, eq("direction", "draft")).iter().map(|message| text_of(message, "id").to_string()).collect();
+    assert_eq!(no_thread, drafts, "the state rows with no thread are those of the drafts");
+    assert_eq!(drafts, BTreeSet::from([test_id("v3")]), "the one draft");
 }

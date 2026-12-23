@@ -20,8 +20,8 @@ use ferrobase::calls_service::{LiveCalls, PoolSource, RustFunctions};
 use ferrobase::routes_http::RouteSettings;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{
-    Busy, CollectionName, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, PackageAccess, PackageName,
-    Peers, Row, ServerCode, TxServer, User, Value as RowValue, WriteError,
+    Busy, CollectionName, HookCall, HookDeadline, HookError, HookInput, HookOutcome, HookReply, HookSession, HookTable, Op, Operation,
+    PackageAccess, PackageName, Peers, Row, ServerCode, TxServer, User, Value as RowValue, WriteError,
 };
 use ferrobase_js::{PackageSecretError, PackageSecrets};
 use ferrobase_packages::rust_package::{PackageContext, RustPackage};
@@ -66,7 +66,13 @@ impl HookSession for TestSession {
         &self.table
     }
 
-    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: std::time::Instant) -> Result<HookReply, HookError> {
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: self.answer(call), cpu: std::time::Duration::ZERO }
+    }
+}
+
+impl TestSession {
+    fn answer(&self, call: HookCall) -> Result<HookReply, HookError> {
         let HookInput::Before { record, .. } = call.input else { return Ok(HookReply::Done) };
         if record.get("title") == Some(&RowValue::Text(HELD.into())) {
             let _ = self.hold.started.send(());

@@ -60,10 +60,11 @@ pub use cron::CronRow;
 pub use database::{
     BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
     DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, FOLLOW_LIMIT, FollowError, FollowRead, HookTimer,
-    MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OldRow, Op, OpenError, OperationError, Options, QueryError, Readers,
-    RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport,
-    UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
-    ensure_backup_owner_id, raise_unstamped, replace_backup_owner_id, replace_database_id, replace_database_id_in, timer_is_held,
+    MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NextGeneration, OldRow, Op, OpenError, OperationError, Options, Page, PageAfter, QueryError,
+    Readers, RequestFault, Resume, ResumeRefusal, RowLimits, RowLimitsInvalid, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL,
+    TrimReport, UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
+    ensure_backup_owner_id, page_after_range, raise_unstamped, replace_backup_owner_id, replace_database_id, replace_database_id_in,
+    timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -109,8 +110,9 @@ pub use search::{
 };
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
-    Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
-    Operation, Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
+    Busy, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession, HookTable,
+    JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer, Written,
+    write_error,
 };
 pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};

@@ -607,6 +607,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.hookLimitMs" => plain(millis(code.hook_limit)),
         "serverCode.beforeCommitLimitMs" => plain(millis(code.before_commit_limit)),
         "serverCode.transactionHookLimitMs" => plain(millis(code.transaction_hook_limit)),
+        // It follows `serverCode.transactionHookLimitMs` (ruling 5 of lane hook-limit-cpu).
+        "serverCode.hookWallLimitMs" => derived(millis(code.hook_wall_limit)),
         "serverCode.guardLimitMs" => plain(millis(code.guard_limit)),
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),

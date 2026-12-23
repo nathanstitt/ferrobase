@@ -31,6 +31,10 @@ pub const DEFAULT_TLS_PORT: u16 = 8443;
 /// The path of the CA certificate on each listener (spec 14 of 5e).
 pub const CA_PATH: &str = "/__ferrobase/dev/ca.pem";
 
+/// The path of the port of the HTTPS listeners on each listener: `{"port":<n>}`. A native debug app reads it from the
+/// dev server that its bundle came from, so a server with `--tls-port 0` needs no port fixed in the bundle.
+pub const TLS_PORT_PATH: &str = "/__ferrobase/dev/tls-port";
+
 /// The streams whose handshake is done and that the server did not take yet. When the queue is full, the task that
 /// accepts connections waits.
 const READY_QUEUE: usize = 64;

@@ -186,9 +186,9 @@ pub const DECL: PackageDecl = PackageDecl {
     client: None,
     wrapped_tables: &[],
     // The history of each message: who read, flagged, moved, labelled or expunged it. After an expunge the members of
-    // the mailbox read its rows (the parent). The read rule of `mailboxes` (a member) is implied by the read rule of
-    // `states` (a member, and the author of a draft), so a shared row's history reaches no new reader; a deleted
-    // draft's history reaches the members (design of the audit log, section 5.2, accepted).
+    // the mailbox read its rows (the parent). The read rule of `mailboxes` (a member) is the read rule of `states` (a
+    // member; a draft is shared by the members of its mailbox), so the history of a deleted row reaches no new reader
+    // (design of the audit log, section 5.2, accepted).
     audit: &[AuditDecl {
         collection: "states",
         fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],

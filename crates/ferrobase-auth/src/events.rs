@@ -116,9 +116,20 @@ pub fn record(tx: &Transaction<'_>, event: &str, fields: EventFields<'_>) -> Aut
         None => None,
     };
     let detail = Value::Object(detail).to_string();
+    // `subject_superuser` is read in this transaction. A demotion or a delete of a superuser updates `users` before it
+    // writes its event, and the trigger `users_auth_change_superuser` writes `superuser_removed` to `_auth_changes`
+    // in the same transaction; the writer empties that table only after the commit. A change row that is not yet
+    // drained can mark a later row too: that hides a row from a manager, never shows one.
+    // `impersonation` is 1 when the session of the row is an impersonation session. The row keeps the mark: the trim
+    // deletes an ended session row long before the row of the event goes, and a manager must not read the address of
+    // the superuser then. The start inserts the session before its event, and the stop ends it, so both are marked.
     tx.execute(
-        "INSERT INTO _auth_events (at, event, user, actor, session, api_token, ip, user_agent, detail) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO _auth_events (at, event, user, actor, session, api_token, ip, user_agent, detail, subject_superuser, \
+         impersonation) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+         CASE WHEN ?3 IS NOT NULL AND (EXISTS (SELECT 1 FROM users WHERE id = ?3 AND superuser = 1) \
+         OR EXISTS (SELECT 1 FROM _auth_changes WHERE user = ?3 AND kind = 'superuser_removed')) THEN 1 ELSE 0 END, \
+         CASE WHEN ?5 IS NOT NULL AND EXISTS (SELECT 1 FROM _sessions WHERE id = ?5 AND kind = 'impersonation') THEN 1 ELSE 0 END)",
         params![fields.at, event, fields.user, actor, fields.session, fields.api_token, fields.source.ip, fields.source.user_agent, detail],
     )
     .map_err(|error| AuthError::storage(format!("the event {event} cannot be written: {error}")))?;

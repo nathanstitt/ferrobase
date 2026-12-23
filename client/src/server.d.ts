@@ -15,6 +15,7 @@
 // sandbox. Install only packages that you trust.
 
 declare module 'ferrobase:server' {
+    import type { EventFilter, EventPage } from '@ferrobase/client/auth/events'
     import type { FieldRef, Filter } from '@ferrobase/client/filter'
     import type { RpcFunction } from '@ferrobase/client/rpc'
     import type { CollectionHandle, ferrobaseSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
@@ -200,8 +201,8 @@ declare module 'ferrobase:server' {
     /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
     export interface AdminDb extends Db {
         /**
-         * The same full authority, and the rules of full authority; the audit log records each write of it with `userId`
-         * as its actor (`actor_kind` `user`). Use it when server code does a user's action with full authority. A write
+         * The same full authority, and the rules of full authority; the record audit log (the `audit` collection) records
+         * each write of it with `userId` as its actor (`actor_kind` `user`). Use it when server code does a user's action with full authority. A write
          * fails with `unknown_actor` and rolls back unless `userId` is the id of an enabled, not-deleted user. It has no `as`.
          */
         withActor(userId: string): Omit<Db, 'as'>
@@ -350,6 +351,30 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * `ctx.auth` of a route and of a function of `rpc.define`. It acts for the caller: the server reads the caller's session
+     * again at each call. Jobs, hooks, `after`, cron, seeds, data steps, listeners and channel rules have no `ctx.auth`, and
+     * `ctx.admin` has no read of the auth event log. The auth event log (`_auth_events`) is not the record audit log
+     * (the `audit` collection).
+     */
+    export interface AuthContext {
+        /**
+         * A page of the auth event log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
+         * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
+         * a manager may read). The answer is the JSON of R48.
+         *
+         * A filter that is not a plain object (such as a string), or a filter field of a wrong type, throws a `TypeError`
+         * (no code); `undefined` and `null` are no filter. An unknown field or a bad value throws
+         * `invalid_request`. Other codes: `forbidden` (no manager or superuser, an API token caller, or a session that is
+         * not a sign-in or an impersonation session), `rate_limited` (600 calls in 5 minutes for each user),
+         * `session_ended` (the caller's session ended), `server_busy` (the caller could not be read again, or the server is
+         * stopping), `limit_exceeded` (past the cap of reads in flight in one call), `server_error` (a server fault; the log
+         * has the cause), and `unavailable_here` (a public route with no caller, a `ctx.auth` kept and called in a call
+         * that has no caller, or a server with no auth service).
+         */
+        events(filter?: EventFilter): Promise<EventPage>
+    }
+
+    /**
      * The context of a route. `user` is the signed-in user; a route with `{ public: true }` also takes a request with none, so
      * its `user` can be null. `db` reads and writes with the rules of `user`; `admin.db` has full authority. `params` has the
      * decoded value of each `:name` and `*name` of the path (a rest is its segments joined with `/`); `route` is the pattern.
@@ -358,6 +383,8 @@ declare module 'ferrobase:server' {
         readonly user: Public extends true ? User | null : User
         readonly db: UserDb & ReadDb
         readonly admin: { readonly db: AdminDb }
+        /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
+        readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
     }
@@ -396,6 +423,8 @@ declare module 'ferrobase:server' {
         readonly db: Db
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
+        /** The read of the auth event log for the caller. */
+        readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
     }

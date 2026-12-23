@@ -455,6 +455,9 @@ pub(crate) struct Backend {
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
     /// operation of `serve`, and each Rust package publishes through it.
     pub channels: Arc<HubChannels>,
+    /// The call service that the hub of a `dev` backend has, which the v1 data API of `dev` uses too. `NoCalls` until
+    /// [`start_backend_with`] attaches it; `serve` keeps its own.
+    pub calls: Arc<dyn ferrobase_sync::calls::Calls>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -721,7 +724,7 @@ pub(crate) fn start_backend_with(
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
     let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert };
-    let backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
+    let mut backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
     let pool = backend.pool.clone();
@@ -735,11 +738,13 @@ pub(crate) fn start_backend_with(
             .with_rust(backend.rust_channels.clone())
             .with_code(code.clone()),
     ));
-    backend.hub.attach_calls(Arc::new(
+    // The v1 data API of `dev` calls the same service (plan remote-cli-1, Task 13).
+    backend.calls = Arc::new(
         crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
             .with_rust(backend.rust_functions.clone())
             .with_code(code),
-    ));
+    );
+    backend.hub.attach_calls(backend.calls.clone());
     Ok(backend)
 }
 
@@ -801,6 +806,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_files(services.files.clone());
     // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
     pool.attach_mail(services.mail.clone());
+    // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
+    pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
@@ -1087,6 +1094,7 @@ pub(crate) fn finish_backend(
                 rust_channels,
                 commit,
                 channels,
+                calls: Arc::new(ferrobase_sync::calls::NoCalls),
             })
         }
         Err(failure) => {

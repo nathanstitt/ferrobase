@@ -63,7 +63,7 @@ const SLIM_COLLECTIONS: [&str; 7] = [STATES, GROUP_MEMBERS, DOMAINS, DOMAIN_GROU
 
 /// The fields of a row that a task or a receiver of [`MailInstance::changes`] reads: the rows of a batch hold only these
 /// (no body, no address text). `_version` 1 marks a new row.
-const SLIM_FIELDS: [&str; 4] = ["user", "thread", "mailbox", "_version"];
+const SLIM_FIELDS: [&str; 3] = ["thread", "mailbox", "_version"];
 
 /// True when `batch` has, after `after`, a change that runs the reconciler: a change of [`RECONCILE_INPUTS`], or a new
 /// row of [`RECONCILE_NEW_ROWS`].
@@ -409,8 +409,8 @@ fn full_pass_blocking(inst: &MailInstance, task: FollowTask, stopped: &dyn Fn() 
 /// A deleted state row is not a step of the task: every state delete computes its summary in the same transaction (S3/S4
 /// review item 4). The paths that delete a state row are `delete_message` (the state goes by cascade, and the summary
 /// of its thread is computed again in its write and once more after its commit), the delete of a folder (only an empty folder, which holds no state),
-/// and the delete of a mailbox or a thread (its summaries go by cascade too). The delete of a user takes only the
-/// state rows of its drafts, which are in no summary. A new path that deletes a state row must keep this invariant.
+/// and the delete of a mailbox or a thread (its summaries go by cascade too). The delete of a user takes no state row
+/// (the user row stays, core spec 6a), and nor does its purge (a message keeps its row; `sent_by` goes null). A new path that deletes a state row must keep this invariant.
 fn threads_batch(inst: &MailInstance, batch: &ChangeBatch, after: u64, stopped: &dyn Fn() -> bool) -> Result<Step, Failed> {
     let mut threads = BTreeSet::new();
     for change in changes_in(batch, after, &[STATES]) {

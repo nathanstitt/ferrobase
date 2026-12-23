@@ -16,8 +16,8 @@ use ferrobase_data::{
 };
 use ferrobase_js::{Bundle, JobSettings, Jobs, Lease, Pool, PoolSettings};
 use support::{
-    CALL_MEMORY, MemoryTx, POOL_PRELUDE, TestTimer, before_create, call_on_thread, far, job_result, note, on_thread, pool_schema,
-    pool_settings, seen, shared_settings, spawn_job, tokio_runtime, wait_for, within_guard,
+    CALL_MEMORY, CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, before_create, call_on_thread, far, job_result, note, on_thread,
+    pool_schema, pool_settings, seen, shared_settings, spawn_job, tokio_runtime, wait_for, within_guard,
 };
 
 /// A bundle of `POOL_PRELUDE` + `body` with the build id `build_id`.
@@ -59,7 +59,7 @@ fn title_of(result: Result<HookReply, ferrobase_data::HookError>) -> Option<Valu
 }
 
 fn title(lease: &mut Lease) -> Option<Value> {
-    title_of(ferrobase_data::HookSession::call(lease, before_create(note("n", "x")), &mut MemoryTx::default(), far()))
+    title_of(lease.call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far()))
 }
 
 fn text(value: &str) -> Option<Value> {

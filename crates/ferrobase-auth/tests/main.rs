@@ -5,6 +5,7 @@
 mod log_lines;
 
 mod account;
+mod api_token_ops;
 mod api_tokens;
 mod app_open;
 mod app_password_revoke;
@@ -19,6 +20,7 @@ mod control_extra;
 mod csrf;
 mod deleted_sign_in;
 mod events;
+mod events_read;
 mod groups;
 mod guard;
 mod http1_only;
@@ -55,6 +57,7 @@ mod sign_in;
 mod socket;
 mod stepup;
 mod tls_store;
+mod token_current;
 mod totp;
 mod trim;
 mod whole;

@@ -378,6 +378,28 @@ fn class_l_counts_each_connection_by_address() {
     }
 }
 
+/// Class G by user id (the server call `ctx.auth.events`): 600 in 5 minutes for each user; another user and an address
+/// have their own counts; no other class counts a user id; `Debug` does not print the id.
+#[test]
+fn class_g_counts_each_call_by_user_id() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let user = ThrottleKey::User("01USERAAAAAAAAAAAAAAAAAAAA".to_string());
+    for _ in 0..600 {
+        throttle.check(LimitClass::G, &user).expect("below the limit");
+    }
+    let retry = limited(throttle.check(LimitClass::G, &user));
+    assert!((1..=5 * 60).contains(&retry), "{retry}");
+    throttle.check(LimitClass::G, &ThrottleKey::User("01USERBBBBBBBBBBBBBBBBBBBB".to_string())).expect("another user is not counted");
+    throttle.check(LimitClass::G, &address("198.51.100.7")).expect("an address is not counted");
+    for class in [LimitClass::A, LimitClass::M, LimitClass::R, LimitClass::L] {
+        throttle.check(class, &user).expect("only class G counts a user id");
+    }
+    clock.advance(Duration::from_secs(5 * 60));
+    throttle.check(LimitClass::G, &user).expect("the window passed");
+    assert_eq!(format!("{user:?}"), "User(..)");
+}
+
 #[test]
 fn class_l_window_opens_on_the_clock() {
     let clock = TestClock::at(1_700_000_000_000);
@@ -525,7 +547,7 @@ async fn odd_inputs_get_a_code() {
         ("R44", "DELETE".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
         ("R46", "POST".to_string(), "/admin/users/{id}/mfa-reset", RouteAuth::Manager, LimitClass::G),
         ("R47", "POST".to_string(), "/admin/users/{id}/sign-out", RouteAuth::Manager, LimitClass::G),
-        ("R48", "GET".to_string(), "/admin/events", RouteAuth::Superuser, LimitClass::G),
+        ("R48", "GET".to_string(), "/admin/events", RouteAuth::Manager, LimitClass::G),
         ("R24", "POST".to_string(), "/mfa/verify", RouteAuth::Pending, LimitClass::P),
         ("R25", "POST".to_string(), "/mfa/enrol/start", RouteAuth::Pending, LimitClass::P),
         ("R26", "POST".to_string(), "/mfa/enrol/confirm", RouteAuth::Pending, LimitClass::P),
@@ -547,6 +569,8 @@ async fn odd_inputs_get_a_code() {
         ("R37", "POST".to_string(), "/oauth/exchange", RouteAuth::None, LimitClass::T),
         ("R38", "DELETE".to_string(), "/identities/{id}", RouteAuth::Step, LimitClass::G),
         ("R54", "POST".to_string(), "/app-passwords", RouteAuth::Step, LimitClass::G),
+        ("R55", "GET".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
+        ("R56", "DELETE".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -1301,8 +1325,9 @@ async fn impersonate_odd_inputs(auth: &TestAuth) {
     assert_eq!(started.status, 200, "the positive control: {started:?}");
 }
 
-/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32) and the create of an app password (R54,
-/// plan dav-1a), with a user's new session, and the positive controls.
+/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32), the create of an app password (R54,
+/// plan dav-1a) and the routes of the calling API token (R55, R56: a session is refused), with a user's new session,
+/// and the positive controls (R55 and R56 with a token: `tests/token_current.rs`).
 async fn token_odd_inputs(auth: &TestAuth) {
     let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
     let user = auth.make_user("member").await;
@@ -1350,6 +1375,10 @@ async fn token_odd_inputs(auth: &TestAuth) {
         app("R54: an unknown scope", json!({"name": "a", "scopes": ["hunter2"]}), 422, "invalid_scope"),
         app("R54: an unknown field", json!({"name": "a", "hunter2": 1}), 400, "invalid_request"),
         ("R54: no bearer", "POST", "/api/auth/app-passwords".into(), json_body(json!({"name": "a"})), false, (401, "invalid_token")),
+        ("R55: no bearer", "GET", "/api/auth/tokens/current".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R55: a session", "GET", "/api/auth/tokens/current".into(), Vec::new(), true, (403, "not_allowed")),
+        ("R56: no bearer", "DELETE", "/api/auth/tokens/current".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R56: a session", "DELETE", "/api/auth/tokens/current".into(), Vec::new(), true, (403, "not_allowed")),
     ];
     for (what, method, path, body, with_token, (status, expected)) in rows {
         let mut client = auth.http();
@@ -1932,6 +1961,14 @@ async fn admin_odd_inputs(auth: &TestAuth, bad_bearer: &[(&'static str, Vec<u8>)
         get("R48: a user of 10 000 characters", &format!("/api/auth/admin/events?user={}", "u".repeat(10_000)), 400, "invalid_request"),
         get("R48: a negative before", "/api/auth/admin/events?before=-1", 400, "invalid_request"),
         get("R48: an unknown parameter", "/api/auth/admin/events?after=1", 400, "invalid_request"),
+        get("R48: a since that is text", "/api/auth/admin/events?since=abc", 400, "invalid_request"),
+        get("R48: an until that is text", "/api/auth/admin/events?until=abc", 400, "invalid_request"),
+        get("R48: a since of 0", "/api/auth/admin/events?since=0", 400, "invalid_request"),
+        get("R48: an until over i64", "/api/auth/admin/events?until=9223372036854775808", 400, "invalid_request"),
+        get("R48: since equal to until", "/api/auth/admin/events?since=5&until=5", 400, "invalid_request"),
+        get("R48: since after until", "/api/auth/admin/events?since=6&until=5", 400, "invalid_request"),
+        get("R48: since two times", "/api/auth/admin/events?since=1&since=2", 400, "invalid_request"),
+        get("R48: until two times", "/api/auth/admin/events?until=1&until=2", 400, "invalid_request"),
         ("R48: no bearer", "GET", "/api/auth/admin/events".into(), Vec::new(), false, vec![], (401, "invalid_token")),
     ];
     assert!(rows.len() >= 5);
@@ -1957,6 +1994,7 @@ async fn admin_odd_inputs(auth: &TestAuth, bad_bearer: &[(&'static str, Vec<u8>)
         ("GET", "/api/auth/admin/users?limit=100".to_string(), Vec::new(), 200),
         ("GET", format!("/api/auth/admin/users?after={}&limit=1", target.id), Vec::new(), 200),
         ("GET", format!("/api/auth/admin/events?user={}&event=sign_in&before=1000&limit=5", root.id), Vec::new(), 200),
+        ("GET", "/api/auth/admin/events?since=1&until=9223372036854775807".to_string(), Vec::new(), 200),
         ("PATCH", user.clone(), json_body(json!({"name": "B", "role": "guest", "disabled": false})), 200),
         ("POST", format!("{user}/sign-out"), json_body(json!({})), 204),
         ("DELETE", user.clone(), Vec::new(), 204),

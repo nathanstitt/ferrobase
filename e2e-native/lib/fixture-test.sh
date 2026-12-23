@@ -131,6 +131,46 @@ for url in 'http://127.0.0.1:0/' 'http://127.0.0.1:65536/' 'http://127.0.0.1:080
     if dev_ready_port "{\"event\":\"ready\",\"url\":\"$url\"}" > /dev/null; then status=1; else status=0; fi
     check "no port from the ready URL $url" "$status"
 done
+# The TLS port of trust-check.sh (`--tls-port 0`): from the `tlsUrl` of the same ready line.
+check "the TLS port of a ready line" \
+    "$([ "$(dev_ready_tls_port '{"event":"ready","url":"http://127.0.0.1:53017","tlsUrl":"https://127.0.0.1:53018"}')" = 53018 ] && echo 0 || echo 1)"
+for line in '{"event":"ready","url":"http://127.0.0.1:53017"}' '{"event":"building","tlsUrl":"https://127.0.0.1:53018"}' \
+    'not json' ''; do
+    if dev_ready_tls_port "$line" > /dev/null; then status=1; else status=0; fi
+    check "no TLS port from the line '$line'" "$status"
+done
+for url in 'https://127.0.0.1:0' 'https://127.0.0.1:65536' 'https://127.0.0.1:08443' 'https://127.0.0.1' \
+    'http://127.0.0.1:8443' 'https://192.168.1.2:8443' 'https://127.0.0.1:84a'; do
+    if dev_ready_tls_port "{\"event\":\"ready\",\"tlsUrl\":\"$url\"}" > /dev/null; then status=1; else status=0; fi
+    check "no TLS port from the ready tlsUrl $url" "$status"
+done
+
+# The adb reverses of a run (dev_reverse, unreverse): each port is recorded before its reverse, and unreverse removes
+# each one, on the device of the run only (adb_device). A stand-in adb_device records the calls.
+ADB_CALLS="$WORK/adb-calls"
+ADB_FAILS=
+adb_device() {
+    printf '%s\n' "$*" >> "$ADB_CALLS"
+    [ "$*" != "$ADB_FAILS" ]
+}
+: > "$ADB_CALLS"
+dev_reverse 53017 && dev_reverse 53018
+check "dev_reverse reverses each port to the same port" \
+    "$([ "$(cat "$ADB_CALLS")" = "$(printf '%s\n' 'reverse tcp:53017 tcp:53017' 'reverse tcp:53018 tcp:53018')" ] && echo 0 || echo 1)"
+ADB_FAILS='reverse tcp:53019 tcp:53019'
+if dev_reverse 53019; then status=1; else status=0; fi
+check "a failed reverse is a failure of dev_reverse" "$status"
+check "a failed reverse is still recorded (adb can have made it)" \
+    "$([ "${REVERSED_PORTS[*]}" = '53017 53018 53019' ] && echo 0 || echo 1)"
+: > "$ADB_CALLS"
+unreverse
+check "unreverse removes each reverse of the run" \
+    "$([ "$(cat "$ADB_CALLS")" = "$(printf '%s\n' 'reverse --remove tcp:53017' 'reverse --remove tcp:53018' 'reverse --remove tcp:53019')" ] && echo 0 || echo 1)"
+: > "$ADB_CALLS"
+unreverse
+check "a second unreverse removes nothing" "$([ ! -s "$ADB_CALLS" ] && echo 0 || echo 1)"
+unset -f adb_device
+
 PREFS=$(android_dev_host_prefs localhost:53017)
 check "the preferences set debug_http_host" "$([[ "$PREFS" == *'<string name="debug_http_host">localhost:53017</string>'* ]] && echo 0 || echo 1)"
 if android_dev_host_prefs "localhost:1'</string>" > /dev/null; then status=1; else status=0; fi

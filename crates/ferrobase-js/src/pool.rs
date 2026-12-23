@@ -12,12 +12,13 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
-    Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User,
-    WriteError, write_error,
+    Authority, Busy, Commit, Database, DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable,
+    HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest,
+    TxServer, User, WriteError, write_error,
 };
 
 use crate::after::{self, Backlog};
+use crate::auth_events::AppAuthEvents;
 use crate::channels::AppChannels;
 use crate::convert::AppConvert;
 use crate::egress::{Egress, EgressSettings};
@@ -707,6 +708,8 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
+    /// The read of the audit log of `ctx.auth.events` (`attach_auth_events`).
+    auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
@@ -814,6 +817,7 @@ impl Pool {
             channels: Mutex::new(None),
             push: Mutex::new(None),
             convert: Mutex::new(None),
+            auth_events: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1359,6 +1363,17 @@ impl Pool {
     /// Gives the pool the push service of `push` (plan 1e-7). With none attached, `push.send` throws `unavailable_here`.
     pub fn attach_push(&self, push: Arc<dyn AppPush>) {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
+    }
+
+    /// Gives the pool the read of the audit log of `ctx.auth.events` (the read of the audit log by managers, Task 4). With
+    /// none attached, `ctx.auth.events` throws `unavailable_here`.
+    pub fn attach_auth_events(&self, events: Arc<dyn AppAuthEvents>) {
+        *self.auth_events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// The attached read of the audit log.
+    pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
+        self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the services of the seed calls (plan 4d): `ctx.users` and `ctx.assets`. With none attached, a seed
@@ -1980,6 +1995,24 @@ impl ServerCode for Pool {
 }
 
 impl Pool {
+    /// `guard_until` for the tests of the guards (feature `test-support`): the guards of `ops` of `user`, which also end
+    /// at `until` on the clock of the pool's timer, as for a `db.as(user)` write of a call.
+    ///
+    /// # Errors
+    ///
+    /// As `guard_until`.
+    #[cfg(feature = "test-support")]
+    pub fn guard_until_for_tests(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        ops: &[Op],
+        old: &[Option<Row>],
+        until: Instant,
+    ) -> Result<(), WriteError> {
+        self.guard_until(session, user, "guard-until-test", ops, old, until)
+    }
+
     /// `ServerCode::guard` for a `db.as(user)` write of a call on a shared thread: the guards also end at the end of
     /// the call, `until` on the clock of the pool's timer (part 1 fixes, M6), so that a guard does not hold its write
     /// runtime after the call ended.
@@ -2024,6 +2057,11 @@ impl Pool {
     }
 
     /// The guards of `ServerCode::guard`; `call_end` (on the clock of `session_now`) also ends the guards of the batch.
+    ///
+    /// The limits count CPU time (the plan of hook limits that count CPU time, ruling 1): the guards of one op have a CPU
+    /// budget of `guard_limits.guard` together (limit `guard`), and the guards of the batch a CPU budget of
+    /// `guard_limits.transaction` together (limit `guard_batch`). The wall time of the guards of the batch has
+    /// `guard_limits.wall` together (limit `hook_wall`), and `call_end` ends them too (limit `guard_batch`).
     fn guard_ending(
         &self,
         session: &mut dyn HookSession,
@@ -2032,11 +2070,9 @@ impl Pool {
         (ops, old): (&[Op], &[Option<Row>]),
         call_end: Option<Instant>,
     ) -> Result<(), WriteError> {
-        let batch_end = match (self.session_now().checked_add(self.guard_limits.transaction), call_end) {
-            (Some(batch_end), Some(call_end)) => Some(batch_end.min(call_end)),
-            (batch_end, None) => batch_end,
-            (None, call_end) => call_end,
-        };
+        let limits = &self.guard_limits;
+        // The CPU time and the wall time of the guards of the batch so far.
+        let (mut batch_cpu, mut batch_wall) = (Duration::ZERO, Duration::ZERO);
         let mut reader = Reader { database: self.database(), user };
         let origin = Origin::new(request_id.to_string(), Some(user.clone()));
         for (place, op) in ops.iter().enumerate() {
@@ -2045,14 +2081,8 @@ impl Pool {
             let Some(indexes) = session.table().guard.get(&(collection.clone(), operation)).cloned() else {
                 continue;
             };
-            let op_end = self.session_now().checked_add(self.guard_limits.guard);
-            let (deadline, limit) = match (op_end, batch_end) {
-                (Some(op_end), Some(batch_end)) if batch_end < op_end => (Some(batch_end), Limit::GuardBatch),
-                (Some(op_end), _) => (Some(op_end), Limit::Guard),
-                (None, batch_end) => (batch_end, Limit::GuardBatch),
-            };
-            // A limit too long for an `Instant` is a limit that never comes.
-            let deadline = deadline.unwrap_or_else(|| self.session_now() + Duration::from_secs(365 * 24 * 3600));
+            // The CPU time of the guards of this op so far.
+            let mut op_cpu = Duration::ZERO;
             let values = match op {
                 Op::Insert { row, .. } => Some(row.clone()),
                 Op::Update { set, .. } => Some(set.clone()),
@@ -2060,7 +2090,13 @@ impl Pool {
             };
             let stored = old.get(place).cloned().flatten();
             for index in indexes {
-                if self.session_now() >= deadline {
+                // The wall end of the session is on the clock of `session_now`; the wall sum of the batch is on the
+                // pool's timer, as the writer sums the wall time of the hooks on its hook timer.
+                let (now, started) = (self.session_now(), self.shared.timer.now());
+                let (cpu, cpu_limit) = guard_budget(limits.guard.saturating_sub(op_cpu), limits.transaction.saturating_sub(batch_cpu));
+                let (wall, wall_limit) = guard_wall_end(now, limits.wall.saturating_sub(batch_wall), call_end);
+                let used_up = if cpu.is_zero() { Some(cpu_limit) } else { (now >= wall).then_some(wall_limit) };
+                if let Some(limit) = used_up {
                     tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "the time of the guards was used up before a guard; the batch fails");
                     return Err(WriteError::HookTimeout { limit });
                 }
@@ -2072,7 +2108,11 @@ impl Pool {
                     input: HookInput::Guard { user: user.clone(), values: values.clone(), old: stored.clone() },
                     origin: origin.clone(),
                 };
-                match session.call(call, &mut reader, deadline) {
+                let outcome = session.call(call, &mut reader, HookDeadline { cpu: Some(cpu), wall });
+                op_cpu = op_cpu.saturating_add(outcome.cpu);
+                batch_cpu = batch_cpu.saturating_add(outcome.cpu);
+                batch_wall = batch_wall.saturating_add(self.shared.timer.now().saturating_duration_since(started));
+                match outcome.reply {
                     Ok(HookReply::Done) => {}
                     Ok(HookReply::Record(_)) => {
                         tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a record");
@@ -2083,7 +2123,7 @@ impl Pool {
                     }
                     Err(error) => {
                         let thrown = error.thrown();
-                        let error = write_error(error, limit, collection);
+                        let error = write_error(error, (cpu_limit, wall_limit), collection);
                         match (&error, thrown) {
                             (WriteError::HookTimeout { limit }, _) => {
                                 tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");
@@ -2102,6 +2142,24 @@ impl Pool {
             }
         }
         Ok(())
+    }
+}
+
+/// The CPU budget of a guard: the smaller of the rest of the op (`guard`) and the rest of the batch (`guard_batch`); on a
+/// tie, the op's.
+fn guard_budget(op: Duration, batch: Duration) -> (Duration, Limit) {
+    if batch < op { (batch, Limit::GuardBatch) } else { (op, Limit::Guard) }
+}
+
+/// The wall end of a guard at `now`: the rest of the wall limit of the batch (`hook_wall`), or the end of the call
+/// (`guard_batch`) when it comes first. A wall end too far for an `Instant` is one year away (the wall end of a guard
+/// is never "no end").
+fn guard_wall_end(now: Instant, rest: Duration, call_end: Option<Instant>) -> (Instant, Limit) {
+    const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
+    let wall = now.checked_add(rest).or_else(|| now.checked_add(FAR)).unwrap_or(now);
+    match call_end {
+        Some(call_end) if call_end < wall => (call_end, Limit::GuardBatch),
+        _ => (wall, Limit::HookWall),
     }
 }
 

@@ -13,8 +13,8 @@ use std::{
 
 use ferrobase_data::{
     Authority, Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, HookCall,
-    HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, Resume, ResumeRefusal, Row,
-    Schema, SchemaError, TRIM_INTERVAL, TxServer, User, Value, WriteError, test_id,
+    HookDeadline, HookInput, HookOutcome, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, Resume,
+    ResumeRefusal, Row, Schema, SchemaError, TRIM_INTERVAL, TxServer, User, Value, WriteError, test_id,
 };
 
 use rusqlite::OptionalExtension;
@@ -471,10 +471,15 @@ impl HookSession for RecordingHooks {
         &self.table
     }
 
-    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-        let HookInput::Before { record, old } = call.input else { return Ok(HookReply::Done) };
-        self.seen.lock().unwrap().extend(std::iter::once(record.clone()).chain(old));
-        if call.operation == Some(Operation::Delete) { Ok(HookReply::Done) } else { Ok(HookReply::Record(record)) }
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        let reply = match call.input {
+            HookInput::Before { record, old } => {
+                self.seen.lock().unwrap().extend(std::iter::once(record.clone()).chain(old));
+                if call.operation == Some(Operation::Delete) { HookReply::Done } else { HookReply::Record(record) }
+            }
+            _ => HookReply::Done,
+        };
+        HookOutcome { reply: Ok(reply), cpu: Duration::ZERO }
     }
 }
 

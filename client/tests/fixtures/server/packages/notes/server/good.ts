@@ -243,6 +243,14 @@ routes.get('/ping', (_request, ctx) => new Response(ctx.user === null ? 'anonymo
 routes.delete('/notes/:id/old', () => new Response(null, { status: 204 }), { public: false })
 routes.put('/files/*path', () => new Response('ok'))
 routes.patch('/flag', (_request, ctx) => new Response(ctx.user?.id ?? ''), { public: Math.random() > 0.5 })
+// The audit log of the caller's view, in a route and in a function of `rpc.define`.
+routes.get('/events', async (_request, ctx) => {
+    const page = await ctx.auth.events({ user: ctx.user.id, event: 'sign_in', since: 1, until: 2, before: 3, limit: 10 })
+    const next: number | null = page.next
+    return Response.json({ kinds: page.events.map((row) => row.event), next })
+})
+const lastEvent = rpc.define('notes.lastEvent', async (_args: null, ctx) => (await ctx.auth.events({ limit: 1 })).events[0]?.event ?? null)
+export const lastEventName: 'notes.lastEvent' = lastEvent.name
 
 // Functions that a client calls by name: the arguments and the result are typed, and a map of the functions has them by name.
 const addNote = rpc.define('notes.addNote', async (args: { title: string }, ctx) => {

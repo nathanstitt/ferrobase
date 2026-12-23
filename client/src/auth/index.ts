@@ -41,6 +41,7 @@ export type {
     AdminUserRow,
     ApiTokenRow,
     AuthConfig,
+    AuthEventName,
     CreatedApiToken,
     EventFilter,
     EventPage,

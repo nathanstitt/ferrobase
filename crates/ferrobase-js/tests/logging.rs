@@ -250,7 +250,8 @@ jobs.define('fine', () => { log.info('g1', 'job') })
     assert_eq!(field(before, "outcome"), "error");
     let before_commit = only(&logs, "ferrobase.before_commit", "request_id", "g1-loop");
     assert_common(before_commit, "before_commit", tracing::Level::DEBUG);
-    assert_eq!((field(before_commit, "outcome"), field(before_commit, "reason")), ("timeout", "call"));
+    // The loop runs on the CPU: the commit limit is a CPU budget, so the reason is `cpu` (spec 12.2).
+    assert_eq!((field(before_commit, "outcome"), field(before_commit, "reason")), ("timeout", "cpu"));
     let after = only(&logs, "ferrobase.after", "request_id", "g1-fill");
     assert_common(after, "after", tracing::Level::DEBUG);
     assert_eq!(
