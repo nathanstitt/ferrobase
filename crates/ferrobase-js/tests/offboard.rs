@@ -186,6 +186,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         grants: ferrobase_data::PackageGrants::app_code(entries.iter().map(|(package, _)| name(package))),
         build_id: "offboard".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

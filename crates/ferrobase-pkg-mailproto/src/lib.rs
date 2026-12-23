@@ -358,7 +358,7 @@ impl RustPackage for Mail {
     ///
     /// A context with no convert service stops the start (`mail_no_convert`): the text of an attachment comes only from
     /// the convert worker (ruling 21), and the server process never parses an attachment.
-    /// After the stop, and after a start that fails, the `Mail` holds the instance weakly ([`Made`]).
+    /// After the stop, and after a start that fails, the `Mail` holds the instance weakly (`Made`).
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
         let instance = self.state_for(&cx);
         let made = Arc::clone(&self.made);

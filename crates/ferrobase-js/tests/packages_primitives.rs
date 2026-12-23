@@ -174,6 +174,7 @@ fn bundle_of(entries: &[(&str, String)]) -> Bundle {
         grants: Default::default(),
         build_id: "primitives".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

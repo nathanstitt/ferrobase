@@ -446,7 +446,7 @@ pub const NOT_EXPORTED: &str = "./__ferrobase_not_exported__.ts";
 
 /// The entries of `package` that a peer can import, for `ferrobase types` (spec 14.4.6): each key of its `exports` as
 /// the import that names it (`<npm>` for `.`, `<npm>/<path>` for `./<path>`) with its targets in order (a `null` key:
-/// [`NOT_EXPORTED`]), then the implicit
+/// `NOT_EXPORTED`), then the implicit
 /// client entry `<npm>/schema` (ruling 8) when no key is `./schema`. None for a package with no npm name.
 pub fn type_entries(package: &ImportingPackage) -> Vec<(String, Vec<String>)> {
     let Some(npm) = &package.npm else { return Vec::new() };

@@ -365,7 +365,7 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
 /// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
-/// for the user that has the email (404 `not_found` for none). Each route is behind [`control_guard`].
+/// for the user that has the email (404 `not_found` for none). Each route is behind `control_guard`.
 /// `port` is the port that the server listens on.
 pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
     Router::new()

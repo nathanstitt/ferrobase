@@ -379,6 +379,26 @@ fn config_and_secrets() {
     ok(&with(&[("secrets", json!({"token": {"description": "A token"}}))]));
 }
 
+/// `routeMemoryMb` (ruling 16 of user-sql-read): a whole number of MiB of at least 1. A manifest that gives it stores it
+/// as the last key; a manifest with no value stores the JSON of an older binary (ruling 26), and that JSON reads back.
+#[test]
+fn route_memory() {
+    let raised = ok(&with(&[("routeMemoryMb", json!(64))]));
+    assert_eq!(raised.route_memory_mb, Some(64));
+    let text = raised.to_json().expect("json");
+    assert!(text.ends_with(r#","nativeModules":[],"routeMemoryMb":64}"#), "{text}");
+    assert_eq!(serde_json::from_str::<CompiledManifest>(&text).expect("reads back"), raised);
+    for bad in [json!(0), json!(1.5), json!(-1), json!("64"), json!(u64::from(u32::MAX) + 1)] {
+        let error = refused(&with(&[("routeMemoryMb", bad.clone())]), "manifest_field");
+        assert_eq!(error.field, "routeMemoryMb", "{bad}: {error}");
+    }
+    let plain = ok(&base());
+    assert_eq!(plain.route_memory_mb, None);
+    let text = plain.to_json().expect("json");
+    assert!(!text.contains("routeMemoryMb"), "{text}");
+    assert_eq!(serde_json::from_str::<CompiledManifest>(&text).expect("reads back"), plain);
+}
+
 #[test]
 fn capabilities() {
     let caps = |value: Value| with(&[("capabilities", value)]);

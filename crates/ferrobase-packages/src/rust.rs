@@ -272,6 +272,8 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
         csp: ManifestCsp::default(),
         client,
         native_modules,
+        // A Rust package has no JS route calls.
+        route_memory_mb: None,
     })
 }
 

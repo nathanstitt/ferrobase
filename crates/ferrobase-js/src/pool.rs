@@ -65,6 +65,10 @@ pub struct PoolSettings {
     pub shared_call_memory_bytes: usize,
     /// The total of the call runtimes of one shared thread: 2 GiB.
     pub shared_thread_memory_bytes: usize,
+    /// The most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of
+    /// its manifest, `--call-memory-max-mb`): 256 MiB. The pool cuts a larger value of the bundle to it, and to the
+    /// whole places of a thread, with an `error` log (ruling 16 of plan user-sql-read).
+    pub call_memory_max_bytes: usize,
     /// The longest time that the JS of one call on a shared thread runs with no wait: 1 s.
     pub turn_limit: Duration,
     /// The runtimes of calls that ended clean that a shared thread keeps for the next calls: 0.
@@ -143,6 +147,7 @@ impl Default for PoolSettings {
             runtime: RuntimeSettings::default(),
             shared_call_memory_bytes: 16 * MIB,
             shared_thread_memory_bytes: 2048 * MIB,
+            call_memory_max_bytes: 256 * MIB,
             turn_limit: Duration::from_secs(1),
             idle_runtimes: 0,
             call_limit: Duration::from_secs(10),
@@ -569,10 +574,36 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
     }
 }
 
+/// The most memory of the call of a route of `settings`: `call_memory_max_bytes`, at most the memory of the whole places
+/// of a thread (a call takes whole places, and must fit one thread) and at least the memory of a call.
+pub(crate) fn route_memory_ceiling(settings: &PoolSettings) -> usize {
+    let whole_places = settings.places_of_a_thread().saturating_mul(settings.shared_call_memory_bytes);
+    settings.call_memory_max_bytes.min(whole_places).max(settings.shared_call_memory_bytes)
+}
+
+/// Cuts each route memory of `bundle` above [`route_memory_ceiling`] to it, with one `error` line for each package (ruling
+/// 16 of plan user-sql-read: fail closed, and the server still starts after the operator lowers the maximum). A value
+/// below the memory of a call is raised to it: a route call never gets less than any other call.
+fn cut_route_memory(bundle: &mut Bundle, settings: &PoolSettings) {
+    let ceiling = route_memory_ceiling(settings);
+    for (package, memory) in &mut bundle.route_memory {
+        if *memory > ceiling {
+            tracing::error!(
+                package = %package,
+                asked_bytes = *memory,
+                given_bytes = ceiling,
+                "route_memory_cut: the package asks more memory for the calls of its routes and rpc functions than --call-memory-max-mb allows; those calls get the maximum"
+            );
+            *memory = ceiling;
+        }
+        *memory = (*memory).max(settings.shared_call_memory_bytes);
+    }
+}
+
 /// Loads `bundle` into the write runtimes and the shared threads of `settings`, as the generation `number`, and checks
 /// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
 fn load(
-    bundle: Bundle,
+    mut bundle: Bundle,
     (schema, names): (&Schema, &Arc<SchemaNames>),
     settings: &PoolSettings,
     timer: &Arc<dyn HookTimer>,
@@ -581,6 +612,7 @@ fn load(
 ) -> Result<Loaded, PoolError> {
     // A bundle that names a module twice or holds an entry that is no module is refused before a thread starts.
     bundle.check()?;
+    tracing::dispatcher::with_default(dispatch, || cut_route_memory(&mut bundle, settings));
     // The map is read one time for the generation; a bundle with no map (a test) or a map that is too large maps
     // nothing.
     let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
@@ -1082,6 +1114,14 @@ impl Pool {
     #[must_use]
     pub fn calls_of_shared_for_tests(&self) -> Vec<usize> {
         self.shared.threads.calls()
+    }
+
+    /// The most memory that the runtimes of each shared thread held at one time, by their memory limits: its calls, its
+    /// idle runtimes and its kept runtimes.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn memory_peaks_of_shared_for_tests(&self) -> Vec<usize> {
+        self.shared.threads.memory_peaks()
     }
 
     /// Opens the gate `name` of the test server of the shared calls: each request `wait:<name>` gets its answer, now
@@ -1676,19 +1716,31 @@ impl Pool {
         self.settings.registry_wait
     }
 
-    /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool
-    /// ends or no thread of that generation is left (ruling 31: the call never runs on another table).
-    pub(crate) async fn place_in(self: &Arc<Self>, class: Class, generation: u64) -> Option<Place> {
-        match self.place_wait_in(class, generation).await {
-            shared::PlaceWait::Place(place) => Some(place),
-            shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
-        }
-    }
-
-    /// `place_in`, with the reason that there is no place: the pool ended (`Closed`) or no thread of the generation is
-    /// left (`Gone`).
+    /// Waits for a place of `class` on a thread of the generation `generation`, old or current (ruling 31: the call never
+    /// runs on another table); else the reason that there is no place: the pool ended (`Closed`) or no thread of the
+    /// generation is left (`Gone`).
     pub(crate) async fn place_wait_in(self: &Arc<Self>, class: Class, generation: u64) -> shared::PlaceWait {
         shared::place_of(&self.shared, class, generation).await
+    }
+
+    /// `place_wait_in`, for a call whose runtime has the memory limit `memory` (`None`: the one of a place).
+    pub(crate) async fn place_wait_with_memory(
+        self: &Arc<Self>,
+        class: Class,
+        generation: u64,
+        memory: Option<usize>,
+    ) -> shared::PlaceWait {
+        shared::place_of_memory(&self.shared, class, generation, memory).await
+    }
+
+    /// The memory limit of a route call or an `rpc.define` call of the registration `index` in the generation
+    /// `generation`: the route memory of
+    /// its package (`Bundle::route_memory`, which the pool cut), or `None` for a package with none (the memory of a
+    /// place). A generation that is gone has no thread either: the wait for the place then ends with no place.
+    pub(crate) fn route_memory_of(&self, generation: u64, index: usize) -> Option<usize> {
+        let generation = self.shared.generation_of(generation)?;
+        let package = generation.registrations.package_of(index)?;
+        generation.bundle.route_memory.get(package).copied()
     }
 
     /// The route calls at one time (`PoolSettings::route_calls`): the HTTP side caps the bytes that wait for a place by it.

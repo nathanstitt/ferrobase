@@ -435,7 +435,7 @@ struct Mount {
 pub(crate) enum EntryRefusal {
     /// The file is server code: the build reports `server_code_imported`.
     Server,
-    /// The file is not where a route file of its kind must be: the text is the reason of the build's `file_refused` error (it follows "the file <route file>").
+    /// The file is not where a route file of its kind must be: the text is the reason of the build's `file_refused` error (it follows "the file `<route file>`").
     Outside(String),
 }
 

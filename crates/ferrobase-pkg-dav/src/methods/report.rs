@@ -1,5 +1,5 @@
 //! `REPORT` (spec 13.2): `sync-collection` of a folder (RFC 6578; spec 17.2; plan ruling 12) and of a calendar (plan dav-3
-//! ruling 14, [`crate::sync::calendar_sync`]). The file home and the root folder of an entry are not one scope, so they do
+//! ruling 14, `crate::sync::calendar_sync`). The file home and the root folder of an entry are not one scope, so they do
 //! not support it (403 `supported-report`), and no other report of a file resource exists in dav-2. A `Depth` other than
 //! `0` is 400 (RFC 6578 section 3.2). A CalDAV `calendar-query`
 //! goes to [`crate::caldav::query`], a `calendar-multiget` to [`crate::caldav::multiget`], and `expand-property`,

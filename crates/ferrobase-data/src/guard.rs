@@ -6,7 +6,7 @@
 //! server code (part 3a) stays on the chain with it, and an action passes only when both allow it.
 //!
 //! The auth scope is a flag of one connection. Only [`crate::Database::system_write`] and
-//! [`crate::Database::auth_read`] set it, for the time of their work; a value of [`InScope`] clears it on drop, also
+//! [`crate::Database::auth_read`] set it, for the time of their work; a value of `InScope` clears it on drop, also
 //! when the work panics.
 use std::{
     fmt,

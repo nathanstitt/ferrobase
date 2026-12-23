@@ -1,7 +1,7 @@
 //! The site of a dev session in memory (spec 9 and 13): the files of the last good build, the stylesheet, the files of
 //! `public/`, the last patches and lazy chunks, and the page.
 //!
-//! A request path is looked up by the key of [`lookup_key`] and is never joined to a directory. Each response has
+//! A request path is looked up by the key of `lookup_key` and is never joined to a directory. Each response has
 //! `Cache-Control: no-store` (a dev file name is not a hash of its bytes) and the headers of [`protect`]
 //! (`Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`), and no response has an
 //! `Access-Control-Allow-Origin` header (spec 17).
