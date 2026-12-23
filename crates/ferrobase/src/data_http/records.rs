@@ -49,10 +49,10 @@ struct AggregateBody {
     measures: Vec<Measure>,
 }
 
-/// The collection of a body, for the log line: only a name that [`CollectionName::parse`] accepts, so no other text of
-/// the body reaches the log (ruling 23). `None` when the body has no such name.
+/// The collection of a body, for the log line: only a name that [`CollectionName::parse`] accepts. `None` when the body
+/// has no such name. The router logs it only when the schema has the collection.
 #[must_use]
-pub fn collection_of(body: &Bytes) -> Option<String> {
+pub fn collection_of(body: &Bytes) -> Option<CollectionName> {
     #[derive(Deserialize)]
     struct Named {
         collection: String,
@@ -60,10 +60,10 @@ pub fn collection_of(body: &Bytes) -> Option<String> {
     serde_json::from_slice::<Named>(body).ok().and_then(|named| address_name(&named.collection))
 }
 
-/// The name of `address` for the log line, when [`CollectionName::parse`] accepts it; `None` else.
+/// The collection of `address` for the log line, when [`CollectionName::parse`] accepts it; `None` else.
 #[must_use]
-pub fn address_name(address: &str) -> Option<String> {
-    CollectionName::parse(address).ok().map(|name| name.to_string())
+pub fn address_name(address: &str) -> Option<CollectionName> {
+    CollectionName::parse(address).ok()
 }
 
 /// The collection of `address`; an address that does not parse is `unknown_collection`, as on the socket.
@@ -187,8 +187,9 @@ mod tests {
         let bad = format!(r#"{{"collection": "{}", "where": {{"title": {{"_eq": "x"}}}}}}"#, "zq-text ".repeat(1000));
         assert_eq!(collection_of(&Bytes::from(bad)), None);
         assert_eq!(collection_of(&Bytes::from_static(b"not json")), None);
-        assert_eq!(collection_of(&Bytes::from_static(br#"{"collection": "rmt/boards"}"#)).as_deref(), Some("rmt/boards"));
-        assert_eq!(address_name("users").as_deref(), Some("users"));
+        let named = collection_of(&Bytes::from_static(br#"{"collection": "rmt/boards"}"#)).map(|name| name.to_string());
+        assert_eq!(named.as_deref(), Some("rmt/boards"));
+        assert_eq!(address_name("users").map(|name| name.to_string()).as_deref(), Some("users"));
         assert_eq!(address_name("a b/c"), None);
     }
 }

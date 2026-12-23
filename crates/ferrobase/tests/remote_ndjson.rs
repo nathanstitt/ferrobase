@@ -7,7 +7,7 @@ use ferrobase_data::test_id;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
-use crate::remote_support::{RemoteApp, run, secret_parts_in};
+use crate::remote_support::{RemoteApp, request_raw, run, secret_parts_in};
 
 /// A text of the filter that must not reach the log.
 const FILTER_TEXT: &str = "zq-filter-text-of-q5";
@@ -55,4 +55,19 @@ async fn a_stream_ends_with_end_and_the_log_holds_no_secret() {
         assert_eq!(secret_parts_in(&secret, line), 0, "a data_api line holds a part of the secret of the token");
         assert!(line.contains("credential=\"token:"), "the line names the credential by its id: {line}");
     }
+
+    // A long name of a valid form that the schema does not have is `unknown_collection`, as on the socket; the log line
+    // names no collection, so the client cannot put its own text there.
+    let long = format!("zq{}", "a".repeat(64 * 1024));
+    let body = json!({"collection": long}).to_string();
+    let (status, _, answer) = request_raw(app.url(), "POST", "/api/ferrobase/v1/records/query", Some(&token), body.as_bytes());
+    assert_eq!((status, answer["error"]["code"].as_str()), (404, Some("unknown_collection")));
+    let line = loop {
+        let line = lines.recv_timeout(HANG_GUARD).unwrap_or_else(|_| panic!("no data_api line for the long name"));
+        if line.contains("data_api") {
+            break line;
+        }
+    };
+    assert!(!line.contains("zqaaaa"), "the data_api line holds the long name");
+    assert!(line.contains("collection=\"\"") && line.contains("code=\"unknown_collection\""), "the line has no collection");
 }

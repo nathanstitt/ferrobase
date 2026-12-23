@@ -25,7 +25,7 @@ use axum::response::Response;
 use axum::routing::{any, get, post};
 use bytes::{Bytes, BytesMut};
 use ferrobase_auth::http::PlainHttpPeers;
-use ferrobase_data::{Clock, Database, ServerCode, User};
+use ferrobase_data::{Clock, CollectionName, Database, ServerCode, User};
 use ferrobase_js::ScopeNeed;
 use ferrobase_sync::auth::{Binding, Identity};
 use ferrobase_sync::calls::Calls;
@@ -291,23 +291,25 @@ async fn checked(
     logged.user = Some(identity.user.id.as_str().to_owned());
     logged.credential = Some(credential.clone());
     let place = api.limits.admit(&credential, api.now()).map_err(|_| Box::new(rate_limited()))?;
-    // The log line names only a collection that `CollectionName::parse` accepted: no other text of a request.
-    let work: Work = match route {
+    let (work, named): (Work, Option<CollectionName>) = match route {
         Route::Query | Route::Aggregate => {
             let bytes = read_body(api, &parts.headers, body).await?;
-            logged.collection = records::collection_of(&bytes);
+            let named = records::collection_of(&bytes);
             let read: fn(&Database, &User, &Bytes) -> records::Read =
                 if matches!(route, Route::Query) { records::query } else { records::aggregate };
-            Box::new(move |database, user| read(database, user, &bytes))
+            (Box::new(move |database, user| read(database, user, &bytes)), named)
         }
         Route::Get => {
             let (address, id) = record_target(parts.uri.path()).map_err(|error| Box::new(error.response()))?;
-            logged.collection = records::address_name(&address);
-            Box::new(move |database, user| records::get(database, user, &address, &id))
+            let named = records::address_name(&address);
+            (Box::new(move |database, user| records::get(database, user, &address, &id)), named)
         }
         Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
     let Some(backend) = (api.backend)() else { return Err(Box::new(busy())) };
+    // The log line names only a collection of the schema: a name that parses has no length limit, and the client
+    // chooses it, so no other text of a request reaches the log (ruling 23).
+    logged.collection = named.filter(|name| backend.database.schema().collections.contains_key(name)).map(|name| name.to_string());
     let user = identity.user;
     let joined = run_held(place, move || work(&backend.database, &user)).await;
     match joined {
@@ -538,12 +540,13 @@ mod tests {
         let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit])), Ok(Bytes::from_static(b" "))]);
         let answer = answer_of(&api, request("POST", "/api/ferrobase/v1/records/query", Body::from_stream(chunks))).await;
         assert_eq!((answer.0, answer.1.as_deref()), (413, Some("too_large")));
+        let json: &[u8] = br#"{"collection": "users"}"#;
         let whole = futures_util::stream::iter([
-            Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit - 30])),
-            Ok(Bytes::from_static(br#"{"collection": "users"}"#)),
+            Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit - json.len()])),
+            Ok(Bytes::from_static(json)),
         ]);
         let answer = answer_of(&api, request("POST", "/api/ferrobase/v1/records/query", Body::from_stream(whole))).await;
-        assert_eq!((answer.0, answer.1.as_deref()), (503, Some("server_busy")), "the twin of 1 MiB passes");
+        assert_eq!((answer.0, answer.1.as_deref()), (503, Some("server_busy")), "the twin of exactly 1 MiB passes");
     }
 
     /// I1: the place of a request is held while its work runs, also when the answer is dropped (a closed connection).
