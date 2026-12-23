@@ -1588,6 +1588,14 @@ fn ctx_client_has_the_address_and_the_network_and_is_frozen() {
     );
 }
 
+/// G19, ruling 6: `ctx.limit` of a route is the same function object as `kv.limit`.
+#[test]
+fn ctx_limit_is_kv_limit_in_a_route() {
+    let server =
+        server("routes.get('/limit', async (_request, ctx) => Response.json(typeof kv.limit === 'function' && ctx.limit === kv.limit))");
+    assert_eq!(json_of(&server, server.route("GET", "/limit", Some(alice())), 200), json!(true));
+}
+
 /// G19, R4 (ruling 11): the pool drops each header that can carry a client address, as the HTTP layer does.
 #[test]
 fn the_pool_drops_the_forwarded_chain_too() {

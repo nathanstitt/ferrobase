@@ -202,6 +202,7 @@ impl Server {
         let sql = match table {
             "_jobs" => "SELECT count(*) FROM _jobs",
             "_kv" => "SELECT count(*) FROM _kv",
+            "_kv_limits" => "SELECT count(*) FROM _kv_limits",
             "_route_codes" => "SELECT count(*) FROM _route_codes",
             "used codes" => "SELECT count(*) FROM _route_codes WHERE used_at IS NOT NULL",
             other => panic!("no count statement for {other}"),
@@ -251,9 +252,16 @@ fn ctx_has_the_route_fields_and_the_call_id() {
     let answer = server.ok("notes.ctx", json!({ "a": [1, 2] }));
     assert_eq!(
         answer.value,
-        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "call", "db", "user"], "args": { "a": [1, 2] } })
+        json!({ "id": alice_id(), "role": "member", "call": "call-1", "keys": ["admin", "call", "db", "limit", "user"], "args": { "a": [1, 2] } })
     );
     assert_eq!(answer.seq, None);
+}
+
+/// G19, ruling 6: `ctx.limit` of an RPC function is the same function object as `kv.limit`.
+#[test]
+fn ctx_limit_is_kv_limit_in_an_rpc_function() {
+    let server = server("rpc.define('notes.limit', (args, ctx) => typeof kv.limit === 'function' && ctx.limit === kv.limit)");
+    assert_eq!(server.ok("notes.limit", Json::Null).value, json!(true));
 }
 
 const WRITES: &str = "
@@ -720,6 +728,25 @@ fn a_caller_that_is_gone_cannot_write_by_sql_enqueue_or_kv() {
     assert_eq!(server.table_count("_jobs"), 1, "the twin enqueues a job");
     server.gated_gone("notes.enqueueAfterGate", "enq-gone");
     assert_eq!(server.table_count("_jobs"), 1, "the gone caller enqueues no job");
+}
+
+const LIMIT_WRITES: &str = "
+rpc.define('notes.limitAfterGate', async (args) => {
+    await __test.wait(args.gate)
+    return kv.limit({ key: 'l', max: 5, windowMs: 60000 })
+})
+";
+
+/// G19, Review Focus 5: a hit of `kv.limit` is a write, so the recheck runs before it: a caller that is gone is refused
+/// `session_ended` and the hit does not count. The twin: a caller who stays counts one hit.
+#[test]
+fn kv_limit_of_a_gone_caller_is_refused_and_does_not_count() {
+    let server = server(LIMIT_WRITES);
+    server.gated_gone("notes.limitAfterGate", "limit-gone");
+    assert_eq!(server.table_count("_kv_limits"), 0, "the gone caller made no counter");
+    let answer = server.gated("notes.limitAfterGate", "limit-stays", false).unwrap();
+    assert_eq!(answer.value, json!({ "allowed": true, "remaining": 4, "retryAfterMs": 0 }), "the twin counts the first hit");
+    assert_eq!(server.table_count("_kv_limits"), 1);
 }
 
 const CODE_WRITES: &str = "
