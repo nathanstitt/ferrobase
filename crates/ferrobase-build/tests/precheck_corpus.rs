@@ -43,8 +43,9 @@ fn compare(app: &Path) -> (Vec<String>, Counts) {
     let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            // SWC and Oxc recurse on deep nesting; a large stack keeps a deep file of the corpus from ending the binary.
-            let worker = ferrobase_spawn::thread("precheck-corpus").stack_size(64 << 20).spawn_scoped(scope, || {
+            // The default stack, as the build's own threads have: a file of the corpus that is too deep for the parses
+            // of the build ends the binary here too.
+            let worker = ferrobase_spawn::thread("precheck-corpus").spawn_scoped(scope, || {
                 while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(code) = std::fs::read_to_string(path) else {
                         counts.lock().unwrap().not_utf8 += 1;
