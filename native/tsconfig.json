@@ -1,0 +1,20 @@
+{
+    "compilerOptions": {
+        "target": "ES2022",
+        "module": "ESNext",
+        "moduleResolution": "bundler",
+        "lib": ["ES2022"],
+        "types": [],
+        "strict": true,
+        "noUncheckedIndexedAccess": true,
+        "noEmit": true,
+        "skipLibCheck": true,
+        "allowImportingTsExtensions": true,
+        "verbatimModuleSyntax": true,
+        // The Nitro types come from codegen/ only. native/node_modules must never exist (check-nitro fails on it).
+        "paths": {
+            "react-native-nitro-modules": ["./codegen/node_modules/react-native-nitro-modules"]
+        }
+    },
+    "include": ["src"]
+}

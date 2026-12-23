@@ -1,0 +1,13 @@
+{
+    "name": "ferrobase-native-codegen",
+    "version": "0.0.0",
+    "private": true,
+    "license": "MIT",
+    "description": "The nitrogen code generator and the Nitro types of @ferrobase/native. No app depends on it.",
+    "devDependencies": {
+        "nitrogen": "0.37.1",
+        "react": "19.3.0",
+        "react-native": "0.88.0",
+        "react-native-nitro-modules": "0.37.1"
+    }
+}
