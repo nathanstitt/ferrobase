@@ -16,6 +16,7 @@ import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.UiThreadUtil
 import com.margelo.nitro.NitroModules
 import com.margelo.nitro.core.Promise
 import com.margelo.nitro.ferrobase.SaveRules.ErrorCode
@@ -30,7 +31,8 @@ import java.util.concurrent.Executors
 // result through an ActivityEventListener: a hybrid object has no lifecycle owner for an activity result launcher.
 // Only JNI finds this class (by its name), so R8 must keep it.
 //
-// Threads: save runs on the JS thread; onActivityResult and onHostDestroy run on the UI thread; the copy runs on
+// Threads: save checks the request on the JS thread; the start of the dialog, onActivityResult and onHostDestroy
+// run on the UI thread; the copy runs on
 // `executor`. `open` and Dialog.copying are guarded by `lock`. A dialog settles its promise only after it takes
 // itself out of `open` (take), so the promise settles once.
 //
@@ -89,15 +91,32 @@ class HybridFerrobaseSave : HybridFerrobaseSaveSpec(), ActivityEventListener, Li
             dialogCount = (dialogCount + 1) % REQUEST_CODES
             Dialog(Promise(), context, source, FIRST_REQUEST_CODE + dialogCount).also { open = it }
         }
+        // The start runs on the UI thread, as onActivityResult and onHostDestroy do, so no destroy comes between the
+        // adds of the listeners and the start of the dialog.
+        if (!UiThreadUtil.runOnUiThread { start(dialog, request) }) {
+            fail(dialog, SaveException(ErrorCode.Unsupported, "the UI thread does not run"))
+        }
+        return dialog.promise
+    }
+
+    // On the UI thread. An onHostDestroy before this has already taken the dialog and settled it.
+    private fun start(dialog: Dialog, request: SaveRequest) {
+        if (synchronized(lock) { open !== dialog }) {
+            return
+        }
         try {
             show(dialog, request)
         } catch (error: Throwable) {
-            end(dialog)
-            if (take(dialog)) {
-                dialog.promise.reject(saveError(error))
-            }
+            fail(dialog, error)
         }
-        return dialog.promise
+    }
+
+    // Ends a dialog that is not in its copy and rejects its promise, when this caller takes it.
+    private fun fail(dialog: Dialog, error: Throwable) {
+        end(dialog)
+        if (take(dialog)) {
+            dialog.promise.reject(saveError(error))
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -120,9 +139,16 @@ class HybridFerrobaseSave : HybridFerrobaseSaveSpec(), ActivityEventListener, Li
     }
 
     override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+        val ours = requestCode >= FIRST_REQUEST_CODE && requestCode < FIRST_REQUEST_CODE + REQUEST_CODES
         val dialog = synchronized(lock) {
             val dialog = open
             if (dialog == null || dialog.copying || dialog.requestCode != requestCode) {
+                // A late result of a dialog that has settled. With no open dialog, the listeners are not needed. A
+                // dialog that is open (with another code) still needs them.
+                if (ours && dialog == null) {
+                    NitroModules.applicationContext?.removeActivityEventListener(this)
+                    NitroModules.applicationContext?.removeLifecycleEventListener(this)
+                }
                 return
             }
             dialog.copying = true
@@ -227,8 +253,8 @@ class HybridFerrobaseSave : HybridFerrobaseSaveSpec(), ActivityEventListener, Li
     }
 
     // Resolves the path (the symbolic links too), checks it, and opens the file with O_NOFOLLOW: a link that the last
-    // step got after the check fails. Then the open file must be a regular file. Only the app can make a link in its
-    // own directories, and JS has no API that makes one, so the gap between the check and the open is the app's own.
+    // step got after the check fails. Then the open file must be a regular file, and the kernel's path of the open
+    // file (/proc/self/fd) must be the checked path: a link that a middle step got after the check fails too.
     private fun openSource(path: String, context: ReactApplicationContext): ParcelFileDescriptor {
         val roots = listOf(context.cacheDir, context.filesDir).map { local("resolve ${it.name}") { it.canonicalPath } }
         val canonical = local("resolve the path") { File(path).canonicalPath }
@@ -258,6 +284,12 @@ class HybridFerrobaseSave : HybridFerrobaseSaveSpec(), ActivityEventListener, Li
             val stat = local("stat the file") { Os.fstat(source.fileDescriptor) }
             if (!OsConstants.S_ISREG(stat.st_mode)) {
                 throw SaveException(ErrorCode.InvalidPath, "the path is not a regular file")
+            }
+            // The kernel's path of the open file. When it is not the checked path, a step of the path changed to a
+            // link between the check and the open.
+            val opened = local("read the path of the open file") { Os.readlink("/proc/self/fd/${source.fd}") }
+            if (opened != canonical) {
+                throw SaveException(ErrorCode.InvalidPath, "the path changed while it was checked")
             }
             return source
         } catch (error: Throwable) {

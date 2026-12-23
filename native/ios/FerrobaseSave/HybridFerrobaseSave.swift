@@ -68,15 +68,33 @@ private final class SaveState {
     }
 }
 
+// The picker of a save. It tells the dialog when it leaves the screen for good: a dismiss by app code of the picker,
+// of its presenter or of an ancestor calls no delegate method. The call is on the next turn of the main loop, so a
+// delegate method that comes in the same turn settles first (finish is idempotent).
+private final class SavePicker: UIDocumentPickerViewController {
+    var onGone: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.onGone?()
+            }
+        }
+    }
+}
+
 // One dialog: it owns the promise, the private copy and the picker. The picker holds its delegate weakly, so the
 // dialog holds itself (keepAlive) until it settles; then the module can be released while a dialog is open, and the
-// promise still settles. The close of the picker (a cancel or a pick) settles the promise, exactly once (finish).
+// promise still settles. The close of the picker settles the promise, exactly once (finish): a cancel, a pick, a
+// swipe down, a dismiss by app code (SavePicker.onGone), or a present that UIKit refused. Each of them removes the
+// private copy.
 @MainActor
-private final class SaveDialog: NSObject, UIDocumentPickerDelegate {
+private final class SaveDialog: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private let promise: Promise<SaveResult>
     private weak var state: SaveState?
     private var copy: SaveFiles.PrivateCopy?
-    private var picker: UIDocumentPickerViewController?
+    private var picker: SavePicker?
     private var settled = false
     private var keepAlive: SaveDialog?
 
@@ -101,11 +119,25 @@ private final class SaveDialog: NSObject, UIDocumentPickerDelegate {
             finish(.failure(SaveError(.unsupported, "there is no foreground window scene with a view controller to present from")))
             return
         }
-        let picker = UIDocumentPickerViewController(forExporting: [copy.file], asCopy: true)
+        let picker = SavePicker(forExporting: [copy.file], asCopy: true)
         picker.delegate = self
+        picker.presentationController?.delegate = self
         picker.shouldShowFileExtensions = true
+        picker.onGone = { [weak self] in
+            self?.finish(.success(SaveResult(saved: false, uri: nil)))
+        }
         self.picker = picker
         presenter.present(picker, animated: true)
+        // UIKit sets presentingViewController in present. When it is nil, UIKit refused the present, and no delegate
+        // method will come.
+        if picker.presentingViewController == nil {
+            finish(.failure(SaveError(.unsupported, "the save dialog could not be presented")))
+        }
+    }
+
+    // A swipe down closes the picker (as One's HybridOneImagePicker): not an error.
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finish(.success(SaveResult(saved: false, uri: nil)))
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -123,6 +155,8 @@ private final class SaveDialog: NSObject, UIDocumentPickerDelegate {
         }
         settled = true
         picker?.delegate = nil
+        picker?.presentationController?.delegate = nil
+        picker?.onGone = nil
         picker = nil
         if let copy {
             SaveFiles.queue.async {
@@ -143,8 +177,8 @@ private final class SaveDialog: NSObject, UIDocumentPickerDelegate {
     }
 
     // The top view controller of the key window of the foreground-active window scene, walked along
-    // presentedViewController. nil when it cannot present now (as One's oneNativePresentingViewController): a
-    // present that UIKit refuses would call no delegate method, and the promise would not settle.
+    // presentedViewController. nil when it cannot present now (as One's oneNativePresentingViewController), so that
+    // UIKit does not refuse the present (present also checks presentingViewController after it).
     private static func presenter() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) else {
@@ -174,8 +208,9 @@ private enum SaveFiles {
     }
 
     // Resolves the path (realpath: the symbolic links too) and checks it against the resolved roots. It opens the
-    // file with O_NOFOLLOW (a link that the last step got after the check fails) and checks that the open file is a
-    // regular file. Then it copies from that descriptor, so the file that is copied is the file that was checked.
+    // file with O_NOFOLLOW_ANY (the resolved path has no link, so a link in any step that came after the check
+    // fails) and checks that the open file is a regular file. Then it copies from that descriptor, so the file that
+    // is copied is the file that was checked.
     static func privateCopy(path: String, suggestedName: String) throws -> PrivateCopy {
         let roots = [FileManager.SearchPathDirectory.cachesDirectory, .documentDirectory].compactMap(rootOf)
         guard let canonical = realPath(path) else {
@@ -187,7 +222,8 @@ private enum SaveFiles {
         }
         try SaveRules.checkCanonicalPath(canonical, roots: roots)
         // O_NONBLOCK: an open of a FIFO does not wait. It changes nothing for a regular file.
-        let source = open(canonical, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        // O_NOFOLLOW_ANY also covers the last step. With O_NOFOLLOW too, open fails with EINVAL.
+        let source = open(canonical, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         if source < 0 {
             let code = errno
             switch code {
