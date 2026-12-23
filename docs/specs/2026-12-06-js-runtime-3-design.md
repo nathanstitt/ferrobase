@@ -355,12 +355,16 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
   route call of the package. It is not for the other calls: jobs, `after` hooks, registry functions, listeners,
   functions of `rpc.define` and function rules of channels have `--shared-call-memory-mb`.
 - The operator sets the maximum with `--call-memory-max-mb` (`serverCode.callMemoryMaxMb`, a shard setting). The default
-  is 256 MiB, clamped to the range from `--shared-call-memory-mb` to `--shared-thread-memory-mb`. A given value out of
-  that range stops the start. A package operation that asks for more than the maximum is refused with
+  is 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of the whole places of a thread,
+  `floor(thread memory / call memory) * call memory` (96 MiB for a thread of 100 MiB and a call of 16 MiB). A given
+  value out of that range stops the start, with a message that names `--call-memory-max-mb` and
+  `--shared-thread-memory-mb`. A package operation that asks for more than the maximum is refused with
   `route_memory_above_maximum`. The pool cuts each value of a bundle to the maximum at each load and swap, with one
-  `error` line `route_memory_cut` for each package that it cuts.
-- A call of `m` bytes takes `ceil(m / call memory)` places of its shared thread, at most the places of a thread. The
-  slot choice needs that many free places, and each class cap counts places. So the memory limits of the calls of a
+  `error` line `route_memory_cut` for each package that it cuts. The cut also uses the whole places of a thread, so a
+  call never needs more places than a thread has.
+- A call of `m` bytes takes `ceil(m / call memory)` places of its shared thread. The pool and the engine of the thread
+  count places with the same function (`call::places_of`). The slot choice needs that many free places, and each class
+  cap counts places. So the memory limits of the calls of a
   thread together never pass the memory of the thread. A class that holds no place takes a call larger than its cap
   alone, so such a call never waits for ever.
 - The runtime of the call has the memory limit `m`, and the bytes that Rust holds for the call (the answers in the

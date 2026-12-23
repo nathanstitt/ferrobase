@@ -832,11 +832,13 @@ enum Weighed {
 }
 
 /// Ruling 16 of user-sql-read: the memory of the calls of a shared thread never passes the memory of the thread. Each
-/// case gives three packages a random route memory (16 to 128 MiB, in steps of 4 MiB, so some are not a whole count of
-/// places) on one thread of 8 places of 16 MiB, and starts 12 calls of random packages and jobs (16 MiB) that wait at
-/// their gates. When the pool settles, the calls in their JS (their requests `wait:<gate>`) hold at most 128 MiB.
-/// Then the gates open in a random order; each call ends, and the peak of the memory limits of the runtimes of the
-/// thread stays at most 128 MiB.
+/// case gives three packages a random route memory (16 to 152 MiB, in steps of 4 MiB, so some are not a whole count of
+/// places, and some are above the thread) on one thread of 8 places of 16 MiB. The odd cases give the thread 8 MiB
+/// more (136 MiB), which is not a whole count of places: the pool cuts a route memory to the 8 whole places. Each
+/// case starts 12 calls of random packages and jobs (16 MiB) that wait at their gates. When the pool settles, the
+/// calls in their JS (their requests `wait:<gate>`) hold at most the memory of the thread. Then the gates open in a
+/// random order; each call ends, and the peak of the memory limits of the runtimes of the thread stays at most the
+/// memory of the thread.
 ///
 /// Mutation: a call takes one place whatever its memory (`call::places_of` gives 1) → 8 calls are in their JS at once,
 /// above 128 MiB.
@@ -844,13 +846,21 @@ enum Weighed {
 fn the_memory_of_the_calls_of_a_thread_never_passes_the_memory_of_the_thread() {
     const PLACES: usize = 8;
     const PACKAGES: [&str; 3] = ["notes", "crm", "docs"];
-    let thread_memory = PLACES * CALL_MEMORY;
     let mut seed = 0x5eed_u64;
     for case in 0..8 {
-        let memories: Vec<usize> = (0..PACKAGES.len()).map(|_| (4 + random_below(&mut seed, 29)) * 4 * 1024 * 1024).collect();
-        let packages: Vec<(&str, Option<usize>)> = PACKAGES.iter().zip(&memories).map(|(name, memory)| (*name, Some(*memory))).collect();
-        let routes = support::RoutePool::start(&packages, PLACES, "");
+        let thread_memory = PLACES * CALL_MEMORY + if case % 2 == 1 { CALL_MEMORY / 2 } else { 0 };
+        let asked: Vec<usize> = (0..PACKAGES.len()).map(|_| (4 + random_below(&mut seed, 35)) * 4 * 1024 * 1024).collect();
+        let packages: Vec<(&str, Option<usize>)> = PACKAGES.iter().zip(&asked).map(|(name, memory)| (*name, Some(*memory))).collect();
+        let settings = PoolSettings { idle_runtimes: 0, shared_thread_memory_bytes: thread_memory, ..support::shared_settings(1, PLACES) };
+        let routes = support::RoutePool::start_with(&packages, settings, "");
         let pool = &routes.pool;
+        // The memory that each call gets: the pool cuts a route memory above the whole places of the thread.
+        let bundle = pool.current_bundle();
+        let memories: Vec<usize> = PACKAGES
+            .iter()
+            .map(|name| *bundle.route_memory.get(&ferrobase_data::PackageName::parse(name).unwrap()).expect("a route memory"))
+            .collect();
+        assert!(memories.iter().all(|memory| *memory <= PLACES * CALL_MEMORY), "case {case}: {asked:?} gave {memories:?}");
         let mut calls = Vec::new();
         for index in 0..12 {
             let pick = random_below(&mut seed, PACKAGES.len() + 1);

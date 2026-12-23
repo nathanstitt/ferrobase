@@ -190,8 +190,8 @@ stop round.
   of the call (else `too_many_rows`, with a message that names `read.stream`); `SQLITE_LIMIT_LENGTH` of the read has
   the same bound. The memory limit of a call becomes a setting: the manifest field `routeMemoryMb` (a whole number of
   MiB, at least 1) raises it for each route call of the package, up to the operator maximum `--call-memory-max-mb`
-  (`serverCode.callMemoryMaxMb`, default 256 MiB, clamped to the range from `--shared-call-memory-mb` to
-  `--shared-thread-memory-mb`). The default of a call stays 16 MiB, and jobs, `after` hooks, registry functions and
+  (`serverCode.callMemoryMaxMb`, default 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of
+  the whole places of a thread, `floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). The default of a call stays 16 MiB, and jobs, `after` hooks, registry functions and
   listeners keep it. A raised call takes `ceil(routeMemoryMb / call memory)` places of its shared thread. A package
   operation above the maximum is refused (`route_memory_above_maximum`); at the start a stored value above it is cut,
   with one `error` line (`route_memory_cut`). The full rules are in section 6.5a of

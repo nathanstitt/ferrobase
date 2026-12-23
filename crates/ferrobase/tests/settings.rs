@@ -298,6 +298,22 @@ fn call_memory_max_defaults_to_256_and_is_checked() {
     assert_eq!(settings_of(&["--shared-call-memory-mb", "512"]).call_memory_max_mb, 512);
 }
 
+/// A thread memory that is not a whole number of places: the most memory of a call is the memory of the whole places
+/// of a thread, `floor(thread / call) * call`. A thread of 100 MiB has 6 places of 16 MiB, so 96 MiB at most.
+#[test]
+fn call_memory_max_is_a_whole_number_of_places() {
+    let sizes = ["--shared-thread-memory-mb", "100", "--shared-call-memory-mb", "16"];
+    assert_eq!(settings_of(&sizes).call_memory_max_mb, 96, "the default is clamped to the whole places of a thread");
+    let whole = settings_of(&[&sizes[..], &["--call-memory-max-mb", "96"]].concat());
+    assert_eq!(whole.call_memory_max_mb, 96);
+    let above = parse(&[&sizes[..], &["--call-memory-max-mb", "100"]].concat()).unwrap();
+    let error = format!("{:#}", above.settings().unwrap_err());
+    assert!(
+        error.contains("--call-memory-max-mb (100)") && error.contains("--shared-thread-memory-mb (100)") && error.contains("96"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_thread_total_below_the_memory_of_a_call_is_refused() {
     let flags = parse(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "8"]).unwrap();

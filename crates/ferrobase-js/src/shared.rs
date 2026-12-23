@@ -719,11 +719,11 @@ impl Threads {
         self.serial
     }
 
-    /// The places of a call of `memory` bytes (`None`: the memory of a place) on a thread: `call::places_of`, at most
-    /// the places of a thread. The pool cuts a route memory to the memory of a thread (`pool::route_memory_ceiling`), so
-    /// the cap matters only when that memory is not a whole count of places; such a call is then alone on its thread.
+    /// The places of a call of `memory` bytes (`None`: the memory of a place) on a thread: `call::places_of`, the same
+    /// function that the engine of the thread counts with. The pool cuts a route memory to the whole places of a thread
+    /// (`pool::route_memory_ceiling`), so a call never needs more places than a thread has.
     fn weight(&self, memory: Option<usize>) -> usize {
-        memory.map_or(1, |memory| crate::call::places_of(memory, self.call_memory)).min(self.places.max(1))
+        crate::call::places_of(memory.unwrap_or(self.call_memory), self.call_memory)
     }
 
     /// The slot with `weight` free places and the fewest places taken, when the class is under its cap: a slot of the

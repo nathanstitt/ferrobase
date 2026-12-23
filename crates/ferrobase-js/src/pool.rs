@@ -576,10 +576,11 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
 
 /// Loads `bundle` into the write runtimes and the shared threads of `settings`, as the generation `number`, and checks
 /// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
-/// The most memory of the call of a route of `settings`: `call_memory_max_bytes`, at most the memory of a thread (a
-/// call must fit one thread) and at least the memory of a call.
+/// The most memory of the call of a route of `settings`: `call_memory_max_bytes`, at most the memory of the whole places
+/// of a thread (a call takes whole places, and must fit one thread) and at least the memory of a call.
 pub(crate) fn route_memory_ceiling(settings: &PoolSettings) -> usize {
-    settings.call_memory_max_bytes.min(settings.shared_thread_memory_bytes).max(settings.shared_call_memory_bytes)
+    let whole_places = settings.places_of_a_thread().saturating_mul(settings.shared_call_memory_bytes);
+    settings.call_memory_max_bytes.min(whole_places).max(settings.shared_call_memory_bytes)
 }
 
 /// Cuts each route memory of `bundle` above [`route_memory_ceiling`] to it, with one `error` line for each package (ruling

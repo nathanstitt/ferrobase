@@ -71,7 +71,7 @@ pub struct ServerCodeSettings {
     /// `--shared-thread-memory-mb`: the memory of the call runtimes of one shared thread, 2,048 (128 places).
     pub shared_thread_memory_mb: usize,
     /// `--call-memory-max-mb`: the most memory that a package can give the call of one of its routes (`routeMemoryMb`),
-    /// 256; at least `--shared-call-memory-mb`, at most `--shared-thread-memory-mb`.
+    /// 256; at least `--shared-call-memory-mb`, at most the whole places of a thread (`floor(thread / call) * call`).
     pub call_memory_max_mb: usize,
     /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
     pub shared_turn_limit: Duration,
@@ -175,6 +175,11 @@ const fn size_key(key: &'static str) -> KeySpec {
     KeySpec { key, place: Place::Deployment, repeat: false, level: Level::Shard }
 }
 
+/// The memory of the whole places of a thread of `thread` MiB in places of `call` MiB: `floor(thread / call) * call`.
+fn whole_places(thread: usize, call: usize) -> usize {
+    thread.checked_div(call).unwrap_or(0).saturating_mul(call)
+}
+
 impl ServerCodeSettings {
     /// The 29 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool and the
@@ -238,6 +243,13 @@ impl ServerCodeSettings {
                 Some((spec.key.to_string(), format!("--{kebab}")))
             })
             .collect()
+    }
+
+    /// The memory of the whole places of a shared thread, in MiB: `floor(thread / call) * call`. A call takes whole
+    /// places, so no call can have more memory than this (ruling 16 of plan user-sql-read).
+    #[must_use]
+    pub fn whole_places_mb(&self) -> usize {
+        whole_places(self.shared_thread_memory_mb, self.shared_call_memory_mb)
     }
 
     /// The settings of the pool of `app`. Each pool of an app gets its settings here or from [`ServerCodeSettings::pool_of`],
@@ -834,13 +846,19 @@ impl ServerCodeFlags {
                 settings.shared_call_memory_mb
             );
         }
-        if settings.call_memory_max_mb > settings.shared_thread_memory_mb {
+        // A call takes whole places: above the memory of the whole places of a thread, the call would need one place
+        // more than the thread has.
+        let whole_places_mb = settings.whole_places_mb();
+        if settings.call_memory_max_mb > whole_places_mb {
             bail!(
-                "{} ({}) is above {} ({}): a shared thread would have no place for a call with that memory",
+                "{} ({}) is above the {} MiB of the whole places of {} ({}) in places of {} ({}): a shared thread would have no place for a call with that memory",
                 filled.named("--call-memory-max-mb"),
                 settings.call_memory_max_mb,
+                whole_places_mb,
                 filled.named("--shared-thread-memory-mb"),
-                settings.shared_thread_memory_mb
+                settings.shared_thread_memory_mb,
+                filled.named("--shared-call-memory-mb"),
+                settings.shared_call_memory_mb
             );
         }
         if settings.job_retry_base > settings.job_retry_max {
@@ -929,10 +947,11 @@ impl ServerCodeFlags {
             runtime_memory_mb: self.runtime_memory_mb.unwrap_or(128),
             shared_call_memory_mb,
             shared_thread_memory_mb,
-            // The default stays between the memory of a call and of a thread; only a given value can be outside.
-            call_memory_max_mb: self
-                .call_memory_max_mb
-                .unwrap_or_else(|| DEFAULT_CALL_MEMORY_MAX_MB.min(shared_thread_memory_mb).max(shared_call_memory_mb)),
+            // The default stays between the memory of a call and of the whole places of a thread; only a given value can
+            // be outside.
+            call_memory_max_mb: self.call_memory_max_mb.unwrap_or_else(|| {
+                DEFAULT_CALL_MEMORY_MAX_MB.min(whole_places(shared_thread_memory_mb, shared_call_memory_mb)).max(shared_call_memory_mb)
+            }),
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
             shared_idle_runtimes_given: self.shared_idle_runtimes.is_some(),

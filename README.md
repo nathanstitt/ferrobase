@@ -5542,7 +5542,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
 | Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
-| Most memory that a package can give the call of one of its routes (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to `--shared-thread-memory-mb`. A given value must be in that range | `--call-memory-max-mb` |
+| Most memory that a package can give the call of one of its routes (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to the whole places of a thread (`floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A given value must be in that range | `--call-memory-max-mb` |
 | JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |

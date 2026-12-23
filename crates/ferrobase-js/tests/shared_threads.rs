@@ -13,7 +13,9 @@ use crate::support;
 use std::time::Duration;
 
 use ferrobase_js::{Class, PoolSettings};
-use support::{CALL_MEMORY, HOUR, RoutePool, in_child, job_call, job_result, pool_with, run_child, spawn_job, tokio_runtime, wait_for};
+use support::{
+    CALL_MEMORY, HOUR, RoutePool, in_child, job_call, job_result, pool_with, run_child, shared_settings, spawn_job, tokio_runtime, wait_for,
+};
 
 const NAME: &str = "a_call_that_waits_on_a_shared_thread_holds_no_os_thread";
 
@@ -120,6 +122,19 @@ fn a_raised_route_call_takes_its_weight_in_places() {
     assert_eq!(weighted.status(second), 200);
     pool.open_for_tests("job");
     assert_eq!(job_result(&job, "the job"), Ok("\"held\"".to_string()));
+}
+
+/// A thread memory that is not a whole number of places (72 MiB: 4 places of 16 MiB and 8 MiB more), and a route
+/// memory of the whole thread: the pool cuts it to the 4 whole places, and the call starts and ends.
+#[test]
+fn a_raised_call_runs_on_a_thread_that_is_not_a_whole_number_of_places() {
+    let settings =
+        PoolSettings { idle_runtimes: 0, shared_thread_memory_bytes: 4 * CALL_MEMORY + CALL_MEMORY / 2, ..shared_settings(1, 4) };
+    let routes = RoutePool::start_with(&[("notes", Some(4 * CALL_MEMORY + CALL_MEMORY / 2))], settings, "");
+    let call = routes.spawn_route("notes", "/big/one");
+    routes.pool.wait_for_requests_for_tests("wait:one", 1);
+    routes.pool.open_for_tests("one");
+    assert_eq!(routes.status(call), 200);
 }
 
 /// The route `/alloc` holds 30 MiB in one buffer.
