@@ -427,10 +427,10 @@ const AMBIGUOUS_TYPE_ARGUMENTS: &str =
 /// on every file with `requireDirective` off, and its Flow syntax plugin parses types with no `@flow` comment
 /// (`@babel/parser` `shouldParseTypes`: `all` or the pragma). Some packages ship Flow with no comment
 /// (`react-native-blob-util` 0.25.1). The decision is Flow-aware ([`flow_finding`]), not "the plain parse fails": some
-/// Flow is also plain JavaScript with another meaning. The scope is an id with a `/node_modules/` part (the query left
-/// out) and the extension `.js .jsx .mjs .cjs`; app and package source keep the rule of the comment.
+/// Flow is also plain JavaScript with another meaning. The scope is [`is_node_modules_script`] of `file`; app and
+/// package source keep the rule of the comment.
 ///
-/// `file` names the module in an error.
+/// `file` gives the module as the app shows it (`crate::sources::display`): the scope reads it, and an error names it.
 ///
 /// # Errors
 ///
@@ -462,18 +462,22 @@ pub(crate) fn needs_flow_strip_on_web(id: &str, code: &str, file: impl FnOnce() 
     flow_parse_decision(id, code, file)
 }
 
-/// Whether the module `id` is a plain script of `node_modules`, the scope of the Flow parse
-/// ([`needs_flow_strip_by_parse`]) and of the class-field rule ([`strip_untyped_fields`]): a `/node_modules/` part (the
-/// query left out) and the extension `.js .jsx .mjs .cjs`.
-fn is_node_modules_script(id: &str) -> bool {
-    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
-    path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext))
+/// Whether a module is a plain script of `node_modules`, the scope of the Flow parse ([`needs_flow_strip_by_parse`])
+/// and of the class-field rule ([`strip_untyped_fields`]). `file` is the module as the app shows it
+/// (`crate::sources::display`): it starts with `node_modules/` for a file in a `node_modules` folder inside the app or
+/// in one that the app's packages resolve to outside it (a workspace root), and not for the app's own source when a
+/// folder above the app has that name. Limit: a file outside the app (a linked folder) below a folder named
+/// `node_modules` counts as one. The query is left out; the extension is `.js .jsx .mjs .cjs`.
+fn is_node_modules_script(file: &str) -> bool {
+    let path = file.split_once('?').map_or(file, |(path, _)| path).replace('\\', "/");
+    path.starts_with("node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext))
 }
 
 /// The decision of [`needs_flow_strip_by_parse`] after the test of the path and comment: the scope, then
 /// [`flow_finding`].
 fn flow_parse_decision(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
-    if !is_node_modules_script(id) {
+    let file = file();
+    if !is_node_modules_script(&file) {
         return Ok(false);
     }
     match flow_finding(id, code) {
@@ -481,7 +485,7 @@ fn flow_parse_decision(id: &str, code: &str, file: impl FnOnce() -> String) -> R
         FlowFinding::Flow => Ok(true),
         FlowFinding::AmbiguousTypeArguments { line, column } => Err(BuildError::NativeTransform {
             step: FLOW_STRIP,
-            file: file(),
+            file,
             reason: format!("line {line}, column {column}: {AMBIGUOUS_TYPE_ARGUMENTS}"),
         }),
     }
@@ -813,16 +817,16 @@ impl swc_ecma_visit::Visit for UntypedFields {
 /// class field with no value and no decorator is removed (the rule of the Flow strip, [`BabelFlowClassFields`]), so a
 /// value that a parent class sets survives. Metro's Babel removes such a field in every file, also with no Flow
 /// (checked with `@react-native/babel-preset` 0.88.0: `class A extends B { x; }` keeps the `x` that `B` sets; a field
-/// `x = undefined;` stays). The scope is an id with a `/node_modules/` part (the query left out) and the extension
-/// `.js .jsx .mjs .cjs`: app and package source keep the standard field, and Rolldown's TypeScript transform reads a
-/// `.ts` file. `None`, with no reprint, when the file has no such field or does not parse as JavaScript with JSX (then
-/// Rolldown reports its own error). `file` is the module as the app shows it; with `maps`, the map of the step.
+/// `x = undefined;` stays). The scope is [`is_node_modules_script`] of `file`, the module as the app shows it: app and
+/// package source keep the standard field, and Rolldown's TypeScript transform reads a `.ts` file. `None`, with no
+/// reprint, when the file has no such field or does not parse as JavaScript with JSX (then Rolldown reports its own
+/// error). With `maps`, the map of the step.
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] with the step `class-fields` when the pass fails.
 pub(crate) fn strip_untyped_fields(id: &str, file: &str, code: &str, maps: bool) -> Result<Option<Stepped>, BuildError> {
-    if !is_node_modules_script(id) || !code.contains("class") || !has_untyped_field(id, code) {
+    if !is_node_modules_script(file) || !code.contains("class") || !has_untyped_field(id, code) {
         return Ok(None);
     }
     let syntax = Syntax::Es(EsSyntax { jsx: true, ..Default::default() });
@@ -1550,32 +1554,36 @@ mod tests {
         assert!(text.contains("column 2: type arguments in a file"), "{text}");
     }
 
-    /// The scope of the parse decision: a script of `node_modules` (the query left out) that the name-and-comment test
-    /// does not take; not app source, not TypeScript, not React Native (the name test takes it already).
+    /// The scope of the parse decision: a script of `node_modules` as the app shows it (the query left out) that the
+    /// name-and-comment test does not take; not app source (also when a folder above the app is named `node_modules`),
+    /// not TypeScript, not React Native (the name test takes it already).
     #[test]
     fn the_parse_decision_takes_only_scripts_of_node_modules() {
         let flow = "const a: number = 1;\n";
-        let name = || String::from("x");
+        use std::path::Path;
+        let app = Path::new("/w/node_modules/proj");
+        let decide = |id: &str, code: &str| needs_flow_strip_by_parse(id, code, || crate::sources::display(app, Path::new(id))).unwrap();
         for id in [
-            "/a/node_modules/p/a.js",
-            "/a/node_modules/p/a.jsx",
-            "/a/node_modules/p/a.mjs",
-            "/a/node_modules/p/a.cjs",
-            "/a/node_modules/p/a.js?v=1",
-            "C:\\a\\node_modules\\p\\a.js",
+            "/w/node_modules/proj/node_modules/p/a.js",
+            "/w/node_modules/proj/node_modules/p/a.jsx",
+            "/w/node_modules/proj/node_modules/p/a.mjs",
+            "/w/node_modules/proj/node_modules/p/a.cjs",
+            "/w/node_modules/proj/node_modules/p/a.js?v=1",
+            "/w/node_modules/hoisted/a.js",
         ] {
-            assert!(needs_flow_strip_by_parse(id, flow, name).unwrap(), "{id}");
+            assert!(decide(id, flow), "{id}");
         }
+        assert!(needs_flow_strip_by_parse("C:\\a\\node_modules\\p\\a.js", flow, || "node_modules\\p\\a.js".to_string()).unwrap());
         for id in [
-            "/a/app/a.js",
-            "/a/node_modules/p/a.ts",
-            "/a/node_modules/p/a.tsx",
-            "/a/node_modules/p/a.json",
-            "/a/node_modules/react-native/a.js",
+            "/w/node_modules/proj/app/a.js",
+            "/w/node_modules/proj/node_modules/p/a.ts",
+            "/w/node_modules/proj/node_modules/p/a.tsx",
+            "/w/node_modules/proj/node_modules/p/a.json",
+            "/w/node_modules/proj/node_modules/react-native/a.js",
         ] {
-            assert!(!needs_flow_strip_by_parse(id, flow, name).unwrap(), "{id}");
+            assert!(!decide(id, flow), "{id}");
         }
-        assert!(!needs_flow_strip_by_parse("/a/node_modules/p/a.js", "// @flow\nconst a: number = 1;\n", name).unwrap());
+        assert!(!decide("/w/node_modules/proj/node_modules/p/a.js", "// @flow\nconst a: number = 1;\n"));
     }
 
     #[test]

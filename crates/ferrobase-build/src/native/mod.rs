@@ -1909,10 +1909,11 @@ mod tests {
         let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let id = "/a/app/x.js";
         let code = "class A { x }\nexport default A;\n";
-        let kept = module_transforms(id, code, None, || id.to_string()).unwrap().unwrap_or_else(|| code.to_string());
+        let file = || display(Path::new("/a"), Path::new(id));
+        let kept = module_transforms(id, code, None, file).unwrap().unwrap_or_else(|| code.to_string());
         assert!(compact(&kept).contains("classA{x"), "{kept}");
         let flow = format!("// @flow\n{code}");
-        let stripped = module_transforms(id, &flow, None, || id.to_string()).unwrap().unwrap_or(flow);
+        let stripped = module_transforms(id, &flow, None, file).unwrap().unwrap_or(flow);
         assert!(compact(&stripped).contains("classA{}"), "{stripped}");
     }
 
@@ -1954,7 +1955,7 @@ mod tests {
         let code =
             "export default function Index(props: { label: string }): string {\n  const text = props.label + ' x';\n  return text;\n}\n";
         assert!(step.wants(&id, code), "the test needs a companion file that the compiler reads");
-        let out = source_transforms(Some(&step), &id, code, None, || id.clone()).unwrap();
+        let out = source_transforms(Some(&step), &id, code, None, || display(&app, Path::new(&id))).unwrap();
         let out = out.expect("the companion is stripped");
         assert!(!out.contains(": string") && out.contains("function Index(props)"), "{out}");
         let (report, _) = step.finish();

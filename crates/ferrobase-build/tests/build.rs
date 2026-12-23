@@ -4,8 +4,14 @@ use std::path::Path;
 /// A web app with no real dependency: a stand-in `one` package gives the two names that the entry imports.
 fn tiny_web_app(index: &str) -> tempfile::TempDir {
     let dir = ferrobase_testlog::private_tempdir();
+    write_tiny_web_app(dir.path(), index);
+    dir
+}
+
+/// The files of [`tiny_web_app`] in the directory `dir`.
+fn write_tiny_web_app(dir: &Path, index: &str) {
     let write = |relative: &str, text: &str| {
-        let file = dir.path().join(relative);
+        let file = dir.join(relative);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
@@ -18,7 +24,6 @@ fn tiny_web_app(index: &str) -> tempfile::TempDir {
     write("node_modules/thirdparty/other.js", "export const here = 1\n");
     write("lib/names.ts", "export const known = 1\n");
     write("app/index.tsx", index);
-    dir
 }
 
 #[tokio::test]
@@ -315,6 +320,26 @@ async fn a_field_with_no_value_in_a_package_script_is_removed_on_the_web() {
     assert!(js.contains("this[\"markerField\"] = 1") || js.contains("this['markerField'] = 1"), "{js}");
     assert!(!has_field("markerField"), "{js}");
     assert!(has_field("appField"), "{js}");
+}
+
+/// The rules of `node_modules` scripts (the Flow parse, the class-field rule) read the path inside the app: an app in a
+/// folder below one named `node_modules` keeps the standard behavior for its own source. A field with no value stays,
+/// and a `.js` file with Flow types and no `@flow` comment fails with Rolldown's error.
+#[tokio::test]
+async fn an_app_below_a_folder_named_node_modules_keeps_the_rules_of_app_source() {
+    let work = ferrobase_testlog::private_tempdir();
+    let app = work.path().join("node_modules/proj");
+    write_tiny_web_app(&app, "import { L } from '../lib/local'\nexport default function Page() { return String(L) }\n");
+    write_file(&app, "lib/local.js", "export class L { appField; }\n");
+    let out = work.path().join("out");
+    let options = ferrobase_build::BuildOptions { minify: false, ..Default::default() };
+    ferrobase_build::build_web(&app, &out, &options).await.unwrap();
+    let js = js_text(&out);
+    assert!(js.lines().any(|line| line.trim() == "appField;"), "{js}");
+    write_file(&app, "lib/local.js", "export const L: number = 1\n");
+    let error = ferrobase_build::build_web(&app, &work.path().join("out2"), &options).await.unwrap_err();
+    assert_eq!(error.code(), "web_build_failed", "{error}");
+    assert!(error.to_string().contains("lib/local.js"), "{error}");
 }
 
 /// A Flow package with no `@flow` comment and type arguments of a call fails on the web, as on native (Metro's Babel

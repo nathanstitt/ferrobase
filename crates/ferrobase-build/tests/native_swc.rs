@@ -204,7 +204,7 @@ fn type_arguments_in_a_flow_file_with_no_flow_comment_fail() {
         let error = native_module_for_tests(id, code, None).unwrap_err();
         match &error {
             BuildError::NativeTransform { step, file, .. } => {
-                assert_eq!((*step, file.as_str()), ("flow-strip", id), "{code}");
+                assert_eq!((*step, file.as_str()), ("flow-strip", "node_modules/typed-args/index.js"), "{code}");
             }
             other => panic!("{code}: expected NativeTransform, got {other:?}"),
         }

@@ -329,16 +329,20 @@ pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> 
     depfix::drift(builtin_dep_patches_ts, lock)
 }
 
-/// The SWC transforms that the native build runs on the module `id` (the codegen of a spec, the Flow
-/// strip, the worklets transform with `worklets_version`), for the tests of the crate. `None` when
-/// none applies. `id` also names the file in an error.
+/// The app of [`native_module_for_tests`]: its module ids are absolute paths, and the build names a module as the app
+/// `/a` shows it (`/a/node_modules/x/y.js` is `node_modules/x/y.js`).
+const TEST_APP: &str = "/a";
+
+/// The SWC transforms that the native build runs on the module `id` (the class-field rule of a plain script of
+/// `node_modules`, the codegen of a spec, the Flow strip, the worklets transform with `worklets_version`), for the
+/// tests of the crate, in the app `/a`. `None` when none applies. The file in an error is `id` as that app shows it.
 ///
 /// # Errors
 ///
 /// A `BuildError::NativeTransform` of the step that failed.
 #[doc(hidden)]
 pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
-    native::module_transforms(id, code, worklets_version, || id.to_string())
+    native::module_transforms(id, code, worklets_version, || sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id)))
 }
 
 /// The transforms of the native build on the source of the module `id` (an absolute path) of the app `app` (a
@@ -358,7 +362,7 @@ pub fn native_source_transforms_for_tests(
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
     let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
-    let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
+    let code = native::source_transforms(Some(&step), id, code, worklets_version, || sources::display(app, std::path::Path::new(id)))?;
     Ok((code, step.finish().0))
 }
 
@@ -378,7 +382,7 @@ pub fn native_compile_for_tests(
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
     let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
-    let module = native::compile(Some(&step), id, code, worklets_version, || id.to_string())?;
+    let module = native::compile(Some(&step), id, code, worklets_version, || sources::display(app, std::path::Path::new(id)))?;
     Ok((module.map(|module| module.code), step.finish().0))
 }
 
@@ -421,10 +425,11 @@ pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_ve
         }
         "codegen" => Ok((swc::codegen(id, code)?, swc::codegen_mapped(id, code)?.code)),
         "worklets" => Ok((swc::worklets(id, code, worklets_version)?, swc::worklets_mapped(id, code, worklets_version)?.code)),
-        // The class-field rule of a plain script of `node_modules` (`id` is the absolute path).
+        // The class-field rule of a plain script of `node_modules` (`id` is an absolute path in the app `/a`).
         "class-fields" => {
+            let file = sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id));
             let text =
-                |maps| swc::strip_untyped_fields(id, id, code, maps).map(|stepped| stepped.map_or_else(|| code.to_string(), |s| s.code));
+                |maps| swc::strip_untyped_fields(id, &file, code, maps).map(|stepped| stepped.map_or_else(|| code.to_string(), |s| s.code));
             Ok((text(false)?, text(true)?))
         }
         // The Flow strip, then the worklets transform, as the build runs them on a Flow file that is not a spec.
