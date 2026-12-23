@@ -99,7 +99,7 @@ function clientOf(input) {
 async function runRpc(entry, input) {
     const base = callerContext(entry.P, input.user)
     const call = ObjectFreeze({ id: input.call.id })
-    const ctx = { user: base.user, db: base.db, admin: base.admin, call, client: clientOf(input), limit: entry.P.kv.limit }
+    const ctx = { user: base.user, db: base.db, admin: base.admin, auth: authOf(entry.P), call, client: clientOf(input), limit: entry.P.kv.limit }
     const value = await entry.run(input.args, ctx)
     const result = JSONStringify(value === undefined ? null : value)
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
@@ -123,8 +123,18 @@ async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
     // The client address that the server computed by its rule; the route cannot change it.
     const client = clientOf(input)
+    // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
     // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
-    const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin, client, limit: entry.P.kv.limit }
+    const ctx = {
+        user: base.user,
+        params: input.params,
+        route: input.route,
+        db: base.db,
+        admin: base.admin,
+        auth: authOf(entry.P),
+        client,
+        limit: entry.P.kv.limit,
+    }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)
     return { __proto__: null, result: 'null', record: null }

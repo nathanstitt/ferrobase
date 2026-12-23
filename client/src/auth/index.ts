@@ -41,6 +41,7 @@ export type {
     AdminUserRow,
     ApiTokenRow,
     AuthConfig,
+    AuthEventName,
     CreatedApiToken,
     EventFilter,
     EventPage,
@@ -74,6 +75,7 @@ export type {
 } from './http.ts'
 export { tokenFromLocation } from './account.ts'
 export type { AdminHelpers } from './admin.ts'
+export { isSeatRefused, SEAT_CODES } from './admin.ts'
 export type { MfaHelpers } from './mfa.ts'
 export type { NewPushDevice, PushDevice, PushHelpers } from './push.ts'
 export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'

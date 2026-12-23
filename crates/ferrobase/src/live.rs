@@ -337,6 +337,14 @@ impl ServerCode for LiveCode {
         let pool: Arc<dyn ServerCode> = current.pool.clone();
         Some((pool, current.write_stamp))
     }
+
+    /// The seat session of the pool of the current generation. A server that stops is busy: the write is refused.
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.seat_session(),
+            None => Err(Busy),
+        }
+    }
 }
 
 /// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the

@@ -405,6 +405,11 @@ function hooksOf(P) {
         beforeCommit(collection, run) {
             register(P, 'beforeCommit', 'hooks.beforeCommit', collection, null, null, null, run)
         },
+        // The seat rule of the app: it has no collection and no operation. The data layer calls it before a write of
+        // `users` that gives a row a seat, in the transaction of that write.
+        beforeSeat(run) {
+            register(P, 'seat', 'hooks.beforeSeat', null, null, null, null, run)
+        },
         after(collection, operation, run) {
             register(P, 'after', 'hooks.after', collection, operation, null, null, run)
         },
@@ -903,6 +908,58 @@ function mailOf(P) {
     return ObjectFreeze({ send: (options) => mailSend(P, options) })
 }
 
+// `ctx.auth` of a route call and of a call of `rpc.define` (the read of the audit log by managers, Task 4): `events` is the
+// side request `auth.events`. Rust serves it only in a call with a caller, for that caller (read again first), and never
+// for an API token; it takes the caller from the call, not from this request. This half checks that the filter is a plain
+// object of the six names with primitive values; Rust checks the names, the types and the values again.
+const AUTH_EVENT_TEXTS = ObjectFreeze(['user', 'event'])
+const AUTH_EVENT_NUMBERS = ObjectFreeze(['since', 'until', 'before', 'limit'])
+
+function isAuthEventFilter(key) {
+    for (let i = 0; i < AUTH_EVENT_TEXTS.length; i++) if (AUTH_EVENT_TEXTS[i] === key) return true
+    for (let i = 0; i < AUTH_EVENT_NUMBERS.length; i++) if (AUTH_EVENT_NUMBERS[i] === key) return true
+    return false
+}
+
+/** The checked fields of the request: own data properties only, each a string or a whole number; null is no filter. */
+function authEventFields(filter) {
+    const name = 'ctx.auth.events'
+    const fields = {}
+    if (filter === undefined || filter === null) return fields
+    if (!isPlainObject(filter)) throw typeError(name, 'the filter must be a plain object')
+    const own = ReflectOwnKeys(filter)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isAuthEventFilter(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not a filter of ctx.auth.events`)
+        }
+    }
+    for (let i = 0; i < AUTH_EVENT_TEXTS.length; i++) {
+        const value = ownOption(name, filter, AUTH_EVENT_TEXTS[i])
+        if (value === undefined || value === null) continue
+        if (typeof value !== 'string') throw typeError(name, `${AUTH_EVENT_TEXTS[i]} must be a string`)
+        defineValue(fields, AUTH_EVENT_TEXTS[i], value)
+    }
+    for (let i = 0; i < AUTH_EVENT_NUMBERS.length; i++) {
+        const value = ownOption(name, filter, AUTH_EVENT_NUMBERS[i])
+        if (value === undefined || value === null) continue
+        if (typeof value !== 'number' || !NumberIsInteger(value)) throw typeError(name, `${AUTH_EVENT_NUMBERS[i]} must be a whole number`)
+        defineValue(fields, AUTH_EVENT_NUMBERS[i], value)
+    }
+    return fields
+}
+
+async function authEvents(P, filter) {
+    const fields = authEventFields(filter)
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.events', newSideHandle(), fields))
+    return { events: answer.events, next: answer.next }
+}
+
+/** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the audit log (ruling 7). */
+function authOf(P) {
+    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
+}
+
 /** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */
 function configError(error) {
     const message = error.message
@@ -1215,6 +1272,15 @@ const NumberIsFinite = Number.isFinite
 const OPERATIONS = ObjectFreeze(['read', 'create', 'update', 'delete'])
 const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer'
 const IN_A_ROUTE = 'in a route use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority'
+const IN_A_SEAT_RULE = 'a seat rule decides from its context only: it has no db, no KV, no jobs and no network'
+
+// The seat rules that run now (`hooks.beforeSeat`). A seat call can be nested in a `before` hook whose write changes
+// `users`, so it does not change `callKind`: it counts here, and the count goes back when the rule ends. While it is not
+// zero, each `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `can` and `authorize` call throws
+// `unavailable_here`. Rust refuses each request of a seat call too (`CallScope::Seat`). The count is of the runtime, not
+// of the call: while a seat rule runs inside the write of a `before` or `beforeCommit` hook, other pending work of that
+// hook that calls `db`, `kv` or a timer gets `unavailable_here` too (it can only refuse more).
+let seatRules = 0
 
 // The transactions of the call that are open. A call on a shared thread has a runtime of its own, so this count is
 // the call's own (its writer scope).
@@ -1569,6 +1635,8 @@ function askIn(P, message) {
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
+    // A seat rule has no view of the database at all: not the module's `db`, not `ctx.db`.
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
     // A listener call has the same two views.
     if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
@@ -1696,6 +1764,7 @@ function makeView(P, view, as, prefix) {
 function inCallOnly(name, run) {
     return function (...args) {
         if (!native.inCall()) throw unavailable(name, AT_LOAD)
+        if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
         return ReflectApply(run, undefined, args)
     }
 }
@@ -1820,22 +1889,29 @@ function makeViews(P) {
     P.adminDb = makeView(P, 'admin', null, 'ctx.admin.db')
 }
 
-/** The `db` that a route call gets in place of the module's: each function throws `unavailable_here`. */
-const routeStubDb = (() => {
+/** A `db` whose each function throws `unavailable_here` with the text `why`. */
+function stubDb(why) {
     const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction']
     const stub = {}
     for (let i = 0; i < names.length; i++) {
         const name = `db.${names[i]}`
         defineValue(stub, names[i], () => {
-            throw unavailable(name, IN_A_ROUTE)
+            throw unavailable(name, why)
         })
     }
     return ObjectFreeze(stub)
-})()
+}
+
+/** The `db` that a route call gets in place of the module's. */
+const routeStubDb = stubDb(IN_A_ROUTE)
+
+/** The `ctx.db` of a seat rule. */
+const seatStubDb = stubDb(IN_A_SEAT_RULE)
 
 /** The `db` of the context of a call of `kind`. */
 function dbFor(P, kind) {
     if (kind === 'route') return routeStubDb
+    if (kind === 'seat') return seatStubDb
     if (kind === 'guard') return P.guardDb
     if (kind === 'before' || kind === 'beforeCommit') return P.hookDb
     return P.db
@@ -2066,6 +2142,8 @@ async function runCall(kind, index, input) {
         throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
     }
     const context = JSONParse(input)
+    // A seat call can be nested in a `before` hook: it leaves the state of the outer call as it is.
+    if (kind === 'seat') return runSeat(entry, context)
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
@@ -2101,6 +2179,22 @@ async function runCall(kind, index, input) {
         if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
     }
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
+}
+
+/**
+ * A seat rule (`hooks.beforeSeat`): `run(ctx)` with `ctx = { kind, user, old, actor, seats, db }`, where `db` throws
+ * `unavailable_here`. The value it returns is ignored; only a throw refuses: `throw reject(code, message)` refuses the
+ * seat with the message, and each other throw fails the check (the write is refused too).
+ */
+async function runSeat(entry, context) {
+    defineValue(context, 'db', seatStubDb)
+    seatRules += 1
+    try {
+        await entry.run(context)
+    } finally {
+        seatRules -= 1
+    }
+    return { __proto__: null, result: 'null', record: null }
 }
 
 native.setEntry(runCall)

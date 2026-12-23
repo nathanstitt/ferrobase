@@ -806,6 +806,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_files(services.files.clone());
     // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
     pool.attach_mail(services.mail.clone());
+    // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
+    pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
@@ -1013,6 +1015,9 @@ pub(crate) fn finish_backend(
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
+        // The seat check of a write with no session of its own (an auth path, a seed): this pool, held weakly. `serve`
+        // replaces it with its live code.
+        crate::seat_code::attach_pool(&database, &pool);
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");

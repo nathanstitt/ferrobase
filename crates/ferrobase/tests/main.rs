@@ -41,6 +41,7 @@ mod tls;
 // The test files.
 mod auth_api_token_cli;
 mod auth_cli;
+mod auth_events_call;
 mod authority_property;
 mod backup_cli;
 mod backup_keys;
@@ -192,6 +193,7 @@ mod rust_routing;
 mod rust_rpc;
 mod rust_sealed;
 mod rust_users;
+mod seat_rule;
 mod seed_command;
 mod seed_run;
 mod seed_rust;
