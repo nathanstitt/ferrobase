@@ -44,6 +44,7 @@ fn bundle_of(names: &[&str], entries: &[&str], module_order: &[usize], extra: &[
         grants: Default::default(),
         build_id: "packages".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

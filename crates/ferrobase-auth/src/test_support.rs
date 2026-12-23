@@ -604,6 +604,8 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
+        // No package step: a user delete runs the core reassign only (plan offboard, F7). A test sets its own source.
+        auth.set_offboard(Arc::new(NoOffboardSteps));
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
         // authenticator of the auth service.
         hub.attach(database.clone(), TEST_SCHEMA_VERSION.to_string());
@@ -1144,6 +1146,16 @@ impl Drop for TestAuth {
             running.task.abort();
             running.control.abort();
         }
+    }
+}
+
+/// The offboard source of the test server: no step, so a user delete runs the core reassign only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoOffboardSteps;
+
+impl ferrobase_data::OffboardSource for NoOffboardSteps {
+    fn plan(&self) -> Result<ferrobase_data::OffboardPlan, ferrobase_data::Busy> {
+        Ok(ferrobase_data::OffboardPlan::default())
     }
 }
 

@@ -41,7 +41,7 @@ pub struct BuildArgs {
     /// The output directory.
     pub out: PathBuf,
     /// `--data`: build the package set of a data directory with the options of the build of `serve` (see
-    /// `data_options`);`source_maps`, `minify` and `react_compiler` are then not read.
+    /// `data_options`); `source_maps`, `minify` and `react_compiler` are then not read.
     pub data: Option<DataBuild>,
     /// The directory for the source maps; none means no source maps.
     pub source_maps: Option<PathBuf>,

@@ -106,12 +106,12 @@ pub enum SourceMaps {
 /// A token with which a caller stops a build before the build changes the output. One token for each build.
 ///
 /// A build has a short synchronous part at its end: the swap of the output directory. The swap asks the token
-/// first, in the same section of code ([`Cancel::commit`]). Either the caller wins ([`Cancel::cancel`] returns
+/// first, in the same section of code (`Cancel::commit`). Either the caller wins ([`Cancel::cancel`] returns
 /// `true`: the swap never happens and the build ends with `BuildError::Cancelled`), or the build wins (`cancel`
 /// returns `false`: the output is in place and the build is done). Nothing is both.
 ///
 /// A step that waits on something outside the process (the Hermes compiler) also waits on
-/// [`Cancel::cancelled`], so a cancel stops it at once.
+/// `Cancel::cancelled`, so a cancel stops it at once.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<CancelState>);
 

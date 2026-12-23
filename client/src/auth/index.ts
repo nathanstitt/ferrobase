@@ -9,10 +9,12 @@
 import type { Connection } from '../connection.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { type AccountHelpers, accountHelpers } from './account.ts'
-import { type AdminHelpers, adminHelpers } from './admin.ts'
+import { type AdminHelpers, adminHelpers, deleteResultOf } from './admin.ts'
 import {
     type AuthConfig,
     callRoute,
+    type DeleteOptions,
+    type DeleteResult,
     errorCodeOf,
     type EventPage,
     type InviteView,
@@ -44,6 +46,8 @@ export type {
     AuthConfig,
     AuthEventName,
     CreatedApiToken,
+    DeleteOptions,
+    DeleteResult,
     EventFilter,
     EventPage,
     EventRow,
@@ -246,6 +250,9 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     reauth(proof: ReauthProof): Promise<Proof>
     /** R7: a new shown name. */
     updateProfile(patch: { name: string }): Promise<UserView>
+    /** R57: deletes the user's own account, with a fresh proof. The rows stay; the packages run their offboard. After a
+     * delete (not a dry run) the session is gone and the auth object is signed out. */
+    deleteAccount(options?: DeleteOptions): Promise<DeleteResult>
     /** R9: the user's live sessions. */
     listSessions(): Promise<SessionRow[]>
     /** R10: ends one of the user's sessions. */
@@ -777,6 +784,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const user = answer.user as unknown as UserView
             store.update({ user })
             return user
+        },
+        async deleteAccount(options = {}) {
+            const path = options.dryRun === undefined ? '/me' : `/me?dryRun=${String(options.dryRun)}`
+            const body = options.options === undefined ? undefined : { options: options.options }
+            const result = deleteResultOf(await authed({ method: 'DELETE', path, body }))
+            // The server ended each session of the user: the local session goes too, with no call to the server.
+            if (!result.dryRun) await signedOut(async () => null)
+            return result
         },
         async listSessions() {
             const answer = await authed({ method: 'GET', path: '/sessions' })

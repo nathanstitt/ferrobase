@@ -1,0 +1,20 @@
+{
+  "maxSeriesInstances": 3,
+  "index": {
+    "uid": "i14@example.test",
+    "component": "VEVENT",
+    "summary": "Ten days, walked with a limit of three",
+    "description": null,
+    "location": null,
+    "start": 1780318800000,
+    "end": 1780322400000,
+    "allDay": false,
+    "tz": "America/New_York",
+    "rrule": "FREQ=DAILY;UNTIL=20260610T130000Z",
+    "recurrenceEnd": 1781100000000,
+    "status": null,
+    "due": null,
+    "transp": null,
+    "organizer": null
+  }
+}

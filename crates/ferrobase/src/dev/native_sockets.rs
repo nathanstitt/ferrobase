@@ -288,7 +288,7 @@ impl StockSockets {
     /// The start ends at that `hello` ([`StockSockets::said_hello`]), at an error answer ([`StartMark::failed`]), and
     /// when the request ends with no whole answer (the mark is dropped before [`StartMark::sent`]). A new `/message`
     /// socket does not end it: the iOS binary opens `/message` when its bundle is loaded, before the script runs.
-    /// When [`MAX_APPS`] apps of the platform are in their start, a new app is not recorded: it gets the reload by
+    /// When `MAX_APPS` apps of the platform are in their start, a new app is not recorded: it gets the reload by
     /// `/message`, as before.
     pub fn bundle_requested(self: &Arc<Self>, platform: Platform, app: Option<&str>) -> StartMark {
         let app = app.unwrap_or_default().to_string();

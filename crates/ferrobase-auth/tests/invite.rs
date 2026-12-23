@@ -477,7 +477,7 @@ async fn deleted_user_leftovers() {
     assert!(before >= 2, "{before}");
     let deleted =
         auth.http().with_bearer(&token).send("DELETE", &format!("/api/auth/admin/users/{id}"), Some("application/json"), Vec::new()).await;
-    assert_eq!(deleted.status, 204, "{deleted:?}");
+    assert_eq!(deleted.status, 200, "{deleted:?}");
     for reply in [inspect(&auth, &invite_token).await, accept(&auth, &invite_token).await] {
         assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
     }

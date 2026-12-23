@@ -1,5 +1,14 @@
 // The routes of the tests of the caller of a route (`tests/routes_auth.rs`). Each route is one case of the caller.
-import { authorize, can, routes } from 'ferrobase:server'
+import { authorize, can, pages, routes } from 'ferrobase:server'
+
+// The frame policy of a page (`tests/routes_auth.rs`, plan G11): each form page may be framed by any origin.
+pages.frameAncestors('/p/forms/:token', () => 'any')
+
+// A frame function that writes one note for each run, so a test can see whether it ran (ruling C1).
+pages.frameAncestors('/p/counted/:token', async (_input, ctx) => {
+    await ctx.admin.db.create('demo/notes', { title: 'framed' })
+    return 'any'
+})
 
 // The caller, as the route sees it.
 routes.get('/me', async (_request, ctx) => Response.json({ id: ctx.user.id, role: ctx.user.role }))

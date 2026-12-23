@@ -9,6 +9,7 @@ pub(crate) const MEMBERS: &str = "mailproto/members";
 pub(crate) const ADDRESSES: &str = "mailproto/addresses";
 pub(crate) const DOMAIN_GROUPS: &str = "mailproto/domain_groups";
 pub(crate) const PROFILES: &str = "mailproto/profiles";
+pub(crate) const IDENTITIES: &str = "mailproto/identities";
 pub(crate) const FOLDERS: &str = "mailproto/folders";
 pub(crate) const THREADS: &str = "mailproto/threads";
 pub(crate) const MESSAGES: &str = "mailproto/messages";

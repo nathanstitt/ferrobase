@@ -1264,6 +1264,7 @@ async fn start_rust(
         throttle,
         functions: backend.rust_functions.clone(),
         channels: backend.rust_channels.clone(),
+        started: backend.started_packages.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
         convert_background: backend.convert_background.clone(),
@@ -3026,12 +3027,12 @@ impl DevSession {
     }
 
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
-    /// [`BackendHooks::fire_stop_limit`]).
+    /// `BackendHooks::fire_stop_limit`).
     fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
         backend.stop_with_cut(stop, self.limit(), self.stop_limit.listener_cut())
     }
 
-    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// The end of [`STOP_LIMIT`] from now, or the test hook `BackendHooks::fire_stop_limit`. The future holds no
     /// borrow of the session (see `start_with`).
     fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
         self.stop_limit.start()

@@ -1,6 +1,6 @@
 //! The routes of spec 12.1: R1 (`GET /config`), R2 (`POST /sign-in`), R3 (`POST /refresh`), R4 (`POST /sign-out`),
 //! R5 (`POST /sign-out-all`), R6 and R7 (`GET` and `PATCH /me`), R8 (`POST /reauth`), R9 (`GET /sessions`), R10
-//! (`DELETE /sessions/{id}`) and R11 (`GET /events`). The refresh token goes in the cookie of spec 7.2 for a browser (a
+//! (`DELETE /sessions/{id}`) and R11 (`GET /events`), and R57 (`DELETE /me`, the self-delete). The refresh token goes in the cookie of spec 7.2 for a browser (a
 //! request with an `Origin`), and in the body for a native app or a script.
 use axum::{
     Json, Router,
@@ -17,12 +17,14 @@ use zeroize::Zeroizing;
 use super::{
     HttpState,
     address::limit_key,
-    guard::{Bearer, ClientInfo, JsonBody, SessionIdPath, cookie_needs_origin, limit_text},
+    admin_routes::{DeleteBody, dry_run_of, query_of},
+    guard::{Bearer, ClientInfo, JsonBody, MaybeJsonBody, SessionIdPath, cookie_needs_origin, limit_text},
 };
 use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
     mfa::SecondFactor,
+    ops::{DeleteRequest, account_delete},
     password::MAX_PASSWORD_BYTES,
     service::{Actor, Auth, Caller, Request, SessionAnswer, SignedIn},
     sessions::Channel,
@@ -47,7 +49,7 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/refresh", post(refresh))
         .route("/sign-out", post(sign_out))
         .route("/sign-out-all", post(sign_out_all))
-        .route("/me", get(me).patch(rename))
+        .route("/me", get(me).patch(rename).delete(delete_account))
         .route("/reauth", post(reauth))
         .route("/sessions", get(sessions))
         .route("/sessions/{id}", delete(end_session))
@@ -127,6 +129,24 @@ async fn rename(
     let caller = caller(&state, &bearer, "R7").await?;
     let user = state.auth.blocking(move |auth| auth.rename(&caller, &body.name, &request_of(&client))).await?;
     Ok(Json(json!({"user": user})).into_response())
+}
+
+/// R57: the self-delete (plan offboard, ruling C6), with step-up. Keep mode only: the query takes `dryRun` and no
+/// `transferTo`; the body takes `options`. The answer is the counts of the delete.
+async fn delete_account(
+    State(state): State<HttpState>,
+    bearer: Bearer,
+    client: ClientInfo,
+    RawQuery(query): RawQuery,
+    MaybeJsonBody(body): MaybeJsonBody<DeleteBody>,
+) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer, "R57").await?;
+    let query = query_of(query.as_deref(), &["dryRun"])?;
+    let request =
+        DeleteRequest { transfer_to: None, options: body.unwrap_or_default().options()?, dry_run: dry_run_of(query.get("dryRun"))? };
+    let source = crate::sessions::source_of(&request_of(&client));
+    let answer = state.auth.blocking(move |auth| account_delete(auth, &caller, &request, &source)).await?;
+    Ok(Json(answer).into_response())
 }
 
 /// The most bytes of a second-factor code in a body: a recovery code with spaces, or six digits.

@@ -1,0 +1,8 @@
+{
+  "zones": {
+    "Asia/Tokyo": "Asia/Tokyo",
+    "Custom Chicago": "America/Chicago",
+    "Europe/Paris": "Europe/Paris"
+  },
+  "unmatched": []
+}

@@ -63,10 +63,11 @@ fn harness() -> &'static Harness {
         }
         std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
         common::manifest::write_manifest(&app, "kinds", &[]);
-        // The example's seeds (of `notes` and of `drive`) are left out, as `client/tests/global-setup.ts` does: with one,
-        // each start makes or restores a seed snapshot.
+        // The example's seeds (of `notes`, `drive` and `calendar`) are left out, as `client/tests/global-setup.ts` does:
+        // with one, each start makes or restores a seed snapshot.
         std::fs::remove_file(app.join("packages/notes/seed.ts")).unwrap();
         std::fs::remove_file(app.join("packages/drive/seed.ts")).unwrap();
+        std::fs::remove_file(app.join("packages/calendar/seed.ts")).unwrap();
         std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
         std::fs::copy(client_fixtures().join("harness/packages/notes/server/index.ts"), app.join("packages/notes/server/index.ts"))
             .unwrap();

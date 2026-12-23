@@ -123,6 +123,7 @@ export default defineManifest({
 | `config` | no | Settings of the package: a key name, `type` (`string`, `int`, `bool`, `duration`), `default`, `description`. Each one becomes the key `pkg.<name>.<key>` (section 7.3) |
 | `secrets` | no | Secret settings: a key name and `description`. Each one becomes the secret key `pkg.<name>.<key>` |
 | `capabilities` | no | `fetch` (host patterns), `sql` (true), `listen` (listener names). Section 16 |
+| `csp` | no | `connectSrc`: at most 16 origins that join `connect-src` of the app HTML (plan G73). Each origin is `https`, `wss`, `http` or `ws`, a host and an optional port, with no path, no `*` and no user. A bad entry, a duplicate or a 17th entry is the error `manifest_csp` |
 | `client.routes` | no | The directory of client routes, mounted at `/<name>/` (section 14) |
 | `client.nav` | no | `label`, `icon`, `order`: one entry in the app's navigation |
 | `client.settings` | no | Settings screens: `id`, `label`, `component` (a module path in the package) |
@@ -972,7 +973,7 @@ Sub-part 4a-1 (the model and the data layer) made these decisions. Where one dif
 - `@ferrobase/client/manifest` is part of the binary. The server never reads it from `node_modules`, and a bare import of another name is refused (`manifest_import`).
 - The schema builder is resolved from `node_modules` of the app root, which is code that the operator trusts, never from a package.
 - A type error of the manifest names its field. A map is read in name order. A message is cut at 120 characters.
-- The codes `manifest_peers`, `manifest_key`, `manifest_capability`, `manifest_client`, `manifest_description`, `manifest_native_module` and `manifest_bundle_failed` are public codes.
+- The codes `manifest_peers`, `manifest_key`, `manifest_capability`, `manifest_csp`, `manifest_client`, `manifest_description`, `manifest_native_module` and `manifest_bundle_failed` are public codes.
 - A package directory whose name starts with `.` is skipped. A dangling link is reported with a fixed code. Failures are listed in name order. A name in `ferrobase.packages` stops the load (`package_source_later`; in 4g an npm name is an npm package and loads: see the block of 4g below).
 
 **Migrations**

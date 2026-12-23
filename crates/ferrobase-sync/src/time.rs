@@ -4,7 +4,7 @@
 //! - A relative wait, [`Timer::sleep`]: a length of time, such as a limit of 10 s or the period of a trim or of a
 //!   reload. The system timer measures it on the monotonic clock, so a change of the wall clock does not stretch it
 //!   or cut it. [`every`] and each relative limit use it.
-//! - An absolute wait, [`Clock::sleep_until`]: a point of the wall clock, such as the expiry of a token. The system
+//! - An absolute wait, `Timer::sleep_until`: a point of the wall clock, such as the expiry of a token. The system
 //!   timer sleeps in steps of at most [`MAX_STEP`] and reads the wall clock after each, so a jump forward or a
 //!   suspend ends it at the next step, and a clock that goes back never ends it early.
 use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc, time::Duration};

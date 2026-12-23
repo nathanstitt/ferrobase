@@ -358,7 +358,7 @@ impl Store {
     }
 
     /// Opens or makes the store file `path`. A new file is 0600; a link at `path` or above it is refused. When the
-    /// writer thread ends by a panic, it writes one `error` line ([`WriterEnd`]); each later write gives
+    /// writer thread ends by a panic, it writes one `error` line (`WriterEnd`); each later write gives
     /// [`StoreError::Closed`].
     ///
     /// # Errors

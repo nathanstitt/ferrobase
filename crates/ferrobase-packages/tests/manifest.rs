@@ -88,7 +88,7 @@ fn the_compiled_form() {
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!(
         manifest.to_json().expect("json"),
-        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{}},"nativeModules":[]}"#
+        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"csp":{"connectSrc":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{}},"nativeModules":[]}"#
     );
 
     let bare = ok(&base());
@@ -325,6 +325,26 @@ fn config_and_secrets() {
     ok(&with(&[("secrets", json!({"token": {"description": "A token"}}))]));
 }
 
+/// `routeMemoryMb` (ruling 16 of user-sql-read): a whole number of MiB of at least 1. A manifest that gives it stores it
+/// as the last key; a manifest with no value stores the JSON of an older binary (ruling 26), and that JSON reads back.
+#[test]
+fn route_memory() {
+    let raised = ok(&with(&[("routeMemoryMb", json!(64))]));
+    assert_eq!(raised.route_memory_mb, Some(64));
+    let text = raised.to_json().expect("json");
+    assert!(text.ends_with(r#","nativeModules":[],"routeMemoryMb":64}"#), "{text}");
+    assert_eq!(serde_json::from_str::<CompiledManifest>(&text).expect("reads back"), raised);
+    for bad in [json!(0), json!(1.5), json!(-1), json!("64"), json!(u64::from(u32::MAX) + 1)] {
+        let error = refused(&with(&[("routeMemoryMb", bad.clone())]), "manifest_field");
+        assert_eq!(error.field, "routeMemoryMb", "{bad}: {error}");
+    }
+    let plain = ok(&base());
+    assert_eq!(plain.route_memory_mb, None);
+    let text = plain.to_json().expect("json");
+    assert!(!text.contains("routeMemoryMb"), "{text}");
+    assert_eq!(serde_json::from_str::<CompiledManifest>(&text).expect("reads back"), plain);
+}
+
 #[test]
 fn capabilities() {
     let caps = |value: Value| with(&[("capabilities", value)]);
@@ -343,6 +363,60 @@ fn capabilities() {
     assert_eq!(ok(&caps(json!({"listen": ["mail-imap"]}))).capabilities.listen, ["mail-imap"]);
     refused(&caps(json!({"listen": [&"a".repeat(33)]})), "manifest_capability");
     assert!(!ok(&caps(json!({}))).capabilities.sql);
+}
+
+#[test]
+fn csp_connect_src() {
+    let csp = |list: Value| with(&[("csp", json!({ "connectSrc": list }))]);
+    let compiled = ok(&csp(json!(["https://api.a.example", "WSS://Push.A.example:8443", "http://localhost:4200/"])));
+    assert_eq!(compiled.csp.connect_src, ["https://api.a.example", "wss://push.a.example:8443", "http://localhost:4200"]);
+    assert_eq!(ok(&base()).csp.connect_src, Vec::<String>::new());
+    for bad in [
+        "https://*.a.example",
+        "https://a.example/x",
+        "ftp://a.example",
+        "https://u@a.example",
+        "'self'",
+        "*",
+        "https://[::1]",
+        "https://a.example\n",
+    ] {
+        let error = refused(&csp(json!([bad])), "manifest_csp");
+        assert_eq!(error.field, "csp.connectSrc", "{bad}");
+    }
+    assert_eq!(
+        refused(&csp(json!(["https://a.example", "HTTPS://A.example"])), "manifest_csp").message,
+        "\"HTTPS://A.example\" is given two times"
+    );
+    let many: Vec<String> = (0..17).map(|i| format!("https://h{i}.example")).collect();
+    assert!(refused(&csp(json!(many)), "manifest_csp").message.contains("more than 16"));
+    assert_eq!(refused(&with(&[("csp", json!({ "scriptSrc": [] }))]), "manifest_field").field, "csp.scriptSrc");
+}
+
+/// Ruling C2: a stored manifest that an older binary wrote has no `csp`; it reads as no extra origin.
+#[test]
+fn a_stored_manifest_with_no_csp_reads_as_an_empty_list() {
+    let manifest = ok(&base());
+    let text = manifest.to_json().expect("json");
+    let old = text.replacen(r#""csp":{"connectSrc":[]},"#, "", 1);
+    assert_ne!(old, text, "the stored form had the key");
+    let back: CompiledManifest = serde_json::from_str(&old).expect("parses");
+    assert_eq!(back.csp.connect_src, Vec::<String>::new());
+    assert_eq!(back, manifest);
+}
+
+/// Ruling C8: a stored row with a bad origin still reads, so it cannot stop `serve` or block its own uninstall. It
+/// reaches no policy: the origins of a policy come from the manifest compiled again at start.
+#[test]
+fn a_stored_manifest_with_a_bad_origin_still_reads() {
+    let manifest = ok(&with(&[("csp", json!({ "connectSrc": ["https://api.a.example"] }))]));
+    let text = manifest.to_json().expect("json");
+    let good = r#""csp":{"connectSrc":["https://api.a.example"]}"#;
+    assert!(text.contains(good), "{text}");
+    let stored = text.replacen(good, r#""csp":{"connectSrc":["*"]}"#, 1);
+    assert_ne!(stored, text, "the bad origin is in the row");
+    let back: CompiledManifest = serde_json::from_str(&stored).expect("the row reads");
+    assert_eq!(back.csp.connect_src, vec!["*".to_string()]);
 }
 
 #[test]

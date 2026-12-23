@@ -247,6 +247,186 @@ const totals = await db.sql<{ account: string; total: number }>`
 - Each connection has one authorizer, a chain of layers (`ferrobase_data::authorizer`): the layers of the connection (the guard of the auth tables of part 1c is one) and, while a raw statement runs, its raw layer. An action is allowed only when each layer allows it. A raw statement pushes its layer and takes off only that layer, so the layers of the connection stay. The first refusal is kept on the thread (`take_last_refusal`), for the message of the error.
 - A raw statement inside the writer is stopped at the transaction's limit by SQLite's progress handler.
 
+### 6.5a Read SQL as a user
+
+Plan `user-sql-read` added this section. The design is `docs/specs/2026-12-22-user-sql-read-design.md` (its section 2a
+replaces older text of that file).
+
+```ts
+const rows = await ctx.db.read(async (read) => {
+    const l = read.alias('l')
+    const amount = read.field('books/lines', 'amount')
+    const q = read.sql`
+        SELECT a.code, sum(${l}.${amount}) AS total
+        FROM ${read.table('books/lines')} AS ${l} JOIN ${read.table('books/accounts')} AS a ON a.id = ${l}.account
+        WHERE ${l}.date <= ${asOf}
+        GROUP BY a.code ORDER BY natural(a.code)`
+    return read.all(q, { timeoutMs: 5000, signal })
+})
+```
+
+**Where.** `read` is on each view that acts for a user outside a transaction:
+
+- `ctx.db` of a route with a caller, of a function of `rpc.define` and of a function rule of a channel;
+- `ctx.db` of a listener, from the call after `ctx.authenticate`, while `ctx.user` is not null (in the call that
+  authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`);
+- `db.as(user)` (in a job, an `after` hook, a registry function as `ctx.as`) and `ctx.admin.db.as(user)`.
+
+These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full authority has `db.sql`), a
+guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction (`tx.read` and
+`tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read throws
+`unavailable_here` too. The end of the read and the close of a stream still work.
+
+**Types** (`client/src/server.d.ts`). `UserReadDb extends UserDb` has `read<T>(fn: (read: Read) => Promise<T>, options?:
+{ holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `CallerDb extends
+UserReadDb` adds `transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>`: its `tx` acts
+for the caller. The `db` of `RouteContext`, `ListenerContext`, `RpcContext` and `ChannelRuleContext` is
+`CallerDb & ReadDb`: at run time each is the route view of the caller. `RegistryContext.as` is `UserReadDb | null`.
+`Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
+other types are `Read`, `Fragment` (a brand: only the functions of `read` make one), `ReadAllOptions`,
+`ReadStreamOptions` and `QueryPlanRow`.
+
+**The session.**
+
+- `db.read(fn, { holdMs })` opens one read snapshot on a reader connection of its own, calls `fn(read)`, and ends the
+  snapshot when the promise of `fn` settles, also on a throw. The result of `fn` is the result of `db.read`.
+- `holdMs` is the longest time that the read holds its snapshot: 1 to the operator setting `--read-hold-max-ms`
+  (`serverCode.readHoldMaxMs`, default 600,000 ms); the default is 120,000 ms, or the maximum when it is lower. Past it the read ends, and its next
+  request gets `read_expired`.
+- A call has at most 4 open reads. A fifth `db.read` is `invalid_request`. The end of the call ends each read of the
+  call.
+- A WAL-ceiling stop round (section 8.10) ends each read at once, also a read between two statements. Its next request
+  gets `server_busy`. Server code starts the read again.
+- A use of `read` after `fn` settled is `invalid_request`.
+
+**Fragments.**
+
+- `read.sql` is a tagged template. A text part is SQL text. A `${fragment}` is joined into the text. Each other
+  `${value}` is a bound value, as in `db.sql` (null, a boolean, a number, a string; an array or a plain object binds as
+  its JSON text).
+- `read.table('pkg/name')` is the rows of the collection that the read rule of the user allows. A field that a field
+  rule hides from the user is null (also `email` of `users` for a user who is not a manager). Its columns are `id` and
+  the fields of the collection; it has no `_version`. Only a collection that the package can address is accepted
+  (`collection_not_a_peer`). A row that the rule hides is never a row of the result. A fragment whose rule keeps a
+  correlated `exists` after the fold ends with `LIMIT -1`. Then an expression of the statement does not run on a hidden
+  row, and an outer filter on it does not use an index of its table. The other fragments (the column form, the
+  `json_each` form, a pure rule) have no barrier, and keep their index plans. This is a known limit: when the statement
+  reads the table through an index on a column that the rule does not read, an expression can run on a hidden row, and
+  its error (for example an integer overflow) can tell that the row exists. Server code has full authority, so this
+  limit does not give it more access than `db` gives.
+- `read.field('pkg/name', 'field')` is the quoted column name of a field of the collection. `read.alias(name)` is a quoted
+  alias: `name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`, is not the name of a table, and does not start with `_`, `sqlite_`
+  or `pragma_`.
+- `read.join(fragments, separator)` gives the fragments with the separator between each two. The separator is a
+  fragment or SQL text.
+- An unknown collection, field or alias throws `invalid_request` at once in JS. Rust checks each name and each peer
+  again.
+- A fragment is a frozen object with no prototype, no property and no `then`. A hand-made object is not a fragment
+  (`TypeError`).
+
+**Statements.**
+
+- `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
+  values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call
+  (`Outside::memory_bytes`): 16 MiB by default (`--shared-call-memory-mb`), or the `routeMemoryMb` of the package in a
+  route call or an `rpc.define` call (see "The memory of a route call" below). Rust counts the bytes of the JSON text, with its escapes, before
+  it copies a value; the size of the rows in the JS heap is not counted and can be larger. `SQLITE_LIMIT_LENGTH` of the
+  read has the same bound. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that
+  alone is larger than this bound is `too_many_rows` too.
+- `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
+  batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
+  default 500) and at most 1 MiB; one row alone can pass 1 MiB. A stop of the loop (`break`, `return()`, a throw) closes
+  the statement. One stream at a time is open in a read: a second `open` is `invalid_request`.
+- `read.explain(fragment)` gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`). The statement does not run.
+- `read.collections()` gives the collections that the statements of the read that ran (`all`, a stream) read so far:
+  each `read.table` collection, and each collection that their rules read. It is sorted, with no duplicates. `explain`
+  adds nothing.
+- `timeoutMs` is the work time of one statement: the prepare and the steps of all its batches, not the wait between
+  batches. It is 1 to 30,000 ms, default 30,000 ms (`HookLimits::read_statement`). Past it the statement stops with
+  `hook_timeout`, reason `read_statement`.
+- An abort of `signal` interrupts the statement (the side request `read.cancel`, which Rust serves at once and checks
+  against the package and the user of the read). The promise rejects with `signal.reason`, as `fetch` does. A read that
+  is dropped while its statement runs cancels the statement.
+- A range error of an option (`timeoutMs`, `batch`, `holdMs`) is `invalid_request` before any request.
+
+**The memory of a route call** (ruling 16 of plan `user-sql-read`, Option A).
+
+- The manifest field `routeMemoryMb` (a whole number of MiB, at least 1) is the memory limit of the runtime of each
+  call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route
+  does). Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call
+  (`--shared-call-memory-mb`). A value below the memory of a call is raised to it, so these calls never have less
+  memory than another call.
+- The operator sets the maximum with `--call-memory-max-mb` (`serverCode.callMemoryMaxMb`, a shard setting). The default
+  is 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of the whole places of a thread,
+  `floor(thread memory / call memory) * call memory` (96 MiB for a thread of 100 MiB and a call of 16 MiB). A given
+  value out of that range stops the start, with a message that names `--call-memory-max-mb` and
+  `--shared-thread-memory-mb`. A package operation that asks for more than the maximum is refused with
+  `route_memory_above_maximum`. The pool cuts each value of a bundle to the maximum at each load and swap, with one
+  `error` line `route_memory_cut` for each package that it cuts. The cut also uses the whole places of a thread, so a
+  call never needs more places than a thread has.
+- A call of `m` bytes takes `ceil(m / call memory)` places of its shared thread. The pool and the engine of the thread
+  count places with the same function (`call::places_of`). The slot choice needs that many free places, and each class
+  cap counts places. So the memory limits of the calls of a thread together never pass the memory of the thread. A
+  class that holds no place takes a call larger than its cap alone, so such a call never waits for ever.
+- Places go in arrival order in a class. A raised call (more than one place) whose places are not free holds its
+  class: each call of that class that comes after it waits until the raised call has its places or leaves its wait (its
+  `wait` limit, a cancel, the end of the pool). A call that came before it does not wait for it. A call at the head of
+  its class (its thread ended before it started) still goes first. So normal calls cannot take each free place one at
+  a time, and a raised call does not wait for ever behind them. The wait of a call keeps its limit.
+- The runtime of the call has the memory limit `m`, and the bytes that Rust holds for the call (the answers in the
+  mailbox and the requests not answered) have the same limit. An idle runtime serves only a call of its own memory
+  limit. A kept runtime holds the places of its memory.
+
+**How Rust makes a statement.** JS sends pieces and values, never one text. Rust scans each text piece, puts a fragment
+in place of each `read.table`, a quoted name in place of each `read.field` and `read.alias`, and a numbered parameter in
+place of each value. It puts one space between each two pieces, so no word, string, quoted name or comment spans two
+pieces: a fragment is never part of a longer token.
+
+- The scan (`crates/ferrobase-data/src/read_scan.rs`) is not a SQL parser. It knows strings, quoted names, blobs and
+  comments, and it skips comment content. A piece must end in plain text. It refuses, in this order:
+  - A write word outside strings, quoted names and comments, in any ASCII case: `INSERT`, `UPDATE`, `DELETE`, `REPLACE`
+    (not the function `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`,
+    `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`. The error is `forbidden_sql` with reason
+    `read_only`. A column with such a bare name is written with `read.field`.
+  - A NUL byte, a parameter mark outside a string (`?`, `:x`, `@x`, `$x`, `#x`), a word, a quoted name or a whole string
+    that equals, in ASCII case, the name of a table, a view or a virtual table module (`PRAGMA module_list`, except
+    `json_each` and `json_tree`), a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`, and a string that
+    starts with `sqlite_` or `pragma_`. The error is `invalid_request`; its message names the word, the index of the piece
+    and the byte position. A CTE, an alias or a column with such a name is refused too.
+- So bind each literal value. A literal in the text can be a word that the scan refuses.
+- The read layer of the authorizer allows `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment of the statement
+  holds, a `READ` of `json_each` and `json_tree` (over one bound JSON value, which can hold a long list, and also over a
+  column of a fragment), a `READ` with no column of
+  a name that is no table or view (a CTE of the statement: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
+  `natural` are on it). It refuses each other action: a write (`forbidden_sql`, reason `read_only`), each `PRAGMA` (also
+  `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a savepoint, and
+  each other function (`forbidden_sql`). After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and
+  exactly one statement. A write is refused three times: by the scan, by the read layer and by the read-only check.
+- Sizes of one statement: the text pieces together at most 512 KiB, at most 65,536 pieces, the made statement at most
+  2 MiB, at most 32,766 bound values (the values of the fragments too), and a `LIKE` or `GLOB` pattern at most 1,000
+  bytes.
+- An error of SQLite holds the message of SQLite only, never the made text, so server code can forward an error.
+  `EXPLAIN` and `read.explain` show the structure of the fragments (tables, indexes, subqueries), never a row value.
+  An `EXPLAIN` statement in `read.all` gives the program of the made statement, so it shows the SQL of the rules, never a
+  bound value. This is accepted: server code is trusted and has full authority (`db.sql`).
+- A streamed route body: the `fn` of `db.read` stays pending while a `ReadableStream` pulls the batches of `read.stream`,
+  one batch for each pull, and it ends after the last batch or at the `cancel` of the stream (README, "Read SQL as a
+  user"; test `user_read_api::a_route_streams_its_body_from_read_stream`).
+
+**`fold` and `natural`.** Each connection has these SQL functions (`db.sql` too): `fold(text)` is the full Unicode case
+folding (statuses C and F, no locale; `ß` gives `ss`). `natural(text)` is `fold`, then each run of ASCII digits without
+its leading zeros, written as a two-digit count and the digits (a run of more than 99 digits keeps its first 99; a run of
+only zeros is `00`). So `A-2` gives `a-012` and `A-10` gives `a-0210`, and `ORDER BY natural(x)` puts `A-2` before
+`A-10`. NULL gives NULL, an integer is read as its decimal text, and a blob as UTF-8 text. A real number fails the
+statement, because Rust, SQLite and JS write a real as different text: `CAST` it to text first. The client exports the
+same two functions from `@ferrobase/client/text`; compare two keys by their UTF-8 bytes.
+
+**Statistics.** The server runs `PRAGMA optimize` (mask `0x10002`, `analysis_limit = 1000`) on the writer after the
+migrations at each open, and once a day before a write batch. A day with no write runs none. The run writes only
+`sqlite_stat1` (no change row, no commit) and logs `sql_optimize`. When the run analyzed a table, each reader takes the
+new statistics before its next plan. A read as a user that is open keeps the statistics of its start for its life: its
+reader goes back to the pool only at its end, and a pooled reader of older statistics is then closed.
+
 ### 6.6 Authority checks
 
 ```ts

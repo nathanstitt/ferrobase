@@ -38,6 +38,7 @@ fn bundle(entries: &[(&str, &str)]) -> Bundle {
         grants: Default::default(),
         build_id: "seed".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

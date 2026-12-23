@@ -50,11 +50,16 @@ pub struct Common {
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
     /// With no server: the .env file of the settings; the default is `<data>/.env` when it exists.
-    #[arg(long, value_name = "PATH")]
+    // `help` keeps the backticks of rustdoc out of `--help`; so below.
+    #[arg(long, value_name = "PATH", help = "With no server: the .env file of the settings; the default is <data>/.env when it exists")]
     pub env_file: Option<PathBuf>,
     /// With no server: the configuration file (TOML) of the settings; the default is `<data>/ferrobase.toml` when it
     /// exists.
-    #[arg(long, value_name = "PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "With no server: the configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it exists"
+    )]
     pub config: Option<PathBuf>,
 }
 
@@ -154,7 +159,7 @@ pub enum AuthCommand {
         #[arg(long)]
         user: String,
     },
-    /// Delete a user.
+    /// Delete a user. The server must run: the delete runs the offboard of the packages.
     DeleteUser {
         /// The data directory and the output.
         #[command(flatten)]
@@ -162,6 +167,15 @@ pub enum AuthCommand {
         /// An id or an email.
         #[arg(long)]
         user: String,
+        /// The new owner of the user's rows (an id or an email). Without it the rows stay with the deleted user.
+        #[arg(long)]
+        transfer_to: Option<String>,
+        /// The options for the offboard of the packages: one JSON object of at most 4096 bytes.
+        #[arg(long)]
+        options: Option<String>,
+        /// Run all of the delete and roll it back: the answer has the counts, and nothing changes.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// End each session of a user.
     EndSessions {
@@ -210,7 +224,7 @@ pub enum AuthCommand {
         #[arg(long)]
         to_env: bool,
         /// With --to-env: a new file (mode 0600) for the line `FERROBASE_SECRET_KEY=<key>`, written before the rotation.
-        #[arg(long)]
+        #[arg(long, help = "With --to-env: a new file (mode 0600) for the line FERROBASE_SECRET_KEY=<key>, written before the rotation")]
         key_out: Option<PathBuf>,
     },
     /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code,
@@ -374,7 +388,10 @@ pub enum ProviderCommand {
     /// Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client
     /// secret comes from stdin or a file, never from an argument; `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` of the
     /// server's environment wins over it.
-    #[command(group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])))]
+    #[command(
+        group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])),
+        about = "Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client secret comes from stdin or a file, never from an argument; FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET of the server's environment wins over it"
+    )]
     Set {
         /// The data directory and the output.
         #[command(flatten)]
@@ -385,7 +402,7 @@ pub enum ProviderCommand {
         #[arg(long)]
         kind: String,
         /// The issuer URL (oidc), such as <https://accounts.google.com>.
-        #[arg(long)]
+        #[arg(long, help = "The issuer URL (oidc), such as https://accounts.google.com")]
         issuer: Option<String>,
         /// The client id at the provider.
         #[arg(long)]
@@ -572,7 +589,20 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         AuthCommand::SetSuperuser { user, on, .. } => Ok(("user.set_superuser".into(), json!({"user": user, "on": on}))),
         AuthCommand::Disable { user, .. } => user_op("user.disable", user),
         AuthCommand::Enable { user, .. } => user_op("user.enable", user),
-        AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),
+        AuthCommand::DeleteUser { user, transfer_to, options, dry_run, .. } => {
+            let mut args = json!({"user": user});
+            if let Some(to) = transfer_to {
+                args["transfer_to"] = Value::from(to.as_str());
+            }
+            if let Some(options) = options {
+                // The op checks that it is an object and its size.
+                args["options"] = serde_json::from_str(options).context("--options must be JSON")?;
+            }
+            if *dry_run {
+                args["dry_run"] = Value::Bool(true);
+            }
+            Ok(("user.delete".into(), args))
+        }
         AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
         AuthCommand::ResetMfa { user, .. } => user_op("user.reset_mfa", user),
         AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),

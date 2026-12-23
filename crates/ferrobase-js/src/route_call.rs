@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::pool::Pool;
-use crate::shared::{CallError, Class, Place, TopCall, TopTarget};
+use crate::shared::{CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
 use crate::trace::{Outcome, record_end, route_span};
 use crate::{RouteMatch, TraceContext};
@@ -30,6 +30,9 @@ pub struct RouteIdentity {
     pub scopes: Option<RouteScopes>,
     /// The impersonation mark of the caller's session (fact F38); `None` else. Each write of the call carries it.
     pub mark: Option<CommitMark>,
+    /// The id of the caller's session row; `None` for an API token and a caller of a test. A self-delete of server code
+    /// checks the step-up proof of this session (plan offboard, ruling C6).
+    pub session: Option<String>,
     /// Reads the caller again: before each write, each begin and each commit of the call. `None` for a caller that cannot
     /// change (a test).
     pub recheck: Option<Recheck>,
@@ -543,6 +546,8 @@ pub(crate) enum Reported {
     Function,
     /// A run of a function rule of a channel (`channels.define`): the event `channel_rule_failed`. The rule is `false`.
     ChannelRule,
+    /// A run of a function of `pages.frameAncestors`: the event `frame_ancestors_failed`. No origin can frame the page.
+    FrameAncestors,
 }
 
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
@@ -567,14 +572,31 @@ pub(crate) fn report(error: &CallError, kind: Reported) {
         Reported::ChannelRule => {
             tracing::warn!(error = %detail, stack, "channel_rule_failed: the function rule {what}, so it refuses");
         }
+        Reported::FrameAncestors => {
+            tracing::warn!(error = %detail, stack, "frame_ancestors_failed: the frame function {what}, so no origin can frame the page");
+        }
     }
 }
 
 impl Pool {
     /// Waits for a place of the class `Route` (`StreamRoute` for a route with `stream`): at most `wait`. A held timer holds
     /// the wait (a test).
-    pub(crate) async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
-        let place = self.place_in(if stream { Class::StreamRoute } else { Class::Route }, generation);
+    /// `memory` is the memory limit of the runtime of the call (`None`: the one of a place): the place holds the places
+    /// of that memory.
+    pub(crate) async fn route_place(
+        self: &Arc<Self>,
+        wait: Duration,
+        generation: u64,
+        stream: bool,
+        memory: Option<usize>,
+    ) -> Option<Place> {
+        let class = if stream { Class::StreamRoute } else { Class::Route };
+        let place = async move {
+            match self.place_wait_with_memory(class, generation, memory).await {
+                PlaceWait::Place(place) => Some(place),
+                PlaceWait::Closed | PlaceWait::Gone => None,
+            }
+        };
         if wait.is_zero() {
             return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
         }
@@ -607,8 +629,10 @@ impl Pool {
         if self.is_retired() {
             return busy("pool_retired", "this generation of the server code has ended; send the request again");
         }
-        // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1).
-        let Some(place) = self.route_place(limits.wait, generation, entry.stream).await else {
+        // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1). Its runtime has
+        // the route memory of its package in that generation (`routeMemoryMb`, ruling 16 of user-sql-read).
+        let memory = self.route_memory_of(generation, entry.index);
+        let Some(place) = self.route_place(limits.wait, generation, entry.stream, memory).await else {
             return busy("server_busy", "the server is busy; send the request again");
         };
         // The place keeps the thread of the generation from here on.

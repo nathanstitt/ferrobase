@@ -1,9 +1,10 @@
 //! `GET` and `HEAD` (spec 13.2, 16.4; plan ruling 16). A file: its bytes streamed from the files service, or one range of
-//! them, with `ETag`, `Content-Length`, `Content-Type`, `Last-Modified` and `Accept-Ranges`. A collection: a short HTML
-//! list of its members for a browser (RFC 4918 section 9.4 leaves a GET of a collection to the server).
+//! them, with `ETag`, `Content-Length`, `Content-Type`, `Last-Modified` and `Accept-Ranges`. A calendar object: its text
+//! ([`crate::object::get`]: raw, built or merged) with its `ETag`, as `text/calendar; charset=utf-8`. A collection: a
+//! short HTML list of its members for a browser (RFC 4918 section 9.4 leaves a GET of a collection to the server).
 //!
-//! The bytes of a file are a user's: a browser that opens them on the origin of the app must not run them. Each answer
-//! has `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that runs no script.
+//! The bytes of a file and of an object are a user's: a browser that opens them on the origin of the app must not run
+//! them. Each answer has `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that runs no script (S13).
 
 use std::fmt::Write as _;
 
@@ -16,6 +17,8 @@ use crate::auth::server_error;
 use crate::error::DavError;
 use crate::files::etag_of;
 use crate::methods::Target;
+use crate::object::ObjectEntry;
+use crate::object::get::{ObjectText, calendar_text};
 use crate::path::{DavPath, Href};
 use crate::props::last_modified;
 use crate::resolve::{Resource, members};
@@ -90,6 +93,10 @@ pub async fn get(target: &Target<'_>, headers: &HeaderMap, head: bool) -> Result
             let modified = last_modified(entry, row, record.as_deref());
             file(target, record.as_deref(), modified, headers, head).await
         }
+        Resource::CalObject(calendar, row) => {
+            let text = calendar_text(target, calendar, row).await?;
+            Ok(object(ObjectEntry::of_calendar(&calendar.entry).codec.content_type(), text, head))
+        }
         resource if resource.is_collection() => listing(target, head).await,
         _ => Err(crate::resolve::not_found()),
     }
@@ -163,6 +170,26 @@ async fn file(
     });
     *response.body_mut() = Body::from_stream(chunks);
     Ok(response)
+}
+
+/// The answer of a calendar object or a contact (spec 16.2, 16.4; S13): its text with `ETag`, the type `content_type` in
+/// UTF-8, `Content-Length`, and the `nosniff` and CSP headers of a file. HEAD has no body.
+fn object(content_type: &str, text: ObjectText, head: bool) -> Response {
+    let mut response = Response::new(Body::empty());
+    let out = response.headers_mut();
+    out.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    out.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
+    if let Some(kind) = value(&format!("{content_type}; charset=utf-8")) {
+        out.insert(header::CONTENT_TYPE, kind);
+    }
+    if let Some(etag) = value(&text.etag) {
+        out.insert(header::ETAG, etag);
+    }
+    out.insert(header::CONTENT_LENGTH, HeaderValue::from(text.bytes.len()));
+    if !head {
+        *response.body_mut() = Body::from(text.bytes);
+    }
+    response
 }
 
 /// The HTML list of the members of a collection, each a link with the name that a client sees.

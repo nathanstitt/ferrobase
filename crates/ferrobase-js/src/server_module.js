@@ -143,6 +143,9 @@ function packageContext(natives) {
         request: natives.request,
         requestBytes: natives.requestBytes,
         seedRowId: natives.seedRowId,
+        schemaHas: natives.schemaHas,
+        isTableName: natives.isTableName,
+        readHoldMaxMs: natives.readHoldMaxMs,
         log: natives.log,
         jobNames: new MapConstructor(),
         txDb: null,
@@ -395,8 +398,24 @@ function emit(write, level, context, message, extra, fromConsole) {
     }
 }
 
+/**
+ * `hooks.offboard(run)` and `hooks.offboard.before(run)`: the offboard hooks of the package, which a user delete calls in
+ * its transaction (`before` runs before the core reassign, the main hook after it). Each has no collection: the operation
+ * names the phase. Rust refuses a second hook of one phase in one package (`offboard_twice`).
+ */
+function offboardOf(P) {
+    function offboard(run) {
+        register(P, 'offboard', 'hooks.offboard', null, 'main', null, null, run)
+    }
+    defineValue(offboard, 'before', (run) => {
+        register(P, 'offboard', 'hooks.offboard.before', null, 'before', null, null, run)
+    })
+    return ObjectFreeze(offboard)
+}
+
 function hooksOf(P) {
     return ObjectFreeze({
+        offboard: offboardOf(P),
         guard(collection, operation, run) {
             register(P, 'guard', 'hooks.guard', collection, operation, null, null, run)
         },
@@ -784,6 +803,16 @@ function listenerApiOf(P) {
     })
 }
 
+// `pages.frameAncestors(pattern, fn)`: the function gives the `frame-ancestors` sources of each page document whose path
+// matches the pattern. Rust checks the pattern; a call after the load throws `unavailable_here`.
+function pagesOf(P) {
+    return ObjectFreeze({
+        frameAncestors(pattern, run) {
+            register(P, 'frameAncestors', 'pages.frameAncestors', null, null, null, null, run, null, null, null, null, pattern)
+        },
+    })
+}
+
 function routesOf(P) {
     return ObjectFreeze({
         get(path, run, options) {
@@ -954,6 +983,83 @@ async function authEvents(P, filter) {
 /** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the auth event log (ruling 7). */
 function authOf(P) {
     return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
+}
+
+// `auth.admin.remove` and `auth.removeSelf` of the module (plan offboard, rulings C4 and C6): the side request `auth.delete`.
+// Rust serves it only in a route call with a caller, an rpc call and a listener call with a user, as that user; it takes
+// the user and the session from the call, never from this request. This half checks the form; Rust checks it again.
+const AUTH_REMOVE_KEYS = ObjectFreeze(['transferTo', 'options', 'dryRun'])
+const AUTH_REMOVE_SELF_KEYS = ObjectFreeze(['options', 'dryRun'])
+const AUTH_DELETE_IN_A_HOOK = 'a guard or a hook holds a write runtime, and the delete needs the writer'
+
+/** Throws `unavailable_here` where a user delete cannot run: at the load, in a hook, a seat rule and a transaction. */
+function checkAuthDelete(name) {
+    if (!native.inCall()) throw unavailable(name, AT_LOAD)
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
+    // Defence in depth: `Lease::serve` and the route scope of the side request refuse a delete in a hook too, so no
+    // test can see this check alone. It gives the clearest message.
+    if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'offboard') {
+        throw unavailable(name, AUTH_DELETE_IN_A_HOOK)
+    }
+    if (openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+}
+
+/** The fields of the request of `name` from its `options`, which may have the keys `keys` only. */
+function authDeleteFields(name, options, keys) {
+    const fields = {}
+    if (options === undefined || options === null) return fields
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const unknown = unknownKey(options, keys)
+    if (unknown !== null) throw new FerrobaseError('invalid_request', `${StringSlice(unknown, 0, 64)} is not an option of ${name}`)
+    const transferTo = ownOption(name, options, 'transferTo')
+    if (transferTo !== undefined && transferTo !== null) {
+        if (typeof transferTo !== 'string') throw typeError(name, 'transferTo must be a string')
+        defineValue(fields, 'transferTo', transferTo)
+    }
+    const given = ownOption(name, options, 'options')
+    if (given !== undefined && given !== null) {
+        if (!isPlainObject(given)) throw typeError(name, 'options.options must be a plain object')
+        // A side request carries primitives only: the options go as their JSON text.
+        defineValue(fields, 'options', JSONStringify(given))
+    }
+    const dryRun = ownOption(name, options, 'dryRun')
+    if (dryRun !== undefined && dryRun !== null) {
+        if (typeof dryRun !== 'boolean') throw typeError(name, 'dryRun must be a boolean')
+        defineValue(fields, 'dryRun', dryRun)
+    }
+    return fields
+}
+
+async function authDelete(P, fields) {
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.delete', newSideHandle(), fields))
+    return { reassigned: answer.reassigned, packages: answer.packages, dryRun: answer.dryRun }
+}
+
+function authApiOf(P) {
+    const admin = ObjectFreeze({
+        __proto__: null,
+        remove(userId, options) {
+            const name = 'auth.admin.remove'
+            checkAuthDelete(name)
+            if (typeof userId !== 'string') throw typeError(name, 'the user id must be a string')
+            const fields = authDeleteFields(name, options, AUTH_REMOVE_KEYS)
+            defineValue(fields, 'self', false)
+            defineValue(fields, 'user', userId)
+            return authDelete(P, fields)
+        },
+    })
+    return ObjectFreeze({
+        __proto__: null,
+        admin,
+        removeSelf(options) {
+            const name = 'auth.removeSelf'
+            checkAuthDelete(name)
+            const fields = authDeleteFields(name, options, AUTH_REMOVE_SELF_KEYS)
+            defineValue(fields, 'self', true)
+            return authDelete(P, fields)
+        },
+    })
 }
 
 /** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */
@@ -1640,8 +1746,11 @@ function checkScope(name, view) {
     // A seat rule has no view of the database at all: not the module's `db`, not `ctx.db`.
     if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    // A listener call has the same two views.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
+    // A listener call has the same two views, and a frame function (`pages.frameAncestors`) has `ctx.admin.db` only.
+    if (
+        view === 'global' &&
+        (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener' || callKind === 'frameAncestors')
+    ) {
         throw unavailable(name, IN_A_ROUTE)
     }
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
@@ -1675,6 +1784,315 @@ function sqlRequest(name, strings, values) {
         }
     }
     return { text, params }
+}
+
+// `db.read(fn)` (plan user-sql-read): a read with SQL as a user, in one snapshot. Rust is the authority: each check here
+// (the names, the peers, the ranges, the places) is an early error only, and the data core checks each one again. A
+// statement goes to Rust as pieces and values, never as one text: a text piece is scanned there like any other text, and
+// no value of JS becomes part of the SQL text.
+
+const NO_READ_IN_A_LEASE =
+    'a guard, a before hook, a beforeCommit hook and a data step have no db.read: they read on the connection of their write'
+const NO_READ_WITH_FULL_AUTHORITY = 'a read with SQL acts for a user: use ctx.db.read, or db.as(user).read; full authority has db.sql'
+const NO_READ_IN_A_TRANSACTION = 'db.read is not available while a transaction is open: a transaction reads on the writer'
+const READ_ALIAS = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const MAX_READ_TIMEOUT_MS = 30000
+const MAX_STREAM_BATCH = 1000
+const FragmentGet = uncurry(WeakMap.prototype.get)
+const FragmentSet = uncurry(WeakMap.prototype.set)
+
+// The parts of each fragment, by fragment. A fragment is a frozen object with no prototype and no property: only this
+// table gives it a meaning, so server code cannot make one by hand, and a fragment is no promise (it has no `then`).
+const readFragments = new WeakMap()
+
+function invalidRequest(name, why) {
+    return new FerrobaseError('invalid_request', `${name}: ${why}`)
+}
+
+/** Throws `unavailable_here` where a read has no place: a guard, a hook, a data step, full authority, a transaction. */
+function checkReadPlace(name, view, as) {
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
+    const inALease = callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'migrationStep'
+    if (inALease || view === 'ctx') throw unavailable(name, NO_READ_IN_A_LEASE)
+    if (view === 'tx' || openTransactions > 0) throw unavailable(name, NO_READ_IN_A_TRANSACTION)
+    if (as === null && view !== 'route') throw unavailable(name, NO_READ_WITH_FULL_AUTHORITY)
+}
+
+/** The `holdMs` of the options of `db.read`, or undefined: 1 to the operator's maximum (ruling 30). */
+function readHoldOption(P, name, options) {
+    if (options === undefined || options === null) return undefined
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    const hold = ownOption(name, options, 'holdMs')
+    if (hold === undefined) return undefined
+    if (typeof hold !== 'number' || !NumberIsInteger(hold) || hold < 1 || hold > P.readHoldMaxMs) {
+        throw invalidRequest(name, `holdMs must be a whole number of milliseconds from 1 to ${P.readHoldMaxMs}`)
+    }
+    return hold
+}
+
+/** A new frozen fragment of the parts `parts`. */
+function makeFragment(parts) {
+    const fragment = ObjectFreeze({ __proto__: null })
+    FragmentSet(readFragments, fragment, ObjectFreeze(parts))
+    return fragment
+}
+
+/** The parts of the fragment `value`; anything else is a `TypeError`. */
+function partsOf(name, value) {
+    const parts = value !== null && typeof value === 'object' ? FragmentGet(readFragments, value) : undefined
+    if (parts === undefined) throw typeError(name, 'the argument must be a fragment of read.sql, read.table, read.field, read.alias or read.join')
+    return parts
+}
+
+function textPart(text) {
+    return ObjectFreeze({ __proto__: null, kind: 'text', text })
+}
+
+/** Appends each part of `parts` to `list`. */
+function appendParts(list, parts) {
+    for (let i = 0; i < parts.length; i++) append(list, parts[i])
+}
+
+/** `read.sql`: the text parts of the template, and each `${}`: a fragment is joined, any other value is bound. */
+function readSql(name, strings, values) {
+    if (!ArrayIsArray(strings) || !ObjectIsFrozen(strings) || !ArrayIsArray(strings.raw) || strings.length !== values.length + 1) {
+        throw typeError(name, 'read.sql takes a tagged template only: read.sql`SELECT ... ${value}`')
+    }
+    const parts = []
+    for (let i = 0; i < strings.length; i++) {
+        if (typeof strings[i] !== 'string') throw typeError(name, 'read.sql takes a tagged template only')
+        if (strings[i] !== '') append(parts, textPart(strings[i]))
+        if (i < values.length) {
+            const value = values[i]
+            const inner = value !== null && typeof value === 'object' ? FragmentGet(readFragments, value) : undefined
+            if (inner !== undefined) appendParts(parts, inner)
+            else append(parts, ObjectFreeze({ __proto__: null, kind: 'value', value: sqlParam(name, value) }))
+        }
+    }
+    return makeFragment(parts)
+}
+
+/** The early check of a collection and a field (ruling 1): `collection_not_a_peer`, or `invalid_request` for an unknown name. */
+function checkReadName(P, name, collection, field) {
+    const found = P.schemaHas(collection, field)
+    if (found === 'not_a_peer') {
+        throw new FerrobaseError('collection_not_a_peer', `${name}: the package cannot name the collection ${collection}: its package is not a peer`)
+    }
+    if (found !== 'known') {
+        throw invalidRequest(name, field === null ? `the collection ${collection} is unknown` : `the collection ${collection} has no field "${field}"`)
+    }
+}
+
+/** The pieces and the values of the parts of a statement, as Rust takes them (design section 3). */
+function statementOf(parts) {
+    const pieces = []
+    const values = []
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]
+        if (part.kind === 'text') append(pieces, part.text)
+        else if (part.kind === 'value') {
+            append(pieces, { p: values.length })
+            append(values, part.value)
+        } else if (part.kind === 'table') append(pieces, { t: part.collection })
+        else if (part.kind === 'field') append(pieces, { f: [part.collection, part.field] })
+        else append(pieces, { a: part.alias })
+    }
+    return { pieces, values }
+}
+
+/** The options of `read.all` and `read.stream`: `timeoutMs` (1 to 30,000), `signal`, and for a stream `batch` (1 to 1,000). */
+function statementOptions(name, options, stream) {
+    const out = { timeoutMs: undefined, signal: null, batch: undefined }
+    if (options === undefined || options === null) return out
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    const timeout = ownOption(name, options, 'timeoutMs')
+    if (timeout !== undefined) {
+        if (typeof timeout !== 'number' || !NumberIsInteger(timeout) || timeout < 1 || timeout > MAX_READ_TIMEOUT_MS) {
+            throw invalidRequest(name, `timeoutMs must be a whole number of milliseconds from 1 to ${MAX_READ_TIMEOUT_MS}`)
+        }
+        out.timeoutMs = timeout
+    }
+    const signal = ownOption(name, options, 'signal')
+    if (signal !== undefined && signal !== null) {
+        signalState(signal, name)
+        out.signal = signal
+    }
+    if (stream) {
+        const batch = ownOption(name, options, 'batch')
+        if (batch !== undefined) {
+            if (typeof batch !== 'number' || !NumberIsInteger(batch) || batch < 1 || batch > MAX_STREAM_BATCH) {
+                throw invalidRequest(name, `batch must be a whole number of rows from 1 to ${MAX_STREAM_BATCH}`)
+            }
+            out.batch = batch
+        }
+    }
+    return out
+}
+
+/**
+ * The side request that interrupts the statement of the read `read` that works now (ruling 2). Rust cancels only a read
+ * that the package of the request began as the user `as`.
+ */
+async function cancelRead(P, read, as) {
+    try {
+        await P.request(JSONStringify(sideRequest('read.cancel', newSideHandle(), { read, as: { id: as.id } })))
+    } catch {}
+}
+
+/**
+ * The `read` object of one read: `send(fields)` sends a request of the read `id` through its view, which reads as the
+ * user `as`. The read ends when the function of `db.read` settles (`state.ended`); each later use is `invalid_request`.
+ */
+function newReadSession(P, id, as, send) {
+    const state = { ended: false, collections: [] }
+    const live = (name) => {
+        if (state.ended) throw invalidRequest(name, 'the read has ended: a read ends when the function of db.read settles')
+        if (openTransactions > 0) throw unavailable(name, NO_READ_IN_A_TRANSACTION)
+    }
+    // A request with the `signal` of its call: an abort sends `read.cancel`, and the call gets `signal.reason`.
+    const ask = async (fields, signal) => {
+        if (signal === null) return send(fields)
+        const record = signalState(signal, 'read')
+        const onAbort = () => {
+            cancelRead(P, id, as)
+        }
+        addListener(signal, 'abort', onAbort, false, false, undefined)
+        let answer
+        try {
+            answer = await send(fields)
+        } catch (error) {
+            if (record.aborted) throw record.reason
+            throw error
+        } finally {
+            removeListener(signal, 'abort', onAbort, false)
+        }
+        if (record.aborted) throw record.reason
+        return answer
+    }
+    const withStatement = (fields, parts) => {
+        const statement = statementOf(parts)
+        defineValue(fields, 'read', id)
+        defineValue(fields, 'pieces', statement.pieces)
+        defineValue(fields, 'values', statement.values)
+        return fields
+    }
+    const stream = (first, rest) => {
+        const name = 'read.stream'
+        const template = ArrayIsArray(first) && ObjectIsFrozen(first) && ArrayIsArray(first.raw)
+        const parts = template ? partsOf(name, readSql(name, first, rest)) : partsOf(name, first)
+        const options = statementOptions(name, template ? undefined : rest[0], true)
+        live(name)
+        const open = withStatement({ kind: 'open' }, parts)
+        if (options.timeoutMs !== undefined) defineValue(open, 'timeoutMs', options.timeoutMs)
+        const next = { kind: 'next', read: id }
+        if (options.batch !== undefined) defineValue(next, 'batch', options.batch)
+        // `new`: no request yet; `open`: the statement is open in Rust; `done`: closed or ended.
+        let phase = 'new'
+        const close = async () => {
+            const wasOpen = phase === 'open'
+            phase = 'done'
+            if (wasOpen) await send({ kind: 'close', read: id })
+        }
+        const iterator = {
+            async next() {
+                if (phase === 'done') return { value: undefined, done: true }
+                if (phase === 'new' && options.signal !== null && signalState(options.signal, name).aborted) {
+                    phase = 'done'
+                    throw signalState(options.signal, name).reason
+                }
+                live(name)
+                try {
+                    if (phase === 'new') {
+                        phase = 'open'
+                        state.collections = (await ask(open, options.signal)).collections
+                    }
+                    const answer = await ask(next, options.signal)
+                    state.collections = answer.collections
+                    if (answer.rows === null) {
+                        phase = 'done'
+                        return { value: undefined, done: true }
+                    }
+                    return { value: answer.rows, done: false }
+                } catch (error) {
+                    // A failed step closed the stream in Rust; an abort after a batch did not: close it, so the next
+                    // stream of the read can open.
+                    try {
+                        await close()
+                    } catch {}
+                    throw error
+                }
+            },
+            async return(value) {
+                await close()
+                return { value, done: true }
+            },
+            [SymbolAsyncIterator]() {
+                return iterator
+            },
+        }
+        return ObjectFreeze(iterator)
+    }
+    const api = ObjectFreeze({
+        sql(strings, ...values) {
+            return readSql('read.sql', strings, values)
+        },
+        table(collection) {
+            if (typeof collection !== 'string') throw typeError('read.table', "the collection must be a text: read.table('pkg/name')")
+            checkReadName(P, 'read.table', collection, null)
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'table', collection })])
+        },
+        field(collection, field) {
+            if (typeof collection !== 'string' || typeof field !== 'string') {
+                throw typeError('read.field', "the collection and the field must be texts: read.field('pkg/name', 'field')")
+            }
+            checkReadName(P, 'read.field', collection, field)
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'field', collection, field })])
+        },
+        alias(alias) {
+            if (typeof alias !== 'string') throw typeError('read.alias', 'the alias must be a text')
+            const lower = StringToLowerCase(alias)
+            const internal = StringStartsWith(lower, 'sqlite_') || StringStartsWith(lower, 'pragma_') || StringStartsWith(lower, '_')
+            if (!RegExpTest(READ_ALIAS, alias) || internal || P.isTableName(alias)) {
+                throw invalidRequest('read.alias', 'an alias matches [A-Za-z_][A-Za-z0-9_]{0,63}, is not the name of a table and does not start with _')
+            }
+            return makeFragment([ObjectFreeze({ __proto__: null, kind: 'alias', alias })])
+        },
+        join(fragments, separator) {
+            if (!ArrayIsArray(fragments)) throw typeError('read.join', 'the first argument must be an array of fragments')
+            const between = typeof separator === 'string' ? (separator === '' ? [] : [textPart(separator)]) : partsOf('read.join', separator)
+            const parts = []
+            for (let i = 0; i < fragments.length; i++) {
+                if (i > 0) appendParts(parts, between)
+                appendParts(parts, partsOf('read.join', fragments[i]))
+            }
+            return makeFragment(parts)
+        },
+        async all(fragment, options) {
+            const parts = partsOf('read.all', fragment)
+            const given = statementOptions('read.all', options, false)
+            live('read.all')
+            if (given.signal !== null && signalState(given.signal, 'read.all').aborted) throw signalState(given.signal, 'read.all').reason
+            const fields = withStatement({ kind: 'all' }, parts)
+            if (given.timeoutMs !== undefined) defineValue(fields, 'timeoutMs', given.timeoutMs)
+            const answer = await ask(fields, given.signal)
+            state.collections = answer.collections
+            return answer.rows
+        },
+        stream(first, ...rest) {
+            return stream(first, rest)
+        },
+        async explain(fragment) {
+            const parts = partsOf('read.explain', fragment)
+            live('read.explain')
+            return (await send(withStatement({ kind: 'explain' }, parts))).rows
+        },
+        collections() {
+            const out = []
+            for (let i = 0; i < state.collections.length; i++) append(out, state.collections[i])
+            return out
+        },
+    })
+    return { state, api }
 }
 
 /**
@@ -1746,6 +2164,27 @@ function makeView(P, view, as, prefix, actor = null) {
             if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
             checkScope(name('sql'), view)
             return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
+        },
+        async read(fn, options) {
+            // The place first, so that a read in a transaction gets the text of a read, not the text of the module's db.
+            checkReadPlace(name('read'), view, as)
+            checkScope(name('read'), view)
+            if (typeof fn !== 'function') throw typeError(name('read'), 'the argument must be a function: db.read(async (read) => ...)')
+            const hold = readHoldOption(P, name('read'), options)
+            const begin = { kind: 'begin' }
+            if (hold !== undefined) defineValue(begin, 'holdMs', hold)
+            const id = (await request('read', 'read', begin)).read
+            const session = newReadSession(P, id, as, (fields) => request('read', 'read', fields))
+            try {
+                return await fn(session.api)
+            } finally {
+                // The read ends when `fn` settles, also on a throw; a failed end does not hide the result or the throw (the
+                // end of the call drops the read in any case).
+                session.state.ended = true
+                try {
+                    await request('read', 'read', { kind: 'end', read: id })
+                } catch {}
+            }
         },
     }
     if (as === null && actor === null) {
@@ -1894,7 +2333,8 @@ function makeViews(P) {
     P.txDb = makeView(P, 'tx', null, 'tx')
     P.db = makeView(P, 'global', null, 'db')
     const guarded = makeView(P, 'ctx', null, 'db')
-    P.guardDb = ObjectFreeze({ get: guarded.get, find: guarded.find })
+    // `read` of a guard throws `unavailable_here`: a guard reads on the connection of its write.
+    P.guardDb = ObjectFreeze({ get: guarded.get, find: guarded.find, read: guarded.read })
     P.hookDb = makeView(P, 'ctx', null, 'db')
     P.stepSql = makeView(P, 'ctx', null, 'ctx').sql
     P.adminDb = makeView(P, 'admin', null, 'ctx.admin.db')
@@ -1902,7 +2342,7 @@ function makeViews(P) {
 
 /** A `db` whose each function throws `unavailable_here` with the text `why`. */
 function stubDb(why) {
-    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'withActor', 'transaction']
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'withActor', 'transaction']
     const stub = {}
     for (let i = 0; i < names.length; i++) {
         const name = `db.${names[i]}`
@@ -1924,7 +2364,7 @@ function dbFor(P, kind) {
     if (kind === 'route') return routeStubDb
     if (kind === 'seat') return seatStubDb
     if (kind === 'guard') return P.guardDb
-    if (kind === 'before' || kind === 'beforeCommit') return P.hookDb
+    if (kind === 'before' || kind === 'beforeCommit' || kind === 'offboard') return P.hookDb
     return P.db
 }
 
@@ -2170,9 +2610,11 @@ async function runCall(kind, index, input) {
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'channelRule') return runChannelRule(entry, context)
+    if (kind === 'frameAncestors') return runFrameAncestors(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
+    if (kind === 'offboard') return runOffboard(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -2190,6 +2632,31 @@ async function runCall(kind, index, input) {
         if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
     }
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
+}
+
+/** `value` and each object and array in it, frozen. `value` comes from `JSON.parse`, so it has no cycle. */
+function deepFreeze(value) {
+    if (value === null || typeof value !== 'object') return value
+    const keys = ReflectOwnKeys(value)
+    for (let i = 0; i < keys.length; i++) deepFreeze(value[keys[i]])
+    return ObjectFreeze(value)
+}
+
+/**
+ * An offboard hook (`hooks.offboard` or `hooks.offboard.before`): `run(ctx)` with `ctx = { user, to, actor, options,
+ * dryRun, self, db }`, where `db` is the hook `Tx` on the transaction of the delete. `options` is frozen. The result is
+ * nothing (`undefined` or `null`) or a plain object of counts; each other value fails the delete. Rust checks the keys
+ * and the counts (ruling C2).
+ */
+async function runOffboard(entry, context) {
+    defineValue(context, 'options', deepFreeze(isPlainObject(context.options) ? context.options : {}))
+    defineValue(context, 'db', entry.P.hookDb)
+    const value = await entry.run(ObjectFreeze(context))
+    if (value === undefined || value === null) return { __proto__: null, result: 'null', record: null }
+    if (!isPlainObject(value)) {
+        throw new TypeErrorConstructor('an offboard hook returns nothing or a plain object of counts')
+    }
+    return { __proto__: null, result: JSONStringify(value), record: null }
 }
 
 /**
@@ -2260,6 +2727,7 @@ export function bind() {
         cron: cronOf(P),
         registries: registriesOf(P),
         routes: routesOf(P),
+        pages: pagesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
         listeners: listenerApiOf(P),
@@ -2275,6 +2743,7 @@ export function bind() {
         db: P.db,
         can: canOf(P),
         authorize: authorizeOf(P),
+        auth: authApiOf(P),
         reject,
         newId,
         log: logOf(P),

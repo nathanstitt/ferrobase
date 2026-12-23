@@ -14,6 +14,7 @@ import {
     type ConvertWarning,
     type DataStep,
     type Db,
+    type Fragment,
     type GuardCreateContext,
     type GuardDeleteContext,
     type GuardUpdateContext,
@@ -21,6 +22,8 @@ import {
     type JobContext,
     type New,
     type OrderBy,
+    type QueryPlanRow,
+    type Read,
     type ReadDb,
     type Rec,
     type RegistryFunction,
@@ -28,6 +31,7 @@ import {
     type Tx,
     type User,
     type UserDb,
+    type UserReadDb,
     type Where,
     authorize,
     can,
@@ -41,6 +45,9 @@ import {
     type ListenerContext,
     type ListenerResult,
     type NextFrame,
+    type DeleteAnswer,
+    type OffboardContext,
+    auth,
     listeners,
     log,
     registries,
@@ -160,7 +167,35 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
 
     const where: Where<'notes/notes'> = eq(note.owner, user.id)
     const operations: BatchOperation[] = [{ delete: 'notes/notes', id }]
-    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order, nickname })
+    // 6.5a: a read with SQL as a user, in a job (the module's `db.as(user)`).
+    const viewer: UserReadDb = db.as(user)
+    const report = await viewer.read(
+        async (read: Read) => {
+            const n = read.alias('n')
+            const title = read.field('notes/notes', 'title')
+            const meta = read.field('notes/notes', 'meta')
+            const idColumn = read.field('notes/notes', 'id')
+            const q: Fragment = read.sql`
+                SELECT ${n}.${idColumn} AS id, ${n}.${title} AS title, ${n}.${meta} AS meta FROM ${read.table('notes/notes')} AS ${n}
+                WHERE ${n}.owner = ${user.id} AND ${n}.private = ${false} ORDER BY natural(${n}.${title})`
+            const plan: QueryPlanRow[] = await read.explain(q)
+            const rows: { title: string }[] = await read.all<{ title: string }>(q, { timeoutMs: 5000 })
+            const plain: Record<string, unknown>[] = await read.all(read.sql`SELECT 1 AS one`, { signal: AbortSignal.timeout(1000) })
+            let streamed = 0
+            for await (const batch of read.stream<{ title: string }>(q, { batch: 500, timeoutMs: 30_000, signal: null })) {
+                streamed += batch.length
+            }
+            for await (const batch of read.stream`SELECT ${n}.${read.field('users', 'name')} FROM ${read.table('users')} AS ${n}`) {
+                streamed += batch.length
+            }
+            const list: Fragment = read.join([title, meta, read.sql`${n}.owner`], ', ')
+            const either: Fragment = read.join([read.sql`1`, read.sql`2`], read.sql` OR `)
+            const seen: string[] = read.collections()
+            return { plan: plan.map((row) => `${row.id} ${row.parent} ${row.detail}`), rows, plain, streamed, list, either, seen }
+        },
+        { holdMs: 60_000 }
+    )
+    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order, nickname, report })
 }
 
 // 6.1 and section 9: one context type for each kind and operation.
@@ -242,6 +277,12 @@ routes.post(
     },
     { stream: true }
 )
+// A read with SQL as the caller (`ctx.db.read`), and as another user with full authority's `as` (`ctx.admin.db.as(user).read`).
+routes.get('/notes/report', async (_request, ctx) => {
+    const mine = await ctx.db.read(async (read) => read.all<{ n: number }>(read.sql`SELECT count(*) AS n FROM ${read.table('notes/notes')}`))
+    const theirs = await ctx.admin.db.as(ctx.user).read(async (read) => read.all(read.sql`SELECT ${read.field('users', 'name')} FROM ${read.table('users')}`))
+    return Response.json({ mine: mine[0]?.n ?? 0, theirs: theirs.length })
+})
 routes.get('/ping', (_request, ctx) => new Response(ctx.user === null ? 'anonymous' : ctx.user.id), { public: true })
 routes.delete('/notes/:id/old', () => new Response(null, { status: 204 }), { public: false })
 routes.put('/files/*path', () => new Response('ok'))
@@ -263,6 +304,25 @@ const addNote = rpc.define('notes.addNote', async (args: { title: string }, ctx)
 })
 const countNotes = rpc.define('notes.countNotes', async (_args: null, ctx) => (await ctx.db.find('notes/notes', {})).length, { scope: 'read' })
 const noResult = rpc.define('notes.noResult', () => undefined)
+// A function and a function rule of a channel read with SQL as the caller.
+rpc.define(
+    'notes.titles',
+    async (_args: null, ctx) => ctx.db.read(async (read) => read.all<{ title: string }>(read.sql`SELECT title FROM ${read.table('notes/notes')}`)),
+    { scope: 'read' }
+)
+// The transaction of `ctx.db` acts for the caller: `tx` is a `UserDb`.
+rpc.define('notes.rename', async (args: { id: string; title: string }, ctx) =>
+    ctx.db.transaction(async (tx: UserDb) => {
+        const renamed: Rec<'notes/notes'> = await tx.update('notes/notes', args.id, { title: args.title })
+        return renamed.title
+    })
+)
+channels.define('notes.board', {
+    subscribe: async (ctx) => {
+        const rows = await ctx.db.read(async (read) => read.all<{ n: number }>(read.sql`SELECT count(*) AS n FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
+        return (rows[0]?.n ?? 0) > 0
+    },
+})
 export type NoteRpc = RpcMap<{ addNote: typeof addNote; countNotes: typeof countNotes }>
 export const rpcShape: NoteRpc = {
     'notes.addNote': { args: { title: 'a' }, result: { id: 'x', total: 1, call: 'c' } },
@@ -326,6 +386,7 @@ registries.provide('ferrobase.audit', audited)
 registries.provide('ferrobase.audit', { collection: 'authors', fields: ['name'], parent: 'user' })
 registries.provide('demo.greet', async (input, ctx) => {
     const others = ctx.as === null ? 0 : (await ctx.as.find('notes/notes')).length
+    await ctx.as?.read(async (read) => read.explain(read.sql`SELECT id FROM ${read.table('notes/notes')}`))
     return { greeting: `hello ${input.name} from entry ${ctx.entry} of ${ctx.registry}, ${others} notes` }
 })
 
@@ -349,6 +410,9 @@ listeners.define<{ greeted: boolean; count: number }>('notes.hello', {
             await ctx.write(`OK ${user.id} ${ctx.listener} ${ctx.connection} ${ctx.peer.address} ${ctx.tls?.serverName ?? ''}\r\n`)
             const mine = ctx.user === null ? [] : await ctx.db.find('notes/notes')
             const all = await ctx.admin.db.find('notes/notes')
+            // `ctx.db` of the call of the authenticate has no user yet: `read` works from the next call on.
+            const ids = ctx.user === null ? [] : await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')}`), { holdMs: 1000 })
+            log.debug('notes.listener', 'read', { ids: ids.length })
             return { state: { greeted: true, count: count + mine.length + all.length }, next: frames[count % 3] }
         }
         if (line === 'QUIT') {
@@ -359,3 +423,21 @@ listeners.define<{ greeted: boolean; count: number }>('notes.hello', {
     },
 })
 listeners.define('notes.plain', { port: 7001, onFrame: (_frame: Uint8Array, _ctx: ListenerContext<unknown>) => undefined })
+
+// The offboard hooks of a user delete: the context, `ctx.db` as a `Tx`, nothing or counts as the result.
+hooks.offboard(async (ctx: OffboardContext) => {
+    const heir: string | null = ctx.to === null ? null : ctx.to.id
+    const actor: string | null = ctx.actor === null ? null : `${ctx.actor.id} ${ctx.actor.session.kind}`
+    const email: string | null = ctx.user.email
+    const tx: Tx = ctx.db
+    await tx.create('notes/notes', { ...draft, title: `${ctx.user.name} ${heir} ${actor} ${email} ${ctx.dryRun} ${ctx.self}` })
+    return { moved: Object.keys(ctx.options).length }
+})
+hooks.offboard.before(() => undefined)
+
+// A user delete of server code, as the user of the route call.
+routes.post('/leave', async () => {
+    const left: DeleteAnswer = await auth.removeSelf({ options: { why: 'done' } })
+    const removed = await auth.admin.remove('u2', { transferTo: 'u1', dryRun: true })
+    return Response.json({ left: left.dryRun, moved: removed.reassigned['notes/notes.owner'] ?? 0, counts: removed.packages })
+})

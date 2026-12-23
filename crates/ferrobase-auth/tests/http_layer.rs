@@ -610,6 +610,7 @@ async fn odd_inputs_get_a_code() {
         ("R54", "POST".to_string(), "/app-passwords", RouteAuth::Step, LimitClass::G),
         ("R55", "GET".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
         ("R56", "DELETE".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
+        ("R57", "DELETE".to_string(), "/me", RouteAuth::Step, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -823,6 +824,27 @@ async fn odd_inputs_get_a_code() {
             (400, "invalid_request"),
         ),
         ("R7: a JSON array", "PATCH", "/api/auth/me".into(), json_body(json!(["a"])), true, vec![], (400, "invalid_request")),
+        ("R57: no bearer", "DELETE", "/api/auth/me".into(), Vec::new(), false, vec![], (401, "invalid_token")),
+        ("R57: an unknown query key", "DELETE", "/api/auth/me?hunter2=1".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        ("R57: a transferTo", "DELETE", "/api/auth/me?transferTo=x".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        (
+            "R57: a dryRun that is no boolean",
+            "DELETE",
+            "/api/auth/me?dryRun=hunter2".into(),
+            Vec::new(),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R57: options that are text",
+            "DELETE",
+            "/api/auth/me".into(),
+            json_body(json!({"options": "hunter2"})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
         (
             "R8: a password of 257 bytes",
             "POST",
@@ -2036,7 +2058,8 @@ async fn admin_odd_inputs(auth: &TestAuth, bad_bearer: &[(&'static str, Vec<u8>)
         ("GET", "/api/auth/admin/events?since=1&until=9223372036854775807".to_string(), Vec::new(), 200),
         ("PATCH", user.clone(), json_body(json!({"name": "B", "role": "guest", "disabled": false})), 200),
         ("POST", format!("{user}/sign-out"), json_body(json!({})), 204),
-        ("DELETE", user.clone(), Vec::new(), 204),
+        ("DELETE", format!("{user}?dryRun=true"), json_body(json!({"options": {"a": 1}})), 200),
+        ("DELETE", user.clone(), Vec::new(), 200),
     ] {
         let reply = admin.send(method, &path, Some("application/json"), body).await;
         assert_eq!(reply.status, status, "{method} {path}: {reply:?}");
