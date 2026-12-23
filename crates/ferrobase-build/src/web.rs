@@ -225,13 +225,14 @@ impl OneEntryPlugin {
 /// of a missing export with it.
 pub(crate) type Resolutions = std::collections::HashMap<String, BTreeMap<String, String>>;
 
-/// The module ids of the shortest import chain in `resolved` from a module that no recorded import reaches (a route
-/// file, or another module that the entry imports) to `importer`, both included. A module reaches the graph only by an
-/// import that resolved before it, so the chain is whole when a hook refuses an import of `importer`. Of two importers of
-/// one module the first in byte order is tried first, so the chain of one graph is always the same. A dev lazy proxy
-/// starts the chain only when nothing else can. Just `importer` when no recorded import reaches it, also in a cycle that
-/// no root reaches.
-pub(crate) fn import_chain(resolved: &Resolutions, importer: &str) -> Vec<String> {
+/// The module ids of an import chain in `resolved` from a root (a module that no recorded import reaches) to
+/// `importer`, both included. A module reaches the graph only by an import that resolved before it, so the chain is whole
+/// when a hook refuses an import of `importer`. The roots are ranked: `entry` first, then a dev lazy proxy (the engine
+/// makes it for a dynamic import, so no import of it is recorded), then any other root. A dev file that lost its last
+/// importer keeps its old edges and is such an other root, so it starts the chain only when nothing better does. Of two
+/// roots of one rank the shorter chain wins, then the root first in byte order, so the chain of one graph is always the
+/// same. Just `importer` when no recorded import reaches it, also in a cycle that no root reaches.
+pub(crate) fn import_chain(resolved: &Resolutions, entry: &str, importer: &str) -> Vec<String> {
     let mut importers: std::collections::HashMap<&str, BTreeSet<&str>> = std::collections::HashMap::new();
     for (from, imports) in resolved {
         for id in imports.values() {
@@ -240,31 +241,34 @@ pub(crate) fn import_chain(resolved: &Resolutions, importer: &str) -> Vec<String
             }
         }
     }
-    // A walk back from `importer`, one level at a time: the first module with no importer ends the shortest chain. A dev
-    // lazy proxy (`<file>?rolldown-lazy=1`) has no recorded importer, because the engine makes it for a dynamic import; it
-    // ends the chain only when no other start is found, so a settings screen that `ferrobase:packages` loads lazily keeps
-    // its chain to the route.
+    let rank = |module: &str| -> u8 {
+        if module == entry {
+            0
+        } else if module.ends_with(rolldown_common::LAZY_PROXY_QUERY) {
+            1
+        } else {
+            2
+        }
+    };
+    // A walk back from `importer`, one level at a time: each module keeps the next module of its chain, and each root is
+    // a candidate (rank, depth, id).
     let mut next_of: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    let mut queue = std::collections::VecDeque::from([importer]);
-    let mut root = None;
-    let mut proxy_root = None;
-    while let Some(module) = queue.pop_front() {
+    let mut queue = std::collections::VecDeque::from([(importer, 0_usize)]);
+    let mut best: Option<(u8, usize, &str)> = None;
+    while let Some((module, depth)) = queue.pop_front() {
         let Some(from) = importers.get(module) else {
-            if module.ends_with(rolldown_common::LAZY_PROXY_QUERY) {
-                proxy_root.get_or_insert(module);
-                continue;
-            }
-            root = Some(module);
-            break;
+            let candidate = (rank(module), depth, module);
+            best = Some(best.map_or(candidate, |old| old.min(candidate)));
+            continue;
         };
         for parent in from {
             if *parent != importer && !next_of.contains_key(parent) {
                 next_of.insert(parent, module);
-                queue.push_back(parent);
+                queue.push_back((parent, depth + 1));
             }
         }
     }
-    let Some(mut module) = root.or(proxy_root) else { return vec![importer.to_string()] };
+    let Some((_, _, mut module)) = best else { return vec![importer.to_string()] };
     let mut chain = vec![module.to_string()];
     while let Some(next) = next_of.get(module) {
         module = next;
@@ -312,7 +316,7 @@ impl OneEntryPlugin {
     /// The import chain of a refused import of `importer`: the names of the modules from the start of the graph to it
     /// ([`import_chain`]; virtual modules left out), then the server file `target` or the import as written.
     fn chain_to(&self, importer: &str, specifier: &str, target: Option<&str>) -> Vec<String> {
-        let ids = import_chain(&self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner), importer);
+        let ids = import_chain(&self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner), ENTRY_RESOLVED, importer);
         let mut chain: Vec<String> = ids.iter().filter(|id| !id.starts_with('\0')).map(|id| self.load_name(id)).collect();
         chain.push(target.map_or_else(|| specifier.to_string(), |file| self.load_name(file)));
         // A dev lazy proxy has the name of its file: the two are one step.
@@ -784,8 +788,11 @@ impl Plugin for OneEntryPlugin {
         if importer == ENTRY_RESOLVED {
             if let Some(file) = crate::routes::entry_route_file(args.specifier) {
                 // Defence in depth: the scan refuses links in `app/` and in a routes directory, and the route table is
-                // still checked here (the guard of server code, then the rule of place of the file).
-                return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
+                // still checked here (the guard of server code, then the rule of place of the file). The edge makes the
+                // entry the first root of an import chain (`import_chain`).
+                let id = self.entry_target(file)?;
+                self.record(importer, args.specifier, &id);
+                return Ok(Some(HookResolveIdOutput::from_id(id)));
             }
             return Ok(None);
         }
@@ -793,7 +800,9 @@ impl Plugin for OneEntryPlugin {
         // named the file, so it gets the check of the entry's import, not the read rule: the real path of a package
         // that the app links is outside the app, and the rule of a package's own file does not know the package.
         if let Some(file) = self.lazy_route_file(importer, args.specifier) {
-            return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(&file)?)));
+            let id = self.entry_target(&file)?;
+            self.record(importer, args.specifier, &id);
+            return Ok(Some(HookResolveIdOutput::from_id(id)));
         }
         // `ferrobase:packages`, its help modules and the files that they import; also each import of those two virtual
         // modules, which the module family judges before the rule of a virtual importer below.
@@ -2209,19 +2218,26 @@ mod tests {
         resolved
     }
 
-    /// Task 8b, item 3: the chain of a refused import is the shortest one from a module that no import reaches; of two
+    /// Task 8b, item 3: the chain of a refused import is the shortest one from the best-ranked module that no import
+    /// reaches; of two
     /// chains of one length the importer first in byte order wins; a cycle with no root gives the importer alone.
     #[test]
     fn the_import_chain_is_the_shortest_from_a_root() {
-        let chain = |edges: &[(&str, &str)]| import_chain(&graph(edges), "x");
+        let chain = |edges: &[(&str, &str)]| import_chain(&graph(edges), "e", "x");
         assert_eq!(chain(&[("s", "l1"), ("l1", "l2"), ("l2", "x"), ("r", "a"), ("a", "x")]), ["r", "a", "x"]);
         assert_eq!(chain(&[("r", "b"), ("b", "x"), ("r", "a"), ("a", "x")]), ["r", "a", "x"]);
         assert_eq!(chain(&[("p", "q"), ("q", "p"), ("p", "x")]), ["x"]);
         assert_eq!(chain(&[("x", "x")]), ["x"]);
         assert_eq!(chain(&[]), ["x"]);
-        // A dev lazy proxy starts the chain only when no other start is found.
-        assert_eq!(chain(&[("x?rolldown-lazy=1", "x"), ("r", "a"), ("a", "x")]), ["r", "a", "x"]);
+        // Fix round 3: the roots are ranked: the entry, then a dev lazy proxy, then any other root (an orphan of a dev
+        // session), whatever the length of the chain.
+        assert_eq!(chain(&[("o", "x"), ("e", "a"), ("a", "b"), ("b", "x")]), ["e", "a", "b", "x"]);
+        assert_eq!(chain(&[("o", "a"), ("a", "x"), ("x?rolldown-lazy=1", "x")]), ["x?rolldown-lazy=1", "x"]);
+        assert_eq!(chain(&[("x?rolldown-lazy=1", "a"), ("a", "x"), ("e", "b"), ("b", "c"), ("c", "x")]), ["e", "b", "c", "x"]);
         assert_eq!(chain(&[("x?rolldown-lazy=1", "x")]), ["x?rolldown-lazy=1", "x"]);
+        // Of two other roots, the shorter chain wins; of two at one depth, the root first in byte order.
+        assert_eq!(chain(&[("s", "l1"), ("l1", "x"), ("r", "x")]), ["r", "x"]);
+        assert_eq!(chain(&[("t", "b"), ("b", "x"), ("s", "a"), ("a", "x")]), ["s", "a", "x"]);
     }
 
     /// Final pass (Task 15): the lazy proxy of a route file maps to the file as the table imports it: a file of the

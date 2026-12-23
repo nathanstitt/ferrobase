@@ -1062,6 +1062,27 @@ async fn a_dev_chain_forgets_a_deleted_file() {
     }
 }
 
+/// Fix round 3 of Task 8b: a file that stays on disk with no importer keeps its old edges, but the chain of a later
+/// refusal starts at the route, not at that file.
+#[tokio::test]
+async fn a_dev_chain_does_not_start_at_an_orphan() {
+    for mode in [Mode::DevWeb, Mode::DevNative] {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        chain_files(root);
+        let errors = dev_change_errors(mode, root, || {
+            write(root, "app/index.tsx", "import l from '../chain/long1'\nexport default function Page() { return l }\n");
+            write(root, "chain/h.ts", H_SERVER);
+            vec![
+                FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+                FileChange { path: root.join("chain/h.ts"), kind: ChangeKind::Update },
+            ]
+        })
+        .await;
+        assert_chain(mode, &errors, &LONG_CHAIN);
+    }
+}
+
 /// Item 2 of the brief of Task 2: a file of a package that the map does not know is never judged as the shell. Its
 /// import of a package of the map is refused; its import of any other name resolves as before.
 #[tokio::test]

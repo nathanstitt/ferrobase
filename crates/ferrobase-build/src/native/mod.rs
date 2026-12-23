@@ -414,7 +414,7 @@ impl NativePlugin {
 
     /// The import chain of a refused import of `importer`, as on the web (`OneEntryPlugin::chain_to`).
     fn chain_to(&self, importer: &str, specifier: &str, target: Option<&str>) -> Vec<String> {
-        let ids = import_chain(&self.resolved.lock().unwrap_or_else(PoisonError::into_inner), importer);
+        let ids = import_chain(&self.resolved.lock().unwrap_or_else(PoisonError::into_inner), ENTRY_RESOLVED, importer);
         let mut chain: Vec<String> = ids.iter().filter(|id| !id.starts_with('\0')).map(|id| self.module_name(id)).collect();
         chain.push(target.map_or_else(|| specifier.to_string(), |file| self.module_name(file)));
         chain
@@ -805,8 +805,11 @@ impl Plugin for NativePlugin {
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = crate::routes::entry_route_file(args.specifier) {
-                // As on the web: the guard of server code, then the rule of place of the file.
-                return Ok(Some(HookResolveIdOutput::from_id(self.entry_target(file)?)));
+                // As on the web: the guard of server code, then the rule of place of the file; the edge makes the entry
+                // the first root of an import chain.
+                let id = self.entry_target(file)?;
+                self.record(importer, args.specifier, &id);
+                return Ok(Some(HookResolveIdOutput::from_id(id)));
             }
             return Ok(None);
         }

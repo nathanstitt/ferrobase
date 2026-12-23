@@ -107,20 +107,24 @@ pub fn parse_exports(value: &Value) -> Result<PackageExports, ExportsError> {
     Ok(PackageExports { entries, type_targets })
 }
 
-/// The `types` targets of a value that [`collect_targets`] has read (so its nesting is in bounds): each string of a
-/// `types` condition, also in an array, and in the conditions and arrays that `import` and `default` hold.
+/// The `types` targets of a value that [`collect_targets`] has read (so its nesting is in bounds): each string under a
+/// `types` condition, also in an array or in the conditions of a `types` object, and in the conditions and arrays that
+/// `import` and `default` hold. The conditions are read in object order, as Node and TypeScript read them.
 fn collect_types(value: &Value, out: &mut Vec<String>) {
+    collect_types_in(value, false, out);
+}
+
+/// [`collect_types`]; `in_types`: the value is under a `types` condition, so its strings are targets.
+fn collect_types_in(value: &Value, in_types: bool, out: &mut Vec<String>) {
     match value {
-        Value::Array(items) => items.iter().for_each(|item| collect_types(item, out)),
+        Value::String(target) if in_types => out.push(target.clone()),
+        Value::Array(items) => items.iter().take(MAX_ARRAY).for_each(|item| collect_types_in(item, in_types, out)),
         Value::Object(conditions) => {
-            match conditions.get("types") {
-                Some(Value::String(target)) => out.push(target.clone()),
-                Some(Value::Array(items)) => out.extend(items.iter().take(MAX_ARRAY).filter_map(Value::as_str).map(str::to_string)),
-                _ => {}
-            }
-            for name in ["import", "default"] {
-                if let Some(value) = conditions.get(name) {
-                    collect_types(value, out);
+            for (name, value) in conditions {
+                match name.as_str() {
+                    "types" => collect_types_in(value, true, out),
+                    "import" | "default" => collect_types_in(value, in_types, out),
+                    _ => {}
                 }
             }
         }
@@ -307,6 +311,12 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(types_only.entries, [pair("./t", &[]), pair("./b", &[]), pair("./c", &[])]);
         assert_eq!(types_only.type_targets, [pair("./t", &["./t.d.ts"])]);
+        // Fix round 3: the conditions are read in object order, and a `types` object is read by its conditions.
+        let ordered = map(json!({
+            "./o": {"import": {"types": "./i.d.ts"}, "types": "./o.d.ts"},
+            "./n": {"types": {"require": "./n.d.cts", "import": "./n.d.mts", "default": "./n.d.ts"}}
+        }));
+        assert_eq!(ordered.type_targets, [pair("./o", &["./i.d.ts", "./o.d.ts"]), pair("./n", &["./n.d.mts", "./n.d.ts"])]);
         let both = map(json!({"./x": {"types": "./x.d.ts", "import": "./x.ts"}}));
         assert_eq!(both.type_targets, Vec::<(String, Vec<String>)>::new());
         assert_eq!(entries(&json!({"./old/*": "./legacy.ts"})), [pair("./old/*", &["./legacy.ts"])]);
