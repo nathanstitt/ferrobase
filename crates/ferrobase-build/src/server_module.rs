@@ -201,16 +201,22 @@ impl ServerCode {
     ) -> Result<Self, BuildError> {
         let mut code = Self::default();
         let default = ServerStart::default();
-        // Each package that the build knows, wherever it lives: a directory of `packages/` (the server build of a caller
-        // with no package set builds those), and each package of the map and of the client packages, so an npm package of
-        // the base set and an operator package too (final review I1). One directory under two names is read with the
-        // starts of each: more server code, never less.
+        // Each package with JS server code that the build knows, wherever it lives: a directory of `packages/` (the server
+        // build of a caller with no package set builds those), and each JS package of the map and of the client packages,
+        // so an npm package of the base set and an operator package too (final review I1). A Rust package has no JS server
+        // code: the `server/` of its companion is client code (fix round 1 of Task 10b). Its map entry is the companion,
+        // and it is the client package with a `companion`. One directory under two names is read with the starts of each:
+        // more server code, never less.
+        let rust: BTreeSet<&str> =
+            client.iter().filter(|package| package.companion.is_some()).map(|package| package.name.as_str()).collect();
         let mut packages = BTreeSet::new();
         for (name, dir) in crate::schema_bundle::package_dirs(app)? {
             packages.insert((name, dir.canonicalize().map_err(io("read", &dir))?));
         }
         let installed = imports.packages().iter().map(|package| (&package.name, &package.dir));
-        for (name, dir) in installed.chain(client.iter().map(|package| (&package.name, &package.dir))) {
+        let js =
+            installed.chain(client.iter().map(|package| (&package.name, &package.dir))).filter(|(name, _)| !rust.contains(name.as_str()));
+        for (name, dir) in js {
             match dir.canonicalize() {
                 Ok(canonical) => {
                     packages.insert((name.clone(), canonical));
@@ -2319,6 +2325,33 @@ mod tests {
         let code = ServerCode::load(app.path(), &declared, &imports, &[]).unwrap();
         assert!(code.contains(&x), "the server directory");
         assert!(code.contains(&helper), "the graph of the declared entry");
+
+        // Fix round 1: the companion of a Rust package (a client package with a `companion`, and its map entry) has no JS
+        // server code; its `server/` is client code. The same directory as a JS client package is server code.
+        let client = |companion: Option<&str>| ClientPackage {
+            name: "cal".into(),
+            version: "1.0.0".into(),
+            dir: package.clone(),
+            companion: companion.map(String::from),
+            companion_missing: None,
+            routes: None,
+            nav: None,
+            settings: Vec::new(),
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::new(),
+            slots: Vec::new(),
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        };
+        let companion = ServerCode::load(app.path(), &ServerEntries::new(), &imports, &[client(Some("@t/cal"))]).unwrap();
+        assert!(!companion.contains(&x), "the server/ of a companion");
+        let js = ServerCode::load(app.path(), &ServerEntries::new(), &PackageImports::default(), &[client(None)]).unwrap();
+        assert!(js.contains(&x), "the server/ of a JS client package");
     }
 
     /// The entry of a package is the `server` of its compiled manifest, which the caller declares: a file that only the

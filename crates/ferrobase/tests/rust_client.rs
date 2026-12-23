@@ -626,6 +626,12 @@ async fn a_companion_cannot_import_server_code() {
     let (output, result) = web_build(client.path(), &web);
     assert_eq!(output.status.code(), Some(0), "{result}\nstderr: {}", stderr(&output));
     assert!(texts(&web).iter().any(|(_, text)| text.contains("MARKER_COMPANION_SERVER_DIR")));
+    // Fix round 1 of Task 10b: the same on native, where the guard reads the same set.
+    let native = out.path().join("native");
+    let output = native_build(client.path(), &native);
+    assert_eq!(output.status.code(), Some(0), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    let bundle = std::fs::read_to_string(native.join("bundle.js")).unwrap();
+    assert!(bundle.contains("MARKER_COMPANION_SERVER_DIR"), "the native bundle has no companion server/ file");
 
     write(
         &client.companion,
