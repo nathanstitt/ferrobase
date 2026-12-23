@@ -185,15 +185,14 @@ pub struct SessionsRefusal {
 /// The work of one request of the service: its JSON answer, or a refusal.
 pub type SessionsFuture = Pin<Box<dyn Future<Output = Result<serde_json::Value, SessionsRefusal>> + Send + 'static>>;
 
-/// The mail of an email-proof code, as the package wrote it: `text` (and `html` when given) hold `{code}` one time.
+/// The mail of an email-proof code, as the package wrote it: plain text only, and `text` holds `{code}` one time, as a
+/// token of its own. An HTML part could put the code in a URL that a remote image load or a link scanner opens.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CodeMail {
     /// The subject: one line of 1 to 512 bytes.
     pub subject: String,
-    /// The text part, with `{code}` one time.
+    /// The text, with `{code}` one time, as a token of its own.
     pub text: String,
-    /// The HTML part, with `{code}` one time.
-    pub html: Option<String>,
 }
 
 impl std::fmt::Debug for CodeMail {
@@ -316,24 +315,32 @@ pub const MAX_MAIL_BODY_BYTES: usize = 1024 * 1024;
 /// The longest ttl of an email-proof code: 15 minutes.
 pub const MAX_PROOF_CODE_TTL_MS: i64 = 900_000;
 
-/// True when `text` holds [`CODE_PLACE`] exactly one time.
-#[must_use]
-pub fn one_code_place(text: &str) -> bool {
-    text.matches(CODE_PLACE).count() == 1
+/// True for a character that may stand next to [`CODE_PLACE`]: a space, a tab, a line feed or a carriage return. The
+/// JS half has the same four (`codeSpace`).
+fn code_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
-/// The checks of a code mail of the JS half, again: the subject is one line of 1 to 512 bytes; the text and the HTML are
-/// at most 1 MiB and each holds `{code}` one time. The message of the first check that fails.
+/// True when `text` holds [`CODE_PLACE`] exactly one time, as a token of its own: the character before it and the one
+/// after it are each a [`code_space`] or the start or the end of the text. So no URL, tag or word holds the code.
+#[must_use]
+pub fn one_code_place(text: &str) -> bool {
+    let mut places = text.match_indices(CODE_PLACE);
+    let (Some((at, _)), None) = (places.next(), places.next()) else { return false };
+    let before = text[..at].chars().next_back();
+    let after = text[at + CODE_PLACE.len()..].chars().next();
+    before.is_none_or(code_space) && after.is_none_or(code_space)
+}
+
+/// The checks of a code mail of the JS half, again: the subject is one line of 1 to 512 bytes; the text is at most
+/// 1 MiB and holds `{code}` one time, as a token of its own. The message of the first check that fails.
 pub(crate) fn mail_problem(mail: &CodeMail) -> Option<&'static str> {
     let subject = &mail.subject;
     if subject.is_empty() || subject.len() > MAX_MAIL_SUBJECT_BYTES || subject.contains(['\r', '\n']) {
         return Some("the subject of the mail is not one line of 1 to 512 bytes");
     }
     if mail.text.len() > MAX_MAIL_BODY_BYTES || !one_code_place(&mail.text) {
-        return Some("the text of the mail must hold {code} one time, in at most 1 MiB");
-    }
-    if mail.html.as_ref().is_some_and(|html| html.len() > MAX_MAIL_BODY_BYTES || !one_code_place(html)) {
-        return Some("the html of the mail must hold {code} one time, in at most 1 MiB");
+        return Some("the text of the mail must hold {code} one time, as a word of its own, in at most 1 MiB");
     }
     None
 }
@@ -553,18 +560,25 @@ mod tests {
     #[test]
     fn the_code_place_is_counted() {
         assert!(one_code_place("Code: {code}"));
+        assert!(one_code_place("{code}"));
+        assert!(one_code_place("Code:\n{code}\r\nBye"));
+        assert!(one_code_place("Code:\t{code}\t."));
         assert!(!one_code_place("Code"));
         assert!(!one_code_place("{code} and {code}"));
-        let mail = |subject: &str, text: &str, html: Option<&str>| CodeMail {
-            subject: subject.to_string(),
-            text: text.to_string(),
-            html: html.map(str::to_string),
-        };
-        assert_eq!(mail_problem(&mail("Your code", "{code}", Some("<b>{code}</b>"))), None);
-        assert!(mail_problem(&mail("", "{code}", None)).is_some());
-        assert!(mail_problem(&mail("a\nb", "{code}", None)).is_some());
-        assert!(mail_problem(&mail(&"s".repeat(513), "{code}", None)).is_some());
-        assert!(mail_problem(&mail("s", "none", None)).is_some());
-        assert!(mail_problem(&mail("s", "{code}", Some("none"))).is_some());
+        // A code in a word, a URL or a tag goes out through a link scanner or an image load.
+        assert!(!one_code_place("x{code}"));
+        assert!(!one_code_place("{code}x"));
+        assert!(!one_code_place("Code: {code}."));
+        assert!(!one_code_place("https://evil.example/?c={code}"));
+        assert!(!one_code_place("https://evil.example/{code} now"));
+        assert!(!one_code_place("Code:\u{a0}{code}"));
+        let mail = |subject: &str, text: &str| CodeMail { subject: subject.to_string(), text: text.to_string() };
+        assert_eq!(mail_problem(&mail("Your code", "Code: {code}")), None);
+        assert_eq!(mail_problem(&mail("Your code", "{code}")), None);
+        assert!(mail_problem(&mail("", "{code}")).is_some());
+        assert!(mail_problem(&mail("a\nb", "{code}")).is_some());
+        assert!(mail_problem(&mail(&"s".repeat(513), "{code}")).is_some());
+        assert!(mail_problem(&mail("s", "none")).is_some());
+        assert!(mail_problem(&mail("s", "https://evil.example/?c={code}")).is_some());
     }
 }

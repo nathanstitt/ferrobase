@@ -987,7 +987,7 @@ fn invalid_proof(name: &str, why: &str) -> DbError {
     error("invalid_request", format!("{name}: {why}"))
 }
 
-/// The mail of an email-proof code of the request `{ …, proof: 'email', mail: { subject, text, html? } }`; `None` when
+/// The mail of an email-proof code of the request `{ …, proof: 'email', mail: { subject, text } }`; `None` when
 /// the request has no `proof` (or `proof` is null) and no `mail`. Each other form is `invalid_request`.
 fn proof_mail_of(message: &Map<String, Value>, name: &str) -> Result<Option<CodeMail>, DbError> {
     let proof = message.get("proof").filter(|value| !value.is_null());
@@ -999,16 +999,15 @@ fn proof_mail_of(message: &Map<String, Value>, name: &str) -> Result<Option<Code
                 Some(Value::String(text)) => Ok(text.clone()),
                 _ => Err(invalid_proof(name, &format!("mail.{key} must be a text"))),
             };
-            let html = match mail.get("html") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(html)) => Some(html.clone()),
-                Some(_) => return Err(invalid_proof(name, "mail.html must be a text")),
-            };
-            if let Some(key) = mail.keys().find(|key| !matches!(key.as_str(), "subject" | "text" | "html")) {
+            // An HTML part could put the code in a URL that a remote image load or a link scanner opens.
+            if mail.contains_key("html") {
+                return Err(invalid_proof(name, "an email-proof mail is plain text: it has no html"));
+            }
+            if let Some(key) = mail.keys().find(|key| !matches!(key.as_str(), "subject" | "text")) {
                 let cut: String = key.chars().take(64).collect();
                 return Err(invalid_proof(name, &format!("{cut} is not a field of mail")));
             }
-            Ok(Some(CodeMail { subject: text("subject")?, text: text("text")?, html }))
+            Ok(Some(CodeMail { subject: text("subject")?, text: text("text")? }))
         }
         (Some(Value::String(kind)), _) if kind == "email" => Err(invalid_proof(name, "a code with proof 'email' needs mail")),
         (Some(_), _) => Err(invalid_proof(name, "proof must be 'email'")),

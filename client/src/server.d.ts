@@ -1204,9 +1204,10 @@ declare module 'ferrobase:server' {
         }): Promise<{ id: string; code: string }>
         /**
          * Makes an email-proof code and mails it: server code never sees the code. `subject` must be an email (else
-         * `invalid_email`); the server keeps its normal form. `ttl` is 1 second to 15 minutes. `mail.text`, and `mail.html`
-         * when it is given, hold `{code}` one time; the server puts the code there. `mail.subject` is one line of 1 to 512
-         * bytes. This works only in a route call (else `unavailable_here`). A redeem of the code in a route call proves
+         * `invalid_email`); the server keeps its normal form. `ttl` is 1 second to 15 minutes. The mail is plain text only.
+         * `mail.text` holds `{code}` one time, as a word of its own: a space, a tab or a line end (or the start or end of the
+         * text) is on each side of it, so no URL holds the code. The server puts the code there. `mail.subject` is one
+         * line of 1 to 512 bytes. This works only in a route call (else `unavailable_here`). A redeem of the code in a route call proves
          * the email for that call only (for `ctx.auth`). Each issue counts in class K: by the email (5 in 15 minutes by
          * default) and by the client address; over the limit it is `rate_limited` and no mail goes. A value out of its
          * limit is a `TypeError`.
@@ -1217,7 +1218,7 @@ declare module 'ferrobase:server' {
             readonly ttl: number
             readonly digits?: number
             readonly proof: 'email'
-            readonly mail: { readonly subject: string; readonly text: string; readonly html?: string }
+            readonly mail: { readonly subject: string; readonly text: string }
         }): Promise<{ id: string }>
         /**
          * The `subject` of the code, and the code is used. It throws a `FerrobaseError` `invalid_code` (one fixed message) for

@@ -136,7 +136,8 @@ impl AppSessions for PackageSessionsService {
         // The texts with the code go only to the mail service: no log line holds them. They are plain `String`s (the
         // type of `AppMailContent`), so they are not wiped when they are dropped; only `code` itself is.
         let fill = |text: &str| text.replacen(CODE_PLACE, code.as_str(), 1);
-        let content = AppMailContent::Given { subject: mail.subject, text: fill(&mail.text), html: mail.html.as_deref().map(fill) };
+        // Plain text only (no HTML part): the code is not in a URL that a remote image load or a link scanner opens.
+        let content = AppMailContent::Given { subject: mail.subject, text: fill(&mail.text), html: None };
         let sent = self.mail.send(AppMailRequest { to: email, reply_to: None, content });
         Box::pin(async move {
             sent.await.map_err(mail_refusal)?;

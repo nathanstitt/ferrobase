@@ -1301,40 +1301,44 @@ async function tokenVerify(P, text, options) {
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
 
-/** True when `text` holds `{code}` exactly one time. */
-function oneCodePlace(text) {
-    const first = StringIndexOf(text, CODE_PLACE)
-    return first !== -1 && StringIndexOf(text, CODE_PLACE, first + CODE_PLACE.length) === -1
+/** True for the code unit of a character that may stand next to `{code}`: a space, a tab, a line feed or a carriage return (as `code_space` in Rust). */
+function codeSpace(unit) {
+    return unit === 0x20 || unit === 0x09 || unit === 0x0a || unit === 0x0d
 }
 
 /**
- * The `mail` of an email-proof code: a plain object with `subject` (one line of 1 to 512 bytes), `text` (at most 1 MiB,
- * with `{code}` one time) and an optional `html` (the same rule as `text`). Each other value is a `TypeError`.
+ * True when `text` holds `{code}` exactly one time, as a word of its own: the character before it and the one after it
+ * are each a `codeSpace` or the start or the end of the text. So no URL, tag or word holds the code.
+ */
+function oneCodePlace(text) {
+    const first = StringIndexOf(text, CODE_PLACE)
+    if (first === -1 || StringIndexOf(text, CODE_PLACE, first + CODE_PLACE.length) !== -1) return false
+    const end = first + CODE_PLACE.length
+    return (first === 0 || codeSpace(StringCharCodeAt(text, first - 1))) && (end === text.length || codeSpace(StringCharCodeAt(text, end)))
+}
+
+/**
+ * The `mail` of an email-proof code: a plain object with `subject` (one line of 1 to 512 bytes) and `text` (at most
+ * 1 MiB, with `{code}` one time, as a word of its own). It is plain text only: an `html` could put the code in a URL that
+ * a remote image load or a link scanner opens. Each other value is a `TypeError`.
  */
 function proofMail(name, mail) {
-    if (!isPlainObject(mail)) throw typeError(name, 'the mail must be a plain object { subject, text, html? }')
+    if (!isPlainObject(mail)) throw typeError(name, 'the mail must be a plain object { subject, text }')
     const keys = ReflectOwnKeys(mail)
     for (let i = 0; i < keys.length; i++) {
-        if (keys[i] !== 'subject' && keys[i] !== 'text' && keys[i] !== 'html') throw typeError(name, 'the mail has only subject, text and html')
+        if (keys[i] === 'html') throw typeError(name, 'an email-proof mail is plain text: it has no html')
+        if (keys[i] !== 'subject' && keys[i] !== 'text') throw typeError(name, 'the mail has only subject and text')
     }
     const subject = ownOption(name, mail, 'subject')
     const text = ownOption(name, mail, 'text')
-    const html = ownOption(name, mail, 'html')
     if (typeof subject !== 'string' || subject.length === 0 || utf8Over(subject, MAX_MAIL_SUBJECT_BYTES) || StringIndexOf(subject, '\n') !== -1 || StringIndexOf(subject, '\r') !== -1) {
         throw typeError(name, `the mail subject must be one line of 1 to ${MAX_MAIL_SUBJECT_BYTES} bytes`)
     }
     if (typeof text !== 'string' || utf8Over(text, MAX_MAIL_BODY_BYTES) || !oneCodePlace(text)) {
-        throw typeError(name, 'the mail text must hold {code} one time, in at most 1 MiB')
+        throw typeError(name, 'the mail text must hold {code} one time, as a word of its own, in at most 1 MiB')
     }
     // No prototype: a `toJSON` that app code put on `Object.prototype` cannot rewrite the request.
-    const fields = { __proto__: null, subject, text }
-    if (html !== undefined) {
-        if (typeof html !== 'string' || utf8Over(html, MAX_MAIL_BODY_BYTES) || !oneCodePlace(html)) {
-            throw typeError(name, 'the mail html must hold {code} one time, in at most 1 MiB')
-        }
-        defineValue(fields, 'html', html)
-    }
-    return fields
+    return { __proto__: null, subject, text }
 }
 
 /**

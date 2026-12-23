@@ -968,8 +968,8 @@ fn a_to_json_of_the_app_cannot_rewrite_a_request() {
 #[derive(Default)]
 struct RecordingSessions {
     checks: std::sync::Mutex<Vec<String>>,
-    /// (to, text, html) of each code mail.
-    mails: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    /// (to, text) of each code mail.
+    mails: std::sync::Mutex<Vec<(String, String)>>,
     failed: std::sync::atomic::AtomicUsize,
     proof_checks: std::sync::atomic::AtomicUsize,
     /// The starts that reached the service.
@@ -977,13 +977,13 @@ struct RecordingSessions {
 }
 
 impl RecordingSessions {
-    fn mails(&self) -> Vec<(String, String, Option<String>)> {
+    fn mails(&self) -> Vec<(String, String)> {
         self.mails.lock().unwrap().clone()
     }
 
     /// The code of the last mail: the digits in its text.
     fn last_code(&self) -> String {
-        let (_, text, _) = self.mails().pop().expect("a code mail");
+        let (_, text) = self.mails().pop().expect("a code mail");
         text.chars().filter(char::is_ascii_digit).collect()
     }
 }
@@ -999,8 +999,7 @@ impl AppSessions for RecordingSessions {
     }
 
     fn send_code(&self, request: MailCodeRequest) -> SessionsFuture {
-        let fill = |text: &str| text.replace("{code}", request.code.as_str());
-        let mail = (request.email.clone(), fill(&request.mail.text), request.mail.html.as_deref().map(fill));
+        let mail = (request.email.clone(), request.mail.text.replace("{code}", request.code.as_str()));
         self.mails.lock().unwrap().push(mail);
         Box::pin(std::future::ready(Ok(json!({}))))
     }
@@ -1042,7 +1041,7 @@ fn server_with_sessions(code: &str) -> (Server, Arc<RecordingSessions>) {
 }
 
 /// The Rust half checks the options of an email-proof code again (a raw request past the JS half): a text with no
-/// `{code}` or with two, an HTML with none, a ttl over 15 minutes, another proof, a proof with no mail and a mail with no
+/// `{code}` or with two, any HTML (also null), a `{code}` in a URL or after `x`, a ttl over 15 minutes, another proof, a proof with no mail and a mail with no
 /// proof are `invalid_request`; nothing is stored and no mail is sent. The twin: a good request stores one row and mails
 /// one code, and its answer has the id only.
 #[test]
@@ -1054,7 +1053,10 @@ fn codes_mail_checks_the_text_again() {
             const cases = [
                 { mail: { subject: 's', text: 'no place' } },
                 { mail: { subject: 's', text: '{code} {code}' } },
-                { mail: { subject: 's', text: '{code}', html: 'none' } },
+                { mail: { subject: 's', text: '{code}', html: '<img src=\x22https://evil.example/{code}\x22>' } },
+                { mail: { subject: 's', text: '{code}', html: null } },
+                { mail: { subject: 's', text: 'https://evil.example/?c={code}' } },
+                { mail: { subject: 's', text: 'x{code}' } },
                 { mail: { subject: 'a\nb', text: '{code}' } },
                 { ttl: 900001, mail: { subject: 's', text: '{code}' } },
                 { proof: 'phone', mail: { subject: 's', text: '{code}' } },
@@ -1073,7 +1075,7 @@ fn codes_mail_checks_the_text_again() {
         ",
     );
     let out = server.body(server.route(server.request("GET", "/raw")));
-    let mut expected = vec![json!("invalid_request"); 8];
+    let mut expected = vec![json!("invalid_request"); 11];
     expected.push(json!("id"));
     assert_eq!(out, Json::Array(expected));
     assert_eq!(server.code_rows().len(), 1, "only the good request stored a code");

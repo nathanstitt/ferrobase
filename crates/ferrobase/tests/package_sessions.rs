@@ -60,7 +60,7 @@ fn proof_options(email: &str) -> Value {
         "ttl": 600_000,
         "digits": 10,
         "proof": "email",
-        "mail": { "subject": "Your code", "text": "Code: {code}", "html": "<b>{code}</b>" },
+        "mail": { "subject": "Your code", "text": "Code: {code}" },
     })
 }
 
@@ -206,7 +206,7 @@ fn event_rows(scene: &Scene) -> Vec<String> {
     scene.auth.events().into_iter().map(row).collect()
 }
 
-/// An email-proof code is mailed by the server to the normal form of its email, with the code in the text and the HTML;
+/// An email-proof code is mailed by the server to the normal form of its email, with the code in the text (no HTML);
 /// the answer is the id only, the row has the proof `email`, and no log line and no auth event holds the code. A redeem of the mailed code
 /// gives the subject. The twin: a code with no proof answers its code and mails nothing.
 #[tokio::test]
@@ -224,7 +224,7 @@ async fn issue_mails_the_code_and_answers_only_the_id() {
     assert_eq!(code.len(), 10);
     assert_eq!((mails[0]["to"].as_str(), mails[0]["subject"].as_str()), (Some("ann@example.com"), Some("Your code")));
     assert_eq!(mails[0]["text"], format!("Code: {code}"));
-    assert_eq!(mails[0]["html"], format!("<b>{code}</b>"));
+    assert!(mails[0].get("html").is_none_or(Value::is_null), "a proof mail is plain text: {mails:?}");
     assert_eq!(code_rows(&scene), vec![("ann@example.com".to_string(), Some("email".to_string()))]);
 
     let id = issued["ok"]["id"].as_str().unwrap();
@@ -241,8 +241,9 @@ async fn issue_mails_the_code_and_answers_only_the_id() {
 }
 
 /// Each bad option of an email-proof code is a `TypeError` before anything (no row, no mail): another proof, a mail
-/// with no proof, a proof with no mail, a ttl over 15 minutes, a text with no `{code}` or with two, an HTML with none, a
-/// subject of two lines or of 513 bytes, a mail that is not a plain object or that has another field. An email that
+/// with no proof, a proof with no mail, a ttl over 15 minutes, a text with no `{code}` or with two, any HTML (a proof
+/// mail is plain text), a `{code}` that is not a token of its own (in a URL, after `x`), a subject of two lines or of 513
+/// bytes, a mail that is not a plain object or that has another field. An email that
 /// auth refuses is
 /// `invalid_email`. The twin: a ttl of exactly 15 minutes is mailed. Then class K: 5 codes of one email in other case
 /// forms are mailed, and the 6th is `rate_limited` with no row and no mail.
@@ -269,6 +270,9 @@ async fn issue_refuses_bad_proof_options() {
         with(json!({ "mail": mail("s", "no place", None) })),
         with(json!({ "mail": mail("s", "{code}{code}", None) })),
         with(json!({ "mail": mail("s", "{code}", Some("none")) })),
+        with(json!({ "mail": mail("s", "{code}", Some("<img src=\"https://evil.example/{code}\">")) })),
+        with(json!({ "mail": mail("s", "https://evil.example/?c={code}", None) })),
+        with(json!({ "mail": mail("s", "x{code}", None) })),
         with(json!({ "mail": mail("a\nb", "{code}", None) })),
         with(json!({ "mail": mail(&"s".repeat(513), "{code}", None) })),
         with(json!({ "mail": ["{code}"] })),
