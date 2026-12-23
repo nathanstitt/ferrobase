@@ -3,22 +3,30 @@
 //!
 //! Each test starts a `MailHarness` (its `hostname` is `mx.example.test`) with the `domains` row `a.test`
 //! (`inbound = true`), and serves one `127.0.0.1:0` socket with `TlsMode::Plain`, no `MailTls`, a throttle that admits
-//! each peer, `ListenLimits::mail()` and `InboundHandler`.
+//! each peer, `ListenLimits::mail()` and `InboundHandler`. The same listener also serves the connections of a channel
+//! source (`ChannelAccept`): a test that needs a stream with a small buffer gives one end of an in-memory pipe to it.
 //!
-//! Test rules: no sleep, no poll, no random input. The one time bound is the hang guard of `SmtpClient` (60 s), on the
-//! failure path of a read only. Each "refused" case has a twin that passes.
+//! Test rules: no sleep, no poll, no random input. The one time bound is `HANG_GUARD` (60 s, also in `SmtpClient`), on a
+//! failure path only. Each "refused" case has a twin that passes.
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{Row, Value, test_id};
-use ferrobase_listen::{ConnThrottle, ListenLimits, Listener, TlsMode};
+use ferrobase_listen::{Accepted, ChannelAccept, ConnThrottle, ListenLimits, Listener, TlsMode};
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::smtp::InboundHandler;
+use ferrobase_pkg_mailproto::smtp::session::OUT_CAP;
 use ferrobase_pkg_mailproto::test_support::{MailHarness, SmtpClient};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// The limit of a wait that must end: it fires only when the session does not end (a failure of the test).
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The greeting of the harness's host name.
+const GREETING: &[u8] = b"220 mx.example.test ESMTP\r\n";
 
 struct AdmitAll;
 
@@ -28,11 +36,14 @@ impl ConnThrottle for AdmitAll {
     }
 }
 
-/// The harness, the listener and its address.
+/// The harness, the instance, the listener and its address.
 struct Fx {
     _h: MailHarness,
+    inst: Arc<MailInstance>,
     listener: Listener,
     addr: SocketAddr,
+    /// The sender of the channel source of the listener.
+    pipes: mpsc::Sender<Accepted>,
     /// The stop watch of the owner: the test stops the listener with `Listener::stop`, so it never turns true.
     _stop: watch::Sender<bool>,
 }
@@ -54,20 +65,37 @@ async fn fixture(settings: &[(&str, &str)]) -> Fx {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("the address");
     let (stop, stopping) = watch::channel(false);
-    let listener = Listener::serve(
-        vec![socket],
+    let (pipes, channel) = ChannelAccept::channel(addr, 4);
+    let accepts = vec![Listener::tcp_accept(socket).expect("the TCP source"), Box::new(channel) as Box<dyn ferrobase_listen::Accept>];
+    let listener = Listener::serve_from(
+        accepts,
         TlsMode::Plain,
         None,
         ListenLimits::mail(),
         Arc::new(AdmitAll),
-        Arc::new(InboundHandler::new(inst)),
+        Arc::new(InboundHandler::new(Arc::clone(&inst))),
         stopping,
-    )
-    .expect("the listener");
-    Fx { _h: h, listener, addr, _stop: stop }
+    );
+    Fx { _h: h, inst, listener, addr, pipes, _stop: stop }
 }
 
 impl Fx {
+    /// A client over an in-memory pipe whose buffer holds `max` bytes in each direction. It reads nothing.
+    async fn pipe(&self, max: usize) -> SmtpClient {
+        let (client, server) = tokio::io::duplex(max);
+        let peer: SocketAddr = "192.0.2.9:2525".parse().expect("an address");
+        self.pipes.send(Accepted { stream: Box::new(server), peer, front_tls: None }).await.expect("the listener takes the pipe");
+        SmtpClient::over(client)
+    }
+
+    /// The end reason of the first session that ends.
+    async fn first_end(&self) -> &'static str {
+        let mut ends = self.inst.smtp_ends();
+        let ended =
+            tokio::time::timeout(HANG_GUARD, ends.wait_for(|ends| !ends.is_empty())).await.expect("a session ends in the hang guard");
+        ended.expect("the instance is alive")[0]
+    }
+
     /// A client that read the greeting.
     async fn client(&self) -> SmtpClient {
         let mut client = SmtpClient::connect(self.addr).await;
@@ -236,12 +264,99 @@ async fn idle_closes_with_421() {
 async fn the_stop_says_421() {
     let fx = fixture(&[]).await;
     let mut client = fx.greeted().await;
-    let counts = fx.listener.stop(HOUR).await;
+    let counts = tokio::time::timeout(HANG_GUARD, fx.listener.stop(HOUR)).await.expect("the stop ends before the hang guard");
     assert_eq!(client.reply().await, (421, "4.3.2 Service shutting down".to_string()));
     assert_eq!(client.rest().await, b"", "the connection closes after the reply");
     assert_eq!(counts.closed_stop, 0, "the session ended before the grace");
     assert_eq!(counts.open, 0, "the socket of the session is closed");
     assert_eq!(counts.accepted, 1, "the session was served");
+}
+
+/// P8b (C7, ruling 26): a stop while a session is in DATA. The session ends the data and answers it, and then answers
+/// `421 4.3.2` in place of the next command that the client pipelined after the data. A second session that waits
+/// between commands reads its `421` first, so the test knows that the stop is set before it sends the end of the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_in_data_ends_the_data_then_says_421() {
+    let fx = fixture(&[]).await;
+    let mut sender = fx.greeted().await;
+    assert_eq!(codes(&ask(&mut sender, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
+    assert_eq!(codes(&ask(&mut sender, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
+    assert_eq!(ask(&mut sender, "DATA\r\n").await.0, 354);
+    sender.send(b"Subject: x\r\n\r\n").await;
+    let mut waiting = fx.greeted().await;
+    let listener = fx.listener;
+    let stop = ferrobase_spawn::spawn(listener.stop(HOUR));
+    assert_eq!(codes(&waiting.reply().await), (421, "4.3.2"), "the session between commands");
+    sender.send(b"body\r\n.\r\nNOOP\r\n").await;
+    assert_eq!(codes(&sender.reply().await), (554, "5.3.0"), "the data is answered");
+    assert_eq!(codes(&sender.reply().await), (421, "4.3.2"), "the next command gets 421");
+    assert_eq!(sender.rest().await, b"", "the connection closes after the reply");
+    let counts = tokio::time::timeout(HANG_GUARD, stop).await.expect("the stop ends before the hang guard").expect("the stop task");
+    assert_eq!(counts.closed_stop, 0, "each session ended before the grace");
+}
+
+/// I1: a client that pipelines many commands and does not read: the session writes the replies that wait when they
+/// reach `OUT_CAP` bytes, so no write is larger than `OUT_CAP` and one reply. The replies of 2000 refused recipients
+/// (31 bytes each) are more than 60 KiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_replies_are_written_at_the_cap() {
+    const RELAY: &str = "550 5.7.1 Relay access denied\r\n";
+    const COUNT: usize = 2000;
+    let fx = fixture(&[]).await;
+    let mut client = fx.greeted().await;
+    let mut group = String::from("MAIL FROM:<x@b.test>\r\n");
+    group.push_str(&"RCPT TO:<u@b.test>\r\n".repeat(COUNT));
+    client.send(group.as_bytes()).await;
+    assert_eq!(codes(&client.reply().await), (250, "2.1.0"));
+    for _ in 0..COUNT {
+        assert_eq!(codes(&client.reply().await), (550, "5.7.1"));
+    }
+    let peak = fx.inst.smtp_write_peak();
+    assert!(peak >= OUT_CAP, "the replies reached the cap: {peak}");
+    assert!(peak < OUT_CAP + RELAY.len(), "no write is larger than the cap and one reply: {peak}");
+}
+
+/// I2 (ruling 25): each write of the session has the idle limit. With `smtpIdle = "0s"` and a pipe that holds 16 bytes,
+/// a client that does not read gets the first 16 bytes of the greeting, and the session ends with `write_idle`. Twin with
+/// `"1h"`: a client that reads gets the greeting and a reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_read_is_closed() {
+    let fx = fixture(&[("smtpIdle", "0s")]).await;
+    let mut client = fx.pipe(16).await;
+    assert_eq!(fx.first_end().await, "write_idle");
+    assert_eq!(client.rest().await, &GREETING[..16], "the bytes that the pipe held, then the end of the stream");
+
+    let twin = fixture(&[("smtpIdle", "1h")]).await;
+    let mut client = twin.pipe(16).await;
+    assert_eq!(client.reply().await, (220, "mx.example.test ESMTP".to_string()));
+    assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"));
+}
+
+/// M1: a client that closes its write side after a pipelined group gets the replies of the group, then the end of the
+/// stream. The test runs on one thread, so the session reads the two lines and the end of the stream in one turn.
+#[tokio::test]
+async fn a_closed_client_gets_the_replies_of_its_group() {
+    let fx = fixture(&[]).await;
+    let mut client = fx.pipe(4096).await;
+    assert_eq!(client.reply().await, (220, "mx.example.test ESMTP".to_string()));
+    client.send(b"NOOP\r\nNOOP\r\n").await;
+    client.finish().await;
+    assert_eq!(client.rest().await, b"250 2.0.0 Ok\r\n250 2.0.0 Ok\r\n");
+    assert_eq!(fx.first_end().await, "client_closed");
+}
+
+/// P12 (ruling 5): a bare LF ends a command line; the end mark of DATA is CRLF-strict, so a line `.\n` does not end the
+/// data, and the session answers one reply for the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_lf_ends_a_command_but_not_the_data() {
+    let fx = fixture(&[]).await;
+    let mut client = fx.greeted().await;
+    assert_eq!(codes(&ask(&mut client, "NOOP\n").await), (250, "2.0.0"), "a command with a bare LF");
+    assert_eq!(codes(&ask(&mut client, "MAIL FROM:<x@b.test>\r\n").await), (250, "2.1.0"));
+    assert_eq!(codes(&ask(&mut client, "RCPT TO:<u@a.test>\r\n").await), (250, "2.1.5"));
+    assert_eq!(ask(&mut client, "DATA\r\n").await.0, 354);
+    assert_eq!(codes(&ask(&mut client, "x\r\n.\nmore\r\n.\r\n").await), (554, "5.3.0"), "one reply, at the CRLF end mark");
+    assert_eq!(codes(&ask(&mut client, "NOOP\r\n").await), (250, "2.0.0"), "no reply of a line after .\\n");
 }
 
 /// P9: port 25 has no AUTH (`502 5.5.1`). Twin: the session goes on, and `MAIL` passes after it.

@@ -505,6 +505,23 @@ const CLIENT_HANG_GUARD: Duration = Duration::from_secs(60);
 enum ClientStream {
     Plain(tokio::net::TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    /// One end of an in-memory pipe whose other end a test gives to a listener (`ChannelAccept`).
+    Pipe(tokio::io::DuplexStream),
+}
+
+/// A byte stream of the client.
+trait ClientIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ClientIo for T {}
+
+impl ClientStream {
+    fn io(&mut self) -> &mut dyn ClientIo {
+        match self {
+            ClientStream::Plain(stream) => stream,
+            ClientStream::Tls(stream) => stream.as_mut(),
+            ClientStream::Pipe(stream) => stream,
+        }
+    }
 }
 
 /// An SMTP client of the tests (mail-3 Task 2): it sends bytes as they are and reads one reply at a time.
@@ -536,23 +553,27 @@ impl SmtpClient {
     /// When the write fails: this is a test helper.
     pub async fn send(&mut self, bytes: &[u8]) {
         use tokio::io::AsyncWriteExt as _;
-        let written = match &mut self.stream {
-            ClientStream::Plain(stream) => {
-                async {
-                    stream.write_all(bytes).await?;
-                    stream.flush().await
-                }
-                .await
-            }
-            ClientStream::Tls(stream) => {
-                async {
-                    stream.write_all(bytes).await?;
-                    stream.flush().await
-                }
-                .await
-            }
+        let stream = self.stream.io();
+        let written = async {
+            stream.write_all(bytes).await?;
+            stream.flush().await
         };
-        written.expect("the client writes");
+        tokio::time::timeout(CLIENT_HANG_GUARD, written).await.expect("the write ends in the hang guard").expect("the client writes");
+    }
+
+    /// A client over `stream`, one end of a pipe whose other end the test gives to a listener. It reads nothing.
+    #[must_use]
+    pub fn over(stream: tokio::io::DuplexStream) -> SmtpClient {
+        SmtpClient { stream: ClientStream::Pipe(stream), buffer: Vec::new() }
+    }
+
+    /// Closes the write side of the client: the server reads the end of the stream, and the client can still read.
+    ///
+    /// # Panics
+    /// When the close fails: this is a test helper.
+    pub async fn finish(&mut self) {
+        use tokio::io::AsyncWriteExt as _;
+        self.stream.io().shutdown().await.expect("the client closes its write side");
     }
 
     /// Reads more bytes into the buffer; 0 at the end of the stream. A reset of the connection is an end too: the server
@@ -560,12 +581,7 @@ impl SmtpClient {
     async fn fill(&mut self) -> usize {
         use tokio::io::AsyncReadExt as _;
         let mut chunk = [0_u8; 4096];
-        let read = async {
-            match &mut self.stream {
-                ClientStream::Plain(stream) => stream.read(&mut chunk).await,
-                ClientStream::Tls(stream) => stream.read(&mut chunk).await,
-            }
-        };
+        let read = self.stream.io().read(&mut chunk);
         let count = match tokio::time::timeout(CLIENT_HANG_GUARD, read).await.expect("the server answers in the hang guard") {
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => 0,

@@ -68,6 +68,12 @@ pub struct MailInstance {
     /// What the routes did with the files service (feature `test-support`).
     #[cfg(feature = "test-support")]
     http_probe: Arc<crate::http::HttpProbe>,
+    /// The most bytes of one write of the replies of an SMTP session of this instance (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    smtp_write_peak: std::sync::atomic::AtomicUsize,
+    /// The end reason of each SMTP session of this instance that ended, in order (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    smtp_ends: watch::Sender<Vec<&'static str>>,
 }
 
 /// The test seam of the batches of the follow: it gets the task and the batch.
@@ -142,7 +148,42 @@ impl MailInstance {
             html_gates: Mutex::default(),
             #[cfg(feature = "test-support")]
             http_probe: Arc::default(),
+            #[cfg(feature = "test-support")]
+            smtp_write_peak: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            smtp_ends: watch::Sender::new(Vec::new()),
         })
+    }
+
+    /// Tells the probe the end reason of an SMTP session (feature `test-support`; else nothing).
+    pub(crate) fn note_smtp_end(&self, reason: &'static str) {
+        #[cfg(feature = "test-support")]
+        self.smtp_ends.send_modify(|ends| ends.push(reason));
+        #[cfg(not(feature = "test-support"))]
+        let _ = reason;
+    }
+
+    /// The end reason of each SMTP session of this instance that ended, in order (feature `test-support`): a test waits on
+    /// it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn smtp_ends(&self) -> watch::Receiver<Vec<&'static str>> {
+        self.smtp_ends.subscribe()
+    }
+
+    /// Tells the probe the bytes of one write of the replies of an SMTP session (feature `test-support`; else nothing).
+    pub(crate) fn note_smtp_write(&self, bytes: usize) {
+        #[cfg(feature = "test-support")]
+        self.smtp_write_peak.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "test-support"))]
+        let _ = bytes;
+    }
+
+    /// The most bytes of one write of the replies of an SMTP session of this instance so far (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn smtp_write_peak(&self) -> usize {
+        self.smtp_write_peak.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The gate of the HTML cache build of `message`. The drop of the returned handle gives it back, also when the read is

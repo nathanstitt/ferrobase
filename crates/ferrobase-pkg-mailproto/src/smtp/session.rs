@@ -6,6 +6,14 @@
 //! (ruling 6). Between two commands it reads the stop watch of the connection: after the stop of the listener it answers
 //! `421 4.3.2` and closes (ruling 26).
 //!
+//! A client that pipelines and does not read cannot hold the server: the replies that wait are written when they reach
+//! [`OUT_CAP`] bytes, and each write of the session has the idle limit (`smtpIdle`). A write that is not done in that
+//! time ends the session.
+//!
+//! A bare LF ends a command line (`read_line` splits at `\n`, and `smtp-proto` ignores a CR). The end mark of `DATA` is
+//! CRLF-strict: only a line `.\r\n` after a line that ends in `\r\n` ends the data, so `.\n` and `\n.\r\n` do not (SMTP
+//! smuggling; ruling 5).
+//!
 //! In this part of the plan, `RCPT` stores each recipient of a domain of the app with inbound mail, and `DATA` and `BDAT`
 //! read and drop their bytes and answer `554 5.3.0` (Tasks 4 and 6 replace both).
 
@@ -34,6 +42,12 @@ const CHUNK_READ: usize = 64 * 1024;
 
 /// The most bytes that the session drops with no wait before it closes after a line that is too long.
 const DISCARD: usize = 64 * 1024;
+
+/// The bytes of replies that wait, at which the session writes them also when the connection has more full lines. A
+/// client that pipelines commands and does not read would else make the buffer grow with no limit (RFC 2920 3.1 lets a
+/// server write its replies at any time). One command adds at most one EHLO list, so the buffer holds less than this
+/// value and the replies of one command.
+pub const OUT_CAP: usize = 8 * 1024;
 
 /// One SMTP session (see the module text).
 pub struct SmtpSession {
@@ -114,16 +128,16 @@ impl SmtpSession {
                 Then::Close(reason) => break reason,
                 Then::StartTls => match self.start_tls().await {
                     Ok(next) => self = next,
-                    Err(reason) => return Self::log_end(reason),
+                    Err(()) => return,
                 },
             }
+            if self.out.len() >= OUT_CAP
+                && let Err(reason) = self.flush().await
+            {
+                break reason;
+            }
         };
-        Self::log_end(reason);
-    }
-
-    /// Writes the end line of a session. It has no id: the id stays with the session, which the caller may have dropped.
-    fn log_end(reason: &'static str) {
-        tracing::debug!(event = "mail_smtp_session_end", reason, "an SMTP session ended");
+        log_end(&self.inst, &self.id, reason);
     }
 
     /// The greeting `220 <hostname> ESMTP`. This is the one place that writes it: a connection that a later change
@@ -153,6 +167,10 @@ impl SmtpSession {
             };
             self.conn.read_idle(self.limits.idle, codec::IDLE_CLOSE);
             if let Poll::Ready(read) = ready {
+                // A client that closed its side after a pipelined group still gets the replies of the group.
+                if matches!(read, Ok(None) | Err(ListenError::Closed)) {
+                    let _ = self.flush().await;
+                }
                 return Self::next_of(read);
             }
             if let Err(reason) = self.flush().await {
@@ -178,22 +196,34 @@ impl SmtpSession {
         }
     }
 
-    /// Writes the replies that wait.
+    /// Writes the replies that wait, in the idle limit: a client that does not read cannot hold the session in a write.
     async fn flush(&mut self) -> Result<(), &'static str> {
+        self.inst.note_smtp_write(self.out.len());
+        let limit = self.limits.idle;
         let written = async {
             self.conn.write_all(&self.out).await?;
             self.conn.flush().await
         };
-        let result = written.await.map_err(|_| "socket_error");
+        let result = match tokio::time::timeout(limit, written).await {
+            Ok(written) => written.map_err(|_| "socket_error"),
+            Err(_) => {
+                tracing::debug!(
+                    event = "mail_smtp_write_idle",
+                    id = self.id.as_str(),
+                    "a write of the session took longer than the idle limit"
+                );
+                Err("write_idle")
+            }
+        };
         self.out.clear();
         result
     }
 
-    /// Writes the replies that wait and `reply`, then closes the connection. Gives `reason`.
+    /// Writes the replies that wait and `reply`, then closes the connection, each in the idle limit. Gives `reason`.
     async fn close_with(&mut self, reply: &Reply, reason: &'static str) -> &'static str {
         reply.write_to(&mut self.out);
         if self.flush().await.is_ok() {
-            let _ = self.conn.shutdown().await;
+            let _ = tokio::time::timeout(self.limits.idle, self.conn.shutdown()).await;
         }
         reason
     }
@@ -423,17 +453,28 @@ impl SmtpSession {
     /// `STARTTLS` (RFC 3207): the replies that wait are written, the listen layer drops each byte that the client sent
     /// after the command, writes the go reply and runs the handshake. The session then starts again with no name and no
     /// transaction.
-    async fn start_tls(mut self) -> Result<SmtpSession, &'static str> {
-        self.flush().await?;
+    /// On an error the session ended, and this call wrote its end line.
+    async fn start_tls(mut self) -> Result<SmtpSession, ()> {
+        if let Err(reason) = self.flush().await {
+            log_end(&self.inst, &self.id, reason);
+            return Err(());
+        }
         let SmtpSession { inst, conn, mode, limits, id, out, .. } = self;
         match conn.start_tls(TLS_GO).await {
             Ok(conn) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out }),
             Err(error) => {
                 tracing::debug!(event = "mail_smtp_tls_failed", id = id.as_str(), error = %error, "a STARTTLS handshake failed");
-                Err("tls_failed")
+                log_end(&inst, &id, "tls_failed");
+                Err(())
             }
         }
     }
+}
+
+/// Writes the end line of the session `id` of `inst`.
+fn log_end(inst: &MailInstance, id: &str, reason: &'static str) {
+    tracing::debug!(event = "mail_smtp_session_end", id, reason, "an SMTP session ended");
+    inst.note_smtp_end(reason);
 }
 
 impl From<&'static str> for Then {
