@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use ferrobase_data::grants::{DemoGrant, SessionsGrant};
 use ferrobase_packages::manifest::{CompiledManifest, ManifestError, SlotEntry, compile_js};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -323,6 +324,47 @@ fn capabilities() {
     assert_eq!(ok(&caps(json!({"listen": ["mail-imap"]}))).capabilities.listen, ["mail-imap"]);
     refused(&caps(json!({"listen": [&"a".repeat(33)]})), "manifest_capability");
     assert!(!ok(&caps(json!({}))).capabilities.sql);
+}
+
+#[test]
+fn sessions_capability_shapes() {
+    let sessions = |value: Value| with(&[("capabilities", json!({ "sessions": value }))]);
+    let full = ok(&sessions(json!({"start": ["member", "guest"], "create": "guest", "demo": true})));
+    let expected = SessionsGrant {
+        start: vec!["member".to_string(), "guest".to_string()],
+        create: Some("guest".to_string()),
+        demo: Some(DemoGrant { max_starts_per_hour: None }),
+    };
+    assert_eq!(full.capabilities.sessions, Some(expected));
+    let limited = ok(&sessions(json!({"start": ["guest"], "demo": {"maxStartsPerHour": 60}})));
+    let expected =
+        SessionsGrant { start: vec!["guest".to_string()], create: None, demo: Some(DemoGrant { max_starts_per_hour: Some(60) }) };
+    assert_eq!(limited.capabilities.sessions, Some(expected));
+    // The compiled form reads back as it was written.
+    let back: CompiledManifest = serde_json::from_str(&limited.to_json().expect("json")).expect("reads back");
+    assert_eq!(back.capabilities, limited.capabilities);
+    assert_eq!(ok(&base()).capabilities.sessions, None);
+
+    let seventeen: Vec<String> = (0..17).map(|i| format!("r{i}")).collect();
+    for bad in [
+        json!({"start": []}),
+        json!({ "start": seventeen }),
+        json!({"start": ["member", "member"]}),
+        json!({"start": ["Bad"]}),
+        json!({"start": [&"a".repeat(33)]}),
+        json!({"start": ["member"], "create": "Bad"}),
+        json!({"start": ["member"], "demo": false}),
+        json!({"start": ["member"], "demo": {"other": 1}}),
+        json!({"start": ["member"], "demo": {"maxStartsPerHour": 0}}),
+        json!({"start": ["member"], "demo": {"maxStartsPerHour": 100_001}}),
+        json!({"start": ["member"], "demo": {"maxStartsPerHour": 1.5}}),
+        json!({"start": ["member"], "demo": "yes"}),
+    ] {
+        let error = refused(&sessions(bad.clone()), "manifest_capability");
+        assert_eq!(error.field, "capabilities.sessions", "{bad}: {error}");
+    }
+    let error = refused(&sessions(json!({"start": ["member"], "demo": false})), "manifest_capability");
+    assert!(error.message.contains("give demo: true or omit it"), "{error}");
 }
 
 #[test]

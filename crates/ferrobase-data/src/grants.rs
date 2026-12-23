@@ -15,19 +15,22 @@ pub enum Capability {
     Sql,
     /// Listeners.
     Listen,
+    /// Sessions that a route of the package starts (the package-sessions design).
+    Sessions,
 }
 
 impl Capability {
-    /// Each capability, in the order of the plan lines: fetch, sql, listen.
-    pub const ALL: [Capability; 3] = [Capability::Fetch, Capability::Sql, Capability::Listen];
+    /// Each capability, in the order of the plan lines: fetch, sql, listen, sessions.
+    pub const ALL: [Capability; 4] = [Capability::Fetch, Capability::Sql, Capability::Listen, Capability::Sessions];
 
-    /// `fetch`, `sql` or `listen`.
+    /// `fetch`, `sql`, `listen` or `sessions`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Capability::Fetch => "fetch",
             Capability::Sql => "sql",
             Capability::Listen => "listen",
+            Capability::Sessions => "sessions",
         }
     }
 
@@ -52,11 +55,61 @@ pub struct Grants {
     /// Listener names.
     #[serde(default)]
     pub listen: Vec<String>,
+    /// The sessions that a route of the package may start; `None` for no such grant.
+    #[serde(default)]
+    pub sessions: Option<SessionsGrant>,
+}
+
+/// The capability `sessions`: the roles that a session of the package may have, the role of a user that the package may
+/// make, and the demo start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionsGrant {
+    /// The roles that a started session may have.
+    pub start: Vec<String>,
+    /// The role of a user that a start may make; one of `start`.
+    #[serde(default)]
+    pub create: Option<String>,
+    /// The demo start; `None` for no demo start.
+    #[serde(default)]
+    pub demo: Option<DemoGrant>,
+}
+
+/// The demo start of the capability `sessions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DemoGrant {
+    /// The most demo starts in one hour; `None` for the default.
+    #[serde(default)]
+    pub max_starts_per_hour: Option<u32>,
+}
+
+impl SessionsGrant {
+    /// The first role bound that this grant breaks, as a text: a role of `start` that is not in `auth.roles`, that is a
+    /// manager role, or that is `auth.firstRole`; then a `create` that is not in `start`. `None` when each bound holds.
+    #[must_use]
+    pub fn role_problem(&self, roles: &[String], manager_roles: &[String], first_role: &str) -> Option<String> {
+        for role in &self.start {
+            if !roles.contains(role) {
+                return Some(format!("the role {role} of sessions.start is not in auth.roles"));
+            }
+            if manager_roles.contains(role) {
+                return Some(format!("the role {role} of sessions.start is a manager role (auth.managerRoles)"));
+            }
+            if role == first_role {
+                return Some(format!("the role {role} of sessions.start is the first role (auth.firstRole)"));
+            }
+        }
+        match &self.create {
+            Some(create) if !self.start.contains(create) => Some(format!("the role {create} of sessions.create is not in sessions.start")),
+            _ => None,
+        }
+    }
 }
 
 /// A `grants` text that is not the stored form.
 #[derive(Debug, thiserror::Error)]
-#[error("the grants are not {{\"fetch\":[..],\"sql\":bool,\"listen\":[..]}}: {0}")]
+#[error("the grants are not {{\"fetch\":[..],\"sql\":bool,\"listen\":[..],\"sessions\":null|{{..}}}}: {0}")]
 pub struct GrantsError(String);
 
 impl Grants {
@@ -73,35 +126,38 @@ impl Grants {
         serde_json::from_str(text).map_err(|error| GrantsError(error.to_string()))
     }
 
-    /// The column text: the three keys, in the order fetch, sql, listen.
+    /// The column text: the four keys, in the order fetch, sql, listen, sessions.
     #[must_use]
     pub fn to_json(&self) -> String {
-        serde_json::json!({"fetch": self.fetch, "sql": self.sql, "listen": self.listen}).to_string()
+        serde_json::json!({"fetch": self.fetch, "sql": self.sql, "listen": self.listen, "sessions": self.sessions}).to_string()
     }
 
     /// The grant of the app's own code in a single bundle (ruling 9): `fetch: ["*"]`, `sql: true`, no listener.
     #[must_use]
     pub fn app_code() -> Grants {
-        Grants { fetch: vec!["*".to_string()], sql: true, listen: Vec::new() }
+        Grants { fetch: vec!["*".to_string()], sql: true, listen: Vec::new(), sessions: None }
     }
 
-    /// True when the value of `capability` is not empty (a list with an entry, or `sql: true`).
+    /// True when the value of `capability` is not empty (a list with an entry, `sql: true`, or a sessions grant).
     #[must_use]
     pub fn asks(&self, capability: Capability) -> bool {
         match capability {
             Capability::Fetch => !self.fetch.is_empty(),
             Capability::Sql => self.sql,
             Capability::Listen => !self.listen.is_empty(),
+            Capability::Sessions => self.sessions.is_some(),
         }
     }
 
-    /// The value of `capability` as JSON: the list, or the boolean (the `asked` of a plan line).
+    /// The value of `capability` as JSON: the list, the boolean, or the sessions object or `null` (the `asked` of a plan
+    /// line).
     #[must_use]
     pub fn value_of(&self, capability: Capability) -> serde_json::Value {
         match capability {
             Capability::Fetch => serde_json::json!(self.fetch),
             Capability::Sql => serde_json::json!(self.sql),
             Capability::Listen => serde_json::json!(self.listen),
+            Capability::Sessions => serde_json::json!(self.sessions),
         }
     }
 
@@ -117,12 +173,14 @@ impl Grants {
         self.listen.iter().any(|granted| granted == name)
     }
 
-    /// The capabilities of `asked` that `self` does not cover (ruling 3), in the order of `Capability::ALL`.
+    /// The capabilities of `asked` that `self` does not cover (ruling 3), in the order of `Capability::ALL`. A stored
+    /// sessions grant covers only the same ask: each of its parts widens what a package can start.
     #[must_use]
     pub fn covers(&self, asked: &Grants) -> Vec<Capability> {
         let covered_fetch = asked.fetch.iter().all(|pattern| self.fetch.iter().any(|granted| pattern_covers(granted, pattern)));
         let covered_listen = asked.listen.iter().all(|name| self.allows_listen(name));
-        let covered = [covered_fetch, !asked.sql || self.sql, covered_listen];
+        let covered_sessions = asked.sessions.is_none() || self.sessions == asked.sessions;
+        let covered = [covered_fetch, !asked.sql || self.sql, covered_listen, covered_sessions];
         Capability::ALL.into_iter().zip(covered).filter(|(_, covered)| !covered).map(|(capability, _)| capability).collect()
     }
 
@@ -138,6 +196,7 @@ impl Grants {
                 .collect(),
             sql: stored.sql && asked.sql,
             listen: asked.listen.iter().filter(|name| stored.allows_listen(name)).cloned().collect(),
+            sessions: asked.sessions.clone().filter(|_| stored.sessions == asked.sessions),
         }
     }
 
@@ -149,6 +208,7 @@ impl Grants {
             Capability::Fetch => grants.fetch.clone_from(&from.fetch),
             Capability::Sql => grants.sql = from.sql,
             Capability::Listen => grants.listen.clone_from(&from.listen),
+            Capability::Sessions => grants.sessions.clone_from(&from.sessions),
         }
         grants
     }

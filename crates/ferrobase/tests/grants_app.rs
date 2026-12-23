@@ -73,8 +73,8 @@ fn an_app_package_gets_what_its_manifest_asks() {
     assert_eq!(get_json(&server, "/api/demo/sql"), json!({ "n": 1 }));
     assert_eq!(get_json(&server, "/api/plain/sql"), json!({ "code": "capability_missing" }));
     drop(server);
-    assert_eq!(stored_grants(data.path(), "demo"), r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[]}"#);
-    assert_eq!(stored_grants(data.path(), "plain"), r#"{"fetch":[],"sql":false,"listen":[]}"#);
+    assert_eq!(stored_grants(data.path(), "demo"), r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[],"sessions":null}"#);
+    assert_eq!(stored_grants(data.path(), "plain"), r#"{"fetch":[],"sql":false,"listen":[],"sessions":null}"#);
 }
 
 /// GA2: `fetch` reaches only the hosts of the grant.
@@ -110,7 +110,44 @@ fn a_manifest_change_changes_the_app_grant() {
     let server = serve(app.path(), data.path());
     assert_eq!(get_json(&server, "/api/plain/sql"), json!({ "n": 1 }));
     drop(server);
-    assert_eq!(stored_grants(data.path(), "plain"), r#"{"fetch":[],"sql":true,"listen":[]}"#);
+    assert_eq!(stored_grants(data.path(), "plain"), r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#);
+}
+
+/// The roles of the settings of a sessions test: `admin` is a manager role, `owner` the first role.
+const SESSION_ROLES: &str =
+    "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n";
+
+/// `plain` of `app` asks for `sessions` with `start`, and `data` has the roles of [`SESSION_ROLES`].
+fn ask_sessions(app: &Path, data: &Path, start: &str) {
+    let manifest = app.join("packages/plain/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let asked = format!("server: 'server/index.ts',\n    capabilities: {{ sessions: {{ start: [{start}] }} }},");
+    let changed = text.replace("server: 'server/index.ts',", &asked);
+    assert_ne!(text, changed, "the manifest of the fixture changed");
+    std::fs::write(&manifest, changed).unwrap();
+    let settings = data.join("ferrobase.toml");
+    std::fs::write(&settings, SESSION_ROLES).unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// A package of the app whose `sessions` asks for a manager role does not start: `grant_invalid`. The twin that asks for
+/// `member` starts, and its row has the grant.
+#[test]
+fn an_app_package_with_bad_roles_does_not_start() {
+    let app = app();
+    let data = ferrobase_testlog::private_tempdir();
+    ask_sessions(app.path(), data.path(), "'admin'");
+    let refused = common::exit_output(&mut common::serve_command(app.path(), data.path()));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_ne!(refused.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("grant_invalid") && stderr.contains("plain") && stderr.contains("auth.managerRoles"), "{stderr}");
+
+    let app = self::app();
+    let data = ferrobase_testlog::private_tempdir();
+    ask_sessions(app.path(), data.path(), "'member'");
+    drop(serve(app.path(), data.path()));
+    let expected = r#"{"fetch":[],"sql":false,"listen":[],"sessions":{"start":["member"],"create":null,"demo":null}}"#;
+    assert_eq!(stored_grants(data.path(), "plain"), expected);
 }
 
 fn list(data: &Path) -> Vec<Value> {

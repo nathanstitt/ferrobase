@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use ferrobase_data::PackageName;
+use ferrobase_data::grants::{DemoGrant, SessionsGrant};
 
 use crate::npm::NpmName;
 use crate::rust::duration_ms;
@@ -71,6 +72,10 @@ pub struct Capabilities {
     /// Listener names (`^[a-z][a-z0-9-]{0,31}$`).
     #[serde(default)]
     pub listen: Vec<String>,
+    /// The sessions that a route of the package may start. Absent from the compiled form when `None`, so the stored
+    /// manifest of a package that does not ask for it keeps its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionsGrant>,
 }
 
 /// One entry of the app's navigation.
@@ -350,6 +355,17 @@ struct RawCapabilities {
     sql: Option<bool>,
     #[serde(default)]
     listen: Vec<String>,
+    sessions: Option<RawSessions>,
+}
+
+/// `capabilities.sessions` as given: `demo` is `true` or an object, read by [`check_sessions`].
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawSessions {
+    #[serde(default)]
+    start: Vec<String>,
+    create: Option<String>,
+    demo: Option<serde_json::Value>,
 }
 
 type Checked<T> = Result<T, ManifestError>;
@@ -669,7 +685,7 @@ pub fn is_help_token_name(text: &str) -> bool {
 
 /// The capabilities of a Rust package, checked by the rules of a JS manifest.
 pub(crate) fn capabilities_of(ctx: &Ctx, fetch: Vec<String>, sql: bool, listen: Vec<String>) -> Checked<Capabilities> {
-    check_capabilities(ctx, RawCapabilities { fetch, sql: sql.then_some(true), listen })
+    check_capabilities(ctx, RawCapabilities { fetch, sql: sql.then_some(true), listen, sessions: None })
 }
 
 fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> {
@@ -700,7 +716,64 @@ fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> 
             return Err(fail("capabilities.listen", &format!("\"{name}\" is given two times")));
         }
     }
-    Ok(Capabilities { fetch: raw.fetch, sql: raw.sql.unwrap_or(false), listen: raw.listen })
+    let sessions = raw.sessions.map(|sessions| check_sessions(ctx, sessions)).transpose()?;
+    Ok(Capabilities { fetch: raw.fetch, sql: raw.sql.unwrap_or(false), listen: raw.listen, sessions })
+}
+
+/// The most roles of `capabilities.sessions.start`.
+const MAX_SESSION_ROLES: usize = 16;
+/// The bound of `capabilities.sessions.demo.maxStartsPerHour`.
+const MAX_DEMO_STARTS_PER_HOUR: u64 = 100_000;
+
+/// `^[a-z][a-z0-9_]{0,31}$`: a role text of `capabilities.sessions`.
+fn is_role_text(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 32 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+fn check_sessions(ctx: &Ctx, raw: RawSessions) -> Checked<SessionsGrant> {
+    let fail = |message: &str| ctx.err("manifest_capability", "capabilities.sessions", message);
+    if raw.start.is_empty() || raw.start.len() > MAX_SESSION_ROLES {
+        return Err(fail(&format!("start has 1 to {MAX_SESSION_ROLES} roles")));
+    }
+    let mut seen = BTreeSet::new();
+    for role in &raw.start {
+        if !is_role_text(role) {
+            return Err(fail(&format!("the role \"{}\" of start must match ^[a-z][a-z0-9_]{{0,31}}$", clip(role))));
+        }
+        if !seen.insert(role.as_str()) {
+            return Err(fail(&format!("the role \"{role}\" of start is given two times")));
+        }
+    }
+    if let Some(create) = &raw.create
+        && !is_role_text(create)
+    {
+        return Err(fail(&format!("the role \"{}\" of create must match ^[a-z][a-z0-9_]{{0,31}}$", clip(create))));
+    }
+    let demo = match raw.demo {
+        None => None,
+        Some(serde_json::Value::Bool(true)) => Some(DemoGrant { max_starts_per_hour: None }),
+        Some(serde_json::Value::Bool(false)) => return Err(fail("give demo: true or omit it")),
+        Some(serde_json::Value::Object(fields)) => {
+            if let Some(other) = fields.keys().find(|key| key.as_str() != "maxStartsPerHour") {
+                return Err(fail(&format!("demo has the unknown field \"{}\"; only maxStartsPerHour", clip(other))));
+            }
+            let max_starts_per_hour = match fields.get("maxStartsPerHour") {
+                None => None,
+                Some(value) => {
+                    let count = value
+                        .as_u64()
+                        .filter(|count| (1..=MAX_DEMO_STARTS_PER_HOUR).contains(count))
+                        .and_then(|count| u32::try_from(count).ok())
+                        .ok_or_else(|| fail(&format!("demo.maxStartsPerHour is a whole number 1 to {MAX_DEMO_STARTS_PER_HOUR}")))?;
+                    Some(count)
+                }
+            };
+            Some(DemoGrant { max_starts_per_hour })
+        }
+        Some(_) => return Err(fail("demo is true or { maxStartsPerHour }")),
+    };
+    Ok(SessionsGrant { start: raw.start, create: raw.create, demo })
 }
 
 fn is_label(text: &str) -> bool {

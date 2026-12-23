@@ -11,7 +11,12 @@ use crate::plan::{Change, Installed, PlanInput, PlanRefusal};
 /// What a manifest asks (its `capabilities`, ruling 2).
 #[must_use]
 pub fn asked_of(manifest: &CompiledManifest) -> Grants {
-    Grants { fetch: manifest.capabilities.fetch.clone(), sql: manifest.capabilities.sql, listen: manifest.capabilities.listen.clone() }
+    Grants {
+        fetch: manifest.capabilities.fetch.clone(),
+        sql: manifest.capabilities.sql,
+        listen: manifest.capabilities.listen.clone(),
+        sessions: manifest.capabilities.sessions.clone(),
+    }
 }
 
 /// One `--grant <package>:<capability>`.
@@ -24,12 +29,13 @@ pub struct GrantSpec {
 }
 
 impl GrantSpec {
-    /// Reads `<name>:<fetch|sql|listen>`.
+    /// Reads `<name>:<fetch|sql|listen|sessions>`.
     ///
     /// # Errors
     /// `invalid_grant` for another text.
     pub fn parse(text: &str) -> Result<GrantSpec, PlanRefusal> {
-        let invalid = || PlanRefusal { code: "invalid_grant", details: vec![format!("\"{text}\" is not <name>:<fetch|sql|listen>")] };
+        let invalid =
+            || PlanRefusal { code: "invalid_grant", details: vec![format!("\"{text}\" is not <name>:<fetch|sql|listen|sessions>")] };
         let (package, capability) = text.split_once(':').ok_or_else(invalid)?;
         let capability = Capability::parse(capability).ok_or_else(invalid)?;
         ferrobase_data::PackageName::parse(package).map_err(|_| invalid())?;
@@ -58,9 +64,9 @@ pub enum GrantState {
 pub struct GrantLine {
     /// The package name.
     pub package: String,
-    /// `fetch`, `sql` or `listen`.
+    /// `fetch`, `sql`, `listen` or `sessions`.
     pub capability: &'static str,
-    /// The asked value: a list, or `true` for `sql`.
+    /// The asked value: a list, `true` for `sql`, or the object of `sessions`.
     pub asked: serde_json::Value,
     /// What happens to it.
     pub state: GrantState,

@@ -109,7 +109,7 @@ fn list_after_a_start() {
             json!("js"),
             json!("app"),
             json!({"local": "packages/notes"}),
-            json!({"fetch": [], "sql": false, "listen": ["hello"]})
+            json!({"fetch": [], "sql": false, "listen": ["hello"], "sessions": null})
         )
     );
     // The example asks for its listener `notes.hello` (plan 3c-2, Task 8); a package of the app gets what it asks for.

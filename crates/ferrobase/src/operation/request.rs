@@ -193,7 +193,7 @@ pub struct OpRequest {
 /// Reads each `--grant` of the command (ruling 11 of plan 4f), before any other step.
 ///
 /// # Errors
-/// `invalid_grant`, with one detail for each text that is not `<name>:<fetch|sql|listen>`.
+/// `invalid_grant`, with one detail for each text that is not `<name>:<fetch|sql|listen|sessions>`.
 pub fn parse_grants(texts: &[String]) -> Result<Vec<GrantSpec>, OpRefused> {
     let mut grants = Vec::with_capacity(texts.len());
     let mut invalid = Vec::new();

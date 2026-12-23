@@ -2247,7 +2247,7 @@ mod tests {
     /// A package `crm` of `origin` that asks for `fetch: ["api.example.test"]` and `sql`.
     fn crm(origin: crate::app::Origin) -> Package {
         use ferrobase_packages::manifest::{Capabilities, ClientParts, MANIFEST_FORMAT, PackageKind};
-        let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, listen: Vec::new() };
+        let capabilities = Capabilities { fetch: vec!["api.example.test".to_string()], sql: true, ..Capabilities::default() };
         let manifest = ferrobase_packages::manifest::CompiledManifest {
             format_version: MANIFEST_FORMAT,
             kind: PackageKind::Js,
@@ -2302,14 +2302,17 @@ mod tests {
         assert!(missing.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "{missing:?}");
 
         let given = Grants { fetch: vec!["api.example.test".to_string()], ..Grants::default() };
-        assert_eq!(row_grants(&operator, None, Some(&given)).unwrap(), r#"{"fetch":["api.example.test"],"sql":false,"listen":[]}"#);
+        assert_eq!(
+            row_grants(&operator, None, Some(&given)).unwrap(),
+            r#"{"fetch":["api.example.test"],"sql":false,"listen":[],"sessions":null}"#
+        );
 
         let stored = r#"{"fetch":[],"sql":true,"listen":[]}"#;
         assert_eq!(row_grants(&operator, Some(&crm_row(stored)), None).unwrap(), stored, "an untouched row keeps its text");
         let both = row_grants(&operator, Some(&crm_row(stored)), Some(&given)).map_err(|error| format!("{error:#}"));
         assert!(both.as_ref().is_err_and(|text| text.starts_with("plan_internal_error:")), "a package is changed or not: {both:?}");
 
-        let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[]}"#;
+        let asked = r#"{"fetch":["api.example.test"],"sql":true,"listen":[],"sessions":null}"#;
         assert_eq!(row_grants(&crm(Origin::App), None, None).unwrap(), asked, "an app package gets what it asks");
         assert_eq!(row_grants(&crm(Origin::App), Some(&crm_row("{}")), Some(&given)).unwrap(), asked);
     }

@@ -906,6 +906,29 @@ impl App {
         )
     }
 
+    /// The first JS package whose grant in force of `sessions` breaks a role bound of `auth` (`auth.roles`,
+    /// `auth.managerRoles`, `auth.firstRole`), as `(package, text)`; `None` when each bound holds. A package of the app
+    /// passes no grant check of an operation, so each load that serves calls this and refuses with `grant_invalid`.
+    #[must_use]
+    pub fn session_grant_problem(&self, auth: &ferrobase_auth::settings::AuthSettings) -> Option<(String, String)> {
+        self.packages.iter().filter(|package| package.rust().is_none()).find_map(|package| {
+            let sessions = package.grants.sessions.as_ref()?;
+            let text = sessions.role_problem(&auth.roles, &auth.manager_roles, &auth.first_role)?;
+            Some((package.name.to_string(), text))
+        })
+    }
+
+    /// The text of [`App::session_grant_problem`] for a refusal: `<package>: <text>`.
+    ///
+    /// # Errors
+    /// `grant_invalid` and that text, when a bound is broken.
+    pub fn check_session_grants(&self, auth: &ferrobase_auth::settings::AuthSettings) -> Result<(), String> {
+        match self.session_grant_problem(auth) {
+            Some((package, text)) => Err(format!("{package}: {text}")),
+            None => Ok(()),
+        }
+    }
+
     /// Sets the stored grants of the operator JS packages named in `stored`: each becomes `Grants::effective(stored,
     /// asked)`. A name that is not an operator JS package of the set is left alone.
     pub fn set_grants(&mut self, stored: &BTreeMap<String, Grants>) {

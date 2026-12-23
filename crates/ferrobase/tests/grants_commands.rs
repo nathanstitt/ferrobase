@@ -26,12 +26,12 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/grant
 /// The operator directories of the fixture.
 const OPERATOR_DIRS: [&str; 4] = ["fetcher-1.0.0", "holder-1.0.0", "seeder-1.0.0", "sqluser-1.0.0"];
 /// The stored grants of `sqluser` after its grant.
-const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[]}"#;
+const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#;
 /// The same, after a revoke of `sql`.
-const SQLUSER_REVOKED: &str = r#"{"fetch":[],"sql":false,"listen":[]}"#;
+const SQLUSER_REVOKED: &str = r#"{"fetch":[],"sql":false,"listen":[],"sessions":null}"#;
 /// The answer of `package revoke sqluser:sql`.
 fn revoke_answer() -> Value {
-    json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": false, "listen": []}})
+    json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": false, "listen": [], "sessions": null}})
 }
 /// The secret that `fbtest` needs to be active.
 const TOKEN_ENV: (&str, &str) = ("FERROBASE_PKG_FBTEST_TOKEN", "t1");
@@ -352,15 +352,49 @@ async fn grants_lists_asked_and_granted() {
 async fn check_grants(fixture: &Arc<Fixture>) {
     let sqluser = json!({
         "package": "sqluser", "kind": "js", "origin": "operator",
-        "capabilities": {"fetch": [], "sql": true, "listen": []},
-        "grants": {"fetch": [], "sql": true, "listen": []},
+        "capabilities": {"fetch": [], "sql": true, "listen": [], "sessions": null},
+        "grants": {"fetch": [], "sql": true, "listen": [], "sessions": null},
         "grantedBy": "operator",
     });
     assert_eq!(fixture.grants_op_async(&["grants", "sqluser"]).await.ok(), sqluser);
     let demo = fixture.grants_op_async(&["grants", "demo"]).await.ok();
     assert_eq!(demo["grantedBy"], "app", "{demo}");
-    assert_eq!(demo["capabilities"], json!({"fetch": ["127.0.0.1"], "sql": true, "listen": []}), "{demo}");
+    assert_eq!(demo["capabilities"], json!({"fetch": ["127.0.0.1"], "sql": true, "listen": [], "sessions": null}), "{demo}");
     assert_eq!(fixture.grants_op_async(&["grants", "ghost"]).await.refused(), "package_not_installed");
+}
+
+/// The grant listing has a `sessions` line with its asked value, for a package of the app and for an operator package;
+/// the JSON has the same values.
+#[test]
+fn the_listing_shows_sessions() {
+    let fixture = Fixture::new();
+    copy_dir(&Path::new(FIXTURE).join("sessioner-1.0.0"), &fixture.root.path().join("sessioner-1.0.0"));
+    let settings = fixture.data().join("ferrobase.toml");
+    std::fs::write(
+        &settings,
+        "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let manifest = fixture.app().join("packages/plain/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed =
+        text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sessions: { start: ['member'] } },");
+    assert_ne!(text, changed, "the manifest of the fixture changed");
+    std::fs::write(&manifest, changed).unwrap();
+    drop(start_once(&fixture));
+    fixture.op(&["install", &fixture.spec("sessioner-1.0.0"), "--grant", "sessioner:sessions"]).done();
+
+    let plain = json!({"start": ["member"], "create": null, "demo": null});
+    let sessioner = json!({"start": ["member", "guest"], "create": "guest", "demo": {"maxStartsPerHour": null}});
+    for (package, asked) in [("plain", &plain), ("sessioner", &sessioner)] {
+        let shown = fixture.grants_op(&["grants", package]).ok();
+        assert_eq!((&shown["capabilities"]["sessions"], &shown["grants"]["sessions"]), (asked, asked), "{shown}");
+        let listed = Run::of(ferrobase(&["package", "grants", package, "--data"]).arg(fixture.data()));
+        assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+        let line = format!("  sessions  asked {asked}  granted {asked}");
+        assert!(listed.stdout.lines().any(|text| text == line), "{line:?} in {}", listed.stdout);
+    }
 }
 
 /// GC2: a revoke on a running server applies at once; a grant gives it back; the row says the same; a seed run and a
@@ -376,7 +410,10 @@ async fn a_revoke_on_a_running_server_applies_at_once() {
     assert_eq!(fixture.grants("sqluser"), SQLUSER_REVOKED);
 
     let granted = fixture.grants_op_async(&["grant", "sqluser:sql"]).await.ok();
-    assert_eq!(granted, json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": true, "listen": []}}));
+    assert_eq!(
+        granted,
+        json!({"package": "sqluser", "capability": "sql", "grants": {"fetch": [], "sql": true, "listen": [], "sessions": null}})
+    );
     assert_eq!(get_async(&serving.url(), "/api/sqluser/sql").await, granted_call());
     assert_eq!(fixture.grants("sqluser"), SQLUSER_GRANTED);
 
@@ -626,9 +663,9 @@ async fn a_reload_records_the_grants_of_an_app_package() {
     assert!(line.contains("event=\"reloaded\""), "{line}");
     assert_eq!(get_async(&serving.url(), "/api/plain/sql").await, json!({"n": 1}), "the pool");
     let shown = fixture.grants_op_async(&["grants", "plain"]).await.ok();
-    assert_eq!(shown["capabilities"], json!({"fetch": [], "sql": true, "listen": []}), "{shown}");
-    assert_eq!(shown["grants"], json!({"fetch": [], "sql": true, "listen": []}), "{shown}");
-    assert_eq!(fixture.grants("plain"), r#"{"fetch":[],"sql":true,"listen":[]}"#, "the row");
+    assert_eq!(shown["capabilities"], json!({"fetch": [], "sql": true, "listen": [], "sessions": null}), "{shown}");
+    assert_eq!(shown["grants"], json!({"fetch": [], "sql": true, "listen": [], "sessions": null}), "{shown}");
+    assert_eq!(fixture.grants("plain"), r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#, "the row");
 }
 
 /// M1 of the final review: the grant that a live change puts in the pool comes from the manifest of the directory, as a

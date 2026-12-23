@@ -30,11 +30,11 @@ const OPS_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/o
 /// The operator directories of the fixture.
 const OPERATOR_DIRS: [&str; 4] = ["fetcher-1.0.0", "fetcher-1.1.0", "fetcher-1.2.0", "sqluser-1.0.0"];
 /// The stored grants of `fetcher` 1.0.0 after its grant.
-const FETCHER_GRANTED: &str = r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[]}"#;
+const FETCHER_GRANTED: &str = r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[],"sessions":null}"#;
 /// The stored grants of `sqluser` after its grant.
-const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[]}"#;
+const SQLUSER_GRANTED: &str = r#"{"fetch":[],"sql":true,"listen":[],"sessions":null}"#;
 /// The stored grants of the app package `demo`: what its manifest asks.
-const DEMO_ASKED: &str = r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[]}"#;
+const DEMO_ASKED: &str = r#"{"fetch":["127.0.0.1"],"sql":true,"listen":[],"sessions":null}"#;
 
 /// A copy of the fixture (`<root>/app` and the operator directories beside it) and an empty data directory.
 struct Fixture {
@@ -367,7 +367,7 @@ fn an_upgrade_that_asks_for_more_needs_a_new_grant() {
     assert_eq!(fixture.state(), before, "a refusal writes nothing");
 
     fixture.op(&["upgrade", &fixture.spec("fetcher-1.1.0"), "--grant", "fetcher:fetch", "--grant", "fetcher:sql"]).done();
-    assert_eq!(fixture.grants("fetcher"), r#"{"fetch":["127.0.0.1","*.example.test"],"sql":true,"listen":[]}"#);
+    assert_eq!(fixture.grants("fetcher"), r#"{"fetch":["127.0.0.1","*.example.test"],"sql":true,"listen":[],"sessions":null}"#);
     let server = fixture.serve();
     assert_eq!(get_json(&server.url, "/api/fetcher/sql"), json!({"n": 1}));
 }
@@ -412,7 +412,7 @@ fn an_operator_rust_row_stores_what_it_asks() {
         value["plan"]["grants"],
         json!([{"package": "fbtest", "capability": "listen", "asked": ["greet", "secure"], "state": "binary"}])
     );
-    assert_eq!(fixture.grants("fbtest"), r#"{"fetch":[],"sql":false,"listen":["greet","secure"]}"#);
+    assert_eq!(fixture.grants("fbtest"), r#"{"fetch":[],"sql":false,"listen":["greet","secure"],"sessions":null}"#);
 }
 
 /// GO7: an install with its grant on a running server serves the capability with no restart; an install with no grant
@@ -463,4 +463,31 @@ async fn a_sighup_base_set_keeps_operator_grants() {
     let url = serving.server.url.clone();
     let answer = ferrobase_log::spawn_blocking(move || get_json(&url, "/api/sqluser/sql")).await.unwrap();
     assert_eq!(answer, json!({"n": 1}));
+}
+
+/// The roles of the settings of a sessions test: `admin` is a manager role, `owner` the first role.
+const SESSION_ROLES: &str =
+    "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n";
+
+/// The role bounds of `sessions` are checked at install: a manifest that asks for a manager role is refused with
+/// `grant_invalid`, after the grant check and before any change, also with `--grant`.
+#[test]
+fn grant_invalid_stops_the_install() {
+    let fixture = Fixture::new();
+    copy_dir(&Path::new(FIXTURE).join("sessadmin-1.0.0"), &fixture.root.path().join("sessadmin-1.0.0"));
+    let settings = fixture.data().join("ferrobase.toml");
+    std::fs::write(&settings, SESSION_ROLES).unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    drop(start_app(&fixture.app(), fixture.data()));
+    let before = fixture.state();
+
+    let refused = fixture.op(&["install", &fixture.spec("sessadmin-1.0.0")]).refused();
+    assert_eq!(refused["code"], "grant_missing", "the grant check comes first: {refused}");
+
+    let refused = fixture.op(&["install", &fixture.spec("sessadmin-1.0.0"), "--grant", "sessadmin:sessions"]).refused();
+    assert_eq!(refused["code"], "grant_invalid", "{refused}");
+    let detail = refused["details"][0].as_str().unwrap_or_default();
+    assert!(detail.contains("sessadmin") && detail.contains("admin") && detail.contains("auth.managerRoles"), "{refused}");
+    assert_eq!(fixture.state(), before, "a refusal writes nothing");
+    assert!(ops_rows(fixture.data()).is_empty());
 }

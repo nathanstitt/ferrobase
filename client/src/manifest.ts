@@ -13,6 +13,17 @@ export interface SecretKeyDefinition {
 /** One entry for a slot: a module path of the package, or the path with its place (`order`, default 0). */
 export type SlotEntryDefinition = string | { module: string; order?: number }
 
+/**
+ * The capability `sessions`. Each role of `start` must be in `auth.roles`, must not be a manager role and must not be
+ * `auth.firstRole`; `create` must be one of `start`.
+ */
+export interface SessionsCapability {
+    /** 1 to 16 roles. */
+    start: string[]
+    create?: string
+    demo?: true | { maxStartsPerHour?: number }
+}
+
 /** The manifest of a package (spec 5). The server refuses a field that is not here. */
 export interface ManifestDefinition {
     name: string
@@ -28,7 +39,13 @@ export interface ManifestDefinition {
     seed?: string
     config?: Record<string, ConfigKeyDefinition>
     secrets?: Record<string, SecretKeyDefinition>
-    capabilities?: { fetch?: string[]; sql?: true; listen?: string[] }
+    capabilities?: {
+        fetch?: string[]
+        sql?: true
+        listen?: string[]
+        /** Sessions that a route of the package starts: the roles of `start`, the role of a new user, the demo start. */
+        sessions?: SessionsCapability
+    }
     client?: {
         /** The directory of the routes. Default `routes` when the directory exists. */
         routes?: string

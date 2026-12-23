@@ -342,6 +342,7 @@ impl ServeSource {
         let app = App::load_in(&self.app_dir, &self.data, &self.auth.manager_roles, self.rust.clone(), &current.operator)
             .await
             .map_err(|error| Refusal::new("app", &error))?;
+        app.check_session_grants(&self.auth).map_err(|detail| Refusal { code: "grant_invalid", detail })?;
         let base_set = base_set_of(&app);
         if base_set != current.base_set {
             let detail = format!(
