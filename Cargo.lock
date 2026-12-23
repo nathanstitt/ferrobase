@@ -1994,6 +1994,7 @@ dependencies = [
  "ferrobase-testlog",
  "getrandom 0.3.4",
  "infer",
+ "nix 0.30.1",
  "percent-encoding",
  "proptest",
  "rand_chacha",
