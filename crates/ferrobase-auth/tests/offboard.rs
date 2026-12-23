@@ -144,7 +144,7 @@ async fn r44(auth: &TestAuth, token: &str, id: &str, query: &str, body: Option<V
 }
 
 /// R57 with the query `query` and the body `body`.
-async fn r55(auth: &TestAuth, token: &str, query: &str, body: Option<Value>) -> Reply {
+async fn r57(auth: &TestAuth, token: &str, query: &str, body: Option<Value>) -> Reply {
     let path = if query.is_empty() { "/api/auth/me".to_string() } else { format!("/api/auth/me?{query}") };
     let bytes = body.map_or_else(Vec::new, |body| serde_json::to_vec(&body).expect("JSON"));
     auth.http().with_bearer(token).send("DELETE", &path, Some("application/json"), bytes).await
@@ -589,12 +589,12 @@ async fn self_delete_needs_step_up() {
     auth.clock().advance(11 * MINUTE);
     let refreshed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     let token = refreshed.json()["accessToken"].as_str().expect("a token").to_string();
-    let reply = r55(&auth, &token, "", None).await;
+    let reply = r57(&auth, &token, "", None).await;
     assert_eq!((reply.status, code(&reply).as_str()), (403, "reauth_required"), "{reply:?}");
     assert!(!is_deleted(&auth, &user.id));
     let proof = auth.http().with_bearer(&token).post("/api/auth/reauth", &json!({"password": user.password})).await;
     assert_eq!(proof.status, 200, "{proof:?}");
-    let reply = r55(&auth, &token, "", None).await;
+    let reply = r57(&auth, &token, "", None).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     assert!(is_deleted(&auth, &user.id));
     let me = auth.http().with_bearer(&token).get("/api/auth/me").await;
@@ -607,7 +607,7 @@ async fn self_delete_refuses_transfer_to() {
     let auth = TestAuth::start(settings()).await;
     let (user, signed) = self_fixture(&auth).await;
     let heir = auth.make_user("member").await;
-    let reply = r55(&auth, &signed.access_token, &format!("transferTo={}", heir.id), None).await;
+    let reply = r57(&auth, &signed.access_token, &format!("transferTo={}", heir.id), None).await;
     assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_request"), "{reply:?}");
     let caller = Caller { user: UserId::from(user.id.clone()), session: signed.session.clone(), kind: SessionKind::User, scopes: None };
     let (service, request) = (auth.auth().clone(), DeleteRequest { transfer_to: Some(heir.id.clone()), ..DeleteRequest::default() });
@@ -637,7 +637,7 @@ async fn impersonation_and_api_token_cannot_self_delete() {
     assert_eq!(made.status, 200, "{made:?}");
     let api_token = made.json()["token"].as_str().expect("a token").to_string();
     for (what, token) in [("impersonation", impersonation), ("an API token", api_token)] {
-        let reply = r55(&auth, &token, "", None).await;
+        let reply = r57(&auth, &token, "", None).await;
         assert_eq!((reply.status, code(&reply).as_str()), (403, "not_allowed"), "{what}: {reply:?}");
     }
     assert!(!is_deleted(&auth, &user.id));
@@ -652,7 +652,7 @@ async fn impersonation_and_api_token_cannot_self_delete() {
                 .expect_err("refused");
         assert_eq!(refused.code, "not_allowed", "{kind:?}");
     }
-    assert_eq!(r55(&auth, &signed.access_token, "", None).await.status, 200, "the positive control: the own session");
+    assert_eq!(r57(&auth, &signed.access_token, "", None).await.status, 200, "the positive control: the own session");
 }
 
 /// C6: the one owner cannot delete the own account (`last_owner`, 409); with a second owner it can.
@@ -661,11 +661,11 @@ async fn the_last_owner_cannot_self_delete() {
     let auth = TestAuth::start(settings()).await;
     let owner = auth.make_user("owner").await;
     let signed = auth.sign_in(&owner).await;
-    let reply = r55(&auth, &signed.access_token, "", None).await;
+    let reply = r57(&auth, &signed.access_token, "", None).await;
     assert_eq!((reply.status, code(&reply).as_str()), (409, "last_owner"), "{reply:?}");
     assert!(!is_deleted(&auth, &owner.id));
     auth.make_user("owner").await;
-    assert_eq!(r55(&auth, &signed.access_token, "", None).await.status, 200);
+    assert_eq!(r57(&auth, &signed.access_token, "", None).await.status, 200);
 }
 
 /// C6: the one superuser cannot delete the own account (`last_superuser`, 409); with a second superuser it can.
@@ -674,11 +674,11 @@ async fn the_last_superuser_cannot_self_delete() {
     let auth = TestAuth::start(settings()).await;
     let root = auth.make_superuser().await;
     let signed = auth.sign_in(&root).await;
-    let reply = r55(&auth, &signed.access_token, "", None).await;
+    let reply = r57(&auth, &signed.access_token, "", None).await;
     assert_eq!((reply.status, code(&reply).as_str()), (409, "last_superuser"), "{reply:?}");
     assert!(!is_deleted(&auth, &root.id));
     auth.make_superuser().await;
-    assert_eq!(r55(&auth, &signed.access_token, "", None).await.status, 200);
+    assert_eq!(r57(&auth, &signed.access_token, "", None).await.status, 200);
 }
 
 /// C6: a self-delete runs the steps with `self_delete` true, no new owner and the user as the actor; the rows stay, and
@@ -688,7 +688,7 @@ async fn self_delete_runs_the_steps_with_self_true() {
     let auth = TestAuth::start(settings()).await;
     let seen = script(&auth, Outcome::Counts(closed_counts()));
     let (user, signed) = self_fixture(&auth).await;
-    let reply = r55(&auth, &signed.access_token, "", Some(json!({"options": {"why": "moving on"}}))).await;
+    let reply = r57(&auth, &signed.access_token, "", Some(json!({"options": {"why": "moving on"}}))).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     assert_eq!(reply.json(), json!({"reassigned": {}, "packages": {"demo": {"closed": 1}}, "dryRun": false}));
     let inputs = steps(&seen);
@@ -710,7 +710,7 @@ async fn self_delete_dry_run_changes_nothing() {
     let auth = TestAuth::start(settings()).await;
     let seen = script(&auth, Outcome::Counts(closed_counts()));
     let (user, signed) = self_fixture(&auth).await;
-    let reply = r55(&auth, &signed.access_token, "dryRun=true", None).await;
+    let reply = r57(&auth, &signed.access_token, "dryRun=true", None).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     assert_eq!(reply.json(), json!({"reassigned": {}, "packages": {"demo": {"closed": 1}}, "dryRun": true}));
     assert!(steps(&seen)[0].dry_run);

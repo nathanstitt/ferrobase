@@ -658,7 +658,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | R53 | DELETE `/admin/providers/:id?force=` | superuser, step | | 204. The identities of the provider are deleted. When the provider is the only sign-in method of a user (no password and no identity of another provider), the request needs `force=true`; such a user keeps the account, gets `lost_method_at`, and gets a password by the mail reset (the ruling after Task 32) | `forbidden`, `not_found`, `last_sign_in_method` (with the count of such users) | G |
 | R57 | DELETE `/me?dryRun=` | step; no impersonation session, no API token | `{options?}`; the body is optional (section 6c) | 200 `{reassigned, packages, dryRun}`. Keep mode only | `not_allowed`, `reauth_required`, `session_ended`, `invalid_request` (also `transferTo`), `last_owner`, `last_superuser`, `offboard_refused` (with `detail`), `offboard_failed`, `server_busy`, `offboard_unavailable` | G |
 
-This section lists R1 to R53 and R57.
+There are 54 routes: R1 to R53 and R57. R54 to R56 are routes of later specs (the DAV spec and the remote CLI spec).
 
 ## 13. Passwords
 
