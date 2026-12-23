@@ -32,7 +32,7 @@ A row is in the manager view of manager M when each of these holds:
 The view of a row:
 
 - `detail` holds only the keys of the kind's entry in `MANAGER_EVENTS`; each other key is dropped (so the CLI `uid` and any later key never reach a manager).
-- `ip`, `user_agent`, `session` and `api_token` are blank (`""`, `""`, null, null) when `actor` is not null and is not the subject, or when `session` names a session of kind `impersonation`. These fields describe the request of the actor; a superuser who impersonates or acts on a user must not show the own address to a manager. The subject's own requests (sign-in, MFA, sign-out) keep them (TinyCld decision 3: sign-in events keep address and browser).
+- `ip`, `user_agent`, `session` and `api_token` are blank (`""`, `""`, null, null) when `actor` is not null and is not the subject, or when the row has `impersonation` = 1 (a write-time column: 1 when `session` names a session of kind `impersonation` at the write; the trim deletes ended session rows after 30 days, so the read must not look them up; Task 2 review, Critical 1). These fields describe the request of the actor; a superuser who impersonates or acts on a user must not show the own address to a manager. The subject's own requests (sign-in, MFA, sign-out) keep them (TinyCld decision 3: sign-in events keep address and browser).
 - `id`, `at`, `event`, `user` and `actor` are as stored.
 
 ### `MANAGER_EVENTS` (kind → the detail keys a manager reads)
