@@ -482,7 +482,10 @@ impl<'a, 'm> Resolver<'a, 'm> {
         if self.input.package_npm_names.contains(&target) {
             return Ok(Err(Fail::new(
                 "npm_dependency_is_package",
-                format!("{} is a Ferrobase package of the set; packages meet through collections, not imports", target.as_str()),
+                format!(
+                    "{} is a Ferrobase package; name it in peerDependencies and in peerVersions, and import its exports by its npm name",
+                    target.as_str()
+                ),
             )));
         }
         let pin = self.pins.get(&target).cloned();

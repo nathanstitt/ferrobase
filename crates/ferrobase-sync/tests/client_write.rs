@@ -1,13 +1,16 @@
 //! The dry run of `client_write::write_batch` (plan remote-cli-1, Task 3, ruling 4): a dry run has no key, so a
 //! refusal of its guard is not stored and a stored answer is never its answer.
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use ferrobase_data::{
-    Busy, CollectionName, HookCall, HookDeadline, HookOutcome, HookReply, HookSession, HookTable, Op, Row, ServerCode, TxServer, User,
-    Value, WriteError, WriteKey,
+    Busy, CollectionName, HookCall, HookDeadline, HookInput, HookOutcome, HookReply, HookSession, HookTable, Op, Operation, Origin, Row,
+    ServerCode, TxServer, User, Value, WriteError, WriteKey, WriteSource,
 };
 use ferrobase_sync::{
     client_write::{ClientWritten, WriteMode, write_batch},
@@ -64,13 +67,79 @@ impl ServerCode for Gate {
         Ok(Some(Box::new(EmptySession(HookTable::default()))))
     }
 
-    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _id: &str, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        _user: &User,
+        _origin: &Origin,
+        _ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.refuse.load(Ordering::SeqCst) {
             return Err(WriteError::Rejected { reason: "gate_closed".into(), message: "the gate is closed".into(), field: None });
         }
         Ok(())
     }
+}
+
+/// Server code with one guard and one `before` hook of `notes/notes` create: each records the source of the origin that
+/// it gets, the guard as `guard` and the hook as `before`.
+#[derive(Default)]
+struct Sources(Arc<Mutex<Vec<(&'static str, WriteSource)>>>);
+
+/// The session of a batch of `Sources`: the `before` hook records the source of its call and gives the record back.
+struct SourceSession(HookTable, Arc<Mutex<Vec<(&'static str, WriteSource)>>>);
+
+impl HookSession for SourceSession {
+    fn table(&self) -> &HookTable {
+        &self.0
+    }
+
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        self.1.lock().unwrap().push(("before", call.origin.source));
+        let reply = match call.input {
+            HookInput::Before { record, .. } => HookReply::Record(record),
+            _ => HookReply::Done,
+        };
+        HookOutcome { reply: Ok(reply), cpu: Duration::ZERO }
+    }
+}
+
+impl ServerCode for Sources {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        let mut table = HookTable::default();
+        table.before.insert((notes(), Operation::Create), vec![0]);
+        Ok(Some(Box::new(SourceSession(table, self.0.clone()))))
+    }
+
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        _user: &User,
+        origin: &Origin,
+        _ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
+        self.0.lock().unwrap().push(("guard", origin.source));
+        Ok(())
+    }
+}
+
+/// A client batch is the one write whose hooks see the origin `client`: its guard and its `before` hook get the source
+/// `Client`, for a real write and for a dry run.
+#[tokio::test]
+async fn the_guard_and_the_hooks_of_a_client_batch_see_the_source_client() {
+    let server = start(SCHEMA).await;
+    let code = Sources::default();
+    let user = alice();
+    let first = key(FIRST_KEY);
+    let real = write_batch(&server.database, &code, (&user, None), WriteMode::Keyed(&first), insert("n1", "a"), "r1".into());
+    assert!(matches!(real, Ok(ClientWritten::Committed(_))), "{real:?}");
+    let dry = write_batch(&server.database, &code, (&user, None), WriteMode::DryRun, insert("n2", "b"), "r2".into());
+    assert!(matches!(dry, Ok(ClientWritten::DryRun(_))), "{dry:?}");
+    let client = [("guard", WriteSource::Client), ("before", WriteSource::Client)];
+    assert_eq!(*code.0.lock().unwrap(), [client, client].concat());
 }
 
 fn alice() -> User {

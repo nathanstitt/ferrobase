@@ -82,12 +82,13 @@ fn full(server: &TestServer, ops: Value) -> u64 {
     server.write_full(ops).unwrap_or_else(|failure| panic!("the write failed: {failure}"))
 }
 
-/// The (record, at) of each row of `audit`, by `at` and then `id`.
+/// The (record, at) of each row of `audit`, by `at` and then commit order (`_seq`, rowid): the random part of an id
+/// puts two rows of one millisecond in either order.
 fn audit_rows(server: &TestServer) -> Vec<(String, i64)> {
     server
         .database
         .with_writer(|conn| {
-            let mut statement = conn.prepare("SELECT record, at FROM audit ORDER BY at, id").unwrap();
+            let mut statement = conn.prepare("SELECT record, at FROM audit ORDER BY at, _seq, rowid").unwrap();
             statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
         })
         .unwrap()

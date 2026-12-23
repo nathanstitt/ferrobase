@@ -205,7 +205,7 @@ async fn a_transaction_commit_moves_the_wake() {
     let mut rx = fx.db.commit_wake();
     rx.mark_unchanged();
     let session = scripted::Scripted::boxed(ferrobase_data::HookTable::default(), Vec::new()).0;
-    let tx = fx.db.transaction(origin("tx-wake"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("tx-wake"), session).unwrap();
     let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![group("g1", "staff")] });
     assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
     assert!(!rx.has_changed().unwrap(), "the wake moves at the commit, not at the write");

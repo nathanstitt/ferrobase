@@ -545,6 +545,9 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
     if sources.len() > MAX_ENTRIES {
         return Err(ctx.err("manifest_peer_sources", "peerSources", format!("peerSources has more than {MAX_ENTRIES} entries")));
     }
+    // The peer that gave each npm name first: one npm name is one package, and the build and `ferrobase types` would pick
+    // other peers of a duplicate (final review I2 of plan package-imports).
+    let mut givers: BTreeMap<String, &str> = BTreeMap::new();
     for (peer, npm) in &sources {
         let field = format!("peerSources.{}", clip(peer));
         if peer == "ferrobase" {
@@ -553,7 +556,17 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
         if !peers.contains_key(peer) {
             return Err(ctx.err("manifest_peer_sources", &field, "a peer source must be a key of peerVersions"));
         }
-        NpmName::parse(npm).map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
+        let parsed =
+            NpmName::parse(npm).map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
+        if let Some(first) = givers.insert(parsed.as_str().to_string(), peer) {
+            let message = format!(
+                "the peers \"{}\" and \"{}\" have one npm name {}; give each peer its own",
+                clip(first),
+                clip(peer),
+                parsed.as_str()
+            );
+            return Err(ctx.err("manifest_peer_sources", &field, message));
+        }
     }
     Ok(sources)
 }

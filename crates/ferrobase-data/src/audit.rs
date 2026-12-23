@@ -257,11 +257,12 @@ const CAP_PAGE: &str = "SELECT \"_seq\", rowid, \"collection\", \"record\" FROM 
 /// The rows of one record, through the index range on (collection, record, at). The table is a constant.
 const CAP_COUNT: &str = "SELECT count(*) FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2";
 
-/// At most `?3` rows of one record past its newest `?4`, newest by `at` and then `id`, newest of them first. The table is
-/// a constant.
+/// At most `?3` rows of one record past its newest `?4`, newest by `at` and then by commit order (`_seq`, rowid), newest
+/// of them first. The id does not break a tie of `at`: its random part puts two rows of one millisecond in either order,
+/// and the cap could then keep the older row. The table is a constant.
 const CAP_DELETE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
     SELECT \"id\" FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2
-    ORDER BY \"at\" DESC, \"id\" DESC LIMIT ?3 OFFSET ?4
+    ORDER BY \"at\" DESC, \"_seq\" DESC, rowid DESC LIMIT ?3 OFFSET ?4
 )";
 
 /// The place in the order of (`_seq`, rowid) of `audit` up to which the per-record cap has checked each record. The
@@ -283,7 +284,7 @@ pub enum TrimCut {
         before: i64,
     },
     /// The records of the rows after `after` (one page of at most `limit` rows): the rows of each past its newest `keep`,
-    /// newest by `at` and then `id`. A record gets more rows only by an insert, which has a new `_seq`, so a record with
+    /// newest by `at` and then by commit order (`_seq`, rowid). A record gets more rows only by an insert, which has a new `_seq`, so a record with
     /// no row after the watermark is not over the cap of a run before.
     Cap {
         /// The watermark of the run before.
