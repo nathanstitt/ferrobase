@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::{Authority, CollectionName, Expr, NextGeneration, Op, PackageName, Row, Scalar, Schema, Value, test_id};
 use ferrobase_packages::package_data::PackageData;
+use ferrobase_packages::package_handles::{ChangeBatch, FollowChange};
 use ferrobase_packages::rust_package::PackageError;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
@@ -27,6 +28,7 @@ use ferrobase_pkg_mailproto::store::deliver::{
 };
 use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -431,21 +433,12 @@ async fn changes_reach_each_receiver() {
     let started = fx.start().await;
     let mut first = started.inst.changes();
     let mut second = started.inst.changes();
-    let seq = fx.bob_sets(&one.bob_state, "seen");
-    started.wait_cursor(FollowTask::Threads, seq).await;
-    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<_>| {
-        let mut batches = Vec::new();
-        while let Ok(batch) = receiver.try_recv() {
-            batches.push(batch);
-        }
-        batches
-    };
-    let (one_batches, two_batches) = (drain(&mut first), drain(&mut second));
-    assert!(!one_batches.is_empty(), "the receivers got batches");
+    fx.bob_sets(&one.bob_state, "seen");
+    // The wait is for the batch itself, not for the cursor of the thread task (see `batches_until`).
+    let one_batches = batches_until(&mut first, &one.bob_state).await;
+    let two_batches = batches_until(&mut second, &one.bob_state).await;
     assert_eq!(one_batches.len(), two_batches.len());
     assert!(one_batches.iter().zip(&two_batches).all(|(one, two)| Arc::ptr_eq(one, two)), "the same batches");
-    let has_change = one_batches.iter().any(|batch| batch.changes.iter().any(|change| change.id == one.bob_state));
-    assert!(has_change, "bob's change is in a batch");
     started.stop().await;
 }
 
@@ -670,6 +663,26 @@ async fn a_failed_start_reconcile_writes_no_cursor() {
     started.stop().await;
 }
 
+/// The batches of `receiver`, up to and with the first batch that holds a change of the row `id`. A test waits for that
+/// batch itself: the cursor of a task is no sign of it, as a full pass can move the cursor before the follower sends the
+/// batch (`a_full_pass_can_pass_a_batch_that_is_not_sent`).
+async fn batches_until(receiver: &mut broadcast::Receiver<Arc<ChangeBatch>>, id: &str) -> Vec<Arc<ChangeBatch>> {
+    let mut batches = Vec::new();
+    loop {
+        let batch = tokio::time::timeout(HANG_GUARD, receiver.recv()).await.expect("a batch").expect("the receiver");
+        let found = batch.changes.iter().any(|change| change.id == id);
+        batches.push(batch);
+        if found {
+            return batches;
+        }
+    }
+}
+
+/// The changes of [`batches_until`].
+async fn changes_until(receiver: &mut broadcast::Receiver<Arc<ChangeBatch>>, id: &str) -> Vec<FollowChange> {
+    batches_until(receiver, id).await.iter().flat_map(|batch| batch.changes.iter().cloned()).collect()
+}
+
 /// The names of the collections whose changes a task reads, and the fields of a row that a batch holds.
 const SLIM_COLLECTIONS: [&str; 7] = [STATES, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups", MAILBOXES];
 const SLIM_FIELDS: [&str; 3] = ["thread", "mailbox", "_version"];
@@ -684,14 +697,8 @@ async fn a_batch_holds_no_body() {
     let mut receiver = started.inst.changes();
     let body = "large body text ".repeat(16_384);
     let one = fx.deliver_body("m-big", "big", &body, T0).await;
-    let seq = fx.seq_of(Table::States, &one.bob_state);
-    started.wait_cursor(FollowTask::Threads, seq).await;
-    let mut changes = Vec::new();
-    while let Ok(batch) = receiver.try_recv() {
-        changes.extend(batch.changes.iter().cloned());
-    }
-    assert!(!changes.is_empty(), "the receiver got changes");
-    assert!(changes.iter().any(|change| change.id == one.bob_state), "the twin: bob's state row is in a batch");
+    // The twin: bob's state row is in a batch (the wait is for that batch, see `batches_until`).
+    let changes = changes_until(&mut receiver, &one.bob_state).await;
     for change in &changes {
         let collection = change.collection.to_string();
         assert!(SLIM_COLLECTIONS.contains(&collection.as_str()), "a change of {collection} is not in a batch");
@@ -733,12 +740,15 @@ async fn a_full_pass_can_pass_a_batch_that_is_not_sent() {
     release.send(()).expect("the release of the first batch");
     let counts = started.wait_cursor(FollowTask::Threads, seq).await;
     assert!(counts.threads.full_passes > before.threads.full_passes, "a full pass moved the cursor: {counts:?}");
-    let mut changes = Vec::new();
+    let mut early = Vec::new();
     while let Ok(batch) = receiver.try_recv() {
-        changes.extend(batch.changes.iter().cloned());
+        early.extend(batch.changes.iter().cloned());
     }
-    assert!(changes.iter().any(|change| change.id == one.bob_state), "bob's state row is in a batch");
+    assert!(!early.iter().any(|change| change.id == one.bob_state), "the cursor passed bob's change before its batch was sent");
+    // The twin: the batch is not lost. After the release the follower sends it.
     drop(release);
+    let changes = changes_until(&mut receiver, &one.bob_state).await;
+    assert!(changes.iter().any(|change| change.id == one.bob_state), "bob's state row is in a later batch");
     started.stop().await;
 }
 
