@@ -158,9 +158,8 @@ async fn change_settings(State(state): State<HttpState>, bearer: Bearer, JsonBod
     Ok(Json(settings).into_response())
 }
 
-/// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R49 to
-/// R53); else
-/// a manager or a superuser passes (spec 6). Another caller is `forbidden`.
+/// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R49 to R53);
+/// else a manager or a superuser passes (spec 6). Another caller is `forbidden`.
 async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: bool) -> AuthResult<(Caller, Actor)> {
     let caller = caller(state, bearer, route).await?;
     let actor = if caller.kind == SessionKind::ApiToken {
