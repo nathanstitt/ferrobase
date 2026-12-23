@@ -3115,6 +3115,22 @@ A field that a field read rule names decides who can read the protected field, s
 - The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value. (A user who cannot read the row gets `not_found` before this check.)
 - Row rules and hooks see every field.
 
+A field that server code computes, such as the total of an invoice, gets a write rule that never passes (`or()` is false):
+
+<!-- test: readme-rules -->
+```ts
+const invoices = collection({
+    fields: { owner: relation('users', { required: true }), total: int() },
+    fieldRules: { total: { write: () => or() } },
+    rules: { read: (row) => eq(row.owner, user.id), create: (row) => eq(row.owner, user.id), update: (row) => eq(row.owner, user.id) },
+})
+```
+
+- Each client write that changes `total` is `rule_denied`.
+- Server code writes `total` in a `before` or a `beforeCommit` hook of the package, in the same transaction, or through `ctx.admin.db` (full authority). Field rules do not check the change that a hook makes to `record`, a write of full authority, or a write of a hook's `db`.
+- `ctx.db` of a route or of a function has the rules of the caller: a write of `total` through it is refused, as a client write is.
+- The field rule protects the field, not the hook. A hook context also has `origin` (`client`, `server` or `hook`, see "The exports of `ferrobase:server`"), for a hook that must act differently for a client write.
+
 Limits:
 
 - `exists` is one level deep: there is no `exists` inside an `exists` or inside its join step.
@@ -5148,6 +5164,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 - A server file can import an entry of a peer by the peer's npm name, as a client file can (see "Imports between packages"). The entry must be pure: its imports never reach `ferrobase:server`. Else the build fails with `package_import_not_pure`. The build checks each import of a server file, not the whole `exports` map: a wildcard entry can cover a client-only file, and only a server import of that file fails. So the code of the peer never runs with the instance of the peer. A server export of a peer runs with the rights of the caller: it gets only what the caller gives it, for example the caller's `ctx` or `db`. A pure module of a peer that two or more packages reach is in a shared chunk `server/chunk-<hash>.js`, which has no package instance.
 - A package can address its own collections, the core collections, the collections of its required peers, and the collections of its optional peers that are installed. A hook, a record call of `db` and a raw `sql` statement that name any other collection or table are refused (`collection_not_a_peer`, `sql_not_a_peer`). A write is checked against the package whose code makes it. Keys of `kv`, jobs, cron schedules, route codes, tokens and log lines are by package: two packages can use the same name and do not meet.
 - A route of a package answers below `/api/<package>/`. Package `notes` with `routes.get('/hello', …)` answers `GET /api/notes/hello`. An API token needs the scope `read` for each route (the answer carries data), and also `write` for a method that is not `GET` or `HEAD` (see "The scopes of an API token"). One route handler of the server reads the first path segment after `/api/`: a package of the app gets its routes, and the core paths (`/api/auth/…`, `/api/files/…`, `/api/push/…`) keep their own answers. Other first segments, and a package name that does not exist, get a 404 JSON answer. A package cannot answer at a core segment: the core names, and `app`, are reserved package names.
+- The header values of a route's request are read as Fetch reads them: one character for each byte (Latin-1). So a value with bytes that are not UTF-8 reaches the route, and the UTF-8 bytes of "中" arrive as `"\u00e4\u00b8\u00ad"`. A header that the route sets goes out as one byte for each character; a header with a character above U+00FF is not sent, and the server logs a warning.
 - A reload on `SIGHUP` and a change of the packages: a reload does not load another set of packages or other versions. The reload that finds one is refused with `base_set_changed`, and a change of the peers with `peers_changed`. The running build serves. Restart the server.
 - The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
 - A web module must not import a file of the server code of a package: a file under `packages/<package>/server/`, the entry that the manifest names (`server`, any file of the package), a data step, a file of the package that one of them imports by a relative path, or the module `ferrobase:server`.
@@ -5178,6 +5195,8 @@ hooks.guard('notes/notes', 'create', ({ user, values }) => {
     if (values.owner !== user.id) throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
 })
 ```
+
+Each hook context has `user`, `authority` and `origin`. `user` is the user who caused the write, or null when no user did (a job, a seed, the writes of an `after` hook). `authority` is `user` when the rules of a user ran for the write, and `full` when no rule ran. `origin` is `client` for a client batch, `server` for a write of server code (also each write of an `after` hook, which is a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction of another write. A `beforeCommit` and an `after` hook get the `authority` and the `origin` of the transaction, so their `origin` is never `hook`.
 
 `db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
 

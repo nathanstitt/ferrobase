@@ -500,7 +500,7 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::sql_unless_gone_with_seq",
         Bound::Unruled("`sql_unless_gone` that also gives the commit number: full authority only, under the authorizer"),
     ),
-    ("tx::Database::transaction", Bound::Requests),
+    ("tx::Database::transaction_for", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),

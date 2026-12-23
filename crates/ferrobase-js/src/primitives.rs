@@ -1256,7 +1256,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
                 Ok(Stored::Begin(job_key)) => job_key,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
-            match begin(outside, actor.as_ref()).await {
+            match begin(outside, actor.as_ref(), bound.is_some()).await {
                 Ok(tx) => {
                     *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
                     TxReply::Done
@@ -1409,8 +1409,10 @@ impl Drop for AbandonOnDrop {
 /// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first (a wait that holds no thread, spec
 /// 7.5); then the command to the writer, whose "begun" the caller awaits. When the call ends first (its future is
 /// dropped), the blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction
-/// back. `actor` is the user that `db.withActor` named for the commit of the transaction.
-async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Result<TxHandle, DbError> {
+/// back. `actor` is the user that `db.withActor` named for the commit of the transaction. `bound` (a transaction of a
+/// route's `ctx.db`) makes it a transaction of the caller's rules, which its `beforeCommit` and `after` hooks see as the
+/// authority `user`; else it has full authority.
+async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>, bound: bool) -> Result<TxHandle, DbError> {
     let pool = &outside.pool;
     let session: Box<dyn HookSession> = match pool.server_session(SessionFor::Transaction, outside.ends).await {
         Ok(Some(lease)) => Box::new(lease),
@@ -1420,7 +1422,8 @@ async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Res
     let gone = Gone::new();
     let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), write_origin(outside, actor));
     let begun = blocking(move || {
-        let handle = database.transaction(origin, session).map_err(|cause| DbError::from(&cause))?;
+        let authority = if bound { ferrobase_data::HookAuthority::User } else { ferrobase_data::HookAuthority::Full };
+        let handle = database.transaction_for(origin, authority, session).map_err(|cause| DbError::from(&cause))?;
         if flag.load(Ordering::SeqCst) {
             drop(handle);
             return Err(error("hook_timeout", "the call ended before its transaction began"));
@@ -1715,7 +1718,7 @@ fn with_session(
         let stored = database.stored_rows(user, &ids).map_err(|cause| DbError::from(&cause))?;
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = pool.guard_until(lease, user, &origin.request_id, &ops, &old, ends) {
+        if let Err(refusal) = pool.guard_until(lease, user, &origin, &ops, &old, ends) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
                 Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),

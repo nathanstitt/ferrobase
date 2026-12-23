@@ -827,8 +827,21 @@ fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
         .iter()
         .filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)
         .filter(|(name, _)| !ADDRESS_HEADERS.contains(&name.as_str()))
-        .map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        .map(|(name, value)| (name.as_str().to_string(), latin1_text(value.as_bytes())))
         .collect()
+}
+
+/// The bytes of a header value as text, one character for each byte (U+0000 to U+00FF), as the Fetch standard reads
+/// them. A UTF-8 decode is wrong here: a byte that is no part of UTF-8 becomes U+FFFD, which `Headers` refuses.
+fn latin1_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| char::from(*byte)).collect()
+}
+
+/// The header value of `text`, one byte for each character: the reverse of [`latin1_text`]. `None` for a character
+/// over U+00FF, or for a byte that hyper refuses.
+fn latin1_value(text: &str) -> Option<HeaderValue> {
+    let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(c).ok()).collect();
+    HeaderValue::from_bytes(&bytes?).ok()
 }
 
 /// The client address `ip` with its network for a limit, as a route reads it (`ctx.client`, or the extension of a Rust
@@ -1003,8 +1016,9 @@ fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
 }
 
 /// The name and value of a header of the route, or `None` for a header that hyper refuses or that the route must not set.
+/// The value goes out one byte for each character, as the route read the request headers ([`latin1_text`]).
 fn header_of(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
-    let parsed = HeaderName::from_bytes(name.as_bytes()).ok().zip(HeaderValue::from_str(value).ok());
+    let parsed = HeaderName::from_bytes(name.as_bytes()).ok().zip(latin1_value(value));
     let Some((header, text)) = parsed else {
         tracing::warn!(header = name, "a route set a header that hyper refuses: it is dropped");
         return None;
@@ -1332,6 +1346,16 @@ mod tests {
         }
         let names: std::collections::BTreeSet<String> = forwarded(&headers).into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, std::collections::BTreeSet::from(["x-test".to_string()]));
+    }
+
+    /// TinyCld G87: a route header goes out one byte for each character; a character over U+00FF, or NUL, CR or LF,
+    /// drops the header (with a warning), as hyper would refuse it.
+    #[test]
+    fn a_route_header_is_one_byte_for_each_character_and_refuses_a_wide_or_a_control_character() {
+        assert_eq!(header_of("x-a", "caf\u{e9}").map(|(_, value)| value.as_bytes().to_vec()), Some(b"caf\xE9".to_vec()));
+        for bad in ["\u{4e2d}", "a\u{0}b", "a\rb", "a\nb"] {
+            assert!(header_of("x-a", bad).is_none(), "{bad:?}");
+        }
     }
 
     /// The default rule reads no header and gives the canonical peer.
