@@ -439,8 +439,14 @@ pub fn import_package_name(specifier: &str) -> Option<&str> {
     crate::sources::package_name(specifier)
 }
 
+/// The target that `ferrobase types` gives a `null` key (spec 14.4.1): a file that no package has. TypeScript takes the
+/// `paths` pattern with the longest prefix, as the build takes the key, so the private path resolves to this missing file
+/// and `tsc` reports "Cannot find module" instead of reading the file through a wider pattern. The build never reads it.
+pub const NOT_EXPORTED: &str = "./__ferrobase_not_exported__.ts";
+
 /// The entries of `package` that a peer can import, for `ferrobase types` (spec 14.4.6): each key of its `exports` as
-/// the import that names it (`<npm>` for `.`, `<npm>/<path>` for `./<path>`) with its targets in order, then the implicit
+/// the import that names it (`<npm>` for `.`, `<npm>/<path>` for `./<path>`) with its targets in order (a `null` key:
+/// [`NOT_EXPORTED`]), then the implicit
 /// client entry `<npm>/schema` (ruling 8) when no key is `./schema`. None for a package with no npm name.
 pub fn type_entries(package: &ImportingPackage) -> Vec<(String, Vec<String>)> {
     let Some(npm) = &package.npm else { return Vec::new() };
@@ -449,8 +455,11 @@ pub fn type_entries(package: &ImportingPackage) -> Vec<(String, Vec<String>)> {
         .exports
         .entries
         .iter()
-        .filter(|(_, targets)| !targets.is_empty())
-        .map(|(key, targets)| (import(key), targets.clone()))
+        .map(|(key, targets)| {
+            // A `null` key keeps its exact path or its pattern: TypeScript then refuses what the build refuses.
+            let targets = if targets.is_empty() { vec![NOT_EXPORTED.to_string()] } else { targets.clone() };
+            (import(key), targets)
+        })
         .collect();
     if let Some(schema) = &package.schema
         && !package.exports.entries.iter().any(|(key, _)| key == "./schema")
@@ -531,6 +540,18 @@ mod tests {
         let mut root = package("root", json!({".": ["./main.ts", "./alt"], "./schema": "./own-schema.ts"}), &[], &[], &[]);
         root.schema = Some("./schema.ts".to_string());
         assert_eq!(entries(&root), owned(&[("@t/root", &["./main.ts", "./alt"]), ("@t/root/schema", &["./own-schema.ts"])]));
+        // Fix round 1 of Task 8b: a `null` key maps to a file that never exists, so `tsc` refuses the private path (its
+        // longest prefix wins over the wider pattern, as in the build).
+        let private =
+            package("private", json!({"./client/*": "./client/*", "./client/internal/*": null, "./client/secret": null}), &[], &[], &[]);
+        assert_eq!(
+            entries(&private),
+            owned(&[
+                ("@t/private/client/*", &["./client/*"]),
+                ("@t/private/client/internal/*", &[NOT_EXPORTED]),
+                ("@t/private/client/secret", &[NOT_EXPORTED]),
+            ])
+        );
         let mut nameless = set[0].clone();
         nameless.npm = None;
         assert_eq!(entries(&nameless), owned(&[]));

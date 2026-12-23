@@ -322,6 +322,52 @@ fn tsc_accepts_the_generated_files() {
     assert!(stdout(&output).contains("server/index.ts") && stdout(&output).contains("colour"), "{}", stdout(&output));
 }
 
+/// Fix round 1 of Task 8b: a `null` key of a peer's `exports` gets a `paths` entry to a file that no package has, so
+/// `tsc` refuses the private path with "Cannot find module" (its longest prefix wins, as in the build); the public path
+/// of the wider pattern still passes.
+#[test]
+fn tsc_refuses_a_path_under_a_null_key() {
+    let app = example_copy();
+    let exports = serde_json::json!({
+        "name": "@ferrobase-example/notes",
+        "exports": {
+            "./lib/emoji/*": "./lib/emoji/*.ts",
+            "./lib/emoji/internal/*": null,
+            "./lib/emoji/secret": null,
+        },
+    });
+    write(app.path(), "packages/notes/package.json", &format!("{exports:#}\n"));
+    write(app.path(), "packages/notes/lib/emoji/internal/x.ts", "export const x = 1\n");
+    write(app.path(), "packages/notes/lib/emoji/secret.ts", "export const secret = 1\n");
+    types(app.path());
+    let config: Value = serde_json::from_str(&read(app.path(), "packages/drive/tsconfig.ferrobase.json")).unwrap();
+    let paths = config["compilerOptions"]["paths"].as_object().unwrap();
+    let keys: BTreeSet<&str> = paths.keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = [
+        "~/*",
+        "@tanstack/db",
+        "@ferrobase-example/notes/lib/emoji/*",
+        "@ferrobase-example/notes/lib/emoji/internal/*",
+        "@ferrobase-example/notes/lib/emoji/secret",
+        "@ferrobase-example/notes/schema",
+    ]
+    .into();
+    assert_eq!(keys, expected);
+    for key in ["@ferrobase-example/notes/lib/emoji/internal/*", "@ferrobase-example/notes/lib/emoji/secret"] {
+        assert_eq!(paths[key], serde_json::json!(["../notes/__ferrobase_not_exported__.ts"]), "{key}");
+    }
+    assert_tsc_passes(app.path(), "the public path of the wider pattern");
+    let file = "packages/drive/routes/index.tsx";
+    let code = read(app.path(), file);
+    for private in ["@ferrobase-example/notes/lib/emoji/internal/x", "@ferrobase-example/notes/lib/emoji/secret"] {
+        write(app.path(), file, &format!("import * as hidden from '{private}'\nvoid hidden\n{code}"));
+        let output = tsc_project(app.path(), "packages/drive");
+        assert_ne!(output.status.code(), Some(0), "{private}: {}", stdout(&output));
+        assert!(stdout(&output).contains("Cannot find module") && stdout(&output).contains(private), "{private}: {}", stdout(&output));
+    }
+    write(app.path(), file, &code);
+}
+
 #[test]
 fn tsc_accepts_the_generated_files_for_package_names_that_are_reserved_words() {
     // A package name matches ^[a-z][a-z0-9]*$, so it can be a reserved word of JavaScript or a type name of
