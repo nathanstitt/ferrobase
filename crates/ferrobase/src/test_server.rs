@@ -626,11 +626,12 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
 /// instance and a clone of its router, as an org of a shard holds them. Each request, a WebSocket upgrade too, goes to the
 /// router of the current instance, so a new instance can take the place of the old one under the same port.
 pub struct Slot {
-    /// The router of the current instance; `None` after the close. A request holds it for reading until the instance
-    /// answers (the body of the answer can stream after that). A reset holds it for writing from before the close of the
-    /// old instance until the new one is in, so a request that comes then waits, and the close waits for each request
-    /// that runs (ruling 3). The lock order is `router`, then `instance`.
-    router: tokio::sync::RwLock<Option<Router>>,
+    /// The router of the current instance; `None` after the close. A request holds it for reading until its handler ends
+    /// (the body of the answer can stream after that), also when its client goes away: the read guard is owned by the task
+    /// of the handler ([`forward`]). A reset holds it for writing from before the close of the old instance until the new
+    /// one is in, so a request that comes then waits, and the close waits for each request that runs (ruling 3). The lock
+    /// order is `router`, then `instance`.
+    router: Arc<tokio::sync::RwLock<Option<Router>>>,
     /// The current instance, until the close takes it.
     instance: tokio::sync::Mutex<Option<crate::Instance>>,
     /// What a reset opens; `None`: the slot has no `/_test/reset`.
@@ -698,7 +699,7 @@ impl Slot {
     fn holding(instance: crate::Instance, reopen: Option<Reopen>) -> Arc<Slot> {
         let router = instance.router();
         Arc::new(Slot {
-            router: tokio::sync::RwLock::new(Some(router)),
+            router: Arc::new(tokio::sync::RwLock::new(Some(router))),
             instance: tokio::sync::Mutex::new(Some(instance)),
             reopen,
             state: tokio::sync::watch::Sender::new(SlotState::default()),
@@ -754,7 +755,7 @@ impl Slot {
             dirs: Arc::new(DataDir(std::sync::Mutex::new(None))),
         };
         let slot = Arc::new(Slot {
-            router: tokio::sync::RwLock::new(None),
+            router: Arc::new(tokio::sync::RwLock::new(None)),
             instance: tokio::sync::Mutex::new(None),
             reopen: Some(reopen),
             state: tokio::sync::watch::Sender::new(SlotState::default()),
@@ -796,9 +797,11 @@ impl Slot {
     /// for the request that fetches, and the fetch waits behind the reset. This is so in test-server only.
     async fn reset(self: Arc<Self>) -> Result<serde_json::Map<String, serde_json::Value>, ResetError> {
         let Some(reopen) = &self.reopen else { return Err(ResetError::Stopped) };
+        tracing::info!(event = "reset_waits", "a reset waits for the requests that run");
         let mut router = self.router.write().await;
         let mut held = self.instance.lock().await;
         let Some(old) = held.take() else { return Err(ResetError::Stopped) };
+        tracing::info!(event = "reset_closes", "no request runs: the reset closes the old instance");
         match reopen.open_again(old).await {
             Ok((instance, line)) => {
                 *router = Some(instance.router());
@@ -941,18 +944,31 @@ async fn reset(State(slot): State<Arc<Slot>>, Json(_): Json<ResetBody>) -> Respo
 }
 
 /// The fallback of the listener of `test-server`: the request goes to the router of the current instance.
-/// The read lock stays held until the instance answers: a reset that comes while the request runs waits for the answer
-/// before it closes that instance, so the request never sees the close (ruling 3).
+/// The read lock stays held until the handler of the instance ends: a reset that comes while the request runs waits for it
+/// before it closes that instance, so the request never sees the close (ruling 3). The handler runs on a task of its own
+/// that owns the read guard, so a client that goes away (its connection drops this future) does not end the hold while
+/// the handler still runs (concern 2 of the Task 5 review). The stop does not wait for such a handler for ever: its wait
+/// for the router is bounded (`Slot::clear_router`).
 async fn forward(State(slot): State<Arc<Slot>>, request: Request) -> Response {
-    let held = slot.router.read().await;
-    match held.clone() {
-        Some(router) => match tower::ServiceExt::oneshot(router, request).await {
+    let held = slot.router.clone().read_owned().await;
+    let Some(router) = held.clone() else {
+        let body = json!({"error": {"code": "server_stopped", "message": "the test server stops"}});
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    };
+    let handler = ferrobase_log::spawn(async move {
+        let response = match tower::ServiceExt::oneshot(router, request).await {
             Ok(response) => response,
             Err(never) => match never {},
-        },
-        None => {
-            let body = json!({"error": {"code": "server_stopped", "message": "the test server stops"}});
-            (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        };
+        drop(held);
+        response
+    });
+    match handler.await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(error = %error, "a request of the test server failed in its task");
+            let body = json!({"error": {"code": "server_error", "message": "the request failed"}});
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
     }
 }

@@ -939,6 +939,52 @@ fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
     hang.join().unwrap();
 }
 
+/// Item E of the Task 5 review (concern 2): a request that the slot forwards holds the slot until its handler ends, also
+/// when its client goes away. `GET /api/fbtest/hang` cannot end on its own; its client sends it, sees it begin
+/// (`/api/fbtest/hangs`) and closes the connection. A reset then waits (`reset_waits`): the old instance is not closed, so its
+/// listener `greet` answers, and that connection is the seam that ends the hang (`fbtest_hang_ended`). Only after that does
+/// the reset close the old instance (`reset_closes`) and answer 200. A forward that let the hang go with its client would
+/// drop it (`fbtest_hang_dropped`) and close the instance under it.
+#[test]
+fn a_reset_waits_for_a_request_whose_client_went_away() {
+    use std::io::Write as _;
+    let app = app_with_fbtest();
+    let args = listen_args(&["fbtest.greet=127.0.0.1:0/plain"]);
+    let server = Lines::start(test_server_command(app.path(), &as_strs(&args), "ferrobase=info,ferrobase_pkg_fbtest=info"));
+    let url = server.server.url.clone();
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.write_all(format!("GET /api/fbtest/hang HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+    let begun = || -> u64 {
+        let answer = ureq::get(&format!("{url}/api/fbtest/hangs")).call().unwrap_or_else(|error| panic!("hangs: {error}"));
+        serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()["begun"].as_u64().unwrap()
+    };
+    // The route gives no event to wait on, so this is a wait with a deadline: a request that never began fails here.
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    while begun() == 0 {
+        assert!(std::time::Instant::now() < deadline, "GET /api/fbtest/hang did not begin within {HANG_GUARD:?}");
+    }
+    drop(client);
+
+    let request = control_post(&url, &server.ready, "/_test/reset");
+    let reset = ferrobase_log::spawn_thread(move || match request.send_string("{}") {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => (response.status(), response.into_string().unwrap_or_default()),
+        Err(error) => (0, error.to_string()),
+    });
+    let before = server.lines_until(&["reset_waits"]);
+    assert!(!before.iter().any(|line| line.contains("fbtest_hang_dropped")), "{before:#?}");
+    let greet = port_in(&server.ready, "fbtest.greet");
+    let greeting = tokio::runtime::Runtime::new().unwrap().block_on(async { Client::connect(greet).await.line().await });
+    assert!(greeting.is_some(), "the listener of the old instance answers while the reset waits");
+    let lines = server.lines_until(&["fbtest_hang_ended", "fbtest_hang_dropped", "reset_closes"]);
+    let last = lines.last().unwrap();
+    assert!(last.contains("fbtest_hang_ended"), "the hang ends by its seam before the reset closes its instance: {lines:#?}");
+    let lines = server.lines_until(&["reset_closes"]);
+    assert!(!lines.iter().any(|line| line.contains("fbtest_hang_dropped")), "{lines:#?}");
+    let (status, body) = reset.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+}
+
 /// Ruling 4 for `test-server`: a bad value of a flag of the listeners stops the start with its code and its key (a name
 /// that the bundle does not define, a limit out of range). The twin is the second server of T12.
 #[test]
@@ -997,6 +1043,19 @@ impl Lines {
             let line = self.lines.recv_timeout(HANG_GUARD).unwrap_or_else(|error| panic!("no line with {text:?}: {error}"));
             if line.contains(text) {
                 return line;
+            }
+        }
+    }
+
+    /// The lines up to the next line that holds one of `texts`, that line last. `HANG_GUARD` is a failure path only.
+    fn lines_until(&self, texts: &[&str]) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.lines.recv_timeout(HANG_GUARD).unwrap_or_else(|error| panic!("no line with {texts:?}: {error}\n{lines:#?}"));
+            let found = texts.iter().any(|text| line.contains(text));
+            lines.push(line);
+            if found {
+                return lines;
             }
         }
     }

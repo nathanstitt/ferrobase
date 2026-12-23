@@ -724,7 +724,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Writes the greeting to each connection and closes it.
+/// Writes the greeting to each connection and closes it. Each connection first ends the `hang` requests that wait
+/// ([`HANG_END`]), so a client that read the greeting knows that they were told to end.
 async fn greet(listener: tokio::net::TcpListener, greeting: String) {
     let line = format!("{greeting}\r\n");
     loop {
@@ -735,6 +736,7 @@ async fn greet(listener: tokio::net::TcpListener, greeting: String) {
                 return;
             }
         };
+        HANG_END.notify_waiters();
         if let Err(error) = stream.write_all(line.as_bytes()).await {
             tracing::debug!(%error, "a greeting was not written");
             continue;
@@ -791,11 +793,37 @@ fn storage_failure(message: &str) -> Response {
 /// The count of the `GET /api/fbtest/hang` requests that have begun, in this process.
 static HANGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `GET /api/fbtest/hang`: a request that never answers, also after the close of its instance, to test a stop while a
-/// request cannot end. It counts itself first, so a test knows when it runs (`GET /api/fbtest/hangs`).
+/// The seam that ends the `GET /api/fbtest/hang` requests that wait: each connection to the listener `greet`. A test of
+/// `test-server` whose reset holds the slot cannot end a hang through HTTP (each request waits behind the reset), and
+/// `greet` is a listener of the package, outside the slot.
+static HANG_END: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// `GET /api/fbtest/hang`: a request that does not end on its own, also after the close of its instance and after its
+/// client went away, to test a stop and a reset while a request cannot end. It counts itself first, so a test knows when it
+/// runs (`GET /api/fbtest/hangs`). A connection to `greet` ends it ([`HANG_END`]): it logs `fbtest_hang_ended` and answers
+/// `{"ended": true}`. A hang whose future is dropped before that logs `fbtest_hang_dropped`.
 async fn hang() -> Response {
+    let ended = HANG_END.notified();
+    tokio::pin!(ended);
+    // Registered before the count, so that a connection to `greet` after the test saw the count is not lost.
+    ended.as_mut().enable();
     HANGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    std::future::pending().await
+    let mut dropped = HangDropped(true);
+    ended.await;
+    dropped.0 = false;
+    tracing::info!(event = "fbtest_hang_ended", "a hang request ended by its seam");
+    Json(json!({ "ended": true })).into_response()
+}
+
+/// Logs `fbtest_hang_dropped` at its drop while it holds `true`: the future of a hang was dropped before its seam ended it.
+struct HangDropped(bool);
+
+impl Drop for HangDropped {
+    fn drop(&mut self) {
+        if self.0 {
+            tracing::info!(event = "fbtest_hang_dropped", "a hang request was dropped before its seam ended it");
+        }
+    }
 }
 
 /// `GET /api/fbtest/hangs`: `{"begun": n}`, the count of the `hang` requests that have begun.
