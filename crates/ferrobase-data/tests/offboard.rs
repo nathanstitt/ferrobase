@@ -12,10 +12,11 @@ use std::{
 };
 
 use ferrobase_data::{
-    AuthGuard, Authority, CollectionName, Commit, Database, HookCall, HookDeadline, HookError, HookInput, HookKind, HookReply, HookSession,
-    HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput, OffboardParties, OffboardPhase, OffboardPlan,
-    OffboardReport, OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess, PackageName, Peers, Row, RustStep, Schema,
-    TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError, explain_denied, package_scope::PackageScope, test_id,
+    ActorKind, AuditEntry, AuditSet, AuthGuard, Authority, CollectionName, Commit, Database, HookCall, HookDeadline, HookError, HookInput,
+    HookKind, HookReply, HookSession, HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput, OffboardParties,
+    OffboardPhase, OffboardPlan, OffboardReport, OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess, PackageName, Peers,
+    Row, RustStep, Schema, TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError, explain_denied, package_scope::PackageScope,
+    test_id,
 };
 
 /// The private tables of auth and the guarded `users` columns: `role` and `deleted` are guarded, as in the auth crate.
@@ -116,6 +117,25 @@ struct Fx {
 /// The users `leaver`, `heir` and `other`; the notes `n1` and `n2` of `leaver` and `n3` of `other`; the member rows `m1`
 /// of `leaver` and `m2` of `other`.
 fn open() -> Fx {
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
+    schema.merge(Schema::from_compiled(&name("notes"), NOTES).unwrap()).unwrap();
+    open_with(schema)
+}
+
+/// [`open`] with the core collection `audit`, which records `owner` of `notes/notes` and `user` of `notes/members`.
+fn open_audited() -> Fx {
+    let mut core: serde_json::Value = serde_json::from_str(CORE).unwrap();
+    let audit: serde_json::Value = serde_json::from_str(&crate::audit_fixture::core_audit()).unwrap();
+    core["collections"]["audit"] = audit["collections"]["audit"].clone();
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core.to_string()).unwrap();
+    schema.merge(Schema::from_compiled(&name("notes"), NOTES).unwrap()).unwrap();
+    let entry = |field: &str| AuditEntry { fields: vec![field.into()], parent: None };
+    schema.set_audit(AuditSet::new([(notes("notes"), entry("owner")), (notes("members"), entry("user"))]));
+    schema.validate().unwrap();
+    open_with(schema)
+}
+
+fn open_with(schema: Schema) -> Fx {
     let dir = ferrobase_testlog::private_tempdir();
     let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
     let seen = commits.clone();
@@ -124,8 +144,6 @@ fn open() -> Fx {
         durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
-    schema.merge(Schema::from_compiled(&name("notes"), NOTES).unwrap()).unwrap();
     let db = open_at(dir.path(), schema, options);
     let fx = Fx { db, commits, _dir: dir };
     let mut ops: Vec<Op> = ["leaver", "heir", "other"]
@@ -751,6 +769,47 @@ fn a_dry_run_returns_the_counts_and_changes_nothing() {
     // The writer still commits the next write with the next number.
     let (seq, _) = offboard(&fx, parties(Some("heir")), OffboardPlan::default(), Vec::new()).unwrap();
     assert_eq!(seq, Some(before.4 + 1));
+}
+
+/// The `(op, collection, record, actor_kind)` of each audit row; of the commit `seq` only when given.
+fn audit_rows(fx: &Fx, seq: Option<u64>) -> BTreeSet<(String, String, String, String)> {
+    let seq = seq.map(|seq| i64::try_from(seq).unwrap());
+    fx.db
+        .with_writer(move |conn| {
+            let mut statement = conn.prepare("SELECT op, collection, record, actor_kind FROM audit WHERE ?1 IS NULL OR _seq = ?1").unwrap();
+            statement.query_map([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+        })
+        .unwrap()
+}
+
+/// The audit log records the writes of a user delete as it records each system write: the core reassign and the write
+/// of a step, with the actor kind of the delete. A dry run records nothing.
+#[test]
+fn the_audit_log_records_the_offboard_and_a_dry_run_records_nothing() {
+    let fx = open_audited();
+    let before = audit_rows(&fx, None);
+    let add = || {
+        step("a", |tx, _| {
+            tx.write(vec![insert("notes", "n9", "owner", "heir")])?;
+            Ok(OffboardCounts::new())
+        })
+    };
+    let dry = OffboardParties { dry_run: true, ..parties(Some("heir")) };
+    let also = |_: &rusqlite::Transaction<'_>, _: &OffboardReport| Ok(());
+    let (seq, ()) = fx.db.offboard_write_as(ActorKind::Cli, move |_| Ok(dry), rust_plan(vec![add()]), state_change(), also).unwrap();
+    assert_eq!(seq, None);
+    assert_eq!(audit_rows(&fx, None), before);
+
+    let (seq, ()) =
+        fx.db.offboard_write_as(ActorKind::Cli, |_| Ok(parties(Some("heir"))), rust_plan(vec![add()]), state_change(), also).unwrap();
+    let row = |op: &str, collection: &str, record: &str| (op.to_string(), collection.to_string(), id(record), "cli".to_string());
+    let expected = BTreeSet::from([
+        row("update", "notes/notes", "n1"),
+        row("update", "notes/notes", "n2"),
+        row("update", "notes/members", "m1"),
+        row("create", "notes/notes", "n9"),
+    ]);
+    assert_eq!(audit_rows(&fx, seq), expected);
 }
 
 #[test]

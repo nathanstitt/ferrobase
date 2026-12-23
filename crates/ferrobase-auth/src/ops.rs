@@ -1451,7 +1451,13 @@ fn delete_with(auth: &Auth, deleter: &Deleter, id: &str, request: &DeleteRequest
             Ok((ended, answer))
         }
     };
-    let (seq, (ended, answer)) = auth.db.offboard_write(first, plan, vec![op], also).map_err(|error| refusal.or(error, map_guard))?;
+    // The audit rows of the delete record `cli` for an op of the control socket, as the other admin writes do.
+    let kind = match deleter {
+        Deleter::Admin(actor) => actor.audit_kind(),
+        Deleter::Server { .. } | Deleter::Own { .. } => ferrobase_data::ActorKind::System,
+    };
+    let (seq, (ended, answer)) =
+        auth.db.offboard_write_as(kind, first, plan, vec![op], also).map_err(|error| refusal.or(error, map_guard))?;
     // A dry run rolled the end of the sessions back: no socket closes.
     if seq.is_some() {
         auth.after_end(ended);

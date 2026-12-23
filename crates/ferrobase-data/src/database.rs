@@ -3352,7 +3352,7 @@ fn offboard_batch(
     conn: &mut Connection,
     schema: &Schema,
     feed: &Feed<'_>,
-    (tools, scope): (Tools<'_>, &ScopeFlag),
+    (tools, scope, kind): (Tools<'_>, &ScopeFlag, ActorKind),
     (first, plan, ops, also, at): (PartiesJob, OffboardPlan, Vec<Op>, ReportJob, i64),
 ) -> Result<OffboardEnd, WriteError> {
     let (tx, seq) = match begin_batch(conn, None)? {
@@ -3362,7 +3362,7 @@ fn offboard_batch(
     };
     let parties = first(&tx)?;
     let dry_run = parties.dry_run;
-    let origin = plain_origin(None);
+    let origin = Origin { kind, ..plain_origin(None) };
     let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     let staged = {
         tx.flush_prepared_statement_cache();
@@ -3733,6 +3733,8 @@ pub(crate) enum WriterCommand {
     },
     /// A user delete with its offboard (`offboard_batch`): a system write whose middle stage runs outside the auth scope.
     Offboard {
+        /// The actor kind of the audit rows of the write: `cli` for a delete of the control socket, else `system`.
+        kind: ActorKind,
         first: PartiesJob,
         plan: OffboardPlan,
         ops: Vec<Op>,
@@ -5238,7 +5240,7 @@ fn writer_loop(
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
                 let _ = reply.send(answer);
             }
-            WriterCommand::Offboard { first, plan, ops, also, span, reply } => {
+            WriterCommand::Offboard { kind, first, plan, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -5260,7 +5262,7 @@ fn writer_loop(
                 let ran = {
                     let _scope = scope.enter();
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope), (first, plan, ops, also, now))
+                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope, kind), (first, plan, ops, also, now))
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -7552,6 +7554,9 @@ impl Database {
     /// and then rolls back: nothing commits and nothing is published. Returns the commit's number (`None` for a dry run)
     /// and the value of `also`.
     ///
+    /// The commit writes the audit rows of each change of a registered collection: the reassign, the writes of the steps
+    /// and the ops. Their actor kind is `system`; [`Database::offboard_write_as`] gives another. A dry run writes none.
+    ///
     /// # Errors
     ///
     /// The error of `first`, of an update of the reassign (a unique clash gives [`WriteError::ReassignConflict`]), of an op
@@ -7559,6 +7564,23 @@ impl Database {
     /// rolls the whole write back.
     pub fn offboard_write<T: Send + 'static>(
         &self,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
+        self.offboard_write_as(ActorKind::System, first, plan, ops, also)
+    }
+
+    /// [`Database::offboard_write`] whose audit rows record the actor kind `kind`: `cli` for a delete of the control
+    /// socket. A kind of `user` is recorded as `system`, as in [`Database::system_write_as`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::offboard_write`].
+    pub fn offboard_write_as<T: Send + 'static>(
+        &self,
+        kind: ActorKind,
         first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
         plan: OffboardPlan,
         ops: Vec<Op>,
@@ -7572,7 +7594,8 @@ impl Database {
             Ok(())
         });
         let (reply, answer) = mpsc::channel();
-        let command = WriterCommand::Offboard { first: Box::new(first), plan, ops, also, span: crate::TraceContext::capture(), reply };
+        let span = crate::TraceContext::capture();
+        let command = WriterCommand::Offboard { kind, first: Box::new(first), plan, ops, also, span, reply };
         self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the offboard write gave no value".into()))?;

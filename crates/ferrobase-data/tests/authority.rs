@@ -431,6 +431,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         ),
     ),
     (
+        "database::Database::offboard_write_as",
+        Bound::Unruled("`offboard_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
+    ),
+    (
         "offboard::read",
         Bound::Unruled(
             "`OffboardTx::read`: the raw read of an offboard step, under the layer of the step's package (its private tables and \
