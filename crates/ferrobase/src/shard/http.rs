@@ -1,5 +1,14 @@
 //! The HTTP socket of a shard (plan 9-1, Task 7; rulings 18 and 21): HTTP/1.1 over a Unix socket, from the supervisor
-//! only (the socket file has the mode 0600 in a directory of mode 0700, ruling 5).
+//! only.
+//!
+//! The trust basis: the shard believes what the peer writes (the `Ferrobase-Org` header, which picks the org of a
+//! request, and the forwarding headers `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, which each org
+//! takes from its one trusted proxy [`TRUSTED_PROXY`]) because only the supervisor can write it. The socket directory
+//! belongs to the shard and has the mode 0700 and the socket 0600, or with a supervisor the directory 0710 and the socket
+//! 0660, both of the supervisor group (plan 9-1 ruling 5, plan 9-2 ruling 42). Then the accept checks the uid of the
+//! peer, as the config and listener sockets do: only the uid of the shard or the uid of the supervisor passes
+//! ([`super::supervisor_peer_ok`]); another peer, also one of the supervisor group, closes with no byte and one `warn`
+//! line (plan 9-3, Task 3).
 //!
 //! Each request names its org with exactly one [`ORG_HEADER`] (in any case of the name). The value must be the name of
 //! an org of the table of the shard; else the answer is 421 `misdirected`, with a text that names no org. A request of
@@ -33,7 +42,7 @@ use ferrobase_tls::public_serve::Limits;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
-    OrgApp, Shard, ShardCode,
+    OrgApp, Shard, ShardCode, Supervisor,
     protocol::{ErrorAnswer, ErrorBody, ORG_HEADER, SHARD_ANSWER_HEADER, SHARD_ANSWER_VALUE},
     slot::Served,
 };
@@ -55,11 +64,15 @@ const LIMITS: Limits = Limits {
     linger: ferrobase_tls::linger::Linger::DEFAULT,
 };
 
-/// Accepts on the HTTP socket `listener` until the task ends, and serves each connection on a detached task of its own
-/// (a connection is of the shard, not of one org: each request runs in the `org` span of its own org).
-pub async fn serve(listener: tokio::net::UnixListener, shard: Arc<Shard>) {
+/// Accepts on the HTTP socket `listener` of a shard that runs as the uid `own` with `supervisor` until the task ends,
+/// and serves each connection on a detached task of its own (a connection is of the shard, not of one org: each request
+/// runs in the `org` span of its own org). A connection from a peer that [`super::supervisor_peer_ok`] refuses closes at
+/// once, with no byte read or written, and one `warn` line `http_peer_refused`.
+pub async fn serve(listener: tokio::net::UnixListener, shard: Arc<Shard>, own: u32, supervisor: Option<Supervisor>) {
     super::accept_each("http", listener, |stream| {
-        ferrobase_log::spawn_detached(serve_connection(stream, Arc::clone(&shard)));
+        if super::peer_ok(&stream, "http_peer_refused", own, supervisor) {
+            ferrobase_log::spawn_detached(serve_connection(stream, Arc::clone(&shard)));
+        }
     })
     .await;
 }

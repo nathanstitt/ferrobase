@@ -1128,7 +1128,7 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
     let config_router =
         ferrobase_tls::linger::lingering(config::router(shard.clone())).into_make_service_with_connect_info::<config::ConfigPeer>();
     let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config_router).into_future());
-    let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
+    let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard), euid, args.supervisor));
     let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard), euid, args.supervisor));
     let ready = protocol::Ready {
         event: protocol::READY_EVENT.to_string(),
@@ -1345,6 +1345,23 @@ fn bind_socket(
         bail!("the socket directory {} changed during the bind of {}", dir.path.display(), path.display());
     }
     Ok(listener)
+}
+
+/// True when the peer of `stream`, a connection of the HTTP socket or of the listener socket, is the uid `own` of the
+/// shard or the uid of `supervisor` ([`supervisor_peer_ok`]). Else one `warn` line with the event `event` and the uid
+/// (or the error of the read of the uid), and the caller drops the stream with no byte read or written.
+fn peer_ok(stream: &tokio::net::UnixStream, event: &'static str, own: u32, supervisor: Option<Supervisor>) -> bool {
+    match stream.peer_cred() {
+        Ok(peer) if supervisor_peer_ok(peer.uid(), own, supervisor) => true,
+        Ok(peer) => {
+            tracing::warn!(event, uid = peer.uid(), "a connection of a socket of the shard from another uid is closed");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(event, %error, "the uid of a connection of a socket of the shard cannot be read; the connection is closed");
+            false
+        }
+    }
 }
 
 /// The accept loop of the socket `socket`: `serve` takes each connection.

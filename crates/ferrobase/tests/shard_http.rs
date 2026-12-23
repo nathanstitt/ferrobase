@@ -22,10 +22,12 @@ use std::{
 use common::{
     PUBLIC_URL, copy_dir,
     in_process::{convert_worker, prebuilt_of},
-    shard::{HttpConn, WebSocket, example_copy_with_no_js_listener, guarded, next_frame, supervisor_dir, websocket},
+    shard::{HttpConn, WebSocket, example_copy_with_no_js_listener, guarded, next_frame, read_all, supervisor_dir, websocket},
     token_for,
 };
-use ferrobase::shard::{HEADERS_PATH_FOR_TESTS, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardSeams, serve_http};
+use ferrobase::shard::{
+    HEADERS_PATH_FOR_TESTS, HOLD_PATH_FOR_TESTS, OpenRequest, OrgApp, OrgName, Shard, ShardSeams, Supervisor, serve_http,
+};
 use ferrobase_auth::{
     http::address::limit_key,
     throttle::{LimitClass, ThrottleKey},
@@ -100,7 +102,7 @@ impl Org {
 struct Scene {
     shard: Arc<Shard>,
     clock: TestClock,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     socket: PathBuf,
 }
 
@@ -117,8 +119,16 @@ impl Scene {
         let dir = ferrobase_testlog::private_tempdir();
         let socket = dir.path().join("http.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        ferrobase_log::spawn(serve_http(listener, Arc::clone(&shard)));
-        Scene { shard, clock, _dir: dir, socket }
+        ferrobase_log::spawn(serve_http(listener, Arc::clone(&shard), own_uid(), None));
+        Scene { shard, clock, dir, socket }
+    }
+
+    /// One more HTTP socket of the same shard, served as a shard that runs as the uid `own` with `supervisor`.
+    fn socket_as(&self, own: u32, supervisor: Option<Supervisor>) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let socket = self.dir.path().join(format!("http-{own}-{}.sock", supervisor.map_or(0, |supervisor| supervisor.uid)));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let serving = ferrobase_log::spawn(serve_http(listener, Arc::clone(&self.shard), own, supervisor));
+        (socket, serving)
     }
 
     /// Opens `org`, and makes [`USER`], the owner of each note.
@@ -165,6 +175,47 @@ impl Notes for HttpConn {
         assert_eq!(answer.status, 200, "the read of {name} in {org}: {answer:?}");
         answer.body["note"].clone()
     }
+}
+
+/// The effective uid of the test process: the uid of each connection that a test makes.
+fn own_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+/// H9 (plan 9-3, Task 3 fix R2-1) [Security]: the HTTP socket trusts what its peer writes (the `Ferrobase-Org` header,
+/// and the forwarding headers of the trusted proxy), so it takes a connection only from the uid of the shard or the
+/// uid of the supervisor, as the config and listener sockets do (`supervisor_peer_ok`, plan 9-2 ruling 42). The
+/// non-root form: the test connects as its own uid to sockets of the same shard served as other uids. A shard of
+/// another uid with no supervisor, and one whose supervisor is a third uid, close a request with no byte. The twins: a
+/// shard of another uid whose supervisor is the uid of the test answers (421, as no org is open), and so does a shard
+/// of the uid of the test (also each other test). Mutation: no check of the peer answers the two refused requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_http_socket_takes_only_the_shard_or_the_supervisor_uid() {
+    use tokio::io::AsyncWriteExt as _;
+    let scene = Scene::start().await;
+    let (me, other, third) = (own_uid(), own_uid() + 1, own_uid() + 2);
+    let gid = nix::unistd::getegid().as_raw();
+    let request = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nFerrobase-Org: acme\r\nConnection: close\r\n\r\n";
+    for (own, supervisor, served) in [
+        (other, None, false),
+        (other, Some(Supervisor { gid, uid: third }), false),
+        (other, Some(Supervisor { gid, uid: me }), true),
+        (me, None, true),
+    ] {
+        let (socket, serving) = scene.socket_as(own, supervisor);
+        let mut stream = guarded("the connect", tokio::net::UnixStream::connect(&socket)).await.unwrap();
+        // A refused peer can be closed before the write: the write can fail with a broken pipe, and that is no fault.
+        let written = stream.write_all(request).await;
+        assert!(!served || written.is_ok(), "own {own}: {written:?}");
+        let answer = String::from_utf8_lossy(&read_all(&mut stream).await).into_owned();
+        if served {
+            assert!(answer.starts_with("HTTP/1.1 421 "), "own {own}, supervisor {supervisor:?}: {answer:?}");
+        } else {
+            assert_eq!(answer, "", "own {own}, supervisor {supervisor:?}");
+        }
+        serving.abort();
+    }
+    scene.stop().await;
 }
 
 /// H1 (ruling 18), in both directions: a note that acme writes is read only through `Ferrobase-Org: acme`, and a note

@@ -177,9 +177,9 @@ impl Scene {
         let shard = Arc::new(Shard::new(ShardSettings::default(), process_log_routes().clone(), convert_worker()));
         let dir = ferrobase_testlog::private_tempdir();
         let (http, listen) = (dir.path().join("http.sock"), dir.path().join("listen.sock"));
-        ferrobase_log::spawn(serve_http(tokio::net::UnixListener::bind(&http).unwrap(), Arc::clone(&shard)));
         // The shard runs as the uid of the test, as the shard of `ferrobase shard` with no supervisor.
         let own = nix::unistd::geteuid().as_raw();
+        ferrobase_log::spawn(serve_http(tokio::net::UnixListener::bind(&http).unwrap(), Arc::clone(&shard), own, None));
         ferrobase_log::spawn(serve_listen(tokio::net::UnixListener::bind(&listen).unwrap(), Arc::clone(&shard), own, None));
         Scene { shard, http, listen, _dir: dir }
     }
