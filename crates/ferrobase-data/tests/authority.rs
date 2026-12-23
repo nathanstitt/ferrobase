@@ -354,6 +354,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::query", Bound::User),
     ("database::Database::query_window", Bound::User),
     ("database::Database::query_ordered", Bound::User),
+    // Plan remote-cli-1, Task 2: a page of an ordered read with a start after a row, for the `records/query` route.
+    ("database::page_read::Database::query_page", Bound::User),
+    ("database::dry_run::Database::write_dry_run", Bound::User),
     ("database::Database::query_aggregate", Bound::User),
     ("database::Database::query_ids", Bound::User),
     ("database::Database::query_window_ids", Bound::User),

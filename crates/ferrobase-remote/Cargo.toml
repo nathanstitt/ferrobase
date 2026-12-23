@@ -1,0 +1,61 @@
+[package]
+name = "ferrobase-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# The integration tests are the modules of one binary (`tests/main.rs`).
+autotests = false
+description = "The client of `ferrobase remote`: it uses an app server over the network as a user. It has no dependency on the server crates."
+
+# Only `ferrobase-client-tls` and `ferrobase-spawn` of the workspace crates may come here (ruling 12; the test
+# `deps::no_server_crate` reads this file).
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+# The random bits of a ULID and of a write key.
+getrandom.workspace = true
+# The base 32 text of a write key.
+data-encoding.workspace = true
+# The contexts file (`contexts.toml`): read and written as TOML (ruling 13). `display` writes it.
+toml = { workspace = true, features = ["display", "serde"] }
+serde.workspace = true
+# Each credential in memory is erased on drop.
+zeroize.workspace = true
+# The keychain of the system (ruling 9, decision 10). Only this crate names it.
+keyring.workspace = true
+# The thread of each keychain call (ruling 12).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
+# `O_NOFOLLOW` of the private files.
+libc.workspace = true
+# The HTTP client (Task 7): rustls with the roots of the system (ruling 12, fact M27).
+reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+# The wait of `Retry-After` and the file of a streamed body.
+tokio.workspace = true
+# The type of a TLS failure in the source chain of an error (`tls_failed`).
+rustls.workspace = true
+
+# The owner check of the private files (`geteuid`, safe).
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }
+
+[dev-dependencies]
+tokio.workspace = true
+serde_json.workspace = true
+# `deps::no_server_crate` reads the `[dependencies]` of this crate's manifest.
+toml.workspace = true
+# The private configuration directories of the tests (mode 0700, `private_tempdir`).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The TLS server of `http::a_tls_failure_is_not_retried`, with a certificate that no system root signs.
+rcgen.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+
+[lints]
+workspace = true
