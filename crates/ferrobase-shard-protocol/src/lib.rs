@@ -1,11 +1,14 @@
-//! The messages of the three sockets of a shard (plan 9-1, rulings 6, 7, 18, 19 and 21): the serde types and the fixed
-//! names only, with no server code, so that the supervisor (part 9-2) uses the same types.
+//! The messages of the three sockets of a shard (plan 9-1, rulings 6, 7, 18, 19 and 21): the serde types, the fixed
+//! names and the org name rule only, with no server code. The shard (`ferrobase::shard::protocol` exports this crate
+//! again) and the router of part 9-2 use the same types; the router depends on this crate, not on `ferrobase` (plan
+//! 9-2, ruling 24).
 //!
 //! The config socket is HTTP/1.1 over a Unix socket with JSON bodies: `POST /shard/open` takes an [`OpenBody`] and gives
 //! an [`OpenAnswer`]; `POST /shard/close` takes a [`CloseBody`] and gives a [`CloseAnswer`]; `GET /shard/orgs` gives an
 //! [`OrgsAnswer`]; `GET /shard/stats` gives a [`ShardReport`]. `POST /org/read-only` takes a [`ReadOnlyBody`] and gives
 //! a [`ReadOnlyAnswer`]; `POST /org/snapshot` takes a [`SnapshotBody`] and gives a [`SnapshotAnswer`]; `GET /org/events`
-//! gives an [`EventsAnswer`]; each names its org with one [`ORG_HEADER`]. A refusal has a status that is not 2xx and an
+//! gives an [`EventsAnswer`]; each names its org with one [`ORG_HEADER`]. `POST /org/control` takes a [`ControlBody`],
+//! which names its org, and gives the answer of the control op. A refusal has a status that is not 2xx and an
 //! [`ErrorAnswer`].
 //!
 //! The listener socket carries raw connections (ruling 19). The first line of each one, of at most
@@ -48,6 +51,14 @@ pub const MAX_DRAIN_MS: u64 = 60_000;
 /// config socket.
 pub const ORG_HEADER: &str = "Ferrobase-Org";
 
+/// The header that marks an answer of the HTTP socket that the shard gave itself, not the app of an org: 421
+/// `misdirected` and 503 `closing` (plan 9-2, ruling R-7-1). The shard removes it from each answer of an app, so an app
+/// cannot set it. The router sends a request again only after a marked answer, and never passes the header on.
+pub const SHARD_ANSWER_HEADER: &str = "Ferrobase-Shard-Answer";
+
+/// The value of [`SHARD_ANSWER_HEADER`].
+pub const SHARD_ANSWER_VALUE: &str = "1";
+
 /// The first word of the first line of a connection on the listener socket (ruling 19).
 pub const PREAMBLE_WORD: &str = "FERROBASE-ORG";
 
@@ -63,6 +74,52 @@ pub const EVENTS_PATH: &str = "/org/events";
 
 /// The longest wait of one long poll of `/org/events` for an event, in ms (ruling 22).
 pub const EVENTS_WAIT_MS: u64 = 30_000;
+
+/// The path of one control op of an open org on the config socket (plan 9-2, ruling 42). The body is a [`ControlBody`];
+/// the answer is the answer of the control socket of the org, `{"ok": true, "result": …}` or `{"ok": false, "error":
+/// {code, message}}`. A refusal of the shard itself is an [`ErrorAnswer`]: `op_not_allowed` for an op that is not in
+/// [`CONTROL_OPS`], `unknown_org` for an org that is not open in the shard.
+pub const CONTROL_PATH: &str = "/org/control";
+
+/// The closed list of the ops of [`CONTROL_PATH`] (plan 9-2, ruling 42). Each other op is refused with `op_not_allowed`
+/// and runs nothing.
+pub const CONTROL_OPS: [&str; 5] = ["user.create", "user.set_superuser", "user.password_reset_link", "backup.now", "backup.list"];
+
+/// The most bytes of the body of [`CONTROL_PATH`].
+pub const MAX_CONTROL_BODY: usize = 64 * 1024;
+
+/// The body of `POST /org/control` (plan 9-2, ruling 42).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlBody {
+    /// The name of an open org of the shard.
+    pub org: String,
+    /// The op, one of [`CONTROL_OPS`].
+    pub op: String,
+    /// The arguments of the op, as the control socket of the org takes them.
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// The org and the op only: the arguments can hold a password.
+impl std::fmt::Debug for ControlBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlBody").field("org", &self.org).field("op", &self.op).finish_non_exhaustive()
+    }
+}
+
+/// The longest name of an org: a DNS label.
+pub const MAX_ORG_NAME: usize = 63;
+
+/// True when `text` is the name of an org (plan 9-1, ruling 4): `^[a-z0-9][a-z0-9-]{0,62}$`, a DNS label, because the
+/// supervisor uses it as a host label and as a directory name.
+#[must_use]
+pub fn is_org_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let first = bytes.first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let rest = bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-');
+    first && rest && bytes.len() <= MAX_ORG_NAME
+}
 
 /// The first line of a connection on the listener socket for the listener `listener` (`<package>.<name>`) of the org
 /// `org`, with the address of the client and the TLS server name that it sent (`None`: `-`).
@@ -231,7 +288,7 @@ pub struct ErrorBody {
     /// `stopping`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`,
     /// `invalid_config`,
     /// `open_failed`, `stop_failed`, `not_open`, `not_read_only`, `read_only_failed` or `snapshot_failed`; `closing` for a
-    /// request of a closing org.
+    /// request of a closing org; `op_not_allowed` and `unknown_org` for `POST /org/control`.
     pub code: String,
     /// A text for the operator.
     pub message: String,

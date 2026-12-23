@@ -259,7 +259,7 @@ impl Auth {
                 };
                 record_in(tx, "user.renamed", fields)
             })
-            .map_err(storage)?;
+            .map_err(crate::ops::storage_or_seat)?;
         let found = self.db.auth_read(move |conn| user_row(conn, &user)).map_err(storage)?;
         found.map(|(view, _)| view).ok_or_else(session_ended)
     }
@@ -515,7 +515,7 @@ fn token_write_error(refusal: &Refusal, error: WriteError) -> AuthError {
         if matches!(error, WriteError::NotFound { .. }) || error.to_string().contains("UNIQUE constraint failed") {
             invalid_token()
         } else {
-            storage(error)
+            crate::ops::storage_or_seat(error)
         }
     })
 }

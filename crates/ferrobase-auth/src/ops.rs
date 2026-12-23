@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
-use ferrobase_data::{Clock, CollectionName, Database, Op, Row, Value as DataValue, WriteError};
+use ferrobase_data::{Clock, CollectionName, Database, Op, Row, SeatActor, SeatCause, SeatKind, Value as DataValue, WriteError};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,10 @@ pub(crate) fn last_owner() -> AuthError {
 /// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`. The aborts of spec
 /// 6a become `user_deleted` (409) and `user_delete_refused` (403).
 pub(crate) fn map_guard(error: WriteError) -> AuthError {
+    // First: the app's message of a seat refusal is free text, which the text matches below must not read.
+    if let Some(seat) = seat_error(&error) {
+        return seat;
+    }
     match &error {
         WriteError::NotFound { .. } => not_found(),
         WriteError::Conflict { .. } => conflict("a user with this id exists"),
@@ -163,6 +167,46 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
         _ if error.to_string().contains("UNIQUE constraint failed") => conflict("the email or the username is in use"),
         _ => storage(error),
     }
+}
+
+/// The auth error of a seat error of the data layer (gap G62), else `None`: `seat_refused` (402) with the app's message,
+/// which the data layer caps, and `seat_check_failed` (503) when the seat rule could not be checked.
+pub(crate) fn seat_error(error: &WriteError) -> Option<AuthError> {
+    match error {
+        WriteError::SeatRefused { message } => Some(AuthError::new("seat_refused", 402, message.clone())),
+        WriteError::SeatCheckFailed => Some(AuthError::new("seat_check_failed", 503, error.to_string())),
+        _ => None,
+    }
+}
+
+/// The error of a system write that only maps a seat error ([`seat_error`]); each other error is `storage`.
+pub(crate) fn storage_or_seat(error: WriteError) -> AuthError {
+    seat_error(&error).unwrap_or_else(|| storage(error))
+}
+
+/// The cause of the seat check of an update of `users` by `actor`. The data layer gives an update its kind from the
+/// change (`enable`, `role`, `superuser`) and ignores the kind of the cause, so the kind here is only a placeholder.
+fn update_cause(actor: &Actor) -> SeatCause {
+    seat_cause(actor, SeatKind::Create)
+}
+
+/// The cause of the seat check of a system write of `users` by `actor`: `kind` is the kind of an insert. An update
+/// uses [`update_cause`].
+pub(crate) fn seat_cause(actor: &Actor, kind: SeatKind) -> SeatCause {
+    let actor = match actor {
+        Actor::User { id, .. } => SeatActor::User(id.clone()),
+        Actor::Cli { .. } => SeatActor::Cli,
+        Actor::System => SeatActor::System,
+        // The name of a registered package always parses; the actor only informs the hook, so a name that does not
+        // parse is the system and refuses nothing by itself.
+        Actor::Package { name } => ferrobase_data::PackageName::parse(name).map_or(SeatActor::System, SeatActor::Package),
+    };
+    SeatCause { kind, actor }
+}
+
+/// The `first` of a seated system write with no check before its ops.
+pub(crate) fn no_check(_: &Transaction<'_>) -> Result<(), WriteError> {
+    Ok(())
 }
 
 /// The check of `act` of `actor` on the user `target` inside a write ([`check_in`], review 20, item 1), for
@@ -417,7 +461,8 @@ impl Auth {
     /// has its value already writes nothing. Returns the view and the count of the sessions that ended.
     ///
     /// A disable of the last enabled user of the owner role `auth.firstRole` is `last_owner` (plan mail-1b, ruling 8),
-    /// checked inside the write.
+    /// checked inside the write. An enable, a role change or a superuser grant runs the app's seat check in the write,
+    /// with `actor` as the actor: a refusal is `seat_refused` (402), a failed check `seat_check_failed` (503).
     pub(crate) fn update_user(&self, actor: &Actor, id: &str, patch: &UserPatch, source: &Source) -> AuthResult<(UserView, usize)> {
         self.update_user_with(actor, id, patch, source, None).map(|(view, ended, _)| (view, ended))
     }
@@ -516,9 +561,10 @@ impl Auth {
                 Ok(())
             }
         };
+        let cause = update_cause(&actor);
         let ended = self
             .db
-            .system_write_checked(first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
+            .system_write_seated(cause, first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
                 let target_id = ferrobase_data::UserId::from(target.clone());
                 let mut ended = match disable {
                     Some(true) => auth.end_all_in(tx, &target_id, "disabled", now)?,
@@ -581,13 +627,25 @@ pub struct UserPatch {
 
 /// `user.create` (spec 26.2, 26.3): a user with a password (hashed here) or an imported Argon2id PHC text. It is
 /// idempotent (N7): a user with this email and the same values is success with `created: false`; other values are
-/// `conflict`, with no change. The first superuser writes `setup.completed`.
+/// `conflict`, with no change. The first superuser writes `setup.completed`. The seat check of the app runs with the kind
+/// `create` (`invite` for `invite: true`).
 ///
 /// # Errors
 ///
 /// `invalid_request` (no or two password fields, `invite`, an id that is not a ULID, a hash that fails its check, a
-/// bad name), `invalid_email`, `invalid_username`, `invalid_role`, `weak_password`, `conflict`, `busy`, `storage`.
+/// bad name), `invalid_email`, `invalid_username`, `invalid_role`, `weak_password`, `conflict`, `seat_refused`,
+/// `seat_check_failed`, `busy`, `storage`.
 pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthResult<UserCreated> {
+    user_create_as(auth, actor, args, SeatKind::Create).await
+}
+
+/// [`user_create`] with the seat kind `kind` of the insert of a password user: a seed gives `seed`. An invite keeps the
+/// kind `invite`.
+///
+/// # Errors
+///
+/// As [`user_create`].
+pub async fn user_create_as(auth: &Auth, actor: &Actor, args: UserCreate, kind: SeatKind) -> AuthResult<UserCreated> {
     let email = names::email(&args.email)?;
     let username = args.username.as_deref().map(names::username).transpose()?;
     if let Some(name) = &args.name {
@@ -693,10 +751,11 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
     if let Some(name) = &args.name {
         row.insert("name".to_string(), DataValue::Text(name.clone()));
     }
-    let (actor, superuser, target) = (actor.clone(), args.superuser, id.clone());
+    let (cause, actor, superuser, target) = (seat_cause(actor, kind), actor.clone(), args.superuser, id.clone());
     auth.blocking(move |auth| {
+        let ops = vec![Op::Insert { collection: users()?, row }];
         auth.db
-            .system_write(vec![Op::Insert { collection: users()?, row }], move |tx| {
+            .system_write_seated(cause, no_check, ops, move |tx| {
                 tx.execute(
                     "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![target, email, username, phc, now],
@@ -761,7 +820,8 @@ pub struct SeedUserReset {
 ///
 /// # Errors
 ///
-/// `not_found`, `conflict`, `weak_password`, `invalid_email`, `busy`, `storage`.
+/// `not_found`, `conflict`, `weak_password`, `invalid_email`, `seat_refused` and `seat_check_failed` (an enable, a role
+/// change or a superuser grant that the app's seat check refuses), `busy`, `storage`.
 pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> AuthResult<SeedUserReset> {
     let email = names::email(&values.email)?;
     let username = values.username.as_deref().map(names::username).transpose()?;
@@ -831,9 +891,10 @@ pub async fn seed_user_reset(auth: &Auth, id: &str, values: SeedUserValues) -> A
     let ended = auth
         .blocking(move |auth| {
             auth.admin_write_step();
+            let cause = update_cause(&Actor::System);
             let (_, ended) = auth
                 .db
-                .system_write(ops, move |tx| {
+                .system_write_seated(cause, no_check, ops, move |tx| {
                     let user = ferrobase_data::UserId::from(target.clone());
                     let mut ended = Vec::new();
                     if email_changed {
@@ -1214,6 +1275,63 @@ pub fn app_password_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&s
     Ok(revoked)
 }
 
+/// `api_token.create` (`ferrobase auth api-token create`, remote-cli ruling 18): a new API token of a user that the
+/// operator makes, for the actor `cli` only. The answer holds the token text this one time.
+///
+/// # Errors
+///
+/// `not_allowed` (an actor that is not `cli`), `not_found`, `invalid_request`, `invalid_scope`, `too_many_tokens`,
+/// `storage`.
+pub fn api_token_create(
+    auth: &Auth,
+    actor: &Actor,
+    user: &str,
+    args: crate::api_tokens::CliNewToken,
+) -> AuthResult<crate::api_tokens::CreatedApiToken> {
+    crate::api_tokens::cli_only(actor)?;
+    let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    auth.api_token_create_by(actor, &id, args)
+}
+
+/// `api_token.list` (`ferrobase auth api-token list`): the live API tokens of a user, oldest first, with no secret. For
+/// the actor `cli` only.
+///
+/// # Errors
+///
+/// `not_allowed` (an actor that is not `cli`), `not_found`, `storage`.
+pub fn api_token_list(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<Vec<crate::api_tokens::ApiTokenView>> {
+    crate::api_tokens::cli_only(actor)?;
+    let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    auth.api_tokens(&id)
+}
+
+/// `api_token.revoke` (`ferrobase auth api-token revoke`): revokes the API token `id` of a user, or each one when `id`
+/// is `None`, each with the event `api_token.revoked` of the actor; their sockets close. For the actor `cli` only.
+/// Returns the count; 0 for an id that is unknown, of another user, or revoked already.
+///
+/// # Errors
+///
+/// `not_allowed` (an actor that is not `cli`), `not_found`, `storage`.
+pub fn api_token_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&str>) -> AuthResult<usize> {
+    crate::api_tokens::cli_only(actor)?;
+    let target = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    let which = id.map_or(crate::api_tokens::WhichToken::All, crate::api_tokens::WhichToken::One);
+    auth.api_token_revoke(&target, which, actor)
+}
+
+/// `user.password_reset_link` (plan 9-2, owner answer Q1): a reset token of the user, as R45 makes it, with no mail.
+/// The answer `{token, link, expiresAt}` is the only copy of the token; `link` is `None` when the app set no URL
+/// template of the kind. An invited user is refused: only the invite makes an invited user active.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `conflict` (the user is invited), `user_disabled`, `storage`.
+pub fn user_password_reset_link(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<InviteAnswer> {
+    let id = auth.resolve_user(user)?;
+    let issued = auth.password_reset_link_from(actor, &id, SendMail::default(), &cli_source())?;
+    Ok(InviteAnswer::from(issued))
+}
+
 /// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
 /// each session and pending step ends, each open mail token goes, with the event `mfa.reset` of the actor and the notice
 /// mail `MfaReset` to the user. The CLI may do it to each user, a superuser too. Returns the count of the sessions that
@@ -1560,5 +1678,16 @@ mod tests {
             let error = map_guard(WriteError::Storage(abort.to_string()));
             assert_eq!((error.code, error.status), (code, status), "{abort}");
         }
+    }
+
+    /// Gap G62: a seat refusal keeps the app's message and the code `seat_refused` (402), also when the message holds the
+    /// name of an abort; a failed seat check is `seat_check_failed` (503).
+    #[test]
+    fn map_guard_keeps_the_seat_errors() {
+        let message = "last_owner: UNIQUE constraint failed: the plan is full";
+        let refused = map_guard(WriteError::SeatRefused { message: message.to_string() });
+        assert_eq!((refused.code, refused.status, refused.message.as_str()), ("seat_refused", 402, message));
+        let failed = map_guard(WriteError::SeatCheckFailed);
+        assert_eq!((failed.code, failed.status), ("seat_check_failed", 503));
     }
 }

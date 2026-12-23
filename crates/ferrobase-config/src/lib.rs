@@ -2,6 +2,7 @@
 //! (docs/specs/2026-12-12-services-1e-design.md, section 5).
 
 mod app_keys;
+mod cron_spec;
 mod env;
 #[cfg(unix)]
 mod file;
@@ -10,7 +11,9 @@ mod layers;
 mod registry;
 
 pub use app_keys::{AppKey, NotAnObject, app_key, unknown_app_key};
-pub use env::{EnvSource, EnvValues};
+// `ferrobase_js` exports these again; the router of plan 9-2 uses them with no JS engine (prep R-6).
+pub use cron_spec::{CronError, CronSpec};
+pub use env::{EnvSource, EnvValues, unquoted_env_value};
 #[cfg(unix)]
 pub use file::{CONFIG_FILE, ConfigFile, FileRule, FileValue, MAX_CONFIG_BYTES, read_checked_file};
 #[cfg(unix)]

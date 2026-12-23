@@ -384,10 +384,13 @@ enum Command {
     },
     /// Serve many orgs in one process, for a supervisor (plan 9-1). The shard holds no list of orgs: the supervisor opens
     /// and closes each org over the config socket (HTTP/1.1 over a Unix socket: POST /shard/open, POST /shard/close,
-    /// GET /shard/orgs, GET /shard/stats, POST /org/read-only, POST /org/snapshot, GET /org/events). The HTTP socket takes
-    /// the requests of the orgs (one Ferrobase-Org header each); the listener socket takes the connections of the
-    /// listeners of their Rust packages (a FERROBASE-ORG first line each). The directory of each socket must exist with
-    /// the mode 0700 and belong to the user of the shard; each socket gets the mode 0600. When the three sockets accept,
+    /// GET /shard/orgs, GET /shard/stats, POST /org/read-only, POST /org/snapshot, GET /org/events, POST /org/control). The
+    /// HTTP socket takes the requests of the orgs (one Ferrobase-Org header each); the listener socket takes the
+    /// connections of the listeners of their Rust packages (a FERROBASE-ORG first line each). The directory of each socket
+    /// must exist with the mode 0700 and belong to the user of the shard; each socket gets the mode 0600. With
+    /// --supervisor-gid and --supervisor-uid (both or neither), the directory must have the mode 0710 and the supervisor
+    /// group, each socket gets the mode 0660 and that group, and the config socket takes only the uid of the shard and the
+    /// supervisor uid. When the three sockets accept,
     /// stdout has one ready line, `{"event":"ready","configSocket":…,"httpSocket":…,"listenSocket":…}`. SIGTERM and SIGINT
     /// close each org in order, then exit 0. Exit 70: the stop of an org failed, the writer of an org died, or the kept
     /// runtimes of all orgs passed shard.maxKeptRuntimes. Exit 1: a failure at start. The lines of the shard itself (with
@@ -406,6 +409,14 @@ enum Command {
         /// log.sentry.environment or log.sentry.sampleRate of the Sentry of the shard.
         #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
         set: Vec<(String, String)>,
+        /// The group of a supervisor that runs as another user (give --supervisor-uid too): the socket directory must
+        /// have the mode 0710 and this group, and each socket gets the mode 0660 and this group.
+        #[arg(long, value_name = "GID")]
+        supervisor_gid: Option<u32>,
+        /// The uid of a supervisor that runs as another user (give --supervisor-gid too): the config socket takes
+        /// connections of this uid and of the uid of the shard only.
+        #[arg(long, value_name = "UID")]
+        supervisor_uid: Option<u32>,
         /// Each boot of an org logs `org_boot_held` and waits for a line on stdin.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
@@ -503,6 +514,18 @@ enum Command {
     Push {
         #[command(subcommand)]
         command: PushCli,
+    },
+    /// Use an app server over the network as a user: sign in, read and write records, call functions, send files.
+    /// `ferrobase remote --help` lists the commands. stdout holds the result only; with --json it holds exactly one JSON
+    /// document, also for an error: {"error": {code, message, hint, status, requestId}}. Exit 0: success. 1: a
+    /// failure. 2: a usage error. 3: a decision flag is needed. 4: not signed in. 5: not allowed. 6: not found. 7:
+    /// refused. 8: not available, try again later. 9: the result is not known.
+    #[command(disable_help_flag = true)]
+    Remote {
+        /// The arguments of the remote command. `ferrobase_remote::run` parses them, so that a usage error with --json
+        /// is one JSON document too.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
     },
     /// The worker process of the document converter. `main` runs it before it parses anything (see
     /// `ferrobase_convert::worker`), so this variant exists only to keep the command out of `--help` and to make a stray
@@ -1378,6 +1401,8 @@ impl Command {
                 | PushCli::Test { json, .. }
                 | PushCli::Captured { json, .. } => *json,
             },
+            // The remote client writes its own JSON documents, also for an error.
+            Command::Remote { .. } => false,
             _ => false,
         }
     }
@@ -1425,7 +1450,8 @@ impl Command {
             | Command::Push { .. }
             | Command::ConvertWorker
             | Command::Seed { .. }
-            | Command::Auth { .. } => "warn",
+            | Command::Auth { .. }
+            | Command::Remote { .. } => "warn",
         }
     }
 
@@ -1680,6 +1706,20 @@ fn main() -> ExitCode {
     if let Some(code) = ferrobase::utc_zone::exec_on_utc() {
         return code;
     }
+    // A shard closes each inherited descriptor above 2 before its runtime, with one thread and before any package or JS
+    // code: an org's code, a convert worker or another child must not get a descriptor that the parent leaked (plan 9-2,
+    // checklist 41, ruling R-6-D1b). The router passes no descriptor on purpose (the shard binds its own sockets), so
+    // there is no list of descriptors to keep; a parent that passes one later must add that list here.
+    // The order of the first steps of `main` (plan 9-2, R-9-UTC): the convert-worker check, then the re-exec with
+    // `TZ=UTC` above, then this close. The exec of `exec_on_utc` (`Command::exec`) keeps each inherited descriptor as it
+    // is (it sets no close-on-exec flag on one and closes none), so after an exec the close still sees them. The router
+    // starts each shard with `TZ=UTC`, so a shard of the router does not exec there.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("shard"))
+        && let Err(error) = ferrobase_spawn::close_inherited_fds()
+    {
+        eprintln!("error: the shard cannot close its inherited descriptors: {error}");
+        return ExitCode::FAILURE;
+    }
     // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
     // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
     // it with a log line.
@@ -1774,6 +1814,8 @@ async fn run(
             http_socket,
             listen_socket,
             set,
+            supervisor_gid,
+            supervisor_uid,
             #[cfg(feature = "test-support")]
             test_hold_boot,
             #[cfg(feature = "test-support")]
@@ -1794,7 +1836,8 @@ async fn run(
             };
             #[cfg(not(feature = "test-support"))]
             let seams = ferrobase::shard::ShardSeams::default();
-            let args = ferrobase::shard::ShardArgs { config_socket, http_socket, listen_socket, set, seams };
+            let supervisor = ferrobase::shard::Supervisor::from_flags(supervisor_gid, supervisor_uid)?;
+            let args = ferrobase::shard::ShardArgs { config_socket, http_socket, listen_socket, set, supervisor, seams };
             let code = ferrobase::shard::run(args, routes).await?;
             Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
         }
@@ -2138,6 +2181,11 @@ async fn run(
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
+        // The client writes stdout and stderr itself (it streams); the outcome has the code only.
+        Command::Remote { args } => {
+            let code = ferrobase_remote::run(args, ferrobase_remote::Env::process(), ferrobase_remote::Io::process()).await;
+            Ok(Outcome { code, stdout: String::new(), stderr: String::new() })
+        }
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,

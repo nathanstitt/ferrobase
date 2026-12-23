@@ -36,6 +36,8 @@ function resetTimers() {
 function checkTimers(name) {
     if (!native.inCall()) throw unavailable(name, AT_LOAD)
     if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit') throw unavailable(name, TIMERS_IN_A_HOOK)
+    // A seat rule leaves `callKind` as the call around it left it (`runSeat`), so it is read from its own count.
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     if (callKind === 'migrationStep') throw unavailable(name, TIMERS_IN_A_STEP)
     if (openTransactions > 0) throw unavailable(name, TIMERS_IN_A_TRANSACTION)
 }

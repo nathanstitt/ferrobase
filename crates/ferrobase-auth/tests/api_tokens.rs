@@ -18,7 +18,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// The status and the error code of `reply` (an empty code for an answer with none).
-fn answer(reply: &Reply) -> (u16, String) {
+pub(crate) fn answer(reply: &Reply) -> (u16, String) {
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     (reply.status, body["error"]["code"].as_str().unwrap_or_default().to_string())
 }
@@ -29,10 +29,10 @@ async fn create(auth: &TestAuth, access: &str, body: &Value) -> Reply {
 }
 
 /// A token that R30 made: its text and its id.
-struct Made {
-    token: String,
-    id: String,
-    expires_at: Option<i64>,
+pub(crate) struct Made {
+    pub(crate) token: String,
+    pub(crate) id: String,
+    pub(crate) expires_at: Option<i64>,
 }
 
 /// The token of an R30 answer.
@@ -47,7 +47,7 @@ fn made(reply: &Reply) -> Made {
 }
 
 /// A new session of `user` and a token with `scopes` that it makes (30 days).
-async fn token_of(auth: &TestAuth, user: &TestUser, scopes: &[&str]) -> (Signed, Made) {
+pub(crate) async fn token_of(auth: &TestAuth, user: &TestUser, scopes: &[&str]) -> (Signed, Made) {
     let signed = auth.sign_in(user).await;
     let reply = create(auth, &signed.access_token, &json!({"name": "a script", "scopes": scopes, "expiresInDays": 30})).await;
     let made = made(&reply);
@@ -60,7 +60,7 @@ async fn me(auth: &TestAuth, token: &str) -> Reply {
 }
 
 /// R29 of the session `access`: the list.
-async fn list(auth: &TestAuth, access: &str) -> Vec<Value> {
+pub(crate) async fn list(auth: &TestAuth, access: &str) -> Vec<Value> {
     let reply = auth.http().with_bearer(access).get("/api/auth/tokens").await;
     assert_eq!(reply.status, 200, "{reply:?}");
     reply.json()["tokens"].as_array().unwrap_or_else(|| panic!("no tokens: {reply:?}")).clone()
@@ -90,7 +90,7 @@ async fn gets_commit(client: &mut Client, seq: u64) {
 }
 
 /// A socket of the API token `token`, subscribed to `users`.
-async fn held(auth: &TestAuth, token: &str) -> Client {
+pub(crate) async fn held(auth: &TestAuth, token: &str) -> Client {
     let (mut client, ready) = auth.socket(token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
@@ -317,8 +317,8 @@ async fn call_route(client: &HttpClient, method: &str, path: &str, target: &str,
 
 /// Spec 22 and 28 `api_token_limits`: the test reads `ROUTES`. With a token of each set of scopes (of a superuser), each
 /// route that reads a bearer is refused (`not_allowed`, or `insufficient_scope` when the token lacks a scope that the
-/// route takes), except where the token has each scope of its `api_token` column. R6 and R39 pass with the right scopes; R30 (a token
-/// cannot make a token), each `step` route, R9 and R12 are refused.
+/// route takes), except where the token has each scope of its `api_token` column. R6 and R39 pass with the right
+/// scopes, and R55 with each scope; R30 (a token cannot make a token), each `step` route, R9 and R12 are refused.
 #[tokio::test]
 async fn api_token_limits() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -333,9 +333,12 @@ async fn api_token_limits() {
         })
         .collect();
     assert!(routes.len() > 20, "the routes that read a bearer: {}", routes.len());
-    for id in ["R6", "R9", "R12", "R29", "R30", "R31", "R32", "R39"] {
+    for id in ["R6", "R9", "R12", "R29", "R30", "R31", "R32", "R39", "R55", "R56"] {
         assert!(routes.iter().any(|route| route.id == id), "{id}");
     }
+    // R56 revokes the token of the request, so a call of it would end the token of this loop; `token_current`
+    // (C3) covers it.
+    let routes: Vec<_> = routes.into_iter().filter(|route| route.id != "R56").collect();
     for scopes in [vec!["read"], vec!["write"], vec!["admin"], vec!["read", "admin"], vec!["read", "write", "admin"]] {
         let (_, made) = token_of(&auth, &root, &scopes).await;
         let client = auth.http().with_bearer(&made.token);
@@ -343,11 +346,13 @@ async fn api_token_limits() {
             let reply = call_route(&client, route.method.as_str(), route.path, &target.id, &target_session).await;
             let (status, code) = answer(&reply);
             let what = format!("{} {} with {scopes:?}", route.id, route.path);
+            // `Some(&[])`: each scope passes.
             let needed: Option<&[&str]> = match route.api_token {
                 ApiTokenUse::No => None,
                 ApiTokenUse::Read => Some(&["read"]),
                 ApiTokenUse::Admin => Some(&["admin"]),
                 ApiTokenUse::ReadAdmin => Some(&["read", "admin"]),
+                ApiTokenUse::AnyScope => Some(&[]),
             };
             match needed {
                 None => assert_eq!((status, code.as_str()), (403, "not_allowed"), "{what}: {reply:?}"),
@@ -357,7 +362,7 @@ async fn api_token_limits() {
                 Some(_) => {
                     assert!(!["not_allowed", "insufficient_scope", "invalid_token"].contains(&code.as_str()), "{what}: {reply:?}");
                     assert!(status < 500, "{what}: {reply:?}");
-                    if ["R6", "R39"].contains(&route.id) {
+                    if ["R6", "R39", "R55"].contains(&route.id) {
                         assert_eq!(status, 200, "{what}: {reply:?}");
                     }
                 }
@@ -371,7 +376,7 @@ async fn api_token_limits() {
 }
 
 /// The close of `client` with 4003, and `token` refused on HTTP after it.
-async fn assert_ended(auth: &TestAuth, client: &mut Client, token: &str, code: &str) {
+pub(crate) async fn assert_ended(auth: &TestAuth, client: &mut Client, token: &str, code: &str) {
     auth.user_changes_settled().await;
     assert_eq!(client.close_before_pong().await, Some(4003), "the socket closes");
     let reply = me(auth, token).await;

@@ -142,6 +142,7 @@ serverCode.failedJobRetentionDays Deployment Org false --failed-job-retention-da
 serverCode.guardLimitMs Deployment Org false --guard-limit-ms ignored
 serverCode.hookDepth Deployment Org false --hook-depth ignored
 serverCode.hookLimitMs Deployment Org false --hook-limit-ms ignored
+serverCode.hookWallLimitMs Deployment Org false --hook-wall-limit-ms ignored
 serverCode.jobAttempts Deployment Org false --job-attempts ignored
 serverCode.jobConcurrency Deployment Org false --job-concurrency ignored
 serverCode.jobRetryBaseMs Deployment Org false --job-retry-base-ms ignored

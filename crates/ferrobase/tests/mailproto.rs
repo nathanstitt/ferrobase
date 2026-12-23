@@ -9,6 +9,7 @@
 use crate::common;
 
 use std::{
+    collections::BTreeSet,
     io::{BufRead as _, BufReader, Read as _},
     net::TcpStream,
     path::Path,
@@ -172,7 +173,10 @@ fn the_route_is_for_managers() {
     let manager_session = server.sign_in(&manager);
     let answer = server.call("POST", RECONCILE, &[("Authorization", &manager_session.bearer())], "");
     assert_eq!(answer.status, 200, "{}", answer.body);
-    let expected = json!({"profiles": 2, "mailboxes": 2, "added": 0, "removed": 0, "moved": 0, "counters": 0, "drafts": 0});
+    let keys: BTreeSet<String> = answer.json().as_object().expect("an object").keys().cloned().collect();
+    let expected_keys = BTreeSet::from(["profiles", "mailboxes", "added", "removed", "moved", "counters"].map(String::from));
+    assert_eq!(keys, expected_keys, "the route answer has exactly these keys");
+    let expected = json!({"profiles": 2, "mailboxes": 2, "added": 0, "removed": 0, "moved": 0, "counters": 0});
     assert_eq!(answer.json(), expected);
 
     let member_session = server.sign_in(&member);

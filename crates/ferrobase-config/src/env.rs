@@ -59,6 +59,19 @@ impl EnvValues {
     }
 }
 
+/// The value of a `NAME=value` line of an env file as the core reads it: the text with one pair of matching quotes
+/// (`"` or `'`) removed. The env file reader of the core and the redaction of the router both use it, so that both see
+/// the same value.
+#[must_use]
+pub fn unquoted_env_value(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
 /// The entries of `map` whose names start with `FERROBASE_`.
 fn ours(map: BTreeMap<String, String>) -> BTreeMap<String, Zeroizing<String>> {
     map.into_iter().filter(|(name, _)| name.starts_with("FERROBASE_")).map(|(name, value)| (name, Zeroizing::new(value))).collect()
