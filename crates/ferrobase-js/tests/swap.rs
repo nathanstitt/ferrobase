@@ -345,12 +345,7 @@ impl Server {
         let dir = ferrobase_testlog::private_tempdir();
         let clock = TestClock::at(START_MS);
         let job_settings = JobSettings { concurrency: 1, ..JobSettings::for_pool(&settings) };
-        let options = Options {
-            durability: Durability::Off,
-            hook_timer: timer,
-            clock: Arc::new(clock.clone()),
-            ..Options::default()
-        };
+        let options = Options { durability: Durability::Off, hook_timer: timer, clock: Arc::new(clock.clone()), ..Options::default() };
         let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
         let ddl = data_support::ddl(&schema());
         db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

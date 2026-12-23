@@ -99,11 +99,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     std::fs::set_permissions(dir.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

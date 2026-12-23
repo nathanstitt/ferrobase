@@ -235,8 +235,7 @@ impl Jobs {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
         let registrations = source().registrations();
-        let recovered =
-            database.recover_jobs(settings.kind, &|package, name| attempts_limit(&registrations, &settings, package, name))?;
+        let recovered = database.recover_jobs(settings.kind, &|package, name| attempts_limit(&registrations, &settings, package, name))?;
         if recovered > 0 {
             match settings.kind {
                 RunnerKind::Job => tracing::info!(recovered, "the runs that a stop cut go back to waiting"),

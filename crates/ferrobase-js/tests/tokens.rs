@@ -104,12 +104,7 @@ fn server_with(code: &str, key: Option<Arc<dyn TokenKey>>) -> Server {
     };
     let dir = ferrobase_testlog::private_tempdir();
     let clock = TestClock::at(START_MS);
-    let options = Options {
-        durability: Durability::Off,
-        hook_timer: timer.clone(),
-        clock: Arc::new(clock.clone()),
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, hook_timer: timer.clone(), clock: Arc::new(clock.clone()), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();

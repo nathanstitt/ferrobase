@@ -1369,8 +1369,7 @@ impl Place {
                     // A route call stays on the generation whose table it matched (ruling 31), a registry entry on the
                     // generation of its consumer call (ruling 7), and a listener call on the generation of its connection
                     // (spec 8.9); a job and an `after` run go to the current generation (ruling 3 of g88).
-                    let only =
-                        (class.is_route() || class == Class::Registry || class == Class::Listener).then_some(self.generation.number);
+                    let only = (class.is_route() || class == Class::Registry || class == Class::Listener).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]

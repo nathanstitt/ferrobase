@@ -619,11 +619,10 @@ async fn an_edited_hook_ends_its_pending_row_as_gone() {
     assert!(server.after_rows().is_empty(), "the gone run is done");
     let gone = server.events("after_hook_gone");
     assert_eq!(gone.len(), 1, "{gone:?}");
-    assert_eq!((field(&gone[0], "collection"), field(&gone[0], "operation"), field(&gone[0], "ordinal")), (
-        "notes/notes".to_string(),
-        "create".to_string(),
-        "0".to_string()
-    ));
+    assert_eq!(
+        (field(&gone[0], "collection"), field(&gone[0], "operation"), field(&gone[0], "ordinal")),
+        ("notes/notes".to_string(), "create".to_string(), "0".to_string())
+    );
 }
 
 /// Ruling 3 of g88: a row whose hook the current table no longer has ends `done` with `after_hook_gone` (`info`, with
@@ -674,7 +673,9 @@ jobs.define('tick', () => {})
     }
     support::settle(&jobs).await;
     let state: (String, i64) = db
-        .read_for_tests(|conn| conn.query_row("SELECT state, attempts FROM _jobs WHERE kind = 'after'", [], |row| Ok((row.get(0)?, row.get(1)?))))
+        .read_for_tests(|conn| {
+            conn.query_row("SELECT state, attempts FROM _jobs WHERE kind = 'after'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
         .unwrap();
     assert_eq!(state, ("waiting".to_string(), 0), "the job runner did not claim the after row");
     assert!(db.find_records(&Authority::Full, &authors(), None, &[], None).unwrap().is_empty());
@@ -699,8 +700,11 @@ async fn a_due_after_row_does_not_wake_the_job_runner_in_a_loop() {
     support::settle(&jobs).await;
     assert_eq!(jobs.ended(), 0);
     assert!(events.named("job_claim_failed").is_empty());
-    let waiting: i64 =
-        db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs WHERE kind = 'after' AND state = 'waiting'", [], |row| row.get(0))).unwrap();
+    let waiting: i64 = db
+        .read_for_tests(|conn| {
+            conn.query_row("SELECT count(*) FROM _jobs WHERE kind = 'after' AND state = 'waiting'", [], |row| row.get(0))
+        })
+        .unwrap();
     assert_eq!(waiting, 1, "the row of the create hook waits, unclaimed");
     drop((jobs, pool, db, clock, dir));
 }

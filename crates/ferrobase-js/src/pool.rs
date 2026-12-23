@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
-    HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
-    TxReply, TxRequest, TxServer, User, WriteError, write_error,
+    Authority, Busy, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession,
+    HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply,
+    TxRequest, TxServer, User, WriteError, write_error,
 };
 
 use crate::auth_events::AppAuthEvents;
@@ -1242,7 +1242,6 @@ impl Pool {
         *self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
         receiver
     }
-
 
     /// Sets or clears a hold of the attempts of the shared calls before they handle the end of their thread (the events
     /// of the call closed): a step of a test that forces the order of a thread end and the restart of its slot.
