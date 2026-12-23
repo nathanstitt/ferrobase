@@ -2280,7 +2280,7 @@ A data directory made before this version has a `_jobs` table with no package: d
 
 ## DAV
 
-The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. In this version `dav` serves files only. CalDAV and CardDAV come in later versions.
+The Rust package `dav` (crate `ferrobase-pkg-dav`, Cargo feature `pkg-dav`) serves WebDAV (RFC 4918, class 1 and 2) on the HTTP port of the server. The default build has the feature. A file client (Finder, DAVx5, litmus) signs in with HTTP Basic and reads and writes rows of the app as the signed-in user. A calendar client (Apple Calendar, Thunderbird, DAVx5) reads and writes events and tasks the same way. In this version `dav` serves files (`dav.files`) and calendars (CalDAV, RFC 4791, `dav.calendars`; see "CalDAV" below). CardDAV and scheduling come in later versions.
 
 **Install.** A JS package that gives an entry to a `dav.*` registry names `dav` in `peerVersions`. The server then installs `dav` at start (see "Rust packages"). `dav` has no required key, so it is active when it is installed. With no entry, each home is empty. The example package `drive` (`example/packages/drive`) is the model:
 
@@ -2295,7 +2295,11 @@ peerVersions: { ferrobase: '>=0.0.1 <1', dav: '>=0.0.1 <1' },
 |---|---|
 | `/.well-known/caldav`, `/.well-known/carddav` | 301 to `/dav/`, with no sign-in |
 | `/dav/` | The context root. PROPFIND gives `current-user-principal` |
+| `/dav/principals/` | The principal collection. `Depth: 1` lists the principal of the signed-in user only |
 | `/dav/principals/<user id>/` | The principal of the user |
+| `/dav/cal/<user id>/` | The calendar home: each calendar that the user owns or is a member of, and `inbox/` and `outbox/` (empty in this version) |
+| `/dav/cal/<user id>/<entry>/<calendar>/` | One calendar. `<calendar>` is the row id, or the segment that the client gave at MKCALENDAR |
+| `/dav/cal/<user id>/<entry>/<calendar>/<name>` | One event or task. A row that the web app made has the name `<row id>.ics` |
 | `/dav/files/<user id>/` | The file home: one folder for each `dav.files` entry |
 | `/dav/files/<user id>/<entry>/<name>/<name>/…` | A folder or a file, by names |
 
@@ -2344,12 +2348,14 @@ registries.provide('dav.files', {
 
 | `event` | When | Result |
 |---|---|---|
-| `beforeWrite` | Before a PUT, MKCOL, MOVE, COPY, or a PROPPATCH of `displayname` | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
+| `beforeWrite` | Before a PUT, MKCOL, MKCALENDAR, MOVE, COPY, or a PROPPATCH of `displayname` or of a mapped calendar property | `{ ok: true, set?: {…} }` adds columns to the write; `{ refuse: { status, reason } }` refuses |
 | `beforeDelete` | Before a DELETE | `{ ok: true }` or a refusal |
+| `read` | Before `dav` answers a calendar text that it builds from the index (a row with an empty raw text) | `{ ok: true, index?: {…} }` changes the index values that the text is built from |
 
 - The input has `event`, `kind`, `entry`, `user` and `resource` (the parent id for a new row, else the row id). `kind` is the registry of the entry with no `dav.`: `calendars`, `addressbooks` or `files`.
-- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes).
-- A `set` key must be a column of the collection that the entry does not map. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- For `beforeWrite` the input also has `create`, `index` and `set`. `set` holds the columns that `dav` writes (no file bytes, no raw text). For an event or a task, `index` holds the index values of the text.
+- A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event or a file row changes the object collection. A write of a calendar (MKCALENDAR, or a PROPPATCH of a mapped calendar property) changes the parent collection: then `index` is empty, and each `set` key must be an unmapped column of the parent collection. So a hook that adds a column of the events to each `beforeWrite` gives 500 at MKCALENDAR. A refusal has the status 403, 409 or 507 and gives that status, with the code `dav_hook_refused` and the reason in the body.
+- For `read` the input also has `row` (the row as the user reads it) and `index` (its index values). An `index` key of the result must be an index key of the entry kind, and its value must have the type of that key. Else the call is `dav_hook_failed`, and GET gives no text.
 - A hook that throws, times out or gives a wrong result: 500 with an `F:error-id` in the body, and an `error` line `dav_hook_failed` with the same id, the package and the event. Nothing is written.
 - The hook runs before the write, not in its transaction. The write checks the row version, so a change between the hook and the write gives 412 to a client that sent `If-Match`.
 
@@ -2365,7 +2371,7 @@ registries.provide('dav.hooks', async (input) => {
 })
 ```
 
-**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry.
+**What `dav` serves.** `OPTIONS`, `PROPFIND` (Depth 0 and 1), `PROPPATCH`, `GET` and `HEAD` (one byte range gives 206), and a streamed `PUT`. Also `DELETE`, `MKCOL`, `COPY`, `MOVE`, `LOCK` and `UNLOCK`. `REPORT sync-collection` is on each folder below the root folder of an entry and on each calendar. Calendars also have `MKCALENDAR` and the reports `calendar-query` and `calendar-multiget`; a principal has `expand-property`, `principal-property-search` and `principal-search-property-set`.
 
 - A PROPFIND with `Depth: infinity`, or with no `Depth` header, is 403 `DAV:propfind-finite-depth`.
 - The ETag of a file is the first 32 hex characters of the SHA-256 of its content.
@@ -2375,18 +2381,116 @@ registries.provide('dav.hooks', async (input) => {
 - The `getctag` of a folder is `<database id>-<seq>`: the largest of the newest number of its rows and departures, the number of the folder row, and the horizon. A rise of the horizon thus changes the ctag, and the client syncs.
 - A MOVE or COPY to another entry is 502 `dav_cross_entry`, and to another host 502 `dav_cross_host`.
 
+**CalDAV.** The paragraphs from here to "Settings" are about calendars.
+
+**The entry `dav.calendars`.** One call of `registries.provide` gives one entry, an object. A bundle has at most 16 entries. The example package `calendar` (`example/packages/calendar`) is the model:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('dav.calendars', {
+    name: 'calendar',
+    aliases: ['/calendar'],
+    schedulingDefault: true,
+    parent: {
+        collection: 'calendar/calendars',
+        owner: 'owner',
+        members: { collection: 'calendar/members', parent: 'calendar', user: 'user', color: 'color' },
+        name: 'name', description: 'description', color: 'color', timezone: 'timezone', order: 'sort',
+        deletedAt: 'deleted_at',
+    },
+    objects: {
+        collection: 'calendar/events',
+        parent: 'calendar',
+        raw: 'ics',
+        mark: 'ics_mark',
+        href: 'dav_name',
+        deletedAt: 'deleted_at',
+        modified: 'updated',
+        index: {
+            uid: 'ical_uid', component: 'kind', summary: 'title', description: 'description', location: 'location',
+            start: 'start', end: 'ends', allDay: 'all_day', tz: 'timezone', rrule: 'recurrence',
+            recurrenceEnd: 'recurrence_end', status: 'status', due: 'due', transp: 'busy_status',
+            organizer: 'organizer_email',
+        },
+    },
+    components: ['VEVENT', 'VTODO'],
+})
+```
+
+- `parent` is the collection of the calendars. `parent.owner` is a relation to `users`. A row of `parent.members` puts the calendar in the home of its user; `members.user` is the first field of an index. `members.color` is the member's own color.
+- `objects` is the collection of the events and the tasks. `objects.parent` is the relation to the calendar and the first field of an index. `raw` (the `.ics` text), `mark` (the index mark) and `href` (the name that the client chose) are text fields. `objects.modified` is an optional date field: it gives the `DTSTAMP` of a text that `dav` builds.
+- `index` names the columns that `dav` fills from each text. `uid`, `component`, `start`, `end`, `allDay` and `recurrenceEnd` are required. `start`, `end`, `due` and `recurrenceEnd` are date fields, `allDay` is `bool`, `component` is `text` or an `enum` with `VEVENT` and `VTODO`. Each other key is `text`. A column cannot be named `end` (the schema refuses SQL keywords): the example uses `ends`.
+- The schema check also asks for a unique index on (`objects.parent`, `href`) and an index on (`objects.parent`, `uid`). An entry that fails is left out with `dav_mapping_invalid`, as for `dav.files`.
+
+**Homes and calendars.**
+
+- The calendar home lists each calendar that the user owns or that a member row names for the user, when the user can read the row and it is not soft-deleted. `schedule-default-calendar-URL` is the first owned calendar of an entry with `schedulingDefault`, else the first owned calendar.
+- A calendar is read-only for a user when the create rule refuses a probe row (a new object in that calendar with the mapped required columns only). Its `current-user-privilege-set` is then `read`, and a PUT or a DELETE is 403 `DAV:need-privileges`. A rule that reads an unmapped column sees its default value in the probe.
+- The properties of a calendar: `displayname`, `calendar-description`, `calendar-color` (the member's color for a member, when the members map has `color`), `calendar-order`, `calendar-timezone`, `supported-calendar-component-set`, `supported-calendar-data`, `max-resource-size`, `max-instances`, `min-date-time` (1900), `max-date-time` (2100), `schedule-calendar-transp`, `getctag` and `sync-token`.
+- A PROPPATCH of `displayname`, `calendar-description`, `calendar-color`, `calendar-order` or `calendar-timezone` writes the calendar row as the user. A member who is not the owner and sets `calendar-color` writes the member row, not the calendar row. Each other property is a dead property.
+- **MKCALENDAR** at `/dav/cal/<user id>/<entry>/<segment>/` makes a calendar row as the user, with `owner` = the user and the mapped properties of the body. The entry is the first `dav.calendars` entry whose parent collection the user may create in. Another entry name in the path is 403 `dav_mkcalendar_entry`. The row gets a new ULID. The segment of the client becomes a private property of the user, so the calendar is also found at that path. The insert, the segment and the dead properties are one transaction, so two requests for one segment make one calendar. A second MKCALENDAR at a path that exists is 405. A MKCALENDAR is 403 `dav_calendar_limit` when the user owns 1000 live calendars or more; the count includes the calendars that the web app made. The rules of the app decide a web insert. An extended MKCOL (RFC 5689) with `resourcetype` `calendar` at a calendar path is a MKCALENDAR; a plain MKCOL there is 403.
+- A DELETE of a calendar deletes (or, with `parent.deletedAt`, marks) the calendar row and its dead properties, after the `beforeDelete` hook.
+- `LOCK` and `UNLOCK` work on calendars and on events. A LOCK of a name with no event is 409 `dav_lock_no_object` and makes no row: an empty event is not a valid text. A PUT with the lock token keeps the lock on its row.
+
+**Events and tasks.**
+
+- **PUT** reads at most `maxObjectBytes` + 1 bytes, checks the structure of the text, then parses it with the vendored `calcard`. It stores the bytes of the client unchanged in `raw`, the name in `href`, the index columns and the mark, as the user, with the row version that it read. The `ETag` is the first 32 hex characters of the SHA-256 of the text. `If-Match` and `If-None-Match: *` are checked against the ETag that GET gives for the row. A refused PUT writes nothing. The preconditions:
+
+| Precondition | Status | When |
+|---|---|---|
+| `supported-calendar-data` | 415 | The `Content-Type` is not `text/calendar` |
+| `valid-calendar-data` | 400 | The text does not parse; a cut text; a BEGIN with no END of its name; an RRULE that does not parse or validate; a TZID with no VTIMEZONE that names no IANA zone. The structure limits: 8 levels, 10,000 components, 100,000 properties, 10,000 RDATE and EXDATE values, no RRULE number above 65,535 |
+| `valid-calendar-object-resource` | 400 | Two UIDs, a METHOD property, or components of two kinds |
+| `supported-calendar-component` | 403 | A component that the entry does not serve, or VJOURNAL (`dav_unsupported_component`) |
+| `no-uid-conflict` | 409 | Another event of the calendar that the user can read has the UID. The body names its href. A row that the user cannot read does not conflict |
+| `max-resource-size` | 413 | A body above `maxObjectBytes` |
+| `min-date-time`, `max-date-time` | 403 | A DTSTART before 1900 or after 2100 |
+| `max-instances` | 403 | A COUNT above `maxSeriesInstances` |
+
+- A DELETE deletes the row, or, with `objects.deletedAt`, sets that time and clears `href`. A PUT, a COPY or a MOVE to the name of a soft-deleted row clears the `href` of that row. A COPY writes the same text into another calendar of the same entry (a COPY into the same calendar is 409 `no-uid-conflict`). A MOVE changes the calendar of the row, with its row version, and computes the index again in the zone of the new calendar. A COPY or a MOVE to another entry is 502 `dav_cross_entry`.
+- **The index.** `dav` fills the index columns at each DAV write. `start` and `end` are those of the first instance, in ms UTC. An all-day event goes from 00:00 UTC of its first day to 00:00 UTC of the day after its last day. A DATE-TIME event with no DTEND and no DURATION has `end` = `start`. A task (VTODO) has `start` = DTSTART, else DUE, else CREATED, else 0, and `end` = DUE, else DTSTART plus DURATION, else `start`. `rrule` is the RRULE of the master. `recurrenceEnd` is the end of the last instance, or null for a series with no end. When the walk of a series with COUNT stops at `maxSeriesInstances`, `recurrenceEnd` is null and the `warn` line `dav_series_walk_cut` names the entry and the row id. `tz` is the TZID of DTSTART. A text value is cut at 4,000 characters.
+- **The mark and a web edit.** The mark is the first 32 hex characters of the SHA-256 of the index values of the last DAV write. The web app writes the index columns, not the text. At each read, `dav` computes the mark of the current columns. When it is the stored mark, GET gives the stored bytes. When it is not (or when the mark is empty), `dav` merges: it sets in the stored text only the properties whose column changed (SUMMARY, DESCRIPTION, LOCATION, DTSTART, DTEND or DUE, the all-day form, RRULE, STATUS, TRANSP, ORGANIZER) and keeps each other line: alarms, attendees, `X-` properties, EXDATE and overrides. An `rrule` set to empty also removes RDATE, EXDATE and the overrides. A changed `rrule` keeps each override that is still an instance. Two RRULE texts with the same meaning are equal (`dav` compares their parsed form). The merged text is not stored; its ETag is its own hash, so a client that holds the old ETag gets 412 on its next PUT with `If-Match`.
+- **GET** gives the stored text, the merged text, or, for a row with an empty `raw` (the web app made it), a text that `dav` builds from the index after the `read` hook. A built text has a fixed form: `PRODID:-//Ferrobase//DAV 1//EN`, a fixed order of properties, `DTSTAMP` from `objects.modified` (else `start`), and a VTIMEZONE for a known `tz`. It never reads the clock, so its ETag stays the same. A read writes nothing. Each web value is escaped in a built or merged text, and an `rrule`, `tz`, `status`, `transp` or `organizer` that does not parse is left out. A stored text that no longer parses: GET gives its bytes. GET has `Content-Type: text/calendar; charset=utf-8`, `nosniff` and the CSP of a file GET.
+
+**Time zones.** A TZID resolves in this order: an IANA zone of the same name, the zone that `X-LIC-LOCATION` names, then a fingerprint of the VTIMEZONE. The fingerprint is the UTC offset of the VTIMEZONE at 00:00 UTC of the 1st and the 15th of each month of two years (48 samples), from its STANDARD and DAYLIGHT observances. Of the IANA zones with the same offsets, `dav` takes a zone that the TZID or `X-LIC-LOCATION` names, then a canonical zone (not a link), then the first in the list of `chrono-tz`. The cost of one text has limits: at most 32 VTIMEZONEs get a fingerprint, at most 200 observances each, and at most 100,000 onsets in all. A VTIMEZONE with no match, with a rule that is not FREQ=YEARLY, or past a limit, has the fixed offset of its first STANDARD observance, and the PUT writes one `warn` line `dav_tz_unmatched` with the TZIDs (each at most 64 characters, with no control characters). A floating time (no TZID, no `Z`) is indexed in the `timezone` of its calendar, else in UTC; the text keeps it floating. A local time in a DST overlap is the first of the two instants; a local time in a DST gap uses the offset before the gap.
+
+**`calendar-query`.**
+
+- The candidates are the live rows of the calendar that the index can match, read as the user. A query of VTODO, or with no `time-range` on the component, reads each live row of the calendar.
+- Each candidate is tested on the text that GET gives (so a web edit is seen) with the full filter of RFC 4791 9.7: `comp-filter`, `prop-filter`, `param-filter`, `is-not-defined`, `time-range` on components and on properties, and `text-match` with `negate-condition` and the collations `i;ascii-casemap` (the default), `i;unicode-casemap` and `i;octet`. The match type is "contains" only.
+- A filter has at most 100 elements and a `text-match` at most 1 KiB. Above it, and for an unknown element or match type: 403 `supported-filter`. An unknown collation is 403 `supported-collation`. A bad filter is 400 `valid-filter`. An unknown report is 403 `supported-report`.
+- `Depth: 1` queries the events of the calendar. `Depth: 0`, or no `Depth`, queries the calendar itself: an empty 207.
+- A series is expanded in the window with its RRULE, RDATE, EXDATE and RECURRENCE-ID overrides, in its zones. An override is matched by its RECURRENCE-ID only. An instance matches when it overlaps the window, by the table of RFC 4791 9.9. An event of zero length (no DTEND and no DURATION, `DURATION:PT0S`, or DTEND = DTSTART) matches when the window start <= DTSTART < the window end. A task follows the VTODO table of RFC 4791 9.9, also its COMPLETED and CREATED rows.
+- A `time-range` on a VALARM uses the trigger of each instance. An alarm more than 366 days from its instance does not match, and the query writes one `warn` line `dav_alarm_reach_capped`; the row stays a candidate.
+- `calendar-data` can select components and properties, and can ask for `expand` (one component for each instance, in UTC) or `limit-recurrence-set`. The `getetag` is still the ETag of the GET text. In XML, a CR of the text is written as `&#13;`, so the client's copy is the same bytes as GET.
+- The limits of one REPORT: at most `maxExpandInstances` instances in all, at most 10 x `maxSeriesInstances` walk steps in all, and at most `maxAnswerBytes` of answer body. Above one of them: 507 `DAV:number-of-matches-within-limits`. The walk of one series with no end stops at the window end. A stored text that does not parse, or whose times cannot be read, is left out with one `warn` line (`dav_text_unreadable`, `dav_text_unexpandable`) with the row id only.
+
+**`calendar-multiget`.** At most `maxMultigetHrefs` hrefs (above: 403 `DAV:number-of-matches-within-limits`). An href that is missing, soft-deleted, unreadable, or of another calendar than the request (also a readable one) is a `response` with 404 and no data. A row that the user can read is never 404: when its text does not parse, `calendar-data` is the GET text with the GET ETag, or, with `expand` or `limit-recurrence-set`, a separate propstat with 500 while the other properties are 200. The answer body is at most `maxAnswerBytes` (above: 507).
+
+**The byte bound of a page.** `dav` reads rows of events with the core read `PackageData::find_within`: at most 50 rows and 64 MiB of stored bytes for one page, measured before the copy. A row whose stored bytes alone are above 64 MiB is left out of each list, with one `warn` line `dav_row_too_large` (the entry and the row id); a GET of its path is 507 `dav_row_too_large`. Only the web app can write such a row: a DAV PUT stops at `maxObjectBytes`.
+
+**Sync and the ctag of a calendar.** `REPORT sync-collection` works on each calendar, with the token form of a folder. One answer has at most 1000 changes. A first sync of a calendar with more than `maxTreeItems` events is 507 `dav_sync_too_large`, with no token. The `getetag` and `calendar-data` of a changed event are those of its GET. An event that the user can no longer read, or that left the calendar, is a 404 with the name that the user got before. When the answer body passes `maxAnswerBytes`, the answer ends at the end of the last whole commit, with the 507 of RFC 6578 3.6 for the request URI and the token of that commit. When no whole commit fits, the commit is answered whole, and each event past the bound has only its href, its `getetag` and a 404 `calendar-data`; the token covers the whole commit, and the client gets the texts with `calendar-multiget`. So a sync never gets 507 for its size, and each answer makes progress. The `getctag` of a calendar is `<database id>-<seq>`: the largest of the newest number of its events and departures, the number of the calendar row, and the horizon.
+
+**The reports of a principal.** They work on `/dav/principals/` and on the principal of the signed-in user. Each principal has `principal-collection-set`.
+
+- `expand-property` (RFC 3253 3.8) gives the requested properties of the principal, and the inner properties of each href value, as the user resolves them. An href that the user cannot resolve is a `response` with 404. At most 2 levels and 100 hrefs; more is 507 `DAV:number-of-matches-within-limits`.
+- `principal-property-search` (RFC 3744 9.4) reads the `users` rows that the user can read, through the rules, at most `maxTreeItems` rows. The searchable properties are `displayname`, `CS:first-name` and `CS:last-name` (the name), and `C:calendar-user-address-set` and `CS:email-address-set` (the email). The match types are `contains` (the default), `equals`, `starts-with` and `ends-with`, with `i;unicode-casemap`. `CS:first-name` and `CS:last-name` match each word of the name. A property whose column a field read rule hides from the user is not searchable: under `allof` a search on it is 403 `dav_search_not_supported`, and under `anyof` that clause matches no row. An unknown property matches no row. A `match` is at most 1 KiB (above: 403 `dav_search_too_large`). At most 100 results; past them the answer ends with a `response` 507 for the request URI. The href of a found user stays 404 for PROPFIND.
+- `principal-search-property-set` (RFC 3744 9.5) lists the searchable properties that the user can read.
+
 **Settings.** Each key is `pkg.dav.<key>` (env `FERROBASE_PKG_DAV_<KEY>`). A change applies at a restart.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `realm` | string | `"Ferrobase"` | The realm of the Basic challenge |
-| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV) |
+| `maxObjectBytes` | int | `10485760` | The most bytes of one calendar object or contact (CalDAV, CardDAV). A larger value is lowered to `33554432` |
 | `maxXmlBytes` | int | `1048576` | The most bytes of an XML request body |
 | `maxXmlDepth` | int | `64` | The deepest element nesting of an XML request |
 | `maxExpandInstances` | int | `1000` | The most recurrence instances that one query expands (CalDAV) |
 | `maxSeriesInstances` | int | `100000` | The most instances that the index computes for one series (CalDAV) |
 | `maxMultigetHrefs` | int | `1000` | The most hrefs in one multiget (CalDAV, CardDAV) |
-| `maxTreeItems` | int | `10000` | The most rows of one folder list and of one first sync, and the most folders above a row in a walk up the tree |
+| `maxAnswerBytes` | int | `67108864` | The most bytes of the answer body of one REPORT (`calendar-query`, `calendar-multiget`, the `sync-collection` of a calendar, the reports of a principal). A query or a multiget above it is 507; a calendar sync ends at a whole commit, with a token |
+| `maxTreeItems` | int | `10000` | The most rows of one folder list, of one first sync (a folder or a calendar) and of one `principal-property-search`, and the most folders above a row in a walk up the tree |
 | `syncRetention` | duration | `"30d"` | How long the departures and tombstones of a mapped collection are kept |
 | `lockMaxDuration` | duration | `"10m"` | The longest lock timeout. A longer or `Infinite` timeout gets this value |
 | `maxLocks` | int | `10000` | The most locks at one time |
@@ -2409,6 +2513,15 @@ A PUT of a file has no `dav` limit: the limits are `files.maxUploadMb` and the `
 | `dav_cross_entry`, `dav_cross_host` | 502 | A COPY or MOVE to another entry or another host |
 | `dav_walk_row_failed` | `warn` line | A row below a deleted folder that a rule or a hook refused. The row stays as it was |
 | `dav_list_cut` | `warn` line | A folder list cut at `maxTreeItems` |
+| `dav_calendar_limit` | 403 | A MKCALENDAR of a user who owns 1000 calendars |
+| `dav_mkcalendar_entry` | 403 | A MKCALENDAR whose entry segment is not the first entry that the user may create in |
+| `dav_lock_no_object` | 409 | A LOCK of a name with no event |
+| `dav_row_too_large` | 507, `warn` line | An event row whose stored bytes alone are above 64 MiB (only the web app can write one) |
+| `dav_tz_unmatched` | `warn` line | A VTIMEZONE that no IANA zone matches: it has a fixed offset |
+| `dav_series_walk_cut` | `warn` line | The walk of a series stopped at `maxSeriesInstances` |
+| `dav_alarm_reach_capped` | `warn` line | A VALARM more than 366 days from its instance, which a query did not match |
+| `dav_text_unreadable`, `dav_text_unexpandable` | `warn` line | A stored text that does not parse, or whose times cannot be read. GET gives its bytes; a query leaves it out |
+| `dav_merge_failed` | `warn` line | A web edit that does not merge into the stored text. GET gives the stored bytes with an ETag that changes with the web values |
 
 The specification has the full list (`docs/specs/2026-12-17-dav-package-design.md`, section 20.3).
 

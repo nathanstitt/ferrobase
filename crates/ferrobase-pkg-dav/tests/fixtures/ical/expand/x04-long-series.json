@@ -1,0 +1,11 @@
+{
+  "cases": [
+    {
+      "window": ["2026-06-01T00:00:00Z", "2026-06-08T00:00:00Z"],
+      "walk_cut": false,
+      "instances": [
+        { "comp": 1, "start": "2026-06-02T14:00:00Z", "end": "2026-06-02T14:30:00Z", "recurrence_id": "2026-06-02T14:00:00Z", "all_day": false, "status": null, "transp": null }
+      ]
+    }
+  ]
+}

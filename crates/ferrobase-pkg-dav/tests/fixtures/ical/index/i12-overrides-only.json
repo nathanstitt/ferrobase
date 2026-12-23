@@ -1,0 +1,17 @@
+{
+  "uid": "i12@example.test",
+  "component": "VEVENT",
+  "summary": "Earliest",
+  "description": null,
+  "location": null,
+  "start": 1781168400000,
+  "end": 1781172000000,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": 1781258400000,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

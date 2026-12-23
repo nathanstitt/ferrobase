@@ -1,0 +1,7 @@
+[
+  { "name": "overlap: the first of the two instants (02:30 CEST)", "local": "2026-10-25T02:30:00", "zone": "Europe/Berlin", "utc": "2026-10-25T00:30:00" },
+  { "name": "gap: the offset before the gap (+01:00)", "local": "2026-03-29T02:30:00", "zone": "Europe/Berlin", "utc": "2026-03-29T01:30:00" },
+  { "name": "a plain winter time", "local": "2026-01-13T09:00:00", "zone": "Europe/Berlin", "utc": "2026-01-13T08:00:00" },
+  { "name": "overlap in New York: the first of the two instants (01:30 EDT)", "local": "2026-11-01T01:30:00", "zone": "America/New_York", "utc": "2026-11-01T05:30:00" },
+  { "name": "gap in New York: the offset before the gap (-05:00)", "local": "2026-03-08T02:30:00", "zone": "America/New_York", "utc": "2026-03-08T07:30:00" }
+]

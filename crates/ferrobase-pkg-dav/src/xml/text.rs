@@ -17,5 +17,7 @@ pub(crate) fn esc(text: &str) -> String {
     } else {
         Cow::Owned(text.chars().map(|c| if is_xml_char(c) { c } else { '\u{FFFD}' }).collect())
     };
+    // `escape` of quick-xml 0.42 also writes each CR as `&#13;`: an XML reader changes a bare CR or CRLF to LF but keeps a
+    // character reference, so a `calendar-data` text keeps its CRLF (S12, test `dav_cal_query::calendar_data_keeps_cr`).
     escape(clean).into_owned()
 }

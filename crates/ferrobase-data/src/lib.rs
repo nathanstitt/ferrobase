@@ -112,7 +112,7 @@ pub use search::{
 pub use seat::{SeatActor, SeatCause, SeatCodeSource, SeatCounts, SeatInput, SeatKind, SeatUser, is_seat_op};
 #[cfg(any(test, feature = "test-support"))]
 pub use seat::{SeatHook, SeatScript};
-pub use server_read::MAX_FIND_ROWS;
+pub use server_read::{ByteStop, MAX_FIND_ROWS, RowsWithin};
 pub use session::{
     Busy, DbError, HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookOutcome, HookReply, HookSession,
     HookTable, JobCommit, Limit, NoServerCode, Operation, Origin, RecordChange, ServerCode, TimeoutKind, TxReply, TxRequest, TxServer,
