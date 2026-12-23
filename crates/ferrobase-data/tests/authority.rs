@@ -421,6 +421,20 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
     ),
     (
+        "database::Database::offboard_write",
+        Bound::Unruled(
+            "the user delete of the auth crate (plan offboard): the auth scope for `first`, the ops and `also`, as `system_write`; \
+             the steps of each package run in their package scope through `OffboardTx`; no row rule, by design (D2)",
+        ),
+    ),
+    (
+        "offboard::read",
+        Bound::Unruled(
+            "`OffboardTx::read`: the raw read of an offboard step, under the layer of the step's package (its private tables and \
+             the collections that it can address); full authority inside the user delete, no row rule (D2)",
+        ),
+    ),
+    (
         "database::Database::guard_auth",
         Bound::Unruled("sets the guard of the auth tables on the writer and each reader: it reads no row, it can only refuse more"),
     ),
