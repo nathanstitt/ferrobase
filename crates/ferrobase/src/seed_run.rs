@@ -962,8 +962,8 @@ fn delete_and_purge(auth: &Auth, id: &str) -> Result<(), AuthError> {
 /// `ctx.users.delete(email)` when no live user has `email` (core spec 6a): an admin delete freed the address of a seeded
 /// user, so the row is found by the id that the seed derives from the address, as `ctx.users.create` makes it. A row of
 /// that id that only this package and environment seeded is purged when it is deleted, and its mark goes: true. Another
-/// owner is `seed_user_seeded_by_other`. No row, a row that no seed made, or a live row (its address changed) is false,
-/// and nothing changes.
+/// owner of a deleted row is `seed_user_seeded_by_other`. No row, a live row (its address changed), whoever marked it,
+/// or a deleted row that no seed made is false, and nothing changes.
 async fn purge_deleted_seed_user(
     auth: &Arc<Auth>,
     database: &Arc<Database>,
@@ -972,6 +972,11 @@ async fn purge_deleted_seed_user(
     email: &str,
 ) -> Result<bool, SeedServiceError> {
     let id = seed_user_id(email);
+    let held = id.clone();
+    // Only a deleted row is a seeded user whose address the delete freed: else there is no user of `email` (README).
+    if !auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
+        return Ok(false);
+    }
     let (db, owner_id) = (database.clone(), id.clone());
     let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
         .await

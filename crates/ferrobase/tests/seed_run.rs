@@ -594,6 +594,45 @@ fn a_seed_delete_leaves_a_deleted_user_of_a_given_id_to_the_clean_up() {
     assert!(!column(&table(&db, "_seeded"), "id").contains(&GIVEN_ID.to_string()), "no mark of yan");
 }
 
+/// README contract of `ctx.users.delete`: "`false` when there is none". The id that comes from the address holds no
+/// deleted row, so the answer is false, also when another (package, env) marked that id. `zoe` is seeded by `demo` in the
+/// env `demo` and her address then changed (a live row); `xa` has only a mark of `extra` in the env `demo` and no row.
+/// The marks and the row of zoe stay.
+#[test]
+fn a_seed_delete_of_a_live_or_absent_row_of_another_pair_is_false() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let (zoe, xa) = (seed_user_id("zoe@example.test"), seed_user_id("xa@example.test"));
+    let zoe_in_demo = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            if (ctx.env === 'demo') {\n\
+                await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' })\n\
+            }\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), zoe_in_demo).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "demo"));
+    {
+        let conn = ferrobase_data::connection::open(&db).unwrap();
+        assert_eq!(conn.execute("UPDATE users SET email = 'zoe.new@example.test' WHERE id = ?1", [&zoe]).unwrap(), 1);
+        let mark = "INSERT INTO _seeded (package, env, collection, id, run) VALUES ('extra', 'demo', 'users', ?1, 1)";
+        assert_eq!(conn.execute(mark, [&xa]).unwrap(), 1);
+    }
+    let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            for (const name of ['zoe', 'xa']) {\n\
+                try { out.push(name + ':' + (await ctx.users.delete(name + '@example.test'))) } catch (error) { out.push(name + ':' + String((error as { code?: string }).code)) }\n\
+            }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), deleting).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["zoe:false", "xa:false"]);
+    assert_eq!(row(&db, "users", &zoe).unwrap()["email"], "zoe.new@example.test", "the live row of zoe stays");
+    let marks: Vec<String> = column(&table(&db, "_seeded"), "id");
+    assert!(marks.contains(&zoe) && marks.contains(&xa), "the marks of the other pairs stay: {marks:?}");
+}
+
 /// A person (`ferrobase auth create-user`): the id of the new account.
 fn person(dir: &Path, email: &str, role: &str, superuser: bool) -> String {
     let mut args = vec!["create-user", "--email", email, "--role", role, "--password-stdin"];
