@@ -333,6 +333,19 @@ private let cases: [(String, () -> Void)] = [
         }
     }),
 
+    // Android gives body.contentType() of OkHttp as `type/subtype`. iOS parses Content-Type with the same rule, not
+    // URLResponse.mimeType, which can guess a type that the server did not send.
+    ("theMimeTypeIsTypeAndSubtypeOfAValidContentType", {
+        equal(DownloadRules.mimeTypeOf("application/pdf"), "application/pdf")
+        equal(DownloadRules.mimeTypeOf("Text/HTML; charset=UTF-8"), "text/html")
+        equal(DownloadRules.mimeTypeOf("text/plain;charset=\"utf-8\""), "text/plain")
+        equal(DownloadRules.mimeTypeOf("text/plain;"), "text/plain")
+        equal(DownloadRules.mimeTypeOf("application/vnd.api+json;a=b; c=d"), "application/vnd.api+json")
+        for text in [nil, "", "text", "text/", "/plain", "text/plain garbage", "text/plain; charset", "text /plain"] as [String?] {
+            isTrue(DownloadRules.mimeTypeOf(text) == nil, text ?? "nil")
+        }
+    }),
+
     // The numbers from JS
 
     ("theIdIsAWholeNumber", {

@@ -132,6 +132,26 @@ enum DownloadRules {
         }
     }
 
+    // `type/subtype` in lower case from a Content-Type value, or nil when it is absent or not valid. This is the rule
+    // of OkHttp's MediaType (which Android uses): the type and the subtype are tokens, and each parameter is
+    // `;`, then spaces, then an optional `token=token` or `token="text"`.
+    static func mimeTypeOf(_ contentType: String?) -> String? {
+        guard let text = contentType?.trimmingCharacters(in: .whitespaces), !text.isEmpty,
+            let match = mediaType.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            let type = Range(match.range(at: 1), in: text), let subtype = Range(match.range(at: 2), in: text)
+        else {
+            return nil
+        }
+        return "\(text[type].lowercased())/\(text[subtype].lowercased())"
+    }
+
+    private static let mediaType: NSRegularExpression = {
+        let token = "[a-zA-Z0-9\\-!#$%&'*+.^_`{|}~]+"
+        let parameter = ";[ \\t\\n\\x0B\\f\\r]*(?:\(token)=(?:\(token)|\"[^\"]*\"))?"
+        // The pattern is a constant, so it always compiles.
+        return try! NSRegularExpression(pattern: "^(\(token))/(\(token))(?:\(parameter))*$")
+    }()
+
     // 1-255 bytes of UTF-8, not `.` or `..`, with no `/`, `\`, NUL or control character. A name that looks like a
     // part file fails too: a later start in that directory could delete it. A Swift String is always valid Unicode:
     // the Nitro bridge puts U+FFFD in place of a bad UTF-8 sequence.
