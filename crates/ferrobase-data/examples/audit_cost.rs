@@ -73,7 +73,11 @@ fn schema(mode: Mode) -> Result<Schema, Failure> {
     };
     if let Some(registered) = registered {
         let fields = ["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"];
-        let entry = AuditEntry { fields: fields.iter().map(|field| (*field).to_string()).collect(), parent: None };
+        let entry = AuditEntry {
+            fields: fields.iter().map(|field| (*field).to_string()).collect(),
+            parent: None,
+            readers: ferrobase_data::AuditReaders::Rule,
+        };
         schema.set_audit(AuditSet::new([(registered, entry)]));
     }
     schema.validate()?;

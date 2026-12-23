@@ -196,7 +196,10 @@ fn assert_no_machine_path(client: &ClientApp, what: &str, text: &str) {
 }
 
 async fn client_packages(app: &Path) -> Vec<ClientPackage> {
-    App::load(app, &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap().client_packages()
+    App::load(app, &ferrobase::core_package::ManagerRoles::NONE, ferrobase::rust_packages::compiled_in().unwrap())
+        .await
+        .unwrap()
+        .client_packages()
 }
 
 fn fbclient(packages: &[ClientPackage]) -> &ClientPackage {

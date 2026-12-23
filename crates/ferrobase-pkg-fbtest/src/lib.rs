@@ -38,8 +38,8 @@ use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::peer_handles::PackageHandles;
 use ferrobase_packages::rust::{
-    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
-    SettingsDecl, WrappedTable,
+    AuditDecl, AuditReaders, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl,
+    PackageDecl, SettingsDecl, WrappedTable,
 };
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, SeedContext};
 use ferrobase_packages::shared_path::SharedPath;
@@ -126,7 +126,7 @@ pub const DECL: PackageDecl = PackageDecl {
     client: None,
     wrapped_tables: &[SEALED],
     // The audit log tests change the title of an item (`crates/ferrobase/tests/audit.rs`).
-    audit: &[AuditDecl { collection: "items", fields: &["title"], parent: None }],
+    audit: &[AuditDecl { collection: "items", fields: &["title"], parent: None, readers: AuditReaders::Rule }],
 };
 
 /// The wrapped table `_fbtest_sealed` (ruling 17 of plan mail-1b): each value is sealed with the package label `sealed`

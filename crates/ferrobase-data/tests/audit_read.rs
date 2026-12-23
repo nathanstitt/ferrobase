@@ -5,7 +5,8 @@
 //! `demo/shared` is the model of fbtest `shared`: a member of the group (`_exists` on `group_members`) reads a row; its
 //! parent is `group_id` (into `user_groups`, which each user but a guest reads). `demo/chain` reads the same membership
 //! through a join step (`_through`). `demo/memo` (each user reads it) has no parent. Carol is in the group `g1`, bob is
-//! not, dave is a superuser.
+//! not, dave is a superuser. `demo/sealed` is read by no user (the read rule `{"_or": []}`). Ann has the role `admin`, the
+//! manager role of the sets with managers ([`managed`]), and is in no group.
 //!
 //! Test rules: no sleep, no time bound, no random input. Each data directory is a private (0700) tempdir.
 use crate::support;
@@ -13,8 +14,8 @@ use crate::support;
 use std::collections::BTreeSet;
 
 use ferrobase_data::{
-    AuditEntry, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options, PackageName, Row, RowId,
-    RowRule, RuleTree, Schema, SchemaError, User, Value, condition_from_str, test_id,
+    AuditEntry, AuditReaders, AuditRegistration, AuditSet, Authority, CollectionName, Database, Exists, Op, Operand, Options, PackageName,
+    Row, RowId, RowRule, RuleTree, Schema, SchemaError, User, Value, condition_from_str, test_id,
 };
 
 /// The core: `users` (with `superuser`), `user_groups`, `group_members` and `audit` with its read rule.
@@ -36,11 +37,12 @@ fn demo() -> String {
         )
     };
     format!(
-        r#"{{"formatVersion":6,"collections":{{"shared":{},"chain":{},"memo":{},"loose":{}}}}}"#,
+        r#"{{"formatVersion":6,"collections":{{"shared":{},"chain":{},"memo":{},"loose":{},"sealed":{}}}}}"#,
         collection(MEMBER),
         collection(THROUGH),
         collection("{}"),
-        collection("{}")
+        collection("{}"),
+        collection(r#"{"_or":[]}"#)
     )
 }
 
@@ -49,7 +51,7 @@ fn name(address: &str) -> CollectionName {
 }
 
 fn entry(parent: Option<&str>) -> AuditEntry {
-    AuditEntry { fields: vec!["title".into()], parent: parent.map(str::to_string) }
+    AuditEntry { fields: vec!["title".into()], parent: parent.map(str::to_string), readers: AuditReaders::Rule }
 }
 
 /// The set of the tests: `shared` and `chain` (parent `group_id`) and `memo` (no parent). `loose` is not registered.
@@ -99,6 +101,7 @@ fn open(audit: AuditSet) -> (Database, tempfile::TempDir) {
         insert("users", "carol", &[]),
         insert("users", "bob", &[]),
         insert("users", "dave", &[("superuser", Value::Bool(true))]),
+        insert("users", "ann", &[]),
         insert("user_groups", "g1", &[("name", text("one"))]),
         insert("group_members", "m1", &[("group_id", text(&test_id("g1"))), ("user", text(&test_id("carol")))]),
     ];
@@ -108,6 +111,7 @@ fn open(audit: AuditSet) -> (Database, tempfile::TempDir) {
         insert("demo/shared", "s1", &[("title", text("s")), group()]),
         insert("demo/chain", "c1", &[("title", text("c")), group()]),
         insert("demo/memo", "o1", &[("title", text("o")), group()]),
+        insert("demo/sealed", "x1", &[("title", text("x")), group()]),
     ];
     db.write_as(&Authority::Full, ops).unwrap();
     (db, dir)
@@ -179,6 +183,7 @@ fn a_collection_that_is_no_longer_registered_is_read_by_a_superuser_only() {
         collection: "loose".into(),
         fields: vec!["title".into()],
         parent: None,
+        readers: AuditReaders::Rule,
     };
     assert!(db.install_audit(vec![loose], 1).unwrap());
     db.write_as(&Authority::Full, vec![insert("demo/loose", "l1", &[("title", text("l")), ("group_id", text(&test_id("g1")))])]).unwrap();
@@ -304,4 +309,82 @@ fn the_dependencies_of_the_rule_come_from_the_set_and_users() {
     let unknown: BTreeSet<CollectionName> = ["users"].into_iter().map(name).collect();
     assert_eq!(schema.audit_scope("demo/loose"), unknown, "not registered: only the superuser branch");
     assert_eq!(schema.audit_scope("not an address"), unknown);
+}
+
+/// The sets with managers (audit-read Task 1): `shared` (parent `group_id`) and `sealed` (no parent) with
+/// `readers: managers`, `chain` and `memo` with the default `rule`, and `managers` as the roles of a manager.
+fn managed(managers: &[&str]) -> AuditSet {
+    let with = |readers, parent: Option<&str>| AuditEntry { readers, ..entry(parent) };
+    AuditSet::new([
+        (name("demo/shared"), with(AuditReaders::Managers, Some("group_id"))),
+        (name("demo/sealed"), with(AuditReaders::Managers, None)),
+        (name("demo/chain"), entry(Some("group_id"))),
+        (name("demo/memo"), entry(None)),
+    ])
+    .with_managers(managers.iter().map(ToString::to_string).collect())
+}
+
+/// Ann: the role `admin`, in no group.
+fn ann() -> User {
+    ferrobase_data::test_user(test_id("ann"), "admin")
+}
+
+fn delete(collection: &str, id: &str) -> Op {
+    Op::Delete { collection: name(collection), id: RowId::from(test_id(id).as_str()) }
+}
+
+/// M1: a manager reads each row of a `managers` collection whose record the manager cannot read (ann is not in the
+/// group of `s1`; nobody reads `x1`), and still after the delete of the record, with a parent (`shared`) and with none
+/// (`sealed`).
+#[test]
+fn a_manager_reads_the_rows_of_a_managers_collection_also_after_the_delete() {
+    let (db, _dir) = open(managed(&["admin"]));
+    assert_eq!(read(&db, &ann(), "demo/shared"), [test_id("s1")]);
+    assert_eq!(read(&db, &ann(), "demo/sealed"), [test_id("x1")]);
+    db.write_as(&Authority::Full, vec![delete("demo/shared", "s1"), delete("demo/sealed", "x1")]).unwrap();
+    let twice = |id: &str| vec![test_id(id), test_id(id)];
+    assert_eq!(read(&db, &ann(), "demo/shared"), twice("s1"));
+    assert_eq!(read(&db, &ann(), "demo/sealed"), twice("x1"), "no parent and no record: the manager branch alone");
+    assert_eq!(read(&db, &user("bob"), "demo/sealed"), Vec::<String>::new(), "no parent: a member reads none");
+}
+
+/// M2: a manager reads no row of a `rule` collection whose record the manager cannot read.
+#[test]
+fn a_manager_reads_nothing_of_a_rule_collection_that_the_manager_cannot_read() {
+    let (db, _dir) = open(managed(&["admin"]));
+    assert_eq!(all(&db, "demo/chain"), [test_id("c1")], "the row exists");
+    assert_eq!(read(&db, &ann(), "demo/chain"), Vec::<String>::new());
+    assert_eq!(read(&db, &user("carol"), "demo/chain"), [test_id("c1")], "the twin: a member of the group reads it");
+}
+
+/// M3: a user who is not a manager reads a row of a `managers` collection by the record rule only; with no manager
+/// role in the set, an `admin` is no manager either.
+#[test]
+fn a_user_who_is_not_a_manager_reads_by_the_record_rule_only() {
+    let (db, _dir) = open(managed(&["admin"]));
+    assert_eq!(read(&db, &user("bob"), "demo/shared"), Vec::<String>::new(), "bob is not in the group");
+    assert_eq!(read(&db, &user("carol"), "demo/shared"), [test_id("s1")], "carol is in the group");
+    assert_eq!(read(&db, &user("bob"), "demo/sealed"), Vec::<String>::new());
+    let owner = ferrobase_data::test_user(test_id("bob"), "owner");
+    assert_eq!(read(&db, &owner, "demo/sealed"), Vec::<String>::new(), "a role that is not a manager role");
+
+    let (db, _dir) = open(managed(&[]));
+    assert_eq!(read(&db, &ann(), "demo/shared"), Vec::<String>::new(), "no manager roles: no manager branch");
+    assert_eq!(read(&db, &ann(), "demo/sealed"), Vec::<String>::new());
+}
+
+/// M4: the manager branch binds the address and the roles (one JSON list, `json_each`); with no manager role there is
+/// no branch, and a collection with `rule` has none.
+#[test]
+fn the_manager_branch_binds_its_values_and_is_absent_with_no_roles() {
+    let schema = schema_with(managed(&["admin", "boss"]));
+    let rule = schema.collections[&name("audit")].rules.read.clone().unwrap();
+    let (sql, params) = rule.to_sql(&schema, &name("audit"), &ann());
+    assert!(!sql.contains("admin") && !sql.contains("boss"), "{sql}");
+    assert!(params.contains(&ferrobase_data::Scalar::Text(r#"["admin","boss"]"#.into())), "{params:?}");
+    assert_eq!(sql.matches("json_each(?)").count(), 2, "shared and sealed only: {sql}");
+
+    let schema = schema_with(managed(&[]));
+    let (sql, _) = rule.to_sql(&schema, &name("audit"), &ann());
+    assert!(!sql.contains("json_each"), "{sql}");
 }

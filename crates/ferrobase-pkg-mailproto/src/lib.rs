@@ -32,7 +32,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::Router;
 use ferrobase_listen::{Conn, Handler, ListenLimits, Listener};
 use ferrobase_packages::manifest::ConfigType;
-use ferrobase_packages::rust::{AuditDecl, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
+use ferrobase_packages::rust::{
+    AuditDecl, AuditReaders, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl,
+};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext,
 };
@@ -193,6 +195,7 @@ pub const DECL: PackageDecl = PackageDecl {
         collection: "states",
         fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
         parent: Some("mailbox"),
+        readers: AuditReaders::Rule,
     }],
 };
 

@@ -673,6 +673,13 @@ declare module 'ferrobase:server' {
          * only a superuser reads the rows of a deleted record.
          */
         readonly parent?: string
+        /**
+         * Who reads the rows, besides a superuser. `'rule'` (the default): each user who can read the record (or, after
+         * its delete, the parent row). `'managers'`: also each manager (a role that is in `auth.managerRoles` and in
+         * `auth.roles`), for each row of the collection, also after the delete of the record. The server refuses the
+         * bundle at load (`registry_value`) for any other value.
+         */
+        readonly readers?: 'rule' | 'managers'
     }
 
     /**

@@ -1159,14 +1159,15 @@ fn open_database_with(
     let app = Schema::from_compiled(&package, app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
     let audit = patch.audit.iter().map(|(collection, fields)| {
-        let entry = ferrobase_data::AuditEntry { fields: fields.clone(), parent: None };
+        let entry = ferrobase_data::AuditEntry { fields: fields.clone(), parent: None, readers: ferrobase_data::AuditReaders::Rule };
         (CollectionName::parse(collection).expect("an audit collection address"), entry)
     });
     let mut audit = ferrobase_data::AuditSet::new(audit);
     for registration in &patch.audit_registrations {
         audit.add(&schema, registration, false).unwrap_or_else(|error| panic!("the audit registration of the patch: {}", error.reason));
     }
-    schema.set_audit(audit);
+    // As the loader of the app: the roles that `is_manager` accepts.
+    schema.set_audit(audit.with_managers(crate::manage::manager_roles(&patch.settings())));
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {
         Some((forward, on_commit)) => (Some(forward), on_commit),

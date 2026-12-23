@@ -74,6 +74,7 @@ fn reg(collection: &str, fields: &[&str], parent: Option<&str>) -> AuditRegistra
         collection: collection.to_string(),
         fields: fields.iter().map(|field| (*field).to_string()).collect(),
         parent: parent.map(str::to_string),
+        readers: ferrobase_data::AuditReaders::Rule,
     }
 }
 
@@ -173,7 +174,10 @@ fn a_parent_that_the_cheap_check_does_not_prove_wider_is_accepted() {
         ],
     )
     .unwrap();
-    assert_eq!(set.get(&collection("demo/notes")), Some(&AuditEntry { fields: vec!["title".into()], parent: Some("group_id".into()) }));
+    assert_eq!(
+        set.get(&collection("demo/notes")),
+        Some(&AuditEntry { fields: vec!["title".into()], parent: Some("group_id".into()), readers: ferrobase_data::AuditReaders::Rule })
+    );
     assert_eq!(set.get(&collection("demo/open_notes")).and_then(|entry| entry.parent.clone()), Some("owner".into()));
     assert!(AuditSet::checked(&schema(), &[reg("notes", &["title"], Some("team"))]).is_ok());
 }

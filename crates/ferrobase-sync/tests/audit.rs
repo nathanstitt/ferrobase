@@ -54,6 +54,7 @@ fn registration(collection: &str, parent: Option<&str>) -> AuditRegistration {
         collection: collection.to_string(),
         fields: vec!["title".to_string()],
         parent: parent.map(str::to_string),
+        readers: ferrobase_data::AuditReaders::Rule,
     }
 }
 

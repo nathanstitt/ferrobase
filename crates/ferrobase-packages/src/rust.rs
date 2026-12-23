@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use ferrobase_data::AuditReaders;
 use ferrobase_data::{AUDIT_REGISTRATION, AuditRegistration, AuditSet, PackageName, Peers, Schema};
 use ferrobase_js::Catalogue;
 
@@ -129,6 +130,9 @@ pub struct AuditDecl {
     /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
     /// user who can read the row that this field names. `None`: only a superuser reads them.
     pub parent: Option<&'static str>,
+    /// Who reads the rows besides a superuser: `Rule` (the readers of the record, or of the parent after a delete), or
+    /// `Managers` (also each manager, for each row of the collection).
+    pub readers: AuditReaders,
 }
 
 /// One private table of a Rust package that holds values sealed with a package key (ruling 4 of plan mail-1b). The
@@ -604,6 +608,7 @@ pub fn audit_registrations(package: &PackageName, decl: &PackageDecl) -> Vec<Aud
             collection: audit.collection.to_string(),
             fields: audit.fields.iter().map(|field| (*field).to_string()).collect(),
             parent: audit.parent.map(str::to_string),
+            readers: audit.readers,
         })
         .collect()
 }

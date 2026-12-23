@@ -40,7 +40,7 @@ fn collection(address: &str) -> CollectionName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), NOTES).unwrap()).unwrap();
-    let entry = || AuditEntry { fields: vec!["name".into()], parent: None };
+    let entry = || AuditEntry { fields: vec!["name".into()], parent: None, readers: ferrobase_data::AuditReaders::Rule };
     schema.set_audit(AuditSet::new([(collection("notes/results"), entry()), (collection("notes/locked"), entry())]));
     schema.validate().unwrap();
     schema

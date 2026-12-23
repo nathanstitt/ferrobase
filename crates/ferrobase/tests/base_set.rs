@@ -9,6 +9,7 @@ use std::{os::unix::fs::PermissionsExt as _, path::Path};
 
 use common::manifest::write_manifest;
 use ferrobase::app::{App, PackageLoadFailed};
+use ferrobase::core_package::ManagerRoles;
 use ferrobase_packages::manifest::ManifestError;
 
 /// The Rust packages of this binary: `fbtest` (the test binary has the feature).
@@ -17,12 +18,12 @@ fn rust() -> ferrobase_packages::rust_package::RustPackages {
 }
 
 async fn names_of(app: &Path) -> Vec<String> {
-    let app = App::load(app, &[], rust()).await.unwrap();
+    let app = App::load(app, &ManagerRoles::NONE, rust()).await.unwrap();
     app.packages.iter().map(|package| package.name.to_string()).collect()
 }
 
 async fn error_of(app: &Path) -> String {
-    match App::load(app, &[], rust()).await {
+    match App::load(app, &ManagerRoles::NONE, rust()).await {
         Ok(app) => panic!("the app loaded with {} packages", app.packages.len()),
         Err(error) => format!("{error:#}"),
     }
@@ -149,7 +150,7 @@ async fn load_failures_are_listed_in_name_order() {
     for name in ["my_c", "my_a", "my_b", "notes"] {
         std::fs::create_dir_all(app.path().join("packages").join(name)).unwrap();
     }
-    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let error = App::load(app.path(), &ManagerRoles::NONE, rust()).await.err().unwrap();
     let failed = error.downcast_ref::<PackageLoadFailed>().unwrap_or_else(|| panic!("no PackageLoadFailed in {error:#}"));
     let listed: Vec<(&str, &str)> = failed.0.iter().map(|failure| (failure.package.as_str(), failure.code)).collect();
     assert_eq!(listed, [("my_a", "manifest_name"), ("my_b", "manifest_name"), ("my_c", "manifest_name"), ("notes", "manifest_missing")]);
@@ -167,13 +168,13 @@ async fn ferrobase_packages_names_the_binary_or_a_later_source() {
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["@acme/mail"]}}"#).unwrap();
     let message = error_of(app.path()).await;
     assert!(message.contains("npm_package_missing"), "{message}");
-    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let error = App::load(app.path(), &ManagerRoles::NONE, rust()).await.err().unwrap();
     let failed = error.downcast_ref::<PackageLoadFailed>().unwrap_or_else(|| panic!("no PackageLoadFailed in {error:#}"));
     let listed: Vec<(&str, &str)> = failed.0.iter().map(|failure| (failure.code, failure.file.as_str())).collect();
     assert_eq!(listed, [("npm_package_missing", "node_modules/@acme/mail/manifest.ts")]);
     // A name with `/` that is not an npm name is refused at `package.json`.
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["@acme/../mail"]}}"#).unwrap();
-    let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+    let error = App::load(app.path(), &ManagerRoles::NONE, rust()).await.err().unwrap();
     let typed =
         error.chain().find_map(|cause| cause.downcast_ref::<ManifestError>()).unwrap_or_else(|| panic!("no ManifestError in {error:#}"));
     assert_eq!((typed.code, typed.file.as_str(), typed.field.as_str()), ("npm_name", "package.json", "ferrobase.packages"));
@@ -185,7 +186,7 @@ async fn ferrobase_packages_names_the_binary_or_a_later_source() {
     // A value that is not a list of package names, and a list with an item that is not a text.
     for value in [r#""mail""#, r#"["fbtest", 3]"#, r#"{"mail": true}"#] {
         std::fs::write(app.path().join("package.json"), format!(r#"{{"ferrobase": {{"packages": {value}}}}}"#)).unwrap();
-        let error = App::load(app.path(), &[], rust()).await.err().unwrap();
+        let error = App::load(app.path(), &ManagerRoles::NONE, rust()).await.err().unwrap();
         let typed = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<ManifestError>())
@@ -214,7 +215,7 @@ async fn each_failure_of_the_set_is_in_the_message() {
 #[tokio::test]
 async fn the_example_loads() {
     let app = common::example_copy();
-    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    let loaded = App::load(app.path(), &ManagerRoles::NONE, rust()).await.unwrap();
     // `drive` needs the Rust package `dav` and the package `notes`, so both come before it.
     let names: Vec<&str> = loaded.packages.iter().map(|package| package.name.as_str()).collect();
     assert_eq!(names, ["dav", "notes", "drive"]);

@@ -10,7 +10,8 @@ use crate::support;
 use std::sync::Arc;
 
 use ferrobase_data::{
-    AuditEntry, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value, test_id,
+    AuditEntry, AuditReaders, AuditSet, Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, Schema, Value,
+    test_id,
 };
 use ferrobase_js::audit::{AUDIT_DECL, CurrentPool, follow, install, provided};
 use ferrobase_js::{Catalogue, LoadError, Pool, PoolError, PoolSettings};
@@ -45,7 +46,10 @@ fn collection(address: &str) -> CollectionName {
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("notes").unwrap(), NOTES).unwrap()).unwrap();
-    schema.set_audit(AuditSet::new([(collection("notes/locked"), AuditEntry { fields: vec!["name".into()], parent: None })]));
+    schema.set_audit(AuditSet::new([(
+        collection("notes/locked"),
+        AuditEntry { fields: vec!["name".into()], parent: None, readers: AuditReaders::Rule },
+    )]));
     schema.validate().unwrap();
     schema
 }
@@ -73,14 +77,22 @@ fn refusal(code: &str) -> (&'static str, String, String) {
 #[test]
 fn a_value_of_another_shape_refuses_the_bundle() {
     let cases = [
-        ("'results'", "$", "is not an object with collection, fields and parent"),
+        ("'results'", "$", "is not an object with collection, fields, parent and readers"),
         ("{ fields: ['name'] }", "$.collection", "is missing"),
         ("{ collection: 7, fields: ['name'] }", "$.collection", "is not a text"),
         ("{ collection: 'results' }", "$.fields", "is missing"),
         ("{ collection: 'results', fields: 'name' }", "$.fields", "is not a list"),
         ("{ collection: 'results', fields: ['name', 3] }", "$.fields[1]", "is not a text"),
         ("{ collection: 'results', fields: ['name'], parent: null }", "$.parent", "is not a text"),
-        ("{ collection: 'results', fields: ['name'], extra: 1 }", "$.extra", "is not a member: an entry has collection, fields and parent"),
+        (
+            "{ collection: 'results', fields: ['name'], extra: 1 }",
+            "$.extra",
+            "is not a member: an entry has collection, fields, parent and readers",
+        ),
+        ("{ collection: 'results', fields: ['name'], readers: 'bad' }", "$.readers", "is not 'rule' or 'managers'"),
+        ("{ collection: 'results', fields: ['name'], readers: 'Managers' }", "$.readers", "is not 'rule' or 'managers'"),
+        ("{ collection: 'results', fields: ['name'], readers: 1 }", "$.readers", "is not 'rule' or 'managers'"),
+        ("{ collection: 'results', fields: ['name'], readers: null }", "$.readers", "is not 'rule' or 'managers'"),
     ];
     for (value, path, why) in cases {
         let (code, message, _) = refusal(&format!("registries.provide('ferrobase.audit', {value})\n"));
@@ -170,6 +182,19 @@ fn an_entry_registers_its_collection_and_a_write_writes_its_row() {
     assert_eq!(server.create("notes/results", "r1"), 1);
     assert_eq!(server.create("notes/locked", "l1"), 1);
     assert_eq!(server.create("notes/extras", "o1"), 0);
+}
+
+/// JR3b (audit-read Task 1): `readers` is `rule` when the entry does not give it, and `'managers'` gives
+/// `AuditReaders::Managers` to the installed entry.
+#[test]
+fn the_readers_of_an_entry_reach_the_installed_set() {
+    let code = "registries.provide('ferrobase.audit', { collection: 'results', fields: ['name'], readers: 'managers' })\n\
+                registries.provide('ferrobase.audit', { collection: 'extras', fields: ['name'], readers: 'rule' })\n";
+    let server = server(&format!("{code}registries.provide('ferrobase.audit', {{ collection: 'private', fields: ['name'] }})\n"));
+    let readers = |address: &str| server.db.schema().audit().get(&collection(address)).map(|entry| entry.readers);
+    assert_eq!(readers("notes/results"), Some(AuditReaders::Managers));
+    assert_eq!(readers("notes/extras"), Some(AuditReaders::Rule));
+    assert_eq!(readers("notes/private"), Some(AuditReaders::Rule), "no readers: rule");
 }
 
 /// JR4 (plan risk R3): a refused bundle does not swap and its entries are not installed; after a swap that drops the

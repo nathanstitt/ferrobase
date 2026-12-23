@@ -34,6 +34,30 @@ pub const MIGRATIONS: [(&str, &str); 8] = [
 /// `[a-z][a-z0-9_]*`, so the marker is never a role.
 pub const MANAGER_ROLES_MARKER: &str = "$managerRoles";
 
+/// The manager roles of the start-time auth settings, in the two forms that the loader of the app uses. The settings
+/// are read at start only (`auth.roles` and `auth.managerRoles` are start-time keys), so a running server never changes
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagerRoles {
+    /// `auth.managerRoles` as set: the loader puts them in place of the marker in the core rules (and in a Rust package
+    /// schema), so the schema version changes with them.
+    pub marker: Vec<String>,
+    /// The roles of a manager, as `is_manager` of auth defines it (in `auth.managerRoles` and in `auth.roles`,
+    /// [`ferrobase_auth::manage::manager_roles`]): the loader gives them to the audit set, for its `managers` readers.
+    pub managers: Vec<String>,
+}
+
+impl ManagerRoles {
+    /// No manager role: no rule matches a manager.
+    pub const NONE: ManagerRoles = ManagerRoles { marker: Vec::new(), managers: Vec::new() };
+
+    /// The manager roles of `settings`.
+    #[must_use]
+    pub fn of(settings: &ferrobase_auth::settings::AuthSettings) -> ManagerRoles {
+        ManagerRoles { marker: settings.manager_roles.clone(), managers: ferrobase_auth::manage::manager_roles(settings) }
+    }
+}
+
 /// The compiled core schema with `manager_roles` in place of each marker: the text that the server validates and
 /// that the schema version hashes.
 ///

@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    audit::is_audit,
+    audit::{AuditReaders, is_audit},
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, PackageName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
@@ -414,6 +414,10 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 /// - For each registered `c` with a parent field into `p`, whose read rule is `P`: `(<collection> IS ? AND NOT EXISTS
 ///   (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record>) AND EXISTS (SELECT 1 FROM "<p>" AS t WHERE t."id" IS <parent> AND
 ///   <P on t>))`.
+/// - For each registered `c` with `readers: managers`, when the set has manager roles ([`crate::AuditSet::managers`], the roles
+///   that `is_manager` of auth accepts): `(<collection> IS ? AND (? IN (SELECT value FROM json_each(?))))`, with the role
+///   of the user and the JSON list of the roles bound. It reads no record, so it covers a deleted record with no parent.
+///   An empty list gives no such branch.
 ///
 /// The address of `c` is a bound value. Each table name comes from a validated collection name, as in `exists_sql`. The
 /// rules on `t` take their `exists` aliases from the same counter as the rest of the rule, so no alias appears twice. The
@@ -426,15 +430,23 @@ fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
     if let Some(superuser) = superuser_sql(context, next) {
         branches.push(superuser);
     }
+    let managers = manager_list(context.schema.audit().managers());
     for (collection, entry) in context.schema.audit().iter() {
         // A package registers only its own collections, so `audit` is never in the set; if it were, its branch would
         // compile this rule again without end. It gives no branch.
         if is_audit(collection) {
             continue;
         }
-        let Some(own) = target_sql(context, collection, "record", next) else { continue };
         // The address is a bound value, never text of the statement.
         let same = || plain(&context.columns.field("collection"), &Sql::new("?", vec![Scalar::Text(collection.to_string())]));
+        // The manager branch needs no record and no parent: it covers the rows of a deleted record too. A collection that
+        // the schema lacks gives none.
+        if let (AuditReaders::Managers, Some(list)) = (entry.readers, &managers)
+            && context.schema.collections.contains_key(collection)
+        {
+            branches.push(joined(vec![same(), manager_sql(context.user, list)], " AND ").wrapped());
+        }
+        let Some(own) = target_sql(context, collection, "record", next) else { continue };
         branches.push(joined(vec![same(), own], " AND ").wrapped());
         let Some(parent) = &entry.parent else { continue };
         let target =
@@ -463,6 +475,20 @@ fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
         return Sql::new("(0)", vec![]);
     }
     joined(branches, " OR ").wrapped()
+}
+
+/// The roles of a manager as one JSON list for a bound `json_each`; `None` for no role (no manager branch).
+fn manager_list(managers: &[String]) -> Option<String> {
+    if managers.is_empty() {
+        return None;
+    }
+    serde_json::to_string(managers).ok()
+}
+
+/// `(? IN (SELECT value FROM json_each(?)))`: the role of the user (`_user.role`, bound as in each rule) is in `list`,
+/// the bound JSON list of the roles of a manager.
+fn manager_sql(user: &User, list: &str) -> Sql {
+    Sql::new("(? IN (SELECT value FROM json_each(?)))", vec![Scalar::Text(user.role.clone()), Scalar::Text(list.to_string())])
 }
 
 /// The branch of a superuser: the `exists` node on `users` with `id = _user.id` and `superuser = true`; `None` when the

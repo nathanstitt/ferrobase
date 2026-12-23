@@ -1190,7 +1190,7 @@ mod tests {
         let names: Vec<&str> = packages.iter().map(|package| package.decl().name).collect();
         std::fs::write(dir.path().join("package.json"), json!({"ferrobase": {"packages": names}}).to_string()).unwrap();
         // No data directory: no operator rows.
-        let app = App::load(dir.path(), &[], RustPackages::new(packages).unwrap()).await.unwrap();
+        let app = App::load(dir.path(), &crate::core_package::ManagerRoles::NONE, RustPackages::new(packages).unwrap()).await.unwrap();
         (dir, app)
     }
 

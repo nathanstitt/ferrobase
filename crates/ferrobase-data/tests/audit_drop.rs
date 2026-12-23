@@ -37,7 +37,7 @@ fn open() -> Fx {
     for (name, compiled) in [("demo", ITEMS_AND_GONE), ("demox", ITEMS)] {
         schema.merge(Schema::from_compiled(&PackageName::parse(name).unwrap(), compiled).unwrap()).unwrap();
     }
-    let entry = || AuditEntry { fields: vec!["title".into()], parent: None };
+    let entry = || AuditEntry { fields: vec!["title".into()], parent: None, readers: ferrobase_data::AuditReaders::Rule };
     let audited = ["demo/items", "demo/gone", "demox/items"];
     schema.set_audit(AuditSet::new(audited.iter().map(|collection| (address(collection), entry()))));
     schema.validate().unwrap();

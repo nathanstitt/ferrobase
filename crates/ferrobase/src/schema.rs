@@ -10,6 +10,7 @@ use ferrobase_data::{AuditRegistration, AuditSet, PackageName, Peers, Schema};
 use ferrobase_packages::rust::audit_registrations;
 
 use crate::app::{Origin, Package, base_set};
+use crate::core_package::ManagerRoles;
 
 /// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in dependency order. A package with no
 /// `schema.ts` has no collections. A relation or an `exists` can name a collection of a required peer.
@@ -24,16 +25,16 @@ use crate::app::{Origin, Package, base_set};
 /// (the error names the file relative to the app); or a merged schema that is not valid.
 pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
     let rust = crate::rust_packages::compiled_in()?;
-    Ok(compiled_schemas(app, &base_set(app, &mut BTreeSet::new(), &rust).await?, &[]).await?.0)
+    Ok(compiled_schemas(app, &base_set(app, &mut BTreeSet::new(), &rust).await?, &ManagerRoles::NONE).await?.0)
 }
 
-/// As `load_schema` with `manager_roles` in the core rules, and also the compiled schema (JSON text) of core,
-/// with the roles filled in, then of each package that has a `schema.ts` (as `schema.ts` gives it), in
-/// the dependency order of `packages` (the schema version hashes the texts in this order).
+/// As `load_schema` with `manager_roles` in the core rules (`marker`) and in the audit set (`managers`), and also the
+/// compiled schema (JSON text) of core, with the roles filled in, then of each package that has a `schema.ts` (as
+/// `schema.ts` gives it), in the dependency order of `packages` (the schema version hashes the texts in this order).
 pub(crate) async fn compiled_schemas(
     app: &Path,
     packages: &[Package],
-    manager_roles: &[String],
+    manager_roles: &ManagerRoles,
 ) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
     compiled_schemas_with_files(app, packages, &mut BTreeSet::new(), manager_roles).await
 }
@@ -44,8 +45,9 @@ pub(crate) async fn compiled_schemas_with_files(
     app: &Path,
     packages: &[Package],
     read: &mut BTreeSet<PathBuf>,
-    manager_roles: &[String],
+    roles: &ManagerRoles,
 ) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
+    let manager_roles = roles.marker.as_slice();
     let extension = users_extension(app, read).await?;
     let invalid = match extension {
         Some(_) => format!("{} is not valid with the core schema", ferrobase_build::USERS_FILE),
@@ -98,19 +100,21 @@ pub(crate) async fn compiled_schemas_with_files(
     schema.validate().context("the schema of the app is not valid")?;
     let registrations: Vec<AuditRegistration> =
         packages.iter().filter_map(|package| Some(audit_registrations(&package.name, package.rust()?.decl()))).flatten().collect();
-    let audit = audit_set(&schema, &registrations)?;
+    let audit = audit_set(&schema, &registrations, roles)?;
     schema.set_audit(audit);
     Ok((schema, texts))
 }
 
 /// The collections that the audit log records: each `AuditDecl` of the Rust packages, checked against the merged schema
-/// `schema` (design of the audit log, section 3.3). `compile_rust` checked each decl against the schema of its package
-/// alone; only the merged schema has the read rule of a built-in target of a parent.
+/// `schema` (design of the audit log, section 3.3), with the roles of a manager of `roles`. `compile_rust` checked each
+/// decl against the schema of its package alone; only the merged schema has the read rule of a built-in target of a
+/// parent. The roles are start-time settings, so the set keeps them for the life of the server; each install of the JS
+/// entries keeps them too (`AuditSet::declared`).
 ///
 /// # Errors
 /// `audit_registration` with the reason: the start stops.
-fn audit_set(schema: &Schema, registrations: &[AuditRegistration]) -> anyhow::Result<AuditSet> {
-    Ok(AuditSet::checked(schema, registrations)?)
+fn audit_set(schema: &Schema, registrations: &[AuditRegistration], roles: &ManagerRoles) -> anyhow::Result<AuditSet> {
+    Ok(AuditSet::checked(schema, registrations)?.with_managers(roles.managers.clone()))
 }
 
 /// The peers that the manifest of `package` names.
@@ -210,6 +214,7 @@ mod tests {
             collection: "notes".into(),
             fields: vec!["title".into()],
             parent: parent.map(str::to_string),
+            readers: ferrobase_data::AuditReaders::Rule,
         }
     }
 
@@ -218,12 +223,24 @@ mod tests {
     /// that refuses it. The twin with no parent gives the set.
     #[test]
     fn a_rust_parent_into_a_wider_built_in_collection_stops_the_start() {
-        let error = audit_set(&merged(), &[notes(Some("owner"))]).unwrap_err();
+        let error = audit_set(&merged(), &[notes(Some("owner"))], &ManagerRoles::NONE).unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             "audit_registration: the parent \"owner\" of demo/notes is wider than the record: each signed-in user reads users"
         );
-        let set = audit_set(&merged(), &[notes(None)]).unwrap();
+        let set = audit_set(&merged(), &[notes(None)], &ManagerRoles::NONE).unwrap();
         assert_eq!(set.iter().map(|(name, _)| name.to_string()).collect::<Vec<_>>(), ["demo/notes"]);
+    }
+
+    /// A3 (audit-read Task 1): the set of the start has the roles of a manager of the settings (`managers`, not
+    /// `marker`), and a Rust decl with `Managers` keeps its readers in the set.
+    #[test]
+    fn the_audit_set_of_the_start_has_the_manager_roles() {
+        let roles = ManagerRoles { marker: vec!["admin".into(), "ghost".into()], managers: vec!["admin".into()] };
+        let managed = AuditRegistration { readers: ferrobase_data::AuditReaders::Managers, ..notes(None) };
+        let set = audit_set(&merged(), &[managed], &roles).unwrap();
+        assert_eq!(set.managers(), ["admin".to_string()]);
+        let notes = ferrobase_data::CollectionName::parse("demo/notes").unwrap();
+        assert_eq!(set.get(&notes).map(|entry| entry.readers), Some(ferrobase_data::AuditReaders::Managers));
     }
 }

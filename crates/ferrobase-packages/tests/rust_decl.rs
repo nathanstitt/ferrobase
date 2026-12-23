@@ -5,8 +5,8 @@ use std::time::Duration;
 use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
-    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
-    SettingsDecl, WrappedTable, compile_rust, duration_ms, full_key,
+    AuditDecl, AuditReaders, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl,
+    PackageDecl, SettingsDecl, WrappedTable, audit_registrations, compile_rust, duration_ms, full_key,
 };
 use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
 use serde_json::{Value, json};
@@ -551,7 +551,22 @@ const AUDITED: &str = r#"{"formatVersion":6,"collections":{
     },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// One audit decl of `notes` with `title`.
-const NOTES_TITLE: AuditDecl = AuditDecl { collection: "notes", fields: &["title"], parent: None };
+const NOTES_TITLE: AuditDecl = AuditDecl { collection: "notes", fields: &["title"], parent: None, readers: AuditReaders::Rule };
+
+/// A2 (audit-read Task 1): a decl with `AuditReaders::Managers` compiles, and its registration keeps the readers.
+#[test]
+fn an_audit_decl_with_managers_compiles_and_keeps_its_readers() {
+    const MANAGED: [AuditDecl; 2] = [
+        AuditDecl { readers: AuditReaders::Managers, ..NOTES_TITLE },
+        AuditDecl { collection: "projects", fields: &["name"], parent: None, readers: AuditReaders::Rule },
+    ];
+    let decl = PackageDecl { schema: Some(AUDITED), audit: &MANAGED, ..GOOD };
+    compile_rust(&decl).expect("a decl with managers compiles");
+    let package = ferrobase_data::PackageName::parse("demo").unwrap();
+    let readers: Vec<(String, AuditReaders)> =
+        audit_registrations(&package, &decl).into_iter().map(|registration| (registration.collection, registration.readers)).collect();
+    assert_eq!(readers, [("notes".to_string(), AuditReaders::Managers), ("projects".to_string(), AuditReaders::Rule)]);
+}
 
 /// A1 (design of the audit log, section 3.3): each refusal of an audit decl stops the start in `compile_rust`, with the
 /// code `audit_registration`, the field `audit` and the reason.
@@ -591,7 +606,7 @@ fn audit_decls_are_checked() {
     // The twins: a parent whose target has a conditional rule, and a parent into a built-in collection (its read rule is
     // checked at the start, with the merged schema), compile.
     const CONDITIONAL: [AuditDecl; 2] =
-        [AuditDecl { parent: Some("team"), ..NOTES_TITLE }, AuditDecl { collection: "projects", fields: &["name"], parent: None }];
+        [AuditDecl { parent: Some("team"), ..NOTES_TITLE }, AuditDecl { collection: "projects", fields: &["name"], ..NOTES_TITLE }];
     compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CONDITIONAL, ..GOOD }).expect("a parent with a conditional rule compiles");
     const CORE_PARENT: [AuditDecl; 1] = [AuditDecl { parent: Some("owner"), ..NOTES_TITLE }];
     compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CORE_PARENT, ..GOOD })

@@ -42,6 +42,31 @@ pub struct AuditRegistration {
     pub fields: Vec<String>,
     /// A required relation field of the collection, or `None`.
     pub parent: Option<String>,
+    /// Who reads the rows besides the readers of the record and a superuser.
+    pub readers: AuditReaders,
+}
+
+/// Who reads the audit rows of a registered collection, besides a superuser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuditReaders {
+    /// Each user who reads the record (or, after its delete, the parent row). The default.
+    #[default]
+    Rule,
+    /// As `Rule`, and also each manager (a role that `auth.managerRoles` and `auth.roles` both have,
+    /// [`AuditSet::managers`]), for each row of the collection, also when the record and its parent are gone.
+    Managers,
+}
+
+impl AuditReaders {
+    /// The value of a JS entry: `rule` or `managers`; `None` for each other text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<AuditReaders> {
+        match text {
+            "rule" => Some(AuditReaders::Rule),
+            "managers" => Some(AuditReaders::Managers),
+            _ => None,
+        }
+    }
 }
 
 /// A refused registration of the audit log (`audit_registration`), with the reason. A name that server code gave is in
@@ -391,6 +416,8 @@ pub struct AuditEntry {
     pub fields: Vec<String>,
     /// The relation field whose value each row keeps in `parent`; `None`: no parent.
     pub parent: Option<String>,
+    /// Who reads the rows besides the readers of the record and a superuser.
+    pub readers: AuditReaders,
 }
 
 /// The collections that the audit log records, by collection address. A plain value: the loader of the app builds it
@@ -399,11 +426,16 @@ pub struct AuditEntry {
 /// It has two parts: the declared entries (the `AuditDecl`s of the Rust packages, which the loader of the app gives) and
 /// the provided entries (the JS entries of the registry `ferrobase.audit` of the current server code). A swap of the
 /// server code replaces the provided part only ([`Schema::audit_with`]).
+///
+/// The set also holds the manager roles ([`AuditSet::managers`]): the loader of the app gives them from the start-time
+/// auth settings, and each part keeps them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditSet {
     entries: BTreeMap<CollectionName, AuditEntry>,
     /// The collections of `entries` that a JS entry registered.
     provided: BTreeSet<CollectionName>,
+    /// The roles of a manager, for the entries with [`AuditReaders::Managers`]. Empty: no user is a manager.
+    managers: Vec<String>,
     /// The number of the live generation whose server code gave the provided part (0: the first generation). The writer
     /// refuses to replace the set with a provided part of an older generation ([`Database::install_audit`]).
     ///
@@ -416,7 +448,20 @@ impl AuditSet {
     /// ([`AuditSet::checked`]) refuse two entries of one collection.
     #[must_use]
     pub fn new(entries: impl IntoIterator<Item = (CollectionName, AuditEntry)>) -> AuditSet {
-        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new(), stamp: 0 }
+        AuditSet { entries: entries.into_iter().collect(), provided: BTreeSet::new(), managers: Vec::new(), stamp: 0 }
+    }
+
+    /// The set with `managers` as the roles of a manager. The loader of the app gives the roles that `is_manager` of
+    /// auth accepts (`ferrobase_auth::manage::manager_roles`), so the read rule has the one definition of a manager.
+    #[must_use]
+    pub fn with_managers(self, managers: Vec<String>) -> AuditSet {
+        AuditSet { managers, ..self }
+    }
+
+    /// The roles of a manager. A user with one of them reads each row of an entry with [`AuditReaders::Managers`].
+    #[must_use]
+    pub fn managers(&self) -> &[String] {
+        &self.managers
     }
 
     /// The number of the live generation whose server code gave the provided part (0 for a set with no install).
@@ -460,11 +505,16 @@ impl AuditSet {
         Ok(())
     }
 
-    /// The declared part: the set with no provided entry.
+    /// The declared part: the set with no provided entry. It keeps the manager roles.
     #[must_use]
     pub fn declared(&self) -> AuditSet {
         let entries = self.entries.iter().filter(|(name, _)| !self.provided.contains(*name));
-        AuditSet { entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(), provided: BTreeSet::new(), stamp: 0 }
+        AuditSet {
+            entries: entries.map(|(name, entry)| (name.clone(), entry.clone())).collect(),
+            provided: BTreeSet::new(),
+            managers: self.managers.clone(),
+            stamp: 0,
+        }
     }
 
     /// The entry of `collection`, when the audit log records it.
@@ -473,11 +523,11 @@ impl AuditSet {
         self.entries.get(collection)
     }
 
-    /// True when both sets record the same collections with the same entries (the stamp and the parts do not count): the
-    /// read rule of `audit` allows the same rows under both.
+    /// True when both sets record the same collections with the same entries and have the same manager roles (the stamp
+    /// and the parts do not count): the read rule of `audit` allows the same rows under both.
     #[must_use]
     pub fn same_entries(&self, other: &AuditSet) -> bool {
-        self.entries == other.entries
+        self.entries == other.entries && self.managers == other.managers
     }
 
     /// True when the audit log records no collection.
@@ -513,7 +563,7 @@ impl Schema {
 /// target that `schema` does not have is a built-in collection only when the schema is the schema of one package alone
 /// (`compile_rust`); its read rule is then checked at the start, with the merged schema.
 fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Result<(CollectionName, AuditEntry), AuditRegistrationError> {
-    let AuditRegistration { package, collection: short, fields, parent } = registration;
+    let AuditRegistration { package, collection: short, fields, parent, readers } = registration;
     let refuse = |reason: String| AuditRegistrationError { reason };
     // A built-in package registers nothing: `CollectionName::new` would give a built-in collection.
     let owned = CollectionName::new(package, short).ok().filter(|_| !package.is_builtin());
@@ -559,7 +609,7 @@ fn check_registration(schema: &Schema, registration: &AuditRegistration) -> Resu
             )));
         }
     }
-    Ok((collection, AuditEntry { fields: fields.clone(), parent: parent.clone() }))
+    Ok((collection, AuditEntry { fields: fields.clone(), parent: parent.clone(), readers: *readers }))
 }
 
 /// True when a read rule lets each signed-in user read each row: `{}`, or an `_and` of such rules.
