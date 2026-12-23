@@ -3,14 +3,10 @@
 //! `serve --prebuilt` gives server code the identity of `build.json`, not one of its own process.
 use crate::common;
 
-use std::{
-    collections::BTreeSet,
-    io::{Read, Write},
-    path::Path,
-    process::Output,
-};
+use std::{collections::BTreeSet, path::Path, process::Output};
 
-use common::{Server, example_copy, ferrobase, serve_command, start_command};
+use common::raw_http::request;
+use common::{example_copy, ferrobase, serve_command, start_command};
 use ferrobase_build::{BUILD_COMMIT_ENV, SOURCE_DATE_EPOCH_ENV};
 use serde_json::{Value, json};
 
@@ -106,27 +102,10 @@ fn a_bad_env_value_stops_the_build_and_is_not_echoed() {
         // `types` loads the app on the same path as `build`: it stops too, and does not echo the value.
         let types = ferrobase(&["types", "--app", app.path().to_str().unwrap()]).env(name, value).output().unwrap();
         let stderr = String::from_utf8_lossy(&types.stderr).into_owned();
-        assert_ne!(types.status.code(), Some(0), "{name}: {stderr}");
+        assert_eq!(types.status.code(), Some(1), "{name}: {stderr}");
         assert!(stderr.contains(&format!("the environment variable {name} must be")), "{name}: {stderr}");
         assert!(!stderr.contains("MARKER") && !String::from_utf8_lossy(&types.stdout).contains("MARKER"), "{name}: {stderr}");
     }
-}
-
-/// A raw HTTP request and the body of its reply.
-fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Vec<u8> {
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
-    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        text.push_str(&format!("{name}: {value}\r\n"));
-    }
-    text.push_str("\r\n");
-    stream.write_all(text.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-    raw[split + 4..].to_vec()
 }
 
 #[test]
@@ -145,6 +124,7 @@ fn serve_prebuilt_gives_server_code_the_identity_of_build_json() {
     let mut command = serve_command(app.path(), data.path());
     command.args(["--prebuilt", out.to_str().unwrap()]);
     let server = start_command(&mut command);
-    let body = request(&server, "GET", "/api/notes/build", &[]);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), manifest["build"]);
+    let reply = request(&server, "GET", "/api/notes/build", &[]);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(serde_json::from_slice::<Value>(&reply.body).unwrap(), manifest["build"]);
 }

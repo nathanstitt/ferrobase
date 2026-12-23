@@ -1,7 +1,8 @@
 //! The HEAD commit of a git repository, read from the files of its `.git` (no `git` program, no git crate, no env).
-//! The reader reads only `HEAD`, a `.git` file, `commondir`, one validated ref name below the git dir or the common
-//! dir, and `packed-refs`. Its output is 40 or 64 lower-case hex characters or `None`: no other content of a file
-//! leaves it. Each failure is `None`, with no log line.
+//! The reader reads only `HEAD`, a `.git` file, `commondir`, one validated ref name joined to the git dir or the
+//! common dir, and `packed-refs`. The last part of each path must not be a link; a link in a directory part (for
+//! example `.git/refs`) is followed, so a file outside the git dir can be read. Its output is 40 or 64 lower-case hex
+//! characters or `None`: no other content of a file leaves it. Each failure is `None`, with no log line.
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
@@ -93,8 +94,9 @@ fn join_ref(base: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// The file at `path`, opened only when it is a regular file (no link, no FIFO or device), with the same `(dev, ino)`
-/// after the open as at the check, and at most `cap` bytes by its metadata.
+/// The file at `path`, opened only when it is a regular file (its last part is no link, no FIFO or device), with the
+/// same `(dev, ino)` after the open as at the check, and at most `cap` bytes by its metadata. A link in a directory
+/// part of `path` is followed.
 fn open_checked(path: &Path, cap: u64) -> Option<File> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file() || metadata.len() > cap {

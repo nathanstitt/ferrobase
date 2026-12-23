@@ -1683,7 +1683,9 @@ async fn start(
     let native = &settings.native;
     let (server_entries, client_packages) = (backend::server_entries_of(&inputs.app), inputs.app.client_packages());
     let package_imports = inputs.app.package_imports();
-    let build_identity = inputs.app.build_identity();
+    // The identity of the bundle that server code runs: `App.build` for a build at start, the `build` of `build.json`
+    // for `--prebuilt`. So the native client, the web client and the server code of one start agree (ruling 11).
+    let build_identity = inputs.bundle.build.clone();
     let build_inputs = ota::NativeBuildInputs {
         data,
         server_entries: &server_entries,
