@@ -1543,6 +1543,36 @@ fn the_record_route_writes_with_full_authority_through_the_before_hook() {
     assert_eq!((status, &gone["error"]["code"]), (404, &json!("not_found")), "{gone}");
 }
 
+/// Item D of the Task 5 review: `/_test/record` refuses the auth tables. (a) An update of `users` that sets a guarded
+/// column (`superuser`) is 403 `forbidden`, and a get shows the user as it was. (b) A create in `users` is 403 `forbidden`.
+/// (c) A private table (`_credentials`) cannot be named: 400 `bad_request`. The twin of (a): an update of a column that is
+/// not guarded (`name`) passes.
+#[test]
+fn the_record_route_refuses_the_auth_tables() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let id = member["id"].as_str().unwrap().to_string();
+    let (status, before) = record_of(&server, &json!({"op": "get", "collection": "users", "id": id}));
+    assert_eq!(status, 200, "{before}");
+
+    let (status, refused) = record_of(&server, &json!({"op": "update", "collection": "users", "id": id, "data": {"superuser": true}}));
+    assert_eq!((status, &refused["error"]["code"]), (403, &json!("forbidden")), "{refused}");
+    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("superuser")), "{refused}");
+    let (status, after) = record_of(&server, &json!({"op": "get", "collection": "users", "id": id}));
+    assert_eq!((status, &after), (200, &before), "the user did not change");
+
+    let made = json!({"op": "create", "collection": "users", "data": {"name": "Eve", "role": "member"}});
+    let (status, refused) = record_of(&server, &made);
+    assert_eq!((status, &refused["error"]["code"]), (403, &json!("forbidden")), "{refused}");
+
+    let (status, refused) = record_of(&server, &json!({"op": "get", "collection": "_credentials", "id": id}));
+    assert_eq!((status, &refused["error"]["code"]), (400, &json!("bad_request")), "{refused}");
+
+    let (status, renamed) = record_of(&server, &json!({"op": "update", "collection": "users", "id": id, "data": {"name": "Ann"}}));
+    assert_eq!((status, &renamed["record"]["name"]), (200, &json!("Ann")), "a column that is not guarded: {renamed}");
+}
+
 /// Task 5 of plan test-e2e: each new control route refuses a body that it cannot read with 400 `bad_request` (also a field
 /// of another type, an unknown field, a filter over its bound and an op with no id), and `/_test/record` refuses a body over
 /// 1 MiB with 413.

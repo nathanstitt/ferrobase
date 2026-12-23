@@ -23,7 +23,7 @@ use axum::{
     routing::post,
 };
 use ferrobase_auth::{Actor, Auth, AuthError, mail::Mail, ops, ops::UserCreate, random, service::SessionAnswer};
-use ferrobase_data::{Authority, CollectionName, Database, Op, Origin, Row, RowId, ServerCode as _, ShiftedClock};
+use ferrobase_data::{Authority, CollectionName, Database, Op, Origin, Row, RowId, ShiftedClock};
 use ferrobase_js::{Cron, Jobs, Pool};
 use ferrobase_sync::server::Hub;
 use futures_util::FutureExt;
@@ -1007,8 +1007,9 @@ pub(crate) struct Running {
     pub(crate) push: Weak<PushService>,
     pub(crate) hub: Weak<Hub>,
     pub(crate) database: Weak<Database>,
-    /// The pool of the live generation: the session of a write of `/_test/record` (ruling 11).
-    pub(crate) pools: crate::calls_service::PoolSource,
+    /// The server code of the live generation with its writer generation (`rust_runtime::pinned_code`): the session and the
+    /// generation of a write of `/_test/record` (ruling 11).
+    pub(crate) code: ferrobase_packages::package_data::CodeSource,
 }
 
 impl Control for Running {
@@ -1094,10 +1095,10 @@ impl Control for Running {
     }
 
     fn record(&self, request: RecordRequest) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, UserRefusal>> + Send>> {
-        let (database, pools) = (self.database.clone(), self.pools.clone());
+        let (database, code) = (self.database.clone(), self.code.clone());
         Box::pin(async move {
             let database = database.upgrade().ok_or_else(stopped)?;
-            ferrobase_log::spawn_blocking(move || record_of(&database, &pools, request)).await.map_err(|error| {
+            ferrobase_log::spawn_blocking(move || record_of(&database, &code, request)).await.map_err(|error| {
                 tracing::warn!(error = %error, "/_test/record: the task of the record failed");
                 record_refusal("server_error", "the task of the record failed".to_string())
             })?
@@ -1135,14 +1136,39 @@ fn record_refusal(code: &str, message: String) -> UserRefusal {
     UserRefusal { status, code: code.to_string(), message }
 }
 
+/// The writes of `/_test/record` to the auth tables that it refuses before the write (item D of the Task 5 review), with 403
+/// `forbidden`: a create in `users` (auth makes users: `/_test/user`, a seed), and an update of `users` that sets a guarded
+/// column (`AUTH_GUARD.users_columns`: `superuser`, `disabled`, `email`, `username`). The auth guard of the database stays
+/// behind this check. A private table (`_credentials`, ...) cannot be named: its name does not parse (400 `bad_request`).
+fn auth_table_refusal(op: &Op) -> Option<UserRefusal> {
+    let is_users = |collection: &CollectionName| collection.package().is_none() && collection.short() == ferrobase_data::guard::USERS_TABLE;
+    let message = match op {
+        Op::Insert { collection, .. } if is_users(collection) => {
+            "/_test/record makes no user: auth makes users (/_test/user, a seed)".to_string()
+        }
+        Op::Update { collection, set, .. } if is_users(collection) => {
+            let guarded: Vec<&str> =
+                ferrobase_auth::schema::AUTH_GUARD.users_columns.iter().copied().filter(|column| set.contains_key(*column)).collect();
+            if guarded.is_empty() {
+                return None;
+            }
+            format!("/_test/record sets no {} of a user: only auth sets them", guarded.join(", "))
+        }
+        _ => return None,
+    };
+    Some(UserRefusal { status: StatusCode::FORBIDDEN, code: "forbidden".to_string(), message })
+}
+
 /// The work of `/_test/record` on a blocking thread (ruling 11). A get reads with full authority. A write acts with full
-/// authority through a session of the live pool, as a write of server code: validation, the constraints of the tables,
-/// the `before` and `beforeCommit` hooks and the `after` hooks (from the commit) apply, and the rules do not. There are no
-/// guards (they are hooks of a client batch, for a user). A write to an auth table is refused by the auth guard, as for
-/// server code.
+/// authority through a session of the live server code, as a write of server code: validation, the constraints of the
+/// tables, the `before` and `beforeCommit` hooks and the `after` hooks (from the commit) apply, and the rules do not. There
+/// are no guards (they are hooks of a client batch, for a user). The code is read one time, pinned as a write of a package
+/// data handle pins it (`PackageDb`): the session runs on that code, and the write names its writer generation, so the
+/// writer refuses it (`server_busy`) when another generation is live when it runs. The auth tables are refused as
+/// [`auth_table_refusal`] says.
 fn record_of(
     database: &Database,
-    pools: &crate::calls_service::PoolSource,
+    code: &ferrobase_packages::package_data::CodeSource,
     request: RecordRequest,
 ) -> Result<serde_json::Value, UserRefusal> {
     let (ops, answers_record) = match request {
@@ -1163,11 +1189,19 @@ fn record_of(
         RecordRequest::Update { collection, id, data } => (vec![Op::Update { collection, id, set: data }], true),
         RecordRequest::Delete { collection, id } => (vec![Op::Delete { collection, id }], false),
     };
-    let pool = pools().ok_or_else(stopped)?;
-    let session = pool.session(&ops).map_err(|_| record_refusal("server_busy", "no runtime of the server code was free".to_string()))?;
+    if let Some(refusal) = ops.iter().find_map(auth_table_refusal) {
+        return Err(refusal);
+    }
+    let current = code().ok_or_else(stopped)?;
+    let pinned = current.pinned();
+    let (code, decided): (&dyn ferrobase_data::ServerCode, Option<u64>) = match &pinned {
+        Some((pinned, generation)) => (pinned.as_ref(), Some(*generation)),
+        None => (current.as_ref(), None),
+    };
+    let session = code.session(&ops).map_err(|_| record_refusal("server_busy", "no runtime of the server code was free".to_string()))?;
     let origin = Origin { request_id: "_test/record".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
     let written = database
-        .write_keyed_with(&Authority::Full, origin, None, ops, session)
+        .write_keyed_marked_stamped(&Authority::Full, origin, None, ops, session, None, decided)
         .map_err(|error| record_refusal(error.code(), error.to_string()))?;
     match written.records.into_iter().next() {
         Some(row) if answers_record => Ok(json!({ "record": row })),
@@ -1526,6 +1560,8 @@ impl RecordBody {
 /// `data` (the fields to change), and a create `data` (the whole record; a new id when it has none). A get, a create and
 /// an update answer `{"record": {...}}` (the stored record), and a delete `{}`. A refusal of the read or the write is its
 /// code (400 `invalid_row`, `rejected` or `unknown_collection`, 404 `not_found`, 409 `conflict`, 503 `hook_timeout`, ...).
+/// A create in `users` and an update of a guarded column of `users` are 403 `forbidden`, and a private `_` table is 400
+/// `bad_request` ([`auth_table_refusal`]).
 /// It is in [`control_router`] only, which only `test-server` serves: it writes with no rule, so it must never be on
 /// `serve` or `dev`.
 async fn record(State(control): State<Arc<dyn Control>>, Body(body): Body<RecordBody>) -> Response {
@@ -1602,6 +1638,55 @@ mod tests {
             ..crate::Settings::default()
         };
         assert_eq!(super::mail_kept(&harness), Some(super::MAIL_KEPT));
+    }
+
+    /// Item F of the Task 5 review: a write of `/_test/record` names the writer generation of the code that it read, as a
+    /// write of a package data handle does (`PackageDb`). A code whose generation is not the live one of the writer is
+    /// refused with 503 `server_busy` and writes nothing; the twin, the live generation, writes. A write that passed no
+    /// generation would not be refused.
+    #[test]
+    fn a_record_write_names_the_writer_generation_of_its_code() {
+        use std::sync::Arc;
+        let dir = ferrobase_testlog::private_tempdir();
+        let schema = ferrobase_data::Schema::from_compiled(
+            &ferrobase_data::PackageName::parse("demo").unwrap(),
+            r#"{"formatVersion":6,"collections":{"items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{}}}}}"#,
+        )
+        .unwrap();
+        // The tables in the DDL of the migration generator, as the tests of `ferrobase-data` make them.
+        let ddl = ferrobase_migrate::create_statements(&schema, "demo_items").unwrap().join("\n");
+        let database = ferrobase_data::Database::open(dir.path(), schema, ferrobase_data::Options::default()).unwrap();
+        database.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+        let live = database.write_generation();
+        let code_of = |generation: u64| {
+            crate::rust_runtime::pinned_code(move || {
+                Some((Arc::new(ferrobase_data::NoServerCode) as Arc<dyn ferrobase_data::ServerCode>, generation))
+            })
+        };
+        let collection = ferrobase_data::CollectionName::parse("demo/items").unwrap();
+        let create = |id: &str| super::RecordRequest::Create {
+            collection: collection.clone(),
+            data: [
+                ("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id(id))),
+                ("title".to_string(), ferrobase_data::Value::Text(id.to_string())),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let refused = super::record_of(&database, &code_of(live + 1), create("stale"));
+        let refusal = refused.as_ref().err().map(|refusal| (refusal.status, refusal.code.as_str()));
+        assert_eq!(refusal, Some((StatusCode::SERVICE_UNAVAILABLE, "server_busy")), "{refused:?}");
+        let get = |id: &str| super::RecordRequest::Get {
+            collection: collection.clone(),
+            id: ferrobase_data::RowId::from(ferrobase_data::test_id(id)),
+        };
+        assert_eq!(
+            super::record_of(&database, &code_of(live), get("stale")).unwrap_err().code,
+            "not_found",
+            "the refused write wrote nothing"
+        );
+        let written = super::record_of(&database, &code_of(live), create("live")).unwrap();
+        assert_eq!(written["record"]["title"], "live", "{written}");
     }
 
     #[test]
