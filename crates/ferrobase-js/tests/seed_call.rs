@@ -634,16 +634,75 @@ fn bad_keys_and_assets() {
     assert!(server.logged("seed_id_key,not_found"), "{:?}", server.events.all());
 }
 
-/// The hook context of a write of a seed and of a job: no caller (`user` is null) and full authority.
+/// The hooks of the test of the hook context of a seed and a job, as `CONTEXT_HOOKS` of `route_calls.rs` on the one
+/// collection of this file: the `before` hook adds the `user` and the `authority` of its context to the title (`before`
+/// when the write gives none). For a write whose title starts with `before`, the `beforeCommit` hook and the `after` hook
+/// each write a note with full authority, so that their own writes start no more writes.
+fn context_hooks() -> String {
+    let user = ferrobase_data::test_id("u1");
+    format!(
+        "const seen = (ctx) => JSON.stringify({{ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority }})
+const first = (title) => typeof title === 'string' && title.startsWith('before')
+hooks.before('demo/notes', 'create', (ctx) => {{ ctx.record.title = (ctx.record.title ?? 'before') + ':' + seen(ctx) }})
+hooks.beforeCommit('demo/notes', async (ctx) => {{
+    if (ctx.changes.some((change) => first(change.record?.title))) await ctx.db.create('demo/notes', {{ title: 'commit:' + seen(ctx) }})
+}})
+hooks.after('demo/notes', 'create', async (ctx) => {{
+    if (first(ctx.record.title)) await ctx.db.create('demo/notes', {{ title: 'after:' + seen(ctx) }})
+}})
+jobs.define('make', async () => {{ await db.create('demo/notes', {{}}) }})
+jobs.define('make-as',async () => {{ await db.as({{ id: '{user}', role: 'member' }}).create('demo/notes', {{}}) }})
+__registerSeed(async (ctx) => {{ await ctx.db.create('demo/notes', {{ id: ctx.id('first') }}) }})
+"
+    )
+}
+
+impl Seeded {
+    /// The titles of the notes after the `after` runs settled.
+    fn titles(&self) -> std::collections::BTreeSet<String> {
+        let pool = self.pool.clone();
+        self.runtime.block_on(async move {
+            if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
+                panic!("the after runs did not settle in {HANG_GUARD:?}");
+            }
+        });
+        let collection = CollectionName::parse("demo/notes").unwrap();
+        let rows = self.db.find_records(&Authority::Full, &collection, None, &[], None).unwrap();
+        rows.into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a note with the title {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// The titles of one write of no caller with the authority `authority`: its `before`, `beforeCommit` and `after` hooks
+/// see `user` null and `authority`; the hooks of the full-authority writes of the `beforeCommit` and the `after` hook see
+/// `user` null and `full`.
+fn no_caller_titles(authority: &str) -> std::collections::BTreeSet<String> {
+    let seen = |authority: &str| serde_json::json!({ "user": null, "authority": authority }).to_string();
+    [
+        format!("before:{}", seen(authority)),
+        format!("commit:{}:{}", seen(authority), seen("full")),
+        format!("after:{}:{}", seen(authority), seen("full")),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The hook context of a write of a seed and of a job: no caller (`user` is null) in the `before`, the `beforeCommit` and
+/// the `after` hook, and full authority. An op of `db.as(user)` of a job has the authority `user` and still no caller.
 #[test]
-fn the_before_hook_of_a_seed_or_job_write_sees_no_user_and_full_authority() {
-    let body = "hooks.before('demo/notes', 'create', (ctx) => { ctx.record.title = JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority }) })
-jobs.define('make', async () => (await db.create('demo/notes', {})).title)
-__registerSeed(async (ctx) => { await ctx.db.create('demo/notes', { id: ctx.id('first') }) })
-";
-    let server = seeded(body, Recording::default(), |_| {});
+fn the_hooks_of_a_seed_or_job_write_see_no_user_and_the_authority_of_the_write() {
+    let server = seeded(&context_hooks(), Recording::default(), |_| {});
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
     let seen = serde_json::json!({ "user": null, "authority": "full" }).to_string();
-    assert_eq!(server.title(&seed_row_id("demo", "test", "first").unwrap()), Some(Value::Text(seen.clone())));
-    assert_eq!(server.job("make", "null"), serde_json::to_string(&seen).unwrap());
+    assert_eq!(server.title(&seed_row_id("demo", "test", "first").unwrap()), Some(Value::Text(format!("before:{seen}"))));
+    assert_eq!(server.titles(), no_caller_titles("full"), "the seed");
+    for (job, authority) in [("make", "full"), ("make-as", "user")] {
+        let server = seeded(&context_hooks(), Recording::default(), |_| {});
+        server.job(job, "null");
+        assert_eq!(server.titles(), no_caller_titles(authority), "the job {job}");
+    }
 }

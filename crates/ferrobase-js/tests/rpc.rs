@@ -885,18 +885,59 @@ fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
     );
 }
 
-/// The hook context of a write of `rpc.define`: `user` is the caller for `ctx.db` and for `ctx.admin.db`; `authority` is
-/// `user` for the one and `full` for the other.
-#[test]
-fn the_before_hook_of_an_rpc_write_sees_the_caller_and_the_authority_of_the_write() {
-    let server = server(
-        "import { hooks } from 'ferrobase:server'
+/// The hooks of the test of the hook context of `rpc.define`, as `CONTEXT_HOOKS` of `route_calls.rs`: the `before` hook of
+/// `notes/notes` puts the `user` and the `authority` of its context in the title; the `beforeCommit` and the `after` hook
+/// write a row of `notes/vault` with full authority, whose own `before` hook adds what it sees. Each function answers the
+/// title of its note.
+const RPC_CONTEXT_HOOKS: &str = "import { hooks } from 'ferrobase:server'
 const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority })
-hooks.before('notes/notes', 'create', (ctx) => { ctx.record.title = seen(ctx) })
+hooks.before('notes/notes', 'create', (ctx) => { ctx.record.title = 'before:' + seen(ctx) })
+hooks.beforeCommit('notes/notes', async (ctx) => { await ctx.db.create('notes/vault', { title: 'commit:' + seen(ctx) }) })
+hooks.after('notes/notes', 'create', async (ctx) => { await ctx.db.create('notes/vault', { title: 'after:' + seen(ctx) }) })
+hooks.before('notes/vault', 'create', (ctx) => { ctx.record.title = ctx.record.title + '|vault:' + seen(ctx) })
 rpc.define('notes.userMake', async (args, ctx) => (await ctx.db.create('notes/notes', { owner: ctx.user.id })).title)
-rpc.define('notes.adminMake', async (args, ctx) => (await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })).title)",
-    );
-    let seen = |authority: &str| json!({ "user": alice_id(), "authority": authority }).to_string();
-    assert_eq!(server.ok("notes.userMake", Json::Null).value, json!(seen("user")));
-    assert_eq!(server.ok("notes.adminMake", Json::Null).value, json!(seen("full")));
+rpc.define('notes.adminMake', async (args, ctx) => (await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })).title)
+rpc.define('notes.userTx', async (args, ctx) =>
+    (await ctx.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))).title)
+";
+
+impl Server {
+    /// The titles of the rows of `notes/vault` after the `after` runs settled.
+    fn vault_titles(&self) -> std::collections::BTreeSet<String> {
+        let pool = self.pool.clone();
+        self.runtime.block_on(async move {
+            if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
+                panic!("the after runs did not settle in {HANG_GUARD:?}");
+            }
+        });
+        let rows = self.db.find_records(&Authority::Full, &collection("notes/vault"), None, &[], None).unwrap();
+        rows.into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a vault row with the title {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// The hook context of a write of `rpc.define`: `user` is the caller for `ctx.db`, for `ctx.db.transaction` and for
+/// `ctx.admin.db`; `authority` is `user` for the first two and `full` for the last, in the `before`, the `beforeCommit`
+/// and the `after` hook. The `before` hook of the write of the `beforeCommit` hook (full authority) keeps the caller; that
+/// of the write of the `after` run has no caller.
+#[test]
+fn the_hooks_of_an_rpc_write_see_the_caller_and_the_authority_of_the_write() {
+    let alice = alice_id();
+    let seen = |user: Option<&str>, authority: &str| json!({ "user": user, "authority": authority }).to_string();
+    for (name, authority) in [("notes.userMake", "user"), ("notes.adminMake", "full"), ("notes.userTx", "user")] {
+        let server = server(RPC_CONTEXT_HOOKS);
+        let title = format!("before:{}", seen(Some(&alice), authority));
+        assert_eq!(server.ok(name, Json::Null).value, json!(title), "{name}");
+        let vault: std::collections::BTreeSet<String> = [
+            format!("commit:{}|vault:{}", seen(Some(&alice), authority), seen(Some(&alice), "full")),
+            format!("after:{}|vault:{}", seen(Some(&alice), authority), seen(None, "full")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(server.vault_titles(), vault, "{name}");
+    }
 }
