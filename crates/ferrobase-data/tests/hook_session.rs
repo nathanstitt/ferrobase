@@ -1202,6 +1202,55 @@ fn the_wall_end_of_a_hook_stops_a_find_of_the_hook_that_runs() {
     assert_writer_serves(&fx, "next");
 }
 
+/// The worst path after a stop (G93): a nested write of a hook is stopped in its statement, which can make SQLite roll
+/// back the whole transaction of the batch. After it the hook asks for one more write, and then its op writes its own
+/// row. No statement after the stop may run outside a transaction and commit by itself: the later write of the hook
+/// runs nothing, the op of the hook fails, and the batch leaves nothing.
+#[test]
+fn after_a_stopped_nested_write_nothing_of_the_batch_commits() {
+    let timer = Arc::new(TestTimer::default());
+    let mover = timer.clone();
+    let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
+        if matches!(request, TxRequest::Write { ops, .. } if ops.iter().any(|op| matches!(op, Op::Delete { .. }))) {
+            mover.advance_wall(Duration::from_secs(3601));
+        }
+        None
+    });
+    let fx = open_options(Options { hook_timer: timer, request_fault: Some(fault), ..Options::default() });
+    // The delete of the author sets `author` to null on 2,000 notes in one statement: many more SQLite instructions than
+    // one step of the progress handler (1,000).
+    fx.db.write_as(&Authority::Full, vec![author("ann")]).unwrap();
+    let notes = (0..2000)
+        .map(|index| Op::Insert {
+            collection: name("notes"),
+            row: row(&[("id", text(&test_id(&format!("n{index}")))), ("title", text("t")), ("author", text(&test_id("ann")))]),
+        })
+        .collect();
+    fx.db.write_as(&Authority::Full, notes).unwrap();
+    let start = state(&fx);
+    let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let slot = replies.clone();
+    let hook = script(move |call, tx, session, _| {
+        let delete = TxRequest::Write {
+            authority: Authority::Full,
+            ops: vec![Op::Delete { collection: name("authors"), id: test_id("ann").into() }],
+        };
+        let stopped = tx.serve(delete, session);
+        let later = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("bob")] }, session);
+        slot.lock().unwrap().extend([stopped, later]);
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
+    let error = write(&fx, vec![note("x", "x")], session).unwrap_err();
+    assert_eq!(seen.count(), 1);
+    let replies = replies.lock().unwrap().clone();
+    let timed_out = |reply: &TxReply| matches!(reply, TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. }) if reason == "hook_wall");
+    assert!(replies.len() == 2 && replies.iter().all(timed_out), "the nested write is stopped and the later one runs nothing: {replies:?}");
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(state(&fx), start, "no note x, no author bob, and ann with her 2,000 notes as they were");
+    assert_writer_serves(&fx, "next");
+}
+
 #[test]
 fn an_old_writes_table_is_refused_at_open() {
     let dir = ferrobase_testlog::private_tempdir();

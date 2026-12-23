@@ -683,8 +683,7 @@ impl<'c> Fence<'c> {
     /// Pushes `layer` on the authorizer chain, and installs a progress handler that stops a statement at `end` on the
     /// clock of `timer`, and each limit of `limits`. `ends`: the stack of the ends of the writer (`crate::progress`,
     /// G93), on which the end of the statement goes, so that the drop puts back the handler of the end below it. `None`
-    /// on a connection with no other end (a reader, a migration step, a raw write outside a transaction): the drop
-    /// removes the handler.
+    /// on a connection with no stack (a reader, the data step of a migration): the drop removes the handler.
     ///
     /// # Errors
     ///
@@ -692,12 +691,20 @@ impl<'c> Fence<'c> {
     /// run without it. The limits set before it are put back.
     pub(crate) fn install(
         conn: &'c Connection,
-        (end, timer): (Instant, &Arc<dyn HookTimer>),
+        (end, timer): (Deadline, &Arc<dyn HookTimer>),
         layer: authorizer::Layer,
         limits: &[(SqlLimit, i32)],
         ends: Option<&'c Ends>,
     ) -> Result<Fence<'c>, RawFailure> {
-        Fence::build(conn, (end, timer), layer, limits, (Vec::new(), ends))
+        Fence::build(conn, layer, limits, || match ends {
+            Some(ends) => ends.push(conn, (end.at, end.limit), timer),
+            None => Stop::alone(conn, end.at, timer, Vec::new()),
+        })
+    }
+
+    /// The limit of the end that the fence holds: on the stack of the writer, the limit of an earlier end below it.
+    fn limit(&self, own: Limit) -> Limit {
+        self._stop.limit().unwrap_or(own)
     }
 
     /// As [`Fence::install`] with no stack; the progress handler also stops the statement when a flag of `flags` is
@@ -714,20 +721,19 @@ impl<'c> Fence<'c> {
         limits: &[(SqlLimit, i32)],
         flags: Vec<Arc<AtomicBool>>,
     ) -> Result<Fence<'c>, RawFailure> {
-        Fence::build(conn, (end, &timer), layer, limits, (flags, None))
+        Fence::build(conn, layer, limits, || Stop::alone(conn, end, &timer, flags))
     }
 
-    /// The fence: the layer, the end with the stop `flags` on the progress handler (on `ends` when given), and `limits`.
+    /// The fence: the layer, the end that `stop` puts on the progress handler, and `limits`.
     fn build(
         conn: &'c Connection,
-        (end, timer): (Instant, &Arc<dyn HookTimer>),
         layer: authorizer::Layer,
         limits: &[(SqlLimit, i32)],
-        (flags, ends): (Vec<Arc<AtomicBool>>, Option<&'c Ends>),
+        stop: impl FnOnce() -> Stop<'c>,
     ) -> Result<Fence<'c>, RawFailure> {
         let layer = authorizer::push(layer);
         authorizer::clear_last_refusal();
-        let stop = Stop::push_watched(ends, conn, (end, timer), flags);
+        let stop = stop();
         let mut fence = Fence { conn, _layer: layer, _stop: stop, limits: Vec::new() };
         for &(limit, value) in limits {
             let before = conn.set_limit(limit, value).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
@@ -891,7 +897,9 @@ pub(crate) fn prepare_raw<'c>(
         })
     })?;
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let fence = Fence::install(conn, (end.at, timer), raw_layer(&seen, auth_triggers, peers), &raw_limits(), ends)?;
+    let fence = Fence::install(conn, (end, timer), raw_layer(&seen, auth_triggers, peers), &raw_limits(), ends)?;
+    // On the stack of the writer an earlier end below can be the end of the statement: its stop names that limit.
+    let limit = fence.limit(end.limit);
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
     let (actions, denied, not_a_peer, writes_users) = {
@@ -909,7 +917,7 @@ pub(crate) fn prepare_raw<'c>(
     if !auth_triggers.is_empty() && writes_users && has_replace_keyword(text) {
         return Err(forbidden(REPLACE_OF_A_USER));
     }
-    let mut statement = first_statement(first, stopped, (end.limit, MAX_SQL_TEXT_BYTES), whole_detail)?;
+    let mut statement = first_statement(first, stopped, (limit, MAX_SQL_TEXT_BYTES), whole_detail)?;
     one_statement(&mut batch, actions)?;
     let count = statement.parameter_count();
     if count != params.len() {
@@ -925,7 +933,7 @@ pub(crate) fn prepare_raw<'c>(
     }
     // The statement of server code was prepared and checked (`Seen::prepared`).
     Seen::lock(&seen).prepared = true;
-    Ok(Prepared { statement, limit: end.limit, stopped: stopped.cloned(), _fence: fence })
+    Ok(Prepared { statement, limit, stopped: stopped.cloned(), _fence: fence })
 }
 
 /// The checks of a text that SQLite's authorizer cannot make, before its prepare: a NUL byte (SQLite stops at a NUL
@@ -1149,8 +1157,10 @@ pub fn run_unstamped(
 /// As `prepare_raw` and `Prepared::run`, `invalid_row` of `check_new_rows`, and a fatal `storage` error when the
 /// savepoint fails or SQLite ended the transaction.
 ///
-/// `ends`: the stack of the ends of the writer inside a request of server code (`TxScope`); the end of the statement
-/// goes on top, and the end below it is back after the statement. `None` for a raw write outside a transaction.
+/// `ends`: the stack of the ends of the writer (`crate::progress`): inside a request of server code that of the
+/// `Writing` (`TxScope`), for a raw write outside a transaction its own. The end of the statement goes on top, and the
+/// end below it is back after the statement. A raw statement on the writer always takes a stack, so that it never
+/// clears the handler of a request.
 pub(crate) fn raw_on_writer(
     conn: &Connection,
     schema: &Schema,
@@ -1158,12 +1168,12 @@ pub(crate) fn raw_on_writer(
     (text, params, scope): (&str, &[SqlValue], Option<&SqlScope>),
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
-    ends: Option<&Ends>,
+    ends: &Ends,
 ) -> Result<Vec<SqlRow>, RawFailure> {
     let start = feed.capture.recorded();
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
     let triggers = scope.map(|scope| (scope, feed.triggers));
-    let result = prepare_raw(conn, text, params, end, timer, (None, ends), feed.auth_triggers, triggers)
+    let result = prepare_raw(conn, text, params, end, timer, (None, Some(ends)), feed.auth_triggers, triggers)
         .and_then(|prepared| prepared.run(Some(feed.capture)))
         .and_then(|rows| check_new_rows(feed, schema, start).map(|()| rows).map_err(|error| RawFailure::Refused(DbError::from(&error))));
     // A fatal error first: SQLite rolls the whole transaction back when it stops a write, and the cause is the limit.
@@ -1228,7 +1238,7 @@ pub(crate) fn run_sql_command(
     };
     let end = Deadline::after(tools.timer.as_ref(), tools.limits.db_transaction, Limit::DbTransaction);
     let statement = (command.text.as_str(), command.params.as_slice(), command.scope.as_ref());
-    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, None).map_err(RawFailure::into_db_error)?;
+    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, &Ends::default()).map_err(RawFailure::into_db_error)?;
     if !has_net_change(feed) {
         // "No change, no commit", also when the statement left each row as it was: the transaction rolls back when it
         // is dropped.
@@ -1273,6 +1283,7 @@ mod tests {
     /// The fence of a raw statement (the raw layer and `raw_limits`) on `conn`, ending at `end`.
     fn raw_fence(conn: &Connection, end: Instant) -> Fence<'_> {
         let seen = Arc::new(Mutex::new(Seen::default()));
+        let end = Deadline { at: end, real: end, limit: Limit::DbTransaction, cpu: None };
         Fence::install(conn, (end, &timer()), raw_layer(&seen, &[], None), &raw_limits(), None).unwrap()
     }
 
@@ -1388,25 +1399,83 @@ mod tests {
         .map_err(|error| error.sqlite_error_code())
     }
 
-    /// On the stack of the writer (G93), the drop of a fence puts back the handler of the end below it, not no handler:
-    /// a statement after a raw statement of a request still stops at the end of the request. The end below has passed;
-    /// the end of the fence has not. While the fence lives, its own handler is on, so the statement runs.
+    /// A hook timer that only the test moves.
+    struct Moved {
+        base: Instant,
+        by: Mutex<Duration>,
+    }
+
+    impl Moved {
+        fn new() -> Arc<Moved> {
+            Arc::new(Moved { base: Instant::now(), by: Mutex::new(Duration::ZERO) })
+        }
+
+        /// The time `seconds` after the start of the timer.
+        fn at(&self, seconds: u64) -> Instant {
+            self.base + Duration::from_secs(seconds)
+        }
+
+        fn set(&self, seconds: u64) {
+            *self.by.lock().unwrap() = Duration::from_secs(seconds);
+        }
+    }
+
+    impl HookTimer for Moved {
+        fn now(&self) -> Instant {
+            self.base + *self.by.lock().unwrap()
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+    }
+
+    /// On the stack of the writer (G93), the drop of a fence puts back the handler of the end below it, not no handler
+    /// and not its own: a statement after a raw statement of a request still stops at the end of the request, and only
+    /// there. The request ends at 10 s, the fence at 5 s.
     #[test]
     fn the_drop_of_a_fence_on_the_stack_puts_back_the_handler_below() {
         let conn = connection();
+        let moved = Moved::new();
+        let timer: Arc<dyn HookTimer> = moved.clone();
         let ends = Ends::default();
-        let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
-        let request = ends.push(&conn, past.at, &timer());
-        assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the end of the request stops a statement");
-        assert!(request.fired());
+        let request = ends.push(&conn, (moved.at(10), Limit::DbTransaction), &timer);
         {
             let seen = Arc::new(Mutex::new(Seen::default()));
-            let _fence = Fence::install(&conn, (far().at, &timer()), raw_layer(&seen, &[], None), &raw_limits(), Some(&ends)).unwrap();
-            assert_eq!(count_to_100000(&conn), Ok(100_000), "the handler of the fence is on top");
+            let end = Deadline { at: moved.at(5), real: moved.at(5), limit: Limit::Record, cpu: None };
+            let fence = Fence::install(&conn, (end, &timer), raw_layer(&seen, &[], None), &raw_limits(), Some(&ends)).unwrap();
+            assert_eq!(fence.limit(Limit::Record), Limit::Record, "the end of the fence is the earlier one");
+            assert_eq!(count_to_100000(&conn), Ok(100_000), "no end has passed");
+            moved.set(7);
+            assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the handler of the fence is on top");
         }
+        assert_eq!(count_to_100000(&conn), Ok(100_000), "the handler of the fence is gone at 7 s");
+        assert!(!request.fired());
+        moved.set(11);
         assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the handler of the request is back");
+        assert!(request.fired());
         drop(request);
         assert_eq!(count_to_100000(&conn), Ok(100_000), "no handler after the last end");
+    }
+
+    /// An end that is pushed on the stack is never later than the end below it (G93): a later inner end takes the end
+    /// and the limit of the end below, so the outer end still holds while the inner one is on top.
+    #[test]
+    fn an_inner_end_is_never_later_than_the_end_below_it() {
+        let conn = connection();
+        let moved = Moved::new();
+        let timer: Arc<dyn HookTimer> = moved.clone();
+        let ends = Ends::default();
+        let _outer = ends.push(&conn, (moved.at(5), Limit::DbTransaction), &timer);
+        let inner = ends.push(&conn, (moved.at(10), Limit::Record), &timer);
+        assert_eq!(inner.limit(), Some(Limit::DbTransaction));
+        moved.set(7);
+        assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the outer end holds");
+        assert!(inner.fired());
+        let later = ends.push(&conn, (moved.at(6), Limit::HookWall), &timer);
+        assert_eq!(later.limit(), Some(Limit::DbTransaction), "an end at 6 s is later than the end below at 5 s");
+        let earlier = ends.push(&conn, (moved.at(3), Limit::Guard), &timer);
+        assert_eq!(earlier.limit(), Some(Limit::Guard), "an earlier end keeps its own limit");
     }
 
     /// The fence sets each limit of `raw_limits` while it lives, and puts the old value back after a refusal, a

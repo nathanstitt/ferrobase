@@ -979,3 +979,33 @@ fn the_end_still_stops_a_record_write_after_a_raw_statement_of_its_hook() {
     assert_stopped_at_the_end(&fx, &tx, reply, &before, "raw-then-delete");
     assert_eq!(projects_and_docs(&fx), (1, 2000), "nothing of the op committed");
 }
+
+/// As `the_end_of_db_transaction_stops_a_find_that_runs`, for a find with an expand: 500 notes of one author, each with
+/// its author expanded.
+#[test]
+fn the_end_of_db_transaction_stops_a_find_with_an_expand_that_runs() {
+    let (fx, armed) = open_moved(|request| matches!(request, TxRequest::Find { expand: Some(_), .. }));
+    fx.db.write_as(&Authority::Full, vec![author("ann")]).unwrap();
+    let notes = (0..500)
+        .map(|index| Op::Insert {
+            collection: name("notes"),
+            row: row(&[("id", text(&test_id(&format!("n{index}")))), ("title", text("many")), ("author", text(&test_id("ann")))]),
+        })
+        .collect();
+    fx.db.write_as(&Authority::Full, notes).unwrap();
+    let before = state(&fx);
+    let tx = begin(&fx, "stopped-expand");
+    written(tx.request(full_write(vec![author("a")])));
+    armed.store(true, Ordering::SeqCst);
+    let expand = schema().expand_plan(&name("notes"), &["author".to_string()]).unwrap();
+    let find = TxRequest::Find {
+        authority: Authority::Full,
+        collection: name("notes"),
+        filter: None,
+        order: Vec::new(),
+        limit: None,
+        expand: Some(expand),
+    };
+    let reply = tx.request(find);
+    assert_stopped_at_the_end(&fx, &tx, reply, &before, "stopped-expand");
+}

@@ -226,7 +226,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     fn raw(&mut self, text: &str, params: &[SqlValue], scope: Option<&SqlScope>) -> TxReply {
         let end = self.end().unwrap_or_else(|| Deadline::after(self.w.timer.as_ref(), self.w.limits.db_transaction, Limit::DbTransaction));
         let start = self.w.feed.capture.recorded();
-        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, (text, params, scope), end, self.w.timer, Some(&self.w.ends)) {
+        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, (text, params, scope), end, self.w.timer, &self.w.ends) {
             Ok(rows) => TxReply::SqlRows(rows),
             Err(RawFailure::Refused(error)) => {
                 // The savepoint undid the statement's changes, and the capture forgot them.
@@ -334,16 +334,20 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
     fn dispatch_in_time(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
         let Some(end) = self.end() else { return self.dispatch(request, session) };
         let ends = Rc::clone(&self.w.ends);
-        let stop = ends.push(self.w.conn, end.at, self.w.timer);
+        let stop = ends.push(self.w.conn, (end.at, end.limit), self.w.timer);
         let reply = self.dispatch(request, session);
         if !stop.fired() {
             return reply;
         }
-        tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = end.limit.as_str(), "a statement of server code ran past the end of its time; it is stopped and its transaction fails");
-        // An earlier stop of a nested end keeps its limit; any other error is the effect of this stop.
+        // An earlier stop of a nested end keeps its limit, and its event is logged already; any other error is the
+        // effect of this stop.
         let timeout = match self.w.batch.fatal.take() {
             Some(nested @ WriteError::HookTimeout { .. }) => nested,
-            _ => WriteError::HookTimeout { limit: end.limit },
+            _ => {
+                let limit = stop.limit().unwrap_or(end.limit);
+                tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = limit.as_str(), "a statement of server code ran past the end of its time; it is stopped and its transaction fails");
+                WriteError::HookTimeout { limit }
+            }
         };
         self.fail(timeout)
     }
