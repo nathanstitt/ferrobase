@@ -121,7 +121,8 @@ fn down_waits_for_the_packages_that_require_it() {
     let notes = ["--data", data_arg, "--package", "notes", "--to", "none"];
     let refused = migrate("down", app.path(), &notes);
     refused.assert_code(1);
-    assert!(refused.stderr.contains("requires notes"), "{}", refused.stderr);
+    let named = ["the package crm requires notes", "the package drive requires notes"];
+    assert!(named.iter().any(|text| refused.stderr.contains(text)), "{}", refused.stderr);
     // Nothing was reversed.
     let status = migrate("status", app.path(), &["--data", data_arg]);
     assert!(!status.stdout.contains("pending"), "{}", status.stdout);
