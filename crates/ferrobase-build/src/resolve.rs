@@ -236,10 +236,17 @@ impl Tsconfig {
     }
 }
 
+/// The file of `paths` that `ferrobase types` writes for a package and for the shell (spec 14.4.6).
+pub const GENERATED_TSCONFIG: &str = "tsconfig.ferrobase.json";
+
 /// The `paths` of the app's `tsconfig.json` after `extends` (the nearest file of the chain that sets them), in the order of
 /// that file, each target an absolute lexical path: relative to the `baseUrl` that applies, else to the file that sets
 /// `paths` (TypeScript's rule). `ferrobase types` writes them again beside the paths of the peer entries, because
 /// TypeScript replaces `paths` on `extends` (spec 14.4.6). Empty with no `tsconfig.json` or no `paths`.
+///
+/// A file named [`GENERATED_TSCONFIG`] in the chain is left out: its paths are the output of `ferrobase types` (the app's
+/// own paths and the peer entries), never the app's own paths. Else the root of an app that loads it for the shell would
+/// give the peer entries back as app paths, and a removed peer would stay.
 ///
 /// # Errors
 ///
@@ -248,6 +255,7 @@ pub fn app_tsconfig_paths(app: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, Bui
     let Some(tsconfig) = Tsconfig::load(app)? else { return Ok(Vec::new()) };
     let mut chain = Vec::new();
     collect_chain(tsconfig.file(), &mut chain, 0);
+    chain.retain(|config| config.path().file_name().is_none_or(|name| name != GENERATED_TSCONFIG));
     // The same rule as `Tsconfig::check_chain`, which checked these targets at the load.
     let config_dir = app.to_string_lossy().into_owned();
     let absolute = |dir: &Path, path: &Path| normalize(&dir.join(path.to_string_lossy().replace("${configDir}", &config_dir)));
@@ -835,6 +843,25 @@ mod tests {
         assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[("@x/*", &["src/*"])]));
 
         std::fs::remove_file(app.join("tsconfig.json")).unwrap();
+        assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[]));
+    }
+
+    /// Spec 14.4.6, the shell: the root `tsconfig.json` loads the generated `tsconfig.ferrobase.json` last. Its paths
+    /// (the app's own, rebased, and the peer entries) are never the app's own paths, else a removed peer stays in the
+    /// next file. The app's own paths come from the other files of the chain.
+    #[test]
+    fn the_app_paths_never_come_from_the_generated_file() {
+        let (_dir, app) = alias_app(r#"{"compilerOptions":{}}"#);
+        let want = |rows: &[(&str, &[&str])]| -> Vec<(String, Vec<PathBuf>)> {
+            rows.iter().map(|(key, targets)| ((*key).to_string(), targets.iter().map(|t| app.join(t)).collect())).collect()
+        };
+        put(&app, "tsconfig.base.json", r#"{"compilerOptions":{"paths":{"~/*":["./*"]}}}"#);
+        put(&app, "tsconfig.ferrobase.json", r#"{"compilerOptions":{"paths":{"~/*":["./*"],"@t/gone/api":["./packages/gone/api.ts"]}}}"#);
+        put(&app, "tsconfig.json", r#"{"extends":["./tsconfig.base.json","./tsconfig.ferrobase.json"]}"#);
+        assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[("~/*", &["*"])]));
+
+        // With no other file that sets paths, the app has no paths of its own.
+        put(&app, "tsconfig.json", r#"{"extends":"./tsconfig.ferrobase.json"}"#);
         assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[]));
     }
 

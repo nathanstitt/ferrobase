@@ -30,7 +30,7 @@ use super::{HEADER, location, quote, relative_path, write_if_changed};
 use crate::app::App;
 
 /// The paths of the imports of a package or of the shell, beside its `tsconfig.json`.
-pub const TSCONFIG_FERROBASE: &str = "tsconfig.ferrobase.json";
+pub const TSCONFIG_FERROBASE: &str = ferrobase_build::GENERATED_TSCONFIG;
 /// The declarations of the `?optional` imports of a package or of the shell.
 pub const OPTIONAL_TYPES: &str = "ferrobase-optional.d.ts";
 /// The installed set at the app root, for the vite plugin.
