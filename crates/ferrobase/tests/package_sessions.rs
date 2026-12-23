@@ -163,13 +163,26 @@ fn code_rows(scene: &Scene) -> Vec<(String, Option<String>)> {
         .unwrap()
 }
 
+/// Each row of `_auth_events` (through the auth read of `TestAuth::events`), its text columns in one text. The number
+/// columns (`id`, `at` and the two flags) cannot hold a code of text.
+fn event_rows(scene: &Scene) -> Vec<String> {
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    let row = |event: ferrobase_auth::test_support::TestEvent| {
+        let columns = [event.event, text(&event.user), text(&event.actor), text(&event.session), text(&event.api_token)];
+        format!("{}|{}|{}|{}", columns.join("|"), event.ip, event.user_agent, event.detail)
+    };
+    scene.auth.events().into_iter().map(row).collect()
+}
+
 /// An email-proof code is mailed by the server to the normal form of its email, with the code in the text and the HTML;
-/// the answer is the id only, the row has the proof `email`, and no log line holds the code. A redeem of the mailed code
+/// the answer is the id only, the row has the proof `email`, and no log line and no auth event holds the code. A redeem of the mailed code
 /// gives the subject. The twin: a code with no proof answers its code and mails nothing.
 #[tokio::test]
 async fn issue_mails_the_code_and_answers_only_the_id() {
     let log = log_lines::test_log_all("package_sessions::issue_mails_the_code_and_answers_only_the_id");
     let scene = Scene::start().await;
+    let root = scene.auth.make_superuser().await;
+    scene.auth.sign_in(&root).await;
     let issued = scene.issue(&proof_options("ann@EXAMPLE.com")).await;
     let keys: Vec<&String> = issued["ok"].as_object().unwrap_or_else(|| panic!("no answer: {issued}")).keys().collect();
     assert_eq!(keys, vec!["id"], "the answer has the id only: {issued}");
@@ -186,6 +199,9 @@ async fn issue_mails_the_code_and_answers_only_the_id() {
     let redeemed = scene.redeem(id, &code).await;
     assert_eq!(redeemed["ok"]["subject"], "ann@example.com", "{redeemed}");
     assert!(!log.all_text().contains(&code), "no log line holds the code");
+    let events = event_rows(&scene);
+    assert!(!events.is_empty(), "the sign-in at the start wrote events, so the scan reads rows");
+    assert!(events.iter().all(|row| !row.contains(&code)), "no column of an auth event holds the code: {events:?}");
 
     let plain = scene.issue(&json!({ "purpose": "signin", "subject": "ann@example.com", "ttl": 600_000 })).await;
     assert!(plain["ok"]["code"].is_string() && plain["ok"]["id"].is_string(), "the twin: {plain}");
@@ -196,7 +212,8 @@ async fn issue_mails_the_code_and_answers_only_the_id() {
 /// with no proof, a proof with no mail, a ttl over 15 minutes, a text with no `{code}` or with two, an HTML with none, a
 /// subject of two lines or of 513 bytes, a mail that is not a plain object or that has another field. An email that
 /// auth refuses is
-/// `invalid_email`. The twin: a ttl of exactly 15 minutes is mailed.
+/// `invalid_email`. The twin: a ttl of exactly 15 minutes is mailed. Then class K: 5 codes of one email in other case
+/// forms are mailed, and the 6th is `rate_limited` with no row and no mail.
 #[tokio::test]
 async fn issue_refuses_bad_proof_options() {
     let scene = Scene::start().await;
@@ -239,6 +256,17 @@ async fn issue_refuses_bad_proof_options() {
     let edge = scene.issue(&with(json!({ "ttl": 900_000, "mail": mail(&"s".repeat(512), "{code}", None) }))).await;
     assert!(edge["ok"]["id"].is_string(), "the twin: 15 minutes and a 512-byte subject: {edge}");
     assert_eq!(scene.mails().len(), 1);
+
+    // Class K by the email: its normal form counts, so 4 more issues in other case forms make 5, and the 6th is
+    // `rate_limited` before a code is made: no row and no mail.
+    for form in ["ANN@example.com", "Ann@Example.Com", "ann@EXAMPLE.COM", "aNN@example.com"] {
+        let issued = scene.issue(&proof_options(form)).await;
+        assert!(issued["ok"]["id"].is_string(), "{form}: {issued}");
+    }
+    let limited = scene.issue(&proof_options("ANN@EXAMPLE.COM")).await;
+    assert_eq!(limited["code"], "rate_limited", "the 6th code of one email: {limited}");
+    assert_eq!(scene.mails().len(), 5, "the refused issue mailed nothing");
+    assert_eq!(code_rows(&scene).len(), 5, "the refused issue stored no code");
 }
 
 /// The proof of a redeem is the normal form of the email (the NFKC lower case, and the domain in its ASCII form),
