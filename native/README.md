@@ -17,6 +17,23 @@ The package has no modules yet.
 | `nitro.json` | The nitrogen configuration: the namespaces and one autolinking entry for each module |
 | `codegen/` | nitrogen and the Nitro types, with their own lockfile. No app uses this directory |
 | `scripts/check-nitro.mjs` | The Nitro version rule |
+| `scripts/new-module.mjs` | The generator of a module, and the check of `nitrogen/generated` |
+
+## Add a module
+
+Do this command at the root of the repository. The name is PascalCase ASCII, 2-40 characters:
+
+```sh
+pnpm --dir native run new-module <Name> [--package <dir>] [--app <dir>]
+```
+
+The generator runs the Nitro version rule first, against the app (`e2e-native/fixture` by default; install its packages first with `pnpm install --frozen-lockfile`). Then it writes the spec, the Kotlin and Swift stubs, the `nitro.json` entry, the getter in `src/index.ts`, a client stub pair (`client/src/<name>.ts` and `.native.ts`) with its `exports` entry, a fixture page and a Maestro flow stub, and runs nitrogen. Each method of a stub rejects with `Unsupported`. The templates are in `tools/native-module-templates/`.
+
+To check that `nitrogen/generated` is the same as a fresh nitrogen run (CI does this):
+
+```sh
+pnpm --dir native run new-module --check
+```
 
 ## The Nitro version rule
 

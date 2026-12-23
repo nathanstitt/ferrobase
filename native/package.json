@@ -23,6 +23,7 @@
     ],
     "scripts": {
         "check-nitro": "node scripts/check-nitro.mjs",
+        "new-module": "node scripts/new-module.mjs",
         "test": "node --test scripts/"
     },
     "peerDependencies": {

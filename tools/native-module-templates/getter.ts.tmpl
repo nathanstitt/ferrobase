@@ -1,0 +1,13 @@
+
+export type { {{Name}} }
+
+// The API version of {{Name}} that this JS expects. The native code gives its own value in apiVersion.
+export const {{camel}}ApiVersion = {{apiVersion}}
+
+let {{camel}}: {{Name}} | undefined
+
+// The hybrid object of {{Name}}. Nitro makes it at the first call.
+export function get{{Name}}(): {{Name}} {
+    {{camel}} ??= NitroModules.createHybridObject<{{Name}}>('{{Name}}')
+    return {{camel}}
+}

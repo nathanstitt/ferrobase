@@ -1,0 +1,11 @@
+package {{kotlinPackage}}
+
+import com.margelo.nitro.core.Promise
+
+// The Android code of {{Name}}. Each method rejects until it has its code.
+class Hybrid{{Name}} : Hybrid{{Name}}Spec() {
+    override val apiVersion: Double = {{apiVersion}}.0
+
+    override fun example(): Promise<Unit> =
+        Promise.rejected(UnsupportedOperationException("Unsupported: {{Name}}.example is not implemented"))
+}
