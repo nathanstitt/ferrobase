@@ -1826,3 +1826,152 @@ async fn dev_has_no_test_session_route() {
     assert!(matches!(status, 404 | 405), "{status} {headers:?}");
     h.stop().await;
 }
+
+/// `Counter.tsx` of the fixture with the import `import { <name> } from '<specifier>'` and an export that uses it.
+fn counter_importing(h: &Harness, name: &str, specifier: &str) -> String {
+    let text = counter(h, "count:");
+    format!("import {{ {name} }} from '{specifier}'\n{text}export const usesImport = () => {name}\n")
+}
+
+/// The next `update` frame of `socket` (the frames before it are skipped) and the text of its `js` part.
+async fn next_patch(h: &Harness, socket: &mut DevSocket, engine: u64) -> (Value, String) {
+    let (frame, _) = socket.next_of("update").await;
+    let (url, _) = patch_url(&frame, engine);
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    (frame, code)
+}
+
+/// Plan nb-g40, Task 5 (R1): a file that no module uses and no failed import asks for is no work of the web engine: the
+/// batch is `built` with no action and no frame. A failed import is still repaired by the new file that it names (that
+/// half is a guard of R1 against a filter of the modules only).
+#[tokio::test]
+async fn a_file_that_no_module_uses_gives_no_build_and_a_new_file_for_a_failed_import_builds() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("native-lab/notes.md", "# note\n\nplain text\n"));
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["native-lab/notes.md".to_string()][..], Action::None));
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AFTER_NOTES:")));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Refresh);
+    let frame = socket.next().await;
+    assert_eq!(frame["js"]["changedIds"], json!(["app/Counter.tsx"]), "the notes batch sent a frame: {frame}");
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "freshValue", "../lib/fresh-value")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n"));
+    built(h.event().await);
+    // A batch with no work is `built` too: the repair must reach the page.
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_FRESH_VALUE"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R4): a directory moved in is one `Create` of the directory. The session gives the engine the
+/// file below it that the failed import would read, not the directory, and the repair reaches the page.
+#[tokio::test]
+async fn a_new_directory_repairs_a_failed_import_below_it() {
+    use ferrobase::dev::change::{ChangeKind, FileChange};
+
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "freshValue", "../lib/fresh-value")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    std::fs::create_dir_all(h.path("lib/fresh-value")).unwrap();
+    std::fs::write(h.path("lib/fresh-value/index.ts"), "export const freshValue = 'MARKER_FRESH_DIR'\n").unwrap();
+    h.send_one(FileChange { path: h.path("lib/fresh-value"), kind: ChangeKind::Create });
+    built(h.event().await);
+    let (frame, code) = next_patch(&h, &mut socket, 1).await;
+    let ids = frame["js"]["changedIds"].as_array().unwrap_or_else(|| panic!("{frame}"));
+    assert!(ids.iter().any(|id| id == "app/Counter.tsx" || id == "lib/fresh-value/index.ts"), "{frame}");
+    assert!(code.contains("MARKER_FRESH_DIR"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, final fix wave (R1): a new module with a syntax error enters the graph in a failed task; the fix of
+/// that file is a change of a module of the engine, so the session does not drop it, and the repair reaches the page.
+/// A guard against a Rolldown upgrade that records a module only after its parse.
+#[tokio::test]
+async fn a_new_module_with_a_syntax_error_then_its_fix_builds() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let broken = h.write("lib/broken.ts", "export const broken = (\n");
+    let importer = h.write("app/Counter.tsx", &counter_importing(&h, "broken", "../lib/broken"));
+    h.send(vec![vec![broken, importer]]);
+    let errors = failed(h.event().await);
+    assert!(!errors.is_empty(), "the syntax error gave no error");
+    h.send_one(h.write("lib/broken.ts", "export const broken = 'MARKER_BROKEN_FIXED'\n"));
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_BROKEN_FIXED"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R10 at the session level): the session drops a `Create` of `lib/widget.ts` (no module uses it,
+/// no failed import asks for it), and the next edit of an importer of `lib/widget/` takes the file, as production does.
+#[tokio::test]
+async fn a_dropped_create_of_a_shadowing_file_then_an_importer_edit_takes_the_file() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let widget = h.write("lib/widget/index.ts", "export const w = 'MARKER_DIR'\n");
+    let importer = h.write("app/Counter.tsx", &counter_importing(&h, "w", "../lib/widget"));
+    h.send(vec![vec![widget, importer]]);
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_DIR"), "{code}");
+    h.send_one(h.write("lib/widget.ts", "export const w = 'MARKER_FILE'\n"));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::None);
+    let edited = counter_importing(&h, "w", "../lib/widget").replace("count:", "SESSION_WIDGET_EDITED:");
+    h.send_one(h.write("app/Counter.tsx", &edited));
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_FILE"), "the importer edit kept the cached directory: {code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R2 roots): a failed import of a bare subpath of a package that is no install (a directory of
+/// the app, linked as `node_modules/@x/linked`) is repaired by a new file below the package root.
+#[tokio::test]
+async fn a_new_file_in_a_linked_package_repairs_a_bare_subpath_import() {
+    let (dir, app, data) = dev::copy_app(&fixture(), &ADDED);
+    std::fs::create_dir_all(app.join("linked-x/sub")).unwrap();
+    std::fs::write(app.join("linked-x/package.json"), "{ \"name\": \"@x/linked\", \"version\": \"0.0.0\" }\n").unwrap();
+    std::fs::write(app.join("linked-x/sub/old.ts"), "export const old = 1\n").unwrap();
+    std::fs::create_dir_all(app.join("node_modules/@x")).unwrap();
+    std::os::unix::fs::symlink(app.join("linked-x"), app.join("node_modules/@x/linked")).unwrap();
+    let mut h = web_only(Harness::start_on(&app, &data, vec![dir], |options| options.fast_refresh = true).await);
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "fresh", "@x/linked/sub/new")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("linked-x/sub/new.ts", "export const fresh = 'MARKER_LINKED_NEW'\n"));
+    built(h.event().await);
+    // A batch with no work is `built` too: the repair must reach the page.
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_LINKED_NEW"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R2 roots): a failed `#imports` import is repaired by the new file that the `imports` entry of
+/// the app's `package.json` names.
+#[tokio::test]
+async fn a_new_file_repairs_a_hash_import() {
+    let manifest =
+        r##"{ "name": "fixture-dev", "private": true, "version": "0.0.0", "type": "module", "imports": { "#x/*": "./lib/x/*.ts" } }"##;
+    let mut added = ADDED.to_vec();
+    added.push(("package.json", manifest));
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "fresh", "#x/fresh")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("lib/x/fresh.ts", "export const fresh = 'MARKER_HASH_NEW'\n"));
+    built(h.event().await);
+    // A batch with no work is `built` too: the repair must reach the page.
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_HASH_NEW"), "{code}");
+    h.stop().await;
+}
