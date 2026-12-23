@@ -243,8 +243,11 @@ fn cookie_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
     })
 }
 
-/// The `Set-Cookie` line of a refresh token: exactly spec 7.2.
-fn set_cookie(token: &str, max_age: u64) -> Option<HeaderValue> {
+/// The `Set-Cookie` line of the refresh token `token`, exactly spec 7.2, that lives `idle_days` days
+/// (`auth.sessionIdleDays`). `None` for a token that is not a header value.
+#[must_use]
+pub fn refresh_cookie(token: &str, idle_days: u32) -> Option<HeaderValue> {
+    let max_age = u64::from(idle_days) * 24 * 60 * 60;
     HeaderValue::from_str(&format!("{REFRESH_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}")).ok()
 }
 
@@ -274,7 +277,7 @@ pub(super) fn session_response_with(
         object.insert(name.to_string(), value);
     }
     let mut response = Json(body).into_response();
-    if let Some(cookie) = token.as_deref().and_then(|token| set_cookie(token, u64::from(idle_days) * 24 * 60 * 60)) {
+    if let Some(cookie) = token.as_deref().and_then(|token| refresh_cookie(token, idle_days)) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response

@@ -12,17 +12,20 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use ferrobase_auth::http::address::limit_key;
+use ferrobase_auth::http::session_routes::refresh_cookie;
 use ferrobase_auth::package_sessions::{EnsureArgs, ProvedEmail, StartArgs};
 use ferrobase_auth::service::Request;
 use ferrobase_auth::sessions::Which;
 use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
 use ferrobase_auth::{Actor, Auth, AuthError};
 use ferrobase_data::PackageName;
+use ferrobase_data::grants::SessionsGrant;
 use ferrobase_js::mail::{AppMail, AppMailContent, AppMailRefusal, AppMailRequest};
 use ferrobase_js::package_sessions::{
-    AppSessions, CODE_PLACE, EnsureRequest, MailCodeRequest, SessionsFuture, SessionsRefusal, StartRequest,
+    AppSessions, CODE_PLACE, EnsureRequest, MailCodeRequest, SessionsFuture, SessionsRefusal, StartRequest, StartedSession,
 };
 use serde_json::json;
+use zeroize::Zeroizing;
 
 /// The sessions service of server code. It holds the auth service weakly: the pool holds this value, and the service must
 /// not live as long as the pool.
@@ -56,6 +59,68 @@ fn refusal_of(error: AuthError) -> SessionsRefusal {
         return SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() };
     }
     SessionsRefusal { code: error.code, status: error.status, message: error.message }
+}
+
+/// The refusal of a fault of the server, with a fixed message.
+fn server_error() -> SessionsRefusal {
+    SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() }
+}
+
+/// `ctx.auth.sessions.start` on a blocking thread: the write of the session, then its hand-over to the slot of the route
+/// request. A browser gets its refresh token only in the cookie that Rust sets, never in the body (R15). A session that
+/// the slot does not take (the route answered first), or whose answer cannot be made, ends with the reason
+/// `route_failed`, and the answer is `server_error`.
+fn start_in_slot(auth: &Auth, request: &StartRequest, grant: &SessionsGrant) -> Result<serde_json::Value, SessionsRefusal> {
+    // Only the proof of this package counts: a proof of another package proves nothing here.
+    let proof_email = request.proof.as_ref().filter(|proof| proof.package == request.package).map(|proof| proof.email.as_str());
+    let client = &request.client;
+    let http = Request { ip: client.ip, user_agent: &client.user_agent, browser: client.browser };
+    let mut answer = auth
+        .package_start(StartArgs {
+            package: &request.package,
+            grant,
+            proof_email,
+            user: &request.user,
+            reason: &request.reason,
+            ttl_ms: request.ttl_ms,
+            request: &http,
+        })
+        .map_err(refusal_of)?;
+    let id = answer.session.id.clone();
+    let token = if client.browser { answer.refresh_token.take().map(Zeroizing::new) } else { None };
+    let cookie = match token {
+        None => Ok(None),
+        Some(token) => refresh_cookie(&token, auth.settings().session_idle_days)
+            .and_then(|value| value.to_str().ok().map(|text| Some(Zeroizing::new(text.to_string()))))
+            .ok_or("the refresh cookie is not a header value"),
+    };
+    let body = serde_json::to_value(&answer).map_err(|_| "the answer is not JSON");
+    let ready = cookie.and_then(|cookie| body.map(|body| (cookie, body)));
+    let (cookie, body) = match ready {
+        Ok(ready) => ready,
+        Err(fault) => {
+            tracing::error!(fault, "a start of server code has no answer: its session ends");
+            end_route_failed(auth, &id);
+            return Err(server_error());
+        }
+    };
+    match request.slot.finish(StartedSession { id, cookie }) {
+        Ok(()) => Ok(body),
+        // The answer of the route went out before the start ended: no answer carries the session, so it ends.
+        Err(back) => {
+            tracing::warn!(package = %request.package, "a route answered before its session start ended: the session ends");
+            end_route_failed(auth, &back.id);
+            Err(SessionsRefusal { code: "server_error", status: 500, message: "the route answered before the session started".to_string() })
+        }
+    }
+}
+
+/// Ends the session `session` of a route call that no answer carries, with the reason `route_failed`. A failure goes to
+/// the log: the session then ends at its idle or ttl limit.
+fn end_route_failed(auth: &Auth, session: &str) {
+    if let Err(error) = auth.end_sessions(Which::One(session), "route_failed", &Actor::System, None) {
+        tracing::error!(code = error.code, cause = %error.message, "a session of a failed route did not end");
+    }
 }
 
 /// The refusal of a mail that the app mail did not send. Its message holds no address and no text.
@@ -132,47 +197,28 @@ impl AppSessions for PackageSessionsService {
     }
 
     fn start(&self, request: StartRequest) -> SessionsFuture {
-        let auth = self.auth.clone();
+        let Some(grant) = request.grant.clone() else {
+            let message = format!("ctx.auth.sessions.start needs the capability sessions of the package {}", request.package);
+            return Box::pin(std::future::ready(Err(SessionsRefusal { code: "capability_missing", status: 403, message })));
+        };
+        // The host refuses a browser of another origin before the slot; this check fails closed when it did not.
+        if request.client.browser && !request.client.origin_allowed {
+            let message = "ctx.auth.sessions.start: the origin of the request is not allowed".to_string();
+            return Box::pin(std::future::ready(Err(SessionsRefusal { code: "origin_refused", status: 403, message })));
+        }
+        let auth = match self.auth() {
+            Ok(auth) => auth,
+            Err(refusal) => return Box::pin(std::future::ready(Err(refusal))),
+        };
+        // The work starts now, on a blocking thread that runs to its end when the future is dropped: the write and the
+        // hand-over of the session to the slot are one piece of work, so a committed session is either in the slot or
+        // ended.
+        let started = ferrobase_log::spawn_blocking(move || start_in_slot(&auth, &request, &grant));
         Box::pin(async move {
-            let Some(grant) = request.grant.clone() else {
-                let message = format!("ctx.auth.sessions.start needs the capability sessions of the package {}", request.package);
-                return Err(SessionsRefusal { code: "capability_missing", status: 403, message });
-            };
-            let auth = auth.upgrade().ok_or_else(stopping)?;
-            let browser = request.client.browser;
-            let started = ferrobase_log::spawn_blocking(move || {
-                // Only the proof of this package counts: a proof of another package proves nothing here.
-                let proof_email = request.proof.as_ref().filter(|proof| proof.package == request.package).map(|proof| proof.email.as_str());
-                let client = &request.client;
-                let http = Request { ip: client.ip, user_agent: &client.user_agent, browser: client.browser };
-                auth.package_start(StartArgs {
-                    package: &request.package,
-                    grant: &grant,
-                    proof_email,
-                    user: &request.user,
-                    reason: &request.reason,
-                    ttl_ms: request.ttl_ms,
-                    request: &http,
-                })
+            started.await.unwrap_or_else(|error| {
+                tracing::error!(%error, "a start of server code did not run");
+                Err(server_error())
             })
-            .await;
-            match started {
-                Ok(Ok(mut answer)) => {
-                    // A browser gets its refresh token only in the cookie that Rust sets, never in the body (R15).
-                    if browser {
-                        answer.refresh_token = None;
-                    }
-                    serde_json::to_value(&answer).map_err(|error| {
-                        tracing::error!(%error, "the answer of a start of server code is not JSON");
-                        SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() }
-                    })
-                }
-                Ok(Err(error)) => Err(refusal_of(error)),
-                Err(error) => {
-                    tracing::error!(%error, "a start of server code did not run");
-                    Err(SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() })
-                }
-            }
         })
     }
 
@@ -180,12 +226,8 @@ impl AppSessions for PackageSessionsService {
         let auth = self.auth.clone();
         Box::pin(async move {
             let Some(auth) = auth.upgrade() else { return };
-            let ended =
-                ferrobase_log::spawn_blocking(move || auth.end_sessions(Which::One(&session), "route_failed", &Actor::System, None)).await;
-            match ended {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => tracing::error!(code = error.code, cause = %error.message, "a session of a failed route did not end"),
-                Err(error) => tracing::error!(%error, "the end of a session of a failed route did not run"),
+            if let Err(error) = ferrobase_log::spawn_blocking(move || end_route_failed(&auth, &session)).await {
+                tracing::error!(%error, "the end of a session of a failed route did not run");
             }
         })
     }

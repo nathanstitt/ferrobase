@@ -1386,8 +1386,9 @@ impl Pool {
         *self.sessions.lock().unwrap_or_else(PoisonError::into_inner) = Some(sessions);
     }
 
-    /// The attached sessions service.
-    pub(crate) fn sessions(&self) -> Option<Arc<dyn AppSessions>> {
+    /// The attached sessions service. The HTTP side ends with it the session of a route call that no answer carries.
+    #[must_use]
+    pub fn sessions(&self) -> Option<Arc<dyn AppSessions>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 

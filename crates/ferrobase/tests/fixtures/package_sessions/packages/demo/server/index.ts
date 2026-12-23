@@ -123,6 +123,45 @@ routes.post('/start-after-respond', async (request, ctx) => {
     return new Response(stream)
 }, { public: true, stream: true })
 
+// A redeem, then a start of `user`: the answer of the start. A throw is not caught, so the route answers its code.
+routes.post('/start', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    return Response.json(await ctx.auth.sessions.start(user, { reason: 'r' }))
+}, { public: true })
+
+// As `/start`, and the route sets a cookie with the name of the refresh cookie itself.
+routes.post('/start-cookie', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    const started = await ctx.auth.sessions.start(user, { reason: 'r' })
+    return Response.json(started, { headers: { 'set-cookie': '__Host-fb_refresh=x; Path=/; Secure' } })
+}, { public: true })
+
+// A redeem and a start, then a throw.
+routes.post('/start-throw', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    await ctx.auth.sessions.start(user, { reason: 'r' })
+    throw new Error('the route fails after the start')
+}, { public: true })
+
+// A redeem and a start, then an answer of 503.
+routes.post('/start-503', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    await ctx.auth.sessions.start(user, { reason: 'r' })
+    return new Response('', { status: 503 })
+}, { public: true })
+
+// A redeem, then a start that the route does not wait for: the route answers at once.
+routes.post('/start-no-wait', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    ctx.auth.sessions.start(user, { reason: 'r' })
+    return Response.json('answered')
+}, { public: true })
+
 // `ctx.auth.sessions.start` in an rpc call: the code of the throw, or the answer.
 rpc.define('demo.start', async (args: { user: string }, ctx) => {
     try {

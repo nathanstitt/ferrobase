@@ -19,7 +19,7 @@ use ferrobase::mail_settings::MailSettings;
 use ferrobase::package_sessions_service::PackageSessionsService;
 use ferrobase::routes_http::{AuthRouteCaller, MasterTokenKey, RouteService, RouteSettings, router};
 use ferrobase_auth::mail::AUTH_TEMPLATES;
-use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
+use ferrobase_auth::test_support::{SettingsPatch, TEST_PUBLIC_URL, TestAuth};
 use ferrobase_data::grants::SessionsGrant;
 use ferrobase_data::{FrozenTimer, PackageName, Schema};
 use ferrobase_js::{Pool, PoolSettings};
@@ -115,13 +115,19 @@ impl Scene {
         pool.attach_mail(mail.clone());
         pool.attach_sessions(Arc::new(PackageSessionsService::of(auth.auth(), mail)));
         let current = pool.clone();
-        let service = Arc::new(RouteService::new(
-            Box::new(move || Some(current.clone())),
-            Arc::new(AuthRouteCaller::of(auth.auth())),
-            RouteSettings::standard(Duration::from_secs(10)),
-            auth.auth().settings().public_origin(),
-            Arc::new(auth.clock().clone()),
-        ));
+        let service = Arc::new(
+            RouteService::new(
+                Box::new(move || Some(current.clone())),
+                Arc::new(AuthRouteCaller::of(auth.auth())),
+                RouteSettings::standard(Duration::from_secs(10)),
+                auth.auth().settings().public_origin(),
+                Arc::new(auth.clock().clone()),
+            )
+            .with_origins({
+                let hub = auth.hub().clone();
+                Box::new(move |origin| ferrobase_sync::server::origin_is_allowed(&hub, origin))
+            }),
+        );
         Scene { auth, router: router(service), pool, data, _app: app }
     }
 
@@ -506,4 +512,161 @@ async fn start_is_refused_outside_a_route() {
     let streamed = scene.call_text("POST", "/start-after-respond", &body).await;
     assert_eq!(streamed, "head:unavailable_here", "after the head");
     assert!(scene.package_rows(&user.id).is_empty(), "no session");
+}
+
+/// An answer of a route: the status, the `Set-Cookie` values, and the body.
+struct Sent {
+    status: u16,
+    cookies: Vec<String>,
+    body: String,
+}
+
+impl Sent {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|error| panic!("the body {:?} is not JSON: {error}", self.body))
+    }
+
+    /// The `Set-Cookie` values of the refresh cookie.
+    fn refresh_cookies(&self) -> Vec<&String> {
+        self.cookies.iter().filter(|cookie| cookie.starts_with("__Host-fb_refresh=")).collect()
+    }
+}
+
+impl Scene {
+    /// One request to a route of the app from a loopback peer with no bearer and the headers `headers`; any status.
+    async fn send(&self, path: &str, body: &Value, headers: &[(&str, &str)]) -> Sent {
+        let mut builder =
+            axum::http::Request::builder().method("POST").uri(format!("/api/demo{path}")).header("content-type", "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut request = builder.body(axum::body::Body::from(body.to_string())).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+        let response = guard("a request", tower::ServiceExt::oneshot(self.router.clone(), request)).await.unwrap();
+        let status = response.status().as_u16();
+        let cookies =
+            response.headers().get_all(axum::http::header::SET_COOKIE).iter().map(|value| value.to_str().unwrap().to_string()).collect();
+        let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
+        Sent { status, cookies, body: String::from_utf8_lossy(&bytes).into_owned() }
+    }
+
+    /// The `Max-Age` of the refresh cookie: `auth.sessionIdleDays` in seconds.
+    fn cookie_max_age(&self) -> u64 {
+        u64::from(self.auth.auth().settings().session_idle_days) * 24 * 60 * 60
+    }
+
+    /// Waits until each write that is in the queue of the writer now has committed: one empty system write after them.
+    async fn writes_settled(&self) {
+        let database = self.auth.database().clone();
+        guard("an empty write", ferrobase_log::spawn_blocking(move || database.system_write(Vec::new(), |_| Ok(()))))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{error:?}"));
+    }
+}
+
+/// Checklist 7: a browser start needs the app's `Origin` and no cross-site `Sec-Fetch-Site`. A foreign `Origin` and a
+/// cross-site request are `origin_refused` (403), write no session and set no cookie.
+#[tokio::test]
+async fn a_foreign_origin_cannot_start_a_browser_session() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let cases: [&[(&str, &str)]; 2] =
+        [&[("origin", "https://evil.example")], &[("origin", TEST_PUBLIC_URL), ("sec-fetch-site", "cross-site")]];
+    for headers in cases {
+        let body = scene.start_body(&user).await;
+        let sent = scene.send("/start", &body, headers).await;
+        assert_eq!((sent.status, sent.json()["error"]["code"].as_str()), (403, Some("origin_refused")), "{headers:?}: {}", sent.body);
+        assert!(sent.cookies.is_empty(), "{headers:?}: {:?}", sent.cookies);
+    }
+    assert!(scene.package_rows(&user.id).is_empty(), "no session");
+}
+
+/// R15: a browser start with the app's `Origin` gets the refresh token only in the cookie that Rust sets, with the
+/// attributes of spec 7.2; the cookie refreshes the session (R3).
+#[tokio::test]
+async fn a_browser_start_gets_the_cookie_from_rust() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let sent = scene.send("/start", &body, &[("origin", TEST_PUBLIC_URL), ("sec-fetch-site", "same-origin")]).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    let answer = sent.json();
+    assert!(answer.get("refreshToken").is_none(), "no refresh token in the body: {answer}");
+    assert_eq!(answer["session"]["kind"], "package", "{answer}");
+    let cookies = sent.refresh_cookies();
+    assert_eq!(cookies.len(), 1, "{:?}", sent.cookies);
+    let (pair, attributes) = cookies[0].split_once("; ").unwrap();
+    let token = pair.strip_prefix("__Host-fb_refresh=").unwrap();
+    assert!(token.starts_with("fb_rt_"), "{pair}");
+    assert_eq!(attributes, format!("Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}", scene.cookie_max_age()));
+    let refreshed = scene.auth.http().with_origin(TEST_PUBLIC_URL).with_cookie(pair).post("/api/auth/refresh", &json!({})).await;
+    assert_eq!(refreshed.status, 200, "{refreshed:?}");
+    assert_eq!(refreshed.json()["session"]["id"], answer["session"]["id"], "the same session");
+}
+
+/// A start with no `Origin` (a native client) gets the refresh token in the body and no cookie.
+#[tokio::test]
+async fn a_native_start_gets_the_refresh_token_in_the_body() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let sent = scene.send("/start", &body, &[]).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert!(sent.json()["refreshToken"].as_str().is_some_and(|token| token.starts_with("fb_rt_")), "{}", sent.body);
+    assert!(sent.cookies.is_empty(), "{:?}", sent.cookies);
+}
+
+/// Checklist 7: a route that sets a cookie with the name of the refresh cookie loses it; the answer has the one refresh
+/// cookie of its start.
+#[tokio::test]
+async fn a_route_cookie_cannot_pose_as_the_refresh_cookie() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let sent = scene.send("/start-cookie", &body, &[("origin", TEST_PUBLIC_URL)]).await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    let cookies = sent.refresh_cookies();
+    assert_eq!(cookies.len(), 1, "{:?}", sent.cookies);
+    assert!(cookies[0].starts_with("__Host-fb_refresh=fb_rt_"), "the cookie of the start: {:?}", sent.cookies);
+}
+
+/// Checklist 6: a route that throws after its start (500), or that answers 503, ends the session with the reason
+/// `route_failed` and sets no cookie.
+#[tokio::test]
+async fn a_route_that_throws_after_start_ends_the_session() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    for (path, status) in [("/start-throw", 500), ("/start-503", 503)] {
+        let user = scene.auth.make_user("guest").await;
+        let body = scene.start_body(&user).await;
+        let sent = scene.send(path, &body, &[("origin", TEST_PUBLIC_URL)]).await;
+        assert_eq!(sent.status, status, "{path}: {}", sent.body);
+        assert!(sent.cookies.is_empty(), "{path}: {:?}", sent.cookies);
+        let rows = scene.package_rows(&user.id);
+        assert_eq!(rows.len(), 1, "{path}: {rows:?}");
+        assert_eq!(rows[0].1.as_deref(), Some("route_failed"), "{path}: {rows:?}");
+    }
+}
+
+/// Carry item of Task 8: a route that does not wait for its start answers before the start commits. The answer has no
+/// cookie, and the session ends with the reason `route_failed` when the start commits.
+#[tokio::test]
+async fn a_start_that_finishes_after_the_answer_is_ended() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let (held, release) = scene.auth.database().hold_next_write_for_tests("system");
+    let sent = scene.send("/start-no-wait", &body, &[("origin", TEST_PUBLIC_URL)]).await;
+    assert_eq!((sent.status, sent.body.as_str()), (200, "\"answered\""));
+    assert!(sent.cookies.is_empty(), "{:?}", sent.cookies);
+    guard("the write of the start", held).await.unwrap();
+    assert!(scene.package_rows(&user.id).is_empty(), "the start waits");
+    let (ended, release_end) = scene.auth.database().hold_next_write_for_tests("system");
+    drop(release);
+    guard("the write of the end", ended).await.unwrap();
+    drop(release_end);
+    scene.writes_settled().await;
+    let rows = scene.package_rows(&user.id);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1.as_deref(), Some("route_failed"), "{rows:?}");
 }

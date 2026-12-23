@@ -487,7 +487,7 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "rejected" | "invalid_row" | "invalid_code" => app(400),
         "invalid_token" | "token_expired" | "session_ended" => app(401),
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
-        "insufficient_scope" => app(403),
+        "insufficient_scope" | "origin_refused" => app(403),
         "not_found" => app(404),
         "conflict" => app(409),
         "too_large" => app(413),

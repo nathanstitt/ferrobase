@@ -26,7 +26,8 @@ pub struct RouteClient {
     pub user_agent: String,
     /// True when the request has an `Origin` (a browser).
     pub browser: bool,
-    /// True when the `Origin` is the app's own (Task 9 fills it; false until then).
+    /// True when the request has one `Origin`, the server allows it (the rule of the auth guard), and its
+    /// `Sec-Fetch-Site` is absent, `same-origin` or `none`. A browser start needs it (checklist 7).
     pub origin_allowed: bool,
 }
 
@@ -121,7 +122,13 @@ impl RouteSessionSlot {
     }
 
     /// Keeps the session of the start in flight. When the slot was closed first, the session comes back, for its end.
-    pub(crate) fn finish(&self, started: StartedSession) -> Result<(), StartedSession> {
+    /// The sessions service calls it in the same work as the write of the session, so that a call that dropped the start
+    /// (a route that did not wait for it) leaves no session that nothing ends.
+    ///
+    /// # Errors
+    ///
+    /// The session, when the answer of the route went out first: the caller ends it.
+    pub fn finish(&self, started: StartedSession) -> Result<(), StartedSession> {
         let mut state = self.state();
         match *state {
             SlotState::Closed => Err(started),
@@ -242,6 +249,8 @@ pub struct StartRequest {
     pub reason: String,
     /// The lifetime of the session, in milliseconds.
     pub ttl_ms: Option<i64>,
+    /// The session slot of the route request: the service keeps the started session in it ([`RouteSessionSlot::finish`]).
+    pub slot: Arc<RouteSessionSlot>,
 }
 
 /// The sessions service of server code; the binary gives it (`PackageSessionsService`).
@@ -268,11 +277,15 @@ pub trait AppSessions: Send + Sync {
     /// The refusal of a check.
     fn start_check(&self, reason: &str, ttl_ms: Option<i64>) -> Result<(), SessionsRefusal>;
 
-    /// `ctx.auth.sessions.start`: the session answer as JSON, with `session.id`. A refusal wrote no session row, except
-    /// a `server_error`, after which the host takes no other start in the call.
+    /// `ctx.auth.sessions.start`: the session answer as JSON. A browser answer has no refresh token: it goes in the cookie
+    /// of the [`StartedSession`]. The work starts at this call, not at the first poll of the future, and it does not stop
+    /// when the future is dropped: after the write it gives the session to `request.slot` ([`RouteSessionSlot::finish`]),
+    /// and ends it (reason `route_failed`, answer `server_error`) when the slot is closed. A refusal wrote no session
+    /// row, except a `server_error`, after which the host takes no other start in the call.
     fn start(&self, request: StartRequest) -> SessionsFuture;
 
-    /// Ends the session `session` that a route call started and that no answer carries (reason `route_failed`).
+    /// Ends the session `session` that a route call started and that no answer carries (reason `route_failed`). The end
+    /// goes on when the future is dropped after its first poll.
     fn end_started(&self, session: String) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
     /// Counts a failed redeem of an email-proof code of the client address `ip` in class T.
@@ -388,7 +401,8 @@ const START_NAMES: [&str; 5] = ["op", "h", "user", "reason", "ttlMs"];
 /// `unavailable_here` (not a route call, a listener call or a seed, no session slot, the head of the answer went out
 /// already, or no sessions service; the side requests refuse a transaction and a hook before this), the grant
 /// `sessions` of the package of the call (`capability_missing`), the names and types of the request and the checks of
-/// [`AppSessions::start_check`] (`invalid_request`), then the session slot of the call (`conflict` for a second start).
+/// [`AppSessions::start_check`] (`invalid_request`), a browser request of an origin that the server does not allow
+/// (`origin_refused`), then the session slot of the call (`conflict` for a second start).
 /// The package, the client, the grant and the email proof come from the call, never from the text of the request.
 pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> Result<SideWork, String> {
     let name = "ctx.auth.sessions.start";
@@ -423,6 +437,10 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
         Some(value) => Some(value.as_i64().ok_or_else(|| invalid("ttlMs must be a whole number of milliseconds"))?),
     };
     service.start_check(reason, ttl_ms).map_err(|refusal| error_message(refusal.code, &refusal.message))?;
+    // A browser gets the refresh cookie, so only a request of the app's own origin may start one (checklist 7).
+    if http.client().browser && !http.client().origin_allowed {
+        return Err(error_message("origin_refused", &format!("{name}: the origin of the request is not allowed")));
+    }
     let permit = taken.ok_or_else(|| {
         error_message("limit_exceeded", &format!("a call has too many requests in flight: wait for one to end before {name}"))
     })?;
@@ -436,29 +454,16 @@ pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> 
         user: user.clone(),
         reason: reason.clone(),
         ttl_ms,
+        slot: http.clone(),
     };
-    let package_of_call = request.package.clone();
+    // The service keeps the session in the slot (or ends it) in its own work, which goes on when the call drops this
+    // future: a route that does not wait for its start answers, and the session that commits after it ends.
     let work = service.start(request);
     let slot = http.clone();
     Ok(Box::pin(async move {
         let _held = permit;
         match work.await {
-            Ok(answer) => {
-                let Some(id) = answer["session"]["id"].as_str().map(str::to_string) else {
-                    // A fault of the service: a session may be written that no id names, so no code can end it. The slot
-                    // stays taken (the call starts nothing more), and the fault goes to the log.
-                    tracing::error!(package = %package_of_call, "a start of server code answered no session id; the session cannot be ended");
-                    return error_message("server_error", "the start answered no session");
-                };
-                match slot.finish(StartedSession { id, cookie: None }) {
-                    Ok(()) => answer.to_string(),
-                    // The answer of the route went out before the start ended: no answer carries the session, so it ends.
-                    Err(back) => {
-                        service.end_started(back.id).await;
-                        error_message("server_error", "the route answered before the session started")
-                    }
-                }
-            }
+            Ok(answer) => answer.to_string(),
             Err(refusal) => {
                 // A refusal wrote no row, so the call may start again; after a fault it is not known, so it may not.
                 if refusal.code != "server_error" {
