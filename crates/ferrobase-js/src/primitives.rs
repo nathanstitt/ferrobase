@@ -743,7 +743,18 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             &name,
             "the global db has no place in a route: use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
         )),
-        View::Admin if route.admin => Ok(()),
+        View::Admin if route.admin => {
+            // `ctx.admin.db.as(ctx.user)` names the caller: its read of the audit log has the checks of the caller on
+            // `ctx.db` (an API token or a session of the kind `server` is refused), as `can` and `authorize` check the
+            // caller's own id with its session.
+            let caller = fresh.or(route.caller.as_ref());
+            if matches!(parsed.request, Request::AuditLog { .. })
+                && let Some(identity) = caller.filter(|identity| parsed.named.as_ref().map(|user| &user.id) == Some(&identity.user.id))
+            {
+                crate::audit_log::caller_check(identity, &name)?;
+            }
+            Ok(())
+        }
         // A function rule of a channel acts only for its user (ruling 12 of plan 2d-2), also with an admin view that the
         // module kept from another call.
         View::Admin => Err(unavailable(&name, "a rule of a channel acts for its user: it has no ctx.admin.db")),

@@ -86,6 +86,8 @@ jobs.define('hook', async () => {{
 routes.get('/log', async (request, ctx) => Response.json(await run(() => ctx.db.auditLog({{ limit: 200 }}))))
 routes.get('/admin-log', async (request, ctx) => Response.json(await run(() => ctx.admin.db.auditLog({{ limit: 200 }}))))
 routes.get('/global', async (request, ctx) => Response.json(await run(() => db.auditLog())))
+routes.get('/admin-as-caller', async (request, ctx) => Response.json(await run(() => ctx.admin.db.as(ctx.user).auditLog({{ limit: 200 }}))))
+routes.get('/admin-as-other', async (request, ctx) => Response.json(await run(() => ctx.admin.db.as({admin}).auditLog({{ limit: 200 }}))))
 ",
         admin = user("admin", "member"),
         root = user("root", "member"),
@@ -297,6 +299,27 @@ fn a_route_reads_for_its_caller_and_refuses_an_api_token() {
     assert_eq!(server.get("/log", Some(caller("root", "member"))), server.page(AuditReader::All, 200), "the twin: a session");
     assert_eq!(server.get("/admin-log", Some(caller("member", "member"))), server.page(AuditReader::All, 200));
     assert_eq!(server.get("/global", Some(caller("admin", "admin")))["code"], "unavailable_here");
+}
+
+/// J4b: `ctx.admin.db.as(ctx.user)` names the caller of the route: an API token caller and a caller of the kind `server`
+/// are `forbidden` there too, as on `ctx.db`. The twins: a caller of a sign-in reads as its users row, and `as` of another
+/// user reads as the users row of that user (a manager here), also for a token caller.
+#[test]
+fn admin_as_the_caller_refuses_an_api_token() {
+    let server = server();
+    let managers = server.page(AuditReader::Managers, 200);
+    let token = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..caller("admin", "admin") };
+    let by_kind = RouteIdentity { user: of_kind("admin", "admin", SessionKindValue::ApiToken), ..caller("admin", "admin") };
+    let server_kind = RouteIdentity { user: of_kind("admin", "admin", SessionKindValue::Server), ..caller("admin", "admin") };
+    for identity in [token.clone(), by_kind, server_kind] {
+        let answer = server.get("/admin-as-caller", Some(identity.clone()));
+        assert_eq!(answer["code"], "forbidden", "{identity:?}: {answer}");
+    }
+    assert_eq!(server.get("/admin-as-caller", Some(caller("admin", "admin"))), managers, "the twin: a sign-in");
+    assert_eq!(
+        server.get("/admin-as-other", Some(RouteIdentity { user: of_kind("root", "member", SessionKindValue::ApiToken), ..token })),
+        managers
+    );
 }
 
 /// J5: a bad query: a limit out of range and an unknown field are `audit_query`, a bad cursor `audit_cursor`, and a query
