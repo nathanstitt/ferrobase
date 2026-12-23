@@ -884,3 +884,19 @@ fn two_loads_that_differ_only_in_a_scope_are_registration_differs() {
         "the scope of the thread: {drawn}; the call load draws a scope in [2000, 3000)"
     );
 }
+
+/// The hook context of a write of `rpc.define`: `user` is the caller for `ctx.db` and for `ctx.admin.db`; `authority` is
+/// `user` for the one and `full` for the other.
+#[test]
+fn the_before_hook_of_an_rpc_write_sees_the_caller_and_the_authority_of_the_write() {
+    let server = server(
+        "import { hooks } from 'ferrobase:server'
+const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority })
+hooks.before('notes/notes', 'create', (ctx) => { ctx.record.title = seen(ctx) })
+rpc.define('notes.userMake', async (args, ctx) => (await ctx.db.create('notes/notes', { owner: ctx.user.id })).title)
+rpc.define('notes.adminMake', async (args, ctx) => (await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })).title)",
+    );
+    let seen = |authority: &str| json!({ "user": alice_id(), "authority": authority }).to_string();
+    assert_eq!(server.ok("notes.userMake", Json::Null).value, json!(seen("user")));
+    assert_eq!(server.ok("notes.adminMake", Json::Null).value, json!(seen("full")));
+}

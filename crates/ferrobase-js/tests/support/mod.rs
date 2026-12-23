@@ -625,6 +625,7 @@ pub fn before_at(index: usize, record: Row) -> HookCall {
         operation: Some(Operation::Create),
         input: HookInput::Before { record, old: None },
         origin: origin(),
+        authority: ferrobase_data::HookAuthority::User,
     }
 }
 
@@ -642,6 +643,7 @@ pub fn guard_at(index: usize, values: Row) -> HookCall {
         operation: Some(Operation::Create),
         input: HookInput::Guard { user: alice(), values: Some(values), old: None },
         origin: origin(),
+        authority: ferrobase_data::HookAuthority::User,
     }
 }
 
@@ -654,6 +656,7 @@ pub fn before_commit_at(index: usize) -> HookCall {
         operation: None,
         input: HookInput::BeforeCommit { changes: Vec::new() },
         origin: origin(),
+        authority: ferrobase_data::HookAuthority::User,
     }
 }
 

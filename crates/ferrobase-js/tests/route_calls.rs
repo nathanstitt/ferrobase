@@ -1547,3 +1547,104 @@ fn no_decode_runs_a_js_loop_over_the_bytes() {
     }
     assert!(over.is_empty(), "{over:?}");
 }
+
+/// The hooks of the tests of the hook context: each records the `user` and the `authority` of its context. A `before` hook
+/// of `notes/notes` puts them in the title; a `beforeCommit` and an `after` hook of `notes/notes` write a row of
+/// `notes/vault` with full authority, whose own `before` hook adds what it sees (the context of a hook's own write). The
+/// guard refuses each write whose context does not have the authority `user` (a guard runs only for a user's op).
+const CONTEXT_HOOKS: &str =
+    "const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority })
+hooks.guard('notes/notes', 'create', (ctx) => { if (ctx.authority !== 'user') throw reject('bad_authority', String(ctx.authority)) })
+hooks.before('notes/notes', 'create', (ctx) => { ctx.record.title = 'before:' + seen(ctx) })
+hooks.beforeCommit('notes/notes', async (ctx) => { await ctx.db.create('notes/vault', { title: 'commit:' + seen(ctx) }) })
+hooks.after('notes/notes', 'create', async (ctx) => { await ctx.db.create('notes/vault', { title: 'after:' + seen(ctx) }) })
+hooks.before('notes/vault', 'create', (ctx) => { ctx.record.title = ctx.record.title + '|vault:' + seen(ctx) })
+routes.post('/user', async (request, ctx) => Response.json(await ctx.db.create('notes/notes', { owner: ctx.user.id })))
+routes.post('/admin', async (request, ctx) => Response.json(await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })))
+routes.post('/user-tx', async (request, ctx) =>
+    Response.json(await ctx.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))))
+routes.post('/admin-tx', async (request, ctx) =>
+    Response.json(await ctx.admin.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))))
+routes.post('/as', async (request, ctx) =>
+    Response.json(await ctx.admin.db.transaction((tx) => tx.as(ctx.user).create('notes/notes', { owner: ctx.user.id }))))
+";
+
+/// What a hook context records: `{"user":…,"authority":…}`.
+fn seen(user: Option<&str>, authority: &str) -> String {
+    json!({ "user": user, "authority": authority }).to_string()
+}
+
+impl Server {
+    /// A client write of `user`, as the sync server makes it: the session, the guards, then the write.
+    fn client_write(&self, user: &User, ops: Vec<Op>) -> Result<(), ferrobase_data::WriteError> {
+        use ferrobase_data::ServerCode;
+        let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        if let Some(session) = session.as_mut() {
+            let old = vec![None; ops.len()];
+            self.pool.guard(session.as_mut(), user, "context-test", &ops, &old)?;
+        }
+        let origin = ferrobase_data::Origin::new("context-test".to_string(), Some(user.clone()));
+        self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session).map(|_| ())
+    }
+
+    /// The titles of the rows of `notes/vault` after the `after` runs settled.
+    fn vault_titles(&self) -> std::collections::BTreeSet<String> {
+        let pool = self.pool.clone();
+        self.runtime.block_on(async move {
+            if tokio::time::timeout(HANG_GUARD, pool.settled()).await.is_err() {
+                panic!("the after runs did not settle in {HANG_GUARD:?}");
+            }
+        });
+        let rows = self.db.find_records(&Authority::Full, &collection("notes/vault"), None, &[], None).unwrap();
+        rows.into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a vault row with the title {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// The note title and the vault titles of one write by alice whose `before` hook sees the authority `before` and whose
+/// `beforeCommit` and `after` hooks see the authority `commit`. The `before` hook of the write of the `beforeCommit` hook
+/// (full authority) keeps the caller; that of the write of the `after` run has no caller.
+fn expected(before: &str, commit: &str) -> (String, std::collections::BTreeSet<String>) {
+    let alice = alice_id();
+    let title = format!("before:{}", seen(Some(&alice), before));
+    let vault = [
+        format!("commit:{}|vault:{}", seen(Some(&alice), commit), seen(Some(&alice), "full")),
+        format!("after:{}|vault:{}", seen(Some(&alice), commit), seen(None, "full")),
+    ];
+    (title, vault.into_iter().collect())
+}
+
+/// The hook context of a client write: the caller as `user`, the authority `user`.
+#[test]
+fn the_hooks_of_a_client_write_see_the_caller_and_user_authority() {
+    let server = server(CONTEXT_HOOKS);
+    let row: Row = [("id".to_string(), Value::Text(test_id("c1"))), ("owner".to_string(), Value::Text(alice_id()))].into();
+    let written = server.client_write(&alice().user, vec![Op::Insert { collection: collection("notes/notes"), row }]);
+    assert_eq!(written, Ok(()), "the guard sees the authority user");
+    let title = server.row_text("notes/notes", &test_id("c1"), "title").unwrap();
+    assert_eq!((title, server.vault_titles()), expected("user", "user"));
+}
+
+/// The hook context of the writes of a route: `user` is the caller of the route for `ctx.db` and also for `ctx.admin.db`;
+/// `authority` says how the write ran. A transaction of `ctx.db` is the caller's (`user`); one of `ctx.admin.db` is
+/// `full`, also when its op runs through `tx.as(user)`, whose `before` hook sees `user`.
+#[test]
+fn the_hooks_of_a_route_write_see_the_caller_and_the_authority_of_the_write() {
+    let cases = [
+        ("/user", "user", "user"),
+        ("/admin", "full", "full"),
+        ("/user-tx", "user", "user"),
+        ("/admin-tx", "full", "full"),
+        ("/as", "user", "full"),
+    ];
+    for (path, before, commit) in cases {
+        let server = server(CONTEXT_HOOKS);
+        let body = json_of(&server, server.route("POST", path, Some(alice())), 200);
+        let title = server.row_text("notes/notes", body["id"].as_str().unwrap(), "title").unwrap();
+        assert_eq!((title, server.vault_titles()), expected(before, commit), "{path}");
+    }
+}

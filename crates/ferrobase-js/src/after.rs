@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, Commit, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue};
+use ferrobase_data::{CollectionName, Commit, HookAuthority, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue};
 use serde_json::{Map, Value, json};
 
 use tracing::Instrument;
@@ -46,6 +46,8 @@ pub(crate) struct AfterRun {
     pub seq: u64,
     /// The user of the commit: the `user` of the hook's context.
     pub user: Option<User>,
+    /// How the write of the commit ran (`Commit::authority`): the `authority` of the hook's context.
+    pub authority: HookAuthority,
     /// The origin of the run: the commit's, one level deeper, with the collection of the change added to its chain,
     /// and no caller: the writes of an `after` hook have full authority, and their hooks get `user` = `null` (spec 9.2).
     pub origin: Origin,
@@ -230,6 +232,7 @@ pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit:
                 old: old.clone(),
                 seq: commit.seq,
                 user: origin.caller.clone(),
+                authority: commit.authority,
                 origin: run_origin.clone(),
             });
         }
@@ -381,6 +384,7 @@ pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: C
         old: None,
         seq: 0,
         user: None,
+        authority: HookAuthority::Full,
         origin,
     };
     let number = run.generation.number;
@@ -548,6 +552,7 @@ fn input_text(run: &AfterRun) -> Result<String, serde_json::Error> {
     }
     let user = run.user.as_ref().map_or(Value::Null, crate::lease::user_value);
     context.insert("user".to_string(), user);
+    context.insert("authority".to_string(), Value::String(crate::lease::authority_text(run.authority)?.to_string()));
     context.insert("seq".to_string(), json!(run.seq));
     serde_json::to_string(&Value::Object(context))
 }

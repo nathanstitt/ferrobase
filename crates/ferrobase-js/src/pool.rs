@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 use ferrobase_data::files::Files;
 use ferrobase_data::{
-    Authority, Busy, Commit, Database, DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable,
-    HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest,
-    TxServer, User, WriteError, write_error,
+    Authority, Busy, Commit, Database, DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply,
+    HookSession, HookTable, HookTimer, Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer,
+    TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
 use crate::after::{self, Backlog};
@@ -2126,6 +2126,8 @@ impl Pool {
                     operation: Some(operation),
                     input: HookInput::Guard { user: user.clone(), values: values.clone(), old: stored.clone() },
                     origin: origin.clone(),
+                    // A guard runs only for a user's op.
+                    authority: HookAuthority::User,
                 };
                 let outcome = session.call(call, &mut reader, HookDeadline { cpu: Some(cpu), wall });
                 op_cpu = op_cpu.saturating_add(outcome.cpu);

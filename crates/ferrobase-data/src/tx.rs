@@ -25,7 +25,7 @@ use crate::{
     raw_sql::{RawFailure, SqlScope, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{expanded_on, find_on, get_on},
-    session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
+    session::{DbError, HookAuthority, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
 };
 
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
@@ -359,6 +359,8 @@ impl TxServer for TxScope<'_, '_, '_> {
 /// An explicit transaction for the writer thread.
 pub(crate) struct TransactionCommand {
     pub(crate) origin: Origin,
+    /// How the transaction runs: the `authority` of its `beforeCommit` and `after` hooks.
+    pub(crate) authority: HookAuthority,
     /// Runs the hooks of the record writes of the transaction. It ends with the transaction.
     pub(crate) session: Box<dyn HookSession>,
     pub(crate) requests: Receiver<Envelope>,
@@ -373,6 +375,7 @@ pub(crate) struct TransactionCommand {
 /// The parts of a [`TransactionCommand`] that `serve_transaction` uses, and the time of its tombstones.
 pub(crate) struct Open<'o> {
     pub(crate) origin: &'o Origin,
+    pub(crate) authority: HookAuthority,
     pub(crate) session: &'o mut dyn HookSession,
     pub(crate) requests: Receiver<Envelope>,
     pub(crate) begun: Sender<Result<(), WriteError>>,
@@ -425,7 +428,7 @@ pub(crate) fn serve_transaction(
     tools: Tools<'_>,
     open: Open<'_>,
 ) -> Ended {
-    let Open { origin, session, requests, begun, ended, at } = open;
+    let Open { origin, authority, session, requests, begun, ended, at } = open;
     let limits = tools.limits;
     let (tx, seq) = match begin_batch(conn, None) {
         Ok(Begun::Open(tx, seq)) => (tx, seq),
@@ -525,7 +528,7 @@ pub(crate) fn serve_transaction(
     // out are none); their time counts in `hooks_slow`.
     let refused = match &stop {
         Stop::Commit(..) if has_net_change(feed) => {
-            run_before_commit(&mut w, Some(&mut *session), origin).err().or_else(|| w.batch.fatal.clone())
+            run_before_commit(&mut w, Some(&mut *session), origin, authority).err().or_else(|| w.batch.fatal.clone())
         }
         Stop::Commit(..) | Stop::Rollback(_) => None,
     };
@@ -674,11 +677,22 @@ impl Database {
     ///
     /// `server_busy` when the writer thread has stopped (part 1 fixes, M4); `storage` when the transaction cannot begin.
     pub fn transaction(&self, origin: Origin, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
+        self.transaction_for(origin, HookAuthority::Full, session)
+    }
+
+    /// As [`Database::transaction`], for a transaction that runs with `authority`: `User` for one that is bound to its
+    /// caller (`ctx.db.transaction` of a route), whose every write has the rules of the caller. Its `beforeCommit` and
+    /// `after` hooks get `authority`. It changes no rule check: each request carries its own authority.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Database::transaction`].
+    pub fn transaction_for(&self, origin: Origin, authority: HookAuthority, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
         let (requests, inbox) = mpsc::channel();
         let (begun, started) = mpsc::channel();
         let ended = Arc::new(OnceLock::new());
-        let command =
-            TransactionCommand { origin, session, requests: inbox, begun, ended: ended.clone(), span: crate::TraceContext::capture() };
+        let span = crate::TraceContext::capture();
+        let command = TransactionCommand { origin, authority, session, requests: inbox, begun, ended: ended.clone(), span };
         self.writer.send(WriterCommand::Transaction(Box::new(command))).map_err(|_| WriteError::Busy)?;
         started.recv().map_err(|_| WriteError::Busy)??;
         Ok(TxHandle { requests, ended })

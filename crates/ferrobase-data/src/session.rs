@@ -147,6 +147,30 @@ pub struct RecordChange {
     pub old: Option<Row>,
 }
 
+/// How a write ran, as its hooks see it (`ctx.authority`). It is not the user of the context: a write of full authority
+/// keeps its caller as `user` (a route's `ctx.admin.db`), and an op of `tx.as(user)` has `User` with the caller of
+/// its origin as `user`, not the user of `as`. The JS runtime refuses a call whose authority it does not know (fail
+/// closed), so a new variant cannot reach a hook as a wrong claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HookAuthority {
+    /// The rules of a user ran for the write (`Authority::User`).
+    User,
+    /// No rule ran for the write (`Authority::Full`).
+    Full,
+}
+
+impl HookAuthority {
+    /// The authority of a write of `authority`.
+    #[must_use]
+    pub fn of(authority: &crate::authority::Authority) -> HookAuthority {
+        match authority {
+            crate::authority::Authority::Full => HookAuthority::Full,
+            crate::authority::Authority::User(_) => HookAuthority::User,
+        }
+    }
+}
+
 /// The input of one hook call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookInput {
@@ -190,6 +214,9 @@ pub struct HookCall {
     pub input: HookInput,
     /// The origin of the write that runs the hook.
     pub origin: Origin,
+    /// How the write ran: for a guard `User`; for a `before` hook and a seat hook the authority of its op; for a
+    /// `beforeCommit` hook the authority of the write or the explicit transaction at depth 0 that began the transaction.
+    pub authority: HookAuthority,
 }
 
 /// What a hook gave back.

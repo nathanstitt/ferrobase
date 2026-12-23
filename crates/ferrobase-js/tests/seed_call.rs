@@ -633,3 +633,17 @@ fn bad_keys_and_assets() {
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
     assert!(server.logged("seed_id_key,not_found"), "{:?}", server.events.all());
 }
+
+/// The hook context of a write of a seed and of a job: no caller (`user` is null) and full authority.
+#[test]
+fn the_before_hook_of_a_seed_or_job_write_sees_no_user_and_full_authority() {
+    let body = "hooks.before('demo/notes', 'create', (ctx) => { ctx.record.title = JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority }) })
+jobs.define('make', async () => (await db.create('demo/notes', {})).title)
+__registerSeed(async (ctx) => { await ctx.db.create('demo/notes', { id: ctx.id('first') }) })
+";
+    let server = seeded(body, Recording::default(), |_| {});
+    server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
+    let seen = serde_json::json!({ "user": null, "authority": "full" }).to_string();
+    assert_eq!(server.title(&seed_row_id("demo", "test", "first").unwrap()), Some(Value::Text(seen.clone())));
+    assert_eq!(server.job("make", "null"), serde_json::to_string(&seen).unwrap());
+}

@@ -14,8 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation, PackageName, Row,
-    SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
+    HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation,
+    PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -590,10 +590,15 @@ fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {
 }
 
 /// The context object of a hook call as JSON text (spec sections 9.1 to 9.3; `client/src/server.d.ts`). `db` is added
-/// in the runtime.
+/// in the runtime. `user` is the caller of the write (null only for a write that no user caused), and `authority` says
+/// how the write ran.
 fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
+    if let HookInput::Seat(input) = &call.input {
+        return seat_text(input);
+    }
     let caller = call.origin.caller.as_ref().map_or(Value::Null, user_value);
     let mut context = Map::new();
+    context.insert("authority".to_string(), Value::String(authority_text(call.authority)?.to_string()));
     match &call.input {
         HookInput::Guard { user, values, old } => {
             context.insert("user".to_string(), user_value(user));
@@ -626,9 +631,19 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
-        HookInput::Seat(input) => return seat_text(input),
+        HookInput::Seat(_) => {}
     }
     serde_json::to_string(&Value::Object(context))
+}
+
+/// The `authority` of a hook context: `user` or `full`. An authority that this runtime does not know fails the call, and
+/// the write is refused (fail closed): a hook never gets a wrong claim of how its write ran.
+pub(crate) fn authority_text(authority: HookAuthority) -> Result<&'static str, serde_json::Error> {
+    match authority {
+        HookAuthority::User => Ok("user"),
+        HookAuthority::Full => Ok("full"),
+        _ => Err(serde::ser::Error::custom("the authority of the hook call has a kind that the runtime does not know")),
+    }
 }
 
 /// The context of a seat rule as JSON text (`client/src/server.d.ts`, `SeatContext`): `kind`, `user`, `old`, `actor` and

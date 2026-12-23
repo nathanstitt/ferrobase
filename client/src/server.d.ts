@@ -209,16 +209,30 @@ declare module 'ferrobase:server' {
     }
 
     // The contexts of the hooks (spec section 9), one for each kind and operation.
+    //
+    // `user` is the user who caused the write: the caller of a client write, and the caller of a route or an RPC also
+    // for a write of `ctx.admin.db` and for the writes of its hooks. It is null only for a write that no user caused: a
+    // job, a cron run, the CLI, a seed, a migration, and the writes of an `after` hook. `authority` says how the write
+    // ran, so a hook does not read a write of full authority as a write of `user`'s rules.
 
-    /** A guard of a `create`: `values` is the record as sent. */
+    /**
+     * How a write ran: `user` when the rules of a user ran for it (a client write, `ctx.db` of a route or an RPC,
+     * `db.as(user)` and `tx.as(user)`), `full` when no rule ran (`db`, `ctx.admin.db`, the `db` of a hook, a job, a seed).
+     * An op of `as(user)` is `user`, and `user` of its context stays the caller, not the user of `as`.
+     */
+    export type HookAuthority = 'user' | 'full'
+
+    /** A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`. */
     export interface GuardCreateContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
     /** A guard of an `update`: `values` is the fields to set; `old` is null when the record does not exist yet. */
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
@@ -226,13 +240,18 @@ declare module 'ferrobase:server' {
     /** A guard of a `delete`: `old` is null when the record does not exist yet. */
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
-    /** A `before` hook of a `create`: it changes `record` in place. `user` is null for a full-authority write. */
+    /**
+     * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
+     * own `db` is `full`, and its hooks keep the caller as `user`.
+     */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
@@ -240,12 +259,14 @@ declare module 'ferrobase:server' {
         readonly record: Rec<A>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
     export interface BeforeDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -255,14 +276,22 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>> | null
         readonly old: Readonly<Rec<A>> | null
     }
+    /**
+     * A `beforeCommit` hook. `authority` is that of the write or the `db.transaction` that began the transaction (one
+     * value for the transaction, not one for each change): a transaction of `ctx.db` of a route is `user`; one of a
+     * full-authority `db` is `full`, also when its writes use `tx.as(user)`.
+     */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly db: Tx
     }
+    /** An `after` hook of a `create`. `user` and `authority` are those of the commit, as for `beforeCommit`. */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly seq: number
         readonly db: AdminDb
     }
@@ -270,6 +299,7 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly seq: number
         readonly db: AdminDb
     }
@@ -277,6 +307,7 @@ declare module 'ferrobase:server' {
     export interface AfterDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
         readonly seq: number
         readonly db: AdminDb
     }

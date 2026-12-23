@@ -372,6 +372,8 @@ pub(crate) fn check_seat(
             operation: None,
             input: HookInput::Seat(Box::new(input.clone())),
             origin: place.origin.clone(),
+            // The seat context has no `authority` (its `actor` says who wrote); the call carries it as the other calls do.
+            authority: crate::session::HookAuthority::of(authority),
         };
         // A nested write keeps the deadline of the hook that made it, as `op_deadline` gives it.
         let deadline = if outermost {
