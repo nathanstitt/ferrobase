@@ -6,6 +6,7 @@
 pub mod app;
 mod app_users;
 pub mod auth_command;
+pub mod auth_events_service;
 mod backend;
 pub mod backup_command;
 pub mod backup_service;

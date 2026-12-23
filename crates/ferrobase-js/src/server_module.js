@@ -903,6 +903,58 @@ function mailOf(P) {
     return ObjectFreeze({ send: (options) => mailSend(P, options) })
 }
 
+// `ctx.auth` of a route call and of a call of `rpc.define` (the read of the audit log by managers, Task 4): `events` is the
+// side request `auth.events`. Rust serves it only in a call with a caller, for that caller (read again first), and never
+// for an API token; it takes the caller from the call, not from this request. This half checks that the filter is a plain
+// object of the six names with primitive values; Rust checks the names, the types and the values again.
+const AUTH_EVENT_TEXTS = ObjectFreeze(['user', 'event'])
+const AUTH_EVENT_NUMBERS = ObjectFreeze(['since', 'until', 'before', 'limit'])
+
+function isAuthEventFilter(key) {
+    for (let i = 0; i < AUTH_EVENT_TEXTS.length; i++) if (AUTH_EVENT_TEXTS[i] === key) return true
+    for (let i = 0; i < AUTH_EVENT_NUMBERS.length; i++) if (AUTH_EVENT_NUMBERS[i] === key) return true
+    return false
+}
+
+/** The checked fields of the request: own data properties only, each a string or a whole number; null is no filter. */
+function authEventFields(filter) {
+    const name = 'ctx.auth.events'
+    const fields = {}
+    if (filter === undefined || filter === null) return fields
+    if (!isPlainObject(filter)) throw typeError(name, 'the filter must be a plain object')
+    const own = ReflectOwnKeys(filter)
+    for (let i = 0; i < own.length; i++) {
+        if (typeof own[i] === 'string' && !isAuthEventFilter(own[i])) {
+            throw new FerrobaseError('invalid_request', `${StringSlice(own[i], 0, 64)} is not a filter of ctx.auth.events`)
+        }
+    }
+    for (let i = 0; i < AUTH_EVENT_TEXTS.length; i++) {
+        const value = ownOption(name, filter, AUTH_EVENT_TEXTS[i])
+        if (value === undefined || value === null) continue
+        if (typeof value !== 'string') throw typeError(name, `${AUTH_EVENT_TEXTS[i]} must be a string`)
+        defineValue(fields, AUTH_EVENT_TEXTS[i], value)
+    }
+    for (let i = 0; i < AUTH_EVENT_NUMBERS.length; i++) {
+        const value = ownOption(name, filter, AUTH_EVENT_NUMBERS[i])
+        if (value === undefined || value === null) continue
+        if (typeof value !== 'number' || !NumberIsInteger(value)) throw typeError(name, `${AUTH_EVENT_NUMBERS[i]} must be a whole number`)
+        defineValue(fields, AUTH_EVENT_NUMBERS[i], value)
+    }
+    return fields
+}
+
+async function authEvents(P, filter) {
+    const fields = authEventFields(filter)
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.events', newSideHandle(), fields))
+    return { events: answer.events, next: answer.next }
+}
+
+/** The `ctx.auth` of a route call or an rpc call. `ctx.admin` has no read of the audit log (ruling 7). */
+function authOf(P) {
+    return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter) })
+}
+
 /** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */
 function configError(error) {
     const message = error.message

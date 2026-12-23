@@ -18,6 +18,7 @@ use ferrobase_data::{
 };
 
 use crate::after::{self, Backlog};
+use crate::auth_events::AppAuthEvents;
 use crate::channels::AppChannels;
 use crate::convert::AppConvert;
 use crate::egress::{Egress, EgressSettings};
@@ -706,6 +707,8 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
+    /// The read of the audit log of `ctx.auth.events` (`attach_auth_events`).
+    auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
@@ -813,6 +816,7 @@ impl Pool {
             channels: Mutex::new(None),
             push: Mutex::new(None),
             convert: Mutex::new(None),
+            auth_events: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1358,6 +1362,17 @@ impl Pool {
     /// Gives the pool the push service of `push` (plan 1e-7). With none attached, `push.send` throws `unavailable_here`.
     pub fn attach_push(&self, push: Arc<dyn AppPush>) {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
+    }
+
+    /// Gives the pool the read of the audit log of `ctx.auth.events` (the read of the audit log by managers, Task 4). With
+    /// none attached, `ctx.auth.events` throws `unavailable_here`.
+    pub fn attach_auth_events(&self, events: Arc<dyn AppAuthEvents>) {
+        *self.auth_events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// The attached read of the audit log.
+    pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
+        self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the services of the seed calls (plan 4d): `ctx.users` and `ctx.assets`. With none attached, a seed

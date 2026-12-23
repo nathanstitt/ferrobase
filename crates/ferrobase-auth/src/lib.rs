@@ -18,6 +18,7 @@ pub mod control;
 pub mod envfile;
 pub mod error;
 pub mod events;
+pub mod events_read;
 pub mod http;
 pub mod impersonation;
 pub mod invite;
