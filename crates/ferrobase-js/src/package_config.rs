@@ -25,7 +25,10 @@ impl PackageConfig {
     }
 
     /// The JSON text of the settings: `{package: {key: value or null}}`. Both maps are sorted and each value is a scalar, so
-    /// the same settings always give the same text (the snapshot key of a seed hashes it). It holds no secret: the secrets
+    /// the same settings always give the same text (the snapshot key of a seed hashes it). This type does not check that
+    /// each value is a scalar: the caller that makes it does. `package_settings` of the `ferrobase` crate (`value_of`)
+    /// parses each value by its declared type (`string`, `int`, `bool`, `duration`), and the manifest check gives each
+    /// default that type. It holds no secret: the secrets
     /// are not in the settings.
     ///
     /// # Errors
