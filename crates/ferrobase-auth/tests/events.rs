@@ -1,7 +1,7 @@
 //! The audit events of spec 23 that Task 10 writes: each row is written in the transaction of its change, keeps the
 //! cut IP and the user agent, and holds no secret; failed sign-ins of a known user have a bound, and an unknown name
 //! writes no row. No test waits on real time.
-use std::time::Duration;
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use ferrobase_auth::{
     Actor,
@@ -379,4 +379,22 @@ async fn a_role_change_row_does_not_mark() {
     .1;
     assert_eq!(pending, 1, "the change row of the role is there, not drained");
     assert_eq!(marks(&auth, "user.role_changed", Some(&member.id)), [0]);
+}
+
+/// The quoted names of the union `AuthEventName` of the client (`client/src/auth/http.ts`): the text from
+/// `export type AuthEventName =` to the first blank line. Empty when the file has no such union.
+fn client_event_names() -> BTreeSet<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/src/auth/http.ts");
+    let source = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let Some((_, after)) = source.split_once("export type AuthEventName =") else { return BTreeSet::new() };
+    let union = after.split("\n\n").next().unwrap_or_default();
+    union.split('\'').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+/// The client's `AuthEventName` names each event of [`EVENTS`] and no other: a new kind changes both.
+#[test]
+fn the_client_union_of_event_names_equals_events() {
+    let events: BTreeSet<String> = EVENTS.iter().map(|name| (*name).to_string()).collect();
+    assert_eq!(events.len(), EVENTS.len(), "EVENTS has no name two times");
+    assert_eq!(client_event_names(), events, "AuthEventName of client/src/auth/http.ts and EVENTS");
 }

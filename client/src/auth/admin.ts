@@ -56,7 +56,11 @@ export interface AdminHelpers {
     resetMfa(id: string): Promise<void>
     /** R47: each session of a user ends. */
     signOut(id: string): Promise<void>
-    /** R48: a page of the events of each user, newest first (a superuser only). */
+    /**
+     * R48: a page of the events of the audit log, newest first. A superuser reads each event; a manager reads the manager
+     * view: the events about the own user and about the users below the own role that are not superusers, of the kinds
+     * that a manager may read. Each other caller gets `forbidden`.
+     */
     events(filter?: EventFilter): Promise<EventPage>
     /** R49: the org settings (a superuser only). */
     settings(): Promise<OrgSettings>
