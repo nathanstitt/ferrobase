@@ -193,7 +193,12 @@ impl ServerCode {
     /// # Errors
     /// `BuildError::Io` when `packages/`, a package directory or a file of the server graph cannot be read: a guard that
     /// knows no server code would let it into the bundle.
-    pub(crate) fn load(app: &Path, declared: &ServerEntries, imports: &PackageImports, client: &[ClientPackage]) -> Result<Self, BuildError> {
+    pub(crate) fn load(
+        app: &Path,
+        declared: &ServerEntries,
+        imports: &PackageImports,
+        client: &[ClientPackage],
+    ) -> Result<Self, BuildError> {
         let mut code = Self::default();
         let default = ServerStart::default();
         // Each package that the build knows, wherever it lives: a directory of `packages/` (the server build of a caller

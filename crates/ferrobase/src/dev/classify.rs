@@ -385,7 +385,8 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
 /// [`export_matches`]: the path below the directory of the target, as the file system compares names.
 fn is_fallback_target(targets: &[(PathBuf, String)], path: &Path) -> bool {
     targets.iter().any(|(dir, target)| {
-        strip_fs_prefix(path, dir).is_some_and(|rest| export_matches(&rest.iter().map(|part| fold(part)).collect::<Vec<_>>().join("/"), target))
+        strip_fs_prefix(path, dir)
+            .is_some_and(|rest| export_matches(&rest.iter().map(|part| fold(part)).collect::<Vec<_>>().join("/"), target))
     })
 }
 

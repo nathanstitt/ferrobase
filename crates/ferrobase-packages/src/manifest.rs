@@ -559,7 +559,12 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
         let parsed =
             NpmName::parse(npm).map_err(|error| ctx.err("manifest_peer_sources", &field, format!("the npm name is not valid: {error}")))?;
         if let Some(first) = givers.insert(parsed.as_str().to_string(), peer) {
-            let message = format!("the peers \"{}\" and \"{}\" have one npm name {}; give each peer its own", clip(first), clip(peer), parsed.as_str());
+            let message = format!(
+                "the peers \"{}\" and \"{}\" have one npm name {}; give each peer its own",
+                clip(first),
+                clip(peer),
+                parsed.as_str()
+            );
             return Err(ctx.err("manifest_peer_sources", &field, message));
         }
     }
