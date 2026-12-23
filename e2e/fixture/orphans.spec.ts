@@ -4,7 +4,14 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
-import { alive, ferrobaseDirs, pidsOf, untilGone } from '../../playwright/tests/processes.ts'
+import { ferrobaseDirs, killRunning, pidsOf, type Recorded, record, untilGone } from '../../playwright/tests/processes.ts'
+
+/**
+ * The bound of the wait for the end of the two orphaned servers: below the 30 s test timeout, so that a hang fails with
+ * the message of `untilGone`, which names the pids. The inner run before it takes about 8 s; a server that is right ends
+ * well within one second of the SIGKILL of its worker.
+ */
+const GONE_BOUND_MS = 15_000
 
 // No orphans (Task 7 of plan test-e2e): a worker of `@ferrobase/playwright` that dies by SIGKILL (no teardown runs)
 // leaves no test server. Each server sees the end of its stdin, whose write end only the worker held (not its browser:
@@ -16,11 +23,15 @@ test('a worker killed with SIGKILL leaves no test server and no data directory',
     const dir = testInfo.outputPath('probe')
     mkdirSync(tmp, { recursive: true, mode: 0o700 })
     mkdirSync(dir, { recursive: true, mode: 0o700 })
+    let servers: Recorded[] = []
     try {
         const cli = createRequire(import.meta.url).resolve('@playwright/test/cli')
         const config = join(import.meta.dirname, 'orphan-probe/playwright.config.ts')
         const runner = spawn(process.execPath, [cli, 'test', '-c', config], {
-            env: { ...process.env, TMPDIR: tmp, FERROBASE_ORPHAN_DIR: dir },
+            // FLASHWRIGHT_SESSION=0: outside CI, Flashwright keeps a warm session (a detached process with workers and
+            // browsers) for minutes after a run; the inner run of a test must leave nothing behind. Stock Playwright
+            // does not read it.
+            env: { ...process.env, TMPDIR: tmp, FERROBASE_ORPHAN_DIR: dir, FLASHWRIGHT_SESSION: '0' },
             stdio: ['ignore', 'pipe', 'pipe'],
         })
         let output = ''
@@ -33,12 +44,13 @@ test('a worker killed with SIGKILL leaves no test server and no data directory',
         const file = join(dir, 'pids.json')
         expect(existsSync(file), `the probe recorded its pids: ${output}`).toBe(true)
         expect(output, 'the worker died').toContain('worker process exited unexpectedly (code=null, signal=SIGKILL)')
-        const pids = pidsOf(file)
-        expect(pids).toHaveLength(2)
-        await untilGone(pids)
-        expect(pids.filter(alive)).toEqual([])
+        servers = pidsOf(file).map(record)
+        expect(servers).toHaveLength(2)
+        await untilGone(servers, GONE_BOUND_MS)
         expect(ferrobaseDirs(tmp), 'each server removed its data directory').toEqual([])
     } finally {
+        // A failure must not leave a server of the probe running after the test.
+        killRunning(servers)
         rmSync(tmp, { recursive: true, force: true })
     }
 })

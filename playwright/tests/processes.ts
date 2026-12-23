@@ -12,36 +12,72 @@ export const HANG_GUARD_MS = 60_000
 const STEP_MS = 25
 
 /**
- * Whether the process `pid` runs. A zombie (ended, not yet reaped by its new parent) does not run: on Linux its state in
- * `/proc/<pid>/stat` is `Z`.
+ * A process that a test recorded: its pid and its start time, so that a later check does not take another process that
+ * got the same pid for it. `start` is field 22 of `/proc/<pid>/stat` (the start time in clock ticks after boot), read
+ * when the pid was recorded. On macOS (no `/proc`) it is `undefined`, and the checks fall back to the pid alone: a pid
+ * that is used again within the seconds of one test is very unlikely there (pids go up until they wrap at 99,999).
  */
-export function alive(pid: number): boolean {
-    try {
-        process.kill(pid, 0)
-    } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return false
-        throw error
-    }
+export interface Recorded {
+    pid: number
+    start: string | undefined
+}
+
+/** The fields of `/proc/<pid>/stat` after the command, or `undefined` if the process or `/proc` does not exist. */
+function statFields(pid: number): string[] | undefined {
     let stat: string
     try {
         stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
     } catch {
-        return true
+        return undefined
     }
     // `<pid> (<command>) <state> ...`: the command may hold spaces and parentheses, the state follows the last `)`.
-    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z'
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+}
+
+/** Records `pid` with its start time (see `Recorded`). Call it while the process surely runs. */
+export function record(pid: number): Recorded {
+    // Field 3 (the state) is index 0 of the fields after the command, so field 22 is index 19.
+    return { pid, start: statFields(pid)?.[19] }
 }
 
 /**
- * Resolves when none of `pids` runs; rejects with the pids that still run after `HANG_GUARD_MS`. A process that is not a
- * child of this process gives no event at its end, so this checks each `STEP_MS`.
+ * Whether the recorded process runs. A zombie (ended, not yet reaped by its new parent) does not run: on Linux its state
+ * in `/proc/<pid>/stat` is `Z`. A process with the same pid but another start time is another process: the recorded one
+ * ended.
  */
-export async function untilGone(pids: readonly number[]): Promise<void> {
-    const end = Date.now() + HANG_GUARD_MS
+export function alive(proc: Recorded): boolean {
+    try {
+        process.kill(proc.pid, 0)
+    } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return false
+        throw error
+    }
+    const fields = statFields(proc.pid)
+    if (fields === undefined) return proc.start === undefined
+    return fields[0] !== 'Z' && fields[19] === proc.start
+}
+
+/**
+ * Sends SIGKILL to each of `procs` that still runs (after the identity check of `alive`), for the clean-up of a test that
+ * failed before its servers ended.
+ */
+export function killRunning(procs: readonly Recorded[]): void {
+    for (const proc of procs.filter(alive)) process.kill(proc.pid, 'SIGKILL')
+}
+
+/**
+ * Resolves when none of `procs` runs; rejects with the pids that still run after `boundMs`. A process that is not a child
+ * of this process gives no event at its end, so this checks each `STEP_MS`. A caller with a shorter time limit of its
+ * own (a Playwright test) gives a bound below that limit, so that this message, with the pids, is the one that shows.
+ */
+export async function untilGone(procs: readonly Recorded[], boundMs = HANG_GUARD_MS): Promise<void> {
+    const end = Date.now() + boundMs
     for (;;) {
-        const running = pids.filter(alive)
+        const running = procs.filter(alive)
         if (running.length === 0) return
-        if (Date.now() > end) throw new Error(`these processes still run after ${HANG_GUARD_MS} ms: ${running.join(', ')}`)
+        if (Date.now() > end) {
+            throw new Error(`these processes still run after ${boundMs} ms: ${running.map((proc) => proc.pid).join(', ')}`)
+        }
         await new Promise((resolveStep) => setTimeout(resolveStep, STEP_MS))
     }
 }

@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
-import { alive, ferrobaseDirs, pidsIn, pidsOf, untilGone } from './processes.ts'
+import { alive, ferrobaseDirs, killRunning, pidsIn, pidsOf, type Recorded, record, untilGone } from './processes.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const app = join(repo, 'example')
@@ -72,6 +72,7 @@ test('a SIGKILL of the process that started the servers leaves no server and no 
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     const exited = once(child, 'exit')
+    let servers: Recorded[] = []
     try {
         let stderr = ''
         child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
@@ -80,21 +81,22 @@ test('a SIGKILL of the process that started the servers leaves no server and no 
         if (child.stdout === null) throw new Error('the child has no stdout')
         const lines = createInterface({ input: child.stdout })
         const line = await Promise.race([once(lines, 'line').then(([text]) => String(text)), exitFails(child, 'hold-servers.ts', () => stderr)])
-        const pids = pidsIn(line)
-        assert.equal(pids.length, 2)
-        assert.deepEqual(pids.filter(alive), pids, 'the servers run')
+        servers = pidsIn(line).map(record)
+        assert.equal(servers.length, 2)
+        assert.deepEqual(servers.filter(alive), servers, 'the servers run')
         assert.notDeepEqual(ferrobaseDirs(tmp), [], 'the servers made their directories in the TMPDIR of the test')
 
         child.kill('SIGKILL')
         await exited
-        await untilGone(pids)
+        await untilGone(servers)
         assert.deepEqual(ferrobaseDirs(tmp), [], 'each server removed its data and build directories')
     } finally {
-        // A failure before the kill must not leave the child (and its servers) running after the test.
+        // A failure must not leave the child or its servers running after the test.
         if (child.exitCode === null && child.signalCode === null) {
             child.kill('SIGKILL')
             await exited
         }
+        killRunning(servers)
         rmSync(tmp, { recursive: true, force: true })
     }
 })
@@ -103,7 +105,9 @@ test('a SIGINT to the Playwright runner leaves no server and no temporary direct
     const tmp = privateDir('orphans-sigint-')
     const dir = privateDir('orphans-probe-')
     const cli = createRequire(import.meta.url).resolve('@playwright/test/cli')
-    const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp, FERROBASE_ORPHAN_DIR: dir }
+    // FLASHWRIGHT_SESSION=0: outside CI, Flashwright keeps a warm session (a detached process with workers and browsers)
+    // for minutes after a run; the inner run of a test must leave nothing behind. Stock Playwright does not read it.
+    const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp, FERROBASE_ORPHAN_DIR: dir, FLASHWRIGHT_SESSION: '0' }
     // The global setup of the package builds the app (into the TMPDIR of the test) only when this is not set.
     Reflect.deleteProperty(env, 'FERROBASE_PREBUILT')
     const pidFiles = untilPidFiles(dir, 2)
@@ -113,11 +117,12 @@ test('a SIGINT to the Playwright runner leaves no server and no temporary direct
     })
     const output = outputOf(runner)
     const exited = once(runner, 'exit')
+    let servers: Recorded[] = []
     try {
         const files = await Promise.race([pidFiles.files, exitFails(runner, 'the Playwright runner', output)])
-        const pids = files.flatMap(pidsOf)
-        assert.equal(pids.length, 4, 'two servers for each of two workers')
-        assert.deepEqual(pids.filter(alive), pids, 'the servers run')
+        servers = files.flatMap(pidsOf).map(record)
+        assert.equal(servers.length, 4, 'two servers for each of two workers')
+        assert.deepEqual(servers.filter(alive), servers, 'the servers run')
         assert.ok(
             ferrobaseDirs(tmp).some((name) => name.startsWith('ferrobase-e2e-build-')),
             `the global setup built into the TMPDIR of the test: ${ferrobaseDirs(tmp).join(', ')}`
@@ -126,7 +131,7 @@ test('a SIGINT to the Playwright runner leaves no server and no temporary direct
         runner.kill('SIGINT')
         await exited
         // No wait: the runner ends after its workers, and each worker after its servers.
-        assert.deepEqual(pids.filter(alive), [], `no server runs after the runner ended: ${output()}`)
+        assert.deepEqual(servers.filter(alive), [], `no server runs after the runner ended: ${output()}`)
         assert.deepEqual(ferrobaseDirs(tmp), [], `the servers and the teardown removed their directories: ${output()}`)
     } finally {
         pidFiles.close()
@@ -135,6 +140,7 @@ test('a SIGINT to the Playwright runner leaves no server and no temporary direct
             runner.kill('SIGINT')
             await exited
         }
+        killRunning(servers)
         rmSync(tmp, { recursive: true, force: true })
         rmSync(dir, { recursive: true, force: true })
     }
