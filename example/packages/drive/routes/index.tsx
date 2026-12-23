@@ -2,7 +2,12 @@ import { useFerrobase, useFerrobaseCollection } from '@ferrobase/client/react'
 import { useLiveQuery } from '@tanstack/react-db'
 import { useEffect, useState } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
+// A module of the required peer `notes`, from the `exports` of its `package.json` (spec 14.4).
+import { normalizeEmoji } from '@ferrobase-example/notes/lib/emoji/normalize'
 import schema from '../schema'
+
+// The reaction of the screen, in the canonical form of `notes`: a reaction to a file and to a note have one form.
+const REACTION = normalizeEmoji('❤') ?? ''
 
 /** The `trashed_at` of a row of a DAV COPY that is not done (DAV spec 13.2): 1 ms after the epoch, not a trash. */
 const DAV_STAGING_MARK = 1
@@ -87,6 +92,7 @@ export default function DriveIndex() {
     return (
         <View style={styles.screen} testID="drive-items">
             <Text style={styles.heading}>Drive</Text>
+            <Text testID="drive-reaction">{REACTION}</Text>
             {live.map((row) => (
                 <View key={row.id} style={styles.row} testID="drive-item">
                     <Text>{row.name}</Text>

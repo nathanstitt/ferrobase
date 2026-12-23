@@ -207,6 +207,13 @@ Over plain HTTP, `serve` takes a session only from this host or from a trusted p
 - A proxy on another address needs `--trusted-proxy <CIDR>` (or `http.trustedProxy`; the env name is `FERROBASE_HTTP_TRUSTED_PROXY`). Give the range of the proxy only, such as `10.0.0.5/32`. The server also reads `X-Forwarded-For` from this proxy to find the client address.
 - A range that holds each address of its family (`0.0.0.0/0` for IPv4, `::/0` for IPv6) lets each client of that family set its own address and send a token over plain HTTP. The start logs a warning for it.
 - The proxy must redirect plain HTTP to HTTPS on its front side. The server cannot see how a client reached the proxy.
+- `ferrobase test-server --trusted-proxy <CIDR>` has the same flag, and it can repeat. `startServer({ trustProxy: true })` of `@ferrobase/client/testing` gives `--trusted-proxy 127.0.0.1/32`, so a test can set the client address with `fetchFrom`.
+
+**The client address of server code.** A route and a function of `rpc.define` read the client address as `ctx.client` (see "The exports of `ferrobase:server`"). The server computes it one time for each request, with the rule of the auth limits: the socket peer, or, when the peer is in a trusted range, the right-most address of `X-Forwarded-For` that is not in a trusted range. The class-R limit of the request and `ctx.client` get the same value. For a call of `rpc.define`, the server computes it at the upgrade of the sync socket, or for each request of the data API.
+
+- Without `--trusted-proxy`, a server behind a proxy on another address sees the address of the proxy for each client. All clients then share one `ctx.client` and one budget of each limit.
+- A JS route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`: the server removes them, as it removes `Authorization` and `Cookie`. An untrusted peer can write each of them. Use `ctx.client`.
+- In shard mode (see "Shard mode"), each org trusts `127.0.0.1/32` and the supervisor writes one `X-Forwarded-For` with the real client. So `ctx.client` of an org is the real client.
 
 `ferrobase dev` keeps its own rule (see "Develop: `ferrobase dev`").
 
@@ -256,9 +263,11 @@ The commands go through the control socket when a server runs. With no server, t
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev
 ```
 
-The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port. The server takes new connections during a build: `GET /status` and the routes answer, and a bundle request waits for its build.
 
 A new or changed file that no module of the app uses (a Markdown note, a script, a file that a native build writes) starts no build: the page and the phone stay as they are, with no error. A new file that a failed import names starts a build, so a missing file repairs the import when you create it, with no edit of the importing file. These repairs need an edit of the importing file (or a restart of `dev`): a new package below `node_modules` with no change of `package.json` or the lockfile (`node_modules` is not watched; an install that changes those files makes the engines new), a new file outside the app and its linked packages, and a new platform file that shadows a used module (for example `x.ios.ts` beside `x.ts`, or `x.web.ts` on web).
+
+`dev` does not watch `ios`, `android` and `.expo` directly below the app, a linked package or a companion. These are the native projects and the local state of the Expo CLI, and a native debug build writes tens of thousands of files there. A JS file that you keep there gets no rebuild when it changes: the next build of another change reads it, or restart `dev`. A directory with one of these names deeper down (for example `src/ios`) is watched.
 
 ### Flags
 
@@ -294,6 +303,8 @@ What the developer sees on the device (the rules of "What goes to the page" and 
 | A module that throws when it runs again | A LogBox entry; the app stays, and the next update runs the module again |
 | A syntax error, then its fix | The red screen, then a hot update that removes it |
 | `--no-fast-refresh` | Each JavaScript change reloads the app |
+
+A change while the app starts (it asked for its bundle, and its JavaScript did not connect to the dev server yet) does not stop the start: the app reloads when it connects. If the JavaScript of a good bundle stops before it connects, start the app again. On iOS, the `/message` connection gives no app id. So one iOS app that stops before its hello holds each `/message` reload of iOS apps, until it asks for a bundle again. Start that app again.
 
 Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
@@ -508,7 +519,7 @@ The dev output can hold absolute paths of your machine. It never leaves the mach
 
 `build` writes a complete build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, the server bundle in `server/` (see below), and `build.json`, which lists every file with its size and SHA-256. It also builds the schemas and loads the server code, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
 
-The server bundle is the app's server code: for each package that has server code, the entry file that its manifest names (`server`, default `server/index.ts`) and what it imports, as one ES module, `server/<package>.js`, with its source map `server/<package>.js.map`. Code that two packages both import (an npm module) goes into a shared chunk, `server/chunk-<hash>.js`, with its own map. A lazy `import()` of a file of one package is a chunk of its own, `server/<package>_<hash>.js`, which gets the `ferrobase:server` of that package. The modules are never minified (the web files are, by default), so they hold all of the source text of the server code. A map holds no source text (no `sourcesContent`): it has only the paths and the positions. A package with a data step and no entry gets the two files of an empty module. An app with no server code has no file in `server/`. The server never serves these files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). `serve` runs the server bundle: see "Server code".
+The server bundle is the app's server code: for each package that has server code, the entry file that its manifest names (`server`, default `server/index.ts`) and what it imports, as one ES module, `server/<package>.js`, with its source map `server/<package>.js.map`. Code that two packages both import (an npm module, or a pure module of a peer) goes into a shared chunk, `server/chunk-<hash>.js`, with its own map. A lazy `import()` of a file of one package is a chunk of its own, `server/<package>_<hash>.js`, which gets the `ferrobase:server` of that package. The modules are never minified (the web files are, by default), so they hold all of the source text of the server code. A map holds no source text (no `sourcesContent`): it has only the paths and the positions. A package with a data step and no entry gets the two files of an empty module. An app with no server code has no file in `server/`. The server never serves these files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). `serve` runs the server bundle: see "Server code".
 
 | Flag | Meaning |
 |---|---|
@@ -715,7 +726,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `duplicate_declaration` | `build`, `build-native` and both dev servers: a TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a `let`/`const`/class of the same name; a value import and a later `var` or function (none before the import); a default or namespace import and any value declaration or enum; or, in a module, two function declarations, a function and a class, or a function and a `var` in one scope. It has the file, line and column of the second declaration and names the first, as written in the file. Type merges, overloads, `declare` forms, type-only imports and the function pairs of a file with no module syntax (`import`, `export`, `import.meta`, top-level `await`) stay allowed, as in Babel. JavaScript modules give `syntax_error` for these (Oxc). |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
-| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
 | `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
 | `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
@@ -740,6 +751,14 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package inside the app that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. A package outside the app (linked from another directory) and a client package (a directory of `packages/` or a companion) do not get this error: the build resolves their React imports from the app. |
 | `client_package_two_copies` | `build` and `build-native`: the build resolved two copies of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` or `@tanstack/react-db`. There are two causes. The build found two package roots (for example, an npm package holds its own copy): the error names the two copies by their paths relative to the app. Or the build found two or more files of one package entry (for example, a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package): the error names each file and its importers. Remove the second copy or the alias, or make the package a peer dependency. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
+| `package_not_a_peer` | A file of a package imports a package by its npm name, and that package is not a peer. Name it in `peerVersions`. See "Imports between packages". |
+| `package_import_optional` | A file imports an optional peer with no `?optional`. In the shell: a plain import of a package that `ferrobase.optionalPackages` names, also when it is installed. |
+| `package_import_unknown` | A `?optional` import names an npm name that `peerSources` does not give to an optional peer (in the shell: that `ferrobase.optionalPackages` does not name), also when the package is installed. |
+| `package_export_missing` | An import by npm name asks for an entry that the `exports` of the package's `package.json` does not give, an entry that `null` makes private, or an entry with no file. Also a member that the entry does not export (`cal.gone`). |
+| `package_import_optional_form` | A `?optional` import that is not one default import: a named import, `import * as`, a re-export or `import()`. |
+| `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
+| `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
+| `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
 
@@ -753,11 +772,12 @@ The server bundle (the server entry of each package and what it imports) has the
 | `server_require` | A call of `require` stays in the server module outside a `try` block: a computed name (`require(name)`), or a module that the build did not bundle. The runtime has no `require`, so the call always throws. | Import the module by a static name. If the module is optional, put the call in a `try` block. |
 | `server_optional_require` | A warning, not an error. A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle (an optional dependency). The call always throws on the server, so the package runs its `catch` block. The message gives the package and the name. | If the package needs that module on the server, use another package. Else no action is necessary. |
 | `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
-| `server_cross_package_import` | A file of one package imports a file of another package: by a relative path, by a link, or through a file that belongs to no package. The message names the importer, its package, the import and the package that owns the file. Packages meet through collections and registries only. | Remove the import. Move the shared code to an npm module, or give each package its own copy. |
+| `server_cross_package_import` | A file of one package imports a file of another package: by a relative path, by a link, or through a file that belongs to no package. The message names the importer, its package, the import and the package that owns the file. | A file of a package: import the module by the npm name of its package, as an entry of its `exports` (see "Imports between packages"). A file that belongs to no package (for example `lib/x.ts`): remove its import of the package file. Or move the shared code to an npm module. |
+| `package_import_not_pure` | A server file imports an entry of another package, and the imports of that entry reach `ferrobase:server`. The code of that package would run with its own instance for a call of the importer. The message names the import and the files from the entry to the module that imports `ferrobase:server` (`a -> b -> c`). | Import only a pure module of the peer: a module whose imports never reach `ferrobase:server`. Move the code that needs `ferrobase:server` out of the entry. |
 | `server_import_outside_package` | A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports `ferrobase:server`. The module is the instance of one package. | Import `ferrobase:server` only from a file under `packages/<name>/`. |
 | `server_dir_removed` | The app has the directory `server/`. The server code of an app is in its packages. | Move the code to `packages/<name>/server/` and set `server` in the manifest of the package. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds, also `invalid_tla_format` for a top-level `await`), `css_error`, `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds, also `invalid_tla_format` for a top-level `await`), `css_error`, `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react`, `cache_dir_invalid`, and the codes of the imports between packages: `package_not_a_peer`, `package_import_optional`, `package_import_unknown`, `package_export_missing`, `package_import_optional_form`, `package_import_optional_use`, `package_npm_name_taken`, `package_exports` and `app_optional_packages`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
 
 Warning codes:
 
@@ -1222,9 +1242,11 @@ export default {
 
 - `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas that the package can address: its own, and those of its required peers and of its optional peers that are installed. `tsc` reads it.
 - `ferrobase-fields.ts`: the field references of each collection of those schemas, and of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
-- `tsconfig.json`: the TypeScript project of the package. It extends the `tsconfig.json` of the app and includes the directory `server/`. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error. The `tsc` of the app (`tsc` in the app directory) reads each package and sees every schema, so it is a wider check.
+- `tsconfig.json`: the TypeScript project of the package. It includes the directory `server/`. When the package has its own `tsconfig.json`, the file extends it (`../tsconfig.json`), so it also gets the paths of the peers (see "Imports between packages"). Else it extends the `tsconfig.json` of the app. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error.
+- The file leaves out `**/*.test.*` and `**/*.spec.*`. Test files run in Node and import modules of Node. The server runtime has no modules of Node, so the project has no types of Node, and a use of Node in server code stays an error. Check the test files with another project, for example the app's.
+- The `tsc` of the app (`tsc` in the app directory) reads each package that its project includes, and sees every schema, so it is a wider check. A package that the app's project leaves out (a package with its own project) is checked only by its own projects.
 
-The `tsconfig.json` is the same for each package. The other two files of a package differ from the files of another package when their peers differ.
+The `tsconfig.json` has one of two texts: one for a package with its own `tsconfig.json`, and one for each other package. The other two files of a package differ from the files of another package when their peers differ.
 
 A package that has `server/rpc.ts` gets a fourth file, `packages/<p>/ferrobase-rpc.ts`, at the package root (not in `server/`). It has the type `Rpc`, which maps each function name to its arguments and its result. The file imports the types of the exported handles of `server/rpc.ts` of the package, and of `server/rpc.ts` of each required peer that has one. A required peer that is a Rust package has no `server/rpc.ts`: its functions are written as a literal type from the TypeScript text that the package gives (`{ 'dav.listCalendars': { args: …; result: … } }`). An optional peer adds nothing. A package with no `server/rpc.ts` and no Rust peer function gets no file, and `ferrobase types` removes a stale file that has the generated first line. The file is a source file: commit it, and do not format or edit it. The client types its calls with it (see `client/README.md`, "Server functions: `call()`"). The handler code is never read: the types are a help, and the server does not check the arguments against them.
 
@@ -1255,11 +1277,11 @@ e0 satisfies T0
 
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
-Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load, a file cannot be written, or `slot_type_missing` (the file of a slot type does not exist), `2` a usage error.
+Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load, the app's `tsconfig.json` cannot be read, a file cannot be written, or `slot_type_missing` (the file of a slot type does not exist), `2` a usage error.
 
 Commit the files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas and the peers: the same input gives the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
-Do not format the three files, or the files `ferrobase-slots.ts` (at the root of a package and of the app). Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts` and `ferrobase-slots.ts` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*`, `!packages/*/server/tsconfig.json`, `!packages/*/ferrobase-slots.ts` and `!ferrobase-slots.ts`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+Do not format the three files, the files `ferrobase-slots.ts` (at the root of a package and of the app), or the files of the imports between packages (`tsconfig.ferrobase.json` and `ferrobase-optional.d.ts` of a package and of the app, and `ferrobase-installed.json`). Exclude them from your formatters. For example, add these patterns to `.prettierignore`: `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts`, `ferrobase-slots.ts`, `**/tsconfig.ferrobase.json`, `**/ferrobase-optional.d.ts` and `ferrobase-installed.json`. Add the same patterns to `files.includes` of `biome.json`, each with `!` before it (`!packages/*/server/ferrobase-*`). A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
 
 A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
 
@@ -1497,6 +1519,7 @@ export default defineManifest({
 ```
 
 - `name`, `version`, `description` and `peerVersions` are required. `peerVersions` has the key `ferrobase` (the range of the binary). Each other key is a package that this package needs. `optionalPeers` names the keys that can be absent. An unknown field is the error `manifest_field`.
+- The manifest has no `exports` field. The public modules of a package are the `exports` of its `package.json`, and its npm name is the `name` of that file. See "Imports between packages".
 - `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
@@ -1590,7 +1613,7 @@ The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `i
 
 ### Uninstall
 
-An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
+An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
 
 An uninstall needs a `down` section in each applied file (`uninstall_needs_down`). A package that has none cannot be uninstalled: restore a backup, or fix the database by hand outside Ferrobase.
 
@@ -1700,7 +1723,7 @@ An install, an upgrade or a downgrade solves the versions of the Ferrobase packa
 
 ### `peerSources`
 
-A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. A bad entry is `manifest_peer_sources`.
+A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. Two keys cannot have one npm name. A bad entry is `manifest_peer_sources`.
 
 ```ts
 export default defineManifest({
@@ -1712,7 +1735,7 @@ export default defineManifest({
 })
 ```
 
-Without the field, the server cannot find a missing peer on npm. Two dependants that give two npm names for one peer are `package_name_taken`.
+Without the field, the server cannot find a missing peer on npm. Two dependants that give two npm names for one peer are `package_name_taken`. A `?optional` import of an optional peer also needs the peer in this field: the build finds the npm name of an absent peer only here (see "Imports between packages").
 
 ### The settings
 
@@ -1774,7 +1797,7 @@ The server reads the dependencies of an npm package with a named subset of the r
 1. To a **framework pin**: a name in `dependencies` of the `package.json` of the app that `<app>/node_modules/<name>` holds. A pin outside the range is the warning `npm_peer_range_unmet`.
 2. To the one version that the set has for the name and that fits each peer range on the name: the highest version that a row already has, else a new row (the `latest` version when it fits, else the highest that is not deprecated). When the set has rows of that name outside the ranges, the warning is `npm_peer_unmet`. When no version fits each range, the error is `npm_peer_conflict` with each range and its dependant.
 
-An optional peer with no pin and no other dependant is not installed. A name in both `dependencies` and `peerDependencies` of one version gives one edge, the regular one. A regular dependency whose name is a pin uses the pin when its version fits, else its own copy with the warning `npm_duplicate_of_app`. A dependency or a peer that is the npm name of a Ferrobase package is not an npm edge: packages meet through collections, not imports. A `dependencies` edge to one is `npm_dependency_is_package`. Two operator packages whose dependencies need two versions of one peer, with no pin, cannot be installed together.
+An optional peer with no pin and no other dependant is not installed. A name in both `dependencies` and `peerDependencies` of one version gives one edge, the regular one. A regular dependency whose name is a pin uses the pin when its version fits, else its own copy with the warning `npm_duplicate_of_app`. A dependency or a peer that is the npm name of a Ferrobase package is not an npm edge: the set of packages gives that package, not npm. A `dependencies` edge to one is `npm_dependency_is_package`. Name such a package in `peerDependencies` and in `peerVersions`, and import its exports by its npm name (see "Imports between packages"). Two operator packages whose dependencies need two versions of one peer, with no pin, cannot be installed together.
 
 ### The base set: `ferrobase.packages`
 
@@ -1805,7 +1828,8 @@ The `resolved` URL of a row stays in the database as the registry gave it. It is
 
 A package from npm builds like a local one: its server code, its schema and its migrations are in the module tree. The server code that imports an npm library resolves it with these rules, because the server runtime has no Node built-ins:
 
-- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `import`, `default`.
+- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `default`, and `import` for an import or `require` for a `require()`.
+- On the web, the same rule applies: `import` for an import, `require` for a `require()`. So a CommonJS file that `require`s a dual package (one copy of it) beside an ESM file that imports it now gives `client_package_two_copies` (the dual-package hazard). Before, the build used the import file for both.
 - The object form of `browser` is read: it remaps a file or a bare module to another path, or stubs it with `false` (an empty module).
 - A remap that leaves the package, or that goes to a file of another package, is refused.
 - A bare import resolves inside the module tree only. A name that the package does not list as a dependency or a peer never resolves to a file of the app, or to a directory above the data directory.
@@ -1824,7 +1848,7 @@ A package from npm builds like a local one: its server code, its schema and its 
 | `npm_not_a_package`, `npm_package_missing`, `npm_name_mismatch`, `npm_version_needed`, `npm_pin_missing` | An npm package of the app, or a request, fails its check |
 | `npm_lock_edge`, `npm_lock_duplicate` | The lockfile is not consistent (an edge to a row that is not there, or two rows for one version) |
 | `package_store_missing` | A start or a build needs an entry that the store lacks and the registry did not give |
-| `manifest_peer_sources` | A bad `peerSources` field |
+| `manifest_peer_sources` | A bad `peerSources` field, or two keys with one npm name |
 | `package_list` | `ferrobase.packages` is not a list of names |
 | `no_solution`, `peer_missing`, `package_name_taken`, `package_name_reserved_by_binary` | The solve fails |
 
@@ -1956,7 +1980,7 @@ A run on a database that a run of the same environment seeded before is safe:
 
 ### The snapshot
 
-A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place.
+A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place. `<app>/.ferrobase/cache` gets a `CACHEDIR.TAG`. No scan of a build (the class scan, the fingerprint) and no watcher of `dev` reads `.ferrobase`, and a snapshot that another start removes during a class scan is no error.
 
 A database is empty when one of these is true:
 
@@ -1977,13 +2001,13 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 - A directory with a database and no server gets a run in place.
 - When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
-- A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). The message names the command that applies the migrations, with the paths of the seed. For a database with the dev mark, it is `ferrobase dev --app <app> --data <data>`. For other databases, it is `ferrobase serve --app <app> --data <data>`. Only a start of `serve` makes the pre-migration backup. Start it once, stop it, then run the seed again.
 
 There is no `--dry-run`: a re-run of an environment is the check, because it changes only what the seed owns.
 
 Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
 
-`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env`, and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
 
 ### A demo that removes the rows of visitors
 
@@ -2122,6 +2146,8 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - *Dot segments.* The server removes the dot segments `.` and `..` (also `%2e`) from the path before it matches a declared path, a claim or a route of `/api/<package>/`. The package gets the path without them. A path that climbs above the root, or above the root of the package, is not given to the package. An encoded `/` (`%2f`) stays encoded, so `%2e%2e%2f` is a plain segment.
 - *Panics.* A panic in a predicate or in `claimed_paths` is caught, and the server writes one `error` line with the event `path_claim_panicked`. After a panic in a predicate, that claim sends each later request of the generation to the web shell with no run of the predicate. The panic hook of the process still prints the panic and sends it to Sentry.
 
+**The client address.** Before a route of `/api/<package>/`, a top-level path or a shared path gets its request, the server inserts `ferrobase_js::ClientAddress` (`address`, `network`) into the request extensions. A route reads it with `request.extensions().get::<ClientAddress>()`. It is the address of the class-R limit of that request, with the rule of "Behind a reverse proxy". A Rust package must never read `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP` itself to find the client: an untrusted peer can write each of them. The server does not remove these headers from the request of a Rust package, because a Rust package is compiled-in code that the server trusts.
+
 **The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary. `PackagePool::pool_key()` gives the identity of the pool (`PoolKey::same` compares two). A live operation makes a new pool, whose generations count from 0 again, so a cache of a package keys on the pool and its generation.
 
 **Registry types.** A Rust package can give the types of its registries to JS packages. The trait method is `RustPackage::registry_types(&self) -> Option<&'static str>`. The default gives `None`. The text is a module augmentation. After optional lines of `//` comments, it starts with `declare module 'ferrobase:server' {` and holds `interface Registries {`, with its closing `}` on a line of its own. A member inside has a quoted name, and the name must be a registry of the package's declaration. The start refuses another form or another name with `manifest_registry_types`, so the types of a package never name the registry of another package. `ferrobase types` adds, for each Rust peer (required or optional) of a JS package that gives a text, one comment line `// The registries of the Rust package <peer>.` and the text at the end of the declaration file of that JS package. A JS package that has no such peer does not get them. The build sees a change of the text as a stale declaration file (`server_types_stale`). A member type must not have a line that is only `}`.
@@ -2143,6 +2169,7 @@ fn functions(&self) -> Vec<RustFunction> {
 }
 ```
 
+- **`RustCall::client()`** gives the client address of the call as `Option<&ClientAddress>` (`ctx.client` of a JS function). It is `None` for a request or a socket with no peer address.
 - **`RustCall`** gives `user()`, `call_id()`, `args()`, `setting(key)`, `secret(key)` and `over()` (it resolves when the call is over, so work that the handler detached can stop). It gives no handle of the whole `PackageContext`.
 - **`RustCall::db()`** reads and writes as the caller. `get`, `find` and `write(ops)` follow the rules of the user and the scopes of the token. A write runs the guards and the `before` and `beforeCommit` hooks of server code, as a client write does.
 - **`RustCall::admin()`** has full authority in the scope of the package (`write` and `read` with a closure on the connection). It has no rule of the caller and no scope rule, as `ctx.admin.db` of a JS function.
@@ -2717,9 +2744,10 @@ A file of a package (not hidden, not under a `node_modules` of the package) is a
 
 - a file of A;
 - a file of an npm package, by a bare name (`@ferrobase/client`, `@ferrobase/client/react` and `@ferrobase/client/packages` included);
-- the schema of a required peer B (B's `schema` file and each file that it imports inside B).
+- the schema of a required peer B (B's `schema` file and each file that it imports inside B);
+- an entry of a peer by the npm name of the peer, and a file of A by the npm name of A (see "Imports between packages").
 
-Each other target in the directory of a package, and each file of the app outside `packages/`, is the error `client_cross_package_import`. This is true for a relative path, a bare name and a link. A package gets the connection of the shell through the provider, not through a file of the shell. The shell can import each file of the app.
+Each other target in the directory of a package, and each file of the app outside `packages/`, is the error `client_cross_package_import`. This is true for a relative path, a link, and a bare name that resolves through `node_modules`. A bare name that is the npm name of an installed package goes to the rules of "Imports between packages" first. A package gets the connection of the shell through the provider, not through a file of the shell. The shell can import each file of the app.
 
 A build has one copy of each of these packages: `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them resolves from the app's `package.json` when the importer is a file outside the app or a file of a client package (a directory of `packages/` or a companion, in the app or outside it). So a package that has its own copy below it (a dev dependency) uses the app's copy. Two copies of React break hooks, and two copies of the client give two contexts. A package that needs its own copy of one of them cannot have one. When a build still resolves two copies of one of them (for example, an npm package that holds its own copy), the build stops with `client_package_two_copies`. The error names the package and the two copies by their paths relative to the app. The build also compares the files of each package entry (the package name and subpath of a bare import). Two files of one entry stop the build with the same error, which names each file and its importers. A tsconfig alias to a package directory resolves through the `exports` of the package, as a bare import of the package does. Thus an alias such as `"@tanstack/db": ["./node_modules/@tanstack/db"]` gives the same file as `import '@tanstack/db'`. The main fields of a native build are Metro's: `react-native`, `browser`, `main`.
 
@@ -2807,10 +2835,161 @@ A Rust package can have client parts. They are in a companion npm package, which
 - A package that you link under `packages/`, or a companion that you add through `package.json` during a session, is picked up with no restart. The watched roots follow: the app, each package that is a link to a place outside the app, and each companion that is a link to a directory outside `node_modules`. Each change of the roots writes one `info` line `linked_packages_changed`.
 - `dev` watches nothing under `node_modules`. A link that you make by hand in `node_modules`, with no change of `package.json` or of the lockfile, needs a restart of `dev`.
 - An edit of a help text makes a full build (a few seconds in a large app).
+- A change of the `name` or the `exports` of a package's `package.json`, or a change of the package set, makes a full build of the routes. A Create or a Delete of a file that an `exports` target can name (also a new platform file, such as `ui/card.web.tsx`) makes a full build of the routes too. An edit of a file of package A updates the screens of package B by Fast Refresh, as for any app file. When the edit removes a member that B uses, `dev` shows `package_export_missing`.
 
 ### The limits of a sync read
 
 A snapshot holds at most 10 000 rows and a delta at most 10 000 entries. Each server has its own limits. The hidden test flag `serve --row-limit <rows>` (1 to 10 000) sets a smaller limit, so a test reaches the limit with a few rows.
+
+## Imports between packages
+
+A package can import the public modules of a peer by the npm name of the peer. This works in client code and in server code (also in seed and data steps). The spec is section 14.4 of `docs/specs/2026-12-14-packages-4-design.md`. In this section, an **entry** is a public module of a package: a key of the `exports` of its `package.json`, as `./lib/norm`.
+
+### The import forms
+
+| Form | Example | Rule |
+|---|---|---|
+| A published module of a required peer | `import x from '@scope/pkg/client/foo'` | The peer is a key of `peerVersions` and not in `optionalPeers`. Its `exports` give the entry `./client/foo`. |
+| A module of an optional peer | `import cal from '@scope/cal/api?optional'`, then `const x = cal ? cal.x : y` | The value is the module, or `undefined` when the peer is not installed. Use only `cal.x`, `cal?.x`, `<cal.X />` and presence tests. |
+| A type of a peer | `import type { T } from '@scope/cal/api'` | Types only. It needs no `?optional`, and no installed peer. |
+| A server import of a pure module | `import { norm } from '@scope/pkg/lib/norm'` in `server/index.ts` | The imports of the entry never reach `ferrobase:server`. |
+| A self-import | `import { parse } from '@scope/core/lib/emoji/parse'` in a file of `@scope/core` | Any file of the package, with no `exports`. The package root (`@scope/core` alone) is the exception: it reads the `.` key of `exports`. |
+
+### Publish: `exports` of `package.json`
+
+The `exports` field of the package's `package.json` is the map of the entries of the package. The manifest has no `exports` field. One map is for the client build and the server build, so a module that both need has one place. Ferrobase, TypeScript, vite and the other tools read the same map.
+
+```json
+{ "name": "@acme/notes", "exports": { "./lib/*": "./lib/*.ts", "./ui/*": "./ui/*.tsx", "./forms": "./forms/index.ts" } }
+```
+
+- The npm name of a local package is the `name` of its `package.json`. The npm name of a package from npm is its npm source. A local package with no `name` cannot be imported by name. Two installed packages with one npm name are `package_npm_name_taken`.
+- A key is `.` or starts with `./`. A target starts with `./`. A key and its target can each have one `*`. The `*` matches one or more characters, `/` included (the rule of Node). An exact key wins over a pattern. Of two patterns, the pattern with the longer text before `*` wins.
+- A target is a string, an array of strings, or an object of conditions. Ferrobase tries each string of an array in turn, as `tsc` does. Of an object of conditions, Ferrobase reads `import`, then `default`. It ignores `types`, `require` and `node`. Each other condition is `package_exports`.
+- A `null` target makes a path private, as in Node: `"./client/internal/*": null` beside `"./client/*"`. Ferrobase matches the `null` key as each other key, so the more specific key wins in each order of the map. An import that the `null` key matches is `package_export_missing`. A key whose conditions give no target is the same. In an array, Ferrobase skips a `null`. In an object of conditions, a `null` gives no target for that condition, and Ferrobase reads the next condition. A self-import reads no `exports`, so it can still read a private file.
+- A target with a source extension (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`) names that file. On the client a platform file of the same stem wins (`card.web.tsx` over `card.tsx` on the web), as for each app file. A target with no extension resolves to the file with the platform and source extensions. Else it resolves to `index` in a directory of that name. The file wins over the directory. When other tools read the map too, give each key one target with an extension (`"./ui/*": "./ui/*.tsx"`). Vite, Node and eslint `import-x` read only the first target of an array.
+- Only entries are public. An entry can import the private files of its package. A package with no `exports` field publishes nothing to its peers.
+- The `schema` of a package is always a client entry, `<npm name>/schema`, unless `exports` has the key `./schema`. The server has no such entry.
+- Limits: at most 256 keys, 16 strings in an array, and 4 levels of objects and arrays in one target. A key and the text of a target have 1 to 255 bytes. A part of a key or of a target cannot be empty, `.`, `..` or `node_modules`, and cannot start with `.`. `\`, `?` and `#` are refused. A key that ends with `/` (the old folder form) is refused. A pattern target under a key with no `*` is refused.
+- A target outside the package, a key or a target with more than one `*`, or another bad shape is `package_exports`. The load of the package set stops with it. A `package.json` that cannot be read or is not JSON is `package_exports` too. A pattern that matches no file is no error. An import of a target with no file is `package_export_missing`.
+- Ferrobase reads `package.json` at each load of the package set: at start, in an operation, and at a change in `dev`. For a package from npm it is the file of the tarball in the store. The build finds a peer by this map, never by `node_modules`. So an operator package, which has no link in `node_modules`, resolves too.
+
+### Who can import what
+
+In a client file and in a server file (seed and data steps too) of package B:
+
+| Import | Permitted when | Else |
+|---|---|---|
+| `<A>/<entry>` | A is a required peer of B: a key of `peerVersions`, not in `optionalPeers` | `package_not_a_peer`, or `package_import_optional` when A is an optional peer |
+| `<C>/<entry>?optional` | C is in `optionalPeers` of B, and `peerSources` of B gives the npm name of C | `package_import_unknown`, also when C is installed |
+| `<B>/<path>` (a self-import) | Always: any file of B, with the extension and `index` rules. `<B>` alone reads the `.` key of `exports` | `package_export_missing` for a path that leaves B or has no file |
+| A relative path or a link into another package | Never | `client_cross_package_import`, `server_cross_package_import` |
+
+- An entry that the `exports` of the peer do not give is `package_export_missing`.
+- A plain import of an optional peer is `package_import_optional`, also when the peer is not installed. The build never takes a package of `node_modules` with that npm name (for example, a dev dependency).
+- A client import of an entry whose code imports `ferrobase:server` is `server_code_imported`, as for each client file.
+- **Server: pure modules only.** A server file can import an entry of a peer only when the imports of that entry, at any depth, never reach `ferrobase:server`. Else the build fails with `package_import_not_pure`. The message names the files from the entry to the module that imports `ferrobase:server`. The build checks each import of a server file, not the map. So a wildcard can cover client-only files, and only a server import of one of them fails. Thus code of A never runs with the instance of A for a call of B. A server export of A runs with the rights of its caller: it gets only what the caller gives, for example the caller's `ctx`.
+- **One instance of a pure module.** The server code of all packages is one build. A pure module that two packages import is one module of that build, so A and B read the same module-level values. Each package gets its own instance of `ferrobase:server` only; a pure module has no such instance. The packages load in dependency order, so A loads before B. Thus, when B adds an entry to a list of A at its load, A must read the list in a call, not at its own load. Each runtime (the write runtimes, the shared threads, the server sessions) loads each package again. So a module-level value is one value in each runtime, not one value for the server. Use it for entries that each load adds, not for state that a call changes.
+- The shell (the files of the app outside `packages/`) keeps its plain imports as before: no map judges them. The one exception is a package that `ferrobase.optionalPackages` names: the shell imports it only with `?optional`. A plain import of it is `package_import_optional`, also when the package is installed.
+
+### The optional import
+
+```ts
+import calendar from '@acme/calendar/api?optional'
+
+// Choose at module level, so that each render calls the same hook.
+const useEvents = calendar ? calendar.useEvents : () => []
+```
+
+- Only a default import. The value is the module (its namespace), or `undefined` when the peer is not installed. A named import, `import * as`, a re-export, or `import()` with `?optional` is `package_import_optional_form`.
+- Presence comes only from the set of installed packages. A peer that is only in `node_modules` (a dev dependency) is absent.
+- Permitted uses of the binding: a member with a fixed name (`calendar.x`, `calendar?.x`, and in JSX `<calendar.Picker />`), and a presence test. Presence tests are the test of `? :`, `if`, `while`, `do … while` and `for` (`calendar ? … : …`, `if (calendar)`), and `!calendar`, `calendar && …`, and a comparison with `undefined` or `null`. Each other use is `package_import_optional_use`: `const { x } = calendar`, `calendar[name]`, an argument, a re-export, an assignment. `calendar || …` and `calendar ?? …` are not permitted either: their value can be the module itself. Write `calendar ? calendar.x : fallback`.
+- A hook of an optional peer: choose the function at module level, as in the example, and call the result as a hook. Do not write `calendar?.useEvents()` or `calendar ? calendar.useEvents() : []` in a component: the rules of hooks see a hook call with a condition.
+- Peer installed: the build changes the import to `import * as calendar from '@acme/calendar/api?optional'`, and the resolve step gives it the file of the entry. The build also replaces each presence test with `true`. So tree shaking keeps only the members that the code uses.
+- Peer absent: the binding is `undefined`. Nothing of the peer is in the output.
+- Types only: `import type { X } from '@acme/calendar/api'`, or an import whose names are all `type`, needs no `?optional`. The build removes it before the rules, in each build, so it needs no installed peer.
+- **The member check.** For each member of an optional import, and of an `import * as` of a peer entry, a name that the entry does not export is `package_export_missing`. This is true for web, native, `dev` and the server. The build reads the export list of the entry itself, and follows `export * from '<relative path>'` inside the package (at most 64 files). The members of an entry are not checked when the entry has an `export *` from an npm module or from another package, CommonJS exports, or a file that does not parse.
+- An install or an uninstall of the peer builds the client and the server again. The value is constant for one bundle.
+
+### The shell: `ferrobase.optionalPackages`
+
+The key is optional. Only a `?optional` import in the shell needs it, and no other part of the build reads it. So the shell never has to name a package. The app declares the packages that the shell imports with `?optional` in its `package.json`:
+
+```json
+{ "ferrobase": { "optionalPackages": { "calendar": "@acme/calendar" } } }
+```
+
+- The key is the package name. The value is its npm name. The list has at most 256 items. Two keys cannot have one npm name. A bad value is `app_optional_packages`.
+- A `?optional` import in the shell of an npm name that the list does not name is `package_import_unknown`, also when the package is installed.
+- An installed package with another npm name than the list gives is `package_npm_name_taken`. An item whose npm name another installed package has is `package_npm_name_taken` too.
+- A plain import in the shell of a package of the list is `package_import_optional`, installed or not.
+- The rules of "The optional import" apply.
+
+### Types and tools
+
+`ferrobase types --app <dir>` writes these files for each local package that has a peer entry or a `?optional` import, and for the shell at the app root. A peer entry is an entry of a required peer or of an installed optional peer.
+
+- `tsconfig.ferrobase.json`: `paths` for each peer entry, with explicit extensions (`"@acme/notes/ui/*": ["../notes/ui/*.tsx"]`). A target with no extension gives `.ts`, `.tsx`, `/index.ts` and `/index.tsx`. The file also has `<own npm name>/*` for the self-import. Each path is relative to the file. Then tsc, the editor, eslint `import-x` and vitest (with `resolve.tsconfigPaths`) find a peer that has no link in `node_modules`.
+- A key with a `types` target and no other target gets that `types` target in `paths`: a type-only import still type-checks. A key with no target of any kind (a `null`) gets a path to `__ferrobase_not_exported__.ts` in the package directory, a file that does not exist. So `tsc` reports "Cannot find module" for the private path, as the build refuses it.
+- TypeScript replaces all of `paths` when a later file of `extends` sets `paths`. So `tsconfig.ferrobase.json` also holds the app's own `paths`, relative to its directory. Load it last: `"extends": ["../../tsconfig.json", "./tsconfig.ferrobase.json"]`, and set no `paths` in the file that extends it. A peer entry replaces an app alias with the same key.
+- `ferrobase-optional.d.ts`, beside it, when the directory has a `?optional` import. For a `?optional` import of an installed peer: `declare module '<import>' { const m: typeof import('<npm name>/<entry>') | undefined; export default m }`. For an absent peer it writes no `typeof import`, because `skipLibCheck` makes a failed one `any` with no error. The last line is `declare module '*?optional'` with the type `unknown`. So each use of an absent peer is a type error, until the package declares the module itself. A package that declares the module itself gets no second declaration.
+- `ferrobase-installed.json` at the app root: the installed packages, and one scope for each package directory and for the shell (`.`). Each scope holds the npm names that its files can import with `?optional`, each with its presence. The vite plugin reads this file.
+- The command reads only the packages of the app, not the operator packages of a data directory. `serve` does not write these files. Commit them, and exclude them from your formatters (see the patterns in "Types of the server code").
+
+A package with peer entries needs its own TypeScript project. The `tsc` of the app reads each package file with the `paths` of the app, so it cannot see the peer entries of one package. When a package has its own `tsconfig.json`, the generated `server/tsconfig.json` of the package extends it, so `tsc -p packages/<p>/server` reads the peer entries too.
+
+To use peer imports in the package `drive` of an app that has one `tsconfig.json` at its root (the example does this):
+
+1. Add `packages/drive/tsconfig.json`. It extends the app's file, then the generated file:
+
+   ```json
+   {
+       "extends": ["../../tsconfig.json", "./tsconfig.ferrobase.json"],
+       "include": ["."],
+       "exclude": ["node_modules", "**/dist"]
+   }
+   ```
+
+2. Leave the package out of the root project. In the root `tsconfig.json`: `"exclude": ["node_modules", "**/dist", "packages/drive"]`.
+3. Run `ferrobase types --app <dir>`. It writes `packages/drive/tsconfig.ferrobase.json`, and `packages/drive/server/tsconfig.json` with `"extends": "../tsconfig.json"`.
+4. Check each project: `tsc --noEmit` in the app, `tsc --noEmit -p packages/drive` and `tsc --noEmit -p packages/drive/server`.
+
+To type the `?optional` imports of the shell (the files of the app outside `packages/`), the root project loads the generated file at the app root:
+
+1. Declare the packages in `ferrobase.optionalPackages`, write the `?optional` imports, and run `ferrobase types --app <dir>`. It writes `tsconfig.ferrobase.json` and `ferrobase-optional.d.ts` at the app root. Run it before step 3: TypeScript refuses an `extends` of a file that does not exist.
+2. Move the `paths` (and the other options) of the root `tsconfig.json` into a base file, for example `tsconfig.base.json`. The root file must set no `paths`, else they replace the paths of the generated file.
+3. Make the root file extend the base file, then the generated file:
+
+   ```json
+   {
+       "extends": ["./tsconfig.base.json", "./tsconfig.ferrobase.json"],
+       "exclude": ["node_modules", "**/dist", "packages/<name>"]
+   }
+   ```
+
+   `packages/<name>` stands for each package that has its own project (see the recipe above). With no such package, leave it out.
+
+`ferrobase types` reads the app's own `paths` from the files of the chain. It leaves out each `tsconfig.ferrobase.json` that it wrote (the file has the note "Generated by ferrobase types."). So the paths of a peer that you remove do not come back as app paths. A file of yours with that name and with no note stays a source of app paths.
+
+`@ferrobase/client/vite` exports `ferrobaseOptional({ app? })`, a vite plugin for unit tests. It gives a `?optional` import the value that the build gives: the module of the entry when the package is installed, `undefined` when it is not. Presence comes only from `ferrobase-installed.json`, never from `node_modules`. `app` is the app directory; the default is the vite `root`. Without the file the plugin fails with "run ferrobase types". Without the plugin, vite drops the unknown `?optional` query and gives the default export of the file, which is wrong with no error.
+
+```ts
+import { ferrobaseOptional } from '@ferrobase/client/vite'
+import { defineConfig } from 'vitest/config'
+
+export default defineConfig({ plugins: [ferrobaseOptional()], resolve: { tsconfigPaths: true } })
+```
+
+Set-up and limits of other tools:
+
+- eslint-plugin-import needs `ignore: ['\\?optional$']`.
+- biome `noUnresolvedImports` (off by default) reads `paths` only from `tsconfig.json` itself, not from a file that it extends.
+- TypeScript 6 and older: when a file of the `extends` chain sets `baseUrl`, TypeScript reads each target of `paths` from `baseUrl`, not from `tsconfig.ferrobase.json`. Then the peer paths are wrong. Set no `baseUrl` in a project that loads the file. TypeScript 7 has no `baseUrl`.
+- `tsc` is less strict than the build, and the build decides. `tsc` accepts a plain import of an installed optional peer (the build gives `package_import_optional`), and a server import of `<npm name>/schema` (the server has no such entry).
+
+### Operations and versions
+
+A peer upgrade that removes an entry, a named export or a member that a peer uses fails at the build of the operation, before the migration. Only the outputs that the operation builds are checked. An operation with no running server builds only the server bundle. Then a removed export that only client code uses shows at the next client build (the next start). Without `--native`, an export that only native files use is not checked until the next native build.
 
 ## Use a collection in the app
 
@@ -4965,13 +5144,14 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 - At run time a package cannot reach the code of another package. A dynamic `import()` of a module that is not in the bundle, such as `import('ferrobase:server/notes')` from the code of another package, fails with `import_refused`. At load time the load fails with that code. In a call the call throws an error whose message starts with `import_refused:`. A package can import only `ferrobase:server`, its own `ferrobase:server/<package>`, and the chunks of the bundle.
 - The app has no `<app>/server/` directory. A directory with that name is the build error `server_dir_removed`.
 - The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
-- A package file cannot import a file of another package. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared. Packages meet through collections and registries only.
+- A package file cannot import a file of another package by a relative path or a link. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared.
+- A server file can import an entry of a peer by the peer's npm name, as a client file can (see "Imports between packages"). The entry must be pure: its imports never reach `ferrobase:server`. Else the build fails with `package_import_not_pure`. The build checks each import of a server file, not the whole `exports` map: a wildcard entry can cover a client-only file, and only a server import of that file fails. So the code of the peer never runs with the instance of the peer. A server export of a peer runs with the rights of the caller: it gets only what the caller gives it, for example the caller's `ctx` or `db`. A pure module of a peer that two or more packages reach is in a shared chunk `server/chunk-<hash>.js`, which has no package instance.
 - A package can address its own collections, the core collections, the collections of its required peers, and the collections of its optional peers that are installed. A hook, a record call of `db` and a raw `sql` statement that name any other collection or table are refused (`collection_not_a_peer`, `sql_not_a_peer`). A write is checked against the package whose code makes it. Keys of `kv`, jobs, cron schedules, route codes, tokens and log lines are by package: two packages can use the same name and do not meet.
 - A route of a package answers below `/api/<package>/`. Package `notes` with `routes.get('/hello', …)` answers `GET /api/notes/hello`. An API token needs the scope `read` for each route (the answer carries data), and also `write` for a method that is not `GET` or `HEAD` (see "The scopes of an API token"). One route handler of the server reads the first path segment after `/api/`: a package of the app gets its routes, and the core paths (`/api/auth/…`, `/api/files/…`, `/api/push/…`) keep their own answers. Other first segments, and a package name that does not exist, get a 404 JSON answer. A package cannot answer at a core segment: the core names, and `app`, are reserved package names.
 - A reload on `SIGHUP` and a change of the packages: a reload does not load another set of packages or other versions. The reload that finds one is refused with `base_set_changed`, and a change of the peers with `peers_changed`. The running build serves. Restart the server.
 - The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
 - A web module must not import a file of the server code of a package: a file under `packages/<package>/server/`, the entry that the manifest names (`server`, any file of the package), a data step, a file of the package that one of them imports by a relative path, or the module `ferrobase:server`.
-- **Packages trust each other.** The packages of one app run in one runtime and trust each other: a package that replaces a built-in can reach the functions of another package. The boundaries between packages (no import of the files of another package, one instance of `ferrobase:server` for each package) stop mistakes. They are not a sandbox. Install only packages that you trust. This is the rule of section 16.1 of the spec, and it does not change.
+- **Packages trust each other.** The packages of one app run in one runtime and trust each other: a package that replaces a built-in can reach the functions of another package. The boundaries between packages (imports of another package only through its `exports`, pure modules only on the server, one instance of `ferrobase:server` for each package) stop mistakes. They are not a sandbox. Install only packages that you trust. This is the rule of section 16.1 of the spec, and it does not change.
 - Name a collection by its client address: `notes/notes`, or `users` for a core collection.
 - `ferrobase types --app <dir>` writes the types of `ferrobase:server` and the field references (see "Types of the server code"). Run it after each change of a schema.
 - `ferrobase build` bundles the server code with the web build. `serve` builds it at start, or loads it from a prebuilt directory.
@@ -5073,6 +5253,37 @@ export async function addNote(owner: string): Promise<void> {
 }
 ```
 
+`ctx.client` of a route and of a function of `rpc.define` is the client address: `{ address, network }`, or `null`. The object is frozen.
+
+- `address` is the address in canonical form. An IPv4 address in IPv6 form (`::ffff:192.0.2.7`) is the IPv4 address (`192.0.2.7`).
+- `network` is the range of the address for a limit: the address with `/32` for IPv4 (`192.0.2.7/32`), its `/64` for IPv6 (`2001:db8:1:2::/64`). Use it as the key of a limit, because one IPv6 client can have each address of its `/64`.
+- The server computes the address with the rule of "Behind a reverse proxy": the socket peer, or, behind a trusted proxy (`--trusted-proxy`, `http.trustedProxy`, `FERROBASE_HTTP_TRUSTED_PROXY`), the forwarded client. The class-R limit of the request uses the same value.
+- It is `null` for a request or a socket with no peer address. Mostly, this is a direct call of the pool in a Rust test. A route and a function start only from an HTTP request or the sync socket. The `ctx` of a job, a hook or a cron task has no `client`.
+- A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. Do not try to find the client from a header.
+- A route of a Rust package reads the same address from the request extension `ferrobase_js::ClientAddress`. It must never read one of these headers itself (see "Rust packages", "The client address").
+
+`kv.limit({ key, max, windowMs })` counts one hit on the fixed-window counter `key` of the package. `ctx.limit` of a route and of a function of `rpc.define` is the same function. It works in a call only (not at load, and not in a guard: `unavailable_here`).
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.post('/contact', async (request, ctx) => {
+    if (ctx.client === null) return new Response(null, { status: 400 })
+    const hit = await ctx.limit({ key: `forms:${ctx.client.network}`, max: 5, windowMs: 60_000 })
+    if (!hit.allowed) return Response.json(hit, { status: 429, headers: { 'Retry-After': String(Math.ceil(hit.retryAfterMs / 1000)) } })
+    // Store the form.
+    return Response.json({ ok: true })
+}, { public: true })
+```
+
+- **The window.** The first counted hit starts a window of `windowMs`. A hit in the window counts only when the window has fewer than `max` hits. A refused hit does not count, so a sender that goes on does not make its wait longer. After the end of the window, the next hit starts a new window with a count of 1.
+- **The answer** is `{ allowed, remaining, retryAfterMs }`. A counted hit gives `allowed: true`, `remaining` = `max` minus the count after the hit, and `retryAfterMs: 0`. A refused hit gives `allowed: false`, `remaining: 0`, and `retryAfterMs` = the milliseconds to the end of the window (at least 1).
+- **The bounds.** `key` is 1 to 512 bytes of UTF-8. `max` is a whole number from 1 to 1,000,000. `windowMs` is a whole number of milliseconds from 1 to 30 days. A value out of its range is a `TypeError`, and no request goes to the server.
+- **One key, another `max`.** A lower `max` on a window whose count is already at or above it refuses at once, and the count does not grow.
+- **Parallel hits.** Each hit is one statement under the single writer. Parallel hits on one key never count more than `max`.
+- **In a transaction.** In a hook or in `db.transaction`, a hit is part of the transaction. A rollback takes the hit back. For an abuse limit, call `kv.limit` outside `db.transaction`, so that a failed write still counts.
+- **The storage.** The counters are in the table `_kv_limits`, not in `_kv`: `kv.get`, `kv.list` and `kv.set` do not see them. A counter survives a restart. The trim of the writer deletes a counter whose window ended. An uninstall of the package deletes its counters.
+
 `convert` converts a file to another format, gives the text of a document, and reads and writes the model of a docx or an xlsx file: `convert.file`, `convert.text`, `convert.read` and `convert.write`. Each call runs in a worker process with limits. It does not work in a guard, a `before` or `beforeCommit` hook, a migration step or a transaction (see "Convert").
 
 `rpc.define(name, handler, options?)` registers a function that a client calls by name over the sync socket (`connection.call`). Like `hooks` and `routes`, it works only while the entry module loads. It gives a frozen handle `{ name }` of the type `RpcFunction<Name, Args, Result>`: export it from `server/rpc.ts` of the package, and `ferrobase types` gives the client typed arguments and a typed result.
@@ -5088,7 +5299,7 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
@@ -5276,6 +5487,7 @@ registries.provide('<registry name>', value)
 - A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
 - `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
 - The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares `ferrobase.audit` (see "The audit log"). The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
+- A JS package declares no registry. To give a function to its peers, a JS package exports it from a pure module, and a peer imports it by the npm name of the package (see "Imports between packages"). The function runs with the rights of its caller.
 
 The load refuses a bundle with one of these codes:
 
@@ -5512,7 +5724,7 @@ Flags of `serve`:
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
-The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+The auth API, the class-R limit of routes and `kv.limit` limit by the client address (see "Behind a reverse proxy"). Put each other limit for each client address in the reverse proxy in front of the server.
 
 The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 
@@ -6294,7 +6506,7 @@ CI runs all checks on Linux x64 and Linux arm64 for each pull request and each p
 
 - **Open a SQLite connection only with `ferrobase_data::connection`** (`open`, `open_with_flags`, `open_in_memory`), also in a test. These functions turn SQLite's double-quoted text off (`SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL`), so `"x"` is always a name and a missing column is an error (decision 33 of the [1d spec](docs/specs/2026-12-07-data-core-1d-fts-design.md)). `clippy.toml` disallows rusqlite's own open functions (`Connection::open` and its relatives), and clippy with warnings denied fails on a call, also through an alias. Only `crates/ferrobase-data/src/connection.rs` may call them. A test that needs SQLite's default settings states why in an `#[expect(clippy::disallowed_methods, reason = "...")]`. Write a text value in SQL in single quotes.
 - **The writer connection has `SQLITE_DBCONFIG_DEFENSIVE`.** SQL on the writer (also in a `with_writer` closure) cannot write, empty or drop a shadow table of a search index (`_<table>:fts_data` and the others): only FTS5 writes them, through the triggers. To repair an index, use `data reindex`, which runs on a connection of its own. The other connections do not have the setting.
-- **A change of the example app needs its React Compiler records again.** The files of `example/app` and `example/lib` are in the corpus of the test `babel_reference` (`crates/ferrobase-react-compiler`), which compares the build's output with the Babel plugin's. After a change of such a file, run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` once, then `node tools/regenerate-react-compiler-expected.mjs` (Node 25 or later), then `cargo test -p ferrobase-react-compiler --test integration babel_reference::`. When the test reports a known difference with new numbers (`differences.json`), read the difference and write the new numbers and hash into that file by hand; the tool does not write it. A new file needs `--scan` first.
+- **A change of the example app needs its React Compiler records again.** The files of `example/app` and `example/lib` are in the corpus of the test `babel_reference` (`crates/ferrobase-react-compiler`), which compares the build's output with the Babel plugin's. The tool reads only `.js`, `.ts`, `.jsx` and `.tsx` files (no `.d.ts`), and only under its roots: `example/app`, `example/lib`, the native e2e fixture, the route fixture and the corpus of the crate. A change under `example/packages` needs no new records. After a change of such a file, run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` once, then `node tools/regenerate-react-compiler-expected.mjs` (Node 25 or later), then `cargo test -p ferrobase-react-compiler --test integration babel_reference::`. When the test reports a known difference with new numbers (`differences.json`), read the difference and write the new numbers and hash into that file by hand; the tool does not write it. A new file needs `--scan` first.
 - **A `try`/`catch` whose parameter is used keeps React Compiler from compiling the component or hook** that holds it, at any depth (see "Known limits" of "React Compiler"). It also changes the list of catch clauses that the test `no_stale_catch_value` records. In the example, send an error through a promise rejection handler (`.catch((error) => ...)`), or put the `try`/`catch` into a function at module level. Check the line `react compiler ... skipped_functions=` of `serve`: for the example it is 1 (the rule violation that `app/memo.tsx` shows on purpose).
 - **No process-wide state for an org.** New code adds no `static`, no global cache and no process-wide lock that holds org state. The state belongs to the app object, so that it can move to the org object (sub-project 9).
   - The test `crates/ferrobase/tests/process_state.rs` scans `crates/*/src` for each `static`, `thread_local!`, panic hook, global tracing subscriber, `umask` and env change. Each finding must be in its list `ALLOWED`, with a class and one sentence of reason.

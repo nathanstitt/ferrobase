@@ -175,7 +175,7 @@ async fn decide_rust(
     let scopes = scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     let identity = RouteIdentity { user, scopes, mark, recheck: Some(binding_recheck_of(authenticator, binding)) };
     let record = CallRecord::new();
-    let call = RustCall::new(identity, request_id.clone(), request_id, serde_json::Value::Null, entry.cx, (record.clone(), code));
+    let call = RustCall::new(identity, None, request_id.clone(), request_id, serde_json::Value::Null, entry.cx, (record.clone(), code));
     // A rule whose connection went away drops this future: a write that the writer has not begun then does not run, and a
     // begun one rolls back at its commit step.
     let _abandon = AbandonOnDrop(record.clone());

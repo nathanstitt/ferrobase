@@ -1,0 +1,6 @@
+{
+    "//": "drive has a peer with entries (notes), so it is its own project: `tsconfig.ferrobase.json` (from `ferrobase types`) gives the app's paths and the entries of its peers (spec 14.4.6). The app's tsconfig.json leaves this directory out.",
+    "extends": ["../../tsconfig.json", "./tsconfig.ferrobase.json"],
+    "include": ["."],
+    "exclude": ["node_modules", "**/dist"]
+}

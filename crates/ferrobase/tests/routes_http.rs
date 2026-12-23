@@ -655,9 +655,10 @@ fn serve_answers_private_routes_with_401_until_1c() {
     let index = app.path().join("packages/notes/server/index.ts");
     let mut code = std::fs::read_to_string(&index).unwrap();
     code.push_str(
-        "\nimport { routes } from 'ferrobase:server'\n\
-         routes.get('/secret', async () => new Response('secret'))\n\
-         routes.get('/open', async () => new Response('open'), { public: true })\n",
+        // The entry imports `routes` already (its `/emoji` route): the test's binding has its own name.
+        "\nimport { routes as testRoutes } from 'ferrobase:server'\n\
+         testRoutes.get('/secret', async () => new Response('secret'))\n\
+         testRoutes.get('/open', async () => new Response('open'), { public: true })\n",
     );
     std::fs::write(&index, code).unwrap();
     let data = ferrobase_testlog::private_tempdir();

@@ -2,8 +2,9 @@
 //! fact U10) on the app directory and on each linked package directory, with its debounce. Each batch of the library
 //! is one batch of the source; the session merges the batches that wait (Task 15).
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     future::Future,
+    ops::Bound,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
@@ -142,9 +143,26 @@ const POLL_INTERVAL_MS: u64 = 100;
 /// The file that marks a cache directory (<https://bford.info/cachedir/>).
 const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 
-/// The names of the directories that are never watched, wherever they are. `.ferrobase` holds the seed snapshots
-/// (plan 4d): `dev --seed` writes them during its own start.
-const NEVER_WATCHED: [&str; 3] = ["node_modules", ".git", ".ferrobase"];
+/// The names of the directories that are never watched, wherever they are: the one list of the walks of an app.
+/// `.ferrobase` holds the seed snapshots (plan 4d): `dev --seed` writes them during its own start.
+const NEVER_WATCHED: [&str; 3] = ferrobase_build::walk::NEVER_WALKED;
+
+/// The names of the directories directly below each root that are not watched (ruling 5 of the plan dev-fixes, G40):
+/// the native projects (Xcode, Gradle and their build output) and the local state of the Expo CLI. Dev builds no
+/// native code, and by convention no JS module of the app is there; a native debug build writes tens of thousands of
+/// files there. A directory with one of these names deeper down is watched.
+const NATIVE_PROJECTS: [&str; 3] = ["ios", "android", ".expo"];
+
+/// The native project directories of `root` ([`NATIVE_PROJECTS`]).
+fn native_dirs(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    NATIVE_PROJECTS.iter().map(move |name| root.join(name))
+}
+
+/// The directories that a walk below `roots` does not enter: `ignored` and the native project directories of each
+/// root. The walk always enters the path that it starts at, so a root itself is always walked.
+fn not_walked(roots: &[PathBuf], ignored: &[PathBuf]) -> Vec<PathBuf> {
+    ignored.iter().cloned().chain(roots.iter().flat_map(|root| native_dirs(root))).collect()
+}
 
 /// The file watcher as a change source.
 pub struct WatcherSource {
@@ -187,8 +205,8 @@ impl Roots {
     fn watcher_of(&self, dir: &Path, tagged: &[PathBuf]) -> anyhow::Result<FsWatcher> {
         // A glob ignores a directory only when it matches every path below it, so each pattern ends with `/**`.
         let mut patterns: Vec<StringOrRegex> = NEVER_WATCHED.iter().map(|name| StringOrRegex::String(format!("**/{name}/**"))).collect();
-        for dir in self.ignored.iter().chain(tagged) {
-            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(dir))));
+        for skipped in self.ignored.iter().chain(tagged).cloned().chain(native_dirs(dir)) {
+            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(&skipped))));
         }
         let config = FsWatcherConfig {
             enabled: true,
@@ -220,7 +238,9 @@ impl WatchControl for Roots {
             return Ok(());
         }
         let mut handler = self.handler.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = walk(&[dir.to_path_buf()], &self.ignored);
+        let mut roots = handler.roots.clone();
+        roots.push(dir.to_path_buf());
+        let found = walk(&[dir.to_path_buf()], &not_walked(&roots, &self.ignored));
         let watcher = self.watcher_of(dir, &found.tagged)?;
         handler.roots.push(dir.to_path_buf());
         handler.files.extend(stamped(found.files));
@@ -235,8 +255,8 @@ impl WatchControl for Roots {
         {
             let mut handler = self.handler.lock().unwrap_or_else(PoisonError::into_inner);
             handler.roots.retain(|root| root != dir);
-            handler.files.retain(|file, _| !file.starts_with(dir));
-            handler.tagged.retain(|tagged, _| !tagged.starts_with(dir));
+            handler.files.remove_below(dir);
+            handler.forget_tags_below(dir);
         }
         // Dropping the watcher stops its stream and joins the stream thread. The debouncer thread is only told to stop: it
         // can still call the handler once, and the root filter of the handler leaves that event out. The handler lock is
@@ -248,8 +268,9 @@ impl WatchControl for Roots {
 
 impl WatcherSource {
     /// Watches `roots.app`, each `roots.linked` directory and each `roots.companions` directory with everything below.
-    /// Not watched: `node_modules`, `.git`, each directory of `roots.ignored`, and each directory that holds a
-    /// `CACHEDIR.TAG`. The control that goes with the source adds and removes roots later (ruling 17).
+    /// Not watched: at any depth, `node_modules`, `.git` and `.ferrobase`; directly below each root, `ios`, `android`
+    /// and `.expo`; each directory of `roots.ignored`; and each directory that holds a `CACHEDIR.TAG`. The control that
+    /// goes with the source adds and removes roots later (ruling 17).
     ///
     /// `poll` uses polling in place of the events of the operating system (for a file system that gives no events).
     ///
@@ -259,7 +280,7 @@ impl WatcherSource {
     pub fn start(roots: &WatchRoots, poll: bool) -> anyhow::Result<(WatcherSource, Arc<dyn WatchControl>)> {
         let app = roots.app.canonicalize().with_context(|| format!("the app directory {}", roots.app.display()))?;
         let ignored: Vec<PathBuf> = roots.ignored.iter().map(|dir| canonical_or_given(dir)).collect();
-        let found = walk(std::slice::from_ref(&app), &ignored);
+        let found = walk(std::slice::from_ref(&app), &not_walked(std::slice::from_ref(&app), &ignored));
         let (sender, batches) = unbounded_channel();
         let handler = Arc::new(Mutex::new(Handler::with_found(vec![app.clone()], ignored.clone(), sender, found.files)));
         let shared = Arc::new(Roots { app: app.clone(), ignored, poll, handler, watchers: Mutex::new(BTreeMap::new()) });
@@ -359,14 +380,163 @@ fn changed(path: &Path, known: Option<&Stamp>, now: Option<&Stamp>) -> bool {
 struct Handler {
     /// The watched roots, canonical.
     roots: Vec<PathBuf>,
-    /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan.
+    /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan. The native project
+    /// directories of each root are not walked either ([`not_walked`]); they go with the root.
     ignored: Vec<PathBuf>,
     sender: UnboundedSender<Vec<FileChange>>,
-    /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`.
-    tagged: HashMap<PathBuf, bool>,
+    /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`. Ordered, so that the directories
+    /// below a path are one range.
+    tagged: BTreeMap<PathBuf, bool>,
     /// The watched files that exist, as the walk at the start and the events since give them, each with its stamp.
-    /// Ordered, so that the files below a directory are one range.
-    files: BTreeMap<PathBuf, Option<Stamp>>,
+    files: KnownFiles,
+    /// Each directory of `tagged` that a lookup below a path reads adds one (a test counts the work with it).
+    visits: Visits,
+}
+
+/// A count of work for a test. Only a test build keeps the number.
+#[derive(Default)]
+struct Visits(#[cfg(test)] usize);
+
+impl Visits {
+    fn add(&mut self, count: usize) {
+        #[cfg(test)]
+        {
+            self.0 = self.0.saturating_add(count);
+        }
+        #[cfg(not(test))]
+        let _ = count;
+    }
+}
+
+/// The keys of `map` at `dir` and below it. `Path` sorts by component, so they are one range from `dir`; the first key
+/// that is not below `dir` ends it. Each key that the range reads adds one to `visits`.
+fn keys_below<V>(map: &BTreeMap<PathBuf, V>, dir: &Path, visits: &mut Visits) -> Vec<PathBuf> {
+    map.range::<Path, _>((Bound::Included(dir), Bound::Unbounded))
+        .map(|(path, _)| path)
+        .inspect(|_| visits.add(1))
+        .take_while(|path| path.starts_with(dir))
+        .cloned()
+        .collect()
+}
+
+/// The known files of the handler, in a module of their own: only the methods of [`known::KnownFiles`] change its
+/// fields, so the index stays in step with the files.
+mod known {
+    use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::collections::{BTreeSet, HashMap};
+    use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    use super::inode_of;
+    use super::{Stamp, Visits, keys_below};
+
+    /// The files that the handler knows, each with its stamp, and an index from device and inode to the known paths
+    /// that have it (the old side of a rename, `Handler::moved_away`). Each change goes through this type, so the index
+    /// and the files stay in step.
+    #[derive(Default)]
+    pub(super) struct KnownFiles {
+        /// Ordered, so that the files below a directory are one range.
+        files: BTreeMap<PathBuf, Option<Stamp>>,
+        /// The known paths of each device and inode. A file with no stamp has no entry; an empty set is removed.
+        #[cfg(unix)]
+        by_inode: HashMap<(u64, u64), BTreeSet<PathBuf>>,
+        /// Each path that a lookup below a directory or by inode reads adds one (a test counts the work with it).
+        visits: Visits,
+    }
+
+    impl KnownFiles {
+        pub(super) fn get(&self, path: &Path) -> Option<&Option<Stamp>> {
+            self.files.get(path)
+        }
+
+        pub(super) fn contains(&self, path: &Path) -> bool {
+            self.files.contains_key(path)
+        }
+
+        /// Each known path, sorted.
+        #[cfg(test)]
+        pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+            self.files.keys()
+        }
+
+        /// The count of the paths that the lookups read.
+        #[cfg(test)]
+        pub(super) fn visits(&self) -> usize {
+            self.visits.0
+        }
+
+        /// Puts `path` with `stamp`; gives the stamp that it had, when it was known.
+        pub(super) fn insert(&mut self, path: PathBuf, stamp: Option<Stamp>) -> Option<Option<Stamp>> {
+            #[cfg(unix)]
+            if let Some(stamp) = stamp {
+                self.by_inode.entry(inode_of(&stamp)).or_default().insert(path.clone());
+            }
+            let old = self.files.insert(path.clone(), stamp);
+            #[cfg(unix)]
+            if let Some(Some(old)) = old
+                && stamp.is_none_or(|stamp| inode_of(&stamp) != inode_of(&old))
+            {
+                self.unindex(&path, &old);
+            }
+            old
+        }
+
+        pub(super) fn extend(&mut self, files: impl IntoIterator<Item = (PathBuf, Option<Stamp>)>) {
+            for (path, stamp) in files {
+                self.insert(path, stamp);
+            }
+        }
+
+        pub(super) fn remove(&mut self, path: &Path) -> Option<Option<Stamp>> {
+            let old = self.files.remove(path);
+            #[cfg(unix)]
+            if let Some(Some(old)) = old {
+                self.unindex(path, &old);
+            }
+            old
+        }
+
+        /// Removes `path` from the index entry of the stamp `old`.
+        #[cfg(unix)]
+        fn unindex(&mut self, path: &Path, old: &Stamp) {
+            let inode = inode_of(old);
+            if let Some(paths) = self.by_inode.get_mut(&inode) {
+                paths.remove(path);
+                if paths.is_empty() {
+                    self.by_inode.remove(&inode);
+                }
+            }
+        }
+
+        /// The known paths at `dir` and below it.
+        pub(super) fn below(&mut self, dir: &Path) -> Vec<PathBuf> {
+            keys_below(&self.files, dir, &mut self.visits)
+        }
+
+        /// Forgets the known paths at `dir` and below it.
+        pub(super) fn remove_below(&mut self, dir: &Path) {
+            for path in self.below(dir) {
+                self.remove(&path);
+            }
+        }
+
+        /// The known paths whose stamp has the device and inode `inode`.
+        #[cfg(unix)]
+        pub(super) fn with_inode(&mut self, inode: (u64, u64)) -> Vec<PathBuf> {
+            let paths: Vec<PathBuf> = self.by_inode.get(&inode).map_or_default(|paths| paths.iter().cloned().collect());
+            self.visits.add(paths.len());
+            paths
+        }
+    }
+}
+
+use known::KnownFiles;
+
+/// The device and inode of `stamp`.
+#[cfg(unix)]
+fn inode_of(stamp: &Stamp) -> (u64, u64) {
+    (stamp.identity.0, stamp.identity.1)
 }
 
 impl FsEventHandler for Handler {
@@ -402,10 +572,11 @@ impl Handler {
     /// the known files there stay, with no `Delete`. Sorted by path. `after_walk` runs between the walk and the stamps
     /// (a test removes a file there).
     fn differences(&mut self, tops: &[PathBuf], after_walk: impl FnOnce()) -> Vec<FileChange> {
-        let found = walk(tops, &self.ignored);
+        let found = walk(tops, &not_walked(&self.roots, &self.ignored));
         after_walk();
         let mut now = stamped(found.files);
-        let below: Vec<PathBuf> = self.files.keys().filter(|path| tops.iter().any(|top| path.starts_with(top))).cloned().collect();
+        // Two tops can overlap (a root inside another root): the set holds each path once.
+        let below: BTreeSet<PathBuf> = tops.iter().flat_map(|top| self.files.below(top)).collect();
         for path in &below {
             if found.failed.iter().any(|failed| path.starts_with(failed)) {
                 now.entry(path.clone()).or_insert(self.files.get(path).copied().flatten());
@@ -467,7 +638,7 @@ impl Handler {
             {
                 continue;
             }
-            if matches!(event.kind, WatcherChangeKind::Create | WatcherChangeKind::Update) && !self.files.contains_key(&event.path) {
+            if matches!(event.kind, WatcherChangeKind::Create | WatcherChangeKind::Update) && !self.files.contains(&event.path) {
                 batch.extend(self.moved_away(&event.path).into_iter().map(|path| FileChange { path, kind: ChangeKind::Delete }));
             }
             batch.push(FileChange { kind: self.kind(&event), path: event.path });
@@ -498,13 +669,22 @@ impl Handler {
     /// A handler for `roots` (canonical) without `ignored`, which knows the files that a walk finds now.
     #[cfg(test)]
     fn new(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>) -> Self {
-        let found = walk(&roots, &ignored);
+        let found = walk(&roots, &not_walked(&roots, &ignored));
         Self::with_found(roots, ignored, sender, found.files)
     }
 
     /// A handler that knows `files` (the walk at the start).
     fn with_found(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>, files: BTreeSet<PathBuf>) -> Self {
-        Self { roots, ignored, sender, tagged: HashMap::new(), files: stamped(files) }
+        let mut known = KnownFiles::default();
+        known.extend(stamped(files));
+        Self { roots, ignored, sender, tagged: BTreeMap::new(), files: known, visits: Visits::default() }
+    }
+
+    /// Forgets the answers about tags at `dir` and below it.
+    fn forget_tags_below(&mut self, dir: &Path) {
+        for tagged in keys_below(&self.tagged, dir, &mut self.visits) {
+            self.tagged.remove(&tagged);
+        }
     }
 
     /// Whether a directory between `path` and its root (the root not included) holds a `CACHEDIR.TAG`.
@@ -527,19 +707,15 @@ impl Handler {
     /// that no event named. FSEvents repeats the flag "created" of a file that was written just before the stream
     /// started; the debouncer then takes a rename of that file as a new file, moves its `Create` to the new path and
     /// gives no event of the old one. The files leave the handler, as for a `Delete`. Only a file that the handler does
-    /// not know asks, so a new file costs one pass over the known files.
+    /// not know asks; the index of the device and inode gives the candidates, so a new file reads no other known file.
     #[cfg(unix)]
     fn moved_away(&mut self, path: &Path) -> Vec<PathBuf> {
         let Some(now) = stamp(path) else { return Vec::new() };
-        let inode = (now.identity.0, now.identity.1);
         let gone: Vec<PathBuf> = self
             .files
-            .iter()
-            .filter(|(file, known)| {
-                known.is_some_and(|known| (known.identity.0, known.identity.1) == inode)
-                    && std::fs::symlink_metadata(file).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            })
-            .map(|(file, _)| file.clone())
+            .with_inode(inode_of(&now))
+            .into_iter()
+            .filter(|file| std::fs::symlink_metadata(file).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
             .collect();
         for file in &gone {
             self.files.remove(file);
@@ -569,18 +745,9 @@ impl Handler {
             WatcherChangeKind::Delete => {
                 // A directory that goes (a delete or a rename) gives one `Delete` of the directory only, on both
                 // systems: every file below it goes with it, so that a new file at one of their paths is a `Create`.
-                let below: Vec<PathBuf> = self
-                    .files
-                    .range(event.path.clone()..)
-                    .map(|(file, _)| file)
-                    .take_while(|file| file.starts_with(&event.path))
-                    .cloned()
-                    .collect();
-                for file in below {
-                    self.files.remove(&file);
-                }
+                self.files.remove_below(&event.path);
                 // A directory made again at the same path has no tag until one is written.
-                self.tagged.retain(|dir, _| !dir.starts_with(&event.path));
+                self.forget_tags_below(&event.path);
                 ChangeKind::Delete
             }
         }
@@ -598,7 +765,7 @@ struct Found {
     failed: Vec<PathBuf>,
 }
 
-/// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds.
+/// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds ([`not_walked`]).
 fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
     let mut tagged = Vec::new();
     let mut files = BTreeSet::new();
@@ -1008,7 +1175,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Create)]);
         let _ = batches.try_recv();
-        let known_before: Vec<PathBuf> = handler.files.keys().cloned().collect();
+        let known_before: Vec<PathBuf> = handler.files.paths().cloned().collect();
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Delete)]);
@@ -1019,7 +1186,7 @@ mod tests {
             .filter(|change| change.path.starts_with(&link) && change.path != link)
             .collect();
         assert_eq!(through, [], "changes through the link");
-        let known: Vec<PathBuf> = handler.files.keys().filter(|file| file.starts_with(&link) && **file != link).cloned().collect();
+        let known: Vec<PathBuf> = handler.files.paths().filter(|file| file.starts_with(&link) && **file != link).cloned().collect();
         assert_eq!(known, Vec::<PathBuf>::new(), "files known through the link; before: {known_before:?}");
     }
 
@@ -1044,6 +1211,175 @@ mod tests {
         let unreadable = batches.try_recv().ok();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(unreadable, None, "no change: the files below the root still exist");
-        assert_eq!(handler.files.keys().cloned().collect::<Vec<_>>(), [root.join("a.ts"), root.join("lib/b.ts")]);
+        assert_eq!(handler.files.paths().cloned().collect::<Vec<_>>(), [root.join("a.ts"), root.join("lib/b.ts")]);
+    }
+
+    /// Writes `count` files below `root/dir`, 100 in each directory, and gives their paths.
+    fn write_many(root: &Path, dir: &str, count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|i| {
+                let path = root.join(format!("{dir}/d{}/f{i}.ts", i / 100));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "1").unwrap();
+                path
+            })
+            .collect()
+    }
+
+    /// A native build writes tens of thousands of new files (G40). The handler looks for the old side of a rename of
+    /// each new file by its device and inode, not by a pass over all the known files.
+    #[cfg(unix)]
+    #[test]
+    fn a_burst_of_new_files_is_near_linear() {
+        // 2,500 known and 2,500 new files: a pass over all the known files for each new file reads more than 6 million
+        // paths, far above the bound of 10,000.
+        const FILES: usize = 2_500;
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        write_many(&root, "src", FILES);
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        let new = write_many(&root, "ios/build", FILES);
+        handler.handle_events(new.iter().map(|path| FsEvent::new(path.clone(), WatcherChangeKind::Create)).collect());
+        let got: BTreeSet<(PathBuf, ChangeKind)> =
+            batches.try_recv().expect("a batch").into_iter().map(|change| (change.path, change.kind)).collect();
+        let want: BTreeSet<(PathBuf, ChangeKind)> = new.iter().map(|path| (path.clone(), ChangeKind::Create)).collect();
+        assert_eq!(got, want);
+        let visits = handler.files.visits();
+        assert!(visits <= 4 * FILES, "visits {visits} for {FILES} events");
+    }
+
+    /// A `Delete` of a path that exists again gives the differences below that path. The handler reads only the known
+    /// files below it, not every known file, for each such event (G40).
+    #[test]
+    fn deletes_of_paths_that_exist_again_visit_only_the_files_below_them() {
+        // 5,000 known files and 1,000 deletes: a pass over all the known files for each delete reads 5 million paths, far
+        // above the bound of 4,000.
+        const FILES: usize = 4_000;
+        const AGAIN: usize = 1_000;
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        write_many(&root, "src", FILES);
+        let again = write_many(&root, "lib", AGAIN);
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        for path in &again {
+            std::fs::write(path, "a longer text").unwrap();
+        }
+        handler.handle_events(again.iter().map(|path| FsEvent::new(path.clone(), WatcherChangeKind::Delete)).collect());
+        let got: BTreeSet<(PathBuf, ChangeKind)> =
+            batches.try_recv().expect("a batch").into_iter().map(|change| (change.path, change.kind)).collect();
+        let want: BTreeSet<(PathBuf, ChangeKind)> = again.iter().map(|path| (path.clone(), ChangeKind::Update)).collect();
+        assert_eq!(got, want);
+        let visits = handler.files.visits();
+        assert!(visits <= 4 * AGAIN, "visits {visits} for {AGAIN} events");
+    }
+
+    /// The index of the device and inode follows each new stamp of a known file: a file made again (seen through a
+    /// `Delete` of a path that exists again, and through an `Update`), then renamed with no event of its old side, still
+    /// gives the `Delete` of its old path.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_after_a_file_was_made_again_still_deletes_the_old_path() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let (a, b) = (root.join("a.ts"), root.join("lib/b.ts"));
+        for path in [&a, &b] {
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, "a longer text").unwrap();
+        }
+        handler.handle_events(vec![FsEvent::new(a.clone(), WatcherChangeKind::Delete), FsEvent::new(b.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(
+            batches.try_recv().ok(),
+            Some(vec![FileChange { path: a.clone(), kind: ChangeKind::Update }, FileChange { path: b.clone(), kind: ChangeKind::Update }])
+        );
+        let (a2, b2) = (root.join("a2.ts"), root.join("lib/b2.ts"));
+        std::fs::rename(&a, &a2).unwrap();
+        std::fs::rename(&b, &b2).unwrap();
+        handler
+            .handle_events(vec![FsEvent::new(a2.clone(), WatcherChangeKind::Create), FsEvent::new(b2.clone(), WatcherChangeKind::Create)]);
+        assert_eq!(
+            batches.try_recv().ok(),
+            Some(vec![
+                FileChange { path: a, kind: ChangeKind::Delete },
+                FileChange { path: a2, kind: ChangeKind::Create },
+                FileChange { path: b, kind: ChangeKind::Delete },
+                FileChange { path: b2, kind: ChangeKind::Create },
+            ])
+        );
+    }
+
+    /// The index forgets a file that leaves the handler: of two known links of one file, the one that a `Delete` named is
+    /// not deleted again when the other is renamed with no event of its old side.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_left_the_handler_is_not_deleted_again_by_a_rename() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let (a, link, moved) = (root.join("a.ts"), root.join("link.ts"), root.join("moved.ts"));
+        std::fs::write(&a, "1").unwrap();
+        std::fs::hard_link(&a, &link).unwrap();
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        std::fs::remove_file(&link).unwrap();
+        handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Delete)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: link, kind: ChangeKind::Delete }]));
+        std::fs::rename(&a, &moved).unwrap();
+        handler.handle_events(vec![FsEvent::new(moved.clone(), WatcherChangeKind::Create)]);
+        assert_eq!(
+            batches.try_recv().ok(),
+            Some(vec![FileChange { path: a, kind: ChangeKind::Delete }, FileChange { path: moved, kind: ChangeKind::Create }])
+        );
+    }
+
+    /// Ruling 5 (G40): the native projects (`ios`, `android`) and the Expo state (`.expo`) directly below a root are not
+    /// walked, at the start or at a rescan. A directory with one of those names deeper down is walked.
+    #[test]
+    fn the_native_project_directories_below_a_root_are_not_walked() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "1").unwrap();
+            path
+        };
+        for skipped in ["ios/build/a.m", "android/app/build/b.class", ".expo/x.json"] {
+            write(skipped);
+        }
+        let nested = write("src/ios/c.ts");
+        let main = write("main.ts");
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        let known: BTreeSet<PathBuf> = handler.files.paths().cloned().collect();
+        assert_eq!(known, BTreeSet::from([nested, main]));
+        for skipped in ["ios/build/new.m", "android/app/build/new.class", ".expo/y.json"] {
+            write(skipped);
+        }
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), None, "a rescan does not walk the native project directories");
+    }
+
+    /// A `Delete` forgets the answers about tags below its path. The handler reads only the directories below that
+    /// path, not every directory that it has an answer for, for each `Delete` (review of Task 2).
+    #[test]
+    fn deletes_with_many_tag_answers_visit_only_the_answers_below_them() {
+        const TAGGED: usize = 20_000;
+        const DELETES: usize = 2_000;
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        for i in 0..TAGGED {
+            handler.tagged.insert(root.join(format!("t/d{i}")), false);
+        }
+        let below = root.join("gone0/sub");
+        handler.tagged.insert(below.clone(), false);
+        let gone: Vec<PathBuf> = (0..DELETES).map(|i| root.join(format!("gone{i}"))).collect();
+        handler.handle_events(gone.iter().map(|path| FsEvent::new(path.clone(), WatcherChangeKind::Delete)).collect());
+        let got: BTreeSet<(PathBuf, ChangeKind)> =
+            batches.try_recv().expect("a batch").into_iter().map(|change| (change.path, change.kind)).collect();
+        let want: BTreeSet<(PathBuf, ChangeKind)> = gone.iter().map(|path| (path.clone(), ChangeKind::Delete)).collect();
+        assert_eq!(got, want);
+        assert!(!handler.tagged.contains_key(&below), "the answer below a deleted path is forgotten");
+        assert!(handler.tagged.contains_key(&root.join("t/d0")), "an answer below no deleted path stays");
+        let visits = handler.visits.0 + handler.files.visits();
+        assert!(visits <= 4 * DELETES, "visits {visits} for {DELETES} events");
     }
 }

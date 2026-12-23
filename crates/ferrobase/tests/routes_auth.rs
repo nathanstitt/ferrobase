@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ferrobase::routes_http::{AuthRouteCaller, RouteService, RouteSettings, router};
+use ferrobase::routes_http::{AuthRouteCaller, RouteCaller, RouteService, RouteSettings, router};
 use ferrobase_auth::http::address::limit_key;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth, TestUser};
@@ -57,11 +57,22 @@ struct Scene {
 
 impl Scene {
     async fn start() -> Scene {
+        Scene::build(|patch| patch).await
+    }
+
+    /// As [`Scene::start`], with the trusted proxy range `range` (`http.trustedProxy`).
+    async fn start_trusting(range: &str) -> Scene {
+        Scene::build(|patch| patch.set("http.trustedProxy", range)).await
+    }
+
+    /// The scene, with the auth settings of `settings` on top of those of each scene.
+    async fn build(settings: impl FnOnce(SettingsPatch) -> SettingsPatch) -> Scene {
         let app = server_code::fixture_copy("routes_auth");
         let bundle = server_code::built_bundle(app.path()).await;
         let schema_json = compiled_schema(app.path()).await;
         // Roles of the tests: `admin` is a role that a role change gives.
-        let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member")).await;
+        let patch = settings(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member"));
+        let auth = TestAuth::start(patch).await;
         let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
@@ -603,6 +614,35 @@ async fn a_forwarded_for_header_of_an_untrusted_peer_does_not_change_the_counted
     assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 429, "the forged address gives no new bucket");
 }
 
+/// R2: behind a trusted proxy the client is the right-most untrusted entry; an untrusted peer is itself, header or not.
+#[tokio::test]
+async fn the_client_address_of_a_trusted_proxy_peer_is_the_forwarded_client() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    let caller = AuthRouteCaller::of(scene.auth.auth());
+    let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    assert_eq!(caller.client_address(ip("127.0.0.1"), Some("198.51.100.1, 203.0.113.9")), ip("203.0.113.9"));
+    assert_eq!(caller.client_address(ip("127.0.0.1"), Some("::ffff:203.0.113.9")), ip("203.0.113.9"));
+    assert_eq!(caller.client_address(ip("127.0.0.1"), None), ip("127.0.0.1"));
+    assert_eq!(caller.client_address(ip("192.0.2.1"), Some("203.0.113.9")), ip("192.0.2.1"), "an untrusted peer");
+}
+
+/// R2: the class-R count of a request behind a trusted proxy is the count of the forwarded client.
+#[tokio::test]
+async fn a_request_behind_a_trusted_proxy_counts_for_the_forwarded_client() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    let key = ThrottleKey::Address(limit_key("203.0.113.9".parse::<IpAddr>().unwrap()));
+    for _ in 0..2999 {
+        scene.auth.auth().throttle().check(LimitClass::R, &key).unwrap();
+    }
+    let from = |client: &str| scene.request(reqwest::Method::GET, "/nothing", None).header("x-forwarded-for", client);
+    let status = |builder: reqwest::RequestBuilder| async { json_of(guard("a request", builder.send()).await.unwrap()).await.0 };
+    assert_eq!(status(from("203.0.113.9")).await, 404, "the 3000th request of the forwarded client passes");
+    assert_eq!(status(from("203.0.113.9")).await, 429, "the forwarded client is over its limit");
+    assert_eq!(status(from("203.0.113.10")).await, 404, "another forwarded client has its own count");
+    let direct = scene.request(reqwest::Method::GET, "/nothing", None);
+    assert_eq!(status(direct).await, 404, "a request with no header counts for the proxy 127.0.0.1");
+}
+
 /// I2 of the final review: route requests and the sign-in of 1c have each their own budget for one address.
 #[tokio::test]
 async fn route_requests_and_auth_requests_do_not_spend_one_budget() {
@@ -653,4 +693,68 @@ async fn a_transaction_of_an_impersonation_caller_has_its_mark() {
     let notes = scene.notes();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(scene.marks(), vec![(notes[0].0, acting.session.clone(), actor.id.clone(), user.id.clone())]);
+}
+
+/// The header names that may carry a client address: a route never sees one of them (ruling 11).
+const ADDRESS_HEADERS: [&str; 5] = ["x-forwarded-for", "forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip"];
+
+/// G19, R1: with no trusted proxy, `ctx.client` of a route is the socket peer, and a spoofed `X-Forwarded-For` has no
+/// effect. The value is frozen.
+#[tokio::test]
+async fn ctx_client_of_a_route_is_the_peer_and_a_spoofed_header_has_no_effect() {
+    let scene = Scene::start().await;
+    let spoofed = scene.request(reqwest::Method::GET, "/client", None).header("x-forwarded-for", "203.0.113.9");
+    let (status, body) = json_of(guard("a GET", spoofed.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({ "client": { "address": "127.0.0.1", "network": "127.0.0.1/32" }, "frozen": true }));
+}
+
+/// G19, R2 (security checklist 1): with no trusted proxy, one request with a spoofed `X-Forwarded-For` gets the peer as
+/// `ctx.client` and counts in class R for the peer. The two values come from one computation.
+#[tokio::test]
+async fn a_spoofed_forwarded_for_from_an_untrusted_peer_changes_neither_ctx_client_nor_the_limit_key() {
+    let scene = Scene::start().await;
+    let throttle = scene.auth.auth().throttle();
+    let peer = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let spoofed = ThrottleKey::Address(limit_key("203.0.113.9".parse::<IpAddr>().unwrap()));
+    let before = throttle.count_for_tests(LimitClass::R, &peer);
+    let request = scene.request(reqwest::Method::GET, "/client", None).header("x-forwarded-for", "203.0.113.9");
+    let (status, body) = json_of(guard("a GET", request.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["client"], json!({ "address": "127.0.0.1", "network": "127.0.0.1/32" }));
+    assert_eq!(throttle.count_for_tests(LimitClass::R, &peer), before + 1, "the request counts for the peer");
+    assert_eq!(throttle.count_for_tests(LimitClass::R, &spoofed), 0, "the spoofed address has no count");
+}
+
+/// G19, R1 and Review Focus 1: behind a trusted proxy, `ctx.client` is the forwarded client with its `/64`; an IPv4 peer
+/// in IPv6 form that is not trusted is the IPv4 address with its `/32`.
+#[tokio::test]
+async fn ctx_client_behind_a_trusted_proxy_is_the_forwarded_client() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    let forwarded = scene.request(reqwest::Method::GET, "/client", None).header("x-forwarded-for", "2001:db8:1:2::5");
+    let (status, body) = json_of(guard("a GET", forwarded.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["client"], json!({ "address": "2001:db8:1:2::5", "network": "2001:db8:1:2::/64" }));
+    let (status, body) =
+        from_peer(&scene.router_with(PlainHttpPeers::loopback_only()), "[::ffff:192.0.2.7]:5000", "/client", None, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["client"], json!({ "address": "192.0.2.7", "network": "192.0.2.7/32" }));
+}
+
+/// G19, R4 (ruling 11): no header that can carry a client address reaches a route; the server gives `ctx.client`.
+#[tokio::test]
+async fn the_forwarded_headers_never_reach_a_route() {
+    let scene = Scene::start().await;
+    let (_, token) = scene.member().await;
+    let mut request = scene.request(reqwest::Method::GET, "/headers", Some(&token)).header("x-test", "one");
+    for name in ADDRESS_HEADERS {
+        request = request.header(name, "203.0.113.9");
+    }
+    let (status, names) = json_of(guard("a GET", request.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{names}");
+    let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(names.contains(&"x-test"), "the positive control: other headers arrive: {names:?}");
+    for name in ADDRESS_HEADERS {
+        assert!(!names.contains(&name), "{name} reached the route: {names:?}");
+    }
 }
