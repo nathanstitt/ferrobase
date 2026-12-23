@@ -1748,6 +1748,19 @@ function makeView(P, view, as, prefix, actor = null) {
             return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
         },
     }
+    // `db.auditLog(query)`: the module's `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`. A transaction
+    // has none: the call holds the writer. Rust reads each field of the query again.
+    if (view === 'global' || view === 'admin' || view === 'route') {
+        defineValue(functions, 'auditLog', async (query) => {
+            checkScope(name('auditLog'), view)
+            if (query !== undefined && query !== null && !isPlainObject(query)) {
+                throw typeError(name('auditLog'), 'the query must be a plain object')
+            }
+            const fields = { query: query === undefined || query === null ? null : plainValue(query, 'query') }
+            const page = await request('auditLog', 'auditLog', fields)
+            return { rows: page.rows, next: page.next }
+        })
+    }
     if (as === null && actor === null) {
         defineValue(functions, 'as', (user) => makeView(P, view, userArg(`${prefix}.as`, user), prefix))
     }
@@ -1902,7 +1915,7 @@ function makeViews(P) {
 
 /** A `db` whose each function throws `unavailable_here` with the text `why`. */
 function stubDb(why) {
-    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'withActor', 'transaction']
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'withActor', 'transaction', 'auditLog']
     const stub = {}
     for (let i = 0; i < names.length; i++) {
         const name = `db.${names[i]}`

@@ -2,6 +2,7 @@
 //! helper modules are declared once here.
 mod after;
 mod audit_actor;
+mod audit_log;
 mod audit_registry;
 mod auth_events;
 mod capabilities;

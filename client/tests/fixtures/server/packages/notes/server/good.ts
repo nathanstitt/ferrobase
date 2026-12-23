@@ -5,6 +5,9 @@ import {
     type AfterDeleteContext,
     type AfterUpdateContext,
     type AuditDecl,
+    type AuditPage,
+    type AuditQuery,
+    type AuditRow,
     type BatchOperation,
     type BeforeCommitContext,
     type BeforeCreateContext,
@@ -253,6 +256,16 @@ routes.get('/events', async (_request, ctx) => {
     return Response.json({ kinds: page.events.map((row) => row.event), next })
 })
 const lastEvent = rpc.define('notes.lastEvent', async (_args: null, ctx) => (await ctx.auth.events({ limit: 1 })).events[0]?.event ?? null)
+// The record audit log: on the module's `db`, `db.as(user)`, `ctx.db` of a route and `ctx.admin.db`, page by page.
+routes.get('/audit', async (_request, ctx) => {
+    const query: AuditQuery = { actor: ctx.user.id, collections: ['notes/notes'], ops: ['create', 'event'], kinds: ['note.opened'], limit: 10 }
+    const mine: AuditPage = await ctx.db.auditLog(query)
+    const all = await ctx.admin.db.auditLog({ from: 1, to: 2, before: mine.next })
+    const first: AuditRow | undefined = all.rows[0]
+    const seq: number | undefined = first?._seq
+    const collection: string | null | undefined = first?.collection
+    return Response.json({ seq, collection, ops: (await db.as(ctx.user).auditLog()).rows.map((row) => row.op), none: await db.auditLog() })
+})
 export const lastEventName: 'notes.lastEvent' = lastEvent.name
 
 // Functions that a client calls by name: the arguments and the result are typed, and a map of the functions has them by name.

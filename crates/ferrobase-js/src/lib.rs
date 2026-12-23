@@ -26,6 +26,7 @@
 
 mod after;
 pub mod audit;
+mod audit_log;
 pub mod auth_events;
 mod bundle;
 mod bytes;

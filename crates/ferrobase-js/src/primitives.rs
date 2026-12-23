@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
-    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, QueryError, Row, RowId, Schema,
-    SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, Written, condition_from_str,
+    AggregateQuery, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession,
+    JobCommit, JobWriteKey, KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageGrants, PackageName, QueryError,
+    Row, RowId, Schema, SqlScope, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, Written,
+    condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -206,6 +207,14 @@ enum Request {
         collection: CollectionName,
         /// The id of the row.
         id: RowId,
+    },
+    /// `db.auditLog(query)`: a page of the audit log, on a reader. Full authority reads each row; a user reads as the
+    /// reader that the users row of that user gives, read in the read transaction of the page (`crate::audit_log`).
+    AuditLog {
+        /// Who reads.
+        authority: Authority,
+        /// The checked query.
+        query: AuditQuery,
     },
     /// `channels.publish` (plan 2d-2, ruling 5): a message of server code to a channel of the package of the call.
     Publish {
@@ -579,6 +588,14 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
             data: serde_json::from_str(text_of(&message, "data", &name)?)
                 .map_err(|cause| invalid(&name, &format!("the data is not JSON: {cause}")))?,
         },
+        // `db.auditLog(query)`: on the global `db` (and `db.as(user)`), `ctx.db` of a route and `ctx.admin.db`; never on a
+        // transaction, a hook or a guard. Rust reads each field of the query again (`audit_log::query_of`).
+        "auditLog" => {
+            if !matches!(view, View::Global | View::Admin | View::Route) {
+                return Err(unavailable(&name, "the audit log is read on db, db.as(user), ctx.db and ctx.admin.db, not in a transaction"));
+            }
+            Request::AuditLog { authority, query: crate::audit_log::query_of(message.get("query"), &name)? }
+        }
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     let addressed = match &request {
@@ -637,7 +654,8 @@ fn authority_of(request: &mut Request) -> Option<&mut Authority> {
             | TxRequest::Find { authority, .. }
             | TxRequest::Aggregate { authority, .. }
             | TxRequest::Write { authority, .. },
-        ) => Some(authority),
+        )
+        | Request::AuditLog { authority, .. } => Some(authority),
         _ => None,
     }
 }
@@ -662,10 +680,13 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
     // KV write, and the issue or the use of a one-time code (each writes the table of the codes). A caller that is gone
     // makes none of them, in any view that acts in the call of that caller. `tokens.sign` and `tokens.verify` write
     // nothing.
+    // A read of the audit log reads the caller again too, as `ctx.auth.events` does: a caller whose session ended reads
+    // nothing.
     let needs = matches!(
         parsed.request,
         Request::Begin
             | Request::Commit
+            | Request::AuditLog { .. }
             | Request::Secret(Secret::Issue { .. } | Secret::Redeem { .. })
             | Request::Data(
                 TxRequest::Write { .. }
@@ -735,6 +756,9 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
             };
             if parsed.named.as_ref().map(|user| &user.id) != Some(&identity.user.id) {
                 return Err(unavailable(&name, "ctx.db acts for the caller of the route, and for no other user"));
+            }
+            if matches!(parsed.request, Request::AuditLog { .. }) {
+                crate::audit_log::caller_check(identity, &name)?;
             }
             let writes = matches!(parsed.request, Request::Begin | Request::Data(TxRequest::Write { .. }));
             let needed = if writes { ScopeNeed::Write } else { ScopeNeed::Read };
@@ -1084,6 +1108,10 @@ pub(crate) fn hook_request(
             refuse(unavailable(name, "a guard, a hook or a data step reads no secret: secrets.get works in a route, a job or an after run"))
         }
         (_, _, Request::Seed { .. }) => refuse(unavailable(name, "only the transaction of a seed can send a seed request")),
+        (_, _, Request::AuditLog { .. }) => refuse(unavailable(
+            name,
+            "a guard, a hook or a data step does not read the audit log: read it in a route, a job or an after run",
+        )),
         // A guard, a `before` hook, a `beforeCommit` hook and a data step run inside a write that can still roll back, and
         // the lease cannot hold a message to its commit: a message must not tell about a write that rolled back (spec
         // ruling 11).
@@ -1210,6 +1238,9 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
             return Answer::Reply(serve_seed(outside, &name, view, in_transaction, (mark, collection, id)).await);
         }
         Request::Publish { channel, data } => return Answer::Reply(serve_publish(scope, outside, &name, &channel, data)),
+        Request::AuditLog { authority, query } => {
+            return Answer::Text(serve_audit_log(outside, &name, in_transaction.is_some(), authority, query).await);
+        }
         request => request,
     };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
@@ -1226,6 +1257,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         (_, _, Request::PackageSecret { .. }) => TxReply::Failed(invalid(&name, "a request of a secret was not served first")),
         (_, _, Request::Seed { .. }) => TxReply::Failed(invalid(&name, "a seed request was not served first")),
         (_, _, Request::Publish { .. }) => TxReply::Failed(invalid(&name, "a publish request was not served first")),
+        (_, _, Request::AuditLog { .. }) => TxReply::Failed(invalid(&name, "a read of the audit log was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
             // B1: the scope holds the publishes of the transaction; they leave it with the scope, and go out only after
@@ -1267,6 +1299,28 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated, actor.as_ref()).await,
     };
     Answer::Reply(reply)
+}
+
+/// `db.auditLog(query)` outside a transaction, on a reader: full authority reads each row (`AuditReader::All`); a user
+/// reads as the reader of its users row, which the data layer reads in the read transaction of the page. While a
+/// transaction of the call is open the call holds the writer, and the read is refused, as each read of `db` is.
+async fn serve_audit_log(outside: &Outside, name: &str, in_transaction: bool, authority: Authority, query: AuditQuery) -> String {
+    if in_transaction {
+        return error_text(&unavailable(name, HOLDS_THE_WRITER));
+    }
+    let database = outside.database.clone();
+    let page = blocking(move || {
+        let page = match &authority {
+            Authority::Full => database.audit_log(AuditReader::All, &query),
+            Authority::User(user) => database.audit_log_as(user.id.as_str(), &query),
+        };
+        page.map_err(|refusal| DbError::from(&refusal))
+    })
+    .await;
+    match page.and_then(|page| serde_json::to_string(&page).map_err(|cause| error("server_error", format!("{name}: {cause}")))) {
+        Ok(text) => text,
+        Err(refusal) => error_text(&refusal),
+    }
 }
 
 /// `seed.owned` and `seed.mark` of `ctx.put` (plan 4d, ruling 26): served on the open transaction of a seed call, for the

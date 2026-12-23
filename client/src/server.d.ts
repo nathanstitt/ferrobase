@@ -191,7 +191,76 @@ declare module 'ferrobase:server' {
         as(user: User): UserDb
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
-    export interface Db extends Tx {
+
+    /** The operation of a row of the audit log: a record write, or an event of the code (`event`). */
+    export type AuditOp = 'create' | 'update' | 'delete' | 'event'
+
+    /**
+     * A query of `auditLog`. Each field is optional; `undefined` and `null` are no filter, and the filters are ANDed.
+     * `actor` is a user id (1 to 255 bytes). `collections` holds 1 to 64 addresses; `record` (1 to 255 bytes) needs
+     * exactly one collection. `from` (inclusive) and `to` (exclusive) are times in ms, and `from` must be less than `to`.
+     * `ops` holds operations; `kinds` holds 1 to 64 event kinds (`[a-z][a-z0-9_.-]{0,63}`). `limit` is 1 to 200 (50 when
+     * not given). `before` is the `next` of a page: the next page starts after its last row.
+     */
+    export interface AuditQuery {
+        readonly actor?: string | null
+        readonly collections?: readonly Address[] | null
+        readonly record?: string | null
+        readonly from?: number | null
+        readonly to?: number | null
+        readonly ops?: readonly AuditOp[] | null
+        readonly kinds?: readonly string[] | null
+        readonly limit?: number | null
+        readonly before?: string | null
+    }
+
+    /** A row of the audit log: a row of the `audit` collection. */
+    export interface AuditRow {
+        readonly id: string
+        /** The time of the write, in ms. */
+        readonly at: number
+        readonly op: AuditOp
+        /** The address of the collection; null for an event of no collection. */
+        readonly collection: string | null
+        readonly record: string | null
+        readonly parent: string | null
+        readonly actor_kind: 'user' | 'system' | 'cli' | 'job'
+        readonly actor: string | null
+        /** The changed fields of a record write: each name with its old and its new value. */
+        readonly changes: { readonly [field: string]: readonly [unknown, unknown] } | null
+        /** The kind of an event; null for a record write. */
+        readonly kind: string | null
+        readonly detail: unknown
+        readonly package: string | null
+        readonly _seq: number
+        readonly _version: number
+    }
+
+    /** A page of the audit log, newest first. `next` is the cursor of the next page; null when this page is the last. */
+    export interface AuditPage {
+        readonly rows: readonly AuditRow[]
+        readonly next: string | null
+    }
+
+    /** The read of the audit log of a `db`. A transaction has none. */
+    export interface AuditDb {
+        /**
+         * A page of the audit log, newest first (by `at`, then `_seq`, then `id`). The `db` of full authority (the module's
+         * `db`, `ctx.admin.db`) reads each row. `db.as(user)` and `ctx.db` of a route read as the reader of the users row of
+         * the user, read again for each page: a superuser reads each row; a manager (a role of `auth.managerRoles`) reads the
+         * rows of the collections registered with `readers: 'managers'` and the events of no collection; a disabled or
+         * deleted user, and each other user, is refused with `forbidden`. `ctx.db` of a route also refuses an API token and
+         * a session that is not a sign-in or an impersonation session. Other codes: `audit_query` (a bad query),
+         * `audit_cursor` (a `before` that is not the `next` of a page), `unknown_collection`, and `unavailable_here` (in a
+         * hook, a guard, a data step, or while a transaction of the call is open). A query that is not a plain object
+         * throws a `TypeError`.
+         */
+        auditLog(query?: AuditQuery | null): Promise<AuditPage>
+    }
+
+    export interface Db extends Tx, AuditDb {
+        /** The same API with the rules of `user` on every read and write, and the read of the audit log as `user`. It has no `sql`. */
+        as(user: User): UserDb & AuditDb
         /**
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
@@ -512,7 +581,7 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
-        readonly db: UserDb & ReadDb
+        readonly db: UserDb & ReadDb & AuditDb
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
         readonly auth: AuthContext
