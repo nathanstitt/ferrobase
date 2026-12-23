@@ -443,15 +443,8 @@ impl Instance {
                 push: Arc::downgrade(&push),
                 hub: Arc::downgrade(&hub),
                 database: Arc::downgrade(&database),
-                // As the data handles of the packages (`code_of_live` of the start): the pool and its writer generation,
-                // read one time for each write.
-                code: {
-                    let live = Arc::downgrade(&live);
-                    rust_runtime::pinned_code(move || {
-                        let current = live.upgrade()?.current();
-                        Some((current.pool.clone() as Arc<dyn ferrobase_data::ServerCode>, current.write_stamp))
-                    })
-                },
+                // As the data handles of the packages: the pool and its writer generation, read one time for each write.
+                code: crate::live::pinned_code_of(&live),
             };
             test_server::control_router(Arc::new(running), port, harness.control)
         });

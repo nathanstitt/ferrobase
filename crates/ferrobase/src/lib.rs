@@ -1913,13 +1913,7 @@ async fn start(
     // first generation was made before the database opened, so it gets the writer's generation now, before a package's
     // `start` can write.
     live.replace(Arc::new(live.current().with_write_stamp(database.write_generation())));
-    let code_of_live = {
-        let live = Arc::downgrade(&live);
-        rust_runtime::pinned_code(move || {
-            let current = live.upgrade()?.current();
-            Some((current.pool.clone() as Arc<dyn ferrobase_data::ServerCode>, current.write_stamp))
-        })
-    };
+    let code_of_live = live::pinned_code_of(&live);
     // The TLS service starts before the listeners of the packages bind and before the packages start (mail-1a, ruling 14):
     // a listener with a TLS mode needs its resolver, and it serves the static names of the active packages too. A failure
     // stops the start before the ready line, with the message of the error. Each later failure of the start ends it.
