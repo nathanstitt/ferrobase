@@ -303,7 +303,7 @@ async fn sign_in(State(state): State<HttpState>, client: ClientInfo, JsonBody(bo
     limit_text("password", &password, MAX_PASSWORD_BYTES)?;
     let request = Request { ip: client.ip, user_agent: &client.user_agent, browser: client.browser };
     match state.auth.sign_in_password(&body.name, &password, &request).await? {
-        SignedIn::Session(answer) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        SignedIn::Session(answer) => Ok(session_response(*answer, client.browser, state.settings.session_idle_days)),
         SignedIn::Pending(pending) => Ok(Json(json!({"pending": pending})).into_response()),
     }
 }

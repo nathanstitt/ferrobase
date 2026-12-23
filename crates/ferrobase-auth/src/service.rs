@@ -142,12 +142,16 @@ pub struct UserView {
 pub struct SessionView {
     /// The session id.
     pub id: String,
-    /// `user` or `impersonation`.
+    /// `user`, `impersonation` or `package`.
     pub kind: &'static str,
     /// True when the session used a second factor.
     pub mfa: bool,
     /// The time of the last proof of identity, in milliseconds.
     pub proved_at: i64,
+    /// The package that started a session of kind `package`; null for each other kind (ruling R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind (ruling R4).
+    pub reason: Option<String>,
 }
 
 /// A session answer (spec 12): the access token, and the refresh token for the route to put in the body or the cookie.
@@ -204,8 +208,8 @@ impl fmt::Debug for PendingAnswer {
 /// The result of a first factor: a session, or a pending step when a second factor is necessary (Task 25).
 #[derive(Debug, Clone)]
 pub enum SignedIn {
-    /// A session.
-    Session(SessionAnswer),
+    /// A session (boxed: it is much larger than a pending step).
+    Session(Box<SessionAnswer>),
     /// A pending step.
     Pending(PendingAnswer),
 }

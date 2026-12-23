@@ -3448,7 +3448,13 @@ impl Connection {
         let resumed = resume.as_deref() == Some(session.as_str());
         tracing::debug!(seq, resumed, kind = kind.as_str(), mfa, "ready");
         let ready_user = ReadyUser { id: user.id.clone(), role: user.role.clone() };
-        let auth = ReadyAuth { kind: kind.as_str(), mfa, scopes: scopes.map(Scopes::names) };
+        let auth = ReadyAuth {
+            kind: kind.as_str(),
+            mfa,
+            scopes: scopes.map(Scopes::names),
+            package: user.session.package.clone(),
+            reason: user.session.reason.clone(),
+        };
         self.session = Some(Session {
             user,
             kind,

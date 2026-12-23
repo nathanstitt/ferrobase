@@ -256,7 +256,7 @@ pub(crate) fn after_first_factor(auth: &Auth, user: &UserId, method: &str, reque
         })
         .map_err(storage)?;
     match decided {
-        Decided::Session(started) => prepared.finish(started).map(SignedIn::Session),
+        Decided::Session(started) => prepared.finish(started).map(|answer| SignedIn::Session(Box::new(answer))),
         Decided::Pending(purpose, expires_at) => Ok(SignedIn::Pending(PendingAnswer { token: token.to_string(), purpose, expires_at })),
     }
 }

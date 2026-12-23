@@ -738,3 +738,57 @@ async fn a_dropped_request_ends_its_session() {
     let rows = scene.ended_rows(&user.id).await;
     assert_eq!(rows, [(live[0].0.clone(), Some("route_failed".to_string()))]);
 }
+
+impl Scene {
+    /// The function `name` of an rpc call of `user` (with its session values) and no arguments.
+    async fn rpc_as(&self, name: &str, user: ferrobase_data::User) -> Value {
+        let found = self.pool.find_function(name).expect("the function");
+        let identity = ferrobase_js::RouteIdentity { user, scopes: None, mark: None, recheck: None };
+        let request = ferrobase_js::rpc::RpcRequest {
+            args: Value::Null,
+            call_id: "call-1".to_string(),
+            request_id: "request-rpc".to_string(),
+            identity,
+        };
+        let limits =
+            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
+    }
+}
+
+/// Ruling R4: `ctx.session` of a route is `{kind, package, reason}` of the caller's session, frozen: the kind `package`
+/// with its package and reason for a package bearer, the kind `user` with nulls for a user bearer, and `null` for a
+/// public route with no bearer. An rpc call has the same.
+#[tokio::test]
+async fn ctx_session_shows_the_kind() {
+    let scene = Scene::start().await;
+    let user = scene.auth.make_user("member").await;
+    let package = scene.auth.package_session(&user, "demo", "r", ferrobase_auth::package_sessions::Proof::Email).await;
+    let signed = scene.auth.sign_in(&user).await;
+    let session_of = |sent: Sent| {
+        assert_eq!(sent.status, 200, "{}", sent.body);
+        sent.json()
+    };
+    let bearer = format!("Bearer {}", package.access_token);
+    let by_package = session_of(scene.send_method("GET", "/session", None, &[("authorization", &bearer)]).await);
+    assert_eq!(by_package, json!({ "session": { "kind": "package", "package": "demo", "reason": "r" }, "frozen": true }));
+    let bearer = format!("Bearer {}", signed.access_token);
+    let by_user = session_of(scene.send_method("GET", "/session", None, &[("authorization", &bearer)]).await);
+    assert_eq!(by_user, json!({ "session": { "kind": "user", "package": null, "reason": null }, "frozen": true }));
+    let anonymous = session_of(scene.send_method("GET", "/session", None, &[]).await);
+    assert_eq!(anonymous["session"], Value::Null, "{anonymous}");
+
+    let ann = ferrobase_data::test_id("ann");
+    let package_user = ferrobase_sync::auth::session_user(
+        ann.clone().into(),
+        "member".into(),
+        ferrobase_sync::auth::SessionKind::Package,
+        false,
+        Some("demo".into()),
+        Some("r".into()),
+    );
+    let rpc = scene.rpc_as("demo.session", package_user).await;
+    assert_eq!(rpc, json!({ "session": { "kind": "package", "package": "demo", "reason": "r" }, "frozen": true }), "rpc");
+    let rpc = scene.rpc_as("demo.session", ferrobase_data::test_user(ann, "member")).await;
+    assert_eq!(rpc, json!({ "session": { "kind": "user", "package": null, "reason": null }, "frozen": true }), "rpc of a user");
+}

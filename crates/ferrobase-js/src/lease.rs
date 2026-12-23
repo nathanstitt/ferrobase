@@ -575,13 +575,15 @@ fn parse_row(text: &str) -> Result<Row, String> {
     Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 
-/// A user as server code sees it (`ctx.user`): the id, the role, and the session values that a rule reads
-/// (`session.kind`, `session.mfa`; 1c spec section 22a). Never a credential, a token or a secret of the session.
+/// A user as server code sees it (`ctx.user`): the id, the role, and the session values (`session.kind`,
+/// `session.mfa`; 1c spec section 22a), with the package and the reason of a session of kind `package` (null for each
+/// other kind; the package-sessions design, R4). Never a credential, a token or a secret of the session.
 pub(crate) fn user_value(user: &User) -> Value {
+    let session = &user.session;
     json!({
         "id": user.id.as_str(),
         "role": user.role,
-        "session": { "kind": user.session.kind.as_str(), "mfa": user.session.mfa },
+        "session": { "kind": session.kind.as_str(), "mfa": session.mfa, "package": session.package, "reason": session.reason },
     })
 }
 

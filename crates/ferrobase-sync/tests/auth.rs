@@ -56,18 +56,19 @@ async fn hello_with_token() {
     let alice = test_id("alice");
     let (_client, ready) = Client::connect_with_token(server.port, &TestAuthenticator::token(&alice)).await;
     assert_eq!(ready["user"], json!({"id": alice, "role": "member"}), "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, true, "i1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
     // The token says that the session proved a second factor; `ready` shows what the rules see: false for
     // impersonation (spec 22a, the ruling after Task 30).
-    assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": false, "scopes": null}), "{ready}");
+    let none = |kind: &str, mfa: bool, scopes: Value| json!({"kind": kind, "mfa": mfa, "scopes": scopes, "package": null, "reason": null});
+    assert_eq!(ready["auth"], none("impersonation", false, Value::Null), "{ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::User, true, "u1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": true, "scopes": null}), "the positive control: {ready}");
+    assert_eq!(ready["auth"], none("user", true, Value::Null), "the positive control: {ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::ApiToken, false, "a1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
-    assert_eq!(ready["auth"], json!({"kind": "api_token", "mfa": false, "scopes": ["read", "write"]}), "{ready}");
+    assert_eq!(ready["auth"], none("api_token", false, json!(["read", "write"])), "{ready}");
 }
 
 /// Spec 9.3: each refusal is an `error` with its code, then a close: `invalid_token` and `token_expired` 4002,
@@ -187,6 +188,23 @@ async fn the_fingerprint_holds_package_and_reason() {
     };
     assert_eq!(resume(TestAuthenticator::package_token(&alice, "demo", "demo visit", "p2")).await, true, "the same values");
     assert_eq!(resume(TestAuthenticator::package_token(&alice, "demo", "another visit", "p3")).await, false, "another reason");
+}
+
+/// The package-sessions plan, Task 10 (ruling R4): `ready.auth` of a package session has the kind `package`, the
+/// package and the reason; of a user session, both are null (present, not absent).
+#[tokio::test]
+async fn ready_auth_has_package_and_reason() {
+    let server = serve().await;
+    let alice = test_id("alice");
+    let token = TestAuthenticator::package_token(&alice, "demo", "demo visit", "p1");
+    let (_client, ready) = Client::connect_with_token(server.port, &token).await;
+    assert_eq!(
+        ready["auth"],
+        json!({"kind": "package", "mfa": false, "scopes": null, "package": "demo", "reason": "demo visit"}),
+        "{ready}"
+    );
+    let (_client, ready) = Client::connect_with_token(server.port, &TestAuthenticator::token(&alice)).await;
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
 }
 
 /// The package-sessions plan, Task 1: `SessionKind::parse` knows the four kinds by their exact text, and no other text.

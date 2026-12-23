@@ -669,7 +669,7 @@ async fn the_server_takes_a_token_in_hello() {
     let access = token["accessToken"].as_str().expect("accessToken");
     let (_client, ready) = ferrobase_sync::test_support::Client::connect_with_token(server.port(), access).await;
     assert_eq!(ready["user"], json!({"id": id, "role": "member"}), "{ready}");
-    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     let (mut client, refused) = ferrobase_sync::test_support::Client::hello_with_token(server.port(), "not-a-token").await;
     assert_eq!(refused["code"], "invalid_token", "{refused}");
     assert_eq!(client.close_code().await, Some(4002));

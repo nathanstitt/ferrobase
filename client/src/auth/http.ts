@@ -14,15 +14,23 @@ export interface UserView {
     emailVerified: boolean
 }
 
-/** The kind of a session: a person's session, an API token, or an impersonation session. */
-export type SessionKind = 'user' | 'api_token' | 'impersonation'
+/**
+ * The kind of a session: a person's session, an API token, an impersonation session, or a session that a package route
+ * started.
+ */
+export type SessionKind = 'user' | 'api_token' | 'impersonation' | 'package'
 
-/** The session of a session answer. */
+/**
+ * The session of a session answer. `package` and `reason` are those of a session of kind `package` (the package that
+ * started it, and why); `null` for each other kind.
+ */
 export interface SessionView {
     id: string
     kind: SessionKind
     mfa: boolean
     provedAt: number
+    package: string | null
+    reason: string | null
 }
 
 /** A pending step (1c spec section 19.1): the next call gives its token and a code. */
@@ -106,6 +114,10 @@ export interface SessionRow {
     userAgent: string
     ip: string
     mfa: boolean
+    /** The package of a session of kind `package`; `null` for each other kind. */
+    package: string | null
+    /** The reason of a session of kind `package`; `null` for each other kind. */
+    reason: string | null
 }
 
 // The types of the audit log are in the leaf module `events.ts` (server code reads them from there).

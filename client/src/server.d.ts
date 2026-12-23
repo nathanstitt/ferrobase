@@ -115,12 +115,28 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The user of a context (`ctx.user`): the id, the role and the session values that a rule reads (`session.kind`,
-     * `session.mfa`; 1c spec section 22a). It never holds a credential, a token or a secret. Server code that acts as a
-     * user (`db.as`) is a session of the kind `server` with no second factor, whatever `session` it is given.
+     * The user of a context (`ctx.user`): the id, the role and the session values (`session.kind`, `session.mfa`; 1c spec
+     * section 22a), with the package and the reason of a session of the kind `package` (null for each other kind). It
+     * never holds a credential, a token or a secret. Server code that acts as a user (`db.as`) is a session of the kind
+     * `server` with no second factor, whatever `session` it is given.
      */
     export interface Caller extends User {
-        readonly session: { readonly kind: 'user' | 'api_token' | 'impersonation' | 'server'; readonly mfa: boolean }
+        readonly session: {
+            readonly kind: 'user' | 'api_token' | 'impersonation' | 'package' | 'server'
+            readonly mfa: boolean
+            readonly package: string | null
+            readonly reason: string | null
+        }
+    }
+
+    /**
+     * `ctx.session` of a route and of a function of `rpc.define`: the kind of the caller's session, and the package that
+     * started a session of the kind `package` and its reason (null for each other kind). Frozen.
+     */
+    export interface CallSession {
+        readonly kind: 'user' | 'api_token' | 'impersonation' | 'package'
+        readonly package: string | null
+        readonly reason: string | null
     }
 
     /** A value of raw SQL. An array or an object binds as its JSON text, for `json_each`. */
@@ -474,7 +490,7 @@ declare module 'ferrobase:server' {
                     superuser: boolean
                     emailVerified: boolean
                 }
-                session: { id: string; kind: 'package'; mfa: false; provedAt: 0 }
+                session: { id: string; kind: 'package'; mfa: false; provedAt: 0; package: string; reason: string }
             }>
         }
     }
@@ -486,6 +502,8 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
+        /** The caller's session; `null` in a public route with no caller. */
+        readonly session: Public extends true ? CallSession | null : CallSession
         readonly db: UserDb & ReadDb
         readonly admin: { readonly db: Db }
         /** The read of the audit log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
@@ -524,6 +542,8 @@ declare module 'ferrobase:server' {
     export interface RpcContext {
         /** The caller. A call always has one. */
         readonly user: User
+        /** The caller's session. */
+        readonly session: CallSession
         /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
         readonly db: Db
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */

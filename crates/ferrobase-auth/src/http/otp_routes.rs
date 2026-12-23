@@ -72,7 +72,7 @@ async fn verify(State(state): State<HttpState>, client: ClientInfo, JsonBody(bod
     limit_text("otpId", &body.otp_id, OTP_ID_BYTES)?;
     limit_text("code", &code, CODE_BYTES)?;
     match state.auth.otp_verify(&body.otp_id, &code, &request_of(&client)).await? {
-        SignedIn::Session(answer) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        SignedIn::Session(answer) => Ok(session_response(*answer, client.browser, state.settings.session_idle_days)),
         SignedIn::Pending(pending) => Ok(Json(json!({"pending": pending})).into_response()),
     }
 }

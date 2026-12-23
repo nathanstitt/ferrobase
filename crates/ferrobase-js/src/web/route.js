@@ -84,13 +84,30 @@ function callerContext(P, inputUser) {
 }
 
 /**
+ * `ctx.session` of a route or an RPC function (the package-sessions design, R4): the kind of the caller's session, and
+ * the package and the reason of a session of kind `package` (null for each other kind). Frozen; `null` with no caller.
+ */
+function sessionOf(input) {
+    const session = input.session
+    if (session === undefined || session === null) return null
+    return ObjectFreeze({ __proto__: null, kind: session.kind, package: session.package, reason: session.reason })
+}
+
+/**
  * The call of a function of `rpc.define`: `handler(args, ctx)`. The context has the caller, `ctx.db` (the caller's rights),
  * `ctx.admin.db` (full authority) and the id of the call; no `params` and no `route`. The result goes to Rust as JSON text
  * (`undefined` is `null`); a value that JSON cannot write throws, which is a `server_error`.
  */
 async function runRpc(entry, input) {
     const base = callerContext(entry.P, input.user)
-    const ctx = { user: base.user, db: base.db, admin: base.admin, auth: authOf(entry.P), call: ObjectFreeze({ id: input.call.id }) }
+    const ctx = {
+        user: base.user,
+        session: sessionOf(input),
+        db: base.db,
+        admin: base.admin,
+        auth: authOf(entry.P),
+        call: ObjectFreeze({ id: input.call.id }),
+    }
     const value = await entry.run(input.args, ctx)
     const result = JSONStringify(value === undefined ? null : value)
     return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
@@ -113,7 +130,15 @@ async function runChannelRule(entry, input) {
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
     // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
-    const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin, auth: authOf(entry.P) }
+    const ctx = {
+        user: base.user,
+        session: sessionOf(input),
+        params: input.params,
+        route: input.route,
+        db: base.db,
+        admin: base.admin,
+        auth: authOf(entry.P),
+    }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)
     return { __proto__: null, result: 'null', record: null }

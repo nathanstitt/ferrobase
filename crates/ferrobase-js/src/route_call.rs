@@ -20,6 +20,12 @@ use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, 
 use crate::trace::{Outcome, record_end, route_span};
 use crate::{RouteMatch, TraceContext};
 
+/// The `session` of the input of a route or rpc call: `ctx.session` of the JS side (the package-sessions design, R4).
+/// The kind, and the package and the reason of a session of kind `package` (null for each other kind).
+pub(crate) fn session_input(user: &User) -> Value {
+    json!({ "kind": user.session.kind.as_str(), "package": user.session.package, "reason": user.session.reason })
+}
+
 /// The caller of a route, from the authenticator of 1c.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteIdentity {
@@ -627,6 +633,7 @@ impl Pool {
             "params": matched.params,
             "route": entry.pattern.text(),
             "user": user.as_ref().map(|user| json!({ "id": user.id.as_str(), "role": user.role })),
+            "session": user.as_ref().map(session_input),
         });
         let (sender, head) = oneshot::channel();
         let call = TopCall {

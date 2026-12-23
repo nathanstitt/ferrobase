@@ -540,7 +540,7 @@ async fn impersonation_session_values() {
     let (_, answer) = started(&auth, &root, &target).await;
     let token = token_of(&answer);
     let (_, ready) = auth.socket(&token).await;
-    assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": false, "scopes": null}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": false, "scopes": null, "package": null, "reason": null}), "{ready}");
     assert_eq!(ready["user"]["id"], target.id.as_str());
     let identity = AuthAuthenticator::new(auth.auth().clone()).authenticate(&token).expect("the identity");
     let user = session_user(identity.user.id.clone(), identity.user.role.clone(), identity.kind, identity.mfa, None, None);

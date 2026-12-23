@@ -183,6 +183,14 @@ routes.post('/start-then-write', async (request, ctx) => {
     return Response.json(started)
 }, { public: true })
 
+// The session of the caller (`ctx.session`) and whether it is frozen; a call with no caller answers `null`.
+routes.get('/session', async (_request, ctx) => Response.json({ session: ctx.session, frozen: Object.isFrozen(ctx.session) }), {
+    public: true,
+})
+
+// The session of the caller of an rpc call.
+rpc.define('demo.session', async (_args: unknown, ctx) => ({ session: ctx.session, frozen: Object.isFrozen(ctx.session) }))
+
 // `ctx.auth.sessions.start` in an rpc call: the code of the throw, or the answer.
 rpc.define('demo.start', async (args: { user: string }, ctx) => {
     try {

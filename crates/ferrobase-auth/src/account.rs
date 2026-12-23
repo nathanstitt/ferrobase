@@ -80,7 +80,7 @@ pub struct SessionItem {
     pub id: String,
     /// True for the caller's session.
     pub current: bool,
-    /// `user` or `impersonation`.
+    /// `user`, `impersonation` or `package`.
     pub kind: String,
     /// How the session started.
     pub method: String,
@@ -94,6 +94,10 @@ pub struct SessionItem {
     pub ip: String,
     /// True when it used a second factor.
     pub mfa: bool,
+    /// The package that started a session of kind `package`; null for each other kind (ruling R4).
+    pub package: Option<String>,
+    /// The reason that the package gave at the start; null for each other kind (ruling R4).
+    pub reason: Option<String>,
 }
 
 /// One event in R11.
@@ -171,16 +175,17 @@ impl Auth {
                 let Some((user_view, _)) = user_row(conn, &user)? else { return Ok(None) };
                 // An API token has no session row: its kind is `api_token`, with no second factor and no proof (spec 22).
                 let row = if by_token {
-                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0))
+                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0, None, None))
                 } else {
                     conn.query_row(
-                        "SELECT kind, mfa_at IS NOT NULL, proved_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
+                        "SELECT kind, mfa_at IS NOT NULL, proved_at, package, reason FROM _sessions \
+                         WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
                         params![session, user],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?, row.get(3)?, row.get(4)?)),
                     )
                     .optional()?
                 };
-                let Some((kind, mfa, proved_at)) = row else {
+                let Some((kind, mfa, proved_at, package, reason)) = row else {
                     return Ok(None);
                 };
                 // An unknown kind text is `session_ended` (fail closed): it is never a session of kind `user`.
@@ -214,7 +219,7 @@ impl Auth {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(Some(MeView {
                     user: user_view,
-                    session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at },
+                    session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at, package, reason },
                     mfa: MfaView { enrolled, required, recovery_codes_left: left },
                     has_password,
                     identities,
@@ -275,8 +280,8 @@ impl Auth {
             .db
             .auth_read(move |conn| {
                 conn.prepare(
-                    "SELECT id, kind, method, created_at, last_used_at, user_agent, ip, mfa_at IS NOT NULL, expires_at FROM _sessions \
-                     WHERE user = ?1 AND ended_at IS NULL ORDER BY created_at DESC, id",
+                    "SELECT id, kind, method, created_at, last_used_at, user_agent, ip, mfa_at IS NOT NULL, expires_at, package, reason \
+                     FROM _sessions WHERE user = ?1 AND ended_at IS NULL ORDER BY created_at DESC, id",
                 )?
                 .query_map([&user], |row| {
                     let id: String = row.get(0)?;
@@ -291,6 +296,8 @@ impl Auth {
                             user_agent: row.get(5)?,
                             ip: row.get(6)?,
                             mfa: row.get(7)?,
+                            package: row.get(9)?,
+                            reason: row.get(10)?,
                         },
                         row.get(8)?,
                     ))

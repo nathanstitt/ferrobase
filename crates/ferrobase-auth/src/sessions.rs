@@ -279,12 +279,13 @@ impl Prepared {
 
     /// The session answer, after the commit of [`Prepared::insert`].
     pub(crate) fn answer(self, user: UserView) -> SessionAnswer {
+        let (package, reason) = self.package.unzip();
         SessionAnswer {
             access_token: self.access_token,
             expires_at: self.expires_at,
             refresh_token: (!self.impersonation).then(|| self.refresh.to_string()),
             user,
-            session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.proved_at },
+            session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.proved_at, package, reason },
         }
     }
 
@@ -793,7 +794,9 @@ impl Auth {
         }
     }
 
-    /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds.
+    /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds. Only the test support
+    /// uses it: each session of the service caps its token at the session's end ([`Auth::access_token_until`]).
+    #[cfg(feature = "test-support")]
     pub(crate) fn access_token_of(&self, user: &str, session: &str, kind: SessionKind, now: i64) -> (String, i64) {
         let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000);
         self.access_token_until(user, session, kind, now, end)
@@ -941,12 +944,27 @@ impl Auth {
                 let master = auth.master();
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
-                type Row =
-                    (String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64, i64, Option<Vec<u8>>);
+                type Row = (
+                    String,
+                    String,
+                    bool,
+                    i64,
+                    i64,
+                    i64,
+                    Option<i64>,
+                    Option<i64>,
+                    bool,
+                    bool,
+                    Option<Vec<u8>>,
+                    i64,
+                    i64,
+                    Option<Vec<u8>>,
+                    (Option<String>, Option<String>),
+                );
                 let found: Option<Row> = tx
                     .query_row(
                         "SELECT user, kind, mfa_at IS NOT NULL, proved_at, last_used_at, expires_at, ended_at, prev_until, \
-                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key \
+                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key, package, reason \
                          FROM _sessions WHERE id = ?1",
                         params![id, hash.as_slice()],
                         |row| {
@@ -965,6 +983,7 @@ impl Auth {
                                 row.get(11)?,
                                 row.get(12)?,
                                 row.get(13)?,
+                                (row.get(14)?, row.get(15)?),
                             ))
                         },
                     )
@@ -984,6 +1003,7 @@ impl Auth {
                     grace_replays,
                     generation,
                     family_key,
+                    (package, reason),
                 )) = found
                 else {
                     return refused(invalid_refresh());
@@ -1050,7 +1070,7 @@ impl Auth {
                 if disabled {
                     return end("disabled", None, user_disabled());
                 }
-                let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
+                let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at, package, reason };
                 let wrap = master.wrap_key(WrapLabel::RefreshGrace);
                 if !current {
                     // A replay of the grace time: the pair that was made for this token. The count is kept, so one more

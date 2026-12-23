@@ -234,6 +234,13 @@ export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     /** R2: a session (the state is then `signedIn`), or a pending step (`pending`). */
     signIn(name: string, password: string): Promise<SignedIn>
     /**
+     * Takes the session answer of an app route that started a session (`ctx.auth.sessions.start`) and becomes signed in
+     * with it, as a sign-in does. A browser answer has no `refreshToken`: the server set the refresh cookie already. A
+     * native answer has one, and it goes in `storage`. An answer of another shape throws `TypeError`; a sign-out or a
+     * sign-in that comes while it writes rejects with `signed_out`.
+     */
+    adoptSession(answer: SessionAnswer): Promise<void>
+    /**
      * The state is `signingOut` at once; R4 starts in the background; the `onSignOut` listeners run, then the tokens and
      * `lastUserId` go, and the state is `signedOut`. It resolves then, with no wait for the network; `result.server`
      * tells whether R4 ended the session on the server.
@@ -271,22 +278,27 @@ function malformed(what: string): FerrobaseError {
     return new FerrobaseError('invalid_message', `The server's answer has no valid ${what}`)
 }
 
+/** True when `body` has the fields of a session answer that this module reads. */
+function isSessionAnswer(body: unknown): body is SessionAnswer {
+    return (
+        isObject(body) &&
+        typeof body.accessToken === 'string' &&
+        typeof body.expiresAt === 'number' &&
+        (body.refreshToken === undefined || typeof body.refreshToken === 'string') &&
+        isObject(body.user) &&
+        typeof body.user.id === 'string' &&
+        isObject(body.session) &&
+        typeof body.session.id === 'string'
+    )
+}
+
 /** The session answer in `body`, checked for the fields that this module reads. */
 function sessionAnswerOf(body: unknown): SessionAnswer {
-    if (
-        !isObject(body) ||
-        typeof body.accessToken !== 'string' ||
-        typeof body.expiresAt !== 'number' ||
-        !(body.refreshToken === undefined || typeof body.refreshToken === 'string') ||
-        !isObject(body.user) ||
-        typeof body.user.id !== 'string' ||
-        !isObject(body.session) ||
-        typeof body.session.id !== 'string'
-    ) {
+    if (!isSessionAnswer(body)) {
         throw malformed('session answer')
     }
     // The fields that this module does not read are passed on as the server gave them.
-    return body as unknown as SessionAnswer
+    return body
 }
 
 /**
@@ -756,6 +768,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
         async signIn(name, password) {
             const began = generation
             return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
+        },
+        async adoptSession(answer) {
+            if (!isSessionAnswer(answer)) {
+                throw new TypeError('auth.adoptSession: the answer is not a session answer {accessToken, expiresAt, user, session}')
+            }
+            await signedInWith(answer, generation)
         },
         ...helpers,
         ...mfa,

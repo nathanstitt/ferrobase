@@ -151,6 +151,44 @@ async fn every_step_up_route_refuses_a_package_session() {
     assert_eq!(refused.code, "reauth_required", "{refused:?}");
 }
 
+/// The session view of each read shows the package and the reason (ruling R4): the start answer, R6 and R9 of a package
+/// session. A user session shows them as null, never absent.
+#[tokio::test]
+async fn r6_and_r9_show_package_and_reason() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let answer = auth.package_session(&user, "demo", "r", Proof::Email).await;
+    let started = serde_json::to_value(&answer.session).expect("the session view");
+    assert_eq!((started["package"].as_str(), started["reason"].as_str()), (Some("demo"), Some("r")), "the start: {started}");
+    let me = auth.http().with_bearer(&answer.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "{me:?}");
+    let session = me.json()["session"].clone();
+    assert_eq!(
+        (session["kind"].as_str(), session["package"].as_str(), session["reason"].as_str(), session["provedAt"].as_i64()),
+        (Some("package"), Some("demo"), Some("r"), Some(0)),
+        "R6: {session}"
+    );
+    let list = auth.http().with_bearer(&answer.access_token).get("/api/auth/sessions").await;
+    let item = list.json()["sessions"][0].clone();
+    assert_eq!(
+        (item["kind"].as_str(), item["package"].as_str(), item["reason"].as_str()),
+        (Some("package"), Some("demo"), Some("r")),
+        "R9: {item}"
+    );
+    let own = auth.sign_in(&user).await;
+    let signed = &own.body["session"];
+    assert!(signed["package"].is_null() && signed["reason"].is_null(), "the sign-in: {signed}");
+    assert!(signed.as_object().is_some_and(|view| view.contains_key("package") && view.contains_key("reason")), "{signed}");
+    let me = auth.http().with_bearer(&own.access_token).get("/api/auth/me").await.json();
+    assert!(me["session"]["package"].is_null() && me["session"]["reason"].is_null(), "R6 of a user: {me}");
+    assert_eq!(me["session"]["kind"], "user");
+    let list = auth.http().with_bearer(&own.access_token).get("/api/auth/sessions").await.json();
+    let rows = list["sessions"].as_array().cloned().unwrap_or_default();
+    let mine = rows.iter().find(|row| row["id"] == own.session.as_str()).unwrap_or_else(|| panic!("no own row: {list}"));
+    assert!(mine.as_object().is_some_and(|view| view.contains_key("package")) && mine["package"].is_null(), "R9 of a user: {mine}");
+    assert!(mine.as_object().is_some_and(|view| view.contains_key("reason")) && mine["reason"].is_null(), "R9 of a user: {mine}");
+}
+
 /// R9 with a package bearer shows only its own row; with the user's own bearer it shows both.
 #[tokio::test]
 async fn r9_shows_only_the_own_row() {

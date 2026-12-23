@@ -235,7 +235,7 @@ fn alice_in(kind: SessionKindValue, mfa: bool) -> User {
 /// The JSON of alice that server code must see: the id, the role and the session values, and no other key (no
 /// credential, token or secret of the session).
 fn alice_json(kind: &str, mfa: bool) -> String {
-    format!(r#"{{"id":"{}","role":"member","session":{{"kind":"{kind}","mfa":{mfa}}}}}"#, test_id("alice"))
+    format!(r#"{{"id":"{}","role":"member","session":{{"kind":"{kind}","mfa":{mfa},"package":null,"reason":null}}}}"#, test_id("alice"))
 }
 
 /// Ruling 4 of the merge of 3a into 1c: a guard and a `before` hook see their user with the same `session.kind` and
@@ -260,6 +260,20 @@ hooks.before('notes/notes', 'create', ({ user }) => { throw rejectWith('input', 
     match session.call_until(call, &mut MemoryTx::default(), far()) {
         Err(HookError::Rejected { message, .. }) => assert_eq!(message, alice_json("user", true)),
         other => panic!("expected the rejection of the before hook, got {other:?}"),
+    }
+    // A package session: its package and its reason (the package-sessions design, R4).
+    let package =
+        SessionValues { package: Some("demo".into()), reason: Some("r".into()), ..SessionValues::of(SessionKindValue::Package, false) };
+    let op = Op::Insert { collection: notes(), row: note("n", "t") };
+    match pool.guard(&mut session, &User { session: package, ..alice() }, "limits-test", &[op], &[None]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(
+            message,
+            format!(
+                r#"{{"id":"{}","role":"member","session":{{"kind":"package","mfa":false,"package":"demo","reason":"r"}}}}"#,
+                test_id("alice")
+            )
+        ),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
     }
 }
 
