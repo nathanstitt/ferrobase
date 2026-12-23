@@ -89,8 +89,9 @@ const LATER_ROUTES: [(&str, &str, &str); 1] = [("R54", "POST", "/app-passwords")
 /// events of a spec after part 1c, not events that are built later.
 const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
-/// The control ops that a later spec adds to the 22 of spec 26.2 (plan dav-1a, ruling 13).
-const LATER_OPS: [&str; 2] = ["app_password.list", "app_password.revoke"];
+/// The control ops that a later spec adds to the 22 of spec 26.2 (plan dav-1a, ruling 13; plan 9-2, ruling 30 and
+/// owner answer Q1).
+const LATER_OPS: [&str; 3] = ["app_password.list", "app_password.revoke", "user.password_reset_link"];
 
 /// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 54 rows, R1 to R54: the method and the path of
 /// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54.

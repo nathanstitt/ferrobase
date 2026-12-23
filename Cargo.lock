@@ -1746,6 +1746,8 @@ dependencies = [
  "ferrobase-pkg-mailproto",
  "ferrobase-push",
  "ferrobase-s3",
+ "ferrobase-shard-protocol",
+ "ferrobase-spawn",
  "ferrobase-sync",
  "ferrobase-testlog",
  "ferrobase-thumbs",
@@ -1951,6 +1953,7 @@ dependencies = [
  "nix 0.30.1",
  "serde",
  "serde_json",
+ "thiserror",
  "toml",
  "zeroize",
 ]
@@ -2021,6 +2024,7 @@ dependencies = [
  "data-encoding",
  "ed25519-dalek",
  "ferrobase-client-tls",
+ "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-listen",
@@ -2319,6 +2323,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-router"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "bytes",
+ "clap",
+ "ferrobase-config",
+ "ferrobase-data",
+ "ferrobase-log",
+ "ferrobase-router",
+ "ferrobase-shard-protocol",
+ "ferrobase-spawn",
+ "ferrobase-sync",
+ "ferrobase-testlog",
+ "ferrobase-tls",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "nix 0.30.1",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "ferrobase-s3"
 version = "0.0.1"
 dependencies = [
@@ -2350,10 +2391,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-shard-protocol"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrobase-spawn"
 version = "0.0.1"
 dependencies = [
  "ferrobase-testlog",
+ "nix 0.30.1",
  "tokio",
  "tracing",
  "tracing-subscriber",

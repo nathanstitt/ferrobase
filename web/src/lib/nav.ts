@@ -254,6 +254,11 @@ export const docsNav: DocSection[] = [
                 description: 'Run more than one org in one process.',
             },
             {
+                slug: 'the-router',
+                label: 'The router',
+                description: 'Run many orgs in shards behind one router.',
+            },
+            {
                 slug: 'restore-a-data-directory-ferrobase-data-new-id',
                 label: 'Restore a data directory',
                 description: 'Give a restored data directory a new id.',
