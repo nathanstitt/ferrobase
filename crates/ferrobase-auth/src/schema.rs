@@ -7,7 +7,8 @@
 //! A private table has no foreign key to `users`. The guard refuses each read of a private table outside the auth scope,
 //! and a foreign key makes SQLite read the child table for each delete of a `users` row: a delete by server code would
 //! then be refused. So the trigger `users_auth_change_delete` deletes the private rows of a user who goes, as the
-//! cascade of spec 5.2 would; its statements pass the guard as statements of a listed trigger.
+//! cascade of spec 5.2 would, and `users_auth_change_deleted` does the same for a row that takes the state "deleted"
+//! (spec 6a); their statements pass the guard as statements of a listed trigger.
 use ferrobase_data::{AuthGuard, Database, WriteError};
 use rusqlite::OptionalExtension;
 
@@ -118,7 +119,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS "_oauth_flows_code_hash" ON "_oauth_flows" ("c
 CREATE INDEX IF NOT EXISTS "_oauth_flows_expires_at" ON "_oauth_flows" ("expires_at");
 CREATE TABLE IF NOT EXISTS "_auth_events" (
     "id" INTEGER PRIMARY KEY, "at" INTEGER NOT NULL, "event" TEXT NOT NULL, "user" TEXT, "actor" TEXT, "session" TEXT,
-    "api_token" TEXT, "ip" TEXT NOT NULL, "user_agent" TEXT NOT NULL, "detail" TEXT NOT NULL
+    "api_token" TEXT, "ip" TEXT NOT NULL, "user_agent" TEXT NOT NULL, "detail" TEXT NOT NULL,
+    "subject_superuser" INTEGER NOT NULL CHECK ("subject_superuser" IN (0, 1)),
+    "impersonation" INTEGER NOT NULL CHECK ("impersonation" IN (0, 1))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS "_auth_events_user_at" ON "_auth_events" ("user", "at");
 CREATE INDEX IF NOT EXISTS "_auth_events_at" ON "_auth_events" ("at");
@@ -209,14 +212,21 @@ BEGIN SELECT RAISE(ABORT, 'last_owner'); END"#,
     (
         "users_auth_columns_insert",
         r#"CREATE TRIGGER "users_auth_columns_insert" BEFORE INSERT ON "users"
-WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NEW."username" IS NOT NULL)
+WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NEW."username" IS NOT NULL OR NEW."deleted" = 1)
  AND ferrobase_auth_scope() = 0
 BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
     ),
+    // A change of role and the loss of `superuser` change the trust in the account: on each path, in the commit of the
+    // change, each open mail token and the live OTP code of the user go (review 23, item 1; final review of 1c, item 5),
+    // so that a caller reads the effect after its own write. The change worker does the rest (sockets, impersonation).
     (
         "users_auth_change_role",
         r#"CREATE TRIGGER "users_auth_change_role" AFTER UPDATE OF "role" ON "users" WHEN OLD."role" IS NOT NEW."role"
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); END"#,
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role');
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+END"#,
     ),
     (
         // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
@@ -235,7 +245,11 @@ END"#,
     (
         "users_auth_change_superuser",
         r#"CREATE TRIGGER "users_auth_change_superuser" AFTER UPDATE OF "superuser" ON "users" WHEN OLD."superuser" = 1 AND NEW."superuser" = 0
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed'); END"#,
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed');
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+END"#,
     ),
     // The private rows of the user go too: the "cascade" of spec 5.2 (see the module documentation).
     (
@@ -255,6 +269,45 @@ BEGIN
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
+    ),
+    // The state "deleted" (spec 6a) keeps the row and does what `users_auth_change_delete` does for a removed row, on
+    // each path that sets it (only the auth scope can: `deleted` is a guarded column). Keep the two texts equal; the
+    // test of the private tables with a user column checks both.
+    (
+        "users_auth_change_deleted",
+        r#"CREATE TRIGGER "users_auth_change_deleted" AFTER UPDATE OF "deleted" ON "users" WHEN OLD."deleted" = 0 AND NEW."deleted" = 1
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'deleted');
+ DELETE FROM "_credentials" WHERE "user" = OLD."id";
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_pending" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+ DELETE FROM "_totp" WHERE "user" = OLD."id";
+ DELETE FROM "_recovery_codes" WHERE "user" = OLD."id";
+ DELETE FROM "_api_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
+ DELETE FROM "_push_devices" WHERE "user" = OLD."id";
+ UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
+ "family_key" = NULL WHERE "user" = OLD."id";
+END"#,
+    ),
+    // Deleted is final (spec 6a), on each path, the auth scope included: a deleted row never gets its power, its
+    // address, its sign-in name or a verified mark back. Only `name` and the app's extra fields change.
+    (
+        "users_deleted_final",
+        r#"CREATE TRIGGER "users_deleted_final" BEFORE UPDATE ON "users"
+WHEN OLD."deleted" = 1 AND (NEW."deleted" IS NOT OLD."deleted" OR NEW."disabled" IS NOT OLD."disabled"
+ OR NEW."superuser" IS NOT OLD."superuser" OR NEW."role" IS NOT OLD."role" OR NEW."email" IS NOT OLD."email"
+ OR NEW."username" IS NOT OLD."username" OR NEW."email_verified" IS NOT OLD."email_verified")
+BEGIN SELECT RAISE(ABORT, 'user_deleted'); END"#,
+    ),
+    // Outside the auth scope no statement removes a `users` row (spec 6a, Q3): a delete is the state "deleted", and only
+    // the purge of the seeds removes a row, in the scope. `INSERT OR REPLACE` deletes the old row first (ruling R-i), so
+    // it is refused too.
+    (
+        "users_no_raw_delete",
+        r#"CREATE TRIGGER "users_no_raw_delete" BEFORE DELETE ON "users" WHEN ferrobase_auth_scope() = 0
+BEGIN SELECT RAISE(ABORT, 'user_delete_refused'); END"#,
     ),
     // The length of a group name (1 to 100 characters, counted in characters): the schema builder has no length option.
     // The refusal is `invalid_row` (`CHECK_TRIGGER_MESSAGES` in `ferrobase-data`).
@@ -293,6 +346,9 @@ pub const PRIVATE_OBJECTS: &[&str] = &[
     "users_auth_change_disabled",
     "users_auth_change_superuser",
     "users_auth_change_delete",
+    "users_auth_change_deleted",
+    "users_deleted_final",
+    "users_no_raw_delete",
     "user_groups_name_check_insert",
     "user_groups_name_check_update",
     "app_passwords_revoke",
@@ -309,8 +365,9 @@ const CORE_TABLE_TRIGGERS: &[(&str, &str)] = &[
 /// The guard of the writer and the readers (spec 5.5).
 pub const AUTH_GUARD: AuthGuard = AuthGuard {
     private_tables: PRIVATE_TABLES,
-    // Sign-in reads the names in `_credentials`, so only auth writes `email` and `username`, in both tables at once.
-    users_columns: &["superuser", "disabled", "email", "username"],
+    // Sign-in reads the names in `_credentials`, so only auth writes `email` and `username`, in both tables at once. Only
+    // the delete op of auth sets `deleted` (spec 6a).
+    users_columns: &["superuser", "disabled", "email", "username", "deleted"],
     changes_table: "_auth_changes",
     marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,
@@ -372,6 +429,30 @@ pub fn install(db: &Database) -> AuthResult<()> {
         }
         drop(other);
         tx.execute_batch(TABLES)?;
+        // `CREATE TABLE IF NOT EXISTS` keeps a table of an older shape. The product has no upgrade path: such a table
+        // stops the start (the plan of the read by managers, ruling 6).
+        let marked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_auth_events') \
+             WHERE name = 'subject_superuser' AND type = 'INTEGER' AND \"notnull\" = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !marked {
+            return Err(WriteError::Storage(
+                "the table _auth_events has an older shape (no subject_superuser); start with a new data directory".into(),
+            ));
+        }
+        let impersonation: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_auth_events') \
+             WHERE name = 'impersonation' AND type = 'INTEGER' AND \"notnull\" = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !impersonation {
+            return Err(WriteError::Storage(
+                "the table _auth_events has an older shape (no impersonation); start with a new data directory".into(),
+            ));
+        }
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {
             // A database that is older than the table has none yet when `install` runs before the core migrations: at a

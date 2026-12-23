@@ -1,10 +1,10 @@
 //! A write with `before` hooks and no JS: one closure is the `before` hook of each create and update of the given
 //! collections. It takes the record to store and gives the record to store back, or an error.
-use std::time::Instant;
+use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Origin, Row,
-    TxServer, User, WriteError,
+    Authority, CollectionName, Database, HookCall, HookDeadline, HookError, HookInput, HookOutcome, HookReply, HookSession, HookTable, Op,
+    Operation, Origin, Row, TxServer, User, WriteError,
 };
 
 /// The hook: the record in, the record to store out.
@@ -20,11 +20,12 @@ impl HookSession for BeforeHook {
         &self.table
     }
 
-    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-        match call.input {
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        let reply = match call.input {
             HookInput::Before { record, .. } => (self.hook)(record).map(HookReply::Record),
             _ => Ok(HookReply::Done),
-        }
+        };
+        HookOutcome { reply, cpu: Duration::ZERO }
     }
 }
 
@@ -75,7 +76,7 @@ pub fn write_with(
     ops: Vec<Op>,
     session: Box<dyn HookSession>,
 ) -> Result<u64, WriteError> {
-    let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new(String::new(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user.clone()), origin, key, ops, Some(session)).map(|written| written.seq)
 }
 

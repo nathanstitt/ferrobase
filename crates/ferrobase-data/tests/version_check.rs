@@ -62,7 +62,7 @@ fn id(name: &str) -> RowId {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(String::new(), None)
 }
 
 fn insert(name: &str, owner: &User, title: &str) -> Op {

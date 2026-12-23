@@ -166,7 +166,7 @@ impl CertResolver {
 
 impl ResolvesServerCert for CertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let alpn: Vec<&[u8]> = client_hello.alpn().map(Iterator::collect).unwrap_or_default();
+        let alpn: Vec<&[u8]> = client_hello.alpn().map_or_default(Iterator::collect);
         let name = client_hello.server_name().map(normalise);
         // A validation certificate goes to a client that offers `acme-tls/1` and nothing else, and to no other client.
         if alpn == [ACME_TLS_ALPN] {

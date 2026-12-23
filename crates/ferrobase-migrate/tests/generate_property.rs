@@ -247,8 +247,7 @@ fn backfill_for(b: &Schema, a_rows: &Rows, mapping: &Mapping, path: &str, p: &mu
         },
         FieldType::Relation { target, .. } => {
             let source = mapping.tables.get(&target.table()).cloned().unwrap_or_else(|| target.table());
-            let ids: Vec<String> =
-                a_rows.get(&source).map(|rows| rows.iter().map(|r| text_of(&r["id"]).to_string()).collect()).unwrap_or_default();
+            let ids: Vec<String> = a_rows.get(&source).map_or_default(|rows| rows.iter().map(|r| text_of(&r["id"]).to_string()).collect());
             json(if ids.is_empty() { "missing".to_string() } else { p.pick(&ids).clone() }.into())
         }
     };

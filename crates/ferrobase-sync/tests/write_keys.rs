@@ -4,11 +4,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use std::time::Instant;
+use std::time::Duration;
 
 use ferrobase_data::{
-    Busy, CollectionName, Database, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Row, ServerCode,
-    TxServer, User, Value, WriteError, WriteKey,
+    Busy, CollectionName, Database, HookCall, HookDeadline, HookError, HookInput, HookOutcome, HookReply, HookSession, HookTable, Op,
+    Operation, Row, ServerCode, TxServer, User, Value, WriteError, WriteKey,
 };
 use ferrobase_sync::test_support::{Client, TestServer, start_with_server_code, test_id};
 use serde_json::{Value as Json, json};
@@ -61,7 +61,13 @@ impl HookSession for CountingSession {
         &self.table
     }
 
-    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: self.answer(call), cpu: Duration::ZERO }
+    }
+}
+
+impl CountingSession {
+    fn answer(&self, call: HookCall) -> Result<HookReply, HookError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let HookInput::Before { record, .. } = call.input else { return Ok(HookReply::Done) };
         match record.get("title") {
@@ -245,8 +251,8 @@ impl HookSession for EmptySession {
         &self.0
     }
 
-    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-        Ok(HookReply::Done)
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+        HookOutcome { reply: Ok(HookReply::Done), cpu: Duration::ZERO }
     }
 }
 

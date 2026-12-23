@@ -49,7 +49,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "codes-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("codes-test".into(), None)
 }
 
 /// A MAC of 32 equal bytes: the tests name a code by this byte.

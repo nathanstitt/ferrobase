@@ -2,14 +2,16 @@
 //! (docs/specs/2026-12-06-js-runtime-3-design.md, section 7.4).
 //!
 //! The engine does not poll the interrupt handler in these native loops. A load that reaches one ends with `Timeout`
-//! after the limit plus the grace (`THREAD_GRACE`), and its thread is abandoned. Closing the class needs an engine
+//! after the wall backstop of the load (two times its limit) plus the grace (`THREAD_GRACE`), and its thread is
+//! abandoned. Closing the class needs an engine
 //! patch or a separate process: the owner decides. The table below records each known row with its class; the test
 //! fails when a row changes class in either direction, so that an engine upgrade that closes (or opens) a row is seen.
 //!
 //! Each call runs in its own child process of this test binary: an abandoned thread keeps one core busy until its
 //! process ends, so it must not slow the next rows. Four children run at one time. Each child has a watchdog: if a step
 //! never returns, the child exits with status 3, so that a failure is a failed test and not a run that hangs. The table
-//! test takes about one minute (each abandoned row costs its limit of 1 s plus the grace of 2 s).
+//! test takes about one minute (each abandoned row costs the wall backstop of its limit of 1 s, 2 s, plus the grace of
+//! 2 s; a row that runs on the CPU ends at its CPU limit of 1 s).
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -86,7 +88,12 @@ fn a_load_in_a_native_loop_past_the_limit_abandons_the_thread() {
         // This test proves the host's abandon path only; each_native_loop_of_the_engine_has_its_known_class proves that a native join ignores the interrupt.
         ferrobase_js::time_interrupts_off_for_tests(true);
         let counts = EngineCounts::new();
-        let result = start_counted(&bundle(&format!("{NATIVE_LOOP}a.join('')\n")), &short_limit(), &counts);
+        // The code before the native loop uses microseconds of CPU, and the CPU limit of the load counts only from the
+        // entry module, so no limit ends the load before the loop, also on a loaded machine. The wall backstop
+        // (2 x 500 ms) is large against a delay of the OS scheduler. So the load reaches the loop, which never polls,
+        // and the host abandons the thread after the backstop plus the grace.
+        let settings = RuntimeSettings { load_limit: Duration::from_millis(500), ..RuntimeSettings::default() };
+        let result = start_counted(&bundle(&format!("{NATIVE_LOOP}a.join('')\n")), &settings, &counts);
         let code = result.err().map_or("loaded", |error| error.code());
         println!("RESULT {code} {}", counts.abandoned());
         return;

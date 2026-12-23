@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{PackageName, Peers, Schema};
+use ferrobase_data::{AUDIT_REGISTRATION, AuditRegistration, AuditSet, PackageName, Peers, Schema};
 use ferrobase_js::Catalogue;
 
 use crate::manifest::{
@@ -18,13 +18,16 @@ const MAX_ENTRIES: usize = 256;
 const MAX_PATH_SEGMENTS: usize = 8;
 /// The most bytes of a top-level path.
 const MAX_PATH_BYTES: usize = 64;
+/// The most audit decls of a Rust package.
+const MAX_AUDIT_DECLS: usize = 64;
 /// The first line of each migration file (fact C12).
 const MIGRATION_HEADER: &str = "-- ferrobase migration, format 1";
 
 /// One setting or secret of a Rust package (spec 12.2). The full key is `pkg.<package>.<key>`.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyDecl {
-    /// The short key, `^[a-z][a-zA-Z0-9]{0,47}$`.
+    /// The short key: 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`). The registry of
+    /// the settings refuses a key below another key (`relay` with `relay.host`).
     pub key: &'static str,
     /// The type (a secret is a text; its `key_type` is `ConfigType::String`).
     pub key_type: ConfigType,
@@ -94,8 +97,12 @@ pub struct PackageDecl {
     pub required: &'static [&'static str],
     /// The listener names; `compile_rust` copies them to `capabilities.listen`.
     pub listeners: &'static [ListenerDecl],
-    /// Such as `/.well-known/caldav` (ruling 13).
+    /// Such as `/.well-known/caldav` (ruling 13). A request goes to the package when its path is one of these paths or is
+    /// below one, except for a path of `exact_paths`.
     pub top_level_paths: &'static [&'static str],
+    /// The paths of `top_level_paths` that take only themselves, such as `/mail/config-v1.1.xml` (ruling 62 of plan
+    /// mail-2): a path below one goes to the app.
+    pub exact_paths: &'static [&'static str],
     /// For the operator's view (spec 16.4); no grant.
     pub capabilities: CapabilitiesDecl,
     /// True when `RustPackage::seed` gives a seed (plan 4d, ruling 24). The decl says it because the binary reads it before
@@ -107,6 +114,21 @@ pub struct PackageDecl {
     /// The private tables that hold values sealed with a package key (ruling 4 of plan mail-1b): a master key rotation
     /// seals them again, `secrets.reset` removes them, and a start with no key file stops when one is there.
     pub wrapped_tables: &'static [WrappedTable],
+    /// The collections of this package whose changes the core audit log records (design of the audit log, section 3.1).
+    pub audit: &'static [AuditDecl],
+}
+
+/// One collection of a Rust package that the audit log records: each commit that changes one of its records writes one
+/// row of the core collection `audit`, with the old and the new value of each field of `fields` that changed.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditDecl {
+    /// The short name of a collection of this package.
+    pub collection: &'static str,
+    /// The fields to record. At least 1, at most 64.
+    pub fields: &'static [&'static str],
+    /// A required relation field of the collection. After the record is deleted, its audit rows are readable by each
+    /// user who can read the row that this field names. `None`: only a superuser reads them.
+    pub parent: Option<&'static str>,
 }
 
 /// One private table of a Rust package that holds values sealed with a package key (ruling 4 of plan mail-1b). The
@@ -220,7 +242,8 @@ pub fn compile_rust(decl: &PackageDecl) -> Result<CompiledManifest, ManifestErro
     check_registries(&ctx, decl)?;
     check_listeners(&ctx, decl)?;
     check_paths(&ctx, decl)?;
-    check_schema(&ctx, decl, &peer_versions)?;
+    let schema = check_schema(&ctx, decl, &peer_versions)?;
+    check_audit(&ctx, decl, schema.as_ref())?;
     check_migrations(&ctx, decl)?;
     let fetch = decl.capabilities.fetch.iter().map(|host| (*host).to_string()).collect();
     let listen = decl.listeners.iter().map(|listener| listener.name.to_string()).collect();
@@ -287,6 +310,8 @@ fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>
             .collect(),
         help: client.help.map(str::to_string),
         help_tokens,
+        slot_types: BTreeMap::new(),
+        slots: BTreeMap::new(),
     };
     check_client(ctx, &parts, config)?;
     let native_modules = check_native_modules(ctx, client.native_modules.iter().map(|module| (*module).to_string()).collect())?;
@@ -512,7 +537,8 @@ fn check_listeners(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     Ok(())
 }
 
-/// Ruling 13: `/` and 1 to 8 segments of `[a-z0-9._-]`, none of them `.` or `..`, at most 64 bytes, no `/` at the end. The
+/// Ruling 13 (and ruling 38 of plan mail-2): `/` and 1 to 8 segments of `[A-Za-z0-9._-]`, none of them `.` or `..`, at most
+/// 64 bytes, no `/` at the end. The match of a request is exact, so a path that differs only in case is another path. The
 /// binary checks a claimed path (a shared path) with the same rule.
 #[must_use]
 pub fn is_top_level_path(path: &str) -> bool {
@@ -521,7 +547,7 @@ pub fn is_top_level_path(path: &str) -> bool {
     path.len() <= MAX_PATH_BYTES
         && segments.len() <= MAX_PATH_SEGMENTS
         && segments.iter().all(|segment| {
-            !matches!(*segment, "" | "." | "..") && segment.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            !matches!(*segment, "" | "." | "..") && segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         })
 }
 
@@ -534,7 +560,7 @@ fn check_paths(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
     for path in decl.top_level_paths {
         if !is_top_level_path(path) {
             return Err(fail(format!(
-                "\"{}\" is not a path of 1 to {MAX_PATH_SEGMENTS} segments of a-z, 0-9, ., _ and - (at most {MAX_PATH_BYTES} bytes, no / at the end)",
+                "\"{}\" is not a path of 1 to {MAX_PATH_SEGMENTS} segments of A-Z, a-z, 0-9, ., _ and - (at most {MAX_PATH_BYTES} bytes, no / at the end)",
                 clip(path)
             )));
         }
@@ -542,11 +568,21 @@ fn check_paths(ctx: &Ctx, decl: &PackageDecl) -> Checked<()> {
             return Err(fail(format!("\"{}\" is given two times", clip(path))));
         }
     }
+    let mut exact = BTreeSet::new();
+    for path in decl.exact_paths {
+        if !seen.contains(path) {
+            return Err(ctx.err("manifest_path", "exactPaths", format!("\"{}\" is not in topLevelPaths", clip(path))));
+        }
+        if !exact.insert(*path) {
+            return Err(ctx.err("manifest_path", "exactPaths", format!("\"{}\" is given two times", clip(path))));
+        }
+    }
     Ok(())
 }
 
-fn check_schema(ctx: &Ctx, decl: &PackageDecl, peer_versions: &BTreeMap<String, String>) -> Checked<()> {
-    let Some(json) = decl.schema else { return Ok(()) };
+/// The schema of the package alone, or `None` when it has none.
+fn check_schema(ctx: &Ctx, decl: &PackageDecl, peer_versions: &BTreeMap<String, String>) -> Checked<Option<Schema>> {
+    let Some(json) = decl.schema else { return Ok(None) };
     let fail = |message: String| ctx.err("manifest_schema", "schema", message);
     let name = PackageName::parse(decl.name).map_err(|error| fail(error.to_string()))?;
     let mut required = BTreeSet::new();
@@ -554,8 +590,38 @@ fn check_schema(ctx: &Ctx, decl: &PackageDecl, peer_versions: &BTreeMap<String, 
         required.insert(PackageName::parse(peer).map_err(|error| fail(error.to_string()))?);
     }
     Schema::from_compiled_with_peers(&name, json, &Peers { required, optional: BTreeSet::new() })
-        .map(|_| ())
+        .map(Some)
         .map_err(|error| fail(error.to_string()))
+}
+
+/// The registrations of the audit log of `decl`, in order, as the package `package`.
+#[must_use]
+pub fn audit_registrations(package: &PackageName, decl: &PackageDecl) -> Vec<AuditRegistration> {
+    decl.audit
+        .iter()
+        .map(|audit| AuditRegistration {
+            package: package.clone(),
+            collection: audit.collection.to_string(),
+            fields: audit.fields.iter().map(|field| (*field).to_string()).collect(),
+            parent: audit.parent.map(str::to_string),
+        })
+        .collect()
+}
+
+/// The checks of the audit decls of `decl` against `schema`, the schema of the package alone (design of the audit log,
+/// section 3.3): `audit_registration` with the reason. The read rule of a built-in target of a parent is not in it, so
+/// the start checks the decls again with the merged schema.
+fn check_audit(ctx: &Ctx, decl: &PackageDecl, schema: Option<&Schema>) -> Checked<()> {
+    let fail = |message: String| ctx.err(AUDIT_REGISTRATION, "audit", message);
+    if decl.audit.is_empty() {
+        return Ok(());
+    }
+    if decl.audit.len() > MAX_AUDIT_DECLS {
+        return Err(fail(format!("the package has {} audit decls; it has at most {MAX_AUDIT_DECLS}", decl.audit.len())));
+    }
+    let name = PackageName::parse(decl.name).map_err(|error| fail(error.to_string()))?;
+    let empty = Schema::default();
+    AuditSet::checked(schema.unwrap_or(&empty), &audit_registrations(&name, decl)).map(|_| ()).map_err(|error| fail(error.reason))
 }
 
 /// `^[0-9]{4}_[a-z0-9_]+\.sql$`; the number.

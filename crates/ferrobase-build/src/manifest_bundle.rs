@@ -93,7 +93,7 @@ impl Plugin for ManifestPlugin {
         if !Path::new(&importer).starts_with(&self.package) {
             return Err(self.refuse(&importer, args.specifier));
         }
-        match resolve_in_root(ctx, args, &importer, &self.package, &self.reads).await? {
+        match resolve_in_root(ctx, args, &importer, &self.app, &self.package, &self.reads).await? {
             Ok(resolved) => Ok(resolved),
             Err(Refusal::Import { importer, import }) => Err(self.refuse(&importer, &import)),
             Err(Refusal::Outside { file }) => {

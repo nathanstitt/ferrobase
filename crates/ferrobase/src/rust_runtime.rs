@@ -13,7 +13,7 @@ use axum::response::Response;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::service::Auth;
 use ferrobase_config::{Layers, Registry};
-use ferrobase_convert::service::Convert;
+use ferrobase_convert::service::{BackgroundGate, Convert};
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::{Busy, Database, HookSession, Op, PackageName, Row, ServerCode, User, WriteError};
@@ -65,7 +65,7 @@ pub enum RustRoute {
 pub struct RustRoutes {
     by_name: Arc<BTreeMap<String, RustRoute>>,
     /// Each declared top-level path with the package that declared it.
-    top_level: Arc<Vec<(String, String)>>,
+    top_level: Arc<Vec<DeclaredPath>>,
     /// Each installed Rust package of the start, active or inactive, in dependency order: the packages whose claimed paths
     /// the top-level dispatch reads (plan dav-1c, ruling 9).
     claimers: Arc<Claimers>,
@@ -80,6 +80,41 @@ pub type RoutesSource = Arc<dyn Fn() -> RustRoutes + Send + Sync>;
 /// True when `path` is `declared` or lies below it (ruling 13).
 pub(crate) fn belongs(path: &str, declared: &str) -> bool {
     path.strip_prefix(declared).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// One declared top-level path of a Rust package (ruling 13). An `exact` path (`PackageDecl::exact_paths`, ruling 62 of
+/// plan mail-2) takes only itself; each other path takes itself and the paths below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredPath {
+    /// The path, such as `/.well-known/caldav`.
+    pub path: String,
+    /// The package that declared it.
+    pub package: String,
+    /// True when the path takes only itself.
+    pub exact: bool,
+}
+
+impl DeclaredPath {
+    /// The declared top-level paths of `decl`, for the package `package`.
+    #[must_use]
+    pub fn of(package: &str, decl: &PackageDecl) -> Vec<DeclaredPath> {
+        decl.top_level_paths
+            .iter()
+            .map(|path| DeclaredPath { path: (*path).to_string(), package: package.to_string(), exact: decl.exact_paths.contains(path) })
+            .collect()
+    }
+}
+
+/// True when the request `path` goes to the declared top-level path `declared`: an exact path takes only itself, and each
+/// other path takes itself and the paths below it ([`belongs`]).
+pub(crate) fn served_by(path: &str, declared: &str, exact: bool) -> bool {
+    if exact { path == declared } else { belongs(path, declared) }
+}
+
+/// True when one request path can go to both paths: each path takes the paths below it unless it is exact. So an exact
+/// path overlaps another path only when that path is equal to it, or takes the paths below it and lies above it.
+pub(crate) fn overlaps_declared(a: &str, a_exact: bool, b: &str, b_exact: bool) -> bool {
+    served_by(a, b, b_exact) || served_by(b, a, a_exact)
 }
 
 /// `path` with its dot segments removed (RFC 3986, section 5.2.4). A segment that is `.` or `..` after the decoding of
@@ -165,7 +200,7 @@ fn uri_with_path(uri: &axum::http::Uri, path: &str) -> Option<axum::http::Uri> {
 
 /// True when one of the paths belongs to the other.
 pub(crate) fn overlaps(a: &str, b: &str) -> bool {
-    belongs(a, b) || belongs(b, a)
+    overlaps_declared(a, false, b, false)
 }
 
 impl RustRoutes {
@@ -175,16 +210,15 @@ impl RustRoutes {
         self.by_name.get(name)
     }
 
-    /// The route of the declared top-level path that `path` belongs to.
+    /// The route of the declared top-level path that serves `path` ([`served_by`]).
     #[must_use]
     pub fn top_level(&self, path: &str) -> Option<&RustRoute> {
-        let (_, package) = self.top_level.iter().find(|(declared, _)| belongs(path, declared))?;
-        self.by_name.get(package)
+        self.by_name.get(self.top_level_owner(path)?)
     }
 
-    /// The package whose declared top-level path `path` belongs to.
+    /// The package whose declared top-level path serves `path` ([`served_by`]).
     fn top_level_owner(&self, path: &str) -> Option<&str> {
-        self.top_level.iter().find(|(declared, _)| belongs(path, declared)).map(|(_, package)| package.as_str())
+        self.top_level.iter().find(|declared| served_by(path, &declared.path, declared.exact)).map(|declared| declared.package.as_str())
     }
 
     /// The packages whose claims these routes serve.
@@ -198,14 +232,15 @@ impl RustRoutes {
     }
 
     /// Each declared top-level path with the package that declared it.
-    pub(crate) fn declared(&self) -> &[(String, String)] {
+    pub(crate) fn declared(&self) -> &[DeclaredPath] {
         &self.top_level
     }
 
-    /// Sends `request` to `route`: a router gets it with its full path; an inactive package answers 503.
+    /// Sends `request` to `route`: a router gets it with its full path and with no parameter of an outer route
+    /// ([`crate::outer_route::without_outer_route`]); an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
-            RustRoute::Active(router) => match router.clone().oneshot(request).await {
+            RustRoute::Active(router) => match router.clone().oneshot(crate::outer_route::without_outer_route(request)).await {
                 Ok(response) => response,
                 Err(never) => match never {},
             },
@@ -217,15 +252,15 @@ impl RustRoutes {
     /// is inactive with `restart_needed` until the next start, and each package of `removed` has no route and no claim. A
     /// package of `installed` claims no path until the next start (plan dav-1c, ruling 9).
     #[must_use]
-    pub fn after_operation(&self, installed: &[(String, Vec<String>)], removed: &[String]) -> RustRoutes {
+    pub fn after_operation(&self, installed: &[(String, Vec<DeclaredPath>)], removed: &[String]) -> RustRoutes {
         let mut by_name: BTreeMap<String, RustRoute> =
             self.by_name.iter().filter(|(name, _)| !removed.contains(name)).map(|(name, route)| (name.clone(), route.clone())).collect();
-        let mut top_level: Vec<(String, String)> =
-            self.top_level.iter().filter(|(_, package)| !removed.contains(package)).cloned().collect();
+        let mut top_level: Vec<DeclaredPath> =
+            self.top_level.iter().filter(|declared| !removed.contains(&declared.package)).cloned().collect();
         for (name, paths) in installed {
             by_name.insert(name.clone(), RustRoute::Inactive { missing: Vec::new(), restart_needed: true });
-            top_level.retain(|(_, package)| package != name);
-            top_level.extend(paths.iter().map(|path| (path.clone(), name.clone())));
+            top_level.retain(|declared| &declared.package != name);
+            top_level.extend(paths.iter().cloned());
         }
         let claimers: Claimers = self.claimers.iter().filter(|(name, _)| !removed.contains(name)).cloned().collect();
         RustRoutes { by_name: Arc::new(by_name), top_level: Arc::new(top_level), claimers: Arc::new(claimers), peers: self.peers.clone() }
@@ -354,25 +389,30 @@ impl TopLevel {
         Ok(self.serve(route, &claim.package, request).await)
     }
 
-    /// The answer of `route` for `request`, after the throttle and the transport rule (`admit_request`).
-    async fn serve(&self, route: &RustRoute, package: &str, request: Request) -> Response {
-        let refusal = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
-            None => Some(routes_http::refuse(500, "server_error", "the server could not answer this request")),
-            Some(ConnectInfo(peer)) => self.refusal(&request, peer.ip()),
+    /// The answer of `route` for `request`, after the throttle and the transport rule (`admit_request`). The request that
+    /// the package gets has the client address of the server as an extension ([`ferrobase_js::ClientAddress`]).
+    async fn serve(&self, route: &RustRoute, package: &str, mut request: Request) -> Response {
+        let admitted = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
+            None => Err(Box::new(routes_http::refuse(500, "server_error", "the server could not answer this request"))),
+            Some(ConnectInfo(peer)) => self.admitted(&request, peer.ip()),
         };
-        let response = match refusal {
+        let response = match admitted {
             // The package reads its body itself; a refusal leaves it unread, so the layer reads the rest for a while and the
             // connection closes after the answer (as for the routes of `/api/<package>`).
-            Some(refusal) => {
+            Err(refusal) => {
                 let clock: Arc<dyn ferrobase_data::Clock> = Arc::new(ferrobase_data::SystemClock);
-                files_http::finish_unread(&clock, Some(request.into_body()), refusal)
+                files_http::finish_unread(&clock, Some(request.into_body()), *refusal)
             }
-            None => RustRoutes::answer(route, package, request).await,
+            Ok(client) => {
+                // The package reads the client address of the server; it does not compute one of its own.
+                request.extensions_mut().insert(routes_http::client_of(client));
+                RustRoutes::answer(route, package, request).await
+            }
         };
         routes_http::finish(response).await
     }
 
-    fn refusal(&self, request: &Request, peer: IpAddr) -> Option<Response> {
+    fn admitted(&self, request: &Request, peer: IpAddr) -> Result<IpAddr, Box<Response>> {
         routes_http::admit_request(self.caller.as_ref(), &self.plain_http, request.headers(), request.extensions(), peer)
     }
 }
@@ -520,23 +560,26 @@ impl RustRunning {
 /// # Errors
 /// `path_conflict` with the two paths and their owners.
 pub fn check_paths(app: &App) -> anyhow::Result<()> {
-    let mut taken: Vec<(&str, &str)> = CORE_PATH_PREFIXES.iter().map(|prefix| (*prefix, "the core")).collect();
+    let mut taken: Vec<(&str, &str, bool)> = CORE_PATH_PREFIXES.iter().map(|prefix| (*prefix, "the core", false)).collect();
     for package in app.packages.iter().filter_map(|package| package.rust()) {
         let decl = package.decl();
         for path in decl.top_level_paths {
+            let exact = decl.exact_paths.contains(path);
             if is_refused_path(path) || is_bundle_path(path) {
                 bail!(
                     "path_conflict: the path {path} of the package {} is a path that `dev` answers for the native client of React Native",
                     decl.name
                 );
             }
-            if let Some((other, owner)) = taken.iter().find(|(other, _)| overlaps(path, other)) {
+            if let Some((other, owner, _)) =
+                taken.iter().find(|(other, _, other_exact)| overlaps_declared(path, exact, other, *other_exact))
+            {
                 bail!(
                     "path_conflict: the path {path} of the package {} and the path {other} of {owner} overlap: a path and each path below it belong to one owner",
                     decl.name
                 );
             }
-            taken.push((path, decl.name));
+            taken.push((path, decl.name, exact));
         }
     }
     Ok(())
@@ -610,6 +653,9 @@ pub struct RustStart<'a> {
     /// The one convert service of the process or of the dev session: each package gets this handle, never a new service
     /// (`PackageContext::convert`).
     pub convert: Arc<Convert>,
+    /// The org gate of the backend (ruling 24 of plan mail-2): each package of this start gets a clone of it, so the
+    /// background calls of the org run one at a time. It is made one time for each backend, never here.
+    pub convert_background: BackgroundGate,
     /// The supervisor of an org of a shard (plan 9-1, rulings 19, 20 and 22); `None` for `serve` and `dev`. With a
     /// supervisor, each context sends its events to it, and each listener that an active package declares is a bound
     /// listener with a channel source and no socket ([`RustRunning::doors`]); `listeners` is then empty.
@@ -641,6 +687,10 @@ impl ServerCode for PinnedCode {
 
     fn pinned(&self) -> Option<(Arc<dyn ServerCode>, u64)> {
         Some((self.code.clone(), self.generation))
+    }
+
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        self.code.seat_session()
     }
 }
 
@@ -830,6 +880,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
         channels,
         publisher,
         convert,
+        convert_background,
         supervised,
     } = start;
     let mut doors = BTreeMap::new();
@@ -878,7 +929,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             state.state.as_str(),
             if state.missing.is_empty() { String::new() } else { format!("; no value for {}", state.missing.join(", ")) }
         );
-        top_level.extend(decl.top_level_paths.iter().map(|path| ((*path).to_owned(), package.name.to_string())));
+        top_level.extend(DeclaredPath::of(&package.name.to_string(), decl));
         if state.missing.is_empty() {
             let scope = PackageScope {
                 package: package.name.clone(),
@@ -930,7 +981,7 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             })
             .with_bound(bound)
             .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels))
-            .with_convert(PackageConvert::new(convert.clone()));
+            .with_convert(PackageConvert::new(convert.clone(), convert_background.clone()));
             let context = match &tls {
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
                 None => context,
@@ -1060,12 +1111,12 @@ mod tests {
     use ferrobase_packages::rust::{ListenerDecl, ListenerTls};
     use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
 
-    use ferrobase_convert::service::{Convert, ConvertSettings, WorkerCommand};
+    use ferrobase_convert::service::{BackgroundGate, Convert, ConvertSettings, WorkerCommand};
 
     use super::RustFunctions;
     use super::{
-        Activity, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name, normalize_dot_segments,
-        start_rust_packages,
+        Activity, DeclaredPath, RoutesSource, RustRoute, RustRoutes, RustRunning, RustStart, TopLevel, check_paths, default_name,
+        normalize_dot_segments, start_rust_packages,
     };
     use super::{ChannelPublisher, RustChannels};
     use crate::app::App;
@@ -1087,11 +1138,18 @@ mod tests {
             required: &[],
             listeners: &[],
             top_level_paths: paths,
+            exact_paths: &[],
             capabilities: CapabilitiesDecl { fetch: &[], sql: false },
             has_seed: false,
             client: None,
             wrapped_tables: &[],
+            audit: &[],
         }
+    }
+
+    /// `decl` with the paths `exact` taken as exact paths.
+    const fn decl_exact(name: &'static str, paths: &'static [&'static str], exact: &'static [&'static str]) -> PackageDecl {
+        PackageDecl { exact_paths: exact, ..decl(name, paths) }
     }
 
     /// A publisher with no hub: the tests of this module publish nothing.
@@ -1233,6 +1291,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
@@ -1300,10 +1359,11 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
-        let text = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
+        let text = result.err().map_or_default(|error| format!("{error:#}"));
         assert!(text.contains("channel_name_taken") && text.contains("chtwins.same"), "the start fails: {text}");
         assert!(ends.lock().unwrap().is_empty(), "no package started, so none ended");
     }
@@ -1351,6 +1411,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
@@ -1458,6 +1519,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await
@@ -1583,6 +1645,7 @@ mod tests {
             channels: RustChannels::default(),
             publisher: Arc::new(NoPublisher),
             convert: unused_convert(),
+            convert_background: BackgroundGate::new(),
             supervised: None,
         })
         .await;
@@ -1673,11 +1736,61 @@ mod tests {
         check_paths(&app).expect("a name that starts like a core path is no conflict");
     }
 
+    // A fictional package: `/feeds` is exact with no dot in it, and `/files.d` takes the paths below it with a dot in it.
+    const FEEDS: PackageDecl = decl_exact("feeds", &["/feeds", "/files.d"], &["/feeds"]);
+    const FEEDS_BELOW: PackageDecl = decl("feedsbelow", &["/feeds/news"]);
+    const FEEDS_ABOVE: PackageDecl = decl_exact("feedsabove", &["/hub"], &["/hub"]);
+    const FEEDS_UNDER: PackageDecl = decl("feedsunder", &["/hub/feed"]);
+    const FEEDS_TOO: PackageDecl = decl_exact("feedstoo", &["/feeds"], &["/feeds"]);
+    const FILES_BELOW: PackageDecl = decl_exact("filesbelow", &["/files.d/x"], &["/files.d/x"]);
+
+    /// Ruling 62 of plan mail-2: each declared path goes by its flag, not by its form. The exact path `/feeds` takes only
+    /// itself; the path `/files.d` (a dot, no flag) takes itself and the paths below it.
+    #[test]
+    fn an_exact_path_takes_only_itself() {
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("feeds".to_string(), RustRoute::Active(axum::Router::new()))])),
+            top_level: Arc::new(DeclaredPath::of("feeds", &FEEDS)),
+            ..Default::default()
+        };
+        for (path, owner) in [
+            ("/feeds", Some("feeds")),
+            ("/feeds/news", None),
+            ("/feedsx", None),
+            ("/files.d", Some("feeds")),
+            ("/files.d/x", Some("feeds")),
+            ("/files.dx", None),
+        ] {
+            assert_eq!(routes.top_level_owner(path), owner, "{path}");
+            assert_eq!(routes.top_level(path).is_some(), owner.is_some(), "{path}");
+        }
+    }
+
+    /// The start check of the paths (ruling 62 of plan mail-2): an exact path overlaps another path only when that path is
+    /// equal to it, or takes the paths below it and lies above it. The twins: a path below an exact path, and an exact
+    /// path above a path, are no conflict.
+    #[tokio::test]
+    async fn an_exact_path_overlaps_only_itself_and_the_paths_above_it() {
+        for (pair, conflict) in [
+            ([&FEEDS, &FEEDS_BELOW], false),
+            ([&FEEDS_ABOVE, &FEEDS_UNDER], false),
+            ([&FEEDS, &FEEDS_TOO], true),
+            ([&FEEDS, &FILES_BELOW], true),
+        ] {
+            let (_dir, app) = app_with(&pair).await;
+            let names = (pair[0].name, pair[1].name);
+            match check_paths(&app) {
+                Ok(()) => assert!(!conflict, "{names:?} must be a conflict"),
+                Err(error) => assert!(conflict && format!("{error:#}").contains("path_conflict"), "{names:?}: {error:#}"),
+            }
+        }
+    }
+
     /// A caller source whose throttle refuses each request (429), as a client that is over the limit of 1c.
     struct Throttled;
 
     impl RouteCaller for Throttled {
-        fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        fn admit(&self, _client: IpAddr) -> Result<(), CallerRefusal> {
             Err(CallerRefusal { code: "rate_limited", status: 429, message: "too many requests".to_string(), retry_after: Some(1) })
         }
 
@@ -1689,6 +1802,75 @@ mod tests {
         }
     }
 
+    /// A caller source that trusts the proxy range `127.0.0.1/32` (as `http.trustedProxy`) and refuses each bearer.
+    struct TrustsLoopback;
+
+    impl RouteCaller for TrustsLoopback {
+        fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+            let trusted: [ipnet::IpNet; 1] = ["127.0.0.1/32".parse().unwrap()];
+            ferrobase_auth::http::address::client_address(peer, forwarded_for, &trusted)
+        }
+
+        fn caller<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ferrobase_js::RouteIdentity, CallerRefusal>> + Send + 'a>> {
+            Box::pin(async { Err(CallerRefusal { code: "invalid_token", status: 401, message: "no".to_string(), retry_after: None }) })
+        }
+    }
+
+    /// G19, ruling 12: a Rust package route reads the client address of the server as an extension of its request, below
+    /// `/api/<package>` and on a declared top-level path. Behind a trusted proxy it is the forwarded client.
+    #[tokio::test]
+    async fn a_rust_package_route_reads_the_client_address_behind_a_trusted_proxy() {
+        let reads = axum::Router::new().fallback(|request: Request| async move {
+            match request.extensions().get::<ferrobase_js::ClientAddress>() {
+                Some(client) => format!("{} {}", client.address, client.network),
+                None => "none".to_string(),
+            }
+        });
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("crm".to_string(), RustRoute::Active(reads))])),
+            top_level: Arc::new(DeclaredPath::of("crm", &decl("crm", &["/hook"]))),
+            ..Default::default()
+        };
+        let source: RoutesSource = Arc::new(move || routes.clone());
+        let caller: Arc<dyn RouteCaller> = Arc::new(TrustsLoopback);
+        let service = routes_http::RouteService::new(
+            Box::new(|| None),
+            caller.clone(),
+            routes_http::RouteSettings::standard(std::time::Duration::from_secs(10)),
+            "http://127.0.0.1".to_string(),
+            Arc::new(ferrobase_data::SystemClock),
+        )
+        .with_rust(source.clone());
+        let top = TopLevel::new(source, caller, PlainHttpPeers::loopback_only());
+        let app = routes_http::router(Arc::new(service)).fallback(move |request: Request| {
+            let top = top.clone();
+            async move {
+                match top.dispatch(request).await {
+                    Ok(response) => response,
+                    Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        for path in ["/api/crm/client", "/hook"] {
+            let mut request = axum::http::Request::builder()
+                .uri(path)
+                .header("x-forwarded-for", "2001:db8:1:2::5")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+            let response = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, tower::ServiceExt::oneshot(app.clone(), request))
+                .await
+                .expect("the answer did not come")
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&body), "2001:db8:1:2::5 2001:db8:1:2::/64", "{path}");
+        }
+    }
+
     /// The head of the answer to a POST of `path` that declares a body of 1 MB and sends none, on a server whose throttle
     /// refuses. A refusal that leaves a declared body unread must close the connection (the layer reads the rest of the
     /// body for a while first), so that the kernel does not reset it and the client keeps the answer.
@@ -1697,7 +1879,7 @@ mod tests {
 
         let routes = RustRoutes {
             by_name: Arc::new(BTreeMap::from([("crm".to_string(), RustRoute::Active(axum::Router::new()))])),
-            top_level: Arc::new(vec![("/hook".to_string(), "crm".to_string())]),
+            top_level: Arc::new(DeclaredPath::of("crm", &decl("crm", &["/hook"]))),
             ..Default::default()
         };
         let source: RoutesSource = Arc::new(move || routes.clone());
@@ -2044,7 +2226,7 @@ mod tests {
     async fn a_declared_path_is_matched_and_given_without_dot_segments() {
         let routes = RustRoutes {
             by_name: Arc::new(BTreeMap::from([("echo".to_string(), RustRoute::Active(echo_router()))])),
-            top_level: Arc::new(vec![("/drive".to_string(), "echo".to_string())]),
+            top_level: Arc::new(DeclaredPath::of("echo", &decl("echo", &["/drive"]))),
             ..Default::default()
         };
         let top = TopLevel::new(Arc::new(move || routes.clone()), Arc::new(routes_http::NoCallers), PlainHttpPeers::loopback_only());
@@ -2054,12 +2236,18 @@ mod tests {
     /// The status and the body of the answer of the router of `/api/{*rest}` to `GET uri`, where the Rust package `echo`
     /// has the echo router.
     async fn api_answer(uri: &str) -> (u16, String) {
+        let mut request = Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+        api_answer_of("echo", echo_router(), request).await
+    }
+
+    /// The status and the body of the answer of the router of `/api/{*rest}` to `request`, where the Rust package
+    /// `package` has the router `router`.
+    async fn api_answer_of(package: &str, router: axum::Router, request: Request) -> (u16, String) {
         use tower::ServiceExt as _;
 
-        let routes = RustRoutes {
-            by_name: Arc::new(BTreeMap::from([("echo".to_string(), RustRoute::Active(echo_router()))])),
-            ..Default::default()
-        };
+        let routes =
+            RustRoutes { by_name: Arc::new(BTreeMap::from([(package.to_string(), RustRoute::Active(router))])), ..Default::default() };
         let service = routes_http::RouteService::new(
             Box::new(|| None),
             Arc::new(routes_http::NoCallers),
@@ -2068,8 +2256,6 @@ mod tests {
             Arc::new(ferrobase_data::SystemClock),
         )
         .with_rust(Arc::new(move || routes.clone()));
-        let mut request = Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
-        request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
         let response = routes_http::router(Arc::new(service)).oneshot(request).await.unwrap();
         let status = response.status().as_u16();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
@@ -2093,6 +2279,52 @@ mod tests {
             assert_eq!(status, 404, "{uri}: {body}");
             assert!(body.contains("not_found") && !body.contains("/api/echo"), "{uri}: {body}");
         }
+    }
+
+    /// A route of a Rust package below `/api/<package>` gets only the path parameter and the matched path of its own
+    /// route, not those of `/api/{*rest}`. Of the extensions of the request, it gets the peer address, the original URI,
+    /// the TLS mark and the upgrade of the connection; another extension does not reach it.
+    #[tokio::test]
+    async fn a_rust_route_gets_no_parameter_of_the_outer_route() {
+        #[derive(Clone)]
+        struct Other;
+
+        let seen = |axum::extract::Path(id): axum::extract::Path<String>, matched: axum::extract::MatchedPath, request: Request| async move {
+            let extensions = request.extensions();
+            let original = extensions.get::<axum::extract::OriginalUri>().map_or_else(String::new, |original| original.0.to_string());
+            json!({
+                "id": id,
+                "matched": matched.as_str(),
+                "peer": extensions.get::<axum::extract::ConnectInfo<SocketAddr>>().is_some(),
+                "original": original,
+                "tls": extensions.get::<ferrobase_auth::http::TlsTransport>().is_some(),
+                "upgrade": extensions.get::<hyper::upgrade::OnUpgrade>().is_some(),
+                "other": extensions.get::<Other>().is_some(),
+            })
+            .to_string()
+        };
+        let router = axum::Router::new().route("/api/echo/items/{id}", axum::routing::get(seen));
+        let mut request = Request::builder().uri("/api/echo/items/abc").body(axum::body::Body::empty()).unwrap();
+        let upgrade = hyper::upgrade::on(Request::new(axum::body::Body::empty()));
+        let extensions = request.extensions_mut();
+        extensions.insert(axum::extract::ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+        extensions.insert(axum::extract::OriginalUri("/api/echo/items/abc?raw=1".parse().unwrap()));
+        extensions.insert(ferrobase_auth::http::TlsTransport);
+        extensions.insert(upgrade);
+        extensions.insert(Other);
+        let (status, body) = api_answer_of("echo", router, request).await;
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let expected = json!({
+            "id": "abc",
+            "matched": "/api/echo/items/{id}",
+            "peer": true,
+            "original": "/api/echo/items/abc?raw=1",
+            "tls": true,
+            "upgrade": true,
+            "other": false,
+        });
+        assert_eq!(answer, expected);
     }
 
     /// A refusal of the throttle (429) before the body of a Rust route or a top-level path closes the connection, as the

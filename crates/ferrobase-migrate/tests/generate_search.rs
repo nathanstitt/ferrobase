@@ -138,7 +138,7 @@ fn assert_at(conn: &Connection, schema: &Schema, table: Option<&str>, before: &[
 /// up and down compared with the fixtures, then both run.
 fn case(name: &str, old: &Schema, old_table: Option<&str>, new: &Schema, new_table: Option<&str>, flags: &[&str]) -> Migration {
     let conn = database(old, old_table);
-    let before = old_table.map(|t| rows(&conn, t)).unwrap_or_default();
+    let before = old_table.map_or_default(|t| rows(&conn, t));
     let m = generated(&conn, new, flags).unwrap_or_else(|e| panic!("{e}")).expect("a migration");
     assert_fixture(&format!("{name}.up"), &m.up.join("\n"));
     assert_fixture(&format!("{name}.down"), &down_statements(&m).join("\n"));

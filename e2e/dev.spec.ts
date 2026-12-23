@@ -485,6 +485,63 @@ test('13 one sync socket before and after a component change', async ({ page }) 
     expect(errors).toEqual([])
 })
 
+// NB-3: a reloaded page imports its first route before its dev socket says `hello`. The test makes that order sure:
+// the `hello` of the reloaded page goes to the server only after the page asked for a lazy chunk with its client id.
+// The server holds the request until the `hello`, and the route opens with no error.
+test('13 a route opens when the dev socket says hello after the lazy request', async ({ page }) => {
+    const errors = collectErrors(page)
+    await open(page, server, '/notes')
+    await expect(page.getByTestId('notes-ready')).toHaveText('ready')
+    // The client ids of the lazy requests, and the `hello` that waits for one of them with the page frames after it (in
+    // their order); the second event sends them. `sent` counts the `hello` frames that went through the route.
+    const asked = new Set<string>()
+    let kept: { client: string; frames: (string | Buffer)[]; send: (frame: string | Buffer) => void } | undefined
+    let sent = 0
+    const release = () => {
+        if (kept !== undefined && asked.has(kept.client)) {
+            const { frames, send } = kept
+            kept = undefined
+            sent += 1
+            for (const frame of frames) send(frame)
+        }
+    }
+    page.on('request', (request) => {
+        const url = new URL(request.url())
+        const client = url.searchParams.get('client')
+        if (url.pathname === '/__ferrobase/dev/lazy' && client !== null) {
+            asked.add(client)
+            release()
+        }
+    })
+    // Only the sockets made after this call are routed: those of the reloaded page.
+    await page.routeWebSocket(/\/__ferrobase\/dev\/ws$/, (socket) => {
+        const toServer = socket.connectToServer()
+        let first = true
+        let held: (string | Buffer)[] | undefined
+        socket.onMessage((message) => {
+            if (!first) {
+                // A frame after a `hello` that waits goes after it.
+                if (kept !== undefined && kept.frames === held) kept.frames.push(message)
+                else toServer.send(message)
+                return
+            }
+            first = false
+            const hello = JSON.parse(String(message)) as { t: string; client: string }
+            expect(hello.t).toBe('hello')
+            held = [message]
+            kept = { client: hello.client, frames: held, send: (frame) => toServer.send(frame) }
+            release()
+        })
+    })
+    const loaded = nextLoad(page)
+    edit(server, 'lib/db.ts', (text) => `${text.replace(/\nexport const dbMark = .*\n/, '\n')}export const dbMark = '${token()}'\n`)
+    await loaded
+    await expect(page.getByTestId('notes-ready')).toHaveText('ready')
+    expect(kept).toBeUndefined()
+    expect(sent).toBe(1)
+    expect(errors).toEqual([])
+})
+
 test('14 two tabs get the same update', async ({ context }) => {
     const first = await context.newPage()
     const second = await context.newPage()

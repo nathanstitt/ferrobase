@@ -53,7 +53,7 @@ fn key_column(auth: &TestAuth, name: &'static str) -> Vec<u8> {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "tls".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("tls".to_string(), None)
 }
 
 /// S1: a certificate round trips; its key is sealed in the row; a second save of the name replaces the first.

@@ -4,7 +4,11 @@
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 pub mod app;
+mod app_users;
+pub mod audit_settings;
+pub mod audit_trim;
 pub mod auth_command;
+pub mod auth_events_service;
 mod backend;
 pub mod backup_command;
 pub mod backup_service;
@@ -21,6 +25,7 @@ pub mod convert_bridge;
 pub mod convert_settings;
 pub mod core_package;
 pub mod data_command;
+pub mod data_http;
 pub mod dev;
 pub mod file_settings;
 pub mod files_command;
@@ -49,6 +54,7 @@ pub mod npm_source;
 pub mod operation;
 pub mod ota;
 pub mod ota_command;
+mod outer_route;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
@@ -65,6 +71,7 @@ pub mod rust_packages;
 pub mod rust_runtime;
 mod schema;
 pub mod schema_version;
+mod seat_code;
 pub mod seed_command;
 pub mod seed_run;
 pub mod seed_settings;
@@ -86,6 +93,7 @@ pub mod tls_http;
 pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
+pub mod utc_zone;
 
 use std::{
     collections::BTreeMap,
@@ -256,6 +264,8 @@ pub struct Settings {
     pub tls: tls_settings::TlsSettings,
     /// The convert service (`convert.*`).
     pub convert: ferrobase_convert::service::ConvertSettings,
+    /// The retention of the audit log (`audit.*`).
+    pub audit: audit_settings::AuditSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database. A supervised instance
     /// puts its own delivery here, from the `log_routes` of its embedding (`Instance::open`, plan 9-1, ruling 16).
@@ -810,9 +820,20 @@ pub(crate) struct DataDirLock {
 
 /// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
 pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<DataDirLock> {
-    std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    // Some commands that take this lock never run the check of the data directory (`secure_data_dir`, which sets the
+    // same umask): the files that they make (an offline grant, a migration, `data new-id` and `reindex`, the direct path
+    // of `seed`) must be for this user only, or the next start finds them open to others, closes them and warns.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    // The modes are also explicit, so that the lock and the directory do not depend on the line above.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(false)
         .write(true)
@@ -1261,6 +1282,9 @@ struct Started {
     ota: Option<Arc<ota::OtaService>>,
     /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
     updates: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The start of the seed clock in ms and `seed.utcOffsetMinutes` when this start seeded (`test-server` of an app that a
+    /// package seeds), for the `seed` of the ready line.
+    seed_start: Option<(i64, i16)>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
     /// The files service: the file routes and the hourly trim use it.
@@ -1271,6 +1295,9 @@ struct Started {
     push: Arc<push_service::PushService>,
     /// The convert service: the one of the process, kept for the stop.
     convert: Arc<ferrobase_convert::service::Convert>,
+    /// The org gate of the backend (ruling 24 of plan mail-2), which the Rust packages of the start hold; the test
+    /// routes of `test-support` hold it too.
+    convert_background: ferrobase_convert::service::BackgroundGate,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1287,6 +1314,8 @@ struct Started {
     listeners: std::collections::BTreeMap<String, u16>,
     /// The JS listeners (plan 3c-2): they stop after the sync sockets and before the Rust packages.
     js_listeners: listener_service::JsListeners,
+    /// The call service that the hub has: the v1 data API uses the same one.
+    calls: Arc<dyn ferrobase_sync::calls::Calls>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1596,10 +1625,12 @@ async fn start(
     // `test-server` is the only start that sets `seed_on_start` (ruling 20): an empty data directory gets the snapshot of the
     // environment before the pool and the backend start. Its directory is one that the harness just made, so the answer for
     // a directory with data (an in-place run on the first backend) is never `Some` here.
+    let mut seed_start = None;
     if let Some(on) = &settings.seed_on_start
         && seed_snapshot::has_seed(&inputs.app)
     {
         seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts).await?;
+        seed_start = Some((on.start_ms, on.utc_offset_minutes));
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
@@ -1728,12 +1759,15 @@ async fn start(
         push,
         // `serve` holds the one convert service of the process itself (`convert`).
         convert: _,
+        convert_background,
         rust: _,
         js_listeners: _,
         rust_functions,
         rust_channels,
         commit,
         channels,
+        // `serve` builds its call service below, on the live generation.
+        calls: _,
     } = backend::finish_backend(
         opened,
         &inputs,
@@ -1758,6 +1792,22 @@ async fn start(
     // The hub runs the guards and hooks of a write on the pool of the current generation (fact C30).
     let server_code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(live::LiveCode(Arc::downgrade(&live)));
     hub.attach_server_code(server_code.clone());
+    // After each replacement of the live generation (a reload, a grant change, an operation), the writer gets the audit
+    // entries of its pool (registry `ferrobase.audit`), with the number of the generation as the stamp: the writer ignores an
+    // install that an operation made old. The task ends with the live value. No `live.replace` runs before this line (the
+    // first is the write stamp below, and the reload and the operations start later), so the watch misses no change.
+    let live_pool: ferrobase_js::audit::CurrentPool = {
+        let live = Arc::downgrade(&live);
+        Arc::new(move || {
+            let current = live.upgrade()?.current();
+            Some((current.number, current.pool.clone()))
+        })
+    };
+    ferrobase_js::audit::follow(live_pool, live.replaced(), Arc::downgrade(&database))
+        .map_err(|error| anyhow::anyhow!("the follower of the audit entries did not start: {}", error.message))?;
+    // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
+    // `finish_backend`.
+    seat_code::attach_live(&database, server_code.clone(), &live);
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);
@@ -1776,7 +1826,8 @@ async fn start(
         .with_rust(rust_channels.clone())
         .with_code(server_code.clone()),
     ));
-    hub.attach_calls(Arc::new(
+    // The v1 data API calls the same functions (plan remote-cli-1, Task 13): one call service for the socket and HTTP.
+    let calls: Arc<dyn ferrobase_sync::calls::Calls> = Arc::new(
         calls_service::LiveCalls::new(
             calls_pool,
             Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())),
@@ -1784,7 +1835,8 @@ async fn start(
         )
         .with_rust(rust_functions.clone())
         .with_code(server_code),
-    ));
+    );
+    hub.attach_calls(calls.clone());
     // A web client sends the client build id of its page: the hub refuses a page of another build with 4005.
     hub.set_generation(version.clone(), client_build_id.clone());
     // A native client sends the update id of its bundle: the hub refuses an update that the store holds on a line whose
@@ -1920,6 +1972,7 @@ async fn start(
             channels: rust_channels,
             publisher: channels.clone(),
             convert: convert.clone(),
+            convert_background: convert_background.clone(),
             supervised: supervisor.clone(),
         })
         .await?;
@@ -2108,17 +2161,20 @@ async fn start(
         reloader,
         ota,
         updates,
+        seed_start,
         auth,
         files,
         mailer,
         push,
         convert,
+        convert_background,
         backup,
         control,
         tls,
         rust: rust_running,
         listeners: listener_ports,
         js_listeners,
+        calls,
     })
 }
 
@@ -2167,6 +2223,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         hook_limit_ms = ms(settings.hook_limit),
         before_commit_limit_ms = ms(settings.before_commit_limit),
         transaction_hook_limit_ms = ms(settings.transaction_hook_limit),
+        hook_wall_limit_ms = ms(settings.hook_wall_limit),
         guard_limit_ms = ms(settings.guard_limit),
         call_limit_ms = ms(settings.call_limit),
         transaction_limit_ms = ms(settings.transaction_limit),
@@ -2250,6 +2307,25 @@ mod tests {
         super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
         std::fs::remove_file(&marker).unwrap();
         super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
+    /// The lock makes the data directory and its lock file for this user only, whatever the umask of the process: the
+    /// check of the data directory after it then has nothing to close and logs no warning.
+    #[test]
+    fn the_lock_makes_a_private_data_directory_and_lock_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = ferrobase_testlog::private_tempdir();
+        let data = dir.path().join("a").join("data");
+        let lock = super::lock_data_dir(&data).expect("the lock of a new data directory");
+        let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).expect("a path").permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.path().join("a")), mode(&data), mode(&data.join("lock"))), (0o700, 0o700, 0o600));
+        // A command that never runs the check of the data directory (an offline grant, a migration, a restore) writes
+        // after the lock: its files and directories are for this user only too.
+        std::fs::write(data.join("written"), "x").expect("a write");
+        std::fs::create_dir(data.join("made")).expect("a directory");
+        assert_eq!((mode(&data.join("written")), mode(&data.join("made"))), (0o600, 0o700));
+        drop(lock);
     }
 
     /// A child that holds a copy of the descriptor of the lock does not keep the lock after the drop. A child that

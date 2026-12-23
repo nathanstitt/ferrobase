@@ -217,6 +217,20 @@ pub enum OrderError {
         /// The first term's field.
         field: String,
     },
+    /// The start of a page (`Database::query_page`) has not one value for each term.
+    #[error("the start of the page has {values} values; the order has {terms} terms")]
+    AfterCount {
+        /// The terms of the order.
+        terms: usize,
+        /// The values of the start.
+        values: usize,
+    },
+    /// A value of the start of a page is of a kind that its term's field cannot hold.
+    #[error("the start value of field \"{field}\" does not fit the field")]
+    AfterKind {
+        /// The term's field.
+        field: String,
+    },
     /// The `limit` of a read of server code (`Database::find_records`) is 0 or above `max`.
     #[error("the limit is out of range; it must be 1 to {max}")]
     LimitOutOfRange {
@@ -392,5 +406,17 @@ impl Collection {
     ) -> Result<CheckedOrder<'a>, OrderError> {
         self.check_order_for(order, extent, authority)?;
         Ok(CheckedOrder { terms: order })
+    }
+
+    /// Checks the values of the start of a page for a checked `order`: one value for each term, of a kind that the
+    /// term's field can hold (null only where the field can read as null), as an `until` value is checked.
+    pub(crate) fn check_after(&self, order: &[OrderTerm], values: &[Scalar]) -> Result<(), OrderError> {
+        if values.len() != order.len() {
+            return Err(OrderError::AfterCount { terms: order.len(), values: values.len() });
+        }
+        match order.iter().zip(values).find(|(term, value)| !self.fields.get(&term.field).is_some_and(|field| until_fits(field, value))) {
+            Some((term, _)) => Err(OrderError::AfterKind { field: term.field.clone() }),
+            None => Ok(()),
+        }
     }
 }

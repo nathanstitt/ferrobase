@@ -479,7 +479,7 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
         let pool = server.pool.clone();
         server.runtime.block_on(async move {
             let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Registry)).await.expect("a place").expect("a place");
-            let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+            let origin = ferrobase_data::Origin::new(String::new(), None);
             let call = TopCall {
                 target: TopTarget::Registry { name: "test.greeters".to_string(), index },
                 input: json!({ "input": { "name": "x" }, "registry": "test.greeters", "entry": 0, "user": null }).to_string(),

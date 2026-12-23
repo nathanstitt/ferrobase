@@ -366,9 +366,11 @@ fn dump(conn: &rusqlite::Connection) -> Vec<(String, String, Option<String>)> {
         .unwrap()
 }
 
-/// A database of its own with the contents of the database of `data`, at `to`.
+/// A database of its own with the contents of the database of `data`, at `to`. It is the online backup of SQLite, as
+/// the backup of the server makes: `VACUUM INTO` writes the copy with an insert into each table, and the read-only
+/// layer of the authorizer refuses an insert into `audit`.
 fn copy_database(data: &Path, to: &Path) -> rusqlite::Connection {
-    database(data).execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
+    database(data).backup("main", to, None).unwrap();
     ferrobase_data::connection::open(to).unwrap()
 }
 
@@ -445,8 +447,8 @@ async fn each_bundle_path_carries_the_step_modules() {
 
     // `ferrobase seed`, on a fixture with one more reversible step.
     let seed_app = common::seed::fixture_app();
-    std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.sql"), EMPTY_SQL).unwrap();
-    std::fs::write(seed_app.path().join("packages/demo/migrations/0002_steps.data.ts"), REVERSIBLE_STEP).unwrap();
+    std::fs::write(seed_app.path().join("packages/demo/migrations/0003_steps.sql"), EMPTY_SQL).unwrap();
+    std::fs::write(seed_app.path().join("packages/demo/migrations/0003_steps.data.ts"), REVERSIBLE_STEP).unwrap();
     let seed_data = ferrobase_testlog::private_tempdir();
     let mut seed = ferrobase(&[
         "seed",
@@ -460,7 +462,7 @@ async fn each_bundle_path_carries_the_step_modules() {
     ]);
     seed.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL).env("RUST_LOG", "info");
     common::seed::report_of(&common::seed::run(&mut seed));
-    assert_stored("seed", down_step_of(seed_data.path(), "demo", "0002_steps.sql"), "demo");
+    assert_stored("seed", down_step_of(seed_data.path(), "demo", "0003_steps.sql"), "demo");
 
     // A backend restart of `dev`: a new migration with a reversible step.
     let mut h = dev::Harness::start(&dev::repo().join("example"), &[], |_| {}).await;

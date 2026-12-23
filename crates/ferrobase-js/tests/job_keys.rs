@@ -10,10 +10,11 @@ use crate::support;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, JobWriteKey, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, User,
-    Value, WriteError, Written, test_id,
+    Authority, CollectionName, Database, Durability, HookLimits, JobWriteKey, Op, Options, Origin, PackageName, Row, RowId, Schema,
+    ServerCode, User, Value, WriteError, Written, test_id,
 };
 use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
 use support::{Events, TestTimer, bundle, collect_events, on_thread, seen, tokio_runtime, tokio_runtime_with, wait_for, within_guard};
@@ -96,8 +97,13 @@ fn settings() -> PoolSettings {
 
 /// The server of `body`: a database in a temporary directory and a pool attached to it, on one held timer.
 fn server(body: &str) -> Server {
+    server_with(body, settings())
+}
+
+/// `server` with the pool `settings`.
+fn server_with(body: &str, settings: PoolSettings) -> Server {
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings(), timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -189,7 +195,7 @@ impl Server {
         let (pool, db) = (self.pool.clone(), self.db.clone());
         on_thread(move || {
             let session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
-            let origin = Origin { request_id: "job-keys-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None };
+            let origin = Origin::new("job-keys-test".to_string(), Some(alice()));
             db.write_keyed_with(&Authority::User(alice()), origin, None, ops, session)
         })
     }
@@ -386,11 +392,18 @@ jobs.define('note', async () => {{ await db.create('notes/notes', {{ owner: '{ow
 #[test]
 fn a_write_that_the_writer_did_not_begin_takes_its_number_and_stores_no_key() {
     let (n9, owner) = (id("n9"), id("alice"));
-    let server = server(&format!(
-        "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
+    // The held client hook waits off the CPU while the job's call ends: the clock moves the wall time only, by a call
+    // limit shorter than the wall limit for hooks, so no limit of the hook ends it.
+    let call_limit = Duration::from_secs(1);
+    assert!(call_limit < HookLimits::default().wall);
+    let server = server_with(
+        &format!(
+            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
 jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
 "
-    ));
+        ),
+        PoolSettings { call_limit, ..settings() },
+    );
     server.pool.gate_hooks_for_tests("w");
     let held = server.client_write_on_thread(vec![note("c1", "held")]);
     seen(&server.pool, "wait:w");
@@ -398,7 +411,7 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     let job = server.job_run(&runtime, JOB, "j", "null");
     // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.timer.advance(settings().call_limit);
+    server.timer.advance_wall(call_limit);
     server.pool.wake_limits_for_tests();
     assert_eq!(within_guard(&job, "the end of run 1"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");

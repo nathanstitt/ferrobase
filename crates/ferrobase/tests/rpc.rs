@@ -395,3 +395,60 @@ async fn rpc_max_in_flight_is_a_setting() {
     let (_client, ready) = alice_on_binary(other.port(), data.path()).await;
     assert_eq!(ready["limits"]["maxCallsInFlight"], 16, "{ready}");
 }
+
+/// G19: a socket with no peer address (the upgrade of the test scene) gives its calls `ctx.client` `null`. The whole value
+/// is compared: `value["client"]` is `Null` also when the key is absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_call_with_no_peer_gives_ctx_client_null() {
+    let scene = Scene::usual().await;
+    let mut alice = scene.alice().await;
+    let answer = ok_of(&mut alice, "c1", "notes.client", &json!(null)).await;
+    assert_eq!(answer["value"], json!({ "client": null, "frozen": true }), "{answer}");
+}
+
+/// The `ctx.client` of `notes.client` over a socket of alice on the server at `port` of `data`, which sends the header
+/// `X-Forwarded-For: 203.0.113.9` at the upgrade.
+async fn socket_client(port: u16, data: &std::path::Path) -> Value {
+    let token = common::token_for(data, "alice");
+    let mut client = Client::connect_raw_with_headers(port, &[("x-forwarded-for", "203.0.113.9")]).await;
+    client.send(json!({ "t": "hello", "protocol": ferrobase_sync::protocol::PROTOCOL_VERSION, "token": token })).await;
+    let ready = client.next().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    ok_of(&mut client, "c1", "notes.client", &json!(null)).await["value"]["client"].clone()
+}
+
+/// The `ctx.client` of `notes.client` through `POST /api/ferrobase/v1/call/notes.client` of the data API as alice, with the
+/// header `X-Forwarded-For: 203.0.113.9`.
+async fn data_api_client(url: &str, data: &std::path::Path) -> Value {
+    let token = common::token_for(data, "alice");
+    let http = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
+    let request = http
+        .post(format!("{url}/api/ferrobase/v1/call/notes.client"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "203.0.113.9")
+        .body("null");
+    let answer = guard("the call of the data API", request.send()).await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let body: Value = guard("the body of the call", answer.json()).await.unwrap();
+    body["value"]["client"].clone()
+}
+
+/// G19, security: the client address of a call over the socket and over the data API is the peer when the peer is not a
+/// trusted proxy (a spoofed `X-Forwarded-For` has no effect), and the forwarded client when it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_of_a_call_is_the_peer_unless_a_trusted_proxy_forwards_it() {
+    let app = server_code::fixture_copy("rpc");
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &[]);
+    let peer = json!({ "address": "127.0.0.1", "network": "127.0.0.1/32" });
+    assert_eq!(socket_client(server.port(), data.path()).await, peer, "the socket of an untrusted peer");
+    assert_eq!(data_api_client(&server.url, data.path()).await, peer, "the data API from an untrusted peer");
+    drop(server);
+
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &["--trusted-proxy", "127.0.0.1/32"]);
+    let forwarded = json!({ "address": "203.0.113.9", "network": "203.0.113.9/32" });
+    assert_eq!(socket_client(server.port(), data.path()).await, forwarded, "the socket behind a trusted proxy");
+    assert_eq!(data_api_client(&server.url, data.path()).await, forwarded, "the data API behind a trusted proxy");
+}

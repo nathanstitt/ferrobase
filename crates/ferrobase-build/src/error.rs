@@ -150,18 +150,20 @@ pub enum BuildError {
         npm: String,
     },
     /// A client build resolved two copies of one package of which it has one copy (React and its renderers, the client,
-    /// TanStack DB): an npm package that holds its own copy, for example. Each copy is named by its link path relative
-    /// to the app.
+    /// TanStack DB): two roots (an npm package that holds its own copy, for example; each copy is named by its link path
+    /// relative to the app), or two or more files of one entry (a `require()` and an `import` of a dual package, or a
+    /// tsconfig alias to one of its files; each file is named with its importers, all in the order of their names).
     #[error(
         "client_package_two_copies: the build has two copies of {package}: {copies} (imported by {importer}); a client build has one copy of React, the client and TanStack DB: remove the second copy"
     )]
     ClientPackageTwoCopies {
         /// The npm name.
         package: String,
-        /// The copy that the build resolved first and the other copy: `<first> and <second>` (one field, so that the error
-        /// type stays small).
+        /// The copy that the build resolved first and the other copy: `<first> and <second>`; for files of one entry,
+        /// `<file A> (imported by <importers of A>) and … and <last file>` (one field, so that the error type stays small).
         copies: String,
-        /// The file whose import resolved to the other copy.
+        /// The file whose import resolved to the other copy; for files of one entry, the importers of the last file (at
+        /// most five, then how many more).
         importer: String,
     },
     /// The lookup of a client build finds a Rust package's companion at another place than the load of the app found it:
@@ -217,7 +219,7 @@ pub enum BuildError {
     /// name of Node's built-in list that no package of `node_modules` has.
     #[error(
         "the server bundle imports the Node built-in module {module}{} (import chain: {}); server code runs in Ferrobase's runtime, which has no Node built-ins and no polyfills",
-        package.as_ref().map(|p| format!(" in the package {p}")).unwrap_or_default(),
+        package.as_ref().map_or_default(|p| format!(" in the package {p}")),
         chain.join(" > ")
     )]
     ServerNodeBuiltin {
@@ -403,6 +405,26 @@ pub enum BuildError {
         column: usize,
         /// What is wrong.
         message: String,
+    },
+    /// A TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a local value
+    /// declaration, or two function declarations in one scope of a module (`crate::duplicates`). Oxc does not
+    /// report these pairs in TypeScript.
+    #[error(
+        "{file}:{line}:{column}: the name {name} is declared twice in this module (first at line {first_line}, column {first_column}); Metro refuses such a module (Babel: Identifier '{name}' has already been declared)"
+    )]
+    DuplicateDeclaration {
+        /// The module, relative to the app (or the package path for a file outside it).
+        file: String,
+        /// The line of the second declaration, from 1.
+        line: usize,
+        /// The column of the second declaration, from 1, in characters.
+        column: usize,
+        /// The name declared twice.
+        name: String,
+        /// The line of the first declaration, from 1.
+        first_line: usize,
+        /// The column of the first declaration, from 1, in characters.
+        first_column: usize,
     },
     /// An import that this version of the build does not support: a CSS module, a Sass, Less or Stylus
     /// file, the `?inline` or `?raw` form of a CSS file or an asset, or a file type that is no code and no asset.
@@ -631,6 +653,40 @@ pub enum BuildError {
         /// keeps the variant smaller than `FileRefused`, so that `BuildError` keeps its size.
         file: Box<str>,
     },
+    /// The `module` of a slot entry resolves to no file of its package (spec 14.5).
+    #[error(
+        "slot_entry_missing: the package {package} gives the module {module} to the slot {slot} in {file}, which resolves to no file of the package"
+    )]
+    SlotEntryMissing {
+        /// The package that gives the entry.
+        package: String,
+        /// The slot, `<definer>.<name>`.
+        slot: String,
+        /// The module as the manifest gives it, relative to the package directory.
+        module: String,
+        /// The file of the app that declares the entry, as for `SettingsComponentMissing`.
+        file: Box<str>,
+    },
+    /// A package gives an entry to a slot of a package that is neither itself nor one of its peers (spec 14.5).
+    #[error(
+        "slot_not_a_peer: the package {package} gives an entry to the slot {slot}, but {definer} is not the package itself or one of its peers"
+    )]
+    SlotNotAPeer {
+        /// The package that gives the entry.
+        package: String,
+        /// The slot, `<definer>.<name>`.
+        slot: String,
+        /// The package that the slot names.
+        definer: String,
+    },
+    /// A package gives an entry to a slot that no installed package declares (spec 14.5).
+    #[error("slot_unknown: the package {package} gives an entry to the slot {slot}, which no installed package declares")]
+    SlotUnknown {
+        /// The package that gives the entry.
+        package: String,
+        /// The slot, `<definer>.<name>`.
+        slot: String,
+    },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
     ManifestBundle {
@@ -651,6 +707,17 @@ pub enum BuildError {
         step: &'static str,
         /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
         /// `bundle.js` for the final chunk.
+        file: String,
+        /// What is wrong, with the line and column when SWC gives them.
+        reason: String,
+    },
+    /// An SWC pass of the web build cannot read a module: the `'worklet'` directives before React Compiler or the
+    /// worklets transform, or a module of Reanimated or worklets in an app with no `react-native-worklets`.
+    #[error("{file}: the web step {step} failed: {reason}")]
+    WebTransform {
+        /// The step: `worklet-directives` or `worklets`.
+        step: &'static str,
+        /// The file as the app shows it (relative to the app, or from its `node_modules` part).
         file: String,
         /// What is wrong, with the line and column when SWC gives them.
         reason: String,
@@ -830,6 +897,7 @@ impl BuildError {
             BuildError::Tsconfig { .. } => "tsconfig_unreadable",
             BuildError::TsconfigOutsideApp { .. } => "tsconfig_outside_app",
             BuildError::Css { .. } => "css_error",
+            BuildError::DuplicateDeclaration { .. } => "duplicate_declaration",
             BuildError::UnsupportedImport { .. } => "unsupported_import",
             BuildError::FileRefused { .. } => "file_refused",
             BuildError::PackageMissing { .. } => "package_missing",
@@ -856,8 +924,12 @@ impl BuildError {
             BuildError::HelpTokenTaken { .. } => "help_token_taken",
             BuildError::HelpCondition { .. } => "help_condition_unknown",
             BuildError::SettingsComponentMissing { .. } => "settings_component_missing",
+            BuildError::SlotEntryMissing { .. } => "slot_entry_missing",
+            BuildError::SlotNotAPeer { .. } => "slot_not_a_peer",
+            BuildError::SlotUnknown { .. } => "slot_unknown",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
+            BuildError::WebTransform { .. } => "web_transform",
             BuildError::StalePatch { .. } => "stale_patch",
             BuildError::PatchPackage { .. } => "patch_package",
             BuildError::NativeAsset { .. } => "native_asset",
@@ -900,6 +972,11 @@ impl BuildError {
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
+            BuildError::DuplicateDeclaration { file, line, column, .. } => {
+                let text = self.to_string();
+                let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
+                vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
+            }
             BuildError::EnvObject { file, line, column, .. } => {
                 let text = self.to_string();
                 let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
@@ -921,6 +998,7 @@ impl BuildError {
             | BuildError::ManifestImport { file, .. }
             | BuildError::ManifestBundle { file, .. }
             | BuildError::NativeTransform { file, .. }
+            | BuildError::WebTransform { file, .. }
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
@@ -934,7 +1012,13 @@ impl BuildError {
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             // The component names no file: the diagnostic names the file that declares the screen.
-            BuildError::SettingsComponentMissing { file, .. } => vec![whole(Some(file.as_ref()))],
+            BuildError::SettingsComponentMissing { file, .. } | BuildError::SlotEntryMissing { file, .. } => {
+                vec![whole(Some(file.as_ref()))]
+            }
+            // Only the manifest of a JS package gives slot entries (a Rust companion has no slot fields).
+            BuildError::SlotNotAPeer { package, .. } | BuildError::SlotUnknown { package, .. } => {
+                vec![whole(Some(&format!("packages/{package}/manifest.ts")))]
+            }
             BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
                 vec![whole(Some("package.json"))]
             }
@@ -1103,6 +1187,7 @@ mod tests {
             BuildError::Tsconfig { file: text(), reason: text() },
             BuildError::TsconfigOutsideApp { file: text(), alias: text(), target: text() },
             BuildError::Css { file: text(), line: 1, column: 1, message: text() },
+            BuildError::DuplicateDeclaration { file: text(), line: 1, column: 1, name: text(), first_line: 1, first_column: 1 },
             BuildError::UnsupportedImport { importer: text(), import: text(), reason: text() },
             BuildError::FileRefused { importer: text(), import: text(), path: text(), reason: text() },
             BuildError::PackageMissing { package: text() },
@@ -1129,8 +1214,12 @@ mod tests {
             BuildError::HelpTokenTaken { token: text(), packages: vec![] },
             BuildError::HelpCondition { file: text(), setting: text() },
             BuildError::SettingsComponentMissing { package: text(), id: text(), component: text(), file: text().into() },
+            BuildError::SlotEntryMissing { package: text(), slot: text(), module: text(), file: text().into() },
+            BuildError::SlotNotAPeer { package: text(), slot: text(), definer: text() },
+            BuildError::SlotUnknown { package: text(), slot: text() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
+            BuildError::WebTransform { step: "worklets", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
             BuildError::PatchPackage { file: text(), reason: text() },
             BuildError::NativeAsset { file: text(), reason: text() },
@@ -1186,6 +1275,7 @@ mod tests {
                 | BuildError::Tsconfig { .. }
                 | BuildError::TsconfigOutsideApp { .. }
                 | BuildError::Css { .. }
+                | BuildError::DuplicateDeclaration { .. }
                 | BuildError::UnsupportedImport { .. }
                 | BuildError::FileRefused { .. }
                 | BuildError::PackageMissing { .. }
@@ -1212,8 +1302,12 @@ mod tests {
                 | BuildError::HelpTokenTaken { .. }
                 | BuildError::HelpCondition { .. }
                 | BuildError::SettingsComponentMissing { .. }
+                | BuildError::SlotEntryMissing { .. }
+                | BuildError::SlotNotAPeer { .. }
+                | BuildError::SlotUnknown { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
+                | BuildError::WebTransform { .. }
                 | BuildError::StalePatch { .. }
                 | BuildError::PatchPackage { .. }
                 | BuildError::NativeAsset { .. }
@@ -1250,6 +1344,28 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), count, "two variants share a code");
+    }
+
+    #[test]
+    fn a_duplicate_declaration_is_one_diagnostic_with_its_place() {
+        let error = BuildError::DuplicateDeclaration {
+            file: "lib/dup.ts".into(),
+            line: 2,
+            column: 7,
+            name: "a".into(),
+            first_line: 1,
+            first_column: 10,
+        };
+        let diagnostics = error.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let found = &diagnostics[0];
+        assert_eq!(
+            (found.code.as_str(), found.file.as_deref(), found.line, found.column),
+            ("duplicate_declaration", Some("lib/dup.ts"), Some(2), Some(7))
+        );
+        assert!(found.message.contains("the name a is declared twice"), "{}", found.message);
+        assert!(found.message.contains("line 1, column 10"), "{}", found.message);
+        assert!(!found.message.starts_with("lib/dup.ts"), "{}", found.message);
     }
 
     #[test]

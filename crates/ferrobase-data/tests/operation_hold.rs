@@ -373,7 +373,7 @@ fn an_operation_that_changes_a_row_moves_the_number_the_horizon_and_the_watch() 
 
 /// A keyed write of a member that the sync hub decided under the generation `stamp` of the writer.
 fn stamped_write(db: &Database, key: &str, ops: Vec<Op>, stamp: u64) -> Result<u64, WriteError> {
-    let origin = ferrobase_data::Origin { request_id: "stamped".into(), caller: Some(member()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = ferrobase_data::Origin::new("stamped".into(), Some(member()));
     let key = ferrobase_data::WriteKey::parse(key).unwrap();
     db.write_keyed_marked_stamped(&Authority::User(member()), origin, Some(&key), ops, None, None, Some(stamp)).map(|written| written.seq)
 }

@@ -13,7 +13,7 @@ use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     os::unix::{fs::PermissionsExt as _, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
 };
 
@@ -155,6 +155,11 @@ impl ShardChild {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut command = ferrobase(&args);
         command.envs(env.iter().copied());
+        ShardChild::spawn(command, sockets, paths)
+    }
+
+    /// Starts `command`, a shard with the sockets `paths` in `sockets`, and waits for its ready line.
+    fn spawn(mut command: Command, sockets: tempfile::TempDir, paths: [PathBuf; 3]) -> ShardChild {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stderr = Lines::read(child.stderr.take().unwrap());
         let stdin = child.stdin.take();
@@ -179,7 +184,7 @@ impl ShardChild {
     fn try_request(&self, method: &str, path: &str, body: Option<&Value>) -> Option<(u16, Value)> {
         let mut stream = UnixStream::connect(&self.paths[0]).ok()?;
         stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
-        let body = body.map(Value::to_string).unwrap_or_default();
+        let body = body.map_or_default(Value::to_string);
         let head = format!(
             "{method} {path} HTTP/1.1\r\nhost: shard\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
             body.len()
@@ -784,6 +789,61 @@ fn an_unknown_package_json_key_is_invalid_config() {
     assert!(message.contains("ferrobase.nope"), "{answer}");
     let (status, answer) = shard.open(&acme);
     assert_eq!((status, answer), (200, json!({"opened": true})), "{}", shard.stderr.text());
+}
+
+/// Plan 9-2, checklist 41, ruling R-6-D1b (Linux): the shard closes a descriptor that it inherited with no close-on-exec
+/// before its runtime starts, so no org and no child of the shard gets it. A shell opens the descriptor (fd 7, with no
+/// close-on-exec) and execs the shard in the same process: the test process itself leaks no descriptor to the children
+/// of the other tests.
+///
+/// With no `TZ` the shard first execs itself with `TZ=UTC` (lane js-utc, R-9-UTC): the descriptor goes through that
+/// exec, and the close after it still finds it. The line of `SHOW_REEXEC_ENV` proves that the exec ran.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shard_closes_an_inherited_descriptor() {
+    let stderr = shard_with_an_inherited_descriptor(None);
+    assert!(stderr.lines().any(|line| line == ferrobase::utc_zone::REEXEC_LINE), "the exec to UTC ran first:\n{stderr}");
+}
+
+/// The twin with `TZ=UTC`, as the router starts each shard: no exec, and the close finds the descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shard_closes_an_inherited_descriptor_with_no_exec() {
+    let stderr = shard_with_an_inherited_descriptor(Some("UTC"));
+    assert!(!stderr.lines().any(|line| line == ferrobase::utc_zone::REEXEC_LINE), "no exec with TZ=UTC:\n{stderr}");
+}
+
+/// Starts a shard with fd 7 open on a file and `TZ` = `tz` (none: no `TZ`), asserts that the ready shard holds no
+/// descriptor of the file, and gives its stderr.
+#[cfg(target_os = "linux")]
+fn shard_with_an_inherited_descriptor(tz: Option<&str>) -> String {
+    let dir = ferrobase_testlog::private_tempdir();
+    let leaked = dir.path().join("leaked");
+    std::fs::write(&leaked, b"leaked").unwrap();
+    let leaked = std::fs::canonicalize(&leaked).unwrap();
+    let sockets = ferrobase_testlog::private_tempdir();
+    let paths = socket_paths(sockets.path());
+    let args = shard_args(&paths, &[]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let shard_command = ferrobase(&args);
+    let mut command = Command::new("/bin/sh");
+    command.env_clear().envs(shard_command.get_envs().filter_map(|(key, value)| value.map(|value| (key, value))));
+    command.env_remove("TZ").env(ferrobase::utc_zone::SHOW_REEXEC_ENV, "1");
+    if let Some(tz) = tz {
+        command.env("TZ", tz);
+    }
+    command.arg("-c").arg("exec 7<\"$0\" && exec \"$@\"").arg(&leaked).arg(shard_command.get_program()).args(shard_command.get_args());
+    let shard = ShardChild::spawn(command, sockets, paths);
+    let fd_dir = PathBuf::from(format!("/proc/{}/fd", shard.child.id()));
+    let mut held = Vec::new();
+    for entry in std::fs::read_dir(&fd_dir).unwrap() {
+        let entry = entry.unwrap();
+        if std::fs::read_link(entry.path()).is_ok_and(|target| target == leaked) {
+            held.push(entry.file_name());
+        }
+    }
+    assert!(held.is_empty(), "the shard holds the inherited file as {held:?}\n{}", shard.stderr.text());
+    shard.stderr.text()
 }
 
 /// `POST /shard/open` with the raw body `body`.

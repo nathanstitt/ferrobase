@@ -9,6 +9,7 @@ compile_error!(
 
 pub mod account;
 pub mod api_tokens;
+pub mod app_link;
 pub mod app_passwords;
 pub mod authenticator;
 pub mod basic;
@@ -17,6 +18,7 @@ pub mod control;
 pub mod envfile;
 pub mod error;
 pub mod events;
+pub mod events_read;
 pub mod http;
 pub mod impersonation;
 pub mod invite;

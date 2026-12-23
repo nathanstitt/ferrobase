@@ -197,7 +197,7 @@ pub(crate) fn react_compiler_text(report: &ReactCompilerReport) -> String {
         report.compiled_files, report.unchanged_files, report.failed_files, report.skipped_functions
     );
     for function in report.skipped.iter().take(MAX_SKIPPED) {
-        let name = function.name.as_deref().map(|name| format!("{}: ", printable(name))).unwrap_or_default();
+        let name = function.name.as_deref().map_or_default(|name| format!("{}: ", printable(name)));
         let reason = printable(&function.reason.replace('\n', " "));
         let file = printable(&function.file);
         text.push_str(&format!("React Compiler: not compiled: {file}:{}:{}: {name}{reason}\n", function.line, function.column));

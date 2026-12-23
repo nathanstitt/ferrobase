@@ -9,14 +9,14 @@ use crate::support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, HookError, HookSession, Operation, PackageAccess, PackageName, Peers, Schema};
+use ferrobase_data::{CollectionName, HookError, Operation, PackageAccess, PackageName, Peers, Schema};
 use ferrobase_js::registries::test_registries;
 use ferrobase_js::{
     Bundle, BundleModule, BundlePackage, Cardinality, Catalogue, EntryOutcome, LoadError, Pool, PoolSettings, Registrations,
     RegistryAnswer, RegistryDecl, RegistryForm, RegistryRefusal, RegistryValue, RuntimeSettings, RuntimeThread, ValueFault,
 };
 use serde_json::{Value, json};
-use support::{HANG_GUARD, MemoryTx, TestTimer, far, guard_at, note, pool_schema, pool_settings, shared_settings};
+use support::{CallUntil, HANG_GUARD, MemoryTx, TestTimer, far, guard_at, note, pool_schema, pool_settings, shared_settings};
 
 fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
@@ -140,7 +140,7 @@ fn the_owner_hook_runs_first() {
     let mut lease = pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"));
     let mut order = Vec::new();
     for index in indices {
-        match lease.call(guard_at(index, note("n", "x")), &mut MemoryTx::default(), far()) {
+        match lease.call_until(guard_at(index, note("n", "x")), &mut MemoryTx::default(), far()) {
             Err(HookError::Rejected { message, .. }) => order.push(message),
             other => panic!("the guard must reject with its marker; it gave {other:?}"),
         }

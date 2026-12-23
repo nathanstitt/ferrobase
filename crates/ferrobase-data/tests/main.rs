@@ -3,6 +3,8 @@
 
 #[path = "support/aggregate_model.rs"]
 mod aggregate_model;
+#[path = "support/audit_fixture.rs"]
+mod audit_fixture;
 #[path = "support/auth_fixture.rs"]
 mod auth_fixture;
 #[path = "support/before.rs"]
@@ -29,6 +31,12 @@ mod two_valued;
 
 mod aggregate;
 mod aggregate_differential;
+mod audit;
+mod audit_drop;
+mod audit_guard;
+mod audit_read;
+mod audit_registration;
+mod audit_uninstall;
 mod auth_scope;
 mod authority;
 mod before_commit;
@@ -40,6 +48,7 @@ mod database;
 mod delta;
 mod departures;
 mod dependent;
+mod dry_run;
 mod durability;
 mod existence;
 mod exists;
@@ -80,6 +89,7 @@ mod package_ops;
 mod package_scope;
 mod packages_sql;
 mod packages_table;
+mod page_read;
 mod projection;
 mod raw_sql;
 mod read_only;
@@ -96,6 +106,7 @@ mod search_raw_sql;
 mod search_rules;
 mod search_text;
 mod search_write;
+mod seat;
 mod seed_source;
 mod seeded;
 mod seq;
@@ -104,6 +115,7 @@ mod sqlite_facts;
 mod strict_quotes;
 mod system_write;
 mod test_id_literals;
+mod thread_cpu;
 mod transaction;
 mod uninstall;
 mod version_check;

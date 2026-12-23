@@ -1,7 +1,7 @@
 # Package system and seed data (sub-project 4): design
 
 Date: 2026-12-14
-Status: Approved by the owner 2026-12-14 (all section 'For the owner' recommendations accepted). Package crates: ferrobase-pkg-mail and ferrobase-pkg-dav (package names mail, dav); the outbound mailer keeps the crate ferrobase-mail.
+Status: Approved by the owner 2026-12-14 (all section 'For the owner' recommendations accepted). Package crates: ferrobase-pkg-mailproto and ferrobase-pkg-dav (package names mailproto, dav; owner decision 2026-12-21, section 23, item 3); the outbound mailer keeps the crate ferrobase-mail.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 7 ("Package system"), section 6 ("Runtime pool", "Extension points"), section 8 ("OTA"), section 10 ("Binary upgrade") and the row 4 of section 12. Builds on part 1a (`docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`: the schema file, the migration runner, the ledger `_migrations`), part 1b (rules and `exists`), part 1c (the master key, the control socket, API tokens), part 1e (`docs/specs/2026-12-12-services-1e-design.md`: the configuration registry, `_secrets`, backups), part 3a and 3b (`docs/specs/2026-12-06-js-runtime-3-design.md`: the server bundle, the pool, the swap, KV, cron, routes, the data step of a migration), part 3c (`docs/specs/2026-12-14-js-3c-registries-listeners-design.md`: the catalogue, registries, listeners) and parts 5a to 5e (the web build, native bundles, OTA, dev mode).
 
 The owner asked for the design to be decided with no questions. Each decision is a ruling in section 22, with its reason and its cost if it is wrong. Section 23 lists the decisions that the owner should confirm, with a recommendation for each. The mark **[hard]** shows a decision that is hard to reverse: a stored format, a file layout that apps write, a public name, or a semantics of versions and dependencies.
@@ -30,6 +30,7 @@ After sub-project 4, no code of the server names the package `app`, and the core
 | A package registry of Ferrobase (a server that lists packages) | Not in the design. npm is the registry |
 | Client extension points other than routes, nav, settings screens and help (slots, sidebar parts, setup steps) | Later, each as an addition to the manifest |
 | Package terms that an owner accepts | Later. tinycld has them; Ferrobase has no need now |
+| A seat rule of a Rust package | Later (section 10.6). Only JS server code registers a seat rule |
 | Signed packages | Not in the design. Trust is the integrity value of the lockfile and the operator's grant (section 16) |
 
 ## 3. Terms
@@ -140,7 +141,7 @@ export default defineManifest({
 2. The version parses. Each range parses (`manifest_version`, `manifest_range`).
 3. Each path is relative, stays inside the package directory, and names a file or a directory that exists (`manifest_path`).
 4. Each `optionalPeers` name is a key of `peerVersions`. `ferrobase` is not optional.
-5. The `config` and `secrets` key names match `^[a-z][a-zA-Z0-9]{0,47}$`, and a key is not in both.
+5. The `config` and `secrets` key names are 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (plan mail-2, ruling 2; before it, `^[a-z][a-zA-Z0-9]{0,47}$`), and a key is not in both.
 6. Each `client.settings` id is unique in the package. Each `component` is a module path with no `..` segment.
 7. Each capability value has its form (section 16).
 8. `manifest.ts` bundles and evaluates (`manifest_bundle_failed` when it does not build, `manifest_import` for an import that is not allowed, `manifest_eval` when the evaluation throws or is not pure). A file that it reads and that is a link to a file outside the package directory is `manifest_path`. `@ferrobase/client/manifest` is supplied by the server, not read from `node_modules`.
@@ -319,6 +320,15 @@ export default defineManifest({
 - `ferrobase types` writes `ferrobase-env.d.ts` and `ferrobase-fields.ts` in the `server/` directory of each package (they were in `<app>/server/`). The file of package A lists the schemas of A, of the core and of A's peers, and no others. So `tsc` refuses a reference to a collection that A cannot address.
 - A Rust package publishes its `schema.ts` in an npm package (`@ferrobase/<name>-schema`), so client code and dependants get its types. Section 12.3.
 
+### 10.6 The seat rule (plan 2026-12-22 seat-refusal, G62)
+
+- `hooks.beforeSeat(run)` registers a seat rule (registration kind `seat`, `RegistrationKind::Seat`). It names no collection. It runs before each insert or update of `users` that gives a row a seat, in the transaction of the write (auth spec 1c, section 6b).
+- Any package can register one. The seat rules of all packages run in registration order, in one list of the generation (`HookTable::seat`); the first refusal wins and the rest do not run.
+- The rule is pure: each request to the transaction is refused (`unavailable_here`), and so are `db`, `kv`, `jobs.enqueue`, `secrets`, `tokens`, `codes`, `fetch`, `mail`, `push`, `files` and the timers. `config` (`pkg.<package>.<key>`) and `log` work, so a cap comes from a setting of the package.
+- `throw reject(code, message)` gives `seat_refused` with the message; each other end gives `seat_check_failed` (fail closed).
+- A bundle with a seat rule gives its own session to each write with an insert or update of `users`, and a real lease to each `db.transaction`, so the rule runs on the session of the write. A write with no session takes a seat session from the code source of the database; the binary attaches the pool at each backend start and the live code of `serve`, both held weakly.
+- **Later (plan seat-refusal, L1 / R10).** A Rust package cannot register a seat rule. The data layer takes any `ServerCode`, so a later Rust registration (a `ServerCode`, or a hook of `RustPackage`) needs no change of the auth paths.
+
 ## 11. Directory layouts
 
 ### 11.1 The app repository **[hard]**
@@ -327,6 +337,8 @@ export default defineManifest({
 <app>/
     package.json            # "ferrobase": { "packages": ["mail", "@acme/ferrobase-crm"] }
     app/                    # the shell's own client routes (One file routes)
+    users.ts                # optional: the extra fields of the built-in collection users
+    migrations/             # the app's own migrations: only the extra fields of users
     packages/
         notes/
             manifest.ts
@@ -342,6 +354,7 @@ export default defineManifest({
 - Each directory of `packages/` with a `manifest.ts` is a package of the base set, of source `local`. A directory with no `manifest.ts` is an error (`manifest_missing`): a package that has no manifest is a mistake, not a choice.
 - `ferrobase.packages` in `package.json` lists the other packages of the base set. An entry with `@` or `/` is an npm package that the developer installed into `node_modules` with the package manager of the app. A bare name is a Rust package of the binary.
 - `<app>/server/` is removed. Its code moves into the server entry of a package. The example app's `server/` moves to `example/packages/notes/server/`.
+- `users.ts` declares the extra fields of `users`; `ferrobase migrate generate --package app` writes their migrations into `migrations/`; the ledger owner is `app`; built-in files run first, then the app files, then the packages. An app file may only add or drop its own columns of `users` (`app_file_refused`). The name `app` is reserved, so no package has it. The main README has the section "Extra fields of users".
 
 ### 11.2 The data directory
 
@@ -382,6 +395,7 @@ pub struct PackageDecl {
     pub required: &'static [&'static str],              // keys that make it active
     pub listeners: &'static [ListenerDecl],             // names; the core binds them
     pub top_level_paths: &'static [&'static str],       // such as `/.well-known/caldav`
+    pub exact_paths: &'static [&'static str],           // of `top_level_paths`; each takes only itself (plan mail-2, ruling 62)
     pub capabilities: Capabilities,                     // for the operator's view (section 16.4)
 }
 
@@ -423,21 +437,21 @@ pub trait RustPackage: Send + Sync + 'static {
 
 - The routes of a Rust package are under `/api/<name>/`, as for a JS package.
 - A Rust package can also declare top-level paths, such as `/.well-known/caldav`, `/.well-known/carddav` and `/dav/`. The binary refuses a start where two packages declare overlapping paths or a path overlaps a core path (`path_conflict`). A JS package cannot declare a top-level path.
-- A Rust package declares listener names (`mail.imap`, `mail.smtp`). The operator binds them with the key `listeners.bind` of part 3c (`mail.imap`, or `mail.imap=127.0.0.1:1143/plain`). The core binds the socket and gives it to the package at `start`, so the socket passing of the zero-downtime restart covers it. A JS listener of part 3c has the name `<package>.<name>` and the same bind key.
+- A Rust package declares listener names (`mailproto.imaps`, `mailproto.smtp`). The operator binds them with the key `listeners.bind` of part 3c (`mailproto.imaps`, or `mailproto.imaps=127.0.0.1:1143/plain`). The core binds the socket and gives it to the package at `start`, so the socket passing of the zero-downtime restart covers it. A JS listener of part 3c has the name `<package>.<name>` and the same bind key.
 
 ### 12.7 Replacing a Rust package
 
 - An operator can turn a Rust package off: with its cargo feature, or by not installing it. Then an app can install a JS package that does the same work under another name.
-- A JS package cannot take the name of a Rust package of the binary (section 6.1). So a dependant that names `mail` gets the Rust package, never a stranger.
+- A JS package cannot take the name of a Rust package of the binary (section 6.1). So a dependant that names `mailproto` gets the Rust package, never a stranger.
 - A virtual name that more than one package can supply is not in sub-project 4 (section 23, item 6).
 
 ### 12.8 The first Rust packages
 
 These are the owner's decisions of 2026-12-14, recorded as given:
 
-- **`mail`** (SMTP receive and IMAP) and **`dav`** (WebDAV, CalDAV, CardDAV) are Rust packages with a generic interface. Each can be turned off or replaced.
+- **`mailproto`** (SMTP receive and IMAP) and **`dav`** (WebDAV, CalDAV, CardDAV) are Rust packages with a generic interface. Each can be turned off or replaced.
 - Each declares registries (the app code that it calls, such as the handling of an inbound mail and the access to an address book), routes or listeners, its own tables and migrations, and hooks for app code. It has a cargo feature, on by default, and is off until configured. It owns its store schema.
-- The crate `ferrobase-mail` today holds the **outbound** mailer of part 1e-3, a core service. The owner named the inbound package `ferrobase-mail`. Section 23, item 3 has the name question.
+- The crate `ferrobase-mail` today holds the **outbound** mailer of part 1e-3, a core service. The owner named the inbound package `ferrobase-mail`. Section 23, item 3 has the name question: the crate is `ferrobase-pkg-mailproto`, package `mailproto` (owner decision 2026-12-21).
 
 ### 12.9 The test package
 
@@ -530,6 +544,22 @@ The master spec says that after an upgrade the server refuses an old client. Par
 - The plan of an operator operation compares the native modules of the new set with the list of the current release. A new module is refused (`native_modules_changed`) unless the operator gives `--new-store-binary`. Then each phone with the old binary gets "update the app" (426, 5c).
 - An operation changes the bundle id and the update id of each platform. The OTA release of step 7 makes the new bundle the one that the server names.
 
+### 14.5 Client slots (plan 2026-12-22 client-slots, G32)
+
+- **Declare.** `client.slotTypes: { '<name>': '<path>#<Type>' }` declares the slot `<package>.<name>`. `<name>` matches `^[a-z][a-zA-Z0-9]{0,63}$` (the name rule of RPC names and registries). `<path>` is a file of the package (the rule of a settings `component`, no hidden part and no empty part: `a//b` and `a/` are refused). `<Type>` is an exported type of that file, `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`. At most 64 slots. Only packages declare slots: the app has no slot.
+- **Give.** `client.slots: { '<definer>.<name>': <entry> | <entry>[] }`, with `<entry>` = `'<path>'` or `{ module: '<path>', order?: <int> }`. At most 64 keys, and 1 to 16 entries for a key (an empty list is refused). A path given two times in one key is refused. `order` is −1 000 000 to 1 000 000, default 0. A key `app.<name>` is refused. A bad key or value is `manifest_client`. The compiled manifest always writes `slotTypes` and `slots`, each entry as `{ module, order }`.
+- **Who may give.** `<definer>` is the package itself, a required peer or an optional peer. Else `slot_not_a_peer`. An installed definer that does not declare `<name>` is `slot_unknown`, also one with no client part (a Rust package with no companion: `ClientPackage.absent_optional_peers` holds only the optional peers that are not installed); a required definer that is not installed is `slot_unknown` too. An optional definer that is not installed: the entries of that key are left out, and none of their files is in the build. The definer has no allow list: a package is trusted code (owner, S1). Each client build runs these checks over the set, in `PackagesModules::of`, and stops at the first entry in package name order.
+- **Read.** `ferrobase:packages` exports `slots` (one key for each slot of an installed definer, an empty list when no entry) and `slot(name)` (the list, or an empty list for a name that no installed package declares, `__proto__` included). `slots` is a frozen null-prototype object; each list and each entry is frozen too. An entry is `{ slot, package, order, load }`; `load()` gives the module (`{ default }`), as a settings screen does. Order: `order`, then package name, then the place in the manifest. A package with only slot types or slot entries is not in `packages`.
+- **Lazy.** Each entry is a lazy import of `ferrobase:packages/file/<package>/<path>`, with the purpose `Slot`: on web its own chunk, out of the first chunk; native and dev as a settings screen. An entry whose path does not resolve is `slot_entry_missing`, which names the file that declares the entry. A target in another package is `client_cross_package_import`; a target that is no script, outside its package or hidden is `file_refused`, as for a settings screen. A path that is both a settings component and a slot entry of one package gives `settings_component_missing`. In `dev`, a Create or a Delete of an entry file is a full build of the routes; an edit is a Fast Refresh.
+- **Types.** `ferrobase types` writes `ferrobase-slots.ts` at the root of each package that declares a slot or gives an entry to an installed definer, and at the app root when an installed package declares a slot. A package file augments `interface SlotTypes` of `ferrobase:packages` with each slot of the package, of its required peers and of its installed optional peers, and checks each own entry of those slots with `<default export> satisfies <Type>`. The app file augments each slot and checks nothing. A type file resolves as `<path>`, `.ts`, `.tsx`, `.d.ts`, `/index.ts`, `/index.tsx`; the import carries the resolved extension. An entry file resolves as `<path>`, `.ts`, `.tsx`, `.js`, `.jsx`, then `/index` with each of these; with none, the generated file imports and checks the first of `.web.tsx` and `.web.ts` and the first of `.native.tsx` and `.native.ts`, each that exists. A type file that does not exist is `slot_type_missing`, and the command then writes no file. An npm package gets no file. A file that is no longer due and has the generated first line is removed. `slot('x.y')` is typed by `SlotTypes` (`unknown` for a slot that no file declares). The file is a source file: commit it. `serve` without `--prebuilt` writes the files at start and only warns when it cannot. `build` does not check them (no build reads them).
+- **Collections by name.** The virtual module `ferrobase:packages/schemas` exports `schemas` (also the default), a frozen null-prototype object. It holds, by package name, the default export of the `schema` module of each JS package with a schema and a client part. A client part is routes, nav, settings, help, slot types or slots. A server-only package has no `collectionByName` address (owner, S2). A `schema` file that does not resolve is `file_refused`. `createFerrobaseContext(connection, userId, { schemas, builtins })` gives `collectionByName(address)`. The address is `<package>/<collection>`, or `<collection>` for a built-in. `builtins` is a record of handles, default `ferrobaseSchema.collections`. An app with `users.ts` gives `{ ...ferrobaseSchema.collections, users: appUsers.users }`. A collection is read from `schemas[<package>].collections` with `Object.hasOwn`, never from the schema object itself: a `Schema` also has the keys `compiled` and `collections`. The result is the same collection object that `collection({ package, collection: handle })` gives, or `undefined` for an unknown address (also `ferrobase/<x>`, an address with more than one `/`, `__proto__` and `constructor`). `useCollectionByName(address)` is the hook. Access does not change: the rules of the collection decide.
+- **Server.** Slots and `ferrobase:packages/schemas` are client only; server code that imports them fails the server bundle, as for `ferrobase:packages`. The server counterpart is G5 (registries); a slot name and a registry name have the same grammar and separate name spaces.
+
+**Open items.**
+
+- R1. Slots for a Rust package: `ClientDecl` has no slot fields, so the companion of a Rust package can neither declare a slot nor give an entry. A later, separate item.
+- R2. A Rust package has no `collectionByName` address: its `ClientPackage.schema` is `None`, and the `@ferrobase/<name>-schema` npm package of 12.3 does not exist yet. The address comes with that package.
+
 ## 15. Seed data
 
 Changed by plan 4d, see section 26.
@@ -557,7 +587,7 @@ export default defineSeed(async (ctx) => {
 
 ### 15.3 Determinism
 
-- **The clock.** The seed clock starts at `2026-01-01T00:00:00.000Z` and moves 1 ms at each read. A test that needs another time sets the server clock with the control endpoint of the test server (sub-project 8).
+- **The clock.** The seed clock starts at `2026-01-01T00:00:00.000Z` (`seed.clock = fixed`, the default; `today` and a day `YYYY-MM-DD` start at 12:00 UTC of their day, see ruling 4 of plan 4d below) and moves 1 ms at each read. A test that needs another time sets the server clock with the control endpoint of the test server (sub-project 8).
 - **The random source.** A ChaCha20 generator for each package, seeded with the SHA-256 of `ferrobase-seed/1/<package>`. `newId()` uses the seed clock and this source, so the ids of one seed are the same at each run.
 - **The writer.** The seeds run on one write runtime, one at a time, so the commit order and the sequence numbers are the same at each run.
 - `after` hooks and jobs that seeds enqueue run to the end before the snapshot is taken, in the order of the job table. A job that fails stops the seeding.
@@ -575,6 +605,20 @@ export default defineSeed(async (ctx) => {
 - `ferrobase seed --data <dir> --app <dir>` seeds a data directory. It refuses a database that has a row in any package table or more than zero users (`database_not_empty`).
 - On a data directory that is not a dev directory (no `dev` mark in `_meta`), `seed` also needs `--production-seed`. A seed then runs with `ctx.mode` `dev` and a warning line.
 - `ferrobase dev --seed` restores the snapshot at the start of the dev session, also when the dev database has data: dev data is not precious, and the flag says so.
+
+### 15.6 Seed dates (plan 2026-12-22 seed-dates)
+
+A seed writes most dates relative to one anchor day, so the data stays fresh. A fixed date stays allowed.
+
+- **The anchor** is the UTC day of the start of the seed clock (`seed.clock`): `2026-01-01` for `fixed`, the day for `today` and for `YYYY-MM-DD`. It is the same for each package of a run; it does not move with the ticks of the clock.
+- **Midnight** is UTC midnight of the anchor day minus `seed.utcOffsetMinutes` (an optional sign and digits, from -840 to 840, default 0; the same input paths as `seed.clock`: `--set` of `dev`, the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, `.env`, `[seed] utcOffsetMinutes` for `ferrobase seed`, and `ferrobase.seed.utcOffsetMinutes` in `package.json` as a number or a string). Another value stops the start with `invalid_config`, which names the key and its source. The offset is an input of the snapshot key.
+- **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one, at most 6 digits each, at most 32 characters (`-1d`, `+10m`, `+1d10m`, `+2h30m`). Hours above 23 and minutes above 59 are permitted. A day is 24 hours. The value is the ms of a `date` field, always a whole minute. Any other text is an error.
+- **A day** (`YYYY-MM-DD`, for a `text` field) is `{ days }` (|days| ≤ 3,660,000), `{ months, day? }` (|months| ≤ 120,000) or `{ years, month?, day? }` (|years| ≤ 10,000) from the anchor. `day` is 1 to 31 or `'end'`, by default the anchor's day; `month` is 1 to 12, by default the anchor's month. A day after the end of its month becomes the last day (29 February becomes 28 February in a common year). A field of another form, a value that is not an integer or is out of range, and a result year outside 1 to 9999 are errors.
+- **The anchor argument** is `{ day, utcOffsetMinutes }` (`SeedAnchor`). Each call checks it: `day` a real `YYYY-MM-DD` from 1970-01-01 to 9999-12-31, the offset an integer from -840 to 840.
+- **In a seed:** `ctx.clock` is a frozen object, built for each seed call from the `clock` of `SeedRunInfo`: `day`, `utcOffsetMinutes`, `at(interval, day?)` (`day` replaces the anchor day; the offset stays) and `dayAt(spec)`. A `RangeError` or `TypeError` of the shared module becomes the error `invalid_seed_date`. A Rust package reads `SeedContext::clock_day()` and `SeedContext::utc_offset_minutes()`; it has no `at` or `dayAt`.
+- **In a test:** `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed` (with the types `SeedAnchor`, `SeedInterval`, `DaySpec`), for example with the `seed` of the ready line of the test server (`{"day","startMs","utcOffsetMinutes"}`; `server.seed` of `startServer`). They throw `RangeError` for a bad value and `TypeError` for a wrong type. The file is `client/src/seed-clock.js`. The engine embeds the same file as the module `ferrobase:seed-clock`, which only the runtime module can import, so the two cannot disagree when the app's `@ferrobase/client` has the version of the binary. No code of it reads a local time, a global or a prototype method when a function runs.
+- **A later run** with a later clock gives new values, and `ctx.put` rewrites the dated rows that the seed owns. A run with the same clock and offset changes nothing.
+- **Through a running server:** `ferrobase seed` on a directory that a server holds sends the op `seed.run`, which uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command.
 
 ## 16. Security
 
@@ -715,13 +759,13 @@ Built in 4g: no row (4g adds code; it changes no row of the table).
 
 ## 21. Sequence of a typical install
 
-A typical install of a package `crm` from npm on a running server, with `mail` (Rust) as its peer:
+A typical install of a package `crm` from npm on a running server, with `mailproto` (Rust) as its peer:
 
 1. `ferrobase package install @acme/ferrobase-crm@^1.4 --grant crm:fetch --json`
-2. The plan: crm 1.4.2 from npm, `mail` 1.2.0 (available) to install, migrations `mail/0001` to `0003` and `crm/0001` to `0004`, grants `crm:fetch` given, no native module change, no data loss.
+2. The plan: crm 1.4.2 from npm, `mailproto` 1.2.0 (available) to install, migrations `mailproto/0001` to `0003` and `crm/0001` to `0004`, grants `crm:fetch` given, no native module change, no data loss.
 3. Fetch, build, load, back up (each logged with the operation id).
-4. One transaction: mail's migrations, then crm's; the `_packages` and `_package_lock` rows. Swap.
-5. 4005 to each client. OTA release. `mail` is inactive until `pkg.mail.*` required keys are set and the server restarts.
+4. One transaction: mailproto's migrations, then crm's; the `_packages` and `_package_lock` rows. Swap.
+5. 4005 to each client. OTA release. `mailproto` is inactive until `pkg.mailproto.*` required keys are set and the server restarts.
 
 ## 22. Rulings
 
@@ -732,7 +776,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 3. Ruling: a Rust package gives a `PackageDecl` constant that becomes the same compiled manifest — one validator and one stored form for both kinds — a field that only one kind has needs care in the validator.
 4. Ruling: an unknown manifest field is an error — a typo must not turn a feature off in silence — an older binary refuses a manifest with a newer field; the `ferrobase` range covers this.
 5. Ruling: the package name is `^[a-z][a-z0-9]{0,31}$` with a reserved list made from the core's tables and routes, checked by a test **[hard]** — the name is in table names, routes, keys and env names; no `_` keeps the table prefix clear — a package with a `-` or a long name must take another name.
-6. Ruling: the identity is the manifest `name`, not the npm name; JS and Rust packages share one namespace, and a JS package cannot take the name of any Rust package of the binary **[hard]** — one name in each place; a dependant that names `mail` always gets the Rust package — a JS package can lose a name to a later Rust package of a later binary.
+6. Ruling: the identity is the manifest `name`, not the npm name; JS and Rust packages share one namespace, and a JS package cannot take the name of any Rust package of the binary **[hard]** — one name in each place; a dependant that names `mailproto` always gets the Rust package — a JS package can lose a name to a later Rust package of a later binary.
 7. Ruling: `_packages` is the record of the installed set, a core table that server code cannot read **[hard]** — the master spec needs a record of each package for uninstall and for the start check — a stored format.
 8. Ruling: the owner of a SQLite object comes from its name (`<package>_`, `_<package>_`); no list of objects is stored — the name rule already holds since 1a; an uninstall works with the files gone — a package cannot own an object of another name.
 9. Ruling: relations and `exists` may cross to required peers only; optional peers only in server code — the table must exist on each instance of the dependant — an optional integration that needs a foreign key must make the peer required.
@@ -741,14 +785,14 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 12. Ruling: `_migrations` stores the down text and the down data step of each applied file **[hard]** — a deploy of an older app or an older binary can then go down; the master spec's downgrade needs the files of the newer version — a larger ledger; a stored format.
 13. Ruling: one list, `peerVersions`, with `optionalPeers`; no second list of dependencies with no version **[hard]** — each dependency changes order and access, so it must have a version — a soft hint with no version is not possible.
 14. Ruling: versions are SemVer 2.0 with no build metadata; ranges have npm's syntax and npm's pre-release rule, through `nodejs-semver` **[hard]** — packages come from npm, and developers know that syntax — the rules of a range are a public semantics.
-15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from a package named `mail` — operators write these names in files and env.
+15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from the keys of a package (`pkg.mailproto.*`) — operators write these names in files and env.
 16. Ruling: one Rolldown build of server code for the set, one module for each package, shared chunks for npm modules, and `ferrobase:server/<package>` by a resolve hook — the package of each call comes from the module, never from JS text; shared npm code is loaded once — a bug in the resolve hook would give a call the wrong package; tests cover each primitive.
 17. Ruling: a package file cannot import a file of another package, on the server and on the client — packages meet through collections, registries and RPC; an import would make a peer a build dependency — a shared helper must go in an npm module.
 18. Ruling: hooks of one kind on one collection run in package order: owner first, then dependency order, then name order — deterministic and predictable — a dependant cannot run before the owner.
 19. Ruling: only Rust declares registries in sub-project 4; a Rust package's registry names start with `<package>.` — 3c ruling 3; a typo is a load error — JS packages cannot make extension points for each other yet.
 20. Ruling: `One` stays "one entry for each package" — 3c defined it so — a consumer that needs one in all needs a new cardinality.
 21. Ruling: the binary has one file that lists the Rust packages, each behind the cargo feature `pkg-<name>`, on by default; the core crates name no package — the master rule "the core never names a package"; the binary is the composition root — a new Rust package needs one line there.
-22. Ruling: a Rust package is installed only when it is named (base set, a peer, or an operator), and is active only when its required keys are set **[hard]** — an instance that does not use mail has no mail tables and no open port — an app must name `mail` to get it.
+22. Ruling: a Rust package is installed only when it is named (base set, a peer, or an operator), and is active only when its required keys are set **[hard]** — an instance that does not use mail has no mail tables and no open port — an app must name `mailproto` to get it.
 23. Ruling: a Rust package keeps a checked-in compiled schema JSON and embedded SQL migrations; a test proves that the JSON equals its `schema.ts`; the `schema.ts` is published for types — the binary does not run QuickJS for its own packages; clients get the same types — a developer must update the JSON with the schema (the test fails when not).
 24. Ruling: private tables `_<package>_*` only for Rust packages, closed to JS — a protocol needs state that no client and no app code must see (sync tokens, raw blobs) — a JS package with the same need uses a collection with a deny-all read rule.
 25. Ruling: the new pool is fully loaded before the migration; the migrations and the swap run under one hold of the writer; the swap does no I/O — the swap then cannot fail halfway, so no restore of a backup on a live server is needed (1e-6 has no live restore) — memory for two pools during an operation; writes wait while the migrations run.
@@ -756,7 +800,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a rulin
 27. Ruling: uninstall drops the data (master spec), with a backup and a plan that lists rows — the master spec; a kept table would block a reinstall of another version — an operator who wanted the data back restores the backup.
 28. Ruling: protocol 7: `hello.schemaVersion`, `hello.build`, the close code 4005; each swap closes each socket **[hard]** — the master spec refuses old clients; 5c gave this to sub-project 4 — each operation reloads each client one time, also for a server-only change.
 29. Ruling: an operator operation that adds a native module is refused unless `--new-store-binary` — a phone cannot load a bundle that needs a module that it lacks — an operator who wants the module must ask for it.
-30. Ruling: the seed clock starts at `2026-01-01T00:00:00Z` and moves 1 ms at each read; the random source is ChaCha20 for each package from a fixed label **[hard]** — the same ids and data at each run, so tests can name them — seeded dates are old in a demo; tests that compare times must set the server clock.
+30. Ruling: the seed clock starts at `2026-01-01T00:00:00Z` and moves 1 ms at each read; the random source is ChaCha20 for each package from a fixed label **[hard]** — the same ids and data at each run, so tests can name them — seeded dates are old in a demo; tests that compare times must set the server clock. Note (plan 2026-12-22 seed-clock-day): `seed.clock` also takes `today` and a day `YYYY-MM-DD`, which start at 12:00 UTC of that day; the ids stay on the fixed epoch.
 31. Ruling: the seed snapshot key covers the binary version, the ledger, the whole server bundle, the Rust package versions and the mode; snapshots live in `<app>/.ferrobase/cache/seed/` — seeds set off hooks and jobs, so all server code is an input; client code is not — each change of server code makes a new seed (a few seconds in dev).
 32. Ruling: capabilities are `fetch`, `sql` and `listen`; the base set and Rust packages are granted by the app; an operator package needs `--grant` **[hard]** — consent for code from strangers, with no friction for the app's own code — these are guards against surprise, not a sandbox, and the docs must say so.
 33. Ruling: sources in sub-project 4 are local directories, the binary (Rust) and npm; git is a sub-part planned only on need; no Ferrobase registry — the master spec names three sources; npm covers the publish path — an app that needs git waits for 4h.
@@ -771,7 +815,7 @@ Each item is decided as the ruling says. The owner can veto. **[hard]** marks th
 
 1. **[hard]** The manifest format and its field names (rulings 2, 4, 13): `peerVersions` with `optionalPeers` as the one dependency list, and the key `ferrobase` required for each JS package. Recommendation: accept. It keeps the master spec's name and npm's meaning.
 2. **[hard]** The name rule and the namespaces (rulings 5, 6, 15): 32 characters, no `_`, the reserved list; `pkg.<package>.<key>` for settings and secrets, and the release of `app.*`. Recommendation: accept.
-3. The crate name of the inbound mail package. The crate `ferrobase-mail` already holds the outbound mailer of 1e-3, a core service (the config section `mail`, the `mail` primitive of server code). Decided by the owner 2026-12-14: the new crate is `ferrobase-pkg-mail` (package name `mail`) and the DAV crate is `ferrobase-pkg-dav` (package name `dav`). The outbound mailer keeps the crate `ferrobase-mail`; it is not renamed.
+3. The crate name of the inbound mail package. The crate `ferrobase-mail` already holds the outbound mailer of 1e-3, a core service (the config section `mail`, the `mail` primitive of server code). Decided by the owner 2026-12-14: the new crate is `ferrobase-pkg-mail` (package name `mail`) and the DAV crate is `ferrobase-pkg-dav` (package name `dav`). The outbound mailer keeps the crate `ferrobase-mail`; it is not renamed. Decided by the owner 2026-12-21, and this replaces the name of 2026-12-14: the package is `mailproto` and its crate is `ferrobase-pkg-mailproto` (feature `pkg-mailproto`), because an app (TinyCld) has its own JS package `mail` and a name of the binary is reserved for a package directory (plan mail-2, ruling 60).
 4. **[hard]** Rust packages are installed only when named, and active only when configured (ruling 22). The other reading of "off until configured" installs each compiled-in Rust package on each instance, with its tables, and only starts its services when configured. Recommendation: install only when named. An instance with no use for mail then has no mail tables.
 5. **[hard]** Uninstall drops the data (ruling 27). An option `--keep-data`, which keeps the tables under the record of a detached package, is an addition. Recommendation: accept the master spec now, and add `--keep-data` only when an operator asks.
 6. A virtual capability (`provides: ['mail']`) so that a JS package can replace a Rust package for its dependants. Recommendation: not now. Replacement in sub-project 4 is "turn off the Rust package and install a package of another name" (section 12.7).
@@ -881,7 +925,7 @@ Sub-part 4b (Rust packages) made these decisions. Where one differs from the tex
 
 **Install and build**
 
-- The Cargo feature of a Rust package is off by default (`default = []`). Spec 12.1 says "on by default": a product build adds `pkg-mail` and `pkg-dav` to `default` when those packages exist. The feature `test-support` turns on `pkg-fbtest`. The list of Rust packages is a function of the binary (`compiled_in()`), not a global value.
+- The Cargo feature of a Rust package is off by default (`default = []`). Spec 12.1 says "on by default": a product build adds `pkg-mailproto` and `pkg-dav` to `default` when those packages exist. The feature `test-support` turns on `pkg-fbtest`. The list of Rust packages is a function of the binary (`compiled_in()`), not a global value.
 - A required peer that is an available Rust package and is not installed is installed at start with origin `app`, with no line in `package.json`. The server writes one `info` line, `rust_package_added_as_peer`. An optional peer installs nothing. This is a decision of the owner.
 - The peer of a Rust package must be a Rust package (`manifest_peers`).
 - A decl has two fields that spec 12.2 does not name: `crate_name` (the value of `source` in `_packages`) and `listeners`. The method `seed` is not in the trait of 4b: 4d adds it with `SeedContext`.
@@ -918,7 +962,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 
 **Clock, ids and random source**
 
-- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`) or `today` (the start is the UTC midnight of the day of the run). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
+- The seed clock (ruling 4): one counter `ticks`. A read of `Date.now()`, `new Date()` or `newId()` by a seed call adds 1 ms. `seed.clock` is `fixed` (the default: the start is `2026-01-01T00:00:00.000Z`), `today` (the start is 12:00:00.000 UTC of the UTC day of the run) or a day `YYYY-MM-DD` from 1970-01-01 to 9999-12-31 (the start is 12:00:00.000 UTC of that day; plan 2026-12-22 seed-clock-day). Noon and not midnight: the local date is the same day from UTC−11 to UTC+11. Another value is `invalid_config` at the start, with the key and its source. The ready line of `test-server` of an app with a seed has `"seed": {"day", "startMs"}` (`TestServer.seed` of `@ferrobase/client/testing`). The time part of an id does not follow the clock, so ids are the same on each day. A read by the writer or the job runner adds nothing.
 - Ids (ruling 5): `newId()` has the time `2026-01-01T00:00:00.000Z` plus the tick and 10 bytes of the random stream. The id of a user from `ctx.users.create` without `id` comes from the email address only.
 - The random stream (rulings 3 and 34): one ChaCha20 generator for each environment and package, from the SHA-256 of `ferrobase-seed/1/<env>/<package>`. A value at the load of a module is not from the seed source. Codes, tokens and the keys that the server makes stay random from the OS.
 - `ctx.id(key)` (ruling 31) is a stable id from the package, the environment and a key of the seed. The order of the code does not change it.
@@ -942,7 +986,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 
 - `ctx.assets.read(path)` (ruling 11) reads a file of `packages/<p>/seed-assets/`; the files are part of the snapshot key.
 - `ctx.put(collection, row)` (ruling 26) is the reentrant write. A row that a person made is `seed_row_not_seeded`. A write through `ctx.db` is not recorded.
-- `ctx.users.create` (rulings 12 and 35) sets a seeded user back (one auth op, `seed_user_reset`). A user that no seed made is `seed_user_not_seeded`.
+- `ctx.users.create` (rulings 12 and 35) sets a seeded user back (one auth op, `seed_user_reset`). A user that no seed made is `seed_user_not_seeded`. A deleted user that holds the id (core spec 1c, section 6a) is purged first when this package and environment is one of its seed owners; else `seed_user_seeded_by_other`, or `seed_user_deleted` when no seed made it.
 - `ctx.users.list` and `ctx.users.delete` (ruling 36) are for seeds only. A delete of a user that another package or environment seeded is `seed_user_seeded_by_other`. A delete of a user that no seed made and that has power is `seed_user_protected`: a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`.
 - A Rust seed (ruling 37) holds the one place of the serial pool in a fresh run (ruling 32), so the `after` runs and the jobs that it sets off wait until it ends. When it ends, also at `seed.limitMs`, each later `SeedContext::put` fails with `seed_ended`, and the run waits for the blocking work of the seed before it records the run. A put must write the row of its id (`seed_put_no_row`); a put with the same values changes only the mark.
 - A demo seed deletes the rows and the accounts of its visitors first, then puts (ruling 53). There is no option to take over a row.
@@ -959,7 +1003,7 @@ Sub-part 4d (seed data) made these decisions. Where one differs from the text ab
 - The snapshot key (rulings 14 and 41) also covers the schemas, the packages, the start of the clock, the environment, the seed assets and the hash of the executable. Settings and secrets are not in it.
 - The cache (rulings 15 and 41): a make takes an exclusive lock and a restore a shared lock of `<cache>/seed/lock`.
 - A snapshot is restored only into an empty database (rulings 16, 17 and 40). A database is empty when it has no file or no table `_meta`, or when `_meta.seq` is 0 and it has no user and no row in `_secrets`, `_kv`, `_oauth_providers`, `_tls_certs`, `_acme_accounts` and `_totp`. A restore replaces `files/` and `secret.key` of the data directory with those of the snapshot. A start that would restore into an empty database refuses a master key from the environment or the `.env` file (`seed_key_from_env`): the snapshot holds secrets that its own key wraps. A database that has data gets a run in place. `ferrobase seed` no longer refuses a database that is not empty (`database_not_empty` is gone). A dev mark `_meta('dev', 1)` decides `production_seed_needed`.
-- `ferrobase seed` (rulings 19, 29, 42, 43 and 47) runs in place on a database, through the control op `seed.run` when a server holds the directory (the nightly demo reset, the reset of a running `dev`), else it holds the lock itself. It uses no snapshot. `seed_migrations_pending`, `seed_reload_pending` and `seed_running` are its refusals.
+- `ferrobase seed` (rulings 19, 29, 42, 43 and 47) runs in place on a database, through the control op `seed.run` when a server holds the directory (the nightly demo reset, the reset of a running `dev`), else it holds the lock itself. It uses no snapshot. `seed_migrations_pending`, `seed_reload_pending` and `seed_running` are its refusals. The text of `seed_migrations_pending` names the exact command, with the given paths: `ferrobase dev --app <app> --data <data>` for a dev-marked database, else `ferrobase serve --app <app> --data <data>`.
 - `ferrobase dev --seed` (ruling 21) restores the snapshot into an empty dev database, and runs in place on a database that has data. A later restart of the backend does not seed again.
 - `test-server` (ruling 20) restores the snapshot of its environment when the app has a seed. `/_test/session` and `signInAs` give a session of a seeded user. A native e2e test signs in with the seed password through the sign-in screen (ruling 51).
 - `.ferrobase/` is in the `.gitignore` of the repository (ruling 58).
@@ -1122,7 +1166,7 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 
 - Rulings 7 and 33: a file of a package is app code. It may read its own files, npm files by a bare name, and the schema graph of a required peer. Each other target in a package directory, and each file of the app outside `packages/`, is `client_cross_package_import`, by any path (relative, bare name, link). The owner of the target decides first. The shell keeps its rule. A package reaches the connection through the provider (ruling 26).
 - Ruling 8: a bare import from a linked package with no `node_modules` above it resolves from the app root.
-- Review of Task 14 (the one-copy rule): a build has one copy of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them from a file outside the app, or from a file of a client package (a package directory or a companion, in the app or outside it), resolves from the app's `package.json`. A package that needs its own copy cannot have one. The final review of 4e adds a backstop: a build that resolves two copies of one of them (two package roots) stops with `client_package_two_copies`, which names the package and the two copies by their paths relative to the app.
+- Review of Task 14 (the one-copy rule): a build has one copy of `react`, `react-dom`, `react-native`, `@ferrobase/client`, `@tanstack/db` and `@tanstack/react-db`. A bare import of one of them from a file outside the app, or from a file of a client package (a package directory or a companion, in the app or outside it), resolves from the app's `package.json`. A package that needs its own copy cannot have one. The final review of 4e adds a backstop: a build that resolves two copies of one of them (two package roots) stops with `client_package_two_copies`, which names the package and the two copies by their paths relative to the app. G47: the backstop also compares the files of each entry specifier (the package name and subpath of a bare import). Two or more files of one entry (a tsconfig alias to a file of the package, or a `require()` and an `import` of a dual package) stop the build with the same error, which names each file with its importers.
 
 **The module `ferrobase:packages` (14.2)**
 
@@ -1166,3 +1210,36 @@ Sub-part 4e (client code) made these decisions. Where one differs from the text 
 **The example (spec 19)**
 
 - Ruling 18: `example/packages/notes` has routes, a settings screen and help topics, and the shell has the navigation, the settings pages and the help hub, and mounts `FerrobaseProvider`. No shell file names a package.
+
+The plan of client slots (G32) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-22-client-slots.md`; "ruling n" is a ruling of that plan or of its ledger. Section 14.5 has the rules; the README sections "Client slots" and "Collections by name" have the guide.
+
+**Client slots (14.5)**
+
+- Ruling 1: the definer declares each slot in `client.slotTypes`; the slot name is `<definer>.<name>`, so a typo fails the build.
+- Ruling 2: only the package itself or a peer (required or optional) gives an entry, as for imports (14.4.3, from the plan of package imports).
+- Ruling 3: a value is one path, an object with `order`, or a list of at most 16.
+- Ruling 4: the order is `order` (default 0), then package name, then the place in the manifest.
+- Ruling 5: each entry is lazy; there is no eager entry.
+- Ruling 6: an entry uses `ferrobase:packages/file/<p>/<path>` and `PackageIds::check`, with the `FileRequest` purpose `Slot`.
+- Ruling 7: `tsc` checks the type of an entry through the generated `ferrobase-slots.ts` (a `.ts`, because `skipLibCheck` skips `.d.ts` errors).
+- Ruling 8: `ferrobase:packages/schemas` is a separate eager module, and `collectionByName` is sync.
+- Ruling 9 (owner, S2): `schemas` holds only the packages with a client part and a `schema`; a Rust package is not in it (open item R2).
+- Ruling 10: the checks `slot_not_a_peer` and `slot_unknown` run over the set in `PackagesModules::of`.
+- Ruling 11: `ClientPackage` gets `optional_peers`, `slot_types` and `slots`; `PackageImports` does not change.
+- Ruling 12: `slots` is a null-prototype object read with `Object.hasOwn`, so `slot('__proto__')` gives `[]`.
+- Ruling 13: the compiled manifest always writes the keys `slotTypes` and `slots`. At the first start after the upgrade, `record_base_set` writes each app row of `_packages` again one time. This is accepted: there is no live install to keep.
+- Ruling 14: `builtins` is a record of handles, default `ferrobaseSchema.collections`. The shell gives its `users.ts` handle, because the client caches a collection by its handle.
+- Owner, S1: a definer has no allow list; any package that names it as a peer can give an entry, and the entry runs in the screens of the definer.
+- Ruling 15: an empty entry list (`'core.x': []`) is `manifest_client`.
+- Ruling 16: a key `app.<name>` is refused; only packages define slots.
+- Ruling 17: a package with only slot types or slot entries is not in `packages`; code reads its slots through `slots` and `slot()`.
+- Ruling 18: a required definer that is not installed is `slot_unknown` (the set solver usually refuses the missing peer first).
+- Ruling 19: a path that is both a settings component and a slot entry gives `settings_component_missing` when it is missing.
+- Ruling 20: `slots`, each list and each entry are frozen, so one reader cannot change the list of another.
+- Ruling 21: a `schema` file that does not resolve for `ferrobase:packages/schemas` is `file_refused` (the manifest load already checks that it exists).
+- Ruling 23: the imports of `ferrobase-slots.ts` carry the resolved extension, as in `ferrobase-rpc.ts`.
+- Ruling 24: the slot files take no part in the stale warnings of `build`; `serve` writes them at start and only warns when it cannot.
+- Dev (Task 6): a Create or a Delete of an entry file is a full build of the routes; an edit is a Fast Refresh.
+- Ruling 25: the unit test of `client_dirs_of` (session.rs) guards the dev rule above; the dev test of a Create checks the result that the user sees.
+- The example (Task 7): the slot `notes.cards` with an entry of `drive`, so `drive` requires `notes`.
+- Ruling 26: a test runs the generated `ferrobase:packages` module in QuickJS to check `slot()`, because a built chunk cannot run alone. One e2e test in `e2e/packages.spec.ts` opens the cards page.

@@ -35,7 +35,7 @@ fn bob_shared(dav: &DavApp) -> String {
 /// A `sync-collection` REPORT of `path` with `token`, `level` and `limit`, for `getetag`.
 fn report(client: &DavClient, path: &str, token: Option<&str>, level: &str, limit: Option<usize>) -> DavAnswer {
     let token = token.map_or_else(|| "<D:sync-token/>".to_string(), |token| format!("<D:sync-token>{token}</D:sync-token>"));
-    let limit = limit.map(|limit| format!("<D:limit><D:nresults>{limit}</D:nresults></D:limit>")).unwrap_or_default();
+    let limit = limit.map_or_default(|limit| format!("<D:limit><D:nresults>{limit}</D:nresults></D:limit>"));
     let body = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:">{token}<D:sync-level>{level}</D:sync-level>{limit}<D:prop><D:getetag/><D:displayname/></D:prop></D:sync-collection>"#
     );

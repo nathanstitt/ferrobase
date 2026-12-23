@@ -6,7 +6,8 @@ use std::{
 };
 
 use anyhow::Context;
-use ferrobase_data::{PackageName, Peers, Schema};
+use ferrobase_data::{AuditRegistration, AuditSet, PackageName, Peers, Schema};
+use ferrobase_packages::rust::audit_registrations;
 
 use crate::app::{Origin, Package, base_set};
 
@@ -45,9 +46,15 @@ pub(crate) async fn compiled_schemas_with_files(
     read: &mut BTreeSet<PathBuf>,
     manager_roles: &[String],
 ) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
-    let invalid = "the core schema compiled into ferrobase is not valid";
-    let core = crate::core_package::compiled_schema(manager_roles).context(invalid)?;
-    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).context(invalid)?;
+    let extension = users_extension(app, read).await?;
+    let invalid = match extension {
+        Some(_) => format!("{} is not valid with the core schema", ferrobase_build::USERS_FILE),
+        None => "the core schema compiled into ferrobase is not valid".to_string(),
+    };
+    let (core, user_fields) =
+        crate::core_package::compiled_schema_with_users(manager_roles, extension.as_deref()).with_context(|| invalid.clone())?;
+    let mut schema = Schema::from_compiled(&PackageName::builtin(), &core).with_context(|| invalid.clone())?;
+    schema.set_app_user_fields(user_fields);
     let mut texts = vec![(PackageName::builtin(), core)];
     for package in packages {
         let (compiled, file) = match (package.local_dir(), package.rust()) {
@@ -61,20 +68,49 @@ pub(crate) async fn compiled_schemas_with_files(
                 };
                 (evaluate(app, package, &file, read).await?, format!("the schema {file}"))
             }
-            // The schema of a Rust package is compiled into the binary (ruling 4).
+            // The schema of a Rust package is compiled into the binary (ruling 4); the server fills its manager
+            // marker as the core's (ruling 41 of plan mail-2).
             (None, Some(rust)) => match rust.decl().schema {
-                Some(json) => (json.to_string(), format!("the schema of the Rust package {}", package.name)),
+                Some(json) => {
+                    let file = format!("the schema of the Rust package {}", package.name);
+                    let filled = crate::core_package::fill_package_manager_roles(json, manager_roles)
+                        .with_context(|| format!("{file} is not valid"))?;
+                    (filled, file)
+                }
                 None => continue,
             },
             (None, None) => continue,
         };
+        // Only the built-in text (with the extra fields of `users.ts`) has the marker filled with the manager roles; in a
+        // package schema it would stay, and its rule would never match a manager.
+        if crate::core_package::has_manager_roles_marker(&compiled) {
+            anyhow::bail!(
+                "{file} has the marker \"{}\", which is only for {}",
+                crate::core_package::MANAGER_ROLES_MARKER,
+                ferrobase_build::USERS_FILE
+            );
+        }
         let part = Schema::from_compiled_with_peers(&package.name, &compiled, &peers_of(package)?)
             .with_context(|| format!("{file} is not valid"))?;
         schema.merge(part).with_context(|| format!("{file} cannot be merged with the schemas before it"))?;
         texts.push((package.name.clone(), compiled));
     }
     schema.validate().context("the schema of the app is not valid")?;
+    let registrations: Vec<AuditRegistration> =
+        packages.iter().filter_map(|package| Some(audit_registrations(&package.name, package.rust()?.decl()))).flatten().collect();
+    let audit = audit_set(&schema, &registrations)?;
+    schema.set_audit(audit);
     Ok((schema, texts))
+}
+
+/// The collections that the audit log records: each `AuditDecl` of the Rust packages, checked against the merged schema
+/// `schema` (design of the audit log, section 3.3). `compile_rust` checked each decl against the schema of its package
+/// alone; only the merged schema has the read rule of a built-in target of a parent.
+///
+/// # Errors
+/// `audit_registration` with the reason: the start stops.
+fn audit_set(schema: &Schema, registrations: &[AuditRegistration]) -> anyhow::Result<AuditSet> {
+    Ok(AuditSet::checked(schema, registrations)?)
 }
 
 /// The peers that the manifest of `package` names.
@@ -110,6 +146,29 @@ async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet
         duration_us = tracing::field::Empty,
         size = tracing::field::Empty
     );
+    evaluate_bundle(bundle, span, file).await
+}
+
+/// The compiled extension of `users` that `<app>/users.ts` gives, or `None` when the app has no such file. `read` gets
+/// the files that the bundle read, also when it fails.
+async fn users_extension(app: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Option<String>> {
+    let file = ferrobase_build::USERS_FILE;
+    if !app.join(file).is_file() {
+        return Ok(None);
+    }
+    let (bundle, files) = ferrobase_build::build_users_bundle_with_files(app).await;
+    read.extend(files);
+    let span = tracing::info_span!(
+        "schema_evaluation",
+        package = ferrobase_data::APP_PACKAGE,
+        duration_us = tracing::field::Empty,
+        size = tracing::field::Empty
+    );
+    evaluate_bundle(bundle?, span, file).await.map(Some)
+}
+
+/// Evaluates a schema bundle in the pure context; `file` names it in the error.
+async fn evaluate_bundle(bundle: String, span: tracing::Span, file: &str) -> anyhow::Result<String> {
     // QuickJS blocks for up to the load limit; keep it off the async worker threads. The span lives on that thread,
     // so it closes when the evaluation ends: a build that a limit stopped drops its wait, not the evaluation.
     let result = ferrobase_log::spawn_blocking(move || {
@@ -126,4 +185,45 @@ async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet
     .await
     .context("the schema evaluation thread panicked")?;
     result.with_context(|| format!("the schema {file} failed to evaluate"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The built-in `users` (each signed-in user reads it) and `demo/notes`, read by its owner only.
+    fn merged() -> Schema {
+        let core = r#"{"formatVersion":7,"collections":{"users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+        let demo = r#"{"formatVersion":7,"collections":{"notes":{"fields":{
+            "title":{"type":"text","required":false},
+            "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"}
+        },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), core).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), demo).unwrap()).unwrap();
+        schema.validate().unwrap();
+        schema
+    }
+
+    fn notes(parent: Option<&str>) -> AuditRegistration {
+        AuditRegistration {
+            package: PackageName::parse("demo").unwrap(),
+            collection: "notes".into(),
+            fields: vec!["title".into()],
+            parent: parent.map(str::to_string),
+        }
+    }
+
+    /// A2 (controller ruling R-P1): a parent into the built-in `users`, which each signed-in user reads, on a collection
+    /// that only its owner reads, stops the start: `compile_rust` sees the package schema alone, so this check is the one
+    /// that refuses it. The twin with no parent gives the set.
+    #[test]
+    fn a_rust_parent_into_a_wider_built_in_collection_stops_the_start() {
+        let error = audit_set(&merged(), &[notes(Some("owner"))]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "audit_registration: the parent \"owner\" of demo/notes is wider than the record: each signed-in user reads users"
+        );
+        let set = audit_set(&merged(), &[notes(None)]).unwrap();
+        assert_eq!(set.iter().map(|(name, _)| name.to_string()).collect::<Vec<_>>(), ["demo/notes"]);
+    }
 }

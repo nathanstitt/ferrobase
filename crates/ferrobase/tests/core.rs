@@ -37,7 +37,7 @@ fn assert_file(path: &Path, text: &str, refresh: &str) {
 /// The file that the generator writes for `package` from `shape`, or "" when it sees no change.
 fn generated_from(shape: &Shape, schema: &Schema, package: &PackageName) -> String {
     let migration = generate(shape, schema, package, &Decisions::default()).expect("generate");
-    migration.map(|migration| render(&migration)).unwrap_or_default()
+    migration.map_or_default(|migration| render(&migration))
 }
 
 #[tokio::test]
@@ -80,7 +80,7 @@ fn the_core_schema_has_users_with_the_auth_fields_that_no_client_writes() {
     let schema = ferrobase::core_package::schema(&roles(&["owner", "admin"])).expect("valid");
     let users = &schema.collections[&users_name()];
     let names: BTreeSet<&str> = users.fields.keys().map(String::as_str).collect();
-    let expected: BTreeSet<&str> = ["id", "name", "role", "email", "username", "email_verified", "disabled", "superuser"].into();
+    let expected: BTreeSet<&str> = ["id", "name", "role", "email", "username", "email_verified", "disabled", "superuser", "deleted"].into();
     assert_eq!(names, expected);
     let field = |name: &str| &users.fields[name];
     assert!(field("name").required && field("name").read.is_none(), "each signed-in user reads the name");
@@ -104,6 +104,23 @@ fn the_core_schema_has_users_with_the_auth_fields_that_no_client_writes() {
     assert_eq!(users.rules.read, Some(RowRule::Pure(Expr::And(vec![]))));
     assert!(users.rules.create.is_none() && users.rules.update.is_none() && users.rules.delete.is_none());
     assert!(users.indexes.is_empty(), "a field with a read rule cannot be in a unique index");
+}
+
+/// Spec 1c, section 6a (Q1): `users.deleted` is a required bool, false by default, with no field rule, so each signed-in
+/// user reads it with `id` and `name`. The core migration 0007 adds its column to the table.
+#[test]
+fn the_core_schema_has_a_deleted_flag_that_each_user_reads() {
+    let schema = ferrobase::core_package::schema(&roles(&["owner", "admin"])).expect("valid");
+    let users = &schema.collections[&users_name()];
+    let deleted = users.fields.get("deleted").expect("users has deleted");
+    assert_eq!((deleted.field_type.clone(), deleted.required), (FieldType::Bool, true));
+    assert_eq!(deleted.default, Some(Value::Bool(false)));
+    assert!(deleted.read.is_none() && deleted.write.is_none(), "deleted has no field rule");
+    let made = shape_after(core_files().len());
+    let columns: Vec<&str> = made.tables["users"].columns.iter().map(|column| column.name.as_str()).collect();
+    assert!(columns.contains(&"deleted"), "the core migrations make the column: {columns:?}");
+    let text = ferrobase::core_package::MIGRATIONS.iter().find(|(name, _)| *name == "0007_users_deleted.sql").expect("0007").1;
+    assert!(text.contains(r#"ALTER TABLE "users" ADD COLUMN "deleted" "#), "{text}");
 }
 
 /// C1 (plan dav-1a, ruling 10): the core collection `app_passwords` has the five fields of the ruling, its owner reads
@@ -227,9 +244,9 @@ fn users_field_rules() {
     let dir = ferrobase_testlog::private_tempdir();
     let db = users_database(dir.path());
     let all: BTreeSet<String> =
-        ["id", "name", "role", "email", "username", "email_verified", "disabled", "superuser"].map(String::from).into();
-    let public: BTreeSet<String> = ["id", "name"].map(String::from).into();
-    // A member reads each row: the own row whole, another user's `id` and `name` only.
+        ["id", "name", "role", "email", "username", "email_verified", "disabled", "superuser", "deleted"].map(String::from).into();
+    let public: BTreeSet<String> = ["id", "name", "deleted"].map(String::from).into();
+    // A member reads each row: the own row whole, another user's `id`, `name` and `deleted` only.
     let seen = visible_fields(&db, &person("alice", "member"), None);
     assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["alice", "bob", "olga", "sam"]);
     for (name, fields) in &seen {
@@ -266,6 +283,7 @@ fn users_not_writable() {
         ("username", Value::Text("x".into())),
         ("email_verified", Value::Bool(true)),
         ("disabled", Value::Bool(true)),
+        ("deleted", Value::Bool(true)),
     ];
     let users = users_name();
     let mut tried = 0;
@@ -321,25 +339,82 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
     let files = core_files();
     assert_eq!(
         files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
+        [
+            "0001_users.sql",
+            "0002_role.sql",
+            "0003_seq.sql",
+            "0004_users_auth.sql",
+            "0005_groups.sql",
+            "0006_app_passwords.sql",
+            "0007_users_deleted.sql",
+            "0008_audit.sql"
+        ]
     );
     let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::builtin());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0006_app_passwords.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0008_audit.sql"), &text, refresh);
 }
 
-#[test]
-fn the_users_auth_migration_of_core_adds_the_auth_columns() {
-    let files = core_files();
-    let file = files.iter().find(|file| file.name == "0004_users_auth.sql").expect("the core has 0004_users_auth.sql");
-    let text = String::from_utf8_lossy(&file.bytes);
-    for column in ["name", "email", "username", "email_verified", "disabled", "superuser"] {
-        let added = format!(r#"ALTER TABLE "users" ADD COLUMN "{column}" "#);
-        assert!(text.contains(&added), "{column}\n{text}");
+/// The lower-case name of the table at `at`, after an `IF [NOT] EXISTS` and a schema name.
+fn table_name_at(tokens: &[ferrobase_migrate::lex::Token<'_>], mut at: usize) -> Option<String> {
+    if tokens.get(at).is_some_and(|token| token.is_word("IF")) {
+        at += if tokens.get(at + 1).is_some_and(|token| token.is_word("NOT")) { 3 } else { 2 };
     }
-    // A rebuild of `users` would drop its triggers (fact B7); the up part only adds columns.
-    let up_part = text.split("-- down").next().unwrap_or_default();
-    assert!(!up_part.contains("_new_users"), "{text}");
+    if tokens.get(at + 1).is_some_and(|token| token.kind == ferrobase_migrate::lex::TokenKind::Dot) {
+        at += 2;
+    }
+    tokens.get(at).and_then(ferrobase_migrate::lex::Token::name).map(|name| name.to_ascii_lowercase())
+}
+
+/// The table that a `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` or `CREATE [UNIQUE] INDEX` statement is on.
+fn statement_table(tokens: &[ferrobase_migrate::lex::Token<'_>]) -> Option<String> {
+    let first = tokens.first()?;
+    let second = tokens.get(1)?;
+    if (first.is_word("CREATE") || first.is_word("ALTER") || first.is_word("DROP")) && second.is_word("TABLE") {
+        return table_name_at(tokens, 2);
+    }
+    let index_at = if second.is_word("UNIQUE") { 2 } else { 1 };
+    if first.is_word("CREATE") && tokens.get(index_at).is_some_and(|token| token.is_word("INDEX")) {
+        let on = tokens.iter().position(|token| token.is_word("ON"))?;
+        return table_name_at(tokens, on + 1);
+    }
+    None
+}
+
+/// A rebuild of `users` drops its auth triggers and each column that it does not copy (an app column too, ruling 9 of
+/// app-user-fields): no built-in up part drops `users`, renames a table to `users` or makes `_new_users`. The files whose
+/// up part changes `users` are a known set; a new one needs a look by eye.
+#[test]
+fn no_builtin_up_part_rebuilds_or_drops_users() {
+    let mut touching = BTreeSet::new();
+    for (name, text) in ferrobase::core_package::MIGRATIONS {
+        for statement in ferrobase_migrate::parse(text).expect("parse").up {
+            let tokens = ferrobase_migrate::lex::tokenize(&statement).expect("tokens");
+            let names: Vec<String> = tokens.iter().filter_map(ferrobase_migrate::lex::Token::name).collect();
+            assert!(!names.iter().any(|word| word.eq_ignore_ascii_case("_new_users")), "{name}: {statement}");
+            let is_drop =
+                tokens.first().is_some_and(|token| token.is_word("DROP")) && tokens.get(1).is_some_and(|token| token.is_word("TABLE"));
+            let table = statement_table(&tokens);
+            assert!(!(is_drop && table.as_deref() == Some("users")), "{name}: {statement}");
+            let rename_to = tokens.windows(2).position(|pair| pair[0].is_word("RENAME") && pair[1].is_word("TO"));
+            if let Some(at) = rename_to {
+                assert_ne!(table_name_at(&tokens, at + 2).as_deref(), Some("users"), "{name}: {statement}");
+            }
+            if table.as_deref() == Some("users") {
+                touching.insert(name.to_string());
+            }
+        }
+    }
+    // 0007 adds the column `deleted` with `ALTER TABLE ADD COLUMN` (spec 1c, section 6a): no rebuild.
+    let expected: BTreeSet<String> = ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0007_users_deleted.sql"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(touching, expected);
+    let auth = ferrobase::core_package::MIGRATIONS.iter().find(|(name, _)| *name == "0004_users_auth.sql").expect("0004").1;
+    for column in ["name", "email", "username", "email_verified", "disabled", "superuser"] {
+        assert!(auth.contains(&format!(r#"ALTER TABLE "users" ADD COLUMN "{column}" "#)), "{column}\n{auth}");
+    }
 }
 
 #[test]

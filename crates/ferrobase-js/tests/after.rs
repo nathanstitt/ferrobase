@@ -154,7 +154,7 @@ impl Server {
             let old = vec![None; ops.len()];
             self.pool.guard(session.as_mut(), user, "after-test", &ops, &old)?;
         }
-        let origin = Origin { request_id: "after-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("after-test".to_string(), Some(user.clone()));
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
     }
 
@@ -366,7 +366,7 @@ hooks.after('notes/comments', 'delete', async ({ record }) => {
             .into(),
     };
     server.write(&alice(), vec![insert_note("n1", "a", "alice"), comment]).unwrap();
-    let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("raw".to_string(), None);
     let raw = server.db.sql(
         origin,
         "UPDATE notes_notes SET title = ? WHERE id = ?",
@@ -436,7 +436,7 @@ async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() 
     let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: test_id("root").into(), user: test_id("alice").into() };
     let ops = vec![insert_note("n1", "first", "alice")];
     let session = server.pool.session(&ops).unwrap_or_else(|_| panic!("no session"));
-    let origin = Origin { request_id: "marked".to_string(), caller: Some(acting.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("marked".to_string(), Some(acting.clone()));
     let written = server.db.write_keyed_marked_with(&Authority::User(acting), origin, None, ops, session, Some(mark)).unwrap();
     settle(&server.pool).await;
     assert_eq!(server.count(&authors()), 1, "the after hook ran");

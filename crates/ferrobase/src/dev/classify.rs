@@ -21,7 +21,8 @@ pub struct ClientDirs {
     pub routes: Option<String>,
     /// `client.help`, relative to the package directory.
     pub help: Option<String>,
-    /// Each settings `component` (a module path in the package, no extension).
+    /// Each settings `component` and each slot entry `module` (a module path in the package, no extension): a lazy import
+    /// that a file which comes or goes resolves again.
     pub components: Vec<String>,
 }
 
@@ -110,11 +111,21 @@ impl Classes {
     }
 }
 
-/// The directories that a package brings from outside the app, each with the link path where the build finds it.
+/// The directories that a package brings from outside the app, each with the link path where the build finds it, and the
+/// roots of the project: the app and each of those directories, canonical.
 #[derive(Debug, Clone, Default)]
-pub struct LinkMap(Vec<(PathBuf, PathBuf)>);
+pub struct LinkMap {
+    links: Vec<(PathBuf, PathBuf)>,
+    roots: Vec<PathBuf>,
+}
 
 impl LinkMap {
+    /// Whether the canonical path `real` is a root of the project or below one (plan nb-g40, R4).
+    #[must_use]
+    pub fn in_roots(&self, real: &Path) -> bool {
+        self.roots.iter().any(|root| real.starts_with(root))
+    }
+
     /// The path of the file `path` as an engine's graph names its module. A file that a package brings from a directory
     /// outside the app (a linked package, a companion that is a root) has the module id of its path through the link when
     /// the entry imports it, and its real path when another file of the package imports it by a relative path. A change
@@ -122,12 +133,19 @@ impl LinkMap {
     /// must change), else `path`.
     #[must_use]
     pub fn module_paths(&self, path: &Path, modules: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
-        let mut ids: Vec<PathBuf> = std::iter::once(path.to_path_buf()).chain(through_links).filter(|id| modules.contains(id)).collect();
+        let mut ids: Vec<PathBuf> = self.forms(path).into_iter().filter(|id| modules.contains(id)).collect();
         if ids.is_empty() {
             ids.push(path.to_path_buf());
         }
         ids
+    }
+
+    /// The path `path` and each form of it through a link (plan nb-g40, R5): the real path first, then its path through
+    /// each link whose directory holds it.
+    #[must_use]
+    pub fn forms(&self, path: &Path) -> Vec<PathBuf> {
+        let through_links = self.links.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
+        std::iter::once(path.to_path_buf()).chain(through_links).collect()
     }
 }
 
@@ -137,7 +155,10 @@ impl Layout {
     pub fn link_map(&self) -> LinkMap {
         let packages = self.app.join("packages");
         let linked = self.linked.iter().map(|(dir, name)| (dir.clone(), packages.join(name)));
-        LinkMap(linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect())
+        let links: Vec<(PathBuf, PathBuf)> =
+            linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect();
+        let roots = std::iter::once(self.app.clone()).chain(links.iter().map(|(dir, _)| dir.clone())).collect();
+        LinkMap { links, roots }
     }
 }
 
@@ -189,7 +210,8 @@ pub fn classify(layout: &Layout, change: &FileChange) -> Classes {
 }
 
 /// What a path of a client package adds to its classes (ruling 16): a route file that comes or goes, any change below the
-/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component that comes or goes.
+/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component or a slot entry that comes
+/// or goes.
 #[derive(Debug, Clone, Copy, Default)]
 struct ClientEffect {
     routes: bool,
@@ -273,7 +295,10 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // The seed of a package and its assets are read by the server build only (plan 4d, ruling 56).
     let seed = package && ((parts.len() == 3 && name == "seed.ts") || (parts.len() >= 3 && folded[2] == "seed-assets"));
     let server_code = top == "server" || (top == "packages" && parts.len() >= 3 && folded[2] == "server") || seed;
-    let migration = package && parts.len() >= 3 && folded[2] == "migrations";
+    // The migrations of a package, and the app's own (`<app>/migrations`, the extra fields of `users`).
+    let migration = (package && parts.len() >= 3 && folded[2] == "migrations") || (top == "migrations" && parts.len() >= 2);
+    // `<app>/users.ts` declares the extra fields of `users`. A new one is in no `server_read` yet (no bundle read it).
+    let users_extension = parts.len() == 1 && name == ferrobase_build::USERS_FILE;
     // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A Delete can be
     // of a directory (also one with a dot in its name, `app/v1.2`) that held routes that no batch named.
     let route_name = name.ends_with(".ts") || name.ends_with(".tsx");
@@ -289,6 +314,7 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let server = (package && parts.len() == 3 && (name == "schema.ts" || name == "manifest.ts"))
         || server_code
         || migration
+        || users_extension
         || (mail && comes_or_goes)
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
@@ -309,12 +335,13 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
 
 /// A name that is never a file of the app's code: a temporary name of an editor ([`is_editor_temporary`]), a hidden
 /// name with no extension (`.env`, `.npmrc`: no import may load it, and `.env*` of the app root is config), or a path
-/// under `node_modules` or `.git`. A dot directory is no reason: production's route walk and the read rule of the web
-/// build read the files in it.
+/// under a directory that no walk enters ([`ferrobase_build::walk::NEVER_WALKED`]: `node_modules`, `.git`,
+/// `.ferrobase`). A dot directory is no reason: production's route walk and the read rule of the web build read the
+/// files in it.
 fn is_ignored(parts: &[&str]) -> bool {
     let name = fold(parts[parts.len() - 1]);
     let hidden = name.starts_with('.') && Path::new(&name).extension().is_none() && !(parts.len() == 1 && name.starts_with(".env"));
-    is_editor_temporary(&name) || hidden || parts.iter().any(|part| matches!(fold(part).as_str(), "node_modules" | ".git" | ".ferrobase"))
+    is_editor_temporary(&name) || hidden || parts.iter().any(|part| ferrobase_build::walk::NEVER_WALKED.contains(&fold(part).as_str()))
 }
 
 /// A file that an editor writes beside the file that it edits:
@@ -441,6 +468,13 @@ mod tests {
             // Only a directory `server/` of a package is server code: a `server.ts` is a file of the package.
             ("packages/notes/server.ts", Update, "web style"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),
+            // The extra fields of `users` (`users.ts`, also a new one that no bundle read yet) and the app's migrations.
+            ("users.ts", Create, "server web"),
+            ("users.ts", Update, "server web"),
+            ("users.ts", Delete, "server web"),
+            ("migrations/0001_nickname.sql", Create, "server"),
+            ("migrations/0001_nickname.sql", Update, "server"),
+            ("lib/users.ts", Update, "web style"),
             ("/w/linked/notes/schema.ts", Update, "server web style"),
             // A package that is a link to a directory outside the app: its server code and its manifest are the app's.
             ("/w/linked/notes/server/index.ts", Update, "server"),
@@ -717,6 +751,12 @@ mod tests {
         let got = classify(&layout(), &FileChange { path: path_of("Packages/notes/Schema.ts"), kind: ChangeKind::Update });
         let expected = if cfg!(target_os = "macos") { classes("server web style") } else { classes("web") };
         assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Users.ts"), kind: ChangeKind::Update });
+        let expected = if cfg!(target_os = "macos") { classes("server web") } else { classes("web") };
+        assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Migrations/0001_x.sql"), kind: ChangeKind::Create });
+        let expected = if cfg!(target_os = "macos") { classes("server") } else { classes("web") };
+        assert_eq!(got, expected);
     }
 
     /// A file of a linked package or of a companion root can be a module under its real path or under its path through the
@@ -741,6 +781,19 @@ mod tests {
         );
         let elsewhere = PathBuf::from("/w/app/lib/a.ts");
         assert_eq!(layout.module_paths(&elsewhere, &by_link), [elsewhere]);
+    }
+
+    /// Plan nb-g40, Task 5 (R5): a file of a linked package or of a companion root has its real form and its form through
+    /// the link; another file has its path only.
+    #[test]
+    fn forms_give_the_real_path_and_each_link_form() {
+        let links = layout().link_map();
+        let real = PathBuf::from("/w/linked/notes/lib/new.ts");
+        assert_eq!(links.forms(&real), [real.clone(), PathBuf::from("/w/app/packages/notes/lib/new.ts")]);
+        let companion = PathBuf::from("/w/companion/notes-client/lib/new.ts");
+        assert_eq!(links.forms(&companion), [companion.clone(), PathBuf::from("/w/app/node_modules/@acme/notes-client/lib/new.ts")]);
+        let elsewhere = PathBuf::from("/w/app/lib/a.ts");
+        assert_eq!(links.forms(&elsewhere), std::slice::from_ref(&elsewhere));
     }
 
     #[test]

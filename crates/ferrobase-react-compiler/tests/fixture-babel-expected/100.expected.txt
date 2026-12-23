@@ -1,0 +1,15 @@
+import { c as _c } from "react/compiler-runtime";
+// G42: One's <Stack> reads the safe area insets of react-native-safe-area-context. The fixture does not list that
+// package, so the build resolves it to One's own copy, as One does (e2e-native/maestro/safe-area.yaml).
+import { Stack } from 'one';
+export default function SafeAreaLayout() {
+  const $ = _c(1);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <Stack />;
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  return t0;
+}

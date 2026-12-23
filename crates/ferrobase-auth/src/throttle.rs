@@ -40,7 +40,9 @@ pub enum LimitClass {
     T,
     /// The second factor (R24, R25, R26): wrong codes of one pending step.
     P,
-    /// Setup (R21): wrong tokens, for the server as a whole; then the route is locked for 10 minutes.
+    /// Setup (R21): wrong tokens, by client address; then the route is locked for that address for 10 minutes. Not for
+    /// the server as a whole: a stranger could then keep the first setup closed (owner ruling, 2026-12-22). The token
+    /// has 128 random bits, so a global count adds no protection.
     S,
     /// Each route: each request, by client address.
     G,
@@ -63,8 +65,9 @@ pub enum ThrottleKey {
     UnknownName([u8; 32]),
     /// The hash of a pending step.
     Pending([u8; 32]),
-    /// The server as a whole (class S).
-    Server,
+    /// The id of a user: the server call `ctx.auth.events` counts in class G by the caller's user id, because server code
+    /// may not have the client address.
+    User(String),
 }
 
 impl std::fmt::Debug for ThrottleKey {
@@ -75,7 +78,7 @@ impl std::fmt::Debug for ThrottleKey {
             ThrottleKey::Name(_) => f.write_str("Name(..)"),
             ThrottleKey::UnknownName(_) => f.write_str("UnknownName(..)"),
             ThrottleKey::Pending(_) => f.write_str("Pending(..)"),
-            ThrottleKey::Server => f.write_str("Server"),
+            ThrottleKey::User(_) => f.write_str("User(..)"),
         }
     }
 }
@@ -87,7 +90,7 @@ enum KeyKind {
     Name,
     UnknownName,
     Pending,
-    Server,
+    User,
 }
 
 impl ThrottleKey {
@@ -97,7 +100,7 @@ impl ThrottleKey {
             ThrottleKey::Name(_) => KeyKind::Name,
             ThrottleKey::UnknownName(_) => KeyKind::UnknownName,
             ThrottleKey::Pending(_) => KeyKind::Pending,
-            ThrottleKey::Server => KeyKind::Server,
+            ThrottleKey::User(_) => KeyKind::User,
         }
     }
 }
@@ -220,8 +223,10 @@ impl Throttle {
             ((LimitClass::T, KeyKind::Address), failures(30, minutes(15))),
             // The longest pending step lives 60 minutes (`auth.mfa.enrolMinutes`): its wrong codes stay counted.
             ((LimitClass::P, KeyKind::Pending), failures(5, minutes(60))),
-            ((LimitClass::S, KeyKind::Server), Rule { limit: 5, window: minutes(10), each_request: false, lock: Some(minutes(10)) }),
+            ((LimitClass::S, KeyKind::Address), Rule { limit: 5, window: minutes(10), each_request: false, lock: Some(minutes(10)) }),
             ((LimitClass::G, KeyKind::Address), requests(600, minutes(5))),
+            // The server call `ctx.auth.events`: the same limit, by the caller's user id.
+            ((LimitClass::G, KeyKind::User), requests(600, minutes(5))),
             ((LimitClass::L, KeyKind::Address), requests(600, minutes(5))),
             ((LimitClass::R, KeyKind::Address), requests(3000, minutes(5))),
         ]
@@ -275,10 +280,16 @@ impl Throttle {
 
     /// Counts a failure of `key` in `class`. For class S the count that reaches the limit starts the lock.
     pub fn fail(&self, class: LimitClass, key: &ThrottleKey) {
-        let Some((rule, map)) = self.lookup(class, key) else { return };
+        self.fail_locks(class, key);
+    }
+
+    /// As [`Throttle::fail`], and true when this failure started the lock of `key` (class S). Under the map's mutex, so
+    /// of two failures at once only one starts the lock: the caller writes one event for it.
+    pub fn fail_locks(&self, class: LimitClass, key: &ThrottleKey) -> bool {
+        let Some((rule, map)) = self.lookup(class, key) else { return false };
         let now = self.timer.now_ms();
         let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-        count(&mut map, key, now, bucket_length(rule), rule);
+        count(&mut map, key, now, bucket_length(rule), rule)
     }
 
     /// Forgets the counter of `key` in `class` (a correct sign-in clears the account counter).
@@ -325,7 +336,8 @@ fn bucket_length(rule: Rule) -> i64 {
     i64::try_from(rule.window.as_millis() / BUCKETS as u128).unwrap_or(i64::MAX).max(1)
 }
 
-fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) {
+/// Counts one of `key`. True when this count started a lock: the key had no lock that still held.
+fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) -> bool {
     let index = now.div_euclid(length);
     let counter = map.touch(key, index);
     let current = counter.advance(index);
@@ -334,9 +346,12 @@ fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) {
     if let Some(lock) = rule.lock
         && counter.total() >= u64::from(rule.limit)
     {
+        let started = counter.locked_until.is_none_or(|until| until <= now);
         let lock = i64::try_from(lock.as_millis()).unwrap_or(i64::MAX);
         counter.locked_until = Some(now.max(current.saturating_mul(length)).saturating_add(lock));
+        return started;
     }
+    false
 }
 
 /// The time in milliseconds at which the count of `counter` falls below the limit: the end of the oldest bucket whose

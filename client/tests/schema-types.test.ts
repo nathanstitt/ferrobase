@@ -9,6 +9,7 @@ import {
     enumOf,
     eq,
     exists,
+    extendUsers,
     ferrobaseSchema,
     type FieldRulesMap,
     type FieldSpec,
@@ -361,7 +362,7 @@ describe('part 1b: field rules, inList and exists', () => {
         void unused
     })
 
-    it('types the core users row: id and name for each user, the private fields optional', () => {
+    it('types the core users row: id, name and deleted for each user, the private fields optional', () => {
         expectTypeOf<InferRow<typeof ferrobaseSchema.users>>().toEqualTypeOf<{
             id: string
             name: string
@@ -371,6 +372,27 @@ describe('part 1b: field rules, inList and exists', () => {
             email_verified?: boolean
             disabled?: boolean
             superuser?: boolean
+            deleted: boolean
+        }>()
+    })
+
+    it('types the users row of users.ts: the built-in fields, then each extra field, optional as it has a read rule', () => {
+        const ext = extendUsers({
+            fields: { nickname: text(), metadata: json() },
+            fieldRules: { nickname: { read: () => and() }, metadata: { read: (row) => eq(row.id, user.id) } },
+        })
+        expectTypeOf<InferRow<typeof ext.users>>().toEqualTypeOf<{
+            id: string
+            name: string
+            role?: string
+            email?: string | null
+            username?: string | null
+            email_verified?: boolean
+            disabled?: boolean
+            superuser?: boolean
+            deleted: boolean
+            nickname?: string | null
+            metadata?: unknown
         }>()
     })
 

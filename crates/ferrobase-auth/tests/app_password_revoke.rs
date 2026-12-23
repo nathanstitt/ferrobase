@@ -99,7 +99,7 @@ async fn sync_delete(client: &mut Client, write: &str, id: &str) -> Value {
 
 /// The text of the trigger of ruling 11 in `TRIGGERS`.
 fn trigger_text() -> &'static str {
-    TRIGGERS.iter().find(|(name, _)| *name == TRIGGER).map(|(_, text)| *text).unwrap_or_default()
+    TRIGGERS.iter().find(|(name, _)| *name == TRIGGER).map_or_default(|(_, text)| *text)
 }
 
 /// The text that SQLite keeps for the trigger of ruling 11, `None` when it is missing.
@@ -156,7 +156,7 @@ async fn a_raw_sql_delete_revokes_the_secret() {
     let (reached, release) = auth.auth().hold_user_change_end();
     let (database, row) = (auth.database().clone(), id.clone());
     let deleted = ferrobase_spawn::spawn_blocking(move || {
-        let origin = Origin { request_id: "raw-delete".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("raw-delete".to_string(), None);
         database.sql(origin, "DELETE FROM app_passwords WHERE id = ?", &[SqlValue::Text(row)]).map(|rows| rows.len())
     })
     .await
@@ -218,8 +218,9 @@ async fn the_trigger_is_made_again() {
     assert!(revoked_at(&auth, &id).flatten().is_some_and(|at| at > DISABLE_REVOKED), "the trigger made again revokes");
 }
 
-/// D4 (fact B4): the delete of a user takes the rows of `app_passwords` (the cascade) and the secret rows; the trigger
-/// runs in the cascade (the writer gives its change), and the worker handles that change with no error line.
+/// D4 (fact B4) and spec 6a: the delete of a user keeps the `users` row in the state "deleted", and takes the rows of
+/// `app_passwords` (a captured delete of the op: each has a tombstone) and the secret rows; the trigger runs for each
+/// row (the writer gives its change), and the worker handles that change with no error line.
 #[tokio::test]
 async fn a_user_delete_removes_rows_and_secrets() {
     let lines = test_log("app_password_revoke::a_user_delete_removes_rows_and_secrets");
@@ -228,12 +229,19 @@ async fn a_user_delete_removes_rows_and_secrets() {
     let id = app_password(&auth, &signed).await;
     let service = auth.auth().clone();
     let user = alice.id.clone();
+    // The worker's effect of the delete also deletes the rows: it is held, so the rows that are gone went in the op's
+    // own commit.
+    let (reached, release) = auth.auth().hold_user_change_end();
     ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &CLI, &user))
         .await
         .expect("the delete ends")
         .expect("the delete");
-    auth.user_changes_settled().await;
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
+    assert_eq!(count(&auth, "SELECT count(*) FROM users WHERE id = ?1 AND deleted = 1", &alice.id), 1, "the row stays, deleted");
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE user = ?1", &alice.id), 0, "no row is left");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _tombstones WHERE id = ?1", &id), 1, "the delete of the row is captured");
+    release.send(()).expect("the worker waits");
+    auth.user_changes_settled().await;
     assert_eq!(count(&auth, "SELECT count(*) FROM _api_tokens WHERE user = ?1", &alice.id), 0, "no secret row is left");
     assert_eq!(revoked_at(&auth, &id), None);
     let kinds: Vec<String> = auth.user_changes().into_iter().filter(|change| change.user == alice.id).map(|change| change.kind).collect();
@@ -515,7 +523,7 @@ async fn the_ops_list_and_revoke() {
     assert_eq!(ids.len(), 3, "each row of alice: {listed}");
     assert_eq!(ids[0], first.as_str(), "oldest first");
     for row in &rows {
-        let mut keys: Vec<&str> = row.as_object().map(|row| row.keys().map(String::as_str).collect()).unwrap_or_default();
+        let mut keys: Vec<&str> = row.as_object().map_or_default(|row| row.keys().map(String::as_str).collect());
         keys.sort_unstable();
         assert_eq!(keys, ["created", "id", "lastUsed", "name", "scopes"], "no secret in a view");
         assert_eq!(row["name"], "a phone");

@@ -281,7 +281,7 @@ pub(crate) fn schema_field<'s>(schema: &'s Schema, table: &str, field: &str) -> 
 /// No collection with that table.
 pub fn search_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
     let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
-    Ok(collection.search.as_ref().map(|index| ferrobase_data::engine().objects(table, index).create).unwrap_or_default())
+    Ok(collection.search.as_ref().map_or_default(|index| ferrobase_data::engine().objects(table, index).create))
 }
 
 /// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order, then
@@ -351,7 +351,7 @@ pub(crate) fn shape_index_statement(table: &str, index: &IndexShape) -> Option<S
         return None;
     }
     let unique = if index.unique { "UNIQUE " } else { "" };
-    let condition = index.partial.as_ref().map(|partial| format!(" WHERE {partial}")).unwrap_or_default();
+    let condition = index.partial.as_ref().map_or_default(|partial| format!(" WHERE {partial}"));
     Some(format!("CREATE {unique}INDEX {} ON {} ({}){condition};", ident(&index.name), ident(table), index_keys(index)))
 }
 
@@ -367,8 +367,8 @@ fn split_conflict(text: &str) -> (&str, Option<&str>) {
 
 fn check_sql(check: &Check) -> String {
     let (text, clause) = split_conflict(&check.text);
-    let name = check.name.as_ref().map(|name| format!("CONSTRAINT {} ", ident(name))).unwrap_or_default();
-    let clause = clause.map(|clause| format!(" {clause}")).unwrap_or_default();
+    let name = check.name.as_ref().map_or_default(|name| format!("CONSTRAINT {} ", ident(name)));
+    let clause = clause.map_or_default(|clause| format!(" {clause}"));
     format!("{name}CHECK ({text}){clause}")
 }
 

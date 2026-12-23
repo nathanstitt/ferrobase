@@ -501,6 +501,51 @@ pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &Coll
     Ok(changes)
 }
 
+/// The changes of `collection` so far, as the audit log records them: as [`record_changes`], but with each change, also
+/// one that only raw SQL made (a raw statement writes records too). A record that the transaction made and removed is
+/// no change. Reads the capture only: no statement runs.
+///
+/// A row with a value that its field cannot hold, or with no text id, comes only from outside server code (see
+/// [`record_changes`]). The audit log fails closed: such a change fails the commit, so no change of a registered
+/// collection commits with no audit row. The cost: a raw statement that repairs such a row is refused too.
+///
+/// # Errors
+///
+/// `storage` (`audit_unrecordable` in its message and in the log, with the collection and the record) for a changed row
+/// that cannot be read.
+pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &CollectionName) -> Result<Vec<RecordChange>, WriteError> {
+    let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Ok(Vec::new()) };
+    let unrecordable = |record: Option<&str>| {
+        tracing::error!(
+            code = "audit_unrecordable",
+            collection = %collection,
+            record = record.unwrap_or_default(),
+            "a changed row of a registered collection cannot be read for the audit log; the commit is refused"
+        );
+        WriteError::Storage(format!(
+            "audit_unrecordable: a changed row of the collection \"{collection}\" cannot be read for the audit log"
+        ))
+    };
+    let mut changes = Vec::new();
+    for merged in merge(feed.capture.changes_of(&collection.table()), feed.tables, feed.columns) {
+        let id = merged.id.as_deref();
+        let row = |values: Option<Vec<Stored>>| match values {
+            None => Ok(None),
+            Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(|| unrecordable(id)),
+        };
+        let (old, record) = (row(merged.old)?, row(merged.new)?);
+        let operation = match (&old, &record) {
+            (None, None) => continue,
+            (None, Some(_)) => Operation::Create,
+            (Some(_), Some(_)) => Operation::Update,
+            (Some(_), None) => Operation::Delete,
+        };
+        let id = id.ok_or_else(|| unrecordable(None))?;
+        changes.push(RecordChange { operation, id: RowId::from(id), record, old });
+    }
+    Ok(changes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

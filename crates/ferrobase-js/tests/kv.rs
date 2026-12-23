@@ -1,4 +1,4 @@
-//! `kv` of `ferrobase:server` (plan 3b, rulings 20 and 21; Task 8, a security task): the four operations, the package that
+//! `kv` of `ferrobase:server` (plan 3b, rulings 20 and 21; Task 8, a security task): the five operations, the package that
 //! Rust adds, the join of a KV write to a transaction, the refusal in a guard and at the load, the limits, and a request
 //! that no `toJSON` of the app can rewrite.
 //!
@@ -42,10 +42,15 @@ struct Server {
 }
 
 fn settings() -> PoolSettings {
+    settings_with_threads(1)
+}
+
+/// The settings of this file with `threads` shared threads.
+fn settings_with_threads(threads: usize) -> PoolSettings {
     PoolSettings {
         write_runtimes: 2,
         server_sessions: 1,
-        shared_threads: 1,
+        shared_threads: threads,
         shared_call_memory_bytes: support::CALL_MEMORY,
         shared_thread_memory_bytes: 8 * support::CALL_MEMORY,
         ..PoolSettings::default()
@@ -54,9 +59,14 @@ fn settings() -> PoolSettings {
 
 /// A server of `code` (after the prelude of this file) over a database on a `TestClock`.
 fn server_with(schema_json: &str, code: &str) -> Server {
+    server_on(schema_json, code, settings())
+}
+
+/// `server_with` with the pool settings `settings`.
+fn server_on(schema_json: &str, code: &str, settings: PoolSettings) -> Server {
     assert_eq!(schema_json, SCHEMA, "the tests of this file have one schema");
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings(), timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -92,6 +102,16 @@ impl Server {
         self.db
             .read_for_tests(|conn| {
                 let mut statement = conn.prepare("SELECT package, key, value FROM _kv ORDER BY package, key")?;
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+            })
+            .unwrap()
+    }
+
+    /// The rows of `_kv_limits` as (package, key, count), in order.
+    fn limit_rows(&self) -> Vec<(String, String, i64)> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT package, key, count FROM _kv_limits ORDER BY package, key")?;
                 statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
             })
             .unwrap()
@@ -588,4 +608,177 @@ async fn kv_in_an_after_hook_is_its_own_write() {
     server.run("j", "{}").await;
     server.pool.settled().await;
     assert_eq!(server.kv_rows(), vec![row("after:a", "\"a\"")]);
+}
+
+fn counter(key: &str, count: i64) -> (String, String, i64) {
+    ("notes".to_string(), key.to_string(), count)
+}
+
+/// G19, R6/R7: `kv.limit` counts the hits of a fixed window, refuses the hit after `max` with the time to the end of the
+/// window, and a new window starts when the clock reaches the end. The counter is in `_kv_limits`, not in `_kv`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_counts_in_a_job_and_refuses_after_max() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        const hit = () => kv.limit({ key: 'f:1', max: 2, windowMs: 60000 })
+        jobs.define('three', async () => [await hit(), await hit(), await hit()])
+        jobs.define('one', async () => hit())
+        ",
+    );
+    let three: serde_json::Value = serde_json::from_str(&server.run("three", "{}").await).unwrap();
+    assert_eq!(
+        three,
+        serde_json::json!([
+            { "allowed": true, "remaining": 1, "retryAfterMs": 0 },
+            { "allowed": true, "remaining": 0, "retryAfterMs": 0 },
+            { "allowed": false, "remaining": 0, "retryAfterMs": 60000 },
+        ])
+    );
+    server.clock.advance(Duration::from_secs(60));
+    let one: serde_json::Value = serde_json::from_str(&server.run("one", "{}").await).unwrap();
+    assert_eq!(one, serde_json::json!({ "allowed": true, "remaining": 1, "retryAfterMs": 0 }), "a new window starts");
+    assert_eq!(server.limit_rows(), vec![counter("f:1", 1)]);
+    assert!(server.kv_rows().is_empty(), "a counter is not a KV row");
+}
+
+/// G19, R9 (ruling 5): each option of `kv.limit` out of its range is a `TypeError` that names `kv.limit`, thrown before a
+/// request goes to Rust; each bound itself passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_input_out_of_range_is_a_type_error_before_any_request() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        jobs.define('bad', async () => {
+            const out = []
+            const calls = [
+                () => kv.limit(undefined),
+                () => kv.limit(null),
+                () => kv.limit({ max: 1, windowMs: 1 }),
+                () => kv.limit({ key: '', max: 1, windowMs: 1 }),
+                () => kv.limit({ key: 'k'.repeat(513), max: 1, windowMs: 1 }),
+                () => kv.limit({ key: 'lone\ud800', max: 1, windowMs: 1 }),
+                () => kv.limit({ key: 'k', max: 0, windowMs: 1 }),
+                () => kv.limit({ key: 'k', max: 1.5, windowMs: 1 }),
+                () => kv.limit({ key: 'k', max: 1_000_001, windowMs: 1 }),
+                () => kv.limit({ key: 'k', max: '5', windowMs: 1 }),
+                () => kv.limit({ key: 'k', max: 1, windowMs: 0 }),
+                () => kv.limit({ key: 'k', max: 1, windowMs: 2.5 }),
+                () => kv.limit({ key: 'k', max: 1, windowMs: NaN }),
+                () => kv.limit({ key: 'k', max: 1, windowMs: 30 * 86400000 + 1 }),
+            ]
+            for (let i = 0; i < calls.length; i++) {
+                try {
+                    await calls[i]()
+                    out.push(`${i}: passed`)
+                } catch (e) {
+                    out.push(e instanceof TypeError && /kv\.limit/.test(e.message) ? 'TypeError' : `${i}: ${e.name}: ${e.code}: ${e.message}`)
+                }
+            }
+            return out
+        })
+        jobs.define('bounds', async () => [
+            (await kv.limit({ key: 'k'.repeat(512), max: 1, windowMs: 1 })).allowed,
+            (await kv.limit({ key: 'm', max: 1_000_000, windowMs: 1 })).allowed,
+            (await kv.limit({ key: 'w', max: 1, windowMs: 30 * 86400000 })).allowed,
+        ])
+        ",
+    );
+    let out: Vec<String> = serde_json::from_str(&server.run("bad", "{}").await).unwrap();
+    assert_eq!(out, vec!["TypeError"; 14]);
+    assert!(server.limit_rows().is_empty(), "no refused call made a counter");
+    assert_eq!(server.run("bounds", "{}").await, "[true,true,true]");
+    assert_eq!(server.limit_rows().len(), 3);
+}
+
+/// G19: `kv.limit` in a guard is `unavailable_here`, as each KV operation is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_in_a_guard_is_unavailable_here() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        hooks.guard('notes/notes', 'create', async () => {
+            let seen = 'worked'
+            try { await kv.limit({ key: 'g', max: 1, windowMs: 1000 }) } catch (error) { seen = `${error.code}|${error.message}` }
+            throw reject('seen', seen)
+        })
+        jobs.define('j', async ({ payload }) => {
+            try {
+                await db.as(payload.user).create('notes/notes', { title: 'g' })
+                return 'created'
+            } catch (error) {
+                return `${error.code}:${error.reason}:${error.message}`
+            }
+        })
+        ",
+    );
+    let user = r#"{"user":{"id":"01JKKEYSTEST00000000000000","role":"member"}}"#;
+    assert_eq!(
+        server.run("j", user).await,
+        r#""rejected:seen:unavailable_here|kv.limit does not work here: a guard reads the request; it cannot read or change KV""#
+    );
+    assert!(server.limit_rows().is_empty());
+}
+
+/// G19: `kv.limit` at the load is `unavailable_here`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_at_load_is_unavailable_here() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        let code = 'none'
+        try { kv.limit({ key: 'x', max: 1, windowMs: 1000 }); code = 'worked' } catch (error) { code = error.code }
+        jobs.define(code === 'unavailable_here' ? 'unavailable' : `not-${code}`, () => 'done')
+        ",
+    );
+    assert_eq!(server.run("unavailable", "{}").await, "\"done\"");
+    assert!(server.limit_rows().is_empty());
+}
+
+/// G19, ruling 13: in `db.transaction` a hit is part of the transaction: a rollback takes it back, a commit keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_limit_in_db_transaction_rolls_back_with_it() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        const hit = () => kv.limit({ key: 't', max: 5, windowMs: 60000 })
+        jobs.define('rollback', async () => {
+            try {
+                await db.transaction(async () => { await hit(); throw new Error('stop') })
+            } catch (error) {
+                return error.message
+            }
+            return 'committed'
+        })
+        jobs.define('commit', async () => db.transaction(async () => (await hit()).remaining))
+        ",
+    );
+    assert_eq!(server.run("rollback", "{}").await, "\"stop\"");
+    assert!(server.limit_rows().is_empty(), "the rollback took the hit back");
+    assert_eq!(server.run("commit", "{}").await, "4");
+    assert_eq!(server.limit_rows(), vec![counter("t", 1)]);
+}
+
+/// G19, R10: parallel calls on the shared threads of the pool: exactly `max` of them are allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_kv_limit_calls_allow_exactly_max() {
+    let server = server_on(
+        SCHEMA,
+        r"jobs.define('hit', async () => (await kv.limit({ key: 'p', max: 10, windowMs: 60000 })).allowed)",
+        settings_with_threads(4),
+    );
+    let calls = (0..24).map(|_| server.pool.run_for_tests("hit", "{}"));
+    let Ok(results) = tokio::time::timeout(HANG_GUARD, futures_util::future::join_all(calls)).await else {
+        panic!("the calls did not end in {HANG_GUARD:?}")
+    };
+    let mut allowed = 0;
+    for result in results {
+        match result.as_deref() {
+            Ok("true") => allowed += 1,
+            Ok("false") => {}
+            other => panic!("a call failed: {other:?}"),
+        }
+    }
+    assert_eq!(allowed, 10);
+    assert_eq!(server.limit_rows(), vec![counter("p", 10)]);
 }

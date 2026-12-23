@@ -33,7 +33,7 @@ use crate::{
     migrate::Outcome,
     push_settings::PushSettings,
     seed_run::{FreshRun, RunKind, SeedReport, SeedRun, auth_inputs_of, off_the_workers, run_seeds},
-    seed_settings::{seed_env_of, seed_limit_of, seed_start_of},
+    seed_settings::{seed_env_of, seed_limit_of, seed_start_of, seed_utc_offset_of},
     serve_settings,
 };
 
@@ -57,18 +57,20 @@ pub struct SeedArgs {
     pub limit: Option<Duration>,
 }
 
-/// The environment, the call limit and the first time of the seed clock of one run (rulings 13, 18, 46).
+/// The environment, the call limit, the first time of the seed clock and the offset of the seed's local midnight of one
+/// run (rulings 13, 18, 46).
 pub(crate) struct Plan {
     pub env: SeedEnv,
     pub limit: Duration,
     pub start_ms: i64,
+    pub utc_offset_minutes: i16,
 }
 
 /// The plan of a run from the flags and the settings of `layers`.
 ///
 /// # Errors
 ///
-/// `seed_env_name`, `invalid_config`: a name, a clock or a limit that the settings refuse.
+/// `seed_env_name`, `invalid_config`: a name, a clock, an offset or a limit that the settings refuse.
 pub(crate) fn plan_of(layers: &Layers, registry: &Registry, env: Option<&str>, limit_ms: Option<u64>) -> anyhow::Result<Plan> {
     let env = seed_env_of(env, layers, registry, DEFAULT_ENV)?;
     let limit = seed_limit_of(limit_ms, layers, registry)?;
@@ -76,7 +78,8 @@ pub(crate) fn plan_of(layers: &Layers, registry: &Registry, env: Option<&str>, l
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the system clock is before 1970")?;
     let now = i64::try_from(since.as_millis()).context("the system clock is too far in the future")?;
     let start_ms = seed_start_of(layers, registry)?.start_ms(now);
-    Ok(Plan { env, limit, start_ms })
+    let utc_offset_minutes = seed_utc_offset_of(layers, registry)?;
+    Ok(Plan { env, limit, start_ms, utc_offset_minutes })
 }
 
 /// `ferrobase seed` (rulings 17, 19, 29).
@@ -100,7 +103,7 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
             serde_json::to_value(done?).context("the report does not serialize")?
         }
         Ok(Reach::Unreachable { cause }) => {
-            let cause = cause.map(|text| format!(": {text}")).unwrap_or_default();
+            let cause = cause.map_or_default(|text| format!(": {text}"));
             bail!("server_unreachable: a server holds the data directory and its control socket does not answer{cause}")
         }
         Err(error) => bail!("{}: {}", error.code, error.message),
@@ -111,7 +114,7 @@ pub async fn run(args: SeedArgs) -> anyhow::Result<Outcome> {
 
 /// `seeded <n> packages for the environment <env> (run <r>): <names>; deleted <d> rows`.
 fn text_of(report: &Value) -> String {
-    let names: Vec<&str> = report["seeded"].as_array().map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names: Vec<&str> = report["seeded"].as_array().map_or_default(|names| names.iter().filter_map(Value::as_str).collect());
     format!(
         "seeded {} packages for the environment {} (run {}): {}; deleted {} rows\n",
         names.len(),
@@ -225,6 +228,15 @@ fn pending_migrations(file: &Path, migrations: &[PackageMigrations]) -> anyhow::
     Ok(status.iter().flat_map(|package| package.pending.iter().map(|name| format!("{}/{name}", package.package.as_str()))).collect())
 }
 
+/// The command that applies the pending migrations, with the paths of the seed, quoted for the shell. A dev-marked database
+/// is migrated by a start of `dev`. Any other database is migrated only by a start of `serve`, which makes the
+/// pre-migration backup.
+fn migrating_command(marked: bool, app: &Path, data: &Path) -> String {
+    let command = if marked { "dev" } else { "serve" };
+    let (app, data) = (ferrobase_build::shell_word(&app.to_string_lossy()), ferrobase_build::shell_word(&data.to_string_lossy()));
+    format!("ferrobase {command} --app {app} --data {data}")
+}
+
 /// An in-place run on the database `file` (ruling 42): the checks first, with no open, then the start of `serve` with the
 /// settings of the directory.
 async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
@@ -240,8 +252,9 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         .context("the check of the migrations did not end")??;
     if !pending.is_empty() {
         bail!(
-            "seed_migrations_pending: the database has migrations that are not applied ({}): start `ferrobase serve` once, then run the seed again",
-            pending.join(", ")
+            "seed_migrations_pending: the database has migrations that are not applied ({}): start `{}` once, stop it, then run the seed again",
+            pending.join(", "),
+            migrating_command(marked, &args.app, &args.data)
         );
     }
     if !marked {
@@ -270,6 +283,7 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         kind: RunKind::InPlace(started.live_handles()),
         env: plan.env,
         start_ms: plan.start_ms,
+        utc_offset_minutes: plan.utc_offset_minutes,
         limit: plan.limit,
         server_code: settings.server_code.clone(),
         counts,
@@ -312,6 +326,7 @@ async fn fresh(args: &SeedArgs) -> anyhow::Result<SeedReport> {
         kind,
         env: plan.env,
         start_ms: plan.start_ms,
+        utc_offset_minutes: plan.utc_offset_minutes,
         limit: plan.limit,
         server_code: settings.server_code.clone(),
         // A fresh run with no server: its seed pool has counts of its own.
@@ -350,4 +365,19 @@ fn remove_path(path: &Path) -> anyhow::Result<()> {
         Err(error) => Err(error),
     };
     removed.with_context(|| format!("cannot remove {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_migrating_command_quotes_a_path_for_the_shell() {
+        let (app, data) = (Path::new("/work/my app"), Path::new("/srv/data$1"));
+        assert_eq!(migrating_command(true, app, data), "ferrobase dev --app '/work/my app' --data '/srv/data$1'");
+        assert_eq!(
+            migrating_command(false, Path::new("/work/app"), Path::new("/srv/it's")),
+            r"ferrobase serve --app /work/app --data '/srv/it'\''s'"
+        );
+    }
 }

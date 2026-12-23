@@ -199,7 +199,8 @@ async fn revoke_refresh_reuse() {
     assert_open(&mut scene, a2).await;
 }
 
-/// Spec 29a, a delete of the user (the control socket): each socket of A closes with 4003.
+/// Spec 29a, a delete of the user (the control socket): each socket of A closes with 4003; the sessions stay as ended
+/// rows, and the `users` row stays in the state "deleted" (spec 6a).
 #[tokio::test]
 async fn revoke_delete() {
     let mut scene = Scene::start(SettingsPatch::default()).await;
@@ -207,6 +208,16 @@ async fn revoke_delete() {
     assert_eq!(deleted["ok"], true, "{deleted}");
     assert_revoked(&mut scene, a1, 4003, true).await;
     assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_eq!(ended_rows(&scene.auth, &scene.a.id), 2, "the session rows stay, ended");
+    let id = scene.a.id.clone();
+    let state: (bool, bool) = scene
+        .auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT deleted, disabled FROM users WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .expect("the row stays");
+    assert_eq!(state, (true, true));
 }
 
 /// Spec 29a, the idle limit: the trim after 30 idle days ends A's sessions and closes their sockets with 4003. B
@@ -470,8 +481,9 @@ fn ended_rows(auth: &TestAuth, user: &str) -> i64 {
 }
 
 /// Rulings R-c and R-f: raw SQL of server code (`with_writer`, which makes no commit) reaches auth through the triggers.
-/// A change of `role` closes the user's sockets with 4004 and keeps the sessions; a delete ends the sessions (the rows
-/// and the ended-session set), and the old access token is `session_ended`.
+/// A change of `role` closes the user's sockets with 4004 and keeps the sessions. A raw delete is refused (spec 6a); a
+/// delete by SQL in the auth scope ends the sessions (the rows and the ended-session set), and the old access token is
+/// `session_ended`.
 #[tokio::test]
 async fn raw_sql_reaches_auth() {
     let mut scene = Scene::start(SettingsPatch::default()).await;
@@ -490,13 +502,28 @@ async fn raw_sql_reaches_auth() {
     let (a1_signed, a2_signed) = (scene.a1.signed.clone(), scene.a2.signed.clone());
     scene.a1 = hold(&scene.auth, a1_signed).await;
     scene.a2 = hold(&scene.auth, a2_signed).await;
+    // Raw SQL cannot delete a user (spec 6a, Q3): the refusal changes nothing, and the session stays live.
+    let id = scene.a.id.clone();
+    let refused = scene
+        .auth
+        .database()
+        .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]).map_err(|error| error.to_string()))
+        .expect("the writer")
+        .expect_err("a raw delete");
+    assert!(refused.contains("user_delete_refused"), "{refused}");
+    assert_eq!(ended_rows(&scene.auth, &scene.a.id), 0, "a refused delete keeps the sessions");
+    let me = scene.auth.http().with_bearer(&scene.a1.signed.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "the session is live: {me:?}");
+    // SQL in the auth scope with no op deletes the user, and reaches auth through the trigger.
     let id = scene.a.id.clone();
     scene
         .auth
         .database()
-        .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
-        .expect("the writer")
-        .expect("a raw delete");
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("a delete in the scope");
     assert_revoked(&mut scene, a1, 4003, true).await;
     assert_revoked(&mut scene, a2, 4003, true).await;
     assert_eq!(ended_rows(&scene.auth, &scene.a.id), 2, "the session rows ended");
@@ -557,6 +584,63 @@ async fn hello_races_revoke() {
     println!("hello_races_revoke: {readies} ready then closed, {closes} closed, {refusals} refused");
 }
 
+/// Spec 6a and 28, [`hello_races_revoke`] with a user delete: runs of a `hello` and the delete of its user at the same
+/// time. After both return, the hub holds no connection of the session; a `ready` that came first is followed by the
+/// close 4003, and a refused `hello` closes with 4003. Each run has its own user: a delete is final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hello_races_a_user_delete() {
+    const RUNS: usize = 300;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let actor = Actor::Cli { uid: 0 };
+    let (mut readies, mut refusals, mut closes) = (0, 0, 0);
+    for _ in 0..RUNS {
+        let user = auth
+            .make_user_with(ferrobase_auth::test_support::NewTestUser {
+                password: None,
+                ..ferrobase_auth::test_support::NewTestUser::default()
+            })
+            .await;
+        let service = auth.auth().clone();
+        let (id, actor_now) = (user.id.clone(), actor.clone());
+        let answer = ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::session_token(&service, &actor_now, &id, false))
+            .await
+            .expect("the task ends")
+            .expect("a session");
+        let session = answer.session.id.clone();
+        let (service, id, actor_now) = (auth.auth().clone(), user.id.clone(), actor.clone());
+        // The socket is open before the race: only the `hello` and the delete race.
+        let mut client = Client::connect_raw(auth.port()).await;
+        let hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": answer.access_token});
+        let delete = ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &actor_now, &id));
+        let (first, deleted) = tokio::join!(
+            async {
+                client.send(hello).await;
+                client.next_or_close().await
+            },
+            delete
+        );
+        deleted.expect("the task ends").expect("the delete");
+        assert_eq!(auth.hub().session_connections(&session), 0, "a connection of the deleted user's session: {first:?}");
+        match first {
+            Ok(ready) if ready["t"] == "ready" => {
+                readies += 1;
+                assert_eq!(client.close_before_pong().await, Some(4003));
+            }
+            Ok(refused) => {
+                refusals += 1;
+                assert!(["session_ended", "user_disabled"].contains(&refused["code"].as_str().unwrap_or_default()), "{refused}");
+                assert_eq!(client.close_code().await, Some(4003));
+            }
+            Err(code) => {
+                closes += 1;
+                assert_eq!(code, Some(4003));
+            }
+        }
+    }
+    assert_eq!(readies + refusals + closes, RUNS);
+    println!("hello_races_a_user_delete: {readies} ready then closed, {closes} closed, {refusals} refused");
+}
+
 /// The gap that [`hello_races_revoke`] rarely hits, made sure with a gate: the `hello` read the live session, then an
 /// end comes before the `hello` joins the index. The `hello` reads the session again and is refused; the hub holds no
 /// connection of the session.
@@ -577,6 +661,34 @@ async fn a_revoke_between_the_read_and_the_join_refuses_the_hello() {
         .expect("the end");
     assert_eq!(ended, 1);
     drop(gate);
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("session_ended")), "{answer}");
+    assert_eq!(client.close_code().await, Some(4003));
+    assert_eq!(auth.hub().session_connections(&signed.session), 0);
+}
+
+/// Spec 6a, [`hello_races_a_user_delete`] made sure with a gate: the `hello` read the live session, then the delete of
+/// its user commits before the `hello` joins the index. The `hello` is refused and closes with 4003; the hub holds no
+/// connection of the session. The user's open socket of before closes with 4003 too.
+#[tokio::test]
+async fn a_delete_between_the_read_and_the_join_refuses_the_hello() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let mut open = Client::connect_with_token(auth.port(), &signed.access_token).await.0;
+    let gate = auth.hub().hold_hello_joins().await;
+    let mut client = Client::connect_raw(auth.port()).await;
+    client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": signed.access_token})).await;
+    auth.hub().until("a hello at the join", |hub| hub.hellos_at_join() == 1).await;
+    let (service, id) = (auth.auth().clone(), user.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::Cli { uid: 0 }, &id))
+        .await
+        .expect("the task ends")
+        .expect("the delete");
+    auth.user_changes_settled().await;
+    assert_eq!(open.close_before_pong().await, Some(4003), "the open socket");
+    drop(gate);
+    // The delete settled before the gate opened, so the `hello` reads the ended session again: one outcome only.
     let answer = client.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("session_ended")), "{answer}");
     assert_eq!(client.close_code().await, Some(4003));
@@ -615,6 +727,147 @@ async fn a_live_session_has_its_connection_in_the_index() {
     let (_client, ready) = auth.socket(&signed.access_token).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(auth.hub().session_connections(&signed.session), 1);
+}
+
+/// The frames that come before the close of `client`, and the close code.
+async fn frames_until_close(client: &mut Client) -> (Vec<serde_json::Value>, Option<u16>) {
+    let mut frames = Vec::new();
+    loop {
+        match client.next_or_close().await {
+            Ok(frame) => frames.push(frame),
+            Err(code) => return (frames, code),
+        }
+    }
+}
+
+/// Ends the one session `session` as a sign-out, and requires that it ended.
+async fn end_one(auth: &TestAuth, session: &str) {
+    let service = auth.auth().clone();
+    let session = session.to_string();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.end_sessions(Which::One(&session), "sign_out", &Actor::System, None))
+        .await
+        .expect("the task ends")
+        .expect("the end");
+    assert_eq!(ended, 1);
+}
+
+/// The rows of `demo/notes` with the id of `note` (0 or 1), read by the server.
+fn notes_of(auth: &TestAuth, note: &str) -> i64 {
+    let id = ferrobase_data::test_id(note);
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM demo_notes WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("the notes")
+}
+
+/// The `write` frame `write` of a new row `note` of `demo/notes`, which each signed-in user may insert.
+fn note_write(write: &str, note: &str) -> serde_json::Value {
+    let op = json!({"op": "insert", "collection": "demo/notes", "row": {"id": ferrobase_data::test_id(note), "title": note}});
+    json!({"t": "write", "id": write, "key": format!("{write:0>16}"), "ops": [op]})
+}
+
+/// A ready socket of a new member's session, whose write of a note commits (the positive control of the writes after
+/// an end): the auth server, the session and the socket.
+async fn ready_socket() -> (TestAuth, Signed, Client) {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (mut client, ready) = auth.socket(&signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    client.send(note_write("w0", "before")).await;
+    // The `writeResult` and the `commit` frame of the write, in either order.
+    let (mut written, mut committed) = (None, false);
+    while written.is_none() || !committed {
+        let frame = client.next().await;
+        match frame["t"].as_str() {
+            Some("writeResult") => written = Some(frame),
+            Some("commit") => committed = true,
+            _ => panic!("a frame of the write: {frame}"),
+        }
+    }
+    let written = written.unwrap_or_default();
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(notes_of(&auth, "before"), 1);
+    (auth, signed, client)
+}
+
+/// The gap that [`hello_races_revoke`] hit under load, made sure with a gate: the server read `frame` from the socket of
+/// `signed` before the end of the session returned, and handles it after. Holds the frame at the gate between its read
+/// and its handling, ends the session, and lets the frame go on. Returns the frames before the close, and the close
+/// code.
+async fn frame_across_the_end(
+    auth: &TestAuth,
+    signed: &Signed,
+    client: &mut Client,
+    frame: serde_json::Value,
+) -> (Vec<serde_json::Value>, Option<u16>) {
+    let gate = auth.hub().hold_frame_handles().await;
+    client.send(frame).await;
+    auth.hub().until("a frame at the gate", |hub| hub.frames_at_handle() == 1).await;
+    end_one(auth, &signed.session).await;
+    drop(gate);
+    auth.hub().until("the frame left the gate", |hub| hub.frames_at_handle() == 0).await;
+    frames_until_close(client).await
+}
+
+/// A `write` that the server read before `end_sessions` returned is refused: no `writeResult`, the close 4003, and no
+/// row.
+#[tokio::test]
+async fn a_write_read_before_revoke_returns_is_refused() {
+    let (auth, signed, mut client) = ready_socket().await;
+    let after_end = frame_across_the_end(&auth, &signed, &mut client, note_write("w1", "after")).await;
+    assert_eq!(after_end, (Vec::new(), Some(4003)), "the frames before the close, and its code");
+    assert_eq!(notes_of(&auth, "after"), 0, "the write committed after the end");
+}
+
+/// A `ping` that the server read before `end_sessions` returned gets no `pong`: the close 4003 comes.
+#[tokio::test]
+async fn a_ping_read_before_revoke_returns_is_refused() {
+    let (auth, signed, mut client) = ready_socket().await;
+    let after_end = frame_across_the_end(&auth, &signed, &mut client, json!({"t": "ping"})).await;
+    assert_eq!(after_end, (Vec::new(), Some(4003)), "the frames before the close, and its code");
+}
+
+/// A `sub` that the server read before `end_sessions` returned gets no snapshot: no row goes to the ended session.
+/// Before the fix this passed too (the query's answer comes in a later turn, whose select takes the hub's close
+/// first); it stays as a guard of the `sub` path.
+#[tokio::test]
+async fn a_sub_read_before_revoke_returns_is_refused() {
+    let (auth, signed, mut client) = ready_socket().await;
+    let sub = json!({"t": "sub", "id": "s1", "collection": "users", "where": null});
+    let after_end = frame_across_the_end(&auth, &signed, &mut client, sub).await;
+    assert_eq!(after_end, (Vec::new(), Some(4003)), "the frames before the close, and its code");
+}
+
+/// A `write` that waited in the queue of frames while a `sub` waited for its query, and that the task takes from the
+/// queue before `end_sessions` returned, is refused: the snapshot of the `sub` (before the end) goes out, then the
+/// close 4003 with no `writeResult`, and no row.
+#[tokio::test]
+async fn a_queued_write_taken_before_revoke_returns_is_refused() {
+    let (auth, signed, mut client) = ready_socket().await;
+    let permits = auth.hub().hold_sub_permits().await;
+    // The `sub` goes through the gate and waits for a permit: the connection is busy.
+    let gate = auth.hub().hold_frame_handles().await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    auth.hub().until("the sub at the gate", |hub| hub.frames_at_handle() == 1).await;
+    drop(gate);
+    auth.hub().until("the sub left the gate", |hub| hub.frames_at_handle() == 0).await;
+    let gate = auth.hub().hold_frame_handles().await;
+    client.send(note_write("w1", "after")).await;
+    auth.hub().until("the write at the socket's gate", |hub| hub.frames_at_handle() == 1).await;
+    drop(gate);
+    // The busy connection queues the write when it leaves the gate; the queue's gate holds it when the `sub` has its
+    // answer.
+    auth.hub().until("the write left the socket's gate", |hub| hub.frames_at_handle() == 0).await;
+    let gate = auth.hub().hold_frame_handles().await;
+    drop(permits);
+    let snapshot = client.next().await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["sub"].as_str()), (Some("snapshot"), Some("s1")), "{snapshot}");
+    auth.hub().until("the queued write at the gate", |hub| hub.frames_at_handle() == 1).await;
+    end_one(&auth, &signed.session).await;
+    drop(gate);
+    auth.hub().until("the queued write left the gate", |hub| hub.frames_at_handle() == 0).await;
+    assert_eq!(frames_until_close(&mut client).await, (Vec::new(), Some(4003)), "the frames before the close, and its code");
+    assert_eq!(notes_of(&auth, "after"), 0, "the write committed after the end");
 }
 
 /// The secret of an R25 answer of `bearer`, and the R26 of its code now: the enrolment of the acting session.

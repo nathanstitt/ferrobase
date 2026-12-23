@@ -39,7 +39,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "lock-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("lock-test".into(), None)
 }
 
 fn row(name: &str, version: &str, peers: &str) -> LockRow {

@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookTimer, PackageName};
+use ferrobase_data::{HookTimer, PackageName, SystemTimer};
 use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, AsyncContext, AsyncRuntime, Ctx, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState,
@@ -33,6 +33,7 @@ use crate::runtime::{
     Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives,
     set_package_natives,
 };
+use crate::seed_clock::{SEED_CLOCK_MODULE, SEED_CLOCK_TEXT};
 use crate::table::MAX_REGISTRATIONS;
 use crate::web::INSTANCE_MODULE;
 use crate::{Bundle, BundlePackage, LoadError, RawRegistration, RegistrationKind, TraceContext};
@@ -40,6 +41,23 @@ use crate::{Bundle, BundlePackage, LoadError, RawRegistration, RegistrationKind,
 /// The call id that `RuntimeThread::running` gives while a write runtime that is made again loads the bundle. The pool
 /// gives its calls ids from 1.
 pub(crate) const LOAD_CALL: u64 = 0;
+
+/// The wall backstop of a load, in load limits (ruling 14 of the plan of hook limits that count CPU time): the load
+/// limit counts the CPU time of the runtime thread, and a load that waits off the CPU ends at this many limits of wall
+/// time. It counts from the same point as the CPU limit, the start of the entry module of the first package.
+const LOAD_BACKSTOP_LIMITS: u32 = 2;
+
+/// The wall backstop of a load under `limit`: `None` when it is too large for a `Duration` (a backstop that never
+/// comes; the CPU limit stays).
+pub(crate) fn load_backstop(limit: Duration) -> Option<Duration> {
+    limit.checked_mul(LOAD_BACKSTOP_LIMITS)
+}
+
+/// The CPU time of the calling thread: on the real thread CPU clock for ends on the real clock (`real_clock`: the load
+/// at the start of a thread and of a recreation), else on the clock of `timer`.
+fn thread_cpu(real_clock: bool, timer: &dyn HookTimer) -> Option<Duration> {
+    if real_clock { SystemTimer.thread_cpu() } else { timer.thread_cpu() }
+}
 
 /// The message of a load whose entry module waits for a promise that nothing can resolve (spec 7.2).
 const NEVER_RESOLVES: &str = "the entry module awaits a promise that nothing resolves";
@@ -49,6 +67,8 @@ const NEVER_RESOLVES: &str = "the entry module awaits a promise that nothing res
 pub(crate) enum Fired {
     /// The deadline of the call (on a write runtime: of the call or of a parent).
     Call,
+    /// The CPU budget of the outermost call of the chain of the call.
+    Cpu,
     /// The turn limit of a shared thread.
     Turn,
     /// The load limit.
@@ -68,10 +88,112 @@ struct Ends {
     turn: Option<Instant>,
     load: Option<Instant>,
     /// True when the ends are on the real clock (the load at the start of a thread and of a recreation, and
-    /// `eval_for_tests`); else they are on the clock of the thread's `HookTimer`.
+    /// `eval_for_tests`), and the CPU end is on the real thread CPU clock; else they are on the clock of the thread's
+    /// `HookTimer`.
     real_clock: bool,
     /// What stopped the JS since the last `take_fired`. The handler stops each later poll too.
     fired: Option<Fired>,
+    /// The end on the thread CPU clock, with the cheap check of the handler (ruling 8 of the plan of hook limits that
+    /// count CPU time).
+    cpu: Option<CpuEnd>,
+}
+
+/// An end on the thread CPU clock of the `HookTimer` of a runtime thread, read by the interrupt handler with a cheap
+/// check: CPU time cannot pass wall time on one thread, so the end cannot be past while the wall time since the last
+/// read of the CPU clock is less than the rest from that read to the end. The handler reads the CPU clock only when
+/// that wall time reaches the rest; a short turn reads it only at its edges, which the engine does.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CpuEnd {
+    /// The end, on the thread CPU clock of the timer (when `wall_counted`: the rest at `read_wall`).
+    end: Duration,
+    /// The thread CPU clock at the last read (when `wall_counted`: zero).
+    read_cpu: Duration,
+    /// The clock of the ends (the timer's, or the real clock with `Ends::real_clock`) at the last read.
+    read_wall: Instant,
+    /// True when the CPU clock could not be read at the arm: the end counts wall time from `read_wall` (fail closed).
+    wall_counted: bool,
+    /// What the end stops the JS with.
+    fires: Fired,
+}
+
+impl CpuEnd {
+    /// The end `rest` from now on the CPU clock: `read` is the thread CPU clock now (`None`: it could not be read, and
+    /// the end counts wall time) and `now` the clock of the ends now.
+    pub(crate) fn after(rest: Duration, read: Option<Duration>, now: Instant, fires: Fired) -> CpuEnd {
+        match read {
+            Some(read) => CpuEnd { end: read.saturating_add(rest), read_cpu: read, read_wall: now, wall_counted: false, fires },
+            None => CpuEnd { end: rest, read_cpu: Duration::ZERO, read_wall: now, wall_counted: true, fires },
+        }
+    }
+
+    /// True when the end is past at `now` on the clock of the ends. `read` reads the thread CPU clock; it is called only
+    /// when the wall time since the last read reaches the rest. A read that is not past becomes the last read. A read
+    /// that fails counts the wall time, which reached the rest (fail closed).
+    fn past(&mut self, now: Instant, read: impl FnOnce() -> Option<Duration>) -> bool {
+        let rest = self.end.saturating_sub(self.read_cpu);
+        if now.saturating_duration_since(self.read_wall) < rest {
+            return false;
+        }
+        if self.wall_counted {
+            return true;
+        }
+        match read() {
+            Some(cpu) if cpu < self.end => {
+                self.read_cpu = cpu;
+                self.read_wall = now;
+                false
+            }
+            Some(_) | None => true,
+        }
+    }
+}
+
+/// The load limit of one load, from the start of the entry module of the first package (ruling 14 of the plan of hook
+/// limits that count CPU time): `limit` of CPU time of the runtime thread, and the wall backstop of
+/// [`load_backstop`] from the same point.
+struct LoadMeter {
+    limit: Duration,
+    /// True for a load on the real clock: the CPU time is on the real thread CPU clock, not on the clock of the timer.
+    real_clock: bool,
+    /// The clock of the timer at the start: for the checks after an evaluation and a job drain, and for the end that
+    /// `RuntimeThread::running` gives.
+    wall: Instant,
+    /// The clock of the ends of the interrupt handler at the start: the real clock with `real_clock`, else `wall`.
+    ends_wall: Instant,
+    /// The thread CPU clock at the start; `None` when it could not be read: the CPU limit then counts wall time (fail
+    /// closed).
+    cpu: Option<Duration>,
+}
+
+impl LoadMeter {
+    fn start(limit: Duration, timer: &dyn HookTimer, real_clock: bool) -> LoadMeter {
+        let wall = timer.now();
+        let ends_wall = if real_clock { Instant::now() } else { wall };
+        LoadMeter { limit, real_clock, wall, ends_wall, cpu: thread_cpu(real_clock, timer) }
+    }
+
+    /// The wall backstop on the clock of the timer; `None` when it does not fit an `Instant` (it never comes).
+    fn backstop_end(&self) -> Option<Instant> {
+        load_backstop(self.limit).and_then(|backstop| self.wall.checked_add(backstop))
+    }
+
+    /// The wall backstop on the clock of the ends.
+    fn ends_backstop(&self) -> Option<Instant> {
+        load_backstop(self.limit).and_then(|backstop| self.ends_wall.checked_add(backstop))
+    }
+
+    /// True when the load is past its CPU limit or its wall backstop now. A CPU clock that cannot be read counts wall
+    /// time against the CPU limit (fail closed).
+    fn past(&self, timer: &dyn HookTimer) -> bool {
+        let wall = timer.now().saturating_duration_since(self.wall);
+        if load_backstop(self.limit).is_some_and(|backstop| wall >= backstop) {
+            return true;
+        }
+        match (self.cpu, thread_cpu(self.real_clock, timer)) {
+            (Some(start), Some(now)) => now.saturating_sub(start) >= self.limit,
+            _ => wall >= self.limit,
+        }
+    }
 }
 
 impl Ends {
@@ -95,7 +217,8 @@ impl Ends {
 }
 
 /// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
-/// or when one end of the runtime is past. It reads only the ends of its own runtime.
+/// or when one end of the runtime is past. It reads only the ends of its own runtime, and the CPU clock of its own
+/// thread, only through the cheap check of [`CpuEnd`].
 fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
     #[cfg(feature = "test-support")]
     control.note_interrupt_poll();
@@ -110,15 +233,28 @@ fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bo
         ends.fired = Some(halt);
         return true;
     }
-    if ends.earliest().is_none() {
+    if ends.earliest().is_none() && ends.cpu.is_none() {
         return false;
     }
     #[cfg(feature = "test-support")]
     if time_off {
         return false;
     }
-    let now = if ends.real_clock { Instant::now() } else { timer.now() };
+    let real_clock = ends.real_clock;
+    let now = if real_clock { Instant::now() } else { timer.now() };
     ends.fired = ends.past(now);
+    if ends.fired.is_none()
+        && let Some(cpu) = ends.cpu.as_mut()
+    {
+        let read = || {
+            #[cfg(feature = "test-support")]
+            control.note_interrupt_cpu_read();
+            thread_cpu(real_clock, timer)
+        };
+        if cpu.past(now, read) {
+            ends.fired = Some(cpu.fires);
+        }
+    }
     ends.fired.is_some()
 }
 
@@ -223,7 +359,20 @@ impl Unit {
 
     /// Sets the ends of the next JS of this runtime.
     fn arm(&self, call: Option<Instant>, turn: Option<Instant>, load: Option<Instant>, real_clock: bool) {
-        *self.ends() = Ends { call, turn, load, real_clock, fired: None };
+        *self.ends() = Ends { call, turn, load, real_clock, fired: None, cpu: None };
+    }
+
+    /// Sets the end on the thread CPU clock of the next JS of this runtime, after `arm`.
+    fn arm_cpu(&self, cpu: Option<CpuEnd>) {
+        self.ends().cpu = cpu;
+    }
+
+    /// Sets the ends of the load limit of `meter`, after `arm`: the wall backstop and the CPU end. The other ends, and
+    /// what stopped the JS in the glue, stay.
+    fn arm_load(&self, meter: &LoadMeter) {
+        let mut ends = self.ends();
+        ends.load = meter.ends_backstop();
+        ends.cpu = Some(CpuEnd::after(meter.limit, meter.cpu, meter.ends_wall, Fired::Load));
     }
 
     /// What stopped the JS since the last arm, and no end after it.
@@ -237,22 +386,24 @@ impl Unit {
 
     /// Loads `code` in this runtime under `limit`: the module `ferrobase:server` and the entry module, then the jobs.
     /// With no `deadline` the ends are on the real clock (the start of a thread and a recreation); with one they are on
-    /// the clock of `timer` (the load of a call runtime, inside the time of the call). After the evaluation and after
-    /// the job drain, a load that `timer` gives as past the limit fails (a long native call does not stop at the
-    /// interrupt). Gives the raw registration table.
+    /// the clock of `timer` (the load of a call runtime, inside the time of the call), and the deadline ends the load
+    /// too. Gives the raw registration table.
+    ///
+    /// The limits start when the glue `ferrobase:runtime` settled, as the entry module of the first package starts
+    /// (ruling 14 of the plan of hook limits that count CPU time): the CPU limit `limit` on the thread CPU clock, and
+    /// the wall backstop ([`load_backstop`]). `armed` gets the meter of the limits then, for the ends that
+    /// `RuntimeThread::running` and the host read. After the evaluation and after the job drain, a load past one of
+    /// them fails (a long native call does not stop at the interrupt).
     async fn load(
         &self,
         bundle: &Bundle,
         limit: Duration,
         timer: &dyn HookTimer,
         deadline: Option<Instant>,
+        armed: impl FnOnce(&LoadMeter),
     ) -> Result<Vec<RawRegistration>, LoadError> {
-        let started = timer.now();
-        let past = || timer.now().saturating_duration_since(started) >= limit;
-        match deadline {
-            None => self.arm(None, None, Instant::now().checked_add(limit), true),
-            Some(deadline) => self.arm(Some(deadline), None, started.checked_add(limit), false),
-        }
+        let real_clock = deadline.is_none();
+        self.arm(deadline, None, None, real_clock);
         self.state.open.set(true);
         self.state.reset_rejections();
         let result = async {
@@ -263,6 +414,12 @@ impl Unit {
             let (loading, stage) = self.start_runtime().await?;
             let mut stage = Some(stage);
             self.settle(loading).await?;
+            // A read of the test build only: a test clock that moves at each read moves in the glue here.
+            #[cfg(feature = "test-support")]
+            let _glue_settled = timer.now();
+            let meter = LoadMeter::start(limit, timer, real_clock);
+            self.arm_load(&meter);
+            armed(&meter);
             // The packages load one after the other, in the order of the bundle (dependency order): the jobs of a package
             // run before the next package loads.
             for package in &bundle.packages {
@@ -270,11 +427,11 @@ impl Unit {
                 self.state.refusals.clear();
                 let loading = self.start_package(bundle, package, &mut stage).await.map_err(|error| in_package(&package.package, error));
                 // A native call does not stop at the interrupt; it can end after the deadline.
-                if past() {
+                if meter.past(timer) {
                     return Err(LoadError::Timeout(limit));
                 }
                 let settled = self.settle(loading?).await.map_err(|error| in_package(&package.package, error));
-                if past() {
+                if meter.past(timer) {
                     return Err(LoadError::Timeout(limit));
                 }
                 settled?;
@@ -305,12 +462,16 @@ impl Unit {
         Ok(raw)
     }
 
-    /// Sets the shared natives and evaluates `ferrobase:runtime` (its synchronous part). Gives the function `stage` of the
-    /// module, read from its namespace: no code of a package can import the module, so only Rust holds it.
+    /// Sets the shared natives, declares `ferrobase:seed-clock`, and evaluates `ferrobase:runtime` (its synchronous part),
+    /// which imports it. Gives the function `stage` of the module, read from its namespace: no code of a package can import
+    /// the module, so only Rust holds it.
     async fn start_runtime(&self) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
         self.context
             .with(|ctx| -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
                 set_natives(&ctx, &self.state)?;
+                // Declared, not evaluated: it is evaluated as the import of the runtime module, the one module that the
+                // resolver lets import it. The loader never serves it.
+                Module::declare(ctx.clone(), SEED_CLOCK_MODULE, SEED_CLOCK_TEXT).map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
                 let (declared, promise) = Module::declare(ctx.clone(), RUNTIME_MODULE, crate::web::runtime_module())
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
@@ -453,6 +614,15 @@ impl Unit {
                     self.context.with(|ctx| job.into_value(&ctx).map_or_else(|error| call_end_of_error(&ctx, error), call_end_of)).await;
                 job_error = Some(end);
             }
+        }
+        // At the memory limit QuickJS can drop a promise job that it has no memory to queue (`JS_EnqueueJob` in a
+        // promise reaction): the job that queued it does not fail, the JS that awaits the promise never runs again,
+        // and the out-of-memory error stays in the context. The call then waits with no request open; it ran out of
+        // memory, so it ends `OutOfMemory`, not `NeverEnds`. The error is taken, so that no later turn reads it.
+        let dropped_job =
+            self.context.with(|ctx| ctx.has_exception() && matches!(Thrown::read(ctx.catch(), false), Thrown::OutOfMemory)).await;
+        if dropped_job {
+            self.state.out_of_memory.set(true);
         }
         Ran { promise, failed, job_error }
     }
@@ -604,6 +774,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Guard => "guard",
         RegistrationKind::Before => "before",
         RegistrationKind::BeforeCommit => "beforeCommit",
+        RegistrationKind::Seat => "seat",
         RegistrationKind::After => "after",
         RegistrationKind::Job => "job",
         RegistrationKind::Cron => "cron",
@@ -650,6 +821,47 @@ struct Call {
     budget: Budget,
     /// The first error of a job of the call.
     job_error: Option<CallEnd>,
+    /// Where the CPU time of the call counts from: the clocks at its first turn, after a reload of the runtime (ruling
+    /// 12 of the plan of hook limits that count CPU time). `None` before its first turn, and on a shared thread.
+    meter: Option<Meter>,
+    /// The charges of the answers to the requests of the call and of its nested calls (ruling 2).
+    charged: Duration,
+}
+
+/// The clocks of the timer of a write thread at the first turn of a call: its thread CPU clock (`None`: it could not be
+/// read, and the call counts wall time) and the clock of the ends.
+#[derive(Debug, Clone, Copy)]
+struct Meter {
+    cpu: Option<Duration>,
+    wall: Instant,
+}
+
+impl Call {
+    fn new(begun: Begun) -> Call {
+        Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None, meter: None, charged: Duration::ZERO }
+    }
+
+    /// The CPU time of the runtime thread that the call used, with the thread CPU clock `read` and the clock of the ends
+    /// `now` of now: since its first turn (its turns and the turns of its nested calls). A failed read counts the wall
+    /// time since the first turn (fail closed). The value of `CallEvent::Used`.
+    fn ran(&self, read: Option<Duration>, now: Instant) -> Duration {
+        match (self.meter, read) {
+            (None, _) => Duration::ZERO,
+            (Some(Meter { cpu: Some(start), .. }), Some(read)) => read.saturating_sub(start),
+            (Some(Meter { wall, .. }), _) => now.saturating_duration_since(wall),
+        }
+    }
+
+    /// The CPU time that the call used against its budget (`ran`), and the charges of the answers that reached it.
+    fn used(&self, read: Option<Duration>, now: Instant) -> Duration {
+        self.ran(read, now).saturating_add(self.charged)
+    }
+
+    /// The rest of the CPU budget of the call (`CallStart::cpu`) at `read` and `now` (as for `used`); `None` with no
+    /// budget. Only the rest of the outermost call of a chain is read: a nested call shares it (ruling 8).
+    fn rest(&self, read: Option<Duration>, now: Instant) -> Option<Duration> {
+        self.begun.cpu.map(|budget| budget.saturating_sub(self.used(read, now)))
+    }
 }
 
 /// Go on, or stop the thread.
@@ -687,7 +899,10 @@ impl Engine {
         };
         let unit = Unit::create(memory, &control, start).await?;
         control.loads.fetch_add(1, Ordering::SeqCst);
-        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None).await;
+        // The host waits for this load until its wall backstop on the real clock plus the grace
+        // (`RuntimeThread::start`), not through `running()`.
+        let armed = |meter: &LoadMeter| control.arm_first_load(meter.ends_backstop());
+        let loaded = unit.load(&start.bundle, start.settings.load_limit, start.timer.as_ref(), None, armed).await;
         let raw = match loaded {
             Ok(raw) => raw,
             Err(error) => {
@@ -718,7 +933,9 @@ impl Engine {
             Message::Stop => return false,
             Message::Begin(begun) => self.begin(begun).await,
             // Each turn of a call runs in the `TraceContext` of the call (spec 12.2, item 4).
-            Message::Answer { call, request, text, bytes } => self.trace_of(call).instrument(self.answer(call, request, text, bytes)).await,
+            Message::Answer { call, request, text, bytes, charge } => {
+                self.trace_of(call).instrument(self.answer(call, request, (text, bytes), charge)).await
+            }
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
             #[cfg(feature = "test-support")]
             Message::Eval { script, limit, reply } => {
@@ -821,7 +1038,8 @@ impl Engine {
             unit.state.reset_rejections();
         }
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
-        self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
+        // The CPU time of the call counts from its first turn, after the reload above (ruling 12).
+        self.calls.insert(id, Call::new(begun));
         self.turn(id, action).await
     }
 
@@ -833,7 +1051,7 @@ impl Engine {
         if let Some(unit) = &idle {
             unit.state.reset_rejections();
         }
-        self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
+        self.calls.insert(id, Call::new(begun));
         let unit = match idle {
             Some(unit) => unit,
             None => match self.load_call(id).await {
@@ -869,9 +1087,11 @@ impl Engine {
         self.control.loads.fetch_add(1, Ordering::SeqCst);
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
-        let end = self.start.timer.now().checked_add(self.start.settings.load_limit).map_or(deadline, |load| load.min(deadline));
-        self.control.set_running(Some((id, end)));
-        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline)).await;
+        // `running()` names the call from the start of its limits, with the earlier of the wall backstop of the load and
+        // the deadline of the call.
+        let control = &self.control;
+        let armed = |meter: &LoadMeter| control.set_running(Some((id, meter.backstop_end().map_or(deadline, |load| load.min(deadline)))));
+        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline), armed).await;
         self.control.set_running(None);
         unit.state.call.set(None);
         if let Some(call) = self.calls.get_mut(&id) {
@@ -882,6 +1102,7 @@ impl Engine {
             (Some(Fired::Stop), _) => None,
             (Some(Fired::Memory), _) => Some(CallEnd::OutOfMemory),
             (Some(Fired::Call | Fired::Cut), _) => Some(CallEnd::Timeout(TimeoutOf::Call)),
+            (Some(Fired::Cpu), _) => Some(CallEnd::Timeout(TimeoutOf::Cpu)),
             (Some(Fired::Load | Fired::Turn), _) | (None, Err(LoadError::Timeout(_))) => Some(CallEnd::Timeout(TimeoutOf::Load)),
             (None, Err(LoadError::MemoryLimit { .. })) => Some(CallEnd::OutOfMemory),
             (None, Err(error)) => Some(self.call_load_failed(id, &error)),
@@ -918,14 +1139,16 @@ impl Engine {
             .await
             .map_err(|error| CallEnd::LoadFailed(error.to_string()))?;
         self.control.loads.fetch_add(1, Ordering::SeqCst);
-        // The load runs bundle JS: `running()` shows it (call 0, the load) with the end of the load limit, so that the
-        // watchdog sees a native loop in it.
-        let end = self.start.timer.now().checked_add(self.start.settings.load_limit);
-        self.control.set_running(end.map(|end| (LOAD_CALL, end)));
-        // The test event of the start of a reload: its end is set, so a test can move its clock past the load limit.
-        #[cfg(feature = "test-support")]
-        self.control.reload_starts.note();
-        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), None).await;
+        // The load runs bundle JS: from the start of its limits, `running()` shows it (call 0, the load) with the end of
+        // the wall backstop, so that the watchdog sees a native loop in it.
+        let control = &self.control;
+        let armed = |meter: &LoadMeter| {
+            control.set_running(meter.backstop_end().map(|end| (LOAD_CALL, end)));
+            // The test event of the start of the limits of a reload: its end is set, so a test can move its clock past it.
+            #[cfg(feature = "test-support")]
+            control.reload_starts.note();
+        };
+        let loaded = unit.load(&self.start.bundle, self.start.settings.load_limit, self.start.timer.as_ref(), None, armed).await;
         self.control.set_running(None);
         unit.take_fired();
         let failed = match loaded {
@@ -1032,17 +1255,33 @@ impl Engine {
         let Some(deadline) = chain.iter().filter_map(|call| self.calls.get(call)).map(|call| call.begun.deadline).min() else {
             return Flow::Go;
         };
-        let budget = self.calls.get(&top).map(|call| call.budget).unwrap_or_default();
+        let budget = self.calls.get(&top).map_or_default(|call| call.budget);
         // The turn limit of the call (a seed call's own, ruling 46) replaces the one of the thread.
         let call_turn_limit = self.calls.get(&top).and_then(|call| call.begun.turn_limit);
         let turn_end = match self.start.kind {
             RuntimeKind::Shared { turn_limit, .. } => self.start.timer.now().checked_add(call_turn_limit.unwrap_or(turn_limit)),
             RuntimeKind::Write => None,
         };
+        // A write runtime counts the CPU time of its turns and checks the ends at the edges of each turn (ruling 8), so
+        // that a call that only makes requests ends too.
+        let counted = self.start.kind == RuntimeKind::Write;
+        let timer = self.start.timer.clone();
+        let (turn_wall, turn_cpu) = if counted { (timer.now(), timer.thread_cpu()) } else { (deadline, None) };
+        if counted
+            && let Some(call) = self.calls.get_mut(&id)
+            && call.meter.is_none()
+        {
+            call.meter = Some(Meter { cpu: turn_cpu, wall: turn_wall });
+        }
+        let rest = self.calls.get(&top).and_then(|call| call.rest(turn_cpu, turn_wall));
+        if counted && let Some(of) = past_end(rest, deadline, turn_wall) {
+            return self.finish(id, CallEnd::Timeout(of)).await;
+        }
         let Some(unit) = self.unit_of(id) else {
             return Flow::Go;
         };
         unit.arm(Some(deadline), turn_end, None, false);
+        unit.arm_cpu(rest.filter(|_| counted).map(|rest| CpuEnd::after(rest, turn_cpu, turn_wall, Fired::Cpu)));
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
         let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
@@ -1082,6 +1321,15 @@ impl Engine {
         if let Some(call) = self.calls.get_mut(&top) {
             call.budget = budget;
         }
+        if counted {
+            // The end of the turn, before its requests go out: a call that used its CPU budget in a turn that did not
+            // poll the interrupt past it ends at its budget, also when it settled (ruling 8).
+            let now = timer.now();
+            let rest = self.calls.get(&top).and_then(|call| call.rest(timer.thread_cpu(), now));
+            if let Some(of) = past_end_of_turn(rest, deadline, now, fired.is_some() || ran.failed.is_some()) {
+                return self.finish(id, CallEnd::Timeout(of)).await;
+            }
+        }
         if let Some(fired) = fired {
             let of = match fired {
                 Fired::Stop => return Flow::Stop,
@@ -1089,6 +1337,7 @@ impl Engine {
                 Fired::Memory => return self.finish(id, CallEnd::OutOfMemory).await,
                 Fired::Turn => TimeoutOf::Turn,
                 Fired::Load => TimeoutOf::Load,
+                Fired::Cpu => TimeoutOf::Cpu,
                 Fired::Call | Fired::Cut => TimeoutOf::Call,
             };
             // On a write runtime this ends each other call of the runtime too (`finish`).
@@ -1141,15 +1390,31 @@ impl Engine {
     /// end makes the runtime again before any JS runs on it (spec 7.3).
     async fn finish(&mut self, id: u64, end: CallEnd) -> Flow {
         let ends_all = self.start.kind == RuntimeKind::Write && recreation_reason(&end).is_some() && self.calls.contains_key(&id);
+        // The CPU budget is the one of the outermost call, which the chain shares: at its end each call of the chain
+        // used it up.
+        let of = if end == CallEnd::Timeout(TimeoutOf::Cpu) { TimeoutOf::Cpu } else { TimeoutOf::Call };
         let flow = self.finish_one(id, end).await;
         if ends_all {
             let mut others: Vec<u64> = self.calls.keys().copied().collect();
             others.sort_unstable_by(|left, right| right.cmp(left));
             for other in others {
-                self.finish_one(other, CallEnd::Timeout(TimeoutOf::Call)).await;
+                self.finish_one(other, CallEnd::Timeout(of)).await;
             }
         }
         flow
+    }
+
+    /// Charges `charge` of CPU time (the serve of a request of the call `id`) to each call of the chain of `id`: so it
+    /// leaves the rest of the budget of the outermost call too.
+    fn charge(&mut self, id: u64, charge: Duration) {
+        if charge.is_zero() || !self.calls.contains_key(&id) {
+            return;
+        }
+        for call in self.chain(id) {
+            if let Some(call) = self.calls.get_mut(&call) {
+                call.charged = call.charged.saturating_add(charge);
+            }
+        }
     }
 
     /// Ends the call `id` with `end`: its open requests are dropped, so no JS of it runs again; its runtime goes
@@ -1168,6 +1433,9 @@ impl Engine {
         if matches!(end, CallEnd::Floating(_)) {
             tracing::warn!(call = id, "floating_promise: the call ended and left work behind; that work is cancelled");
         }
+        let timer = &self.start.timer;
+        // The runtime CPU only: the lease adds the charges that it sent, also those whose answers this engine dropped.
+        let used = call.begun.cpu.map(|_| call.ran(timer.thread_cpu(), timer.now()));
         match self.start.kind {
             RuntimeKind::Shared { idle_runtimes, .. } => {
                 if let Some(unit) = call.unit.take() {
@@ -1198,6 +1466,9 @@ impl Engine {
                 }
             }
         }
+        if let Some(cpu) = used {
+            self.control.send(id, CallEvent::Used { cpu });
+        }
         self.control.end(id, end);
         if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() && !self.control.stopping() {
             // The next call finds the runtime ready; a load that fails is tried again at the next call.
@@ -1218,8 +1489,11 @@ impl Engine {
 
     /// The answer to a request: its promise is resolved in the runtime of its call, in a turn of the call. An answer
     /// for a call that ended, or for a request that is not open, is dropped.
-    async fn answer(&mut self, id: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> Flow {
+    /// The `charge` (the CPU time of the serve) counts for the chain of the call before the turn, whose start checks the
+    /// rest of the budget.
+    async fn answer(&mut self, id: u64, request: u64, (text, bytes): (String, Option<::bytes::Bytes>), charge: Duration) -> Flow {
         self.control.took_answer(id, text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len)));
+        self.charge(id, charge);
         // The answers of the call went over its memory limit while they waited (the M5 ruling): it ends `OutOfMemory`,
         // and its other answers are dropped.
         if self.control.is_over(id) && self.calls.contains_key(&id) {
@@ -1285,6 +1559,26 @@ impl Engine {
         }
         self.control.drop_all_permits();
     }
+}
+
+/// The end of a call on a write runtime that is past at `now` (on the clock of the ends), at an edge of a turn: the CPU
+/// budget when its `rest` is used up, else the deadline of the chain.
+fn past_end(rest: Option<Duration>, deadline: Instant, now: Instant) -> Option<TimeoutOf> {
+    if rest.is_some_and(|rest| rest.is_zero()) {
+        return Some(TimeoutOf::Cpu);
+    }
+    (deadline <= now).then_some(TimeoutOf::Call)
+}
+
+/// The end of a call on a write runtime that is past at the end of a turn (`past_end`), only for a call with a CPU
+/// budget (`rest` is `Some`) whose turn did not end it already (`ended`: an interrupt fired, or the first step failed
+/// with an error that JS cannot catch; that end is the call's). A call with no budget (the data step of a migration)
+/// ends at its deadline in the interrupt handler only, as before the hook limits counted CPU time.
+fn past_end_of_turn(rest: Option<Duration>, deadline: Instant, now: Instant, ended: bool) -> Option<TimeoutOf> {
+    if ended || rest.is_none() {
+        return None;
+    }
+    past_end(rest, deadline, now)
 }
 
 /// The name of a kind for the log.
@@ -1357,5 +1651,72 @@ mod table_key_tests {
         assert_eq!(canonical(&base), canonical(&route()));
         let nan = RawRegistration { public: Some(f64::NAN), ..route() };
         assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}
+
+#[cfg(test)]
+mod turn_end_tests {
+    use std::time::{Duration, Instant};
+
+    use super::past_end_of_turn;
+    use crate::TimeoutOf;
+
+    /// Final review item 4: a turn that ended its call by itself (a step that failed with an error that JS cannot catch,
+    /// or an interrupt) keeps that end past the deadline; only a turn that did not end its call ends at the deadline.
+    /// A runtime test cannot reach the failed step past a deadline: the entry function is async, so a throw of a hook
+    /// is a rejection, not a failed step.
+    #[test]
+    fn a_turn_that_ended_its_call_keeps_its_end_past_the_deadline() {
+        let (now, hour) = (Instant::now(), Duration::from_secs(3600));
+        assert_eq!(past_end_of_turn(Some(hour), now, now, true), None);
+        assert_eq!(past_end_of_turn(Some(Duration::ZERO), now, now, true), None);
+        assert_eq!(past_end_of_turn(Some(hour), now, now, false), Some(TimeoutOf::Call));
+        assert_eq!(past_end_of_turn(Some(Duration::ZERO), now + hour, now, false), Some(TimeoutOf::Cpu));
+    }
+
+    /// Final review item 4: a call with no CPU budget (the data step of a migration) gets no check at the end of a turn.
+    #[test]
+    fn a_call_with_no_cpu_budget_gets_no_check_at_the_end_of_a_turn() {
+        let now = Instant::now();
+        assert_eq!(past_end_of_turn(None, now, now, false), None);
+    }
+}
+
+#[cfg(test)]
+mod load_meter_tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use ferrobase_data::HookTimer;
+
+    use super::LoadMeter;
+
+    /// A clock whose wall time the test moves and whose thread CPU clock cannot be read.
+    struct NoCpu {
+        base: Instant,
+        wall: Mutex<Duration>,
+    }
+
+    impl HookTimer for NoCpu {
+        fn now(&self) -> Instant {
+            self.base + *self.wall.lock().unwrap()
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    /// Review item I3 of Task 6, ruling 4: when the thread CPU clock cannot be read, the CPU limit of a load counts
+    /// wall time (fail closed). The load is past at `limit` of wall time, before the wall backstop of two limits.
+    #[test]
+    fn a_load_whose_cpu_clock_cannot_be_read_ends_at_its_limit_of_wall_time() {
+        let limit = Duration::from_millis(10);
+        let timer = NoCpu { base: Instant::now(), wall: Mutex::new(Duration::ZERO) };
+        let meter = LoadMeter::start(limit, &timer, false);
+        *timer.wall.lock().unwrap() = limit - Duration::from_nanos(1);
+        assert!(!meter.past(&timer));
+        *timer.wall.lock().unwrap() = limit;
+        assert!(meter.past(&timer));
     }
 }

@@ -488,7 +488,7 @@ pub fn npm_secrets(data: &Path, layers: &Layers, env_values: &ferrobase_auth::se
     };
     let host_tokens = match from_env(TOKENS_KEY) {
         Some(value) => tokens_of(value, ','),
-        None => stored(TOKENS_KEY)?.map(|text| tokens_of(&text, '\n')).unwrap_or_default(),
+        None => stored(TOKENS_KEY)?.map_or_default(|text| tokens_of(&text, '\n')),
     };
     Ok(NpmSecrets { default_token: default.filter(|token| !token.is_empty()), host_tokens })
 }

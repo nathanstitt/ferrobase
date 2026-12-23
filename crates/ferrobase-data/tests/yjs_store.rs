@@ -8,13 +8,14 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ferrobase_data::{
     AppendBatch, AppendRefusal, Appended, Authority, BatchSource, CollectionName, DEFAULT_WAL_CEILING, Database, DocTarget, DocumentId,
-    HookCall, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, QueryError, Row, RowId,
-    Schema, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind, VersionRow, WriteError, YjsAppendFault, test_id,
+    HookCall, HookDeadline, HookError, HookKind, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName,
+    QueryError, Row, RowId, Schema, StoreError, TxReply, TxRequest, TxServer, User, Value, VersionKind, VersionRow, WriteError,
+    YjsAppendFault, test_id,
 };
 
 use crate::events;
@@ -398,7 +399,7 @@ fn a_used_version_id_in_a_transaction_is_conflict_for_its_batch() {
 
 /// The origin of an explicit transaction of the tests.
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), None)
 }
 
 #[test]
@@ -671,7 +672,7 @@ fn a_store_commit_below_the_wal_ceiling_stops_no_read() {
 }
 
 fn script(
-    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, Instant) -> Result<HookReply, HookError> + Send + Sync + 'static,
+    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, HookDeadline) -> Result<HookReply, HookError> + Send + Sync + 'static,
 ) -> Script {
     Arc::new(f)
 }

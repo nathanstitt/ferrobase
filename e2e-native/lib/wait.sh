@@ -14,14 +14,20 @@
 #                                  goes into the stream (at once when no app runs); when the watcher's own wait ends
 #                                  first (logcat ended: the device went away), {"runner":"watcher-ended",...}
 #   app_unwatch                    stops the watcher (call it before the runner stops or starts the app itself)
-#   wait_event <jq> [<jq fail>]    reads lines until one matches <jq> (returns 0); returns 1 with the line in
-#                                  WAIT_FAILURE on a line of <jq fail>, on app-ended, watcher-ended and server-ended
+#   wait_event <jq> [<jq fail>]    reads lines until one matches <jq> (returns 0, with the line in WAIT_MATCH); returns
+#                                  1 with the line in WAIT_FAILURE on a line of <jq fail>, on app-ended, watcher-ended
+#                                  and server-ended
 #
 # The stream is a file, so a writer never waits for a reader: a server that writes much while no read runs goes on.
 # wait_event keeps its place in the file (WAIT_LINE) and waits for the file to grow with lib/stream-read.py (a kernel
 # event of the file).
 
 WAIT_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The failure line of the last wait_event. Exported: only the callers read it, and a check of this file alone
+# (shellcheck) then sees that it is used outside it.
+export WAIT_FAILURE=
+# The line that the last wait_event matched (the stream's own line, not a later read of the server's log file).
+export WAIT_MATCH=
 
 stream_open() {
     WAIT_FILE="$1"
@@ -82,16 +88,27 @@ app_watch() {
             # assert-log.py exits 1, and the watcher says so.
             local file="$WAIT_FILE.watch-$pid"
             (
-                adb_device logcat -b events -b main -T 1 > "$file" &
+                # The file exists before the wait opens it. The redirect of a background job runs in the child, so
+                # with no file made here the wait can open the path first and fail (exit 5, log file missing).
+                : > "$file"
+                # The stderr of logcat and of the wait are kept: a watcher that ends early names its cause.
+                adb_device logcat -b events -b main -T 1 > "$file" 2> "$file.err" &
                 reader=$!
-                if n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
-                    "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader"); then
-                    kill "$reader"
+                code=0
+                n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
+                    "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader" 2> "$file.wait-err") || code=$?
+                # logcat can have ended already; under the caller's errexit a failed kill would end the watcher.
+                kill "$reader" 2> /dev/null || true
+                if [ "$code" = 0 ]; then
                     line=$(sed -n "${n}p" "$file")
                     printf '{"runner":"app-ended","pid":%s,"detail":%s}\n' "$pid" "$(jq -Rn --arg l "$line" '$l')" >> "$WAIT_FILE"
                 else
-                    kill "$reader"
-                    printf '{"runner":"watcher-ended","pid":%s,"detail":"logcat ended before the end of the app"}\n' "$pid" >> "$WAIT_FILE"
+                    cause="logcat ended before the end of the app"
+                    [ "$code" != 5 ] || cause="the log file of the watch is missing"
+                    printf '{"runner":"watcher-ended","pid":%s,"detail":%s}\n' "$pid" \
+                        "$(jq -Rn --arg c "$cause" --arg e "$(head -c 400 "$file.err")" --arg w "$(tail -c 400 "$file.wait-err")" \
+                            '$c + "; logcat stderr: " + $e + "; wait stderr: " + $w')" \
+                        >> "$WAIT_FILE"
                 fi
             ) 2> /dev/null &
             ;;
@@ -119,13 +136,17 @@ wait_event() {
     local want="$1" fail="${2:-false}" lines line verdict
     local test="if ($want) then \"match\" elif (.runner == \"app-ended\" or .runner == \"server-ended\" or .runner == \"watcher-ended\") or ($fail) then \"fail\" else \"\" end"
     WAIT_FAILURE=
+    WAIT_MATCH=
     [ -n "${WAIT_FILE:-}" ] || { WAIT_FAILURE='{"runner":"stream-closed"}'; return 1; }
     while lines=$(python3 -I "$WAIT_LIB/stream-read.py" "$WAIT_FILE" "$WAIT_LINE"); do
         while IFS= read -r line; do
             WAIT_LINE=$((WAIT_LINE + 1))
             verdict=$(jq -r "$test" <<< "$line" 2> /dev/null | head -1)
             case "$verdict" in
-                match) return 0 ;;
+                match)
+                    WAIT_MATCH="$line"
+                    return 0
+                    ;;
                 fail)
                     WAIT_FAILURE="$line"
                     return 1

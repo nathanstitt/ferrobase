@@ -1,9 +1,10 @@
 // The declarations of `ferrobase:server` (src/server.d.ts) with the generated files of an app
 // (tests/fixtures/server/). tsc checks each fixture file in its own run, with the files that an app has
-// beside it: the declaration file, the field references and the schema.
+// beside it: the declaration file, the field references, the schema and `users.ts`.
 //
-// The fixture is an app: `packages/notes/schema.ts`, and the server code in `packages/notes/server/`. The two generated
-// files in `packages/notes/server/` are the output of `ferrobase types` for that schema: the test `types_of_the_client_fixture_equal_its_files`
+// The fixture is an app: `packages/notes/schema.ts`, the extra fields of `users` in `users.ts`, and the server code in
+// `packages/notes/server/`. The two generated files in `packages/notes/server/` are the output of `ferrobase types` for
+// that schema and `users.ts`: the test `types_of_the_client_fixture_equal_its_files`
 // of `crates/ferrobase/tests/types_command.rs` generates them again and compares them, so the two cannot drift.
 //
 // The fixture runs as an app: a copy of it in a temporary directory, with `node_modules/@ferrobase/client` linked to
@@ -20,8 +21,8 @@ import { afterAll, describe, expect, it } from 'vitest'
 const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
-const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts']
+const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -42,6 +43,8 @@ interface Check {
     diagnostics: Diagnostic[]
     /** The files that tsc read, by base name. */
     files: string[]
+    /** The files that tsc read, by full path. */
+    paths: string[]
     output: string
 }
 
@@ -53,6 +56,7 @@ function check(file: string): Check {
     const output = `${result.stdout}${result.stderr}`
     const diagnostics: Diagnostic[] = []
     const files: string[] = []
+    const paths: string[] = []
     for (const line of output.split('\n')) {
         const match = /^(.+)\((\d+),\d+\): error (TS\d+): (.*)$/.exec(line)
         const last = diagnostics.at(-1)
@@ -60,12 +64,13 @@ function check(file: string): Check {
             diagnostics.push({ file: basename(match[1] ?? ''), line: Number(match[2]), code: match[3] ?? '', message: match[4] ?? '' })
         } else if (line.startsWith('/')) {
             files.push(basename(line.trim()))
+            paths.push(line.trim())
         } else if (line.startsWith(' ') && last !== undefined) {
             // The chain of a diagnostic: the lines under it that say why.
             last.message += `\n${line.trim()}`
         }
     }
-    return { status: result.status, diagnostics, files, output }
+    return { status: result.status, diagnostics, files, paths, output }
 }
 
 /** The line (from 1) of the one mark in a fixture file of `server/`. */
@@ -92,12 +97,18 @@ describe('the declarations of ferrobase:server', () => {
         expect(result.files, result.output).toEqual(expect.arrayContaining(['good.ts', 'server.d.ts', 'filter.ts', ...shared.map((file) => basename(file))]))
         expect(result.diagnostics, result.output).toEqual([])
         expect(result.status, result.output).toBe(0)
+        // The server types take the audit log types from the leaf module `auth/events.ts`: the app's own compiler options
+        // apply to each `.ts` source that tsc reads, so the connection and the auth client must stay out of the program.
+        const client = result.paths.filter((path) => /\/src\/(connection\.ts|auth\/(?!events\.ts$)[^/]+)$/.test(path))
+        expect(client, result.output).toEqual([])
     })
 
     // Each refusal: the file, the code of its one error, and a part of the error's text that gives the reason.
     const refusals: [string, string, string][] = [
         // A field that the collection does not have.
         ['bad-field.ts', 'TS2339', `Property 'colour' does not exist on type 'Fields<"notes/notes">'`],
+        // A field that `users` does not have; tsc names the extra field of the app's `users.ts` as the near one.
+        ['bad-user-field.ts', 'TS2551', `Property 'nicknam' does not exist on type 'Rec<"users">'. Did you mean 'nickname'?`],
         // `gt` on a bool: the kind of the field is not `ordered`.
         ['bad-order.ts', 'TS2769', `Type '"equality"' is not assignable to type '"ordered"'`],
         // A value whose type has null: only the form of a rule takes it, and its result is no filter of the collection.
@@ -119,8 +130,10 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-aggregate.ts', 'TS2322', `Type '"median"' is not assignable to type 'AggregateFn'`],
         // A data step has `sql` only: `db` is not on its context.
         ['bad-step.ts', 'TS2339', `Property 'db' does not exist on type 'DataStepContext'`],
-        // A registry that no package of the server declares.
-        ['bad-registry.ts', 'TS2345', `Argument of type '"search.sources"' is not assignable to parameter of type 'never'`],
+        // A registry that the core and no package of the server declares: the core declares only `ferrobase.audit`.
+        ['bad-registry.ts', 'TS2345', `Argument of type '"search.sources"' is not assignable to parameter of type '"ferrobase.audit"'`],
+        // An entry of the audit log with a member that `AuditDecl` does not have.
+        ['bad-audit.ts', 'TS2353', `Object literal may only specify known properties, and 'owner' does not exist in type 'AuditDecl'`],
         // The context of a function of `rpc.define` has no `params`.
         ['bad-rpc.ts', 'TS2339', `Property 'params' does not exist on type 'RpcContext'`],
         // A row rule of a channel has only `read` and `update`.
@@ -129,6 +142,8 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-convert.ts', 'TS2322', `Type '"pdf"' is not assignable to type '"docx" | "xlsx"'`],
         // R6 (plan 3c-2): a `next` of a listener result that is not one of the three forms of a frame.
         ['bad-listener.ts', 'TS2322', `Type '"word"' is not assignable to type 'NextFrame | undefined'`],
+        // A filter of `ctx.auth.events` whose event is no name of the audit log.
+        ['bad-auth-event.ts', 'TS2322', `Type '"note.opened"' is not assignable to type 'AuthEventName | undefined'`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked line with ${code}`, () => {

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{DbError, HookError, HookSession, HookTimer, TriggerMap, TxReply, TxRequest, TxServer, run_unstamped};
+use ferrobase_data::{DbError, HookError, HookSession, HookTimer, TimeoutKind, TriggerMap, TxReply, TxRequest, TxServer, run_unstamped};
 use ferrobase_migrate::{DataStep, Direction};
 use rusqlite::Connection;
 
@@ -80,7 +80,7 @@ pub(crate) fn call_step(
     let result = lease.call_target(CallTarget::MigrationStep { index }, input, &mut server, deadline);
     // A statement that the limit stopped fails the step even when the step caught the error and went on.
     if server.timed_out {
-        return Err(failure_text(&HookError::Timeout, limit));
+        return Err(failure_text(&HookError::Timeout(TimeoutKind::Wall), limit));
     }
     match result {
         Ok(_) => Ok(()),
@@ -91,7 +91,7 @@ pub(crate) fn call_step(
 /// The message of a failed step: the mapped throw, or the limit that ended it.
 fn failure_text(error: &HookError, limit: Duration) -> String {
     match error {
-        HookError::Timeout => {
+        HookError::Timeout(_) => {
             format!("the step ran longer than its limit of {} ms (--migration-step-limit-ms) and was stopped", limit.as_millis())
         }
         HookError::OutOfMemory => "the step ran out of memory (the limit of a runtime of server code)".to_string(),

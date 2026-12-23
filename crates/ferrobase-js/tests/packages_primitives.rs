@@ -282,6 +282,7 @@ impl Stack {
             url: format!("https://app.test{path}"),
             headers: Vec::new(),
             caller: None,
+            client: None,
             body: None,
             request_id: "request-1".to_string(),
         };

@@ -263,9 +263,12 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let now = self.w.clock.now_ms();
         match crate::kv::apply_on(self.w.conn, op, now) {
             Ok(answer) => {
-                // A set that did not set and a delete that found no live row changed nothing: they are no change of the
-                // transaction.
-                if matches!(answer, crate::kv::KvAnswer::Set(true) | crate::kv::KvAnswer::Deleted(true)) {
+                // A set that did not set, a delete that found no live row and a limit hit that was refused changed nothing:
+                // they are no change of the transaction. A limit hit that counted is a change, so the transaction commits it.
+                if matches!(
+                    answer,
+                    crate::kv::KvAnswer::Set(true) | crate::kv::KvAnswer::Deleted(true) | crate::kv::KvAnswer::Limit { allowed: true, .. }
+                ) {
                     self.w.batch.kv_written += 1;
                 }
                 TxReply::Kv(answer)
@@ -570,11 +573,21 @@ pub(crate) fn serve_transaction(
         }
         (_, refused) => refused,
     };
+    // A statement of the transaction that tried to write the audit log fails the whole transaction, also when the server
+    // code caught its error (design 4.4).
+    let refused = match (&stop, refused) {
+        (Stop::Commit(..), None) if crate::audit::take_refusal() => Some(WriteError::AuditReadOnly),
+        (_, refused) => refused,
+    };
     log_slow(&batch.clock, &limits, origin);
     match (stop, refused) {
         (Stop::Commit(reply, _, keyed), Some(error)) => {
             let _ = ended.set(error.code());
-            tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
+            let cause = match &error {
+                WriteError::AuditReadOnly => "a statement of the transaction wrote the audit log",
+                _ => "a beforeCommit hook failed the commit of a transaction",
+            };
+            tracing::warn!(request_id = %origin.request_id, code = error.code(), "{cause}; it is rolled back");
             roll_back(tx, origin);
             // A decided refusal is the answer of the key, as for a record write.
             if let Some((keyed, _)) = keyed.filter(|_| error.is_decided()) {
@@ -617,7 +630,9 @@ pub(crate) fn serve_transaction(
             let stamp_end = Some((end, tools.timer.as_ref()));
             // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
             let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref()) {
+            let actor = crate::audit::AuditActor::of(origin);
+            let audit = tools.audit(schema, &actor);
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply, appended: batch.yjs_appended }
@@ -711,7 +726,7 @@ impl Database {
 mod tests {
     use std::{
         sync::{Arc, Mutex},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::*;
@@ -720,7 +735,7 @@ mod tests {
         names::PackageName,
         scalar::{Row, Value},
         schema::Schema,
-        session::{HookCall, HookError, HookLimits, HookReply, HookTable, Written},
+        session::{HookCall, HookDeadline, HookError, HookLimits, HookOutcome, HookTable, Written},
     };
 
     /// A wait for an event that does not come within this time is a hang: the test fails.
@@ -733,8 +748,8 @@ mod tests {
             &self.0
         }
 
-        fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-            Err(HookError::Failed("no hook is registered".into()))
+        fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+            HookOutcome { reply: Err(HookError::Failed("no hook is registered".into())), cpu: Duration::ZERO }
         }
     }
 
@@ -775,7 +790,7 @@ mod tests {
     }
 
     fn origin() -> Origin {
-        Origin { request_id: "unit".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+        Origin::new("unit".into(), None)
     }
 
     fn begin(db: &Database) -> TxHandle {

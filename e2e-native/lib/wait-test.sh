@@ -28,7 +28,7 @@ check() { # check <name> <0 when good>
     fi
 }
 
-# shellcheck source=wait.sh
+# shellcheck source=SCRIPTDIR/wait.sh
 source "$HERE/wait.sh" || exit 1
 
 # The stand-in server: it writes each line that the test puts into its input FIFO, and ends at the line `end`. At the
@@ -55,15 +55,17 @@ stream_server "$WORK/server.jsonl" standin_server
 # 1. A line that matches ends the read with 0.
 say '{"event":"other"}'
 say '{"served":"ios","bytes":3}'
-wait_event '.served == "ios"' '.event == "failed"'
-check "a line that matches ends the read with 0" $?
+code=0
+wait_event '.served == "ios"' '.event == "failed"' || code=$?
+if [ "$code" = 0 ] && [ "$WAIT_MATCH" = '{"served":"ios","bytes":3}' ]; then status=0; else status=1; fi
+check "a line that matches ends the read with 0, and WAIT_MATCH is that line ($WAIT_MATCH)" "$status"
 
 # 2. A line of the failure filter ends the read with 1.
 say '{"event":"failed","n":2}'
 wait_event '.served == "ios"' '.event == "failed"'
 code=$?
-[ "$code" = 1 ] && [ "$(jq -r .n <<< "$WAIT_FAILURE")" = 2 ]
-check "a line of the failure filter ends the read with 1 ($WAIT_FAILURE)" $?
+if [ "$code" = 1 ] && [ "$(jq -r .n <<< "$WAIT_FAILURE")" = 2 ]; then status=0; else status=1; fi
+check "a line of the failure filter ends the read with 1 ($WAIT_FAILURE)" "$status"
 
 # 3. kill -9 of the stand-in app ends the read with 1 and app-ended.
 mkfifo "$WORK/app-in"
@@ -76,8 +78,12 @@ kill -9 "$STANDIN_APP"
 wait "$STANDIN_APP" 2> /dev/null
 wait_event '.served == "never"'
 code=$?
-[ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = app-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = "$STANDIN_APP" ]
-check "the end of the app ends the read with 1 ($WAIT_FAILURE)" $?
+if [ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = app-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = "$STANDIN_APP" ]; then
+    status=0
+else
+    status=1
+fi
+check "the end of the app ends the read with 1 ($WAIT_FAILURE)" "$status"
 STANDIN_APP=
 app_unwatch
 
@@ -96,9 +102,13 @@ watcher=$WATCH_PID
 printf '%s\n' 'I/am_proc_died( 629): [0,1111,other.app,975,19]' 'I/am_kill ( 629): [0,4242,org.ferrobase.e2e.fixture,0,stop]' >&6
 wait_event '.served == "never"'
 code=$?
-[ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = app-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = 4242 ] \
-    && [[ "$(jq -r .detail <<< "$WAIT_FAILURE")" == *"am_kill"*"4242"* ]]
-check "android: the line of the end of the app ends the read with 1 ($WAIT_FAILURE)" $?
+if [ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = app-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = 4242 ] \
+    && [[ "$(jq -r .detail <<< "$WAIT_FAILURE")" == *"am_kill"*"4242"* ]]; then
+    status=0
+else
+    status=1
+fi
+check "android: the line of the end of the app ends the read with 1 ($WAIT_FAILURE)" "$status"
 app_unwatch
 app_watch android
 watcher=$WATCH_PID
@@ -106,18 +116,33 @@ app_unwatch
 left=$(pgrep -P "$watcher" || true)
 [ -z "$left" ] && ! kill -0 "$watcher" 2> /dev/null
 check "android: a stopped watcher leaves no process (${left:-none})" $?
-! grep -q watcher-ended "$WORK/stream"
-check "android: a stopped watcher writes no watcher-ended line" $?
+if grep -q watcher-ended "$WORK/stream"; then status=1; else status=0; fi
+check "android: a stopped watcher writes no watcher-ended line" "$status"
 
 # 3c. Android: logcat ends (the device went away) with no line of the end of the app: the read ends with 1 and
 # watcher-ended (the review's probe: the read waited for ever).
 adb_device() { echo "logcat started then ended"; return 1; }
+# The watcher starts under errexit, as in run-dev.sh and run.sh (set -euo pipefail): the watcher's subshell inherits it.
+set -e
 app_watch android
-wait_event '.served == "never"'
-code=$?
-[ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = watcher-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = 4242 ]
-check "android: the end of logcat ends the read with 1 ($WAIT_FAILURE)" $?
-app_unwatch
+set +e
+# The watcher ends by itself here (logcat ended). The test waits for that end and then reads the stream, so a watcher
+# that ends with no line is a failed check, not a read that waits for ever.
+wait "$WATCH_PID" 2> /dev/null
+WATCH_PID=
+if grep -q '"runner":"watcher-ended"' "$WORK/stream"; then
+    wait_event '.served == "never"'
+    code=$?
+else
+    code=none
+    WAIT_FAILURE='{"runner":"no line"}'
+fi
+if [ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = watcher-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = 4242 ]; then
+    status=0
+else
+    status=1
+fi
+check "android: the end of logcat ends the read with 1, also under errexit ($WAIT_FAILURE)" "$status"
 
 # 3d. The server's output never blocks it: the stand-in server writes 2 MiB of lines and then `{"burst":"done"}`
 # before any read; the test waits for that line in the server's log file (a kernel event of the file), and only then
@@ -127,15 +152,22 @@ burst=0
 python3 -I "$HERE/assert-log.py" wait "$WORK/server.jsonl" 0 '^\{"burst":"done"\}$' "$STREAM_SERVER_PID" > /dev/null || burst=$?
 read_code=0
 wait_event '.burst == "done"' || read_code=$?
-[ "$burst" = 0 ] && [ "$read_code" = 0 ]
-check "a server that writes 2 MiB while no read runs is not blocked, and the read gets its last line" $?
+if [ "$burst" = 0 ] && [ "$read_code" = 0 ]; then status=0; else status=1; fi
+check "a server that writes 2 MiB while no read runs is not blocked, and the read gets its last line" "$status"
+
+# 3e. A wait on a path that does not exist has its own exit (5) and says "log file missing": exit 1 means that the
+# process ended first, and a missing file must not read as that.
+missing=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/no-such-file" 0 'x' "$$" > /dev/null 2> "$WORK/missing.err" || missing=$?
+if [ "$missing" = 5 ] && grep -q "^log file missing: .*no-such-file" "$WORK/missing.err"; then status=0; else status=1; fi
+check "a wait on a missing file exits 5 with 'log file missing' (exit $missing: $(tail -1 "$WORK/missing.err"))" "$status"
 
 # 4. The end of the stand-in server ends the read with 1.
 say end
 wait_event '.served == "never"'
 code=$?
-[ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = server-ended ]
-check "the end of the server ends the read with 1 ($WAIT_FAILURE)" $?
+if [ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = server-ended ]; then status=0; else status=1; fi
+check "the end of the server ends the read with 1 ($WAIT_FAILURE)" "$status"
 stream_close
 
 # 5. A script that holds the device lock and whose read failed exits non-zero, and the next run gets the lock.

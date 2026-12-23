@@ -2,12 +2,13 @@
 //! `fb_setup_` and 16 random bytes. The server keeps only its SHA-256, in memory; the binary writes the token (or the link
 //! of `auth.urls.setup`) to stderr directly, never through the logger. R21 with the token makes the first superuser,
 //! with the role `auth.firstRole`, and signs it in (through the pending step of spec 19.1). Its write checks "no superuser exists" in its transaction, so two
-//! requests cannot both pass. 5 wrong tokens lock R21 for 10 minutes (class S). After the first superuser, R21 is
-//! `not_found`.
+//! requests cannot both pass. 5 wrong tokens from one client address lock R21 for that address for 10 minutes (class
+//! S); another address is not locked, so a stranger cannot keep the first setup closed. After the first superuser, R21
+//! is `not_found`.
 use std::sync::{Mutex, PoisonError};
 
 use data_encoding::BASE64URL_NOPAD;
-use ferrobase_data::{Op, Row, UserId, Value as DataValue};
+use ferrobase_data::{Op, Row, SeatKind, UserId, Value as DataValue};
 use rusqlite::{Connection, Transaction, params};
 use serde::Deserialize;
 use serde_json::json;
@@ -17,13 +18,15 @@ use zeroize::Zeroizing;
 use crate::{
     AuthError, AuthResult,
     account::check_name,
+    app_link::{AppPage, open_url},
     events::{EventFields, Source, record_in},
+    http::address::limit_key,
     manage::Refusal,
     names,
-    ops::{map_guard, users},
+    ops::{map_guard, seat_cause, users},
     password::UserNames,
     random,
-    service::{Auth, Request, SignedIn},
+    service::{Actor, Auth, Request, SignedIn},
     sessions::{source_of, storage},
     settings::AuthSettings,
     throttle::{LimitClass, ThrottleKey},
@@ -83,16 +86,18 @@ fn not_found() -> AuthError {
 }
 
 impl SetupSlot {
-    /// A new setup token when `required`, with its line: the link of `auth.urls.setup`, else the bare token.
+    /// A new setup token when `required`, with its line: the page of the hand-off to the app when `auth.app.*` is set,
+    /// else the link of `auth.urls.setup`, else the bare token.
     pub(crate) fn new(required: bool, settings: &AuthSettings) -> AuthResult<SetupSlot> {
         if !required {
             return Ok(SetupSlot::default());
         }
         let mut token = Zeroizing::new(String::from(SETUP_PREFIX));
         token.push_str(&BASE64URL_NOPAD.encode(Zeroizing::new(random::bytes::<16>()?).as_slice()));
-        let shown = match &settings.urls.setup {
-            Some(template) => Zeroizing::new(template.fill(&token)),
-            None => token.clone(),
+        let shown = match (&settings.app, &settings.urls.setup) {
+            (Some(_), _) => Zeroizing::new(open_url(&settings.public_origin(), AppPage::Setup, &token)),
+            (None, Some(template)) => Zeroizing::new(template.fill(&token)),
+            (None, None) => token.clone(),
         };
         let line = Zeroizing::new(format!("{SETUP_LINE_PREFIX}{}", shown.as_str()));
         Ok(SetupSlot(Mutex::new(Some(SetupToken { hash: random::sha256(&token), line: Some(line) }))))
@@ -141,17 +146,20 @@ impl Auth {
     ///
     /// `not_found` after the first superuser; `insecure_transport`; `rate_limited` while R21 is locked (class S);
     /// `invalid_token` (400); `invalid_request`, `invalid_email`, `invalid_username`, `weak_password`, `busy`,
-    /// `conflict`, `storage`.
+    /// `conflict`, `seat_refused` and `seat_check_failed` (the app's seat check, kind `setup`), `storage`.
     pub async fn setup(&self, token: &str, args: SetupArgs, request: &Request<'_>) -> AuthResult<SignedIn> {
         if !self.blocking(Auth::setup_required).await? {
             return Err(not_found());
         }
         // Before the superuser is written: a browser that cannot keep the cookie gets no session, so it makes no user.
         self.secure_transport(request)?;
-        self.throttle.check(LimitClass::S, &ThrottleKey::Server)?;
+        // The lock is for one client address (/32, or /64 for IPv6), checked before the compare so that a locked address
+        // tests no token, also the right one.
+        let key = ThrottleKey::Address(limit_key(request.ip));
+        self.throttle.check(LimitClass::S, &key)?;
         if !self.setup.matches(token) {
-            self.throttle.fail(LimitClass::S, &ThrottleKey::Server);
-            if self.throttle.check(LimitClass::S, &ThrottleKey::Server).is_err() {
+            // One event for each lock start, also when two wrong tokens of the address come at once.
+            if self.throttle.fail_locks(LimitClass::S, &key) {
                 let source = source_of(request);
                 self.blocking(move |auth| auth.note_setup_locked(&source)).await?;
             }
@@ -183,13 +191,16 @@ impl Auth {
             let now = auth.timer.now_ms();
             let refusal = Refusal::default();
             let kept = refusal.clone();
+            // Inside the transaction and before the op: a second request that passed the checks above finds the first
+            // superuser and gets `not_found`, before the app's seat check of the op can refuse it.
+            let first = move |tx: &Transaction<'_>| {
+                let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |r| r.get(0))?;
+                if exists { Err(kept.refuse(not_found())) } else { Ok(()) }
+            };
+            // No user exists yet: the system is the actor.
+            let (cause, ops) = (seat_cause(&Actor::System, SeatKind::Setup), vec![Op::Insert { collection: users()?, row }]);
             auth.db
-                .system_write(vec![Op::Insert { collection: users()?, row }], move |tx| {
-                    // Inside the transaction: a second request that passed the checks above finds the first superuser.
-                    let others: i64 = tx.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND id <> ?1", [&id], |r| r.get(0))?;
-                    if others > 0 {
-                        return Err(kept.refuse(not_found()));
-                    }
+                .system_write_seated(cause, first, ops, move |tx| {
                     insert_credentials(tx, &id, &email, username.as_deref(), &phc, now)?;
                     let fields = EventFields {
                         at: now,
@@ -217,7 +228,8 @@ impl Auth {
         .await
     }
 
-    /// The event `setup.locked`: the 5th wrong setup token started the lock of class S.
+    /// The event `setup.locked`: the 5th wrong setup token of one client address started the lock of class S for that
+    /// address. Its source holds the stored form of the address.
     fn note_setup_locked(&self, source: &Source) -> AuthResult<()> {
         let (now, source) = (self.timer.now_ms(), source.clone());
         self.db

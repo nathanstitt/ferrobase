@@ -324,7 +324,7 @@ impl Drop for Flight<'_> {
 }
 
 fn apns_response(status: u16, body: Option<Value>) -> Response<Full<Bytes>> {
-    let bytes = body.map(|value| value.to_string()).unwrap_or_default();
+    let bytes = body.map_or_default(|value| value.to_string());
     let mut response = Response::new(Full::new(Bytes::from(bytes)));
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response
@@ -347,7 +347,7 @@ fn verify_provider_token(token: &str, state: &ApnsState) -> Option<Provider> {
 async fn apns_handle(shared: Arc<ApnsShared>, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let _flight = Flight::enter(&shared);
     let (parts, body) = request.into_parts();
-    let bytes = body.collect().await.map(http_body_util::Collected::to_bytes).unwrap_or_default();
+    let bytes = body.collect().await.map_or_default(http_body_util::Collected::to_bytes);
     let headers: BTreeMap<String, String> = parts
         .headers
         .iter()
@@ -361,8 +361,7 @@ async fn apns_handle(shared: Arc<ApnsShared>, request: Request<Incoming>) -> Res
         .get("authorization")
         .and_then(|value| value.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.to_owned())
-        .unwrap_or_default();
+        .map_or_default(|(_, token)| token.to_owned());
     let kid = jsonwebtoken::decode_header(&provider_token).ok().and_then(|header| header.kid).unwrap_or_default();
     let (verdict, answer) = {
         let state = lock(&shared.state);
@@ -378,7 +377,7 @@ async fn apns_handle(shared: Arc<ApnsShared>, request: Request<Incoming>) -> Res
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         provider_token,
         kid,
-        iss: verdict.as_ref().map(|provider| provider.iss.clone()).unwrap_or_default(),
+        iss: verdict.as_ref().map_or_default(|provider| provider.iss.clone()),
         iat: verdict.as_ref().map_or(0, |provider| provider.iat),
     });
     if verdict.is_none() {
@@ -628,8 +627,7 @@ async fn fcm_send(State(shared): State<Arc<FcmShared>>, Path(project): Path<Stri
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.to_owned())
-        .unwrap_or_default();
+        .map_or_default(|(_, token)| token.to_owned());
     let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let device = message["message"]["token"].as_str().unwrap_or_default().to_owned();
     let (live, answer) = {

@@ -16,8 +16,8 @@ use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
 use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row,
-    RowId, Schema, ServerCode, UserId, Value, WriteError,
+    Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
+    QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -151,6 +151,18 @@ pub enum DataError {
     /// HTTP answer is 503 with `Retry-After: 2`.
     #[error("the app is read-only now")]
     ReadOnly,
+    /// The actor that [`PackageData::with_actor`] named is not an enabled, not-deleted user: the write did not run
+    /// (`unknown_actor`).
+    #[error("the actor of this write is not an enabled, not-deleted user")]
+    UnknownActor,
+    /// The write named the core collection `audit`, which only the core writes (`audit_read_only`): nothing was written.
+    /// An HTTP answer is 403.
+    #[error("only the core writes the audit log")]
+    AuditReadOnly,
+    /// The handle of a route caller whose API token has no `write` scope refused a write (`insufficient_scope`); an HTTP
+    /// answer is 403.
+    #[error("the token of this caller may not write")]
+    Scope,
 }
 
 impl DataError {
@@ -170,6 +182,9 @@ impl DataError {
             DataError::Address { .. } => "collection_not_addressable",
             DataError::Storage(_) => "storage",
             DataError::ReadOnly => "read_only",
+            DataError::UnknownActor => "unknown_actor",
+            DataError::AuditReadOnly => "audit_read_only",
+            DataError::Scope => "insufficient_scope",
         }
     }
 }
@@ -189,6 +204,8 @@ fn write_error(error: WriteError) -> DataError {
         "not_found" => DataError::NotFound,
         "server_busy" => DataError::Busy,
         "read_only" => DataError::ReadOnly,
+        "unknown_actor" => DataError::UnknownActor,
+        "audit_read_only" => DataError::AuditReadOnly,
         _ => DataError::Storage(error.to_string()),
     }
 }
@@ -380,13 +397,47 @@ struct Ready {
 pub struct PackageData {
     reach: Reach,
     authority: Authority,
+    /// The impersonation mark of the caller (`PackageContext::as_caller`): each write carries it in its origin, so that
+    /// the core writes the row of `_impersonation_commits` (spec 21). `None` for each other handle.
+    mark: Option<CommitMark>,
+    /// False for the handle of a caller whose API token has no `write` scope: each write is refused with `Scope`, as
+    /// `ctx.db` of a JS route refuses it. True for each other handle.
+    may_write: bool,
     /// The database as the package sees it: the scope of the private statements of [`PackageData::batch_also`].
     db: PackageDb,
+    /// The user that [`PackageData::with_actor`] named: the actor of the audit rows of each write (`Origin::actor`).
+    actor: Option<UserId>,
 }
 
 impl PackageData {
     pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority, db }
+        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None }
+    }
+
+    /// The same handle, whose writes record `user` as their actor in the audit log (design 4.3): for a user's action that
+    /// the package does with system authority, as a write of derived rows in the same transaction. The authority and the
+    /// rule checks stay those of this handle, never those of `user`. Each write fails with `unknown_actor` (and rolls
+    /// back) unless `users` has an enabled, not-deleted row with the id `user`, read in the write transaction.
+    #[must_use]
+    pub fn with_actor(&self, user: &str) -> PackageData {
+        PackageData { actor: Some(UserId::from(user)), ..self.clone() }
+    }
+
+    /// The handle of a checked route caller: its impersonation mark goes into each write, and an API token with no `write`
+    /// scope (`may_write` false) may not write. `None` (fail closed) when the mark does not fit the user of the handle: a
+    /// mark goes only with a user of an impersonation session, and it names that user; such a session always has one.
+    pub(crate) fn for_caller(self, mark: Option<CommitMark>, may_write: bool) -> Option<PackageData> {
+        let impersonation = self.authority.user().filter(|user| user.session.kind == SessionKindValue::Impersonation);
+        let fits = match (impersonation, &mark) {
+            (Some(user), Some(mark)) => mark.user == user.id,
+            (None, None) => true,
+            _ => false,
+        };
+        if !fits {
+            tracing::error!("a route caller has a mark that does not fit its user; the data handle is refused");
+            return None;
+        }
+        Some(PackageData { mark, may_write, ..self })
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
@@ -519,6 +570,9 @@ impl PackageData {
     /// The parts of a client write before the writer gets it: the address check of each op, the session of the current
     /// pool, and the guards of a user's write, which run before the transaction (ruling 4).
     fn ready(&self, data_ops: Vec<DataOp>) -> Result<Ready, DataError> {
+        if !self.may_write {
+            return Err(DataError::Scope);
+        }
         let mut ops = Vec::with_capacity(data_ops.len());
         let mut expect = Vec::with_capacity(data_ops.len());
         for op in data_ops {
@@ -554,7 +608,8 @@ impl PackageData {
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
             code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
         }
-        let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: None };
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         Ok(Ready { ops, expect, session, decided, origin })
     }
 
@@ -613,6 +668,12 @@ fn id_row(id: &str) -> Row {
 pub struct PackageFiles(pub(crate) Arc<Files>);
 
 impl PackageFiles {
+    /// The handle of the files service `files`: the seed run gives it to the context of a seed (plan mail-2, ruling 32).
+    #[must_use]
+    pub fn new(files: Arc<Files>) -> PackageFiles {
+        PackageFiles(files)
+    }
+
     /// Stores an upload with the limit `min(limit, files.maxUploadMb)` (ruling 12): the caller gives the `maxBytes` of its
     /// field as `limit`. The new file is unattached until a row names it.
     ///
@@ -768,5 +829,56 @@ impl PackageChanges {
     /// A failed read.
     pub fn database_id(&self) -> Result<u64, QueryError> {
         self.reach.parts.database.database_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The cross-check of the mark of a route caller (fix round 2 of Task 1d of plan mail-2): a caller with a mark that
+    //! does not fit cannot be made outside the crate, so the check is tested here on `for_caller`.
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ferrobase_data::package_scope::PackageScope;
+    use ferrobase_data::{NoServerCode, Options, SessionValues, User, test_id};
+
+    use super::*;
+
+    fn user(name: &str, kind: SessionKindValue) -> User {
+        User { id: test_id(name).into(), role: "member".to_owned(), session: SessionValues { kind, mfa: false } }
+    }
+
+    fn mark(user: &str) -> CommitMark {
+        CommitMark { session: "s1".to_owned(), actor: test_id("admin").into(), user: test_id(user).into() }
+    }
+
+    /// The handle of `user` on `database`.
+    fn handle(database: &Arc<Database>, user: User) -> PackageData {
+        let database = database.clone();
+        let package = PackageName::parse("demo").expect("a name");
+        let access = Arc::new(PackageAccess::new(BTreeMap::new()));
+        let scope = PackageScope { package: package.clone(), private_tables: BTreeSet::new(), access: access.clone() };
+        let parts = DataParts {
+            database: database.clone(),
+            access,
+            code: Arc::new(|| Some(Arc::new(NoServerCode) as Arc<dyn ServerCode>)),
+            entries: Arc::new(|| None),
+            files: None,
+        };
+        PackageData::new(package, parts, Arc::new(EntryCache::default()), Authority::User(user), PackageDb::new(database, scope))
+    }
+
+    /// A mark that does not fit the user gives no handle: a mark for a user of a sign-in, a mark that names another user,
+    /// and an impersonation user with no mark. The twins: the mark of the impersonated user, and a sign-in with no mark.
+    #[test]
+    fn a_mark_that_does_not_fit_gives_no_handle() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
+        let signed_in = || handle(&database, user("ann", SessionKindValue::User));
+        let acting = || handle(&database, user("ann", SessionKindValue::Impersonation));
+        assert!(signed_in().for_caller(Some(mark("ann")), true).is_none(), "a mark of a sign-in");
+        assert!(acting().for_caller(Some(mark("bob")), true).is_none(), "a mark of another user");
+        assert!(acting().for_caller(None, true).is_none(), "an impersonation with no mark");
+        assert!(acting().for_caller(Some(mark("ann")), true).is_some(), "the twin: the mark of the user");
+        assert!(signed_in().for_caller(None, true).is_some(), "the twin: a sign-in with no mark");
     }
 }

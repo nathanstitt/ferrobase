@@ -4,6 +4,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
+import { authLinkOf } from '../src/auth/link.ts'
 import { keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
 import { FerrobaseError, memoryQueue } from '../src/index.ts'
@@ -96,9 +97,15 @@ afterEach(() => {
     for (const connection of connections.splice(0)) connection.close()
 })
 
+// The codes that the connections of `opened` reported (the stop of a connection of the user before is `other_user`).
+const reported: string[] = []
+afterEach(() => {
+    reported.length = 0
+})
+
 function opened(auth: Auth, extra: { queue?: ReturnType<typeof memoryQueue> } = {}) {
     const fake = sockets()
-    const connection = connect({ url: WS_URL, auth, webSocketFactory: fake.factory, ...extra })
+    const connection = connect({ url: WS_URL, auth, webSocketFactory: fake.factory, onProtocolError: (error) => reported.push(error.code), ...extra })
     connections.push(connection)
     return { connection, fake }
 }
@@ -150,6 +157,7 @@ describe('a change of the user under an open connection', () => {
         expect(queued.connection.status()).toBe('closed')
         queued.connection.write(insert('n1', 'B')).catch(() => {})
         expect(writeFrames(socket)).toEqual([])
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
     })
 
     it('a sign-in of the same user keeps the connection open (positive control)', async () => {
@@ -353,6 +361,7 @@ describe('a change of the user and the calls of the user before (review of Task 
         if (holder.write === null) throw new Error('the listener made no write')
         await expect(holder.write).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'closed')
         expect(connection.queue?.status().entries).toBe(0)
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
     })
 
     it('a call that started as A gets no token of B: the token frame answer after signIn(B) gives null', async () => {
@@ -375,6 +384,155 @@ describe('a change of the user and the calls of the user before (review of Task 
         await auth.signIn('b', 'pw')
         socket.receive({ t: 'token', id: frame.id, token: jwt('A', 'sA'), expiresAt: Date.now() + HOUR })
         expect(await asked).toBeNull()
+        expect(new Set(reported)).toEqual(new Set(['other_user']))
+    })
+})
+
+// G45: the refresh cookie of a browser is shared by its tabs. When another tab signs in as B, the next refresh of this
+// tab gives B's session: a call that began as A must not go out with B's token.
+describe('a refresh that gives another user (G45)', () => {
+    const otherUser = (error: unknown) => error instanceof FerrobaseError && error.code === 'other_user'
+    const API = '/api/x'
+
+    /** An Auth signed in as A, whose refresh answers with `refreshed()`; `/api/x` answers `token_expired` to `expired`. */
+    async function signedInAsA(options: { tokenEndsSoon: boolean; refreshed: () => Promise<Response> | Response; expired?: string }) {
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA', options.tokenEndsSoon ? Date.now() + 1000 : Date.now() + HOUR)),
+            '/api/auth/refresh': () => options.refreshed(),
+            [API]: (_path, init) =>
+                new Headers(init?.headers).get('authorization') === `Bearer ${options.expired}`
+                    ? json({ error: { code: 'token_expired', message: 'expired' } }, 401)
+                    : json({ ok: true }),
+            '/api/auth/sessions': (_path, init) =>
+                new Headers(init?.headers).get('authorization') === `Bearer ${options.expired}`
+                    ? json({ error: { code: 'token_expired', message: 'expired' } }, 401)
+                    : json({ sessions: [] }),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const bearersOf = (path: string) => fake.seen.filter((request) => new globalThis.URL(request.url).pathname === path).map((request) => request.bearer)
+        return { auth, bearersOf }
+    }
+
+    it('a fetch that waits for a refresh which gives B ends with other_user and sends nothing', async () => {
+        const held = deferred<Response>()
+        const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: true, refreshed: () => held.promise })
+        const call = auth.fetch(API, { method: 'POST', body: 'the body of A' })
+        held.resolve(json(answer('B', 'sB')))
+        await expect(call).rejects.toSatisfy(otherUser)
+        expect(bearersOf(API)).toEqual([])
+        expect(auth.user?.id).toBe('B')
+    })
+
+    it('a fetch whose 401 renewal gives B ends with other_user: the body never goes out with the token of B', async () => {
+        const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: false, refreshed: () => json(answer('B', 'sB')), expired: jwt('A', 'sA') })
+        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(otherUser)
+        expect(bearersOf(API)).toEqual([`Bearer ${jwt('A', 'sA')}`])
+    })
+
+    it('a bearer route whose 401 renewal gives B ends with other_user', async () => {
+        const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: false, refreshed: () => json(answer('B', 'sB')), expired: jwt('A', 'sA') })
+        await expect(auth.listSessions()).rejects.toSatisfy(otherUser)
+        expect(bearersOf('/api/auth/sessions')).toEqual([`Bearer ${jwt('A', 'sA')}`])
+    })
+
+    it('a call that waits for a refresh which gives B at an offline cold start of A ends with other_user', async () => {
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const fake = fakeFetch({ '/api/auth/refresh': () => json(answer('B', 'sB')) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(otherUser)
+        expect(fake.count(API)).toBe(0)
+    })
+
+    it('a fetch whose first send is on the network while another call switches to B: its 401 retry ends with other_user', async () => {
+        const firstAnswer = deferred<Response>()
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA')),
+            '/api/auth/refresh': () => json(answer('B', 'sB')),
+            [API]: (_path, init) => {
+                if (init?.body === 'first') return firstAnswer.promise
+                const bearer = new Headers(init?.headers).get('authorization')
+                return bearer === `Bearer ${jwt('A', 'sA')}` ? json({ error: { code: 'token_expired', message: 'expired' } }, 401) : json({ ok: true })
+            },
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const first = auth.fetch(API, { method: 'POST', body: 'first' })
+        // The second call's 401 renewal gives B while the first request waits for its answer.
+        await expect(auth.fetch(API, { method: 'POST', body: 'second' })).rejects.toSatisfy(otherUser)
+        expect(auth.user?.id).toBe('B')
+        firstAnswer.resolve(json({ error: { code: 'token_expired', message: 'expired' } }, 401))
+        await expect(first).rejects.toSatisfy(otherUser)
+        const bearers = fake.seen.filter((request) => new globalThis.URL(request.url).pathname === API).map((request) => request.bearer)
+        expect(bearers).toEqual([`Bearer ${jwt('A', 'sA')}`, `Bearer ${jwt('A', 'sA')}`])
+    })
+
+    it('a refresh that gives B ends the impersonation of A: no connection gets its token', async () => {
+        const impersonated = { ...answer('X', 'sX'), accessToken: 'IMPERSONATION-OF-X' }
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA')),
+            '/api/auth/impersonate': () => json(impersonated),
+            '/api/auth/refresh': () => json(answer('B', 'sB')),
+            [API]: () => json({ error: { code: 'token_expired', message: 'expired' } }, 401),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        await auth.impersonate('X')
+        expect(auth.impersonating?.id).toBe('X')
+        await expect(auth.fetch(API)).rejects.toSatisfy(otherUser)
+        expect(auth.user?.id).toBe('B')
+        expect(auth.impersonating).toBeNull()
+        const link = authLinkOf(auth)
+        if (link === undefined) throw new Error('the auth has no link')
+        expect(await link.tokenFor('connect')).toBe(jwt('B', 'sB'))
+    })
+
+    it('a fetch whose 401 renewal finds the session ended rejects with signed_out, not with the old 401 answer', async () => {
+        const { auth, bearersOf } = await signedInAsA({
+            tokenEndsSoon: false,
+            refreshed: () => json({ error: { code: 'session_ended', message: 'ended' } }, 401),
+            expired: jwt('A', 'sA'),
+        })
+        await expect(auth.fetch(API, { method: 'POST', body: 'the body of A' })).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out'
+        )
+        expect(bearersOf(API)).toEqual([`Bearer ${jwt('A', 'sA')}`])
+    })
+
+    it('a fetch whose 401 renewal is overtaken by a sign-out rejects with signed_out', async () => {
+        const held = deferred<Response>()
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 'sA')),
+            '/api/auth/refresh': () => held.promise,
+            '/api/auth/sign-out': () => json({}),
+            [API]: () => json({ error: { code: 'token_expired', message: 'expired' } }, 401),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const call = auth.fetch(API, { method: 'POST', body: 'the body of A' })
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        const signingOut = auth.signOut()
+        held.resolve(json(answer('A', 'sA2')))
+        await signingOut
+        await expect(call).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+        expect(fake.count(API)).toBe(1)
+    })
+
+    it('positive control: a refresh of the same user lets the waiting fetch go on with the new token', async () => {
+        const held = deferred<Response>()
+        const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: true, refreshed: () => held.promise })
+        const call = auth.fetch(API, { method: 'POST', body: 'the body of A' })
+        held.resolve(json(answer('A', 'sA2')))
+        expect((await call).status).toBe(200)
+        expect(bearersOf(API)).toEqual([`Bearer ${jwt('A', 'sA2')}`])
+    })
+
+    it('positive control: a 401 renewal of the same user sends the request again with the new token', async () => {
+        const { auth, bearersOf } = await signedInAsA({ tokenEndsSoon: false, refreshed: () => json(answer('A', 'sA2')), expired: jwt('A', 'sA') })
+        expect((await auth.fetch(API, { method: 'POST', body: 'the body of A' })).status).toBe(200)
+        expect(bearersOf(API)).toEqual([`Bearer ${jwt('A', 'sA')}`, `Bearer ${jwt('A', 'sA2')}`])
+        expect(await auth.listSessions()).toEqual([])
     })
 })
 

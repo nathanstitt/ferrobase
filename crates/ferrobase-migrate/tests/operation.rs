@@ -33,7 +33,7 @@ fn open() -> Connection {
 // The text of a migration file is the input of the runner under test: the SQL of each test is static, and only the
 // header and the section markers are joined to it.
 fn file(file_name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
-    let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
+    let down_part = down_sql.map_or_default(|sql| format!("-- down\n{sql}\n"));
     MigrationFile::new(file_name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
 }
 
@@ -666,9 +666,13 @@ fn an_uninstall_operation_raises_after_its_downs_and_in_uninstall_on() {
     let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let (db, s) = notes_database(&data);
-    // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.
+    // `uninstall_on` deletes the package's secrets and audit rows: the auth crate makes `_secrets`, and a core migration
+    // makes `audit`, on a real server.
     db.with_writer(|conn| {
-        conn.execute_batch(r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#)
+        conn.execute_batch(
+            r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;
+               CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT NOT NULL) STRICT;"#,
+        )
     })
     .expect("writer")
     .expect("secrets");

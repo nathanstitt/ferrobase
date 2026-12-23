@@ -32,8 +32,10 @@
 //! [`FileLock`] is the guard of a flock(2): its drop unlocks the file before the close, so that a child that another
 //! thread spawns, which holds a copy of the descriptor until its exec, does not keep the lock.
 
+mod fds;
 mod file_lock;
 
+pub use fds::close_inherited_fds;
 pub use file_lock::FileLock;
 
 use std::future::Future;
@@ -334,7 +336,7 @@ mod tests {
         struct Keep(Arc<Mutex<Vec<String>>>);
         impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> tracing_subscriber::Layer<S> for Keep {
             fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let span = ctx.event_span(event).map(|span| span.name().to_owned()).unwrap_or_default();
+                let span = ctx.event_span(event).map_or_default(|span| span.name().to_owned());
                 self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(span);
             }
         }

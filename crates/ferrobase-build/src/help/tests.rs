@@ -35,6 +35,10 @@ fn package(name: &str, tokens: &[(&str, &str)], bools: &[&str]) -> ClientPackage
         native_modules: Vec::new(),
         schema: None,
         required_peers: Vec::new(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: std::collections::BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: tokens.iter().map(|(token, key)| ((*token).to_string(), (*key).to_string())).collect(),
         config_bools: bools.iter().map(|key| (*key).to_string()).collect(),
     }
@@ -128,6 +132,26 @@ fn hidden_when_has_one_form_only() {
         let text = front(&format!("title: A\nsummary: B\nhiddenWhen: {bad}\n"));
         let reason = parse_topic("a", &text).unwrap_err();
         assert!(reason.starts_with("line 4: "), "{bad}: {reason}");
+    }
+}
+
+/// Ruling 2 of plan mail-2: `hiddenWhen` takes a dotted key. Each refused form has a twin that passes.
+#[test]
+fn hidden_when_takes_a_dotted_key() {
+    let cases = [
+        ("pkg.mailproto.a..b", "pkg.mailproto.a.b"),
+        ("pkg.mailproto.relay.", "pkg.mailproto.relay"),
+        ("pkg.mailproto.a.b.c.d", "!pkg.mailproto.a.b.c"),
+        ("pkg.mailproto.relay.Host", "pkg.mailproto.relay.host"),
+    ];
+    assert!(!cases.is_empty());
+    for (bad, good) in cases {
+        let text = front(&format!("title: A\nsummary: B\nhiddenWhen: '{good}'\n"));
+        let parsed = parse_topic("a", &text).unwrap_or_else(|reason| panic!("{good}: {reason}"));
+        assert_eq!(parsed.hidden_when.as_deref(), Some(good));
+        let text = front(&format!("title: A\nsummary: B\nhiddenWhen: '{bad}'\n"));
+        let reason = parse_topic("a", &text).unwrap_err();
+        assert!(reason.contains("hiddenWhen must be"), "{bad}: {reason}");
     }
 }
 

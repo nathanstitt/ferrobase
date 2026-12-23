@@ -140,6 +140,25 @@ fn a_rust_seed_is_reentrant() {
     assert_eq!(dump(&db, "tokens").len(), 1, "the private row is written again");
 }
 
+/// Ruling 10 of the seed dates plan: a Rust seed reads the anchor of its run (`SeedContext::clock_day` and
+/// `SeedContext::utc_offset_minutes`), the same that `ctx.clock` of a JS seed gets. The seed of `fbtest` logs them.
+#[test]
+fn a_rust_seed_reads_the_anchor_of_the_run() {
+    let app = app_with(&["fbtest"]);
+    let (fixed, today) = (ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let output = fresh(app.path(), fixed.path());
+    report_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("fbtest seed clock: day 2026-01-01, utcOffsetMinutes 0"), "{stderr}");
+
+    let mut command = seed_command(app.path(), today.path(), "test", &["--test-system-now-ms", "1799000123456"]);
+    command.env("FERROBASE_SEED_CLOCK", "today").env("FERROBASE_SEED_UTC_OFFSET_MINUTES", "-300");
+    let output = run(&mut command);
+    report_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("fbtest seed clock: day 2027-01-03, utcOffsetMinutes -300"), "{stderr}");
+}
+
 /// U5: a Rust seed never writes a row that a user made. The twin is U2.
 #[test]
 fn a_rust_put_never_writes_a_users_row() {
@@ -262,7 +281,7 @@ fn a_rust_seed_at_its_limit_stops_its_blocking_work_first() {
         stopped.zip(failed).is_some_and(|((stop, _), (fail, _))| stop < fail),
         "the work stops before the run records its failure: {stderr}"
     );
-    let line = stopped.map(|(_, line)| line).unwrap_or_default();
+    let line = stopped.map_or_default(|(_, line)| line);
     let puts: usize = line.split("fbstopprobe_stopped: ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().parse().unwrap();
     let db = db_of(dir.path());
     let rows = dump(&db, "items").iter().filter(|row| row[0].as_str().is_some_and(|id| id.starts_with("stop-"))).count();

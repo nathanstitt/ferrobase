@@ -1,0 +1,88 @@
+import { c as _c } from "react/compiler-runtime";
+import { navigation, type NavigationEntry } from '@ferrobase/client/packages';
+import packages from 'ferrobase:packages';
+import { Link } from 'one';
+import type { ComponentType } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
+
+// The type of a settings component of a package: the shell renders it as a React component.
+declare module 'ferrobase:packages' {
+  interface ClientTypes {
+    settingsComponent: ComponentType;
+  }
+}
+
+// The nav entries of the packages that mount routes; an entry with no mount has no page to open.
+const entries = navigation(packages).filter((entry): entry is NavigationEntry & {
+  href: string;
+} => entry.href !== null);
+function PackageLink(t0) {
+  const $ = _c(6);
+  const {
+    entry
+  } = t0;
+  const t1 = `nav-${entry.package}`;
+  let t2;
+  if ($[0] !== entry.label) {
+    t2 = <Text>{entry.label}</Text>;
+    $[0] = entry.label;
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  let t3;
+  if ($[2] !== entry.href || $[3] !== t1 || $[4] !== t2) {
+    t3 = <Link href={entry.href} testID={t1} style={styles.link}>{t2}</Link>;
+    $[2] = entry.href;
+    $[3] = t1;
+    $[4] = t2;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  return t3;
+}
+
+/** The nav bar of the signed-in pages: one link for each package with a nav entry, then the settings and the help. */
+export function PackageNav() {
+  const $ = _c(3);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = entries.map(_temp);
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const links = t0;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <Link href="/settings" testID="nav-settings" style={styles.link}><Text>Settings</Text></Link>;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <View style={styles.bar} testID="package-nav">{links}{t1}<Link href="/help" testID="nav-help" style={styles.link}><Text>Help</Text></Link></View>;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  return t2;
+}
+function _temp(entry) {
+  return <PackageLink key={entry.package} entry={entry} />;
+}
+const styles = StyleSheet.create({
+  bar: {
+    flexDirection: 'row',
+    gap: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderColor: '#ddd'
+  },
+  link: {
+    paddingVertical: 4
+  }
+});

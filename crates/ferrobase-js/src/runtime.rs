@@ -41,9 +41,22 @@ pub const MAX_LOG_TEXT_BYTES: usize = 8 * 1024;
 /// call are dropped, and one `warn` event `log_budget_spent` says so.
 pub const LOG_BUDGET_BYTES: usize = 1024 * 1024;
 
-/// The time that the host waits for a runtime thread past its own limit: for the reply of a load after the load
-/// limit, and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
+/// The time that the host waits for a runtime thread past its own limit: for the reply of a load after the wall
+/// backstop of the load limit (two times the limit), and for the end of the thread after a stop. A thread that does
+/// not answer in this time is abandoned.
 pub const THREAD_GRACE: Duration = Duration::from_secs(2);
+
+/// The end of the wait of the host for the first load of a thread spawned at `spawned` under `limit`: the wall
+/// backstop of the load plus [`THREAD_GRACE`]. The backstop counts from the start of the limits of the load (`armed`,
+/// see `Control::arm_first_load`) once they started, and from the spawn before that, so that a load whose glue never
+/// ends is still abandoned. `None`: the wait has no end.
+fn first_load_wait_end(spawned: Instant, limit: Duration, armed: Option<Option<Instant>>) -> Option<Instant> {
+    let backstop = match armed {
+        Some(backstop) => backstop,
+        None => crate::engine::load_backstop(limit).and_then(|backstop| spawned.checked_add(backstop)),
+    };
+    backstop.and_then(|end| end.checked_add(THREAD_GRACE))
+}
 
 /// The most runtimes that one start of the server keeps aside at their drop (spec 7.4): the bound of one
 /// [`EngineCounts`].
@@ -72,6 +85,9 @@ pub struct EngineCounts {
     /// The calls of the interrupt handlers of the runtimes (see [`EngineCounts::interrupt_polls`]).
     #[cfg(feature = "test-support")]
     interrupt_polls: AtomicU64,
+    /// The reads of the thread CPU clock in the interrupt handlers (see [`EngineCounts::interrupt_cpu_reads`]).
+    #[cfg(feature = "test-support")]
+    interrupt_cpu_reads: AtomicU64,
 }
 
 impl EngineCounts {
@@ -85,7 +101,18 @@ impl EngineCounts {
             full: tokio::sync::Notify::new(),
             #[cfg(feature = "test-support")]
             interrupt_polls: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            interrupt_cpu_reads: AtomicU64::new(0),
         })
+    }
+
+    /// The reads of the thread CPU clock that the interrupt handlers of the runtimes of this start made, so far (feature
+    /// `test-support`). The handler reads the clock only when the wall time since its last read reaches the rest of the
+    /// CPU budget (ruling 8 of the plan of hook limits that count CPU time), so a short hook makes no read.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn interrupt_cpu_reads(&self) -> u64 {
+        self.interrupt_cpu_reads.load(Ordering::SeqCst)
     }
 
     /// The calls of the interrupt handlers of the runtimes of this start, so far (feature `test-support`). The engine
@@ -179,7 +206,8 @@ pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
 pub struct RuntimeSettings {
     /// The memory limit of the runtime, in bytes: 128 MiB by default.
     pub memory_bytes: usize,
-    /// The time that the load of the bundle can take: 5 s by default.
+    /// The CPU time of the runtime thread that the load of the bundle can take, from the start of the entry module of
+    /// the first package: 5 s by default. A wall backstop of two times this limit counts from the same point.
     pub load_limit: Duration,
 }
 
@@ -195,8 +223,9 @@ pub(crate) enum Message {
     Stop,
     /// Starts a call.
     Begin(Begun),
-    /// The answer to a request of a call.
-    Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes> },
+    /// The answer to a request of a call, and the CPU time that its serve charges to the chain of the call (ruling 2 of
+    /// the plan of hook limits that count CPU time).
+    Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>, charge: Duration },
     /// Ends a call.
     Cut { call: u64 },
     /// Evaluates a script and replies with its value as text, or the text of its error.
@@ -260,8 +289,8 @@ pub(crate) struct Control {
     /// and then finds no event in its channel knows that nothing of the call is in flight (plan 4d, ruling 33).
     pending: tokio::sync::watch::Sender<usize>,
     state: Mutex<ControlState>,
-    /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
-    /// the clock past the load limit, as the end of the load is read at its start.
+    /// The reloads of the write runtime whose limits started (feature `test-support`): a test waits for one before it
+    /// moves the clock past the wall backstop of the load, as the end of the load is read at the start of its limits.
     #[cfg(feature = "test-support")]
     pub(crate) reload_starts: ReloadStarts,
     /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
@@ -301,6 +330,10 @@ pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>, Option<Package
 struct ControlState {
     /// The call whose JS runs now, and the end of its turn.
     running: Option<(u64, Instant)>,
+    /// The wall backstop of the first load of the thread on the real clock, from the start of its limits (the entry
+    /// module): `None` before that start, `Some(None)` for a backstop that never comes. The host waits for the load
+    /// until this end plus `THREAD_GRACE`.
+    first_load: Option<Option<Instant>>,
     /// The calls that the owner cut and whose cut the thread did not serve yet.
     cut: HashSet<u64>,
     /// The events channel of each call that the thread took and did not end.
@@ -510,6 +543,15 @@ impl Control {
         drop(taken);
     }
 
+    /// Sets the wall backstop of the first load of the thread, on the real clock, at the start of its limits.
+    pub(crate) fn arm_first_load(&self, backstop: Option<Instant>) {
+        self.state().first_load = Some(backstop);
+    }
+
+    fn first_load(&self) -> Option<Option<Instant>> {
+        self.state().first_load
+    }
+
     /// Sets the call whose JS runs now, and wakes each waker of `on_turn` when a turn starts.
     pub(crate) fn set_running(&self, running: Option<(u64, Instant)>) {
         let mut state = self.state();
@@ -525,6 +567,13 @@ impl Control {
     #[cfg(feature = "test-support")]
     pub(crate) fn note_interrupt_poll(&self) {
         self.counts.interrupt_polls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts one read of the thread CPU clock in the interrupt handler of a runtime of this thread (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_interrupt_cpu_read(&self) {
+        self.counts.interrupt_cpu_reads.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.
@@ -628,12 +677,13 @@ thread_local! {
 ///
 /// The host never waits for the thread without a bound. The engine does not poll the interrupt handler in some of its
 /// native loops (`tests/native_loops.rs` lists the known ones: `join`, `sort`, a spread and others on a sparse array or
-/// an array-like with a length of 2^32 or more). When a load does not answer in its limit plus [`THREAD_GRACE`], or
-/// the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the thread: it does not join it, it logs
-/// the `error` event `runtime_thread_abandoned`, and [`EngineCounts::abandoned`] counts it. The load ends with
-/// `LoadError::Timeout`; the events channel of each call of the thread disconnects.
+/// an array-like with a length of 2^32 or more). When a load does not answer in the wall backstop of its limit (two
+/// times the limit) plus [`THREAD_GRACE`], or the thread does not end in [`THREAD_GRACE`] after a stop, the host
+/// abandons the thread: it does not join it, it logs the `error` event `runtime_thread_abandoned`, and
+/// [`EngineCounts::abandoned`] counts it. The load ends with `LoadError::Timeout`; the events channel of each call of
+/// the thread disconnects.
 ///
-/// - A bounded native call that runs longer than the limit plus the grace is abandoned though it would end. Such a
+/// - A bounded native call that runs longer than the backstop plus the grace is abandoned though it would end. Such a
 ///   thread ends later by itself and frees its runtimes.
 /// - A call in an endless native loop holds one core and the memory of the runtimes of the thread until the process
 ///   ends.
@@ -660,8 +710,9 @@ impl RuntimeThread {
     /// # Errors
     ///
     /// The bundle does not parse, throws or rejects, leaves a rejection that it does not handle, or awaits a promise
-    /// that nothing resolves (`LoadError::Bundle`); it runs past `settings.load_limit` (`LoadError::Timeout`), also in
-    /// a native call that ends after the limit or that never ends (then the thread is abandoned); it runs past
+    /// that nothing resolves (`LoadError::Bundle`); it runs past `settings.load_limit` of CPU time or past its wall
+    /// backstop (`LoadError::Timeout`), also in a native call that ends after the limit or that never ends (then the
+    /// thread is abandoned); it runs past
     /// `settings.memory_bytes` (`LoadError::MemoryLimit`); it makes more than `MAX_REGISTRATIONS` registrations
     /// (`LoadError::Registration`); the module `ferrobase:server` fails (`LoadError::Glue`); QuickJS fails
     /// (`LoadError::Engine`); or the thread does not start or ends (`LoadError::Thread`).
@@ -670,9 +721,9 @@ impl RuntimeThread {
     }
 
     /// As `start`, with the clock of the thread: after the evaluation of the entry module and after the job drain, a
-    /// load that `timer` gives as past the load limit fails with `LoadError::Timeout` (a long native call does not stop
-    /// at the interrupt). The interrupt handler of the load uses the real clock; the interrupt handlers of the calls
-    /// use `timer`.
+    /// load that `timer` gives as past the wall backstop of the load limit fails with `LoadError::Timeout` (a long
+    /// native call does not stop at the interrupt). The CPU limit of the load, and the interrupt handler of the load,
+    /// use the real clocks; the interrupt handlers of the calls use `timer`.
     ///
     /// # Errors
     ///
@@ -741,6 +792,7 @@ impl RuntimeThread {
         #[cfg(feature = "test-support")]
         let (test_sender, test_ended) = std::sync::mpsc::channel::<()>();
         let settings = start.settings;
+        let spawned = Instant::now();
         let answer_limit = match start.kind {
             RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
             RuntimeKind::Write => settings.memory_bytes,
@@ -768,10 +820,18 @@ impl RuntimeThread {
             #[cfg(feature = "test-support")]
             ended_for_tests: Mutex::new(Some(test_ended)),
         };
-        let answer = match settings.load_limit.checked_add(THREAD_GRACE) {
-            Some(wait) => load_result.recv_timeout(wait),
-            // A limit too large for a `Duration` is a limit that never comes.
-            None => load_result.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        // The engine ends the load at its CPU limit or at its wall backstop, both from the start of the entry module; a
+        // native loop that never polls is abandoned at the backstop plus the grace. The end of the wait moves when the
+        // limits of the load start during it.
+        let answer = loop {
+            let end = first_load_wait_end(spawned, settings.load_limit, runtime.control.first_load());
+            // A limit too large for an `Instant` is a limit that never comes.
+            let Some(end) = end else { break load_result.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+            match load_result.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Err(RecvTimeoutError::Timeout)
+                    if first_load_wait_end(spawned, settings.load_limit, runtime.control.first_load()) != Some(end) => {}
+                answer => break answer,
+            }
         };
         match answer {
             Ok(Ok(raw)) => Ok((runtime, raw)),
@@ -790,7 +850,7 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits, turn_limit } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, cpu, events, trace, clock, permits, turn_limit } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         let mut state = self.control.state();
         state.senders.insert(id, events);
@@ -798,7 +858,7 @@ impl RuntimeThread {
             state.call_permits.insert(id, permits);
         }
         drop(state);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock, turn_limit }));
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, cpu, trace, clock, turn_limit }));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -827,13 +887,35 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn answer_bytes(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> Result<(), ThreadGone> {
+        self.answer_charged(call, request, (text, bytes), Duration::ZERO)
+    }
+
+    /// Answers `request` of `call` with `text`, and charges `charge` to the CPU time of the chain of the call: the CPU
+    /// time of the serving thread while it served the request, less what the nested serves in it charged (ruling 2 of
+    /// the plan of hook limits that count CPU time). The thread takes the charge off the CPU budget of the outermost
+    /// call of the chain before the turn of the answer.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended.
+    pub fn answer_with_charge(&self, call: u64, request: u64, text: String, charge: Duration) -> Result<(), ThreadGone> {
+        self.answer_charged(call, request, (text, None), charge)
+    }
+
+    fn answer_charged(
+        &self,
+        call: u64,
+        request: u64,
+        (text, bytes): (String, Option<::bytes::Bytes>),
+        charge: Duration,
+    ) -> Result<(), ThreadGone> {
         // The text of the request leaves the count of the call, and its answer comes in.
         self.control.answered(call, request);
         let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
         if self.control.queue_answer(call, held) {
-            self.message(Message::Answer { call, request, text, bytes })
+            self.message(Message::Answer { call, request, text, bytes, charge })
         } else {
-            self.message(Message::Answer { call, request, text: String::new(), bytes: None })
+            self.message(Message::Answer { call, request, text: String::new(), bytes: None, charge })
         }
     }
 
@@ -1411,8 +1493,8 @@ impl State {
         let in_call = self.call_package.borrow().clone();
         let package = package.or(in_call.as_ref()).map(PackageName::as_str);
         let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> { log_text(value, MAX_LOG_TEXT_BYTES) };
-        let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
-        let message = field(message)?.map(|(text, _)| text).unwrap_or_default();
+        let context = field(context)?.map_or_default(|(text, _)| text);
+        let message = field(message)?.map_or_default(|(text, _)| text);
         let extra = field(extra)?;
         let extra_cut = (extra.as_ref().is_some_and(|(_, cut)| *cut) || flags & 1 != 0).then_some(true);
         let extra_invalid = (flags & 2 != 0).then_some(true);
@@ -1958,4 +2040,25 @@ pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), 
         })));
     }
     Ok((runtime, deadline, interrupted))
+}
+
+#[cfg(test)]
+mod first_load_wait_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{THREAD_GRACE, first_load_wait_end};
+
+    /// Review item I2 of Task 6: a load whose limits start late (a slow thread start or glue) is waited for until its
+    /// own backstop plus the grace, not the backstop counted from the spawn. Before the start of the limits the wait
+    /// counts from the spawn.
+    #[test]
+    fn the_wait_for_a_first_load_ends_at_its_backstop_plus_the_grace() {
+        let spawned = Instant::now();
+        let limit = Duration::from_millis(500);
+        let late = spawned + Duration::from_secs(3) + 2 * limit;
+        assert_eq!(first_load_wait_end(spawned, limit, None), Some(spawned + 2 * limit + THREAD_GRACE));
+        assert_eq!(first_load_wait_end(spawned, limit, Some(Some(late))), Some(late + THREAD_GRACE));
+        assert_eq!(first_load_wait_end(spawned, limit, Some(None)), None);
+        assert_eq!(first_load_wait_end(spawned, Duration::MAX, None), None);
+    }
 }

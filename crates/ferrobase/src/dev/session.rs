@@ -45,11 +45,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, ClientDirs, Layout, app_path, classify, fold};
-use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
+use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, PageWait, is_client_id};
 use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
 use super::lan::Lan;
+use super::missing::{self, CaseRule};
 use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
@@ -813,6 +814,9 @@ struct Shared {
     /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
     /// It changes with the pool, at the same places.
     files: Arc<RwLock<Option<Arc<Files>>>>,
+    /// What the v1 data API of the backend that runs works on; `None` while no backend runs (the answer is 503). It
+    /// changes with the pool, at the same places.
+    data: Arc<RwLock<Option<crate::data_http::ApiBackend>>>,
     /// The routes of the Rust packages of the backend that runs: empty while no backend runs. A getter reads it at each
     /// request, as the pool, so that a restart of the backend does not leave the routers of the old database in service.
     /// It is a field of this session, not a static.
@@ -834,10 +838,19 @@ struct Shared {
     native: NativeRoutes,
     /// The CA certificate (PEM) of `--tls`; `None`: [`super::tls::CA_PATH`] is 404.
     ca_pem: Option<Arc<str>>,
+    /// The port of the HTTPS listeners of `--tls`; `None`: [`super::tls::TLS_PORT_PATH`] is 404.
+    tls_port: Option<u16>,
     /// The top-level paths and the claimed paths of the Rust packages, one value for the session: each listener's router
     /// gets a clone, so the listeners share one claim cache and a refused claim is logged one time for each generation
     /// (plan dav-1c, rulings 7 and 8).
     top_level: TopLevel,
+}
+
+/// What the v1 data API of `backend` works on: its database, its pool as the server code, and the call service of its
+/// hub.
+fn api_backend_of(backend: &Backend) -> crate::data_http::ApiBackend {
+    let code: Arc<dyn ferrobase_data::ServerCode> = backend.pool.clone();
+    crate::data_http::ApiBackend { database: backend.database.clone(), code, calls: backend.calls.clone() }
 }
 
 /// The routes of the Rust packages in `rust` at each call.
@@ -859,6 +872,16 @@ impl Shared {
 
     fn set_files(&self, files: Option<Arc<Files>>) {
         *self.files.write().unwrap_or_else(PoisonError::into_inner) = files;
+    }
+
+    fn set_data(&self, backend: Option<&Backend>) {
+        *self.data.write().unwrap_or_else(PoisonError::into_inner) = backend.map(api_backend_of);
+    }
+
+    /// The backend of the v1 data API now.
+    fn data_source(&self) -> crate::data_http::BackendSource {
+        let data = self.data.clone();
+        Arc::new(move || data.read().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     fn set_rust(&self, routes: RustRoutes) {
@@ -904,8 +927,12 @@ impl DevCallers {
 }
 
 impl routes_http::RouteCaller for DevCallers {
-    fn admit(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> Result<(), routes_http::CallerRefusal> {
-        self.current().map_or(Ok(()), |caller| caller.admit(peer, forwarded_for))
+    fn client_address(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> std::net::IpAddr {
+        self.current().map_or_else(|| peer.to_canonical(), |caller| caller.client_address(peer, forwarded_for))
+    }
+
+    fn admit(&self, client: std::net::IpAddr) -> Result<(), routes_http::CallerRefusal> {
+        self.current().map_or(Ok(()), |caller| caller.admit(client))
     }
 
     fn caller<'a>(
@@ -915,14 +942,31 @@ impl routes_http::RouteCaller for DevCallers {
         Box::pin(async move {
             match self.current() {
                 Some(caller) => caller.caller(token).await,
-                None => Err(routes_http::CallerRefusal {
-                    code: "server_busy",
-                    status: 503,
-                    message: "the server is busy; send the request again".to_string(),
-                    retry_after: Some(1),
-                }),
+                None => Err(no_backend()),
             }
         })
+    }
+
+    fn identity<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ferrobase_sync::auth::Identity, routes_http::CallerRefusal>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.current() {
+                Some(caller) => caller.identity(token).await,
+                None => Err(no_backend()),
+            }
+        })
+    }
+}
+
+/// The refusal of a bearer while no backend runs: the client sends the request again.
+fn no_backend() -> routes_http::CallerRefusal {
+    routes_http::CallerRefusal {
+        code: "server_busy",
+        status: 503,
+        message: "the server is busy; send the request again".to_string(),
+        retry_after: Some(1),
     }
 }
 
@@ -1222,6 +1266,7 @@ async fn start_rust(
         channels: backend.rust_channels.clone(),
         publisher: backend.channels.clone(),
         convert: backend.convert.clone(),
+        convert_background: backend.convert_background.clone(),
         supervised: None,
     })
     .await?;
@@ -1230,7 +1275,8 @@ async fn start_rust(
 }
 
 /// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
-/// its extensions (the peer address of `ConnectInfo`); 503 while no backend runs.
+/// only the extensions that it reads (the peer address of `ConnectInfo`, the TLS mark) and without the parameters of the outer
+/// route `/api/auth/{*rest}` ([`crate::outer_route::without_outer_route`]); 503 while no backend runs.
 fn api_answer(
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
 ) -> impl Fn(Request) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Clone + Send + Sync + 'static {
@@ -1239,7 +1285,7 @@ fn api_answer(
         Box::pin(async move {
             let current = api.read().await.clone();
             match current {
-                Some(router) => match tower::ServiceExt::oneshot(router, request).await {
+                Some(router) => match tower::ServiceExt::oneshot(router, crate::outer_route::without_outer_route(request)).await {
                     Ok(response) => response,
                     Err(never) => match never {},
                 },
@@ -1386,7 +1432,12 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
             package: package.name.clone(),
             routes: package.routes.clone(),
             help: package.help.clone(),
-            components: package.settings.iter().map(|screen| screen.component.clone()).collect(),
+            components: package
+                .settings
+                .iter()
+                .map(|screen| screen.component.clone())
+                .chain(package.slots.iter().map(|entry| entry.module.clone()))
+                .collect(),
         })
         .collect()
 }
@@ -1549,6 +1600,7 @@ impl DevSession {
                 kind,
                 env,
                 start_ms: on.start_ms,
+                utc_offset_minutes: on.utc_offset_minutes,
                 limit: on.limit,
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
@@ -1603,9 +1655,9 @@ impl DevSession {
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };
-        let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map(|lan| lan.devices).unwrap_or_default());
+        let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map_or_default(|lan| lan.devices));
         let pool = Arc::new(RwLock::new(Some(backend.pool.clone())));
-        let rust = Arc::new(RwLock::new(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default()));
+        let rust = Arc::new(RwLock::new(backend.rust.as_ref().map_or_default(|running| running.routes.clone())));
         let callers = {
             let callers = DevCallers::default();
             callers.set(Some(&backend.auth));
@@ -1622,6 +1674,7 @@ impl DevSession {
             hub: Arc::new(HubSlot::new(HubState::Running(backend.hub.clone()), stop_limit.clone())),
             pool,
             files: Arc::new(RwLock::new(Some(backend.files.clone()))),
+            data: Arc::new(RwLock::new(Some(api_backend_of(&backend)))),
             rust,
             help_values: Arc::new(RwLock::new(help_values)),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
@@ -1630,6 +1683,7 @@ impl DevSession {
             lazy,
             native,
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
+            tls_port: tls.as_ref().map(|tls| tls.port),
             top_level,
         };
         let mut dev = DevSession {
@@ -1860,7 +1914,8 @@ impl DevSession {
         // The one value of the session: the listeners share its claim cache.
         let top_level = shared.top_level.clone();
         // The rule of plain HTTP of `/api/auth` holds for the file routes too.
-        let file_routes = files_http::router(Arc::new(
+        // The v1 data API serves its two file paths with the same service.
+        let file_service = Arc::new(
             files_http::FileService::new(
                 Box::new({
                     let files = shared.files.clone();
@@ -1871,7 +1926,8 @@ impl DevSession {
                 Arc::new(ferrobase_data::SystemClock),
             )
             .with_plain_http(shared.plain_http.clone()),
-        ));
+        );
+        let file_routes = files_http::router(file_service.clone());
         // The push device routes: the rule of plain HTTP holds for them too. `dev` has no topic (it captures only).
         let push_routes = push_http::router(Arc::new(push_http::PushRoutes {
             auth: Box::new({
@@ -1890,19 +1946,30 @@ impl DevSession {
             caller: shared.callers.clone(),
             plain_http: shared.plain_http.clone(),
         }));
+        // The v1 data API: the backend that runs, the same caller source and rule of plain HTTP as the other routes.
+        let data_routes = crate::data_http::router(Arc::new(
+            crate::data_http::DataApi::new(
+                shared.data_source(),
+                shared.callers.clone(),
+                shared.plain_http.clone(),
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_files(file_service),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
             .merge(push_routes)
             .merge(help_routes)
+            .merge(data_routes)
             .route(
                 "/ws",
                 any({
-                    let hub = shared.hub.clone();
+                    let (hub, callers) = (shared.hub.clone(), shared.callers.clone());
                     move |request: Request| {
-                        let hub = hub.clone();
-                        async move { sync_socket(&hub, request).await }
+                        let (hub, callers) = (hub.clone(), callers.clone());
+                        async move { sync_socket(&hub, callers.as_ref(), request).await }
                     }
                 }),
             )
@@ -1968,12 +2035,21 @@ impl DevSession {
                 }),
             )
             .route(
+                super::tls::TLS_PORT_PATH,
+                get({
+                    let tls_port = shared.tls_port;
+                    move || async move { tls_port_answer(tls_port) }
+                }),
+            )
+            .route(
                 "/__ferrobase/dev/lazy",
                 get({
                     let lazy = shared.lazy.clone();
+                    let clients = shared.clients.clone();
                     move |Query(query): Query<LazyQuery>| {
                         let lazy = lazy.clone();
-                        async move { lazy_chunk(&lazy, query).await }
+                        let clients = clients.clone();
+                        async move { lazy_chunk(&clients, &lazy, query).await }
                     }
                 }),
             )
@@ -2196,6 +2272,7 @@ impl DevSession {
         self.shared.hub.set(HubState::Down);
         self.shared.set_pool(None);
         self.shared.set_files(None);
+        self.shared.set_data(None);
         self.shared.set_rust(RustRoutes::default());
         self.close_auth().await;
         let stopped = match self.backend.take() {
@@ -2390,7 +2467,7 @@ impl DevSession {
 
     /// The paths that the session knows, for the merge: the modules of the engine and the files of the classes.
     fn known(&self) -> BTreeSet<PathBuf> {
-        let mut known = self.web.as_ref().map(DevWeb::module_files).unwrap_or_default();
+        let mut known = self.web.as_ref().map_or_default(DevWeb::module_files);
         known.extend(self.layout.server_read.iter().cloned());
         known.extend(self.layout.style_read.iter().cloned());
         known.extend(self.native_modules());
@@ -2399,6 +2476,8 @@ impl DevSession {
 
     /// One merged batch: steps 1 to 9 of the loop.
     async fn batch(&mut self, waiting: Waiting) {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::hold_batch_on_stdin();
         let started = Instant::now();
         // Before the merge: the merge turns the `Delete` of a link to a package into the `Delete` of each module below
         // it, and the link itself is the change that the re-scan needs.
@@ -2750,6 +2829,7 @@ impl DevSession {
             self.shared.hub.set(HubState::Restarting);
             self.shared.set_pool(None);
             self.shared.set_files(None);
+            self.shared.set_data(None);
             self.shared.set_rust(RustRoutes::default());
             self.close_auth().await;
             self.hooks_after_batch();
@@ -2858,7 +2938,8 @@ impl DevSession {
         self.shared.hub.set(HubState::Running(backend.hub.clone()));
         self.shared.set_pool(Some(backend.pool.clone()));
         self.shared.set_files(Some(backend.files.clone()));
-        self.shared.set_rust(backend.rust.as_ref().map(|running| running.routes.clone()).unwrap_or_default());
+        self.shared.set_data(Some(&backend));
+        self.shared.set_rust(backend.rust.as_ref().map_or_default(|running| running.routes.clone()));
         // Each good load of the backend reads the help topics and the settings again (ruling 36).
         self.shared.set_help_values(Arc::new(crate::help_values::help_values_for(&inputs.app, &inputs.package_config).await));
         self.trim = Some(begin_trim(&self.threads, &backend.files));
@@ -2908,7 +2989,7 @@ impl DevSession {
     fn backend_failed_with(&mut self, message: String) {
         let message = self.printable_message(&message);
         tracing::error!("error: the backend: {message}");
-        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        let schema_version = self.backend.as_ref().map_or_default(|backend| backend.schema_version.clone());
         self.show_backend_error(ErrorKind::Backend, "backend_failed", &message);
         self.backend_event = Some(Event::Backend { state: BackendState::Failed, schema_version, message: Some(message) });
     }
@@ -2917,7 +2998,7 @@ impl DevSession {
     fn backend_pending(&mut self, text: String) {
         let message = self.printable_message(&text);
         tracing::warn!("the schemas have a change with no migration file: {message}");
-        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        let schema_version = self.backend.as_ref().map_or_default(|backend| backend.schema_version.clone());
         self.show_backend_error(ErrorKind::Schema, "schema_pending", &message);
         self.backend_event = Some(Event::Backend { state: BackendState::Pending, schema_version, message: Some(message) });
     }
@@ -2978,27 +3059,28 @@ impl DevSession {
                 full = true;
                 Some(web.full_build().await.map_err(|error| error.diagnostics())?)
             } else {
-                // A `Delete` of a path that is no module of the engine (a directory with no known file below it, a
-                // file that no build read) is nothing for the engine: its build would scan the path as an entry and
-                // fail with "Cannot resolve entry module" (the correction after Task 15). So is a file of a native
-                // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
-                // web build, which the production web build never does (`DevWeb::native_only`).
+                // As Metro's dev server, which builds only the files of its graph, the engine gets a path only when it
+                // is a module of the engine, or a path that a failed import of app code would have read (plan nb-g40,
+                // R1, `missing::pick`). The engine scans each other path as an entry: a file that no module uses would
+                // fail the build ("Cannot resolve entry module", a syntax error of a Markdown file) or join the web
+                // build, which production never does. A file of a native platform is never a web module
+                // (`DevWeb::native_only`, R9). A file of a package that comes from outside the app goes under the id
+                // that the engine has (its path through the link or its real path).
                 let modules = web.module_files();
-                // A file of a package that comes from outside the app is a module under its path through the link or
-                // under its real path: the change goes under the id that the engine has.
+                let missing = web.missing();
                 let links = self.layout.link_map();
-                let changes: Vec<FileChange> = classified
-                    .iter()
-                    .flat_map(|(change, c)| {
-                        links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
-                    })
-                    .filter(|(change, c)| {
-                        c.web
-                            && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
-                    })
-                    .map(|(change, _)| change)
-                    .collect();
-                if changes.is_empty() { None } else { Some(web.change(&changes).await) }
+                let candidates: Vec<FileChange> = classified.iter().filter(|(_, c)| c.web).map(|(change, _)| change.clone()).collect();
+                let mut picked = missing::pick(&candidates, &modules, &|_: &Path| false, &missing, &links, CaseRule::default());
+                let (kept, native): (Vec<FileChange>, Vec<FileChange>) =
+                    picked.kept.into_iter().partition(|change| modules.contains(&change.path) || !DevWeb::native_only(&change.path));
+                picked.kept = kept;
+                picked.dropped.extend(native);
+                // A dropped `Create`, `Delete` or `package.json` change can change a resolution: the engine clears its
+                // resolver cache before its next task (R10).
+                if picked.drops_a_resolution() {
+                    web.note_dropped();
+                }
+                if picked.kept.is_empty() { None } else { Some(web.change(&picked.kept).await) }
             }
         };
         let mut css_files_changed = false;
@@ -3144,7 +3226,7 @@ impl DevSession {
                 self.shared.clients.send(client, frame);
             }
         }
-        let mut warnings = task.map(|task| task.warnings.clone()).unwrap_or_default();
+        let mut warnings = task.map_or_default(|task| task.warnings.clone());
         warnings.extend(self.sheet.iter().filter(|_| css_changed).flat_map(|sheet| sheet.warnings.clone()));
         log_warnings(&warnings);
         // A build with no task of the engine (a stylesheet only) compiled nothing: the state of the engine, and no counts
@@ -3207,6 +3289,9 @@ impl DevSession {
         match event {
             // A native client is registered with its engine by its bundle request (`DevNative::bundle_for`).
             ClientEvent::Joined { client, platform, fingerprint } if platform != ClientPlatform::Web => {
+                if let Some(native) = platform.native() {
+                    self.shared.native.stock.said_hello(native, &client);
+                }
                 self.native_client(client, platform, NativeState::Connected, fingerprint);
             }
             ClientEvent::Gone { client, platform, .. } if platform != ClientPlatform::Web => {
@@ -3402,10 +3487,15 @@ impl HubSlot {
     }
 }
 
-/// `/ws`: the sync socket of the backend that runs; 503 while none runs.
-async fn sync_socket(hub: &HubSlot, request: Request) -> Response {
+/// `/ws`: the sync socket of the backend that runs; 503 while none runs. The address of the client is computed one time
+/// here, with the rule of the routes (`callers`); a request with no peer address (no `ConnectInfo`) gives `None`.
+async fn sync_socket(hub: &HubSlot, callers: &DevCallers, request: Request) -> Response {
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| routes_http::request_client(callers, request.headers(), peer.ip()));
     match hub.hub().await {
-        Some(hub) => upgrade_on(hub, request).await,
+        Some(hub) => upgrade_on(hub, client, request).await,
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -3438,16 +3528,40 @@ fn ca_certificate(ca_pem: Option<&str>) -> Response {
     }
 }
 
+/// `GET /__ferrobase/dev/tls-port`: `{"port":<n>}` with `--tls`, else 404. A debug app reads the port from the dev server
+/// of its bundle, so a server with `--tls-port 0` needs no port fixed in the bundle.
+fn tls_port_answer(tls_port: Option<u16>) -> Response {
+    match tls_port {
+        Some(port) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            serde_json::json!({ "port": port }).to_string(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// The answer of the lazy path for a route that did not compile (Task 26). The page has the `error` frame (the overlay
 /// covers it) and reloads after the fix. A failed status or a module that throws would give console errors (the failed
 /// load, and the router's "Error loading route"), and a page could reload before the frame came; so the import waits for
 /// ever, and the router shows no error of its own.
 const FAILED_ROUTE: &str = "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
 
-/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
-async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
+/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID. A client id with no page waits for its `hello`
+/// ([`Clients::wait_for_page`]), here and not in the loop, so a request that waits holds up no turn and takes no place in
+/// the lazy queue: at most 5 s, at most 8 requests of one id and 64 in all; a refused `hello`, the limit or no place
+/// gives 404, the end of the session 503. Then the loop's answer (the loop checks the page again).
+async fn lazy_chunk(clients: &Clients, lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
     if !is_client_id(&query.client) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    match clients.wait_for_page(&query.client).await {
+        PageWait::Joined => {}
+        PageWait::Refused | PageWait::Limit | PageWait::Full => return StatusCode::NOT_FOUND.into_response(),
+        PageWait::Closed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let (answer, answered) = oneshot::channel();
     // A full queue makes the request wait for a place; a connection that closes meanwhile drops this future.
@@ -3470,5 +3584,69 @@ async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Respo
         Ok(LazyAnswer::Failed) => module(FAILED_ROUTE.to_string()),
         // The loop ended.
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod client_dirs_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use ferrobase_build::{ClientPackage, ClientSettings, ClientSlotEntry};
+
+    use super::*;
+
+    /// The package `shelf` with the settings screen `settings/general` and the slot entries `slots/one` and `slots/two`.
+    fn shelf() -> ClientPackage {
+        let entry = |module: &str| ClientSlotEntry { slot: "shelf.cards".into(), module: module.into(), order: 0 };
+        ClientPackage {
+            name: "shelf".into(),
+            version: "1.0.0".into(),
+            dir: PathBuf::from("/w/app/packages/shelf"),
+            companion: None,
+            companion_missing: None,
+            routes: None,
+            nav: None,
+            settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::from([("cards".to_string(), "slots/types#Card".to_string())]),
+            slots: vec![entry("slots/one"), entry("./slots/two")],
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        }
+    }
+
+    /// G32, spec 14.5: a slot entry file that comes or goes is a Routes change (a full build resolves the lazy import
+    /// again), as a settings screen is; an edit of it is a web change (Fast Refresh).
+    #[test]
+    fn a_slot_entry_that_comes_or_goes_is_a_routes_change() {
+        let layout = Layout {
+            app: PathBuf::from("/w/app"),
+            client: client_dirs_of(&vec![shelf()]),
+            scan_dirs: [PathBuf::from("/w/app/packages")].into(),
+            ..Layout::default()
+        };
+        let rows: &[(&str, ChangeKind, Classes)] = &[
+            ("slots/one.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/two.web.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/one.tsx", ChangeKind::Delete, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/one.tsx", ChangeKind::Update, Classes { web: true, style: true, ..Classes::default() }),
+            ("slots/other.tsx", ChangeKind::Create, Classes { web: true, style: true, ..Classes::default() }),
+            ("settings/general.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter_map(|(file, kind, expected)| {
+                let path = PathBuf::from("/w/app/packages/shelf").join(file);
+                let got = classify(&layout, &FileChange { path, kind: *kind });
+                (got != *expected).then(|| format!("{file} {kind:?}: {got:?}, expected {expected:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

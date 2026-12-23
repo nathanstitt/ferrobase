@@ -16,6 +16,7 @@ import {
     parseConnectLink,
     parseRefusal,
     STATE_FILE,
+    stateAfterStale,
     stateOfError,
     type Updates,
     type UpdateState,
@@ -1203,5 +1204,134 @@ describe('running', () => {
         expect(createUpdates(fake.deps).running).toEqual({ updateId: 'u1', embedded: true, fingerprint: 'f'.repeat(20), bytecodeVersion: 99 })
         const unknown = fakeUpdates({ updateId: null, runtimeVersion: null, bytecodeVersion: undefined })
         expect(createUpdates(unknown.deps).running).toEqual({ updateId: '', embedded: false, fingerprint: '', bytecodeVersion: 0 })
+    })
+})
+
+// A close 4005 (`onStale`) while the server still names an update that this device refused: the app runs the update
+// before it (the launch rollback), and the sync server refuses that update until the operator withdraws the release
+// (spec 5c section 14). The state says "wait", not "update".
+describe('after a close 4005', () => {
+    const BAD = () => nativeError('E_UPDATES_BAD_UPDATE', JSON.stringify({ id: 'X', reason: 'Error: throw before the root layout' }))
+    const WAIT: UpdateState = {
+        status: 'refused',
+        reason: 'bad_update',
+        message: 'This update failed on this device. Wait until the server withdraws it.',
+        stale: true,
+    }
+
+    it('the_state_after_a_stale_close_says_wait_only_for_a_refused_update', () => {
+        const vectors: [UpdateState, UpdateState][] = [
+            [{ status: 'offline', code: 'E_UPDATES_BAD_UPDATE', usable: true }, WAIT],
+            [{ status: 'refused', reason: 'bad_update', message: 'This update failed on this device.' }, WAIT],
+            [{ status: 'offline', code: 'E_UPDATES_CHECK', usable: true }, { status: 'offline', code: 'E_UPDATES_CHECK', usable: true }],
+            [{ status: 'staged', updateId: 'X' }, { status: 'staged', updateId: 'X' }],
+            [{ status: 'current', updateId: 'A' }, { status: 'current', updateId: 'A' }],
+            [
+                { status: 'refused', reason: 'update_app', message: 'a new binary' },
+                { status: 'refused', reason: 'update_app', message: 'a new binary' },
+            ],
+            [{ status: 'disabled' }, { status: 'disabled' }],
+        ]
+        for (const [state, after] of vectors) expect(stateAfterStale(state)).toEqual(after)
+        expect(opensScreens(WAIT)).toBe(false)
+    })
+
+    it('a_stale_close_with_the_pair_gives_the_wait_state', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'A', null) } })
+        const updates = createUpdates(fake.deps)
+        fake.native.script.check = [BAD()]
+        // The pair rule opens the app on A (final review, S1)...
+        expect(await updates.checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_BAD_UPDATE', usable: true })
+        // ...and the sync server refuses A with 4005: the check of `onStale` gives the wait state.
+        fake.native.script.check = [BAD()]
+        expect(await updates.checkAfterStale()).toEqual(WAIT)
+        expect(updates.state()).toEqual(WAIT)
+        expect(fake.calls).toEqual(['check', 'check'])
+    })
+
+    it('a_stale_close_with_no_pair_gives_the_wait_state', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [BAD()]
+        expect(await createUpdates(fake.deps).checkAfterStale()).toEqual(WAIT)
+    })
+
+    it('a_stale_close_with_a_new_release_fetches_it', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('B')]
+        fake.native.script.fetch = [fetched('B')]
+        expect(await createUpdates(fake.deps).checkAfterStale()).toEqual({ status: 'staged', updateId: 'B' })
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload'])
+    })
+
+    // Review: a foreground check that is in flight at the 4005 is not taken over (its mode keeps a refusal with the pair
+    // and a fetched update from the shell): checkAfterStale waits for it and runs its own check, as the gate does.
+    it('a_stale_close_during_a_foreground_check_runs_its_own_check', async () => {
+        {
+            const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'A', null) } })
+            const updates = createUpdates(fake.deps)
+            updates.watchForeground()
+            const foreground = held<{ type: 'none' }>()
+            fake.native.script.check = [foreground.promise, BAD()]
+            fake.foreground()
+            const after = updates.checkAfterStale()
+            foreground.resolve(Promise.reject(BAD()) as never)
+            expect(await after).toEqual(WAIT)
+            expect(fake.calls).toEqual(['check', 'check'])
+        }
+        {
+            const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+            const updates = createUpdates(fake.deps)
+            updates.watchForeground()
+            fake.native.script.check = [available('B'), available('B')]
+            fake.native.script.fetch = [fetched('B'), fetched('B')]
+            fake.foreground()
+            expect(await updates.checkAfterStale()).toEqual({ status: 'staged', updateId: 'B' })
+            expect(fake.calls).toEqual(['check', 'fetch', 'check', 'fetch', 'reload'])
+        }
+    })
+
+    // The sync connection stays stale, so a later check that the server still refuses keeps the wait state.
+    it('a_later_check_keeps_the_wait_state', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+        const updates = createUpdates(fake.deps)
+        updates.watchForeground()
+        fake.native.script.check = [BAD()]
+        expect(await updates.checkAfterStale()).toEqual(WAIT)
+        fake.native.script.check = [BAD()]
+        fake.foreground()
+        fake.native.script.check = [BAD()]
+        expect(await updates.checkUpdates()).toEqual(WAIT)
+        expect(updates.state()).toEqual(WAIT)
+    })
+
+    // A change of server during the check drops its result: the refusal of the old server is no wait for the new one.
+    it('a_stale_check_of_an_old_server_gives_no_wait_state', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'A', null) } })
+        const updates = createUpdates(fake.deps)
+        fake.native.script.check = [BAD()]
+        expect(await updates.checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_BAD_UPDATE', usable: true })
+        const check = held<never>()
+        const newCheck = held<{ type: 'none' }>()
+        fake.native.script.check = [check.promise.then(() => Promise.reject(BAD())), newCheck.promise]
+        const after = updates.checkAfterStale()
+        // The check runs (its file reads end in a few microtasks) before the server changes.
+        const ran = async (count: number) => {
+            for (let turn = 0; turn < 100 && fake.calls.length < count; turn += 1) await Promise.resolve()
+            expect(fake.calls).toHaveLength(count)
+        }
+        await ran(2)
+        // The new server's check is in flight when the old one ends: the old refusal must not become the wait state.
+        const connected = updates.connectUpdates({ server: 'https://b.example' })
+        await ran(3)
+        check.resolve(undefined as never)
+        expect(await after).not.toEqual(WAIT)
+        expect(updates.state()).not.toEqual(WAIT)
+        newCheck.resolve({ type: 'none' })
+        expect(await connected).toEqual({ status: 'current', updateId: 'A' })
+    })
+
+    it('the_web_file_is_disabled_after_a_stale_close', async () => {
+        const web = await import('../src/updates.ts')
+        expect(await web.checkAfterStale()).toEqual({ status: 'disabled' })
     })
 })

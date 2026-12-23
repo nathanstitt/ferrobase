@@ -10,6 +10,10 @@
 //! A package that has `server/rpc.ts` also gets `<package>/ferrobase-rpc.ts`: the typed stub of its functions and of
 //! those of its required peers (plan 2d-1, ruling 9). A package that loses `server/rpc.ts` loses the stub.
 //!
+//! A package that declares a client slot or gives an entry to an installed package gets `<package>/ferrobase-slots.ts`,
+//! and the app gets `ferrobase-slots.ts` when an installed package declares a slot (spec 14.5): the types of the slots
+//! for `slot()`, and a check of each entry of the package against the type of its slot.
+//!
 //! The text depends only on the compiled schemas and the peers: the same input gives the same bytes on each machine and
 //! in each directory (names in a fixed order, LF line ends, no time, no absolute path). `build` checks the files that
 //! server code reads against this text and does not write them; `serve` (without `--prebuilt`) and this command write
@@ -174,8 +178,7 @@ fn field_order(compiled: &str) -> anyhow::Result<Vec<(String, Vec<String>)>> {
     Ok(collections
         .iter()
         .map(|(name, collection)| {
-            let fields =
-                collection.get("fields").and_then(serde_json::Value::as_object).map(|f| f.keys().cloned().collect()).unwrap_or_default();
+            let fields = collection.get("fields").and_then(serde_json::Value::as_object).map_or_default(|f| f.keys().cloned().collect());
             (name.clone(), fields)
         })
         .collect())
@@ -221,24 +224,44 @@ fn schema_import(app: &App, owner: &PackageName, peer: &PackageName) -> String {
 fn peer_import(app: &App, owner: &PackageName, peer: &PackageName, from_sub: &str, to_sub: &str, beside: String) -> String {
     let find = |name: &PackageName| app.packages.iter().find(|package| &package.name == name);
     let (Some(from), Some(to)) = (find(owner), find(peer)) else { return beside };
-    let in_packages = |package: &Package| package.origin == Origin::App && package.npm().is_none();
     if in_packages(from) && in_packages(to) {
         return beside;
     }
     let Ok(root) = std::path::absolute(&app.dir) else { return beside };
-    let location = |package: &Package| -> Option<PathBuf> {
-        if in_packages(package) {
-            return Some(root.join("packages").join(package.name.as_str()));
-        }
-        if let (Some(npm), Origin::App) = (package.npm(), package.origin) {
-            let mut dir = root.join("node_modules");
-            dir.extend(npm.path_parts());
-            return Some(dir);
-        }
-        std::path::absolute(package.local_dir()?).ok()
-    };
-    let (Some(from), Some(to)) = (location(from), location(to)) else { return beside };
+    let (Some(from), Some(to)) = (location(&root, from), location(&root, to)) else { return beside };
     relative_path(&from.join(from_sub), &to.join(to_sub)).unwrap_or(beside)
+}
+
+/// The import path of the app's `users.ts` in the generated files of `owner` (ruling 15 of plan app-user-fields):
+/// `../../../users` for a package of `packages/` (and for a package whose place is not known), else the relative path
+/// from the owner's `server` directory to `<app>/users`, found as in [`schema_import`].
+fn users_import(app: &App, owner: &PackageName) -> String {
+    let beside = "../../../users".to_string();
+    let Some(from) = app.packages.iter().find(|package| &package.name == owner) else { return beside };
+    if in_packages(from) {
+        return beside;
+    }
+    let Ok(root) = std::path::absolute(&app.dir) else { return beside };
+    let Some(from) = location(&root, from) else { return beside };
+    relative_path(&from.join("server"), &root.join("users")).unwrap_or(beside)
+}
+
+/// True when `package` is a directory of `<app>/packages/`.
+fn in_packages(package: &Package) -> bool {
+    package.origin == Origin::App && package.npm().is_none()
+}
+
+/// The directory of `package` in the app whose absolute directory is `root` (see [`schema_import`]).
+fn location(root: &Path, package: &Package) -> Option<PathBuf> {
+    if in_packages(package) {
+        return Some(root.join("packages").join(package.name.as_str()));
+    }
+    if let (Some(npm), Origin::App) = (package.npm(), package.origin) {
+        let mut dir = root.join("node_modules");
+        dir.extend(npm.path_parts());
+        return Some(dir);
+    }
+    std::path::absolute(package.local_dir()?).ok()
 }
 
 /// The path from the directory `from` to `to`, both absolute, with `/` between the parts: `..` for each part of `from`
@@ -306,7 +329,12 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
     for peer in &packages {
         env.push_str(&format!("import type {} from {}\n", binding(peer), quote(&schema_import(app, package, peer))));
     }
-    if packages.is_empty() {
+    // Ruling 15 of plan app-user-fields: a package binding has no capital letter, so `appUsers` never collides with one.
+    let extended = !app.schema.app_user_fields().is_empty();
+    if extended {
+        env.push_str(&format!("import type appUsers from {}\n", quote(&users_import(app, package))));
+    }
+    if packages.is_empty() && !extended {
         // A module, as with imports: the block below then adds to the declarations, and does not declare them again.
         env.push_str("export {}\n");
     }
@@ -319,6 +347,9 @@ fn generated_for(app: &App, package: &PackageName, peers: &Peers) -> anyhow::Res
             env.push_str(&format!("        {package}: typeof {}\n", binding(package)));
         }
         env.push_str("    }\n");
+    }
+    if extended {
+        env.push_str("    interface AppUsers {\n        users: (typeof appUsers)['users']\n    }\n");
     }
     env.push_str("}\n");
     // Ruling 13 of plan dav-1c: the registries of a Rust peer, in the order of the peers. Each text is checked by
@@ -438,14 +469,28 @@ fn log_rust_peers(app: &App, package: &PackageName) {
     }
 }
 
-/// Writes each generated file whose content differs, in the `server` directory of each package that has one, with the
-/// text of that package. A package with no `server` directory gets no file. Returns the paths that it wrote: for each
-/// package in the order of the base set, the declaration file, the field module and the `tsconfig.json`.
+/// Writes each generated file whose content differs: the files of the server code (see [`write_server_types`]), the rpc
+/// stubs and the slot files. The slot files are made before any write, so a missing slot type writes nothing.
+///
+/// # Errors
+///
+/// `slot_type_missing`, a `server` that links outside its package, or a file that cannot be read or written.
+pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
+    let slots = slot_files(app)?;
+    let mut written = write_server_types(app)?;
+    written.extend(write_slot_files(slots)?);
+    Ok(written)
+}
+
+/// Writes each generated file of the server code whose content differs, in the `server` directory of each package that
+/// has one, with the text of that package, then the rpc stubs. A package with no `server` directory gets no file. Returns
+/// the paths that it wrote: for each package in the order of the base set, the declaration file, the field module and the
+/// `tsconfig.json`; then the stubs.
 ///
 /// # Errors
 ///
 /// A `server` that links outside its package, or a file that cannot be read or written.
-pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
+fn write_server_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     for (package, dir) in server_dirs(app) {
         let generated = generated_types(app, package)?;
@@ -556,17 +601,234 @@ fn write_rpc_stubs(app: &App) -> anyhow::Result<Vec<PathBuf>> {
                     written.push(path);
                 }
             }
-            None => match std::fs::read(&path) {
+            None => {
+                write_or_remove(&path, None)?;
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// The generated file of the client slots (spec 14.5), relative to a package and to the app.
+pub const SLOTS_FILE: &str = "ferrobase-slots.ts";
+
+/// The files that a type ref `<path>` may name, in the order of TypeScript's resolution of an import.
+const TYPE_FILES: [&str; 6] = ["", ".ts", ".tsx", ".d.ts", "/index.ts", "/index.tsx"];
+/// The files that an entry `<path>` may name: a module, so no declaration file.
+const ENTRY_FILES: [&str; 9] = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+/// The platform files of an entry with no file of [`ENTRY_FILES`], for web and for native: the build takes one of each,
+/// so the generated file checks each that exists.
+const PLATFORM_ENTRY_FILES: [[&str; 2]; 2] = [[".web.tsx", ".web.ts"], [".native.tsx", ".native.ts"]];
+
+/// The files of the entry `path` in `dir` that the generated file imports, relative to `dir`: the plain file first, else
+/// each platform file. `path` itself when no file exists (tsc then names the import).
+fn entry_files(dir: &Path, path: &str) -> Vec<String> {
+    if let Some(file) = script_file(dir, path, &ENTRY_FILES) {
+        return vec![file];
+    }
+    let platform: Vec<String> = PLATFORM_ENTRY_FILES.iter().filter_map(|suffixes| script_file(dir, path, suffixes)).collect();
+    if platform.is_empty() { vec![path.to_string()] } else { platform }
+}
+
+/// The first file of `path` + each of `suffixes` that exists in `dir`, relative to `dir`.
+fn script_file(dir: &Path, path: &str, suffixes: &[&str]) -> Option<String> {
+    suffixes.iter().map(|suffix| format!("{path}{suffix}")).find(|file| dir.join(file).is_file())
+}
+
+/// The installed JS package `name` of the app, with its directory.
+fn js_package<'a>(app: &'a App, name: &str) -> Option<(&'a Package, &'a Path)> {
+    let package = app.packages.iter().find(|package| package.name.as_str() == name)?;
+    Some((package, package.local_dir()?))
+}
+
+/// One slot that a generated file augments: its key, the package that declares it, the file of the type (relative to
+/// that package) and the type name.
+struct SlotType<'a> {
+    key: String,
+    definer: &'a Package,
+    file: String,
+    type_name: String,
+}
+
+/// The slots that the packages `definers` declare, in the order of their keys.
+///
+/// # Errors
+///
+/// `slot_type_missing`: a type ref whose file does not exist. A type name that is no identifier (the manifest refuses it).
+fn slot_types<'a>(app: &'a App, definers: &BTreeSet<&str>) -> anyhow::Result<Vec<SlotType<'a>>> {
+    let mut found = BTreeMap::new();
+    for name in definers {
+        let Some((definer, dir)) = js_package(app, name) else { continue };
+        for (slot, target) in &definer.manifest.client.slot_types {
+            let key = format!("{name}.{slot}");
+            let Some((path, type_name)) = target.split_once('#') else { bail!("the slot type of {key} is not <path>#<Type>") };
+            if !ferrobase_packages::manifest::is_type_name(type_name) {
+                bail!("the slot type of {key} is not the name of a type");
+            }
+            let Some(file) = script_file(dir, path, &TYPE_FILES) else {
+                bail!(
+                    "slot_type_missing: the type of the slot {key} is in {path}, and the package {name} has no file {path}, {path}.ts, {path}.tsx, {path}.d.ts, {path}/index.ts or {path}/index.tsx"
+                );
+            };
+            found.insert(key.clone(), SlotType { key, definer, file, type_name: type_name.to_string() });
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// The text of `ferrobase-slots.ts` of `owner`, or of the app when `owner` is `None`; `None` when no file is due.
+///
+/// A package file augments `SlotTypes` with the slots of the package, of its required peers and of its installed
+/// optional peers, and checks each of its own entries whose slot is one of those. It is due when the package declares a
+/// slot or gives an entry to an installed package. The app file augments the slots of each installed package and checks
+/// nothing; it is due when an installed package declares a slot.
+///
+/// # Errors
+///
+/// See [`slot_types`]; `owner` is not a package of the app.
+pub fn slots_text(app: &App, owner: Option<&PackageName>) -> anyhow::Result<Option<String>> {
+    let installed: BTreeSet<&str> = app.packages.iter().map(|package| package.name.as_str()).collect();
+    let (definers, own) = match owner {
+        None => (installed.clone(), None),
+        Some(owner) => {
+            let found = app
+                .packages
+                .iter()
+                .find(|candidate| &candidate.name == owner)
+                .with_context(|| format!("{owner} is not a package of the app"))?;
+            let peers = crate::schema::peers_of(found)?;
+            let definers = std::iter::once(owner)
+                .chain(&peers.required)
+                .chain(&peers.optional)
+                .filter_map(|name| installed.get(name.as_str()).copied())
+                .collect();
+            (definers, Some(found))
+        }
+    };
+    let due = match own {
+        None => app.packages.iter().any(|package| !package.manifest.client.slot_types.is_empty()),
+        Some(own) => {
+            !own.manifest.client.slot_types.is_empty()
+                || own.manifest.client.slots.keys().any(|key| key.split_once('.').is_some_and(|(definer, _)| installed.contains(definer)))
+        }
+    };
+    if !due {
+        return Ok(None);
+    }
+    let types = slot_types(app, &definers)?;
+    let mut imports = String::new();
+    let mut checks = String::new();
+    for (index, slot) in types.iter().enumerate() {
+        let path = match owner {
+            None => app_import(app, slot.definer, &slot.file),
+            Some(owner) if owner == &slot.definer.name => format!("./{}", slot.file),
+            Some(owner) => {
+                let peer = &slot.definer.name;
+                peer_import(app, owner, peer, "", &slot.file, format!("../{peer}/{}", slot.file))
+            }
+        };
+        imports.push_str(&format!("import type {{ {} as T{index} }} from {}\n", slot.type_name, quote(&path)));
+    }
+    if let Some((own, dir)) = own.and_then(|own| Some((own, own.local_dir()?))) {
+        let mut entry = 0;
+        for (key, entries) in &own.manifest.client.slots {
+            let Some(index) = types.iter().position(|slot| &slot.key == key) else { continue };
+            for file in entries.iter().flat_map(|given| entry_files(dir, &given.module)) {
+                imports.push_str(&format!("import e{entry} from {}\n", quote(&format!("./{file}"))));
+                checks.push_str(&format!("e{entry} satisfies T{index}\n"));
+                entry += 1;
+            }
+        }
+    }
+    let mut text = String::from(RPC_HEADER);
+    if imports.is_empty() {
+        // A module, so that the block below adds to the declarations of `ferrobase:packages`.
+        text.push_str("export {}\n");
+    }
+    text.push_str(&imports);
+    text.push_str("declare module 'ferrobase:packages' {\n");
+    if types.is_empty() {
+        text.push_str("    interface SlotTypes {}\n");
+    } else {
+        text.push_str("    interface SlotTypes {\n");
+        for (index, slot) in types.iter().enumerate() {
+            text.push_str(&format!("        {}: T{index}\n", quote(&slot.key)));
+        }
+        text.push_str("    }\n");
+    }
+    text.push_str("}\n");
+    text.push_str(&checks);
+    Ok(Some(text))
+}
+
+/// The import path of `file` of `package` in the app's own generated file: `./packages/<package>/<file>` for a package
+/// of `packages/` (and for a package whose place is not known), else the relative path, found as in [`schema_import`].
+fn app_import(app: &App, package: &Package, file: &str) -> String {
+    let beside = format!("./packages/{}/{file}", package.name);
+    if in_packages(package) {
+        return beside;
+    }
+    let Ok(root) = std::path::absolute(&app.dir) else { return beside };
+    let Some(dir) = location(&root, package) else { return beside };
+    relative_path(&root, &dir.join(file)).unwrap_or(beside)
+}
+
+/// Writes `text` to `path`, or, for `None`, removes the file at `path` that ferrobase wrote (a file with another first
+/// line is the work of the user and stays). Returns true when it wrote.
+fn write_or_remove(path: &Path, text: Option<String>) -> anyhow::Result<bool> {
+    match text {
+        Some(text) => write_if_changed(path, &text),
+        None => {
+            match std::fs::read(path) {
                 Ok(bytes) if bytes.starts_with(RPC_HEADER.as_bytes()) => {
-                    std::fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+                    std::fs::remove_file(path).with_context(|| format!("cannot remove {}", path.display()))?;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", path.display()))),
-            },
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// The path of `ferrobase-slots.ts` of each package and of the app, with its text, or `None` for a file that is not due
+/// (see [`slots_text`]). An npm package has no path (see [`server_dirs`]).
+///
+/// # Errors
+///
+/// See [`slots_text`].
+fn slot_files(app: &App) -> anyhow::Result<Vec<(PathBuf, Option<String>)>> {
+    let mut files = Vec::new();
+    for package in app.packages.iter().filter(|package| package.npm().is_none()) {
+        let Some(dir) = package.local_dir() else { continue };
+        files.push((dir.join(SLOTS_FILE), slots_text(app, Some(&package.name))?));
+    }
+    files.push((app.dir.join(SLOTS_FILE), slots_text(app, None)?));
+    Ok(files)
+}
+
+/// Writes each slot file of [`slot_files`] that is due, and removes each that is not. Returns the paths that it wrote.
+fn write_slot_files(files: Vec<(PathBuf, Option<String>)>) -> anyhow::Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for (path, text) in files {
+        if write_or_remove(&path, text)? {
+            written.push(path);
         }
     }
     Ok(written)
+}
+
+/// `serve`: writes the slot files, or logs why it could not. No build reads them, so a failure does not stop the start.
+fn write_slots_for_serve(app: &App) {
+    match slot_files(app).and_then(write_slot_files) {
+        Ok(written) => {
+            for path in written {
+                tracing::info!(path = %path.display(), "generated types written");
+            }
+        }
+        Err(error) => tracing::warn!("the slot types (ferrobase-slots.ts) could not be written ({error:#}); run `ferrobase types`"),
+    }
 }
 
 /// The command that writes the files again, with the `--app` text as the user gave it, quoted for the shell.
@@ -616,12 +878,14 @@ pub(crate) enum ServeTypes {
 }
 
 /// `serve` (without `--prebuilt`) at start: writes the files that are not current, only for a package that has a `server`
-/// directory. An app with none has no server code, and `build` treats it so: nothing is written.
+/// directory. An app with none has no server code, and `build` treats it so. The slot files are written apart: a failure
+/// there is a warning of its own, and never the state `NotWritten` of the server files.
 pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
+    write_slots_for_serve(app);
     if server_dirs(app).is_empty() {
         return ServeTypes::NoServerCode;
     }
-    match write_types(app) {
+    match write_server_types(app) {
         Ok(written) => {
             for path in written {
                 tracing::info!(path = %path.display(), "generated types written");
@@ -694,10 +958,86 @@ mod tests {
             generated.env,
             "// Generated by ferrobase. Do not edit or format.\n/// <reference types=\"@ferrobase/client/server\" />\nexport {}\ndeclare module 'ferrobase:server' {\n    interface Schemas {}\n}\n"
         );
-        let users =
-            "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),\n";
+        let users = "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),\n";
         assert!(generated.fields.contains(&format!("{users}}} as unknown")), "{}", generated.fields);
         assert!(!generated.env.contains("/nowhere") && !generated.fields.contains("/nowhere"));
+    }
+
+    /// Ruling 15: an app with `users.ts` gets its non-json extra fields after the built-in ones, and the handle of
+    /// `users.ts` in `ferrobase:server`.
+    #[test]
+    fn an_app_with_users_ts_gets_its_users_fields_and_handle() {
+        const EXTENSION: &str = r#"{"formatVersion":7,"collections":{"users":{"fields":{"nickname":{"type":"text","required":false,"read":{}},"metadata":{"type":"json","required":false,"read":{}}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let (compiled, extra) = crate::core_package::compiled_schema_with_users(&[], Some(EXTENSION)).unwrap();
+        assert_eq!(extra, BTreeSet::from(["nickname".to_string(), "metadata".to_string()]));
+        let app = App {
+            dir: PathBuf::from("/nowhere"),
+            schema: crate::core_package::schema_with_users(&[], Some(EXTENSION)).unwrap(),
+            packages: Vec::new(),
+            compiled: vec![("ferrobase".into(), compiled)],
+            rust: Default::default(),
+        };
+        assert_eq!(app.schema.app_user_fields(), &extra);
+        let generated = generated_for(&app, &PackageName::parse("solo").unwrap(), &Peers::default()).unwrap();
+        let users = "\n    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted', 'nickname']),\n";
+        assert!(generated.fields.contains(users), "{}", generated.fields);
+        assert!(generated.env.contains("import type appUsers from '../../../users'\n"), "{}", generated.env);
+        // The import makes the file a module: no `export {}` beside it.
+        assert!(!generated.env.contains("export {}"), "{}", generated.env);
+        assert!(
+            generated.env.contains("    interface AppUsers {\n        users: (typeof appUsers)['users']\n    }\n"),
+            "{}",
+            generated.env
+        );
+    }
+
+    /// A JS package `name` of `origin` whose directory is `dir`.
+    fn js_package(name: &str, origin: Origin, dir: &str) -> Package {
+        use ferrobase_packages::manifest::{Capabilities, ClientParts, CompiledManifest, MANIFEST_FORMAT, PackageKind};
+        let manifest = CompiledManifest {
+            format_version: MANIFEST_FORMAT,
+            kind: PackageKind::Js,
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: "a test package".to_string(),
+            peer_versions: [("ferrobase".to_string(), "*".to_string())].into(),
+            optional_peers: Vec::new(),
+            peer_sources: BTreeMap::new(),
+            schema: None,
+            migrations: None,
+            server: None,
+            seed: None,
+            config: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            capabilities: Capabilities::default(),
+            client: ClientParts::default(),
+            native_modules: Vec::new(),
+        };
+        Package {
+            name: PackageName::parse(name).unwrap(),
+            source: crate::app::PackageSource::Local { dir: PathBuf::from(dir) },
+            manifest,
+            origin,
+            grants: ferrobase_data::grants::Grants::default(),
+        }
+    }
+
+    /// The path to `<app>/users`: `../../../users` from `packages/<p>/server`, and the relative path from the `server`
+    /// directory of a local package outside `<app>/packages`.
+    #[test]
+    fn the_users_import_of_a_package_inside_and_outside_packages() {
+        let app = App {
+            dir: PathBuf::from("/srv/app"),
+            schema: crate::core_package::schema(&[]).unwrap(),
+            packages: vec![
+                js_package("notes", Origin::App, "/srv/app/packages/notes"),
+                js_package("crm", Origin::Operator, "/srv/ops/crm"),
+            ],
+            compiled: vec![("ferrobase".into(), crate::core_package::COMPILED_SCHEMA.into())],
+            rust: Default::default(),
+        };
+        assert_eq!(users_import(&app, &PackageName::parse("notes").unwrap()), "../../../users");
+        assert_eq!(users_import(&app, &PackageName::parse("crm").unwrap()), "../../../app/users");
     }
 
     /// A package named `core` gets its own collection `core/things` once and each built-in collection once: the name

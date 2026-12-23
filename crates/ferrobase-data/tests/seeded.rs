@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ferrobase_data::files::{FilesAnswer, FilesOp, NewFile};
 use ferrobase_data::package_scope::PackageScope;
 use ferrobase_data::seeded::{CleanReport, SeedRunRow, SeededRow};
 use ferrobase_data::{
@@ -150,7 +151,7 @@ impl Fx {
     }
 
     fn begin(&self) -> TxHandle {
-        let origin = Origin { request_id: "seed".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("seed".into(), None);
         self.db.transaction(origin, Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
     }
 }
@@ -489,4 +490,166 @@ fn seed_put_refuses_a_work_that_does_not_write_its_row() {
     assert_eq!(error.code(), "seed_put_no_row", "{error}");
     assert!(fx.note_ids().is_empty(), "the rows rolled back");
     assert!(fx.marks().is_empty(), "no mark");
+}
+
+/// The schema of the file tests of `seed_put` (plan mail-2, Task 14): `demo/docs` with the file field `doc` of at most 10
+/// bytes of `text/plain`.
+const FILE_SCHEMA: &str = r#"{
+    "formatVersion": 7,
+    "collections": {
+        "docs": {
+            "fields": { "doc": { "type": "file", "required": false, "public": false, "maxBytes": 10, "types": ["text/plain"], "thumbs": [] } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+fn docs() -> CollectionName {
+    CollectionName::parse("demo/docs").unwrap()
+}
+
+/// A database with [`FILE_SCHEMA`].
+fn open_docs() -> Fx {
+    let dir = ferrobase_testlog::private_tempdir();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), FILE_SCHEMA).unwrap();
+    let options = Options { clock: Arc::new(FixedClock), durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    Fx { db: Arc::new(db), _dir: dir }
+}
+
+impl Fx {
+    /// Stores an unattached file `name` with `size` bytes of `file_type`; gives its id.
+    fn file(&self, name: &str, size: u64, file_type: &str) -> String {
+        let hex: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+        let new =
+            NewFile { id: id(name), hash: format!("{hex:0<64}"), size, file_type: file_type.into(), name: "a.txt".into(), owner: None };
+        match self.db.files(FilesOp::Create(new)) {
+            Ok(FilesAnswer::Created(record)) => record.id,
+            other => panic!("the create of {name} gave {other:?}"),
+        }
+    }
+
+    /// A seed put of the doc `name` whose `doc` is the file id `file`.
+    fn put_doc(&self, name: &str, run: i64, file: &str) -> Result<(), WriteError> {
+        let (wanted, file) = (id(name), file.to_string());
+        self.db.seed_put("test", run, &docs(), &wanted.clone(), demo_scope(), move |tx, exists| {
+            let sql =
+                if exists { "UPDATE demo_docs SET doc = ?2 WHERE id = ?1" } else { "INSERT INTO demo_docs (id, doc) VALUES (?1, ?2)" };
+            tx.execute(sql, [&wanted, &file]).map(drop).map_err(|error| WriteError::Storage(error.to_string()))
+        })
+    }
+
+    /// The ids of the docs.
+    fn doc_ids(&self) -> Vec<String> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT id FROM demo_docs ORDER BY id")?;
+                statement.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()
+            })
+            .unwrap()
+    }
+
+    /// The (collection, record, field) of each reference of the file `file`.
+    fn file_refs(&self, file: &str) -> Vec<(String, String, String)> {
+        let file = file.to_string();
+        self.db
+            .read_for_tests(move |conn| {
+                let mut statement = conn.prepare("SELECT collection, record, field FROM _file_refs WHERE file = ?1 ORDER BY record")?;
+                statement.query_map([file], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+    }
+
+    /// The count of each reference of each file.
+    fn all_file_refs(&self) -> i64 {
+        self.db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _file_refs", [], |r| r.get(0))).unwrap()
+    }
+
+    /// The `attached_at` of the file `file`.
+    fn attached_at(&self, file: &str) -> Option<i64> {
+        match self.db.files(FilesOp::Get { id: file.to_string() }) {
+            Ok(FilesAnswer::Found(Some(record))) => record.attached_at,
+            other => panic!("the get of {file} gave {other:?}"),
+        }
+    }
+}
+
+/// The reference of the doc `name` in its field `doc`.
+fn doc_ref(name: &str) -> (String, String, String) {
+    ("demo/docs".to_string(), id(name), "doc".to_string())
+}
+
+/// seed_put of a file field (plan mail-2, Task 14, check (a)): a file id that does not exist is refused with
+/// `invalid_row`, and the put rolls back (no row, no mark, no reference). The twin: a stored unattached file attaches,
+/// with its reference and its `attached_at` after the commit.
+#[test]
+fn seed_put_refuses_a_file_that_does_not_exist() {
+    let fx = open_docs();
+    let missing = id("missing");
+    let error = fx.put_doc("d1", 1, &missing).unwrap_err();
+    assert_eq!(error.code(), "invalid_row", "{error}");
+    assert!(error.to_string().contains("doc"), "the error names the field: {error}");
+    assert!(fx.doc_ids().is_empty(), "no row");
+    assert!(fx.marks().is_empty(), "no mark");
+    assert_eq!(fx.all_file_refs(), 0, "no reference");
+
+    let file = fx.file("f1", 3, "text/plain");
+    assert_eq!(fx.attached_at(&file), None, "a new file is not attached");
+    let put = fx.put_doc("d1", 1, &file);
+    assert!(put.is_ok(), "a stored unattached file attaches: {put:?}");
+    assert_eq!(fx.doc_ids(), [id("d1")]);
+    assert_eq!(fx.marks(), [mark_of("demo/docs", "d1", 1)]);
+    assert_eq!(fx.file_refs(&file), [doc_ref("d1")], "the file has its reference");
+    assert_eq!(fx.attached_at(&file), Some(NOW), "the commit set attached_at");
+}
+
+/// Check (b): a file that a row holds cannot be attached by a seed put of another row; the put rolls back, and the
+/// references of the file name only the first row. The twin is the first put of the test.
+#[test]
+fn seed_put_refuses_a_file_that_a_row_holds() {
+    let fx = open_docs();
+    let file = fx.file("f1", 3, "text/plain");
+    let put = fx.put_doc("a", 1, &file);
+    assert!(put.is_ok(), "the first row attaches the file: {put:?}");
+    let error = fx.put_doc("b", 1, &file).unwrap_err();
+    assert_eq!(error.code(), "invalid_row", "{error}");
+    assert_eq!(fx.doc_ids(), [id("a")], "the row b rolled back");
+    assert_eq!(fx.marks(), [mark_of("demo/docs", "a", 1)]);
+    assert_eq!(fx.file_refs(&file), [doc_ref("a")], "the file names only the row a");
+}
+
+/// Check (c): a file above `maxBytes` and a file of a type that the field does not take are refused with `invalid_row`
+/// that names the field, and the put rolls back. The twin is a file of the right size and type (check (a)).
+#[test]
+fn seed_put_refuses_a_file_of_the_wrong_size_or_type() {
+    let fx = open_docs();
+    let large = fx.file("large", 11, "text/plain");
+    let image = fx.file("image", 3, "image/png");
+    for (file, words) in [(&large, "at most 10 bytes"), (&image, "is not one of")] {
+        let error = fx.put_doc("d1", 1, file).unwrap_err();
+        assert_eq!(error.code(), "invalid_row", "{error}");
+        let text = error.to_string();
+        assert!(text.contains("doc") && text.contains(words), "{text}");
+        assert!(fx.doc_ids().is_empty(), "no row");
+        assert!(fx.marks().is_empty(), "no mark");
+        assert_eq!(fx.all_file_refs(), 0, "no reference");
+        assert_eq!(fx.attached_at(file), None);
+    }
+}
+
+/// Check (d): a second put with the same file value attaches nothing again: no error, and the count of references stays.
+#[test]
+fn seed_put_with_the_same_file_changes_no_reference() {
+    let fx = open_docs();
+    let file = fx.file("f1", 3, "text/plain");
+    fx.put_doc("d1", 1, &file).unwrap();
+    let count = fx.all_file_refs();
+    assert_eq!(count, 1);
+    fx.put_doc("d1", 2, &file).unwrap();
+    assert_eq!(fx.all_file_refs(), count, "the count of references stays");
+    assert_eq!(fx.file_refs(&file), [doc_ref("d1")]);
+    assert_eq!(fx.marks(), [mark_of("demo/docs", "d1", 2)]);
 }

@@ -1123,11 +1123,17 @@ export function adapterConfig<C extends CollectionHandle>(
                         written.set(id, row)
                     }
                     settleWritten()
-                    return Promise.resolve(committed).then(() => {
+                    const receipt = Promise.resolve(committed).then(() => {
                         if (running) {
                             settleWritten()
                         }
                     })
+                    // Many receipts have no caller that awaits them (a sweep, a prune, a frame with no load). TanStack DB
+                    // holds the commit while a mutation of the row persists, and a cleanup then rejects it with
+                    // `SyncTransactionAbortedError`: that must not be an unhandled rejection. A caller that awaits the
+                    // receipt still gets the rejection.
+                    receipt.catch(() => undefined)
+                    return receipt
                 }
 
                 // One change of the holder state and its store writes, together: when the store throws, the

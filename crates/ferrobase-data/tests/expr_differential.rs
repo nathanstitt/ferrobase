@@ -190,7 +190,12 @@ fn in_list(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
         3 => scalar(),
         1 => proptest::sample::select(KINDS.to_vec()).prop_map(|kind| Scalar::Text(kind.as_str().to_string())),
     ];
-    (first, proptest::collection::vec(literal, 0..=5)).prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals)).boxed()
+    // Most lists of a rule are texts only: the SQL of such a list is one kind guard and SQL's `IN`, not the OR of `eq`.
+    let literals = prop_oneof![
+        1 => proptest::collection::vec(literal, 0..=5),
+        2 => proptest::collection::vec(text(), 1..=5),
+    ];
+    (first, literals).prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals)).boxed()
 }
 
 /// `IsNull` of a column of `fields`, or with `allow_user` of a user value.
@@ -576,7 +581,15 @@ proptest! {
     /// negation is the three-valued negation. An empty list is the exception: it is unknown on a null field
     /// (decision D8), and `_or` of no part is false.
     #[test]
-    fn in_is_the_or_of_eq_with_each_literal(column in 0usize..8, literals in proptest::collection::vec(scalar(), 0..=5), table in table()) {
+    fn in_is_the_or_of_eq_with_each_literal(
+        column in 0usize..8,
+        // Texts only: the SQL of the list is one kind guard and SQL's `IN`; any other list is the OR of `eq`.
+        literals in prop_oneof![
+            1 => proptest::collection::vec(scalar(), 0..=5),
+            2 => proptest::collection::vec(text(), 1..=5),
+        ],
+        table in table(),
+    ) {
         let field = || Box::new(Expr::Field(FIELDS[column].to_string()));
         let in_list = Expr::In(field(), literals.clone());
         let empty = literals.is_empty();
@@ -682,6 +695,37 @@ fn the_generator_of_the_proof_reaches_each_case() {
     }
     eprintln!("trees of the proof: {now_true} true, {now_false} false, {unknown} unknown, {lost} lost a row");
     assert!(now_true >= 100 && now_false >= 100 && unknown >= 50 && lost >= 10, "{now_true} {now_false} {unknown} {lost}");
+}
+
+/// An `in` of text literals only (one kind guard and SQL's `IN`) compares by bytes on the NOCASE columns `t` and `q`:
+/// a literal that differs only in case does not match, in SQLite and in `eval`; the literal of the same case matches.
+#[test]
+fn an_in_of_texts_compares_by_bytes_on_a_nocase_column() {
+    let alice = test_id("alice");
+    for (column, stored_value, other_case) in [("t", "a".to_string(), "A".to_string()), ("q", alice_lower(), alice.clone())] {
+        let index = FIELDS.iter().position(|field| *field == column).unwrap();
+        let mut cells = vec![
+            Scalar::Text("a".into()),
+            Scalar::Int(0),
+            Scalar::Real(0.0),
+            Scalar::Bool(false),
+            Scalar::Int(0),
+            Scalar::Text(ENUM_VALUES[0].into()),
+            Scalar::Text(alice.clone()),
+            Scalar::Text(alice.clone()),
+        ];
+        cells[index] = Scalar::Text(stored_value.clone());
+        let session = SessionValues { kind: SessionKindValue::User, mfa: false };
+        let table = Table { nullable: vec![false; FIELDS.len()], cells, user: alice.clone(), role: ROLES[0].to_string(), session };
+        let in_list = |literals: &[&str]| {
+            Expr::In(Box::new(Expr::Field(column.into())), literals.iter().map(|literal| Scalar::Text((*literal).into())).collect())
+        };
+        assert_eq!(both(&in_list(&[&other_case]), &table), (Some(false), Some(false)), "{column}: the other case");
+        assert_eq!(both(&in_list(&[&other_case, "B"]), &table), (Some(false), Some(false)), "{column}: the other case in a list");
+        assert_eq!(both(&in_list(&[&other_case, &stored_value]), &table), (Some(true), Some(true)), "{column}: the same case");
+        let negated = Expr::Not(Box::new(in_list(&[&other_case])));
+        assert_eq!(both(&negated, &table), (Some(true), Some(true)), "{column}: not in the other case");
+    }
 }
 
 /// Spec 3.3 states the behavior of a filter on a field with a read rule: it can match more of the rows that

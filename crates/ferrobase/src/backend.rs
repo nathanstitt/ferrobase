@@ -259,7 +259,7 @@ fn mail_files(app_dir: &Path) -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {
             if regular && let Ok(file) = std::fs::File::open(&path) {
                 let _ = file.take(MAIL_FILE_READ).read_to_end(&mut bytes);
             }
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|name| name.to_string_lossy().into_owned());
             (std::fs::canonicalize(&path).unwrap_or(path), (name, bytes))
         })
         .unzip()
@@ -432,6 +432,10 @@ pub(crate) struct Backend {
     /// The one convert service of the process or of the dev session, which the pools of this backend use. An in-place
     /// seed run takes it too (`live_handles`).
     pub convert: Arc<ferrobase_convert::service::Convert>,
+    /// The org gate of this backend (ruling 24 of plan mail-2): one background conversion of the org at a time. It is
+    /// made one time here, and each `PackageConvert` of the org gets a clone of it: a start of the Rust packages keeps
+    /// it, and another backend (another org of a shard) has its own.
+    pub convert_background: ferrobase_convert::service::BackgroundGate,
     /// The Rust packages that run on this backend. `None` from [`finish_backend`]: `dev` starts them after the backend
     /// (they start asynchronously), and its stop ends them before the pool, the jobs and the database. `serve` keeps its own.
     pub rust: Option<RustRunning>,
@@ -451,6 +455,9 @@ pub(crate) struct Backend {
     /// The delivery of a server publish to the hub of this backend: each pool of the backend gets it, also the pool of an
     /// operation of `serve`, and each Rust package publishes through it.
     pub channels: Arc<HubChannels>,
+    /// The call service that the hub of a `dev` backend has, which the v1 data API of `dev` uses too. `NoCalls` until
+    /// [`start_backend_with`] attaches it; `serve` keeps its own.
+    pub calls: Arc<dyn ferrobase_sync::calls::Calls>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -717,7 +724,7 @@ pub(crate) fn start_backend_with(
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
     let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert };
-    let backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
+    let mut backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.
     let pool = backend.pool.clone();
@@ -731,11 +738,13 @@ pub(crate) fn start_backend_with(
             .with_rust(backend.rust_channels.clone())
             .with_code(code.clone()),
     ));
-    backend.hub.attach_calls(Arc::new(
+    // The v1 data API of `dev` calls the same service (plan remote-cli-1, Task 13).
+    backend.calls = Arc::new(
         crate::calls_service::LiveCalls::new(source, authenticator, &settings.server_code.routes())
             .with_rust(backend.rust_functions.clone())
             .with_code(code),
-    ));
+    );
+    backend.hub.attach_calls(backend.calls.clone());
     Ok(backend)
 }
 
@@ -797,6 +806,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_files(services.files.clone());
     // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
     pool.attach_mail(services.mail.clone());
+    // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
+    pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
@@ -911,6 +922,8 @@ pub(crate) fn open_backend_checking(
         }),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
+        // A new audit set changes the read rule of `audit`: each sync connection that reads it closes and takes snapshots.
+        on_rules: hub.on_rules(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
         failed_job_retention: jobs.failed_retention,
@@ -1003,7 +1016,16 @@ pub(crate) fn finish_backend(
         }
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
+        // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
+        // code. The load checked them against this schema, so a refusal here is a bug: the start stops. The stamp is 0, the
+        // number of the first live generation.
+        ferrobase_js::audit::install(&pool, &database, 0).map_err(|error| {
+            StartFailure::After(anyhow::anyhow!("the audit entries of the server code were not installed: {}", error.message))
+        })?;
         hub.attach_server_code(pool.clone());
+        // The seat check of a write with no session of its own (an auth path, a seed): this pool, held weakly. `serve`
+        // replaces it with its live code.
+        crate::seat_code::attach_pool(&database, &pool);
         // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
         let credentials = AuthCredentials::new(PASSWORD_KEY);
         let hello = auth.settings.public_url.host_str().unwrap_or("localhost");
@@ -1068,12 +1090,14 @@ pub(crate) fn finish_backend(
                 mail,
                 push,
                 convert: convert.clone(),
+                convert_background: ferrobase_convert::service::BackgroundGate::new(),
                 rust: None,
                 js_listeners: None,
                 rust_functions,
                 rust_channels,
                 commit,
                 channels,
+                calls: Arc::new(ferrobase_sync::calls::NoCalls),
             })
         }
         Err(failure) => {
@@ -1601,10 +1625,11 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle, load_limit: Option<Dur
     ferrobase_log::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
-/// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
-/// this order, so a package runs after each of its peers.
+/// The migrations of core, of the app itself (`<app>/migrations`, also with no file: a ledger row of the app with no file
+/// stops the start) and of each package of the app, in the dependency order of `app.packages`: the runner keeps this
+/// order, so a package runs after each of its peers.
 pub(crate) fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
-    let mut all = vec![core_package::migrations()];
+    let mut all = vec![core_package::migrations(), crate::app_users::app_migrations(&app.dir)?];
     for package in &app.packages {
         all.push(package_migrations(package)?);
     }

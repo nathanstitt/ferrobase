@@ -1,65 +1,96 @@
 import { c as _c } from "react/compiler-runtime";
-import { findHelpTopic } from '@ferrobase/client/packages';
-import packages from 'ferrobase:packages';
-import { useParams } from 'one';
-import { Suspense } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
-import { HelpView } from '../../../lib/help-view';
-function MissingTopic() {
-  const $ = _c(1);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={styles.screen} testID="help-missing"><Text>No help topic has this name.</Text></View>;
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  return t0;
+// The app shell's use of `@ferrobase/client/updates` (design 5c, section 11), with the module's lines in the app log
+// as `[fixture-ota] <line>` (the native e2e runner reads them). At the first start of a JS context the shell reads
+// the start link: a link with `server=<url>` (and `channel=<name>`) connects to that server before the gate. The
+// runner opens the app with such a link for each flow (e2e-native/run.sh); a test app connects with no question to
+// the user, a product app asks first.
+import { confirmConnect, connectUpdates, parseConnectLink, setUpdatesLog, startGate, subscribe, type UpdateState, watchForeground } from '@ferrobase/client/updates';
+import { useEffect, useState } from 'react';
+import { Linking } from 'react-native';
+import { runTestHooks } from './ota-test-hooks';
+export const otaLog = (line: string) => console.error(`[fixture-ota] ${line}`);
+setUpdatesLog(otaLog);
+function errorText(error: unknown): string {
+  const {
+    code,
+    message
+  } = (error ?? {}) as {
+    code?: unknown;
+    message?: unknown;
+  };
+  return `code=${typeof code === 'string' ? code : 'none'} message=${typeof message === 'string' ? message : String(error)}`;
 }
 
-// A topic by its link: also a topic that the server's conditions hide from the hub (ruling 29).
-export default function HelpTopicPage() {
-  const $ = _c(6);
-  const params = useParams();
-  const t0 = `${params.package ?? ""}:${params.topic ?? ""}`;
+// One gate for each JS context: a screen that mounts the layout again gets the same result.
+let gate: Promise<UpdateState> | undefined;
+async function firstGate(): Promise<UpdateState> {
+  const initial = await Linking.getInitialURL();
+  await runTestHooks(initial).catch((error: unknown) => otaLog(`test hook error ${errorText(error)}`));
+  const link = parseConnectLink(initial);
+  if (link) {
+    otaLog(`connect server=${link.server} channel=${link.channel ?? 'default'}`);
+    // The test app confirms the request with no UI (the runner's link is the test's own). A product app shows the
+    // server to the user and calls confirmConnect only after the user agreed (spec 11). The gate below shares the
+    // check of connectUpdates; its result is the gate's.
+    connectUpdates(confirmConnect(link)).catch((error: unknown) => otaLog(`connect error ${errorText(error)}`));
+  }
+  return startGate();
+}
+
+/** The gate of this JS context, started at the first call. */
+function theGate(): Promise<UpdateState> {
+  if (!gate) gate = firstGate();
+  return gate;
+}
+
+/** The state of the updates module for the shell: undefined until the gate ends, then each change of the state. */
+export function useUpdateGate() {
+  const $ = _c(2);
+  const [state, setState] = useState(undefined);
+  let t0;
   let t1;
-  if ($[0] !== t0) {
-    t1 = findHelpTopic(packages, t0);
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = () => {
+      const stop = subscribe(setState);
+      theGate().then(setState, _temp);
+      const stopWatch = watchForeground();
+      return () => {
+        stop();
+        stopWatch();
+      };
+    };
+    t1 = [];
     $[0] = t0;
     $[1] = t1;
   } else {
+    t0 = $[0];
     t1 = $[1];
   }
-  const topic = t1;
-  if (topic === undefined) {
-    let t2;
-    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-      t2 = <MissingTopic />;
-      $[2] = t2;
-    } else {
-      t2 = $[2];
-    }
-    return t2;
-  }
-  let t2;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Text style={styles.screen}>Loading</Text>;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
-  let t3;
-  if ($[4] !== topic) {
-    t3 = <Suspense fallback={t2}><HelpView topic={topic} /></Suspense>;
-    $[4] = topic;
-    $[5] = t3;
-  } else {
-    t3 = $[5];
-  }
-  return t3;
+  useEffect(t0, t1);
+  return state;
 }
-const styles = StyleSheet.create({
-  screen: {
-    padding: 16
+
+/** The text of the state for the runner's flows: `ota:<status>` or `ota:refused:<reason>`. */
+function _temp(error) {
+  return otaLog(`gate error ${errorText(error)}`);
+}
+export function stateText(state: UpdateState | undefined): string {
+  if (!state) return 'ota:gate';
+  return state.status === 'refused' ? `ota:refused:${state.reason}` : `ota:${state.status}`;
+}
+
+/** The message of a state whose screens are closed. */
+export function stateMessage(state: UpdateState): string {
+  switch (state.status) {
+    case 'no-server':
+      return 'Connect to a server.';
+    case 'refused':
+      return state.message;
+    case 'offline':
+      return `The update server cannot be reached (${state.code}).`;
+    case 'staged':
+      return 'An update is ready. Restart the app.';
+    default:
+      return '';
   }
-});
+}

@@ -5,8 +5,8 @@ use std::time::Duration;
 use ferrobase_js::{Cardinality, RegistryDecl, RegistryForm, ValueFault};
 use ferrobase_packages::manifest::{ClientParts, ConfigType, ManifestError, PackageKind, compile_js};
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
-    WrappedTable, compile_rust, duration_ms, full_key,
+    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
+    SettingsDecl, WrappedTable, compile_rust, duration_ms, full_key,
 };
 use ferrobase_pkg_fbtest::CLIENT_PROBE_DECL;
 use serde_json::{Value, json};
@@ -45,10 +45,12 @@ const GOOD: PackageDecl = PackageDecl {
     required: &["token"],
     listeners: &[ListenerDecl { name: "greet", port: 7070, tls: ListenerTls::None }],
     top_level_paths: &["/.well-known/demo"],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: false,
     client: None,
     wrapped_tables: &[],
+    audit: &[],
 };
 
 fn refused(decl: &PackageDecl) -> ManifestError {
@@ -344,6 +346,13 @@ fn each_field_has_its_code() {
         ("path with ..", PackageDecl { top_level_paths: &["/x/../y"], ..GOOD }, "manifest_path", "topLevelPaths"),
         ("path with a trailing slash", PackageDecl { top_level_paths: &["/x/"], ..GOOD }, "manifest_path", "topLevelPaths"),
         ("path twice", PackageDecl { top_level_paths: &["/x", "/x"], ..GOOD }, "manifest_path", "topLevelPaths"),
+        ("exact path not declared", PackageDecl { exact_paths: &["/x"], ..GOOD }, "manifest_path", "exactPaths"),
+        (
+            "exact path twice",
+            PackageDecl { exact_paths: &["/.well-known/demo", "/.well-known/demo"], ..GOOD },
+            "manifest_path",
+            "exactPaths",
+        ),
         (
             "migration name",
             PackageDecl { migrations: &[EmbeddedMigration { name: "1_init.sql", sql: HEADER }], ..GOOD },
@@ -527,9 +536,155 @@ fn js_manifest(window: &str) -> Result<(), ManifestError> {
     compile_js(dir.path(), "notes", &value.to_string()).map(|_| ())
 }
 
+/// The schema of the audit tests: `notes` is read by its owner only and has a relation of each kind; `projects` is read
+/// by each user, `teams` by a member only.
+const AUDITED: &str = r#"{"formatVersion":7,"collections":{
+    "projects":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
+    "teams":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_user":{"role":{"_eq":"member"}}},"create":null,"update":null,"delete":null}},
+    "notes":{"fields":{
+        "title":{"type":"text","required":false},
+        "secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},
+        "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"},
+        "project":{"type":"relation","target":"projects","required":true,"onDelete":"cascade"},
+        "team":{"type":"relation","target":"teams","required":true,"onDelete":"cascade"},
+        "loose":{"type":"relation","target":"teams","required":false,"onDelete":"setNull"}
+    },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+
+/// One audit decl of `notes` with `title`.
+const NOTES_TITLE: AuditDecl = AuditDecl { collection: "notes", fields: &["title"], parent: None };
+
+/// A1 (design of the audit log, section 3.3): each refusal of an audit decl stops the start in `compile_rust`, with the
+/// code `audit_registration`, the field `audit` and the reason.
+#[test]
+fn audit_decls_are_checked() {
+    const MANY: [AuditDecl; 65] = [NOTES_TITLE; 65];
+    let cases: Vec<(&[AuditDecl], &str)> = vec![
+        (&[AuditDecl { collection: "users", ..NOTES_TITLE }], "the collection \"users\" is not a collection of the package demo"),
+        (&[AuditDecl { collection: "gone", ..NOTES_TITLE }], "the collection \"gone\" is not a collection of the package demo"),
+        (&[NOTES_TITLE, NOTES_TITLE], "the collection demo/notes is registered two times"),
+        (&[AuditDecl { fields: &["nope"], ..NOTES_TITLE }], "the collection demo/notes has no field \"nope\""),
+        (&[AuditDecl { fields: &["id"], ..NOTES_TITLE }], "the field \"id\" of demo/notes is a system column"),
+        (&[AuditDecl { fields: &["title", "title"], ..NOTES_TITLE }], "the field \"title\" of demo/notes is given two times"),
+        (
+            &[AuditDecl { fields: &["secret"], ..NOTES_TITLE }],
+            "the field \"secret\" of demo/notes has a read rule: an audit row has one read rule for all its values",
+        ),
+        (&[AuditDecl { fields: &[], ..NOTES_TITLE }], "the registration of demo/notes names 0 fields; it names 1 to 64"),
+        (&[AuditDecl { parent: Some("loose"), ..NOTES_TITLE }], "the parent \"loose\" of demo/notes is not a required relation field"),
+        (&[AuditDecl { parent: Some("title"), ..NOTES_TITLE }], "the parent \"title\" of demo/notes is not a required relation field"),
+        (
+            &[AuditDecl { parent: Some("project"), ..NOTES_TITLE }],
+            "the parent \"project\" of demo/notes is wider than the record: each signed-in user reads demo/projects",
+        ),
+        (&MANY, "the package has 65 audit decls; it has at most 64"),
+    ];
+    for (audit, reason) in cases {
+        let error = refused(&PackageDecl { schema: Some(AUDITED), audit, ..GOOD });
+        assert_eq!((error.code, error.field.as_str(), error.message.as_str()), ("audit_registration", "audit", reason));
+    }
+    // A decl with no schema has no collection.
+    let error = refused(&PackageDecl { audit: &[NOTES_TITLE], schema: None, ..GOOD });
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        ("audit_registration", "the collection \"notes\" is not a collection of the package demo")
+    );
+    // The twins: a parent whose target has a conditional rule, and a parent into a built-in collection (its read rule is
+    // checked at the start, with the merged schema), compile.
+    const CONDITIONAL: [AuditDecl; 2] =
+        [AuditDecl { parent: Some("team"), ..NOTES_TITLE }, AuditDecl { collection: "projects", fields: &["name"], parent: None }];
+    compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CONDITIONAL, ..GOOD }).expect("a parent with a conditional rule compiles");
+    const CORE_PARENT: [AuditDecl; 1] = [AuditDecl { parent: Some("owner"), ..NOTES_TITLE }];
+    compile_rust(&PackageDecl { schema: Some(AUDITED), audit: &CORE_PARENT, ..GOOD })
+        .expect("a parent into a built-in collection compiles");
+}
+
 #[test]
 fn a_js_duration_default_is_checked() {
     let error = js_manifest("5 minutes").expect_err("a text of another form");
     assert_eq!((error.code, error.field.as_str()), ("manifest_key", "config.window.default"));
     js_manifest("5m").expect("the twin");
+}
+
+/// `GOOD` with one config key, `key`, that has no default.
+fn with_config_key(key: &str) -> PackageDecl {
+    let key: &'static str = String::from(key).leak();
+    let config: &'static [KeyDecl] = Box::leak(Box::new([KeyDecl { key, key_type: ConfigType::String, default: None, description: "K" }]));
+    PackageDecl { config, required: &[], ..GOOD }
+}
+
+/// K1 (plan mail-2, ruling 2): a setting key is 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes.
+/// Each refused key has a twin that compiles.
+#[test]
+fn dotted_keys_pass() {
+    let decl = PackageDecl {
+        config: &[
+            KeyDecl { key: "relay.host", key_type: ConfigType::String, default: None, description: "The relay" },
+            KeyDecl { key: "queue.perDomain", key_type: ConfigType::Int, default: Some("4"), description: "Per domain" },
+            KeyDecl { key: "a.b.c", key_type: ConfigType::Bool, default: Some("true"), description: "Three parts" },
+        ],
+        secrets: &[KeyDecl { key: "relay.password", key_type: ConfigType::String, default: None, description: "The password" }],
+        required: &["relay.password"],
+        ..GOOD
+    };
+    let manifest = compile_rust(&decl).expect("dotted keys compile");
+    assert_eq!(manifest.config.keys().map(String::as_str).collect::<Vec<_>>(), ["a.b.c", "queue.perDomain", "relay.host"]);
+    assert_eq!(manifest.secrets.keys().map(String::as_str).collect::<Vec<_>>(), ["relay.password"]);
+
+    let long = "a".repeat(49);
+    let longest = "a".repeat(48);
+    let cases = [
+        ("a..b", "a.b"),
+        (".a", "a"),
+        ("a.", "a"),
+        ("a.B", "a.bB"),
+        ("a.b.c.d", "a.b.c"),
+        ("a.1b", "a.b1"),
+        (long.as_str(), longest.as_str()),
+    ];
+    assert!(!cases.is_empty());
+    for (bad, twin) in cases {
+        let error = refused(&with_config_key(bad));
+        assert_eq!((error.code, error.field.as_str()), ("manifest_key", "config"), "{bad}: {error}");
+        assert!(error.message.contains("1 to 3 parts"), "{bad}: the message names the form: {error}");
+        let manifest = compile_rust(&with_config_key(twin)).unwrap_or_else(|error| panic!("the twin {twin}: {error}"));
+        assert!(manifest.config.contains_key(twin), "{twin}");
+    }
+}
+
+/// K1 (plan mail-2, ruling 2): a key below another key is `manifest_key`, also across config and secrets; a key that
+/// only starts with the same letters passes (the twin). The field names the entry of the inner key (`secrets.…` for a
+/// secret).
+#[test]
+fn a_key_below_another_key_is_refused() {
+    const RELAY: KeyDecl = KeyDecl { key: "relay", key_type: ConfigType::String, default: None, description: "R" };
+    const RELAY_HOST: KeyDecl = KeyDecl { key: "relay.host", key_type: ConfigType::String, default: None, description: "H" };
+    const RELAYS_HOST: KeyDecl = KeyDecl { key: "relays.host", key_type: ConfigType::String, default: None, description: "H" };
+    let cases = [
+        (PackageDecl { config: &[RELAY, RELAY_HOST], required: &[], ..GOOD }, "config.relay.host"),
+        (PackageDecl { config: &[RELAY_HOST, RELAY], required: &[], ..GOOD }, "config.relay.host"),
+        (PackageDecl { config: &[RELAY], secrets: &[RELAY_HOST], required: &[], ..GOOD }, "secrets.relay.host"),
+    ];
+    for (decl, field) in &cases {
+        let error = refused(decl);
+        assert_eq!((error.code, error.field.as_str()), ("manifest_key", *field), "{error}");
+        assert!(error.message.contains("is below the key"), "{error}");
+    }
+    let manifest = compile_rust(&PackageDecl { config: &[RELAY, RELAYS_HOST], required: &[], ..GOOD }).expect("the twin compiles");
+    assert_eq!(manifest.config.keys().map(String::as_str).collect::<Vec<_>>(), ["relay", "relays.host"]);
+}
+
+/// K4 (plan mail-2, ruling 38): a segment of a top-level path may hold `A-Z`. Each refused path has a twin that compiles.
+#[test]
+fn an_upper_case_path_is_a_path() {
+    let manifest = compile_rust(&PackageDecl { top_level_paths: &["/Autodiscover/Autodiscover.xml"], ..GOOD }).expect("compiles");
+    assert_eq!(manifest.name, "demo");
+    // The twin of the two `exactPaths` refusals: a declared path that is exact one time.
+    compile_rust(&PackageDecl { exact_paths: &["/.well-known/demo"], ..GOOD }).expect("an exact path that is declared compiles");
+    static CASES: [([&str; 1], [&str; 1]); 3] = [(["/a b"], ["/a-b"]), (["/x/"], ["/x"]), (["/../x"], ["/x/.y"])];
+    for (bad, twin) in &CASES {
+        let error = refused(&PackageDecl { top_level_paths: bad, ..GOOD });
+        assert_eq!((error.code, error.field.as_str()), ("manifest_path", "topLevelPaths"), "{}: {error}", bad[0]);
+        assert!(error.message.contains("A-Z"), "{}: the message names the form: {error}", bad[0]);
+        compile_rust(&PackageDecl { top_level_paths: twin, ..GOOD }).unwrap_or_else(|error| panic!("the twin {}: {error}", twin[0]));
+    }
 }

@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     AuthError, AuthResult,
+    api_tokens::CliNewToken,
     config_secrets::MAX_SECRET_BYTES,
     ops,
     service::{Actor, Auth},
@@ -324,6 +325,7 @@ pub const OPS: &[&str] = &[
     "user.delete",
     "user.end_sessions",
     "user.reset_mfa",
+    "user.password_reset_link",
     "session.token",
     "key.rotate",
     "key.rotate_master",
@@ -338,6 +340,9 @@ pub const OPS: &[&str] = &[
     "secret.list",
     "app_password.list",
     "app_password.revoke",
+    "api_token.create",
+    "api_token.list",
+    "api_token.revoke",
 ];
 
 /// The most bytes of the answer of an op of [`ExtraOps`] (as JSON text): a longer answer is an error, so a part of the
@@ -437,6 +442,20 @@ struct AppPasswordRevokeArgs {
     #[serde(default)]
     id: Option<String>,
 }
+
+/// The arguments of `api_token.create`: the life is required (remote-cli ruling 18).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ApiTokenCreateArgs {
+    user: String,
+    #[serde(default)]
+    name: Option<String>,
+    scopes: Vec<String>,
+    expires_in_days: u32,
+}
+
+/// The name of a token of `api_token.create` with no name (remote-cli ruling 18).
+const CLI_TOKEN_NAME: &str = "ferrobase auth api-token create";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -606,6 +625,11 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let ended = auth.blocking(move |auth| ops::user_reset_mfa(auth, &actor, &user)).await?;
             Ok(json!({"sessionsEnded": ended}))
         }
+        "user.password_reset_link" => {
+            let UserArgs { user } = args(&op, given)?;
+            let link = auth.blocking(move |auth| ops::user_password_reset_link(auth, &actor, &user)).await?;
+            serde_json::to_value(link).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
+        }
         "app_password.list" => {
             let UserArgs { user } = args(&op, given)?;
             let rows = auth.blocking(move |auth| ops::app_password_list(auth, &actor, &user)).await?;
@@ -614,6 +638,22 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
         "app_password.revoke" => {
             let AppPasswordRevokeArgs { user, id } = args(&op, given)?;
             let revoked = auth.blocking(move |auth| ops::app_password_revoke(auth, &actor, &user, id.as_deref())).await?;
+            Ok(json!({"revoked": revoked}))
+        }
+        "api_token.create" => {
+            let ApiTokenCreateArgs { user, name, scopes, expires_in_days } = args(&op, given)?;
+            let new = CliNewToken { name: name.unwrap_or_else(|| CLI_TOKEN_NAME.to_string()), scopes, expires_in_days };
+            let created = auth.blocking(move |auth| ops::api_token_create(auth, &actor, &user, new)).await?;
+            serde_json::to_value(created).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
+        }
+        "api_token.list" => {
+            let UserArgs { user } = args(&op, given)?;
+            let tokens = auth.blocking(move |auth| ops::api_token_list(auth, &actor, &user)).await?;
+            Ok(json!({"tokens": tokens}))
+        }
+        "api_token.revoke" => {
+            let AppPasswordRevokeArgs { user, id } = args(&op, given)?;
+            let revoked = auth.blocking(move |auth| ops::api_token_revoke(auth, &actor, &user, id.as_deref())).await?;
             Ok(json!({"revoked": revoked}))
         }
         "session.token" => {
@@ -1157,9 +1197,17 @@ pub fn reach_with(data: &Path, dirs: &[PathBuf]) -> AuthResult<Reach> {
     if let Some(stream) = connect()? {
         return Ok(Reach::Socket(stream));
     }
-    std::fs::create_dir_all(data).map_err(|error| AuthError::storage(format!("cannot make {}: {error}", data.display())))?;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    // For this user only, whatever the umask: the command's check of the data directory comes later, and would else find
+    // the directory and the lock open to others, close them and warn.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .map_err(|error| AuthError::storage(format!("cannot make {}: {error}", data.display())))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(false)
         .write(true)

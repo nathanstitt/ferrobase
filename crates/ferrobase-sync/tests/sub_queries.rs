@@ -238,11 +238,7 @@ async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
     let mut kinds = Vec::new();
     for _ in 0..5 {
         let frame = client.next().await;
-        kinds.push(format!(
-            "{}{}",
-            frame["t"].as_str().unwrap(),
-            frame["code"].as_str().map(|code| format!(" {code}")).unwrap_or_default()
-        ));
+        kinds.push(format!("{}{}", frame["t"].as_str().unwrap(), frame["code"].as_str().map_or_default(|code| format!(" {code}"))));
     }
     // The answer, the write that came before the binary frame, then the refusal of the binary frame (it came
     // before the write's commit was made), then the write's commit.

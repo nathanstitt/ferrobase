@@ -175,7 +175,7 @@ pub struct FailedFile {
 impl ReactCompilerReport {
     /// The field of the web build id or of the native bundle id, for the build `build`: the compiler, its options,
     /// and `worklet-directives=on` when the build writes the directives before the compiler
-    /// ([`Build::worklet_directives`]; the web build does not, and its text names no such pass).
+    /// ([`Build::worklet_directives`]: the web build and the native build both write them).
     pub(crate) fn id_text(&self, build: Build) -> String {
         if self.state == "on" {
             let directives = if build.worklet_directives() { " worklet-directives=on" } else { "" };
@@ -187,7 +187,7 @@ impl ReactCompilerReport {
 }
 
 impl Build {
-    /// The options text of a cache key: the compiler's options ([`options_text`]) and whether the native directive
+    /// The options text of a cache key: the compiler's options ([`options_text`]) and whether the directive
     /// pass runs (`worklet-directives=on|off`), for each build. The native dev build adds `build=native-dev`: its
     /// entries are its own (plan of part 5e, Task 8), while the web dev build shares the entries of the web build.
     pub(crate) fn key_text(self) -> String {
@@ -846,10 +846,15 @@ impl Build {
     }
 
     /// Whether the build writes a `'worklet'` directive into each function of an auto-worklet position before the
-    /// compiler reads a module that the worklets transform reads after it (`native::compile`): the native builds.
-    /// The id text names it, because it changes the text that the compiler reads.
+    /// compiler reads a module that the worklets transform reads after it (`native::compile_marked`): each build, as
+    /// each build runs the worklets transform. The id text names it, because it changes the text that the compiler
+    /// reads. The web build keeps outlining on: on the web each worklet runs on the JS thread, so a worklet that calls
+    /// an outlined function that is no worklet still runs. The flag stays, and the id and key texts keep
+    /// `worklet-directives=on`, on purpose: a build id or cache entry of a build that wrote no directives never matches.
     pub(crate) fn worklet_directives(self) -> bool {
-        matches!(self, Build::Native | Build::NativeDev)
+        match self {
+            Build::Web | Build::WebDev | Build::Native | Build::NativeDev => true,
+        }
     }
 }
 
@@ -1183,7 +1188,7 @@ fn function(file: &str, source: &str, insertions: &Insertions, skipped: Skipped)
         file: file.to_string(),
         line: skipped.line,
         column: column(skipped.line, skipped.column),
-        reason: diagnostics.first().map(|d| d.reason.clone()).unwrap_or_default(),
+        reason: diagnostics.first().map_or_default(|d| d.reason.clone()),
         name: skipped.name,
         diagnostics,
     }
@@ -1284,6 +1289,10 @@ mod tests {
             native_modules: Vec::new(),
             schema: None,
             required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::new(),
+            slots: Vec::new(),
             help_tokens: BTreeMap::new(),
             config_bools: Vec::new(),
         };
@@ -1395,12 +1404,15 @@ export const after = 'AFTER'
         assert_ne!(Build::NativeDev.key_text(), Build::Web.key_text());
     }
 
-    /// The dev build compiles as the web build does, so the two share the entries of the cache.
+    /// The dev build compiles as the web build does, so the two share the entries of the cache. Both write the
+    /// worklet directives (gap G52) and keep outlining on.
     #[test]
     fn the_dev_build_has_the_options_and_the_key_of_the_web_build() {
         assert_eq!(Build::WebDev.options(), Build::Web.options());
         assert_eq!(Build::WebDev.key_text(), Build::Web.key_text());
-        assert!(!Build::WebDev.worklet_directives());
+        assert!(Build::Web.worklet_directives());
+        assert!(Build::WebDev.worklet_directives());
+        assert_eq!(Build::Web.options().outlining, Outlining::On);
     }
 
     #[test]

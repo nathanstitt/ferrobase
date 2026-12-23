@@ -1,5 +1,6 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
+mod absorbed;
 mod assets;
 mod client_packages;
 #[cfg(feature = "test-support")]
@@ -8,6 +9,7 @@ mod css;
 mod depfix;
 pub mod dev;
 mod diagnostic;
+mod duplicates;
 mod env;
 mod error;
 mod fingerprint;
@@ -37,9 +39,10 @@ mod syntax;
 mod tailwind;
 mod text;
 mod uniwind;
+pub mod walk;
 mod web;
 
-pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, companion_link};
+pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, CrossPackageImport, FailedBuild, NativeModuleReason};
@@ -77,8 +80,11 @@ pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
+pub use resolve::MissingSet;
 pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
-pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
+pub use schema_bundle::{
+    USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,
+};
 pub use server_module::{
     OutputModule, ServerBundle, ServerBundlePackage, ServerEntries, ServerEntry, ServerPackageInput, ServerStart, StepModule,
     build_server_bundle_with_files, has_data_steps, server_entry,
@@ -88,8 +94,8 @@ pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::dev::{
-    BundleError, DevNative, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeTask, head_line, lower, lower_mapped, lower_patch,
-    style_module_runs_first,
+    BundleError, DevNative, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeTask, StyleInputs, StyleScan, UsedAssets, head_line,
+    lower, lower_mapped, lower_patch, stale_style_entries, style_module_runs_first,
 };
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, IosLinkSet, KnownBytecode, LinkCatalog, LinkUsage, LinkedSet,
@@ -127,6 +133,27 @@ pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[Str
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    web_resolve_kind(app, importer, specifier, rolldown_common::ImportKind::Import)
+}
+
+/// As [`web_resolve_for_tests`], for a `require()` of `specifier`: the resolver takes the `require` condition, not
+/// `import`.
+///
+/// # Errors
+/// The text of the resolve error.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn web_require_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    web_resolve_kind(app, importer, specifier, rolldown_common::ImportKind::Require)
+}
+
+#[cfg(feature = "test-support")]
+fn web_resolve_kind(
+    app: &std::path::Path,
+    importer: &std::path::Path,
+    specifier: &str,
+    kind: rolldown_common::ImportKind,
+) -> Result<std::path::PathBuf, String> {
     use oxc_resolver::FileSystem as _;
     let resolver = rolldown_resolver::Resolver::new(
         rolldown_fs::OsFileSystem::new(false),
@@ -136,7 +163,7 @@ pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, 
         resolve::web_resolve_options(),
     );
     resolver
-        .resolve(Some(importer), specifier, rolldown_common::ImportKind::Import, false)
+        .resolve(Some(importer), specifier, kind, false)
         .map(|resolved| std::path::PathBuf::from(resolved.path.as_str()))
         .map_err(|error| error.to_string())
 }
@@ -214,6 +241,17 @@ pub async fn uniwind_native_dev_module_for_tests(app: &std::path::Path, platform
 #[doc(hidden)]
 pub fn hermes_dev_check_for_tests(chunk: &str) -> Result<(), BuildError> {
     native::swc::hermes_dev_check(chunk, native::swc::HermesText::Chunk)
+}
+
+/// The Hermes bytecode step of the native build on the plain JavaScript `js`, with no cancel, for the tests of the
+/// compiler's error text.
+///
+/// # Errors
+///
+/// The errors of the step.
+#[doc(hidden)]
+pub async fn hermes_compile_for_tests(compiler: &HermesCompiler, js: &std::path::Path, out: &std::path::Path) -> Result<(), BuildError> {
+    native::hermes::compile(compiler, js, out, &Cancel::new()).await
 }
 
 /// The two style steps of the end of a native dev build, for a measurement: the time to make uniwind's native style
@@ -390,7 +428,7 @@ pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
 
 /// The text of one SWC step of the native build in its production form and in the form that also gives a map (fact N6),
 /// for the tests of the crate: `step` is `flow-strip`, `codegen` (with the Flow strip for a Flow spec, as the build
-/// does), or `worklets` (with `worklets_version`).
+/// does), `worklets` (with `worklets_version`), or `flow-worklets` (the Flow strip, then the worklets transform).
 ///
 /// # Errors
 ///
@@ -405,6 +443,11 @@ pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_ve
         }
         "codegen" => Ok((swc::codegen(id, code)?, swc::codegen_mapped(id, code)?.code)),
         "worklets" => Ok((swc::worklets(id, code, worklets_version)?, swc::worklets_mapped(id, code, worklets_version)?.code)),
+        // The Flow strip, then the worklets transform, as the build runs them on a Flow file that is not a spec.
+        "flow-worklets" => Ok((
+            native::native_transforms(id, code, false, true, Some(worklets_version))?,
+            native::native_transforms_mapped(id, code, false, true, Some(worklets_version))?.code,
+        )),
         other => Err(BuildError::NativeTransform { step: "test", file: id.to_string(), reason: format!("no step {other}") }),
     }
 }

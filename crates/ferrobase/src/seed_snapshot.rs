@@ -45,6 +45,8 @@ pub struct SeedOnStart {
     pub cache: PathBuf,
     /// The start of the seed clock in ms (`seed.clock`, ruling 18).
     pub start_ms: i64,
+    /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
+    pub utc_offset_minutes: i16,
     /// The call limit and the turn limit of a seed (ruling 46).
     pub limit: Duration,
 }
@@ -54,7 +56,7 @@ pub struct SeedOnStart {
 ///
 /// # Errors
 ///
-/// A name, a clock or a limit that the settings refuse.
+/// A name, a clock, an offset or a limit that the settings refuse.
 pub(crate) fn on_start_of(
     flag: Option<&str>,
     app: &Path,
@@ -65,7 +67,8 @@ pub(crate) fn on_start_of(
     let env = crate::seed_settings::seed_env_of(flag, layers, registry, default)?;
     let limit = crate::seed_settings::seed_limit_of(None, layers, registry)?;
     let start_ms = crate::seed_settings::seed_start_of(layers, registry)?.start_ms(now_ms());
-    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, limit })
+    let utc_offset_minutes = crate::seed_settings::seed_utc_offset_of(layers, registry)?;
+    Ok(SeedOnStart { env, cache: app.join(".ferrobase").join("cache"), start_ms, utc_offset_minutes, limit })
 }
 
 /// The system time in ms.
@@ -221,6 +224,7 @@ struct KeyText<'a> {
     binary: &'a str,
     env: &'a str,
     start: i64,
+    utc_offset_minutes: i16,
     ledger: Vec<(String, &'a str, String)>,
     schemas: &'a [(String, String)],
     packages: Vec<(&'a str, &'static str, &'a str)>,
@@ -237,12 +241,19 @@ fn kind_name(kind: ferrobase_packages::manifest::PackageKind) -> &'static str {
 }
 
 /// The key of a snapshot: the hex SHA-256 of the JSON text of everything that a seed run reads from the app (ruling 14,
-/// with the executable of ruling 41). Settings, secrets and the environment of the process are not in it.
+/// with the executable of ruling 41). Of the settings, it holds only the start of the clock (`seed.clock`) and
+/// `seed.utcOffsetMinutes`. Other settings, secrets and the environment of the process are not in it.
 ///
 /// # Errors
 ///
 /// A seed asset that cannot be read.
-pub(crate) fn snapshot_key(inputs: &BackendInputs, env: &SeedEnv, start_ms: i64, binary: &str) -> anyhow::Result<String> {
+pub(crate) fn snapshot_key(
+    inputs: &BackendInputs,
+    env: &SeedEnv,
+    start_ms: i64,
+    utc_offset_minutes: i16,
+    binary: &str,
+) -> anyhow::Result<String> {
     let mut bundle = Sha256::new();
     for module in &inputs.bundle.modules {
         for text in [&module.name, &module.code] {
@@ -262,6 +273,7 @@ pub(crate) fn snapshot_key(inputs: &BackendInputs, env: &SeedEnv, start_ms: i64,
         binary,
         env: env.as_str(),
         start: start_ms,
+        utc_offset_minutes,
         ledger: migration_files(&inputs.migrations),
         schemas: &inputs.app.compiled,
         packages: inputs
@@ -279,13 +291,15 @@ pub(crate) fn snapshot_key(inputs: &BackendInputs, env: &SeedEnv, start_ms: i64,
 
 /// The cache of snapshots of one app: the directory `<cache>/seed`.
 pub(crate) struct SeedCache {
+    /// The cache directory (`<app>/.ferrobase/cache`), with a cache directory tag.
+    cache: PathBuf,
     root: PathBuf,
 }
 
 impl SeedCache {
     /// The cache in `<cache>/seed`. It makes no directory.
     pub(crate) fn new(cache: &Path) -> SeedCache {
-        SeedCache { root: cache.join("seed") }
+        SeedCache { cache: cache.to_path_buf(), root: cache.join("seed") }
     }
 
     /// The snapshot of `key`, made by `make` under the lock when it is missing. `make` gets the path that the snapshot
@@ -331,9 +345,12 @@ impl SeedCache {
         Ok(Held { path, made: true, _lock: lock })
     }
 
-    /// Takes the lock of the cache, exclusive or shared; a wait is logged first (ruling 41).
+    /// Takes the lock of the cache, exclusive or shared; a wait is logged first (ruling 41). The cache directory gets
+    /// its tag here, after `open_lock` made it, so that no scan of a build reads a snapshot (G83).
     async fn lock(&self, exclusive: bool) -> anyhow::Result<FileLock> {
         let file = open_lock(&self.root)?;
+        ferrobase_build::walk::tag_cache_dir(&self.cache)
+            .with_context(|| format!("cannot tag the cache directory {}", self.cache.display()))?;
         let tried = if exclusive { file.try_lock() } else { file.try_lock_shared() };
         match tried {
             Ok(()) => Ok(FileLock::held(file)),
@@ -603,7 +620,7 @@ pub(crate) async fn start_seed(
     }
     refuse_key_from_env(auth.env())?;
     let binary = ferrobase_log::spawn_blocking(binary_id).await.context("the hash of the executable did not end")??;
-    let key = snapshot_key(inputs, &on.env, on.start_ms, &binary)?;
+    let key = snapshot_key(inputs, &on.env, on.start_ms, on.utc_offset_minutes, &binary)?;
     let cache = SeedCache::new(&on.cache);
     // The lock stays until the copy ends: a prune of another start cannot remove the snapshot before.
     let held = cache.ensure(&key, |path| Box::pin(make_snapshot(inputs, on, auth, server_code, counts, path, seams))).await?;
@@ -666,6 +683,7 @@ async fn make_snapshot(
         kind: fresh,
         env: on.env.clone(),
         start_ms: on.start_ms,
+        utc_offset_minutes: on.utc_offset_minutes,
         limit: on.limit,
         server_code: server_code.clone(),
         counts: counts.clone(),
@@ -812,8 +830,13 @@ mod tests {
 
     /// The key of the app in `dir` for the environment `env`, the start `start` and the executable text `binary`.
     async fn key_of(dir: &Path, env: &str, start: i64, binary: &str) -> String {
+        key_at(dir, env, start, 0, binary).await
+    }
+
+    /// As [`key_of`], with the offset `offset` of `seed.utcOffsetMinutes`.
+    async fn key_at(dir: &Path, env: &str, start: i64, offset: i16, binary: &str) -> String {
         let inputs = BackendInputs::load(dir, &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
-        snapshot_key(&inputs, &SeedEnv::parse(env).unwrap(), start, binary).unwrap()
+        snapshot_key(&inputs, &SeedEnv::parse(env).unwrap(), start, offset, binary).unwrap()
     }
 
     /// Replaces `from` by `to` in the file `path` of the copy; the file must hold `from`.
@@ -839,6 +862,17 @@ mod tests {
         let again = open_lock(&cache.root).unwrap().try_lock().map_err(|error| error.to_string());
         drop(child);
         assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the lock of the seed cache after the drop");
+    }
+
+    /// G83 (c): the seed cache directory gets a cache directory tag when it is made, so that no scan of a build reads it.
+    #[tokio::test]
+    async fn the_seed_cache_is_tagged_when_it_is_made() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let cache_dir = dir.path().join(".ferrobase/cache");
+        let cache = SeedCache::new(&cache_dir);
+        drop(cache.lock(false).await.unwrap());
+        let tag = std::fs::read_to_string(cache_dir.join("CACHEDIR.TAG")).unwrap_or_default();
+        assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"), "the seed cache has no tag: {tag:?}");
     }
 
     /// N2: each input of the key changes it; a file that no seed reads does not.
@@ -873,6 +907,48 @@ mod tests {
 
         std::fs::write(base_app.path().join("packages/demo/README.md"), "A text that no seed reads.\n").unwrap();
         assert_eq!(key_of(base_app.path(), "test", 1000, "binary-a").await, base, "a file that no seed reads is not in the key");
+    }
+
+    /// N2b: the day of `seed.clock` is in the key: two days give two keys, one day the same key at each start.
+    #[tokio::test]
+    async fn the_key_follows_the_day() {
+        let app = app();
+        let registry = crate::serve_settings::registry().unwrap();
+        let start_of = |day: &str| {
+            let env = ferrobase_config::EnvValues::new(
+                std::collections::BTreeMap::from([("FERROBASE_SEED_CLOCK".to_string(), day.to_string())]),
+                std::collections::BTreeMap::new(),
+            );
+            let layers = Layers { env, ..Layers::default() };
+            on_start_of(None, app.path(), &layers, &registry, "test").unwrap().start_ms
+        };
+        let first = key_of(app.path(), "test", start_of("2026-03-15"), "binary-a").await;
+        let again = key_of(app.path(), "test", start_of("2026-03-15"), "binary-a").await;
+        let second = key_of(app.path(), "test", start_of("2026-03-16"), "binary-a").await;
+        assert_eq!(first, again, "one day gives one key");
+        assert_ne!(first, second, "two days give two keys");
+    }
+
+    /// `seed.utcOffsetMinutes` is in the key: offsets 0 and 60 give two keys, one offset the same key at each start.
+    #[tokio::test]
+    async fn the_key_follows_the_utc_offset() {
+        let app = app();
+        let registry = crate::serve_settings::registry().unwrap();
+        let on_of = |offset: &str| {
+            let env = ferrobase_config::EnvValues::new(
+                std::collections::BTreeMap::from([("FERROBASE_SEED_UTC_OFFSET_MINUTES".to_string(), offset.to_string())]),
+                std::collections::BTreeMap::new(),
+            );
+            let layers = Layers { env, ..Layers::default() };
+            on_start_of(None, app.path(), &layers, &registry, "test").unwrap()
+        };
+        let mut keys = Vec::new();
+        for offset in ["0", "60", "60"] {
+            let on = on_of(offset);
+            keys.push(key_at(app.path(), "test", on.start_ms, on.utc_offset_minutes, "binary-a").await);
+        }
+        assert_eq!(keys[1], keys[2], "one offset gives one key");
+        assert_ne!(keys[0], keys[1], "offsets 0 and 60 give two keys");
     }
 
     const TABLES: &str = "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -947,14 +1023,14 @@ mod tests {
         let assets = cycle.path().join("packages/demo/seed-assets");
         std::os::unix::fs::symlink(&assets, assets.join("again")).unwrap();
         let inputs = BackendInputs::load(cycle.path(), &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
-        assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").is_ok(), "a cycle is no error");
+        assert!(snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, 0, "b").is_ok(), "a cycle is no error");
 
         let out = app();
         let outside = ferrobase_testlog::private_tempdir();
         std::fs::write(outside.path().join("secret.txt"), b"x").unwrap();
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), out.path().join("packages/demo/seed-assets/leak.txt")).unwrap();
         let inputs = BackendInputs::load(out.path(), &[], RustPackages::default(), Arc::default(), NO_DATA, None).await.unwrap();
-        let error = snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, "b").unwrap_err();
+        let error = snapshot_key(&inputs, &SeedEnv::parse("test").unwrap(), 1, 0, "b").unwrap_err();
         assert!(error.to_string().contains("leak.txt"), "{error:#}");
     }
 
@@ -993,8 +1069,10 @@ mod tests {
         required: &[],
         listeners: &[],
         top_level_paths: &[],
+        exact_paths: &[],
         has_seed: false,
         wrapped_tables: &[],
+        audit: &[],
         ..ferrobase_pkg_fbtest::DECL
     };
 
@@ -1040,7 +1118,7 @@ mod tests {
         let with = app();
         let fbtest = inputs_with(with.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest::default())]).await;
         let env = SeedEnv::parse("test").unwrap();
-        let key = |inputs: &BackendInputs| snapshot_key(inputs, &env, 1000, "binary-a").unwrap();
+        let key = |inputs: &BackendInputs| snapshot_key(inputs, &env, 1000, 0, "binary-a").unwrap();
         assert_ne!(key(&base), key(&fbtest), "the Rust package is in the key");
         let again = app();
         let same = inputs_with(again.path(), vec![Arc::new(ferrobase_pkg_fbtest::Fbtest::default())]).await;

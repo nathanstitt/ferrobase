@@ -113,6 +113,63 @@ pub struct ClientParts {
     /// The help tokens of the package, by token name (`client.helpTokens`).
     #[serde(default)]
     pub help_tokens: BTreeMap<String, HelpTokenSource>,
+    /// The slots that the package declares (`client.slotTypes`): the type of each, `<path>#<Type>`, by slot name.
+    #[serde(default)]
+    pub slot_types: BTreeMap<String, String>,
+    /// The entries that the package gives to slots (`client.slots`), by `<definer>.<name>`.
+    #[serde(default, deserialize_with = "slots_of_input")]
+    pub slots: BTreeMap<String, Vec<SlotEntry>>,
+}
+
+/// One entry that a package gives to a slot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlotEntry {
+    /// The module path, relative to the package.
+    pub module: String,
+    /// The place in the slot; default 0.
+    #[serde(default)]
+    pub order: i64,
+}
+
+/// A value of `client.slots` as a manifest gives it: one entry or a list.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SlotValue {
+    One(SlotInput),
+    Many(Vec<SlotInput>),
+}
+
+/// An entry as a manifest gives it: a path, or an object.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SlotInput {
+    Path(String),
+    Entry(SlotEntry),
+}
+
+impl From<SlotInput> for SlotEntry {
+    fn from(input: SlotInput) -> Self {
+        match input {
+            SlotInput::Path(module) => SlotEntry { module, order: 0 },
+            SlotInput::Entry(entry) => entry,
+        }
+    }
+}
+
+/// Reads `client.slots` in each input form; the compiled form, a list of objects, is one of them.
+fn slots_of_input<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Vec<SlotEntry>>, D::Error> {
+    let values: BTreeMap<String, SlotValue> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .map(|(key, value)| {
+            let entries = match value {
+                SlotValue::One(input) => vec![input.into()],
+                SlotValue::Many(inputs) => inputs.into_iter().map(SlotEntry::from).collect(),
+            };
+            (key, entries)
+        })
+        .collect())
 }
 
 /// Where the value of a help token comes from (ruling 23): a `string` key of the package's own `config`.
@@ -501,10 +558,21 @@ fn check_peer_sources(ctx: &Ctx, peers: &BTreeMap<String, String>, sources: BTre
     Ok(sources)
 }
 
-/// `^[a-z][a-zA-Z0-9]{0,47}$`
+/// The most parts of a setting key (ruling 2 of plan mail-2).
+const MAX_KEY_PARTS: usize = 3;
+/// The most bytes of a setting key.
+const MAX_KEY_BYTES: usize = 48;
+
+/// 1 to 3 parts of `[a-z][a-zA-Z0-9]*` joined by `.`, at most 48 bytes (`relay.host`, `queue.perDomain`). The same form is
+/// in `is_package_key` of `ferrobase-config` (the registry) and in `is_setting_key` of `ferrobase-build` (help): neither
+/// crate depends on this one, so a change of the form changes all three.
 fn is_setting_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    key.len() <= 48 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+    key.len() <= MAX_KEY_BYTES
+        && key.split('.').count() <= MAX_KEY_PARTS
+        && key.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTreeMap<String, SecretKey>) -> Checked<()> {
@@ -512,7 +580,14 @@ pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, se
         if is_setting_key(key) {
             return Ok(());
         }
-        Err(ctx.err("manifest_key", section, format!("the key \"{}\" must match ^[a-z][a-zA-Z0-9]{{0,47}}$", clip(key))))
+        Err(ctx.err(
+            "manifest_key",
+            section,
+            format!(
+                "the key \"{}\" must be 1 to {MAX_KEY_PARTS} parts of [a-z][a-zA-Z0-9]* joined by \".\", at most {MAX_KEY_BYTES} bytes",
+                clip(key)
+            ),
+        ))
     };
     for (section, count) in [("config", config.len()), ("secrets", secrets.len())] {
         if count > MAX_ENTRIES {
@@ -546,6 +621,16 @@ pub(crate) fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, se
     }
     if let Some(key) = config.keys().find(|key| secrets.contains_key(*key)) {
         return Err(ctx.err("manifest_key", &format!("secrets.{key}"), "a key is in config and in secrets"));
+    }
+    // The registry refuses this at the start too; the check here shows it at build time (ruling 2 of plan mail-2).
+    let keys: Vec<(&str, &String)> = config.keys().map(|key| ("config", key)).chain(secrets.keys().map(|key| ("secrets", key))).collect();
+    for (section, inner) in &keys {
+        if let Some((_, outer)) =
+            keys.iter().find(|(_, outer)| inner.strip_prefix(outer.as_str()).is_some_and(|rest| rest.starts_with('.')))
+        {
+            let message = format!("the key \"{}\" is below the key \"{}\", which holds a value", clip(inner), clip(outer));
+            return Err(ctx.err("manifest_key", &format!("{section}.{inner}"), message));
+        }
     }
     Ok(())
 }
@@ -654,6 +739,93 @@ fn check_help_tokens(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, 
     Ok(())
 }
 
+/// The most slots that a package declares, and the most slot keys that it gives entries to.
+const MAX_SLOTS: usize = 64;
+/// The most entries that a package gives to one slot.
+const MAX_SLOT_ENTRIES: usize = 16;
+/// The bound of `order` of a slot entry, each way.
+const MAX_SLOT_ORDER: i64 = 1_000_000;
+
+/// `^[a-z][a-zA-Z0-9]{0,63}$`: the name rule of RPC names and registries.
+fn is_slot_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 64 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+}
+
+/// `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`: the name of an exported type. `ferrobase types` checks it again before the name
+/// enters TypeScript.
+#[must_use]
+pub fn is_type_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 128
+        && matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+}
+
+/// A file of the package that a slot names: the rule of a settings `component`, and no empty part (`a//b`, `a/`).
+fn is_client_file(text: &str) -> bool {
+    is_component(text) && !has_hidden_part(text) && !text.split('/').any(str::is_empty)
+}
+
+fn check_slot_types(ctx: &Ctx, slot_types: &BTreeMap<String, String>) -> Checked<()> {
+    if slot_types.len() > MAX_SLOTS {
+        return Err(ctx.err("manifest_client", "client.slotTypes", format!("more than {MAX_SLOTS} slots")));
+    }
+    for (name, target) in slot_types {
+        let field = format!("client.slotTypes.{}", clip(name));
+        let message = if !is_slot_name(name) {
+            "a slot name must match ^[a-z][a-zA-Z0-9]{0,63}$"
+        } else if !target.split_once('#').is_some_and(|(path, type_name)| is_client_file(path) && is_type_name(type_name)) {
+            "a slot type is <path>#<Type>: a file of the package and the name of a type that it exports"
+        } else {
+            continue;
+        };
+        return Err(ctx.err("manifest_client", &field, message));
+    }
+    Ok(())
+}
+
+/// `<definer>.<name>`: a package name and a slot name.
+fn is_slot_key(key: &str) -> bool {
+    key.split_once('.').is_some_and(|(definer, name)| PackageName::parse(definer).is_ok() && is_slot_name(name))
+}
+
+fn check_slots(ctx: &Ctx, slots: &BTreeMap<String, Vec<SlotEntry>>) -> Checked<()> {
+    if slots.len() > MAX_SLOTS {
+        return Err(ctx.err("manifest_client", "client.slots", format!("more than {MAX_SLOTS} slot keys")));
+    }
+    for (key, entries) in slots {
+        let field = format!("client.slots.{}", clip(key));
+        if !is_slot_key(key) {
+            return Err(ctx.err(
+                "manifest_client",
+                &field,
+                "a slot key is <package>.<name>, and the name must match ^[a-z][a-zA-Z0-9]{0,63}$",
+            ));
+        }
+        if !(1..=MAX_SLOT_ENTRIES).contains(&entries.len()) {
+            return Err(ctx.err("manifest_client", &field, format!("a slot key needs 1 to {MAX_SLOT_ENTRIES} entries")));
+        }
+        let mut seen = BTreeSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let (part, message) = if !is_client_file(&entry.module) {
+                (
+                    "module",
+                    "a module is 1 to 255 bytes of A-Z, a-z, 0-9, _, ., / and -, with no leading / and no part that starts with . or is node_modules",
+                )
+            } else if !seen.insert(entry.module.as_str()) {
+                ("module", "a module is given two times for one slot")
+            } else if !(-MAX_SLOT_ORDER..=MAX_SLOT_ORDER).contains(&entry.order) {
+                ("order", "an order is -1000000 to 1000000")
+            } else {
+                continue;
+            };
+            return Err(ctx.err("manifest_client", &format!("{field}[{index}].{part}"), message));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
     if client.settings.len() > MAX_ENTRIES {
@@ -665,6 +837,8 @@ pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<St
         }
     }
     check_help_tokens(ctx, client, config)?;
+    check_slot_types(ctx, &client.slot_types)?;
+    check_slots(ctx, &client.slots)?;
     if let Some(nav) = &client.nav {
         if !is_label(&nav.label) {
             return Err(fail("client.nav.label", "a label is 1 to 64 characters"));

@@ -113,6 +113,18 @@ const ALLOWED: &[Allowed] = &[
         reason: "The worker is a separate process for one conversion that then exits; no org shares it.",
     },
     Allowed {
+        path: "crates/ferrobase-data/src/audit.rs",
+        item: "PASSES",
+        class: Class::Nature,
+        reason: "A thread local count of the audit passes that the core holds around its own statements: it holds no org data and ends with the statement.",
+    },
+    Allowed {
+        path: "crates/ferrobase-data/src/audit.rs",
+        item: "REFUSED",
+        class: Class::Nature,
+        reason: "A thread local flag of a refused write of the audit log, cleared when a write transaction begins: it holds no org data.",
+    },
+    Allowed {
         path: "crates/ferrobase-data/src/authorizer.rs",
         item: "STATEMENT_LAYERS",
         class: Class::Nature,
@@ -223,6 +235,24 @@ const ALLOWED: &[Allowed] = &[
         reason: "The panic hook of a build tool: a build tool holds no org data.",
     },
     Allowed {
+        path: "crates/ferrobase-router/src/helper/mod.rs",
+        item: "umask",
+        class: Class::Nature,
+        reason: "Plan 9-2, ruling 35: the root helper is its own process and sets its umask to 077 at its start, in its real mode only; it holds no org data.",
+    },
+    Allowed {
+        path: "crates/ferrobase-router/src/main.rs",
+        item: "umask",
+        class: Class::Nature,
+        reason: "Plan 9-2, ruling 3: the router binary is its own process and sets its umask to 077 first, so each file that it makes is of its own uid only; it holds no org data.",
+    },
+    Allowed {
+        path: "crates/ferrobase-router/src/main.rs",
+        item: "init",
+        class: Class::Nature,
+        reason: "Plan 9-2, ruling 35: the root helper process has one stderr subscriber (journald), set once at its start; it holds no org data.",
+    },
+    Allowed {
         path: "crates/ferrobase-sync/src/test_support.rs",
         item: "NEXT",
         class: Class::TestOnly,
@@ -244,7 +274,7 @@ const ALLOWED: &[Allowed] = &[
         path: "crates/ferrobase/src/lib.rs",
         item: "umask",
         class: Class::Nature,
-        reason: "The umask is per process: secure_data_dir_as sets it for the process.",
+        reason: "The umask is per process: secure_data_dir_as and lock_data_dir_checked set it (077) for the process.",
     },
     Allowed { path: "crates/ferrobase/src/lib.rs", item: "EARLY_HANGUPS", class: Class::Nature, reason: "Signals are per process." },
     Allowed {

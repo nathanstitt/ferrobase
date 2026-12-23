@@ -719,6 +719,26 @@ fn a_listener_request_outside_a_listener_call_is_unavailable_here() {
     assert_eq!(conn.written(), r#"{"done":true}"#);
 }
 
+/// A listener call has no read of the audit log (the read of the audit log by managers, Task 4): also with an identity,
+/// it has no `ctx.auth`, and the raw request `auth.events` is `unavailable_here`. The service is never called.
+#[test]
+fn a_listener_call_has_no_read_of_the_audit_log() {
+    let raw = r#"JSON.parse(await __test.request(JSON.stringify({ op: 'auth.events', h: 1 })))"#;
+    let server = server(&on_frame(&format!(
+        "if (line.startsWith('AUTH ')) {{ await ctx.authenticate(line.slice(5)); await ctx.write('OK'); return }}
+const answer = {raw}
+await ctx.write(JSON.stringify({{ auth: ctx.auth === undefined, user: ctx.user !== null, code: answer.error.code }}))"
+    )));
+    let events = Arc::new(support::RecordingEvents::default());
+    server.pool.attach_auth_events(events.clone());
+    let mut conn = server.conn();
+    server.call(&mut conn, "AUTH alice-token").unwrap();
+    assert_eq!(conn.written(), "OK");
+    server.call(&mut conn, "EVENTS").unwrap();
+    assert_eq!(conn.written(), r#"{"auth":true,"user":true,"code":"unavailable_here"}"#);
+    assert!(events.calls().is_empty(), "a listener call never reaches the service");
+}
+
 /// Fix L, the table of the two `db`s of the README: the imported `db` throws `unavailable_here` in a listener, also after
 /// `ctx.authenticate`, and Rust refuses a raw request of the global view there. The twin: a job serves the same raw text.
 #[test]
@@ -822,7 +842,7 @@ listeners.define('notes.other', { port: 7001, onConnect: () => ({ state: 'other'
             let call = TopCall {
                 target: TopTarget::Listener { name, index },
                 input: input.to_string(),
-                origin: Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+                origin: Origin::new(String::new(), None),
                 limit: HOUR,
                 job: None,
                 route: None,

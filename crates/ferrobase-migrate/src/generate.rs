@@ -185,15 +185,15 @@ use ferrobase_data::{CollectionName, Field, FieldType, MAX_DATE, MAX_INT, Packag
 use crate::{
     compare::{Difference, compare},
     ddl::{
-        DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement,
-        index_statements, range_check, schema_field, schema_index, search_statements, seq_index_name, seq_index_statement,
+        DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definition, column_definitions, create_table_statement,
+        index_statement, index_statements, range_check, schema_field, schema_index, search_statements, seq_index_name, seq_index_statement,
         shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape, yjs_check,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
     file_steps::{FileField, FileStep},
     lex::{self, TokenKind},
     read::ShapeError,
-    shape::{Column, IndexShape, ObjectKind, SchemaObject, SearchObject, Shape, Table},
+    shape::{Column, IndexShape, ObjectKind, SchemaObject, SearchObject, Shape, Table, USERS_TABLE},
     sql::{LiteralError, ident, literal},
 };
 
@@ -301,6 +301,15 @@ pub enum GenerateError {
         from: String,
         /// The new kind.
         to: String,
+    },
+    /// A change of a column of `users` that an app migration cannot make: only a new extra field (and, with
+    /// `--allow-drop`, a removed one) is a change of the app.
+    #[error("users.ts: {reason}")]
+    AppUsersChange {
+        /// The field (the column of `users`); empty for a change that is in no column.
+        field: String,
+        /// What differs, and what to do.
+        reason: String,
     },
     /// A backfill value or an enum value has no SQL literal.
     #[error("{flag}: the value cannot be written as SQL")]
@@ -422,23 +431,151 @@ pub fn generate_part(
     }))
 }
 
-/// Maps the short names of decisions to the tables of the package.
+/// Writes the next migration of the app (`<app>/migrations`) from `current`, the shape that every migration so far
+/// makes, and `schema`, whose `users` has the extra fields of `users.ts`. A column of `users` that the schema no longer
+/// has (a removed extra field) needs `--allow-drop users.<field>`: `ALTER TABLE "users" DROP COLUMN` in the up, and
+/// `ALTER TABLE "users" ADD COLUMN` with its old definition in the down. Then `ALTER TABLE "users" ADD COLUMN` for each
+/// extra field that the table does not have, and `ALTER TABLE "users" DROP COLUMN` in its down. Each group is in name
+/// order, and the down is in the reverse order of the up. `None` when `users` agrees. It never rebuilds `users`: a
+/// rebuild drops the auth triggers of the table and each column that it does not copy.
+///
+/// # Errors
+///
+/// [`GenerateError::NeedsDecision`] for a removed field with no `--allow-drop`; [`GenerateError::AppUsersChange`] for any
+/// other difference of `users` (a field whose type, default, `required` or check changes: drop the field and add a new
+/// one); [`GenerateError::Unmatched`] for a rename; an error of a decision that matches nothing; and a schema whose DDL
+/// cannot be made.
+pub fn generate_app_users(current: &Shape, schema: &Schema, decisions: &Decisions) -> Result<Option<Migration>, GenerateError> {
+    let wanted = wanted_shape(schema).map_err(GenerateError::Shape)?;
+    let (current, wanted) = (current.users_table(), wanted.users_table());
+    if let Some((from, to)) = decisions.renames.first() {
+        return Err(GenerateError::Unmatched {
+            flag: rename_flag(from, to),
+            reason: "the app's migrations do not rename a field of users: drop the field and add a new one".into(),
+        });
+    }
+    let app = PackageName::app();
+    let names = Names(&app);
+    let choices = resolve(decisions, &current, &wanted, schema, &names)?;
+    let allowed = |column: &str| {
+        choices.explicit.as_ref().is_some_and(|explicit| explicit.drop_columns.contains(&(USERS_TABLE.to_string(), column.to_string())))
+    };
+    let (mut added, mut dropped, mut needed) = (Vec::new(), Vec::new(), Vec::new());
+    for difference in compare(&current, &wanted) {
+        let change = |field: &str, reason: String| GenerateError::AppUsersChange { field: field.to_string(), reason };
+        match &difference {
+            Difference::ColumnMissing { column, .. } if schema.app_user_fields().contains(column) => added.push(column.clone()),
+            // Every built-in column is in the schema, so a column that the schema does not declare is a removed extra field.
+            Difference::ColumnExtra { column, .. } if allowed(column) => dropped.push(column.clone()),
+            Difference::ColumnExtra { column, .. } => {
+                let path = names.path(USERS_TABLE, Some(column));
+                let alternatives = vec![Alternative {
+                    flags: vec![format!("--allow-drop {path}")],
+                    explanation: format!("the field {path} is removed with its values"),
+                }];
+                needed.push(Needed { path, reason: "users.ts no longer has this field".into(), alternatives });
+            }
+            Difference::ColumnChanged { column, .. } => {
+                return Err(change(
+                    column,
+                    format!("{difference}; the app's migrations do not change a field of users: drop the field and add a new one"),
+                ));
+            }
+            Difference::ColumnMissing { column, .. } => return Err(change(column, difference.to_string())),
+            _ => return Err(change("", difference.to_string())),
+        }
+    }
+    if !needed.is_empty() {
+        return Err(GenerateError::NeedsDecision(needed));
+    }
+    choices.check_used(&Used::default())?;
+    if added.is_empty() && dropped.is_empty() {
+        return Ok(None);
+    }
+    added.sort();
+    dropped.sort();
+    let mut up = Vec::new();
+    let mut down = Vec::new();
+    let mut loses_on_up = Vec::new();
+    let mut loses_on_down = Vec::new();
+    let mut files_on_up = Vec::new();
+    let mut files_on_down = Vec::new();
+    let mut omitted = None;
+    for column in &dropped {
+        let old = current.tables.get(USERS_TABLE).and_then(|table| table.column(column)).ok_or_else(|| GenerateError::AppUsersChange {
+            field: column.clone(),
+            reason: format!("the table users has no column {column}"),
+        })?;
+        up.push(format!("ALTER TABLE {} DROP COLUMN {};", ident(USERS_TABLE), ident(column)));
+        loses_on_up.push(format!("{USERS_TABLE}.{column}"));
+        if is_file_column(old)
+            && let Some(file_field) = names.file_field(USERS_TABLE, column)
+        {
+            files_on_up.push(FileStep::Free(file_field));
+        }
+        if !shape_column_addable(old) {
+            omitted.get_or_insert_with(|| format!("the column users.{column} cannot be added back with ALTER TABLE ADD COLUMN"));
+            continue;
+        }
+        let definition = shape_column_definition(USERS_TABLE, old, false).map_err(GenerateError::Ddl)?;
+        down.push(format!("ALTER TABLE {} ADD COLUMN {definition};", ident(USERS_TABLE)));
+    }
+    for column in &added {
+        let field = schema_field(schema, USERS_TABLE, column).ok_or_else(|| GenerateError::AppUsersChange {
+            field: column.clone(),
+            reason: format!("the schema has no field {column} of users"),
+        })?;
+        let definition = column_definition(USERS_TABLE, column, field).map_err(GenerateError::Ddl)?;
+        up.push(format!("ALTER TABLE {} ADD COLUMN {definition};", ident(USERS_TABLE)));
+        loses_on_down.push(format!("{USERS_TABLE}.{column}"));
+        if let (FieldType::File(_), Some(file_field)) = (&field.field_type, names.file_field(USERS_TABLE, column)) {
+            files_on_down.push(FileStep::Free(file_field));
+        }
+    }
+    // The down undoes the up in the reverse order: the added columns go first, then the dropped ones come back.
+    let mut statements: Vec<String> =
+        added.iter().rev().map(|column| format!("ALTER TABLE {} DROP COLUMN {};", ident(USERS_TABLE), ident(column))).collect();
+    down.reverse();
+    statements.extend(down);
+    tracing::debug!(added = added.len(), dropped = dropped.len(), "generated a migration of the app");
+    Ok(Some(Migration {
+        up,
+        down: omitted.map_or(Down::Statements(statements), Down::Omitted),
+        loses_on_up,
+        loses_on_down,
+        reads_json_on_down: Vec::new(),
+        fills: Vec::new(),
+        down_fills: Vec::new(),
+        files_on_up,
+        files_on_down,
+    }))
+}
+
+/// Maps the short names of decisions to the tables of the package. The app's tables are built-in tables (`users`), so
+/// its names are those of the built-in package.
 struct Names<'a>(&'a PackageName);
 
 impl Names<'_> {
+    /// True when the tables have no package prefix: the built-in package and the app.
+    fn unprefixed(&self) -> bool {
+        self.0.is_builtin() || self.0.is_app()
+    }
+
     fn table(&self, collection: &str) -> String {
-        if self.0.is_builtin() { collection.to_string() } else { format!("{}_{collection}", self.0) }
+        if self.unprefixed() { collection.to_string() } else { format!("{}_{collection}", self.0) }
     }
 
     fn path(&self, table: &str, column: Option<&str>) -> Path {
         let prefix = format!("{}_", self.0);
-        let collection = if self.0.is_builtin() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
+        let collection = if self.unprefixed() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
         Path { collection: collection.to_string(), field: column.map(str::to_string) }
     }
 
     /// The `file` field of a column, by the collection address that the references of files use.
     fn file_field(&self, table: &str, column: &str) -> Option<FileField> {
-        let collection = CollectionName::new(self.0, &self.path(table, None).collection).ok()?;
+        // No collection name is made of the app: its tables are built-in collections.
+        let owner = if self.0.is_app() { PackageName::builtin() } else { self.0.clone() };
+        let collection = CollectionName::new(&owner, &self.path(table, None).collection).ok()?;
         Some(FileField { collection, field: column.to_string() })
     }
 }

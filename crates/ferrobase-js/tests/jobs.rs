@@ -147,7 +147,7 @@ impl Server {
     }
 
     fn enqueue_with(&self, name: &str, payload: &str, key: Option<&str>, delay_ms: i64) -> String {
-        let origin = Origin { request_id: "jobs-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("jobs-test".to_string(), None);
         let job = NewJob {
             package: "notes".to_string(),
             name: name.to_string(),

@@ -353,8 +353,12 @@ fn refused(code: &'static str, message: String, field: Option<String>) -> RawFai
     RawFailure::Refused(DbError { code, message, field, reason: None })
 }
 
+/// The refusal of an action of the allow-list or of a layer of the connection: `audit_read_only` for a write of the audit
+/// log, else `forbidden_sql`.
 fn forbidden(message: impl Into<String>) -> RawFailure {
-    refused("forbidden_sql", message.into(), None)
+    let message = message.into();
+    let code = if crate::audit::is_read_only_refusal(&message) { crate::audit::AUDIT_READ_ONLY } else { "forbidden_sql" };
+    refused(code, message, None)
 }
 
 /// What the authorizer saw while a statement was prepared.
@@ -382,6 +386,12 @@ struct Seen {
 /// private tables of the auth crate through its triggers only (see [`auth_trigger`]). A refused write that a trigger
 /// does names that trigger: the statement of server code does not name the table.
 fn writable(table: &str, database: Option<&str>, accessor: Option<&str>, prepared: bool, auth_triggers: &[&str]) -> Result<(), String> {
+    // The audit log is a table of core, which the peer check lets through: only the core writes it (design 4.4), also from
+    // a trigger that the statement runs. Load-bearing second line: the layer of the connection (`audit::read_only_layer`)
+    // refuses the same write, and this check holds if a later change of that layer misses a case. Keep both.
+    if table.eq_ignore_ascii_case(crate::audit::AUDIT_COLLECTION) {
+        return Err(crate::audit::READ_ONLY_MESSAGE.to_string());
+    }
     if database != Some("main") {
         return Err(format!("raw SQL cannot write the table \"{table}\": it is not in the main database"));
     }
@@ -528,7 +538,7 @@ impl PeerCheck {
             Some(_) => access.relates_to_any(&table, &self.written) || self.written.contains(index_base(&table)),
         };
         if !allowed {
-            let owner = access.owner_of(table_name).map(PackageName::as_str).unwrap_or_default();
+            let owner = access.owner_of(table_name).map_or_default(PackageName::as_str);
             return Some(format!(
                 "{} of the package \"{acting}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
                 self.what
@@ -1028,7 +1038,7 @@ pub fn run_unstamped(
     timer: &Arc<dyn HookTimer>,
     scope: Option<(&SqlScope, &TriggerMap)>,
 ) -> Result<Vec<SqlRow>, DbError> {
-    let end = Deadline { at, real: at, limit: Limit::DbTransaction };
+    let end = Deadline { at, real: at, limit: Limit::DbTransaction, cpu: None };
     prepare_raw(conn, text, values, end, timer, None, &[], scope).and_then(|prepared| prepared.run(None)).map_err(RawFailure::into_db_error)
 }
 
@@ -1127,6 +1137,7 @@ pub(crate) fn run_sql_command(
     crate::database::origin_mark(&command.origin, tools.marks)
         .and_then(|mark| crate::database::write_mark(&tx, mark, seq, at))
         .map_err(|error| DbError::from(&error))?;
+    let actor = crate::audit::AuditActor::of(&command.origin);
     let seq = finish_batch(
         tx,
         feed,
@@ -1136,6 +1147,7 @@ pub(crate) fn run_sql_command(
         crate::database::StoredAnswer::default(),
         Some((end, tools.timer.as_ref())),
         command.claim.as_deref(),
+        tools.audit(schema, &actor),
     )
     .map_err(|error| DbError::from(&error))?;
     Ok((Some(seq), rows))

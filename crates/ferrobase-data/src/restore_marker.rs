@@ -45,7 +45,7 @@ impl CutRestore {
     #[must_use]
     pub fn render_with_aside(set: &str, replace: bool, pre_migration: bool, aside: Option<&str>) -> String {
         let from = if pre_migration { "pre-migration" } else { "target" };
-        let aside = aside.map(|name| format!("aside={name}\n")).unwrap_or_default();
+        let aside = aside.map_or_default(|name| format!("aside={name}\n"));
         format!("{set}\nreplace={replace}\nfrom={from}\n{aside}")
     }
 

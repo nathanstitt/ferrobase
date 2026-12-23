@@ -4,7 +4,8 @@
   assert-log.py wait <file> <after line> <regex> <pid> [<stop regex>] [--guard=<seconds>]
       Waits until a line after line number <after line> (counted from 1) of a file that a process <pid> writes
       matches <regex>, and prints its line number (exit 0). The wait is on events (kqueue: the file grows, the
-      process ends); exit 1 when the process ends first, exit 2 when a line matches the stop regex first. With no
+      process ends); exit 1 when the process ends first, exit 2 when a line matches the stop regex first, exit 5
+      ("log file missing" on stderr) when the file cannot be opened. With no
       guard there is no time limit. --guard is a hang guard for a wait on a reader that can lose a line (the live
       device log): exit 4, with the regex that no line matched, when no event gave a result in that time. It is
       not a time limit of a check. (The emulator's boot line; the hang line of the OTA spike.)
@@ -65,6 +66,10 @@ def read_lines(path):
         return handle.read().split('\n')[:-1]  # the last part has no line feed yet
 
 
+class NoFile(Exception):
+    """The file of `wait` cannot be opened (it does not exist yet, or no access)."""
+
+
 class HangGuard(Exception):
     """The hang guard of `wait` ended the wait: no event gave a result in its time."""
 
@@ -74,8 +79,11 @@ def wait_for(path, pids, test, guard=None):
     (None, pid) when one of the processes `pids` ends first (the file is read one more time then). With `guard`
     (seconds), raises HangGuard when neither comes in that time: a guard against a hang, not a time limit of a
     check (the caller's failure names the event that did not come)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as error:
+        raise NoFile(error.strerror) from error
     queue = select.kqueue()
-    fd = os.open(path, os.O_RDONLY)
     try:
         queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
                                      select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
@@ -119,6 +127,10 @@ WAIT_STOPPED = 2
 WAIT_GUARD = 4
 
 
+# The exit of `wait` when the file cannot be opened (a missing file is not "the process ended first").
+WAIT_NO_FILE = 5
+
+
 def cmd_wait(path, after, pattern, pid, stop=None, guard=None):
     after = int(after)
     regex = re.compile(pattern)
@@ -134,6 +146,9 @@ def cmd_wait(path, after, pattern, pid, stop=None, guard=None):
 
     try:
         found, _ = wait_for(path, [int(pid)], test, guard)
+    except NoFile as error:
+        print(f'log file missing: {path}: {error}', file=sys.stderr)
+        sys.exit(WAIT_NO_FILE)
     except HangGuard:
         print(f'hang guard: no line matched /{pattern}/ in {guard:g} s, and the process {pid} still runs',
               file=sys.stderr)

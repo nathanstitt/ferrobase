@@ -28,11 +28,12 @@ struct DisableBody {
     reason: String,
 }
 
-/// The answer of a refusal of the handle: 409 for `last_owner` and `last_superuser`, 404 for `not_found`, 400 for
-/// `invalid_request`, else 500.
+/// The answer of a refusal of the handle: 409 for `last_owner`, `last_superuser` and `user_deleted`, 403 for
+/// `user_delete_refused` (core spec 6a), 404 for `not_found`, 400 for `invalid_request`, else 500.
 fn refused(error: &PackageError) -> Response {
     let status = match error.code {
-        "last_owner" | "last_superuser" => StatusCode::CONFLICT,
+        "last_owner" | "last_superuser" | "user_deleted" => StatusCode::CONFLICT,
+        "user_delete_refused" => StatusCode::FORBIDDEN,
         "not_found" => StatusCode::NOT_FOUND,
         "invalid_request" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -59,5 +60,26 @@ async fn admins(State(cx): State<Arc<PackageContext>>) -> Response {
     match users.admins().await {
         Ok(ids) => Json(json!({ "admins": ids })).into_response(),
         Err(error) => refused(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The status of each code of the handle, the codes of core spec 6a included. The twin: an unknown code is 500.
+    #[test]
+    fn each_refusal_has_its_status() {
+        for (code, status) in [
+            ("last_owner", StatusCode::CONFLICT),
+            ("last_superuser", StatusCode::CONFLICT),
+            ("user_deleted", StatusCode::CONFLICT),
+            ("user_delete_refused", StatusCode::FORBIDDEN),
+            ("not_found", StatusCode::NOT_FOUND),
+            ("invalid_request", StatusCode::BAD_REQUEST),
+            ("storage", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            assert_eq!(refused(&PackageError { code, message: String::new() }).status(), status, "{code}");
+        }
     }
 }
