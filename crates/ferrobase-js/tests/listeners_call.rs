@@ -722,7 +722,7 @@ fn a_listener_request_outside_a_listener_call_is_unavailable_here() {
 /// A listener call has no read of the auth event log (the read of the auth event log by managers, Task 4): also with an identity,
 /// it has no `ctx.auth`, and the raw request `auth.events` is `unavailable_here`. The service is never called.
 #[test]
-fn a_listener_call_has_no_read_of_the_audit_log() {
+fn a_listener_call_has_no_read_of_the_auth_event_log() {
     let raw = r#"JSON.parse(await __test.request(JSON.stringify({ op: 'auth.events', h: 1 })))"#;
     let server = server(&on_frame(&format!(
         "if (line.startsWith('AUTH ')) {{ await ctx.authenticate(line.slice(5)); await ctx.write('OK'); return }}

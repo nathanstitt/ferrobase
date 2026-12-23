@@ -292,7 +292,7 @@ fn the_caller_is_read_again_first() {
 
 /// T6: `ctx.admin` has no read of the auth event log: its only member is `db`; `ctx.auth` has `events` only.
 #[test]
-fn ctx_admin_has_no_read_of_the_audit_log() {
+fn ctx_admin_has_no_read_of_the_auth_event_log() {
     let server = server();
     assert_eq!(server.get("/admin-auth", Some(caller("manager", "admin"))), json!({ "admin": ["db"], "auth": ["events"] }));
 }
