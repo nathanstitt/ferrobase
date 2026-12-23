@@ -24,6 +24,7 @@
 //! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
 
 mod after;
+pub mod auth_events;
 mod bundle;
 mod bytes;
 mod call;

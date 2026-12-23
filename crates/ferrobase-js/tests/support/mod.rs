@@ -764,3 +764,40 @@ pub fn spawn_call(
 pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: &str) -> Result<String, CallError> {
     within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
 }
+
+/// The read of the audit log of the tests of `ctx.auth.events`: it records each call (the caller and the filter), and
+/// answers a caller of the role `admin` with one row and each other caller `forbidden`, as the binary does for a manager
+/// and a member.
+#[derive(Default)]
+pub struct RecordingEvents {
+    calls: Mutex<Vec<(ferrobase_js::RouteIdentity, ferrobase_js::auth_events::AuthEventsFilter)>>,
+}
+
+impl RecordingEvents {
+    /// The calls so far, in order.
+    pub fn calls(&self) -> Vec<(ferrobase_js::RouteIdentity, ferrobase_js::auth_events::AuthEventsFilter)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ferrobase_js::auth_events::AppAuthEvents for RecordingEvents {
+    fn events(
+        &self,
+        caller: ferrobase_js::RouteIdentity,
+        filter: ferrobase_js::auth_events::AuthEventsFilter,
+    ) -> ferrobase_js::auth_events::AuthEventsFuture {
+        let admin = caller.user.role == "admin";
+        let user = caller.user.id.to_string();
+        self.calls.lock().unwrap().push((caller, filter));
+        Box::pin(async move {
+            if admin {
+                Ok(serde_json::json!({ "events": [{ "id": 7, "event": "sign_in", "user": user }], "next": null }))
+            } else {
+                Err(ferrobase_js::auth_events::AuthEventsRefusal {
+                    code: "forbidden",
+                    message: "only a superuser or a manager can read the audit log".to_string(),
+                })
+            }
+        })
+    }
+}
