@@ -832,11 +832,15 @@ Commit: `bench: read SQL as a user through the real API`.
 
 ## Owner decisions
 
-1. Option A (weighted places, Tasks 9-10, this plan) or Option B (a raised call takes one place; the thread budget of
-   `--shared-thread-memory-mb` can be passed by up to `places × (max − 16 MiB)`). Option B saves Task 9 and keeps a
-   memory risk on a loaded server.
-2. Whether a package may raise its route heap with no operator grant (this plan: the operator maximum is the only gate,
-   no per-package grant line as for `sql`).
+Answered by the controller (owner away), 2026-12-22:
+
+1. Option A: weighted places, no overcommit.
+2. The gate is the operator maximum alone (a memory raise is a resource limit, not a right); no grant line.
+3. `caseless = "=0.2.2"` as a direct workspace dependency: accepted.
+4. **Split.** PR 1 (this branch) ships G13 WITHOUT Tasks 8-10: `read.all` is bounded by the normal call heap
+   (`shared_call_memory_bytes`), with no fixed row count; large results stream. Task 11 reads the call memory from the
+   pool settings, not from `Outside::memory_bytes`. Tasks 8-10 are PR 2 of this lane, on a new branch from `main` right
+   after the merge of PR 1; PR 2 then makes `read.all` use the raised route limit. PR 1 order: Tasks 1-7, 11, 12, 13.
 
 Not owner items (opus pass): the write-keyword pass, three-valued folding, test entries, the `UserReadDb` type, the
 manifest serde form and the client test config are controller rulings (19-30). The direct dependency `caseless`
