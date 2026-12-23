@@ -3,8 +3,9 @@
 //! fingerprint, and the refusal of `userId` (plan Task 19). No test waits on time.
 use std::sync::Arc;
 
+use ferrobase_data::UserId;
 use ferrobase_sync::{
-    auth::{AuthRefusal, SessionKind},
+    auth::{AuthRefusal, CLOSE_SESSION_ENDED, SessionKind, Sockets},
     limits::{HubConfig, Limits},
     test_support::{Client, TestAuthenticator, TestServer, start, start_with_config, test_id},
 };
@@ -189,6 +190,46 @@ async fn token_frame() {
         still_open(&mut client).await;
     }
     assert_eq!(authenticator(&server).issued().len(), 2, "no token for a refused frame");
+}
+
+/// A turn after a revoke fails closed but keeps an auth refusal with a frame id: it tells the client why it closes.
+/// Held step: the turn of a `token` frame that the authenticator refuses (`invalid_token`) waits at its close check; the
+/// user ends. The client gets the `error` of the frame, then the hub's close 4003 (not the 4002 of the refusal).
+#[tokio::test]
+async fn a_turn_after_a_revoke_keeps_an_auth_refusal_of_a_frame() {
+    let server = serve().await;
+    let alice = test_id("alice");
+    let token = TestAuthenticator::token(&alice);
+    let (mut client, _) = Client::connect_with_token(server.port, &token).await;
+    let gate = server.hub.hold_turn_sends().await;
+    authenticator(&server).refuse(&token, AuthRefusal::InvalidToken);
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    server.hub.until("the token turn at the close check", |hub| hub.turns_at_send() == 1).await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(alice));
+    drop(gate);
+    let refused = client.next().await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+        (Some("error"), Some("invalid_token"), Some("t1")),
+        "{refused}"
+    );
+    assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
+}
+
+/// The twin of [`a_turn_after_a_revoke_keeps_an_auth_refusal_of_a_frame`]: an `error` with a frame id that is not an
+/// auth refusal (a `sub` of a collection that does not exist) is dropped after a revoke. The client gets only the close.
+#[tokio::test]
+async fn a_turn_after_a_revoke_drops_an_error_that_is_not_an_auth_refusal() {
+    let server = serve().await;
+    let alice = test_id("alice");
+    let (mut client, _) = Client::connect_with_token(server.port, &TestAuthenticator::token(&alice)).await;
+    let gate = server.hub.hold_turn_sends().await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/nothing", "where": null})).await;
+    server.hub.until("the sub turn at the close check", |hub| hub.turns_at_send() == 1).await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(alice));
+    drop(gate);
+    let first = client.next_or_close().await;
+    assert_eq!(first, Err(Some(CLOSE_SESSION_ENDED)), "{first:?}");
 }
 
 /// D11: the connection stays open while the session is live; the end of the `hello` token's life does not close it.

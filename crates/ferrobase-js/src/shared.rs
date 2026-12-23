@@ -91,6 +91,13 @@ pub enum TopTarget {
         /// The entry of the function.
         entry: crate::rpc::FunctionEntry,
     },
+    /// The function of `pages.frameAncestors`: the entry of the table of page patterns that the page path matched. The
+    /// attempt compares it with the entry at its index in the table of the generation of its place, and fails closed on
+    /// any difference.
+    FrameAncestors {
+        /// The entry of the match: the page pattern and the index of the registration.
+        entry: crate::RouteEntry,
+    },
     /// The function of a rule of `channels.define`: the index of its registration, and the channel and the use that the
     /// lookup found it for. The attempt compares them with the registration at that index in the table of the generation
     /// of its place, and fails closed on any difference.
@@ -299,6 +306,7 @@ struct AttachedServices {
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
     auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
@@ -1414,6 +1422,14 @@ impl Place {
                 }
                 CallTarget::Rpc { index: entry.index }
             }
+            // The same rule: the registration at the index has the page pattern that the page path matched.
+            TopTarget::FrameAncestors { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.frame.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("frame ancestors {}", entry.pattern.text()))));
+                }
+                CallTarget::FrameAncestors { index: entry.index }
+            }
             // The same rule: the registration at the index is the function of this rule of this channel.
             TopTarget::ChannelRule { index, of } => {
                 let held = self.generation.registrations.all.get(*index).and_then(|registration| registration.channel_rule.as_ref());
@@ -1499,7 +1515,11 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services, call, &call_package);
+        let cancels = crate::user_reads::ReadCancels::default();
+        let context = self.side_context(services, call, &call_package, cancels.clone());
+        // The reads as a user of this call (`ctx.db.read`, ruling 3 of plan user-sql-read), beside its writer scope. Their
+        // drop at the end of the attempt ends each read: it rolls back and gives its reader back to the pool.
+        let mut reads = crate::user_reads::UserReads::new(cancels);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1575,7 +1595,7 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()), package);
+                    let primitive = self.primitive((&mut scope, &mut reads), call, deadline, &text, (claim.clone(), job.clone()), package);
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1584,8 +1604,9 @@ impl Place {
                             // A side request (and a note of a test, which is no request) is served now: a database request
                             // that waits holds none of them. The other events wait their turn, in order.
                             event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes, .. }) if is_at_once(&text) => {
-                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                                Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
+                                    let asker = asker.unwrap_or_else(|| call_package.clone());
+                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
                                 }
                                 Some(event) => later.push_back(event),
                                 None => closed = true,
@@ -1611,9 +1632,10 @@ impl Place {
                         let _ = runtime.answer(id, request, answer);
                     }
                 }
-                Some(CallEvent::Request { request, text, bytes, .. }) => {
+                Some(CallEvent::Request { request, text, bytes, package }) => {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                    let package = package.unwrap_or_else(|| call_package.clone());
+                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &package));
                 }
                 // Only a call with a CPU budget sends it, and this call has none.
                 Some(CallEvent::Used { .. }) => {}
@@ -1665,7 +1687,7 @@ impl Place {
         side: &mut Side,
         context: &SideContext,
         in_transaction: bool,
-        (request, text, bytes): (u64, String, Option<bytes::Bytes>),
+        (request, text, bytes, package): (u64, String, Option<bytes::Bytes>, &PackageName),
     ) {
         // The test server records each side request (a `test.echo` is recorded by `serve`), but for the op of an
         // `authenticate`: its text holds a token, which no list of the server keeps.
@@ -1703,6 +1725,8 @@ impl Place {
                 side.answer_now(request, crate::seed::refused_in_a_seed(kind));
             }
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
+            // The package of the request, which the loop knows and the text does not say, must be the package of the read.
+            Some(SideKind::ReadCancel) => side.answer_now(request, crate::side::serve_read_cancel(&text, package, context)),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
@@ -1711,7 +1735,13 @@ impl Place {
     /// What the side requests of an attempt of this place use. The seed requests have the package and the run of the
     /// call, only when the call is a seed (plan 4d, Task 4). The listener requests have the connection of the call, only
     /// when the call is a listener call (plan 3c-2, ruling 16): never a connection that a request names.
-    fn side_context(&self, services: AttachedServices, call: &TopCall, package: &PackageName) -> SideContext {
+    fn side_context(
+        &self,
+        services: AttachedServices,
+        call: &TopCall,
+        package: &PackageName,
+        reads: crate::user_reads::ReadCancels,
+    ) -> SideContext {
         let seed = match &call.target {
             TopTarget::Seed { package, run } => {
                 Some(crate::seed::SeedAttempt { package: package.clone(), run: run.clone(), services: services.seed.clone() })
@@ -1725,6 +1755,7 @@ impl Place {
             route: call.route.as_ref().map(|route| route.scope()),
             seq: call.seq.clone(),
             auth_events: services.auth_events,
+            auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
             mail: services.mail,
@@ -1738,6 +1769,7 @@ impl Place {
                 package: Some(package.clone()),
                 grants: self.generation.grants.of(package).cloned().unwrap_or_default(),
             }),
+            reads,
         }
     }
 
@@ -1754,6 +1786,7 @@ impl Place {
             push: pool.push(),
             convert: pool.convert(),
             auth_events: pool.auth_events(),
+            auth_delete: pool.auth_delete(),
             seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {
@@ -1785,7 +1818,7 @@ impl Place {
     /// with the claim of the request and the job run of the attempt.
     async fn primitive(
         &self,
-        scope: &mut CallScope,
+        (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
         text: &str,
@@ -1828,7 +1861,7 @@ impl Place {
             seed,
             seq,
         };
-        let answer = serve_outside(scope, &outside, text).await;
+        let answer = serve_outside((scope, reads), &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;

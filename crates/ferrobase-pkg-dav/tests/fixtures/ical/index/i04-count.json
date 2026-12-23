@@ -1,0 +1,17 @@
+{
+  "uid": "i4-count@example.test",
+  "component": "VEVENT",
+  "summary": "Three Fridays across the change of 2026-03-29",
+  "description": null,
+  "location": null,
+  "start": 1773997200000,
+  "end": 1774000800000,
+  "allDay": false,
+  "tz": "Europe/Berlin",
+  "rrule": "FREQ=WEEKLY;COUNT=3",
+  "recurrenceEnd": 1775206800000,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

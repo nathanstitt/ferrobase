@@ -61,7 +61,7 @@ fn user(name: &str, role: &str) -> User {
 }
 
 fn identity(name: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 /// The limit of a call is 10 seconds of the held timer: only `advance` ends it.
@@ -378,6 +378,24 @@ channels.define('notes.keyed', {{ subscribe: (ctx) => ctx.key === 'room-1', publ
     assert!(server.decides("notes.keyed", RuleUse::Publish, None, "alice"));
     assert!(!server.decides("notes.keyed", RuleUse::Publish, Some("room-1"), "alice"));
     assert!(!server.decides("notes.room", RuleUse::Subscribe, Some("room-1"), "bob"));
+}
+
+/// `ctx.db.read` of a function rule (plan user-sql-read): a read with SQL as the user of the run, with the read rule of
+/// that user. The key is a note id: each user passes only for its own note.
+#[test]
+fn a_function_rule_reads_with_sql_as_its_user() {
+    let server = server(
+        "channels.define('notes.own', { subscribe: async (ctx) => {
+    const rows = await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
+    return rows.length === 1
+} })",
+    );
+    server.note("n1", "alice");
+    server.note("n2", "bob");
+    let (n1, n2) = (test_id("n1"), test_id("n2"));
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n1), "alice"));
+    assert!(!server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "alice"), "the rule of alice hides the note of bob");
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "bob"));
 }
 
 /// A rule that is not a function, a use with no rule and a name that the table does not have run nothing: the run fails

@@ -1,0 +1,17 @@
+{
+  "uid": "i6-due@example.test",
+  "component": "VTODO",
+  "summary": "Pay the bill",
+  "description": null,
+  "location": null,
+  "start": 1775390400000,
+  "end": 1775390400000,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": null,
+  "status": "NEEDS-ACTION",
+  "due": 1775390400000,
+  "transp": null,
+  "organizer": null
+}

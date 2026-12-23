@@ -5,7 +5,7 @@
 // the status, the headers, and the body (none, bytes, or a stream that this half then writes with `body.write`).
 
 /** The functions of the `db` of the context, which a call with no caller cannot use. */
-const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction'])
+const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'transaction'])
 
 const NO_CALLER_DB = 'a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db'
 
@@ -116,6 +116,20 @@ async function runChannelRule(entry, input) {
     const value = await entry.run(ctx)
     if (typeof value !== 'boolean') throw new TypeErrorConstructor('channels.define: a rule must return true or false')
     return { __proto__: null, result: value ? 'true' : 'false', record: null }
+}
+
+/**
+ * The call of a function of `pages.frameAncestors` (F2): `fn({ params, path }, { params, admin })`. The visitor of the page
+ * has no session, so the call has no user and no `ctx.db`; `ctx.admin.db` has full authority, as in a route. The answer
+ * goes to Rust as JSON text (`undefined` is `null`), and Rust checks it.
+ */
+async function runFrameAncestors(entry, input) {
+    // Frozen, so that one call cannot leave state on the objects it gets.
+    const params = ObjectFreeze(input.params)
+    const ctx = ObjectFreeze({ params, admin: ObjectFreeze({ db: entry.P.adminDb }) })
+    const value = await entry.run(ObjectFreeze({ __proto__: null, params, path: input.path }), ctx)
+    const result = JSONStringify(value === undefined ? null : value)
+    return { __proto__: null, result: result === undefined ? 'null' : result, record: null }
 }
 
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */

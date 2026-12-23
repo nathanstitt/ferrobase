@@ -186,12 +186,84 @@ declare module 'ferrobase:server' {
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
         batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }
+
+    // A read with SQL as a user (`db.read`, spec section 6.5a).
+
+    /** The brand of a fragment: only `read.sql`, `read.table`, `read.field`, `read.alias` and `read.join` make one. */
+    const fragmentMark: unique symbol
+    /**
+     * A part of a statement of `db.read`. It is a frozen object with no property and no `then`: it is not a promise, and
+     * a hand-made object is not a fragment (a `TypeError`).
+     */
+    export interface Fragment {
+        readonly [fragmentMark]: true
+    }
+    /** The options of `read.all`. `timeoutMs` is the work time of the statement: 1 to 30,000 ms, 30,000 by default. */
+    export interface ReadAllOptions {
+        readonly timeoutMs?: number
+        /** An abort interrupts the statement, and the promise rejects with `signal.reason`. */
+        readonly signal?: AbortSignal | null
+    }
+    /** The options of `read.stream`. `batch` is the most rows of one batch: 1 to 1,000, 500 by default. */
+    export interface ReadStreamOptions extends ReadAllOptions {
+        readonly batch?: number
+    }
+    /** One row of `EXPLAIN QUERY PLAN` (`read.explain`). */
+    export interface QueryPlanRow {
+        readonly id: number
+        readonly parent: number
+        readonly detail: string
+    }
+    /**
+     * The object of one read of `db.read`: the statements of the read run in one snapshot, as the user of the view. A
+     * statement reads a table only through `read.table`. Each use after the function of `db.read` settles is
+     * `invalid_request`.
+     */
+    export interface Read {
+        /** A fragment: the text parts are SQL text; a `${fragment}` is joined; each other `${value}` is a bound value. */
+        sql(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): Fragment
+        /** The rows of the collection that the read rule of the user allows; a field that a field rule hides is null. */
+        table(collection: Address): Fragment
+        /** The quoted column of a field of the collection, or of its `id`. */
+        field<A extends Address>(collection: A, field: (keyof Specs<A> & string) | 'id'): Fragment
+        /** A quoted alias: `[A-Za-z_][A-Za-z0-9_]{0,63}`, not the name of a table, and not with `_`, `sqlite_` or `pragma_` first. */
+        alias(name: string): Fragment
+        /** The fragments with `separator` (a fragment or SQL text) between each two. */
+        join(fragments: readonly Fragment[], separator: Fragment | string): Fragment
+        /** Runs the statement and gives all its rows. The JSON of the rows is at most the memory limit of the call: else `too_many_rows`. */
+        all<R = Record<string, unknown>>(statement: Fragment, options?: ReadAllOptions): Promise<R[]>
+        /** The rows of one statement in batches, on one cursor. A stop of the loop closes the statement. One stream at a time. */
+        stream<R = Record<string, unknown>>(statement: Fragment, options?: ReadStreamOptions): AsyncIterableIterator<R[]>
+        stream<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): AsyncIterableIterator<R[]>
+        /** The rows of `EXPLAIN QUERY PLAN` of the statement. The statement does not run. */
+        explain(statement: Fragment): Promise<QueryPlanRow[]>
+        /** The collections that the statements of this read that ran read so far (also through their rules), sorted. */
+        collections(): string[]
+    }
+    /** A view that acts for a user outside a transaction: it has `read`, a read with SQL as that user. */
+    export interface UserReadDb extends UserDb {
+        /**
+         * Opens one read snapshot, calls `fn`, and ends the snapshot when the promise of `fn` settles (also on a throw).
+         * `holdMs` is the longest time that the read holds its snapshot: 1 to `--read-hold-max-ms`, 120,000 by default (or
+         * `--read-hold-max-ms` when it is lower).
+         */
+        read<T>(fn: (read: Read) => Promise<T>, options?: { readonly holdMs?: number }): Promise<T>
+    }
+    /**
+     * `ctx.db` of a route, a function of `rpc.define`, a function rule of a channel and a listener: the view of the caller.
+     * Its transaction acts for the caller too: `tx` has the rules of the caller, and no `read`, `sql` or `as`.
+     */
+    export interface CallerDb extends UserReadDb {
+        transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>
+    }
     export interface Tx extends UserDb {
         /** The same API with the rules of `user` on every read and write. It has no `sql`. */
         as(user: User): UserDb
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
     export interface Db extends Tx {
+        /** The same API with the rules of `user` on every read and write, and `read` outside a transaction. It has no `sql`. */
+        as(user: User): UserReadDb
         /**
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
@@ -423,6 +495,59 @@ declare module 'ferrobase:server' {
         readonly db: Db
     }
 
+    /** The leaver of a user delete, as its `users` row was before the delete. */
+    export interface OffboardUser {
+        readonly id: string
+        readonly name: string
+        readonly email: string | null
+        readonly username: string | null
+        readonly role: string
+    }
+
+    /** The new owner of the leaver's rows. */
+    export interface OffboardTarget {
+        readonly id: string
+        readonly name: string
+        readonly role: string
+    }
+
+    /**
+     * The counts that an offboard hook can return, such as `{ addressesMoved: 2 }`: at most 32 keys, each key matches
+     * `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to `Number.MAX_SAFE_INTEGER`.
+     */
+    export type OffboardCounts = Readonly<Record<string, number>>
+
+    /** The context of an offboard hook (`hooks.offboard`, `hooks.offboard.before`). Both phases get the same values. */
+    export interface OffboardContext {
+        /** The leaver, as the row was before the delete. The row is still live while the hooks run. */
+        readonly user: OffboardUser
+        /** The new owner of the declared rows; null when the delete keeps them (always for a self-delete). */
+        readonly to: OffboardTarget | null
+        /**
+         * The user who deletes; null for the CLI and the system (a seed). For a delete by `auth.admin.remove` of server
+         * code it is the user of the calling route with the session kind `server`.
+         */
+        readonly actor: Caller | null
+        /** The options of the request, which core does not read; `{}` when it has none. Frozen. */
+        readonly options: Readonly<Record<string, unknown>>
+        /** True for a dry run: all of the delete runs, then it rolls back. */
+        readonly dryRun: boolean
+        /** True when the leaver deletes the own account. */
+        readonly self: boolean
+        /** The transaction of the delete, with full authority (as the `db` of a `before` hook). */
+        readonly db: Tx
+    }
+
+    /** An offboard hook: it returns nothing or the counts of what it did. */
+    export type OffboardRun = (context: OffboardContext) => OffboardCounts | null | void | Promise<OffboardCounts | null | void>
+
+    /** The answer of a user delete: the rewritten rows of each declared field, the counts of each package, the dry run mark. */
+    export interface DeleteAnswer {
+        readonly reassigned: Readonly<Record<string, number>>
+        readonly packages: Readonly<Record<string, OffboardCounts>>
+        readonly dryRun: boolean
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
@@ -448,6 +573,29 @@ declare module 'ferrobase:server' {
          * hook, other pending work of that hook that calls `db`, `kv` or a timer gets `unavailable_here`.
          */
         beforeSeat(run: Run<SeatContext>): void
+        /**
+         * The offboard hook of the package: a user delete (an admin delete, a self-delete, a seed delete) calls it in its
+         * transaction, after core wrote the new owner into each field that a schema declares with `offboard: 'reassign'`
+         * and before the users row becomes deleted. `offboard.before(run)` registers a hook that runs before that rewrite.
+         * Each phase runs the hooks of all packages in package-name order. A package has at most one hook of each phase
+         * (a second is the load error `offboard_twice`).
+         *
+         * `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` (409) with the package, the
+         * reason and the message. A `reject` that a `before` hook of a write of `ctx.db` throws, and that this hook does not
+         * catch, refuses the delete the same way, with the reason of that hook. Each other throw, a timeout
+         * (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit, and a return value that is not
+         * nothing or a record of counts fail the delete with `offboard_failed` (500); the cause goes to the log only.
+         * Either way nothing of the delete commits.
+         *
+         * The writes of `ctx.db` run their guards and `before` hooks; the delete runs no `beforeCommit` and no `after`
+         * hook. `ctx.db` cannot change the guarded `users` columns or read the private auth tables. `fetch`, `mail`, the
+         * timers and the other side requests throw `unavailable_here`; `jobs.enqueue` is held to the commit, so a dry run
+         * drops it.
+         */
+        offboard: {
+            (run: OffboardRun): void
+            before(run: OffboardRun): void
+        }
         after<A extends Address>(collection: A, operation: 'create', run: Run<AfterCreateContext<NoInfer<A>>>): void
         after<A extends Address>(collection: A, operation: 'update', run: Run<AfterUpdateContext<NoInfer<A>>>): void
         after<A extends Address>(collection: A, operation: 'delete', run: Run<AfterDeleteContext<NoInfer<A>>>): void
@@ -512,7 +660,7 @@ declare module 'ferrobase:server' {
      */
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
-        readonly db: UserDb & ReadDb
+        readonly db: CallerDb & ReadDb
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
         readonly auth: AuthContext
@@ -554,12 +702,54 @@ declare module 'ferrobase:server' {
         delete: RouteRegistration
     }
 
+    /** The request of a page document for a `pages.frameAncestors` function. */
+    export interface FrameRequest {
+        /** The decoded value of each `:name` of the pattern. */
+        readonly params: Readonly<Record<string, string>>
+        /** The raw path of the request: the percent forms stay, and the query is not in it. */
+        readonly path: string
+    }
+    /**
+     * The context of a `pages.frameAncestors` function. It has no user. `admin.db` has full authority; the module's `db`
+     * throws `unavailable_here` in the call.
+     */
+    export interface FrameContext {
+        readonly params: Readonly<Record<string, string>>
+        /** Full authority, as `ctx.admin.db` of a route. The visitor of the page has no session, so no `ctx.db` acts for a user. */
+        readonly admin: { readonly db: AdminDb }
+    }
+    /**
+     * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins
+     * (`https://host[:port]` or `http://host[:port]`; no `*`, no user, no path, query or fragment). An empty list is
+     * `'none'`.
+     */
+    export type FrameAncestorsAnswer = 'any' | 'none' | readonly string[]
+    /**
+     * The frame policy of the page documents of the app (not of `/api`, files or assets). `pattern` is a page path in the
+     * grammar of `routes` with literals and `:name` only: a `*name` is refused, so a sub-path never matches. A pattern whose
+     * first segment is `api`, `ws`, `ota`, `assets` or `_test` is refused, and so is `/` (the app index). A literal segment
+     * matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`). Two patterns of one shape, in one package or in
+     * two packages, refuse the load (`frame_conflict`). It works only while the entry module loads.
+     *
+     * The server calls `fn` at each load of a page document whose path matches. A throw, a timeout, an answer of another
+     * shape, or one origin that is not valid gives `'none'` (the page cannot be framed).
+     */
+    export const pages: {
+        frameAncestors(
+            pattern: string,
+            fn: (request: FrameRequest, ctx: FrameContext) => FrameAncestorsAnswer | Promise<FrameAncestorsAnswer>,
+        ): void
+    }
+
     /** The context of a function of `rpc.define`. It has no `params` and no `route`: a call is no request. */
     export interface RpcContext {
         /** The caller. A call always has one. */
         readonly user: User
-        /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
-        readonly db: Db
+        /**
+         * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
+         * write). `read` is a read with SQL as the caller.
+         */
+        readonly db: CallerDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. */
@@ -600,8 +790,8 @@ declare module 'ferrobase:server' {
         readonly user: User
         /** The key of the subscription (the text after the `:` of the channel), or null when it has none. */
         readonly key: string | null
-        /** The rules of the user: each read of it is one that the user may make. */
-        readonly db: Db
+        /** The rules of the user: each read of it is one that the user may make. `read` is a read with SQL as the user. */
+        readonly db: CallerDb & ReadDb
     }
 
     /**
@@ -672,7 +862,7 @@ declare module 'ferrobase:server' {
         /** The user of the connection, after `authenticate`. Null before. */
         readonly user: Caller | null
         /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
-        readonly db: UserDb & ReadDb
+        readonly db: CallerDb & ReadDb
         /** Full authority. */
         readonly admin: { readonly db: AdminDb }
         /**
@@ -761,7 +951,7 @@ declare module 'ferrobase:server' {
         /** Full authority, as in an `after` hook. */
         readonly db: AdminDb
         /** `db.as(user)`: the rules of `user`. Null when `user` is null. */
-        readonly as: UserDb | null
+        readonly as: UserReadDb | null
     }
 
     /** A function entry of a registry. Its result must be JSON (own data properties only) that the registry accepts. */
@@ -1062,6 +1252,32 @@ declare module 'ferrobase:server' {
         record: Readonly<Rec<NoInfer<A>>> | Readonly<New<NoInfer<A>>>,
         set?: Readonly<Partial<New<NoInfer<A>>>>
     ): Promise<void>
+
+    /**
+     * User deletes as the user of the call: in a route call, a function of `rpc.define` and a listener call. The call needs
+     * a user of a sign-in session; a call with no user, an API token and an impersonation session get `not_allowed`. In a
+     * guard, a hook, an offboard hook, a seat rule, a transaction, a job, `after`, cron and a seed, each throws
+     * `unavailable_here`. The answer is that of R44. The errors are those of R44 and R57: `not_allowed`,
+     * `transfer_target_invalid`, `offboard_refused` (with `reason`), `offboard_failed`, `last_owner`, `last_superuser`,
+     * `invalid_request`, `server_busy`.
+     */
+    export const auth: {
+        readonly admin: {
+            /**
+             * Deletes the user `userId`. The user of the call must be a superuser, or a manager whose role is above the
+             * target's role (never the own row, never a superuser). No step-up: the route owns the confirmation.
+             */
+            remove(
+                userId: string,
+                options?: { readonly transferTo?: string; readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }
+            ): Promise<DeleteAnswer>
+        }
+        /**
+         * Deletes the account of the user of the call (keep mode: no `transferTo`). The session of the call needs a fresh
+         * step-up proof (`reauth_required` otherwise). The last owner and the last superuser cannot.
+         */
+        removeSelf(options?: { readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }): Promise<DeleteAnswer>
+    }
 
     /** The error that rejects a write: `throw reject('last_owner', 'A project needs one owner', { field: 'role' })`. */
     export function reject(code: string, message: string, options?: { readonly field?: string }): Error & {

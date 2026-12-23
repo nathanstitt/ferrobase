@@ -28,21 +28,23 @@ use crate::xml::read::{PatchOp, RequestBody};
 use crate::xml::write::{MsResponse, Multistatus, PropStat, PropValue};
 
 /// The status of one op and the precondition element of its propstat.
-type Outcome = (u16, Option<Precondition>);
+pub(crate) type Outcome = (u16, Option<Precondition>);
 
 /// The status of an op that is good, in a request where another op failed.
 const FAILED_DEPENDENCY: u16 = 424;
 
-fn protected() -> Outcome {
+/// The outcome of an op on a live property that a client cannot change.
+pub(crate) fn protected() -> Outcome {
     (403, Some(Precondition::dav("cannot-modify-protected-property")))
 }
 
-fn need_privileges() -> Outcome {
+/// The outcome of an op that a rule refuses.
+pub(crate) fn need_privileges() -> Outcome {
     (403, Some(Precondition::dav("need-privileges")))
 }
 
 /// The precondition of a status of [`DeadProps`].
-fn dead_outcome(status: u16) -> Outcome {
+pub(crate) fn dead_outcome(status: u16) -> Outcome {
     match status {
         403 => protected(),
         507 => (507, Some(Precondition::dav("insufficient-storage"))),
@@ -50,14 +52,15 @@ fn dead_outcome(status: u16) -> Outcome {
     }
 }
 
-fn name_of(op: &PatchOp) -> &PropName {
+/// The name of the property of `op`.
+pub(crate) fn name_of(op: &PatchOp) -> &PropName {
     match op {
         PatchOp::Set(name, _) | PatchOp::Remove(name) => name,
     }
 }
 
 /// The text of a `displayname` value: its inner XML with the entities resolved; `None` when it holds an element.
-fn display_text(xml: &str) -> Option<String> {
+pub(crate) fn display_text(xml: &str) -> Option<String> {
     if xml.contains('<') {
         return None;
     }
@@ -82,6 +85,9 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
     let Some(RequestBody::Proppatch(ops)) = xml_body(state, body).await? else {
         return Err(DavError::Status { status: 400, precondition: None, code: "dav_xml_invalid" });
     };
+    if let Resource::Calendar(calendar) = resource {
+        return crate::caldav::props::proppatch_calendar(target, headers, ops, calendar).await;
+    }
     let key = resource_key(resource);
     let row_of = match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => Some((entry, row)),
@@ -109,7 +115,7 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
     }
     // The lock check (spec 13.4): the resource (RFC 4918 section 7.1: a write lock also guards the properties), and for a
     // rename the folder, which loses one member name and gets another (section 7.4).
-    let etags: Vec<_> = lock::etag_pair(path, resource).into_iter().collect();
+    let etags: Vec<_> = lock::etag_pair(target, headers, path, resource).await?.into_iter().collect();
     let mut writes = vec![lock::written(path, resource)];
     if rename.is_some() {
         writes.extend(lock::written_parent(path, resource));
@@ -219,13 +225,19 @@ async fn reread(target: &Target<'_>, entry: &FileEntry, id: &str) -> Result<Opti
 }
 
 /// True when each op has passed (no outcome yet, or 200).
-fn all_good(outcomes: &[Option<Outcome>]) -> bool {
+pub(crate) fn all_good(outcomes: &[Option<Outcome>]) -> bool {
     outcomes.iter().all(|outcome| outcome.as_ref().is_none_or(|(status, _)| *status == 200))
 }
 
 /// The 207 of the outcomes: each op that has no failure gets 200 when all passed, else 424. The propstats keep the order
 /// of their first op.
-fn answer(root: &crate::path::Root, path: &DavPath, resource: &Resource, ops: &[PatchOp], outcomes: Vec<Option<Outcome>>) -> Response {
+pub(crate) fn answer(
+    root: &crate::path::Root,
+    path: &DavPath,
+    resource: &Resource,
+    ops: &[PatchOp],
+    outcomes: Vec<Option<Outcome>>,
+) -> Response {
     let good = all_good(&outcomes);
     let mut propstats: Vec<PropStat> = Vec::new();
     for (op, outcome) in ops.iter().zip(outcomes) {
@@ -334,7 +346,7 @@ async fn write_once(target: &Target<'_>, plan: &Rename<'_>, dead: Option<(String
 }
 
 /// The outcome of a refused update of a rename; the error of the request for a fault.
-fn refusal_of(error: DataError) -> Result<Outcome, DavError> {
+pub(crate) fn refusal_of(error: DataError) -> Result<Outcome, DavError> {
     match error {
         DataError::Rule | DataError::Hook { .. } => Ok(need_privileges()),
         // Another row holds a unique value.

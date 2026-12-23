@@ -14,7 +14,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-        mpsc::{self, Sender},
+        mpsc::{self, Sender, SyncSender},
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -35,6 +35,7 @@ use crate::{
     guard::{AuthGuard, Denied, OwnerRole, ScopeFlag},
     keys::{KeyError, KeyField},
     names::{CollectionName, PackageName, RowId, UserId},
+    offboard::{OffboardParties, OffboardPlan, OffboardReport},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     package_scope::PackageScope,
     packages::PackageAccess,
@@ -43,6 +44,7 @@ use crate::{
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
     seed::SeedSource,
+    server_read::{ByteStop, RowsWithin},
     session::{
         DbError, HookAuthority, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin,
         TxReply, TxRequest, Written, write_error,
@@ -183,6 +185,10 @@ pub const DEFAULT_FAILED_JOB_RETENTION: Duration = Duration::from_secs(7 * 24 * 
 
 /// The writer trims tombstones and write keys before a write batch at most once in this time: 1 hour.
 pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The writer runs `PRAGMA optimize` before a write batch at most once in this time: 24 hours (design 9 of plan
+/// user-sql-read). A day with no write needs no new statistics.
+pub const OPTIMIZE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 /// The time of the writer: for the `at` of tombstones and write keys, for the trim, and for the job runner (plan 2, E1).
 pub trait Clock: Send + Sync {
@@ -500,6 +506,20 @@ pub struct TrimReport {
     pub write_keys: usize,
     /// The horizon after the trim: a reconnect from a lower sequence number takes a snapshot.
     pub horizon: u64,
+}
+
+/// What a run of `PRAGMA optimize` did (`Database::optimize_now`): the rows of `sqlite_stat1` before and after it, and its
+/// time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OptimizeReport {
+    /// The rows of `sqlite_stat1` before the run (0 when the table does not exist).
+    pub stat_rows_before: u64,
+    /// The rows of `sqlite_stat1` after the run.
+    pub stat_rows_after: u64,
+    /// The tables that the run analyzed: the `ANALYZE` statements of its debug pass.
+    pub tables_analyzed: usize,
+    /// The time of the run.
+    pub duration: Duration,
 }
 
 /// The result of a query.
@@ -991,6 +1011,27 @@ pub enum WriteError {
     /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
     #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
     ReadOnly,
+    /// An offboard step of a user delete ([`Database::offboard_write`]) refused or failed: the delete rolled back. Its code
+    /// is `offboard_refused` with the package's code and message, else `offboard_failed`. The text never holds the cause
+    /// of a failure: the log has it.
+    #[error("{}", offboard_text(package, refusal.as_ref()))]
+    Offboard {
+        /// The package of the step.
+        package: PackageName,
+        /// The package's code and message of a refusal; `None` for a failure.
+        refusal: Option<(String, String)>,
+    },
+    /// The core reassign of a user delete would give the new owner a value of a unique index that another row holds
+    /// (ruling C3). Its code is `conflict`; the fields are the detail of the error.
+    #[error("the user delete cannot reassign {field}: another row holds this value of the unique index {index}")]
+    ReassignConflict {
+        /// The declared field, `<collection>.<field>`.
+        field: String,
+        /// The SQL name of the unique index.
+        index: String,
+        /// The package that owns the field (`app` for an extra field of `users`).
+        package: String,
+    },
     /// Server code named an actor (`Origin::actor`) that is not an enabled, not-deleted user: `users` has no row with the
     /// id, or the row is disabled or deleted. The whole write rolls back. Its code is `unknown_actor`; the text is the id.
     #[error("the actor \"{0}\" of this write is not an enabled, not-deleted user")]
@@ -1013,6 +1054,14 @@ pub enum WriteError {
     SeatCheckFailed,
 }
 
+/// The text of [`WriteError::Offboard`].
+fn offboard_text(package: &PackageName, refusal: Option<&(String, String)>) -> String {
+    match refusal {
+        Some((_, message)) => format!("the package {package} refused the user delete: {message}"),
+        None => format!("the offboard of the package {package} failed; the user delete did not run"),
+    }
+}
+
 impl WriteError {
     /// The error code that a client sees.
     #[must_use]
@@ -1027,7 +1076,10 @@ impl WriteError {
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Stale { .. } => "stale",
-            WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
+            WriteError::Conflict { .. }
+            | WriteError::Referenced { .. }
+            | WriteError::Taken { .. }
+            | WriteError::ReassignConflict { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::PackageScope(_) => "package_scope",
             WriteError::SeedPut { code, .. } => code,
@@ -1035,6 +1087,8 @@ impl WriteError {
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
             WriteError::ReadOnly => "read_only",
+            WriteError::Offboard { refusal: Some(_), .. } => "offboard_refused",
+            WriteError::Offboard { refusal: None, .. } => "offboard_failed",
             WriteError::UnknownActor(_) => "unknown_actor",
             WriteError::AuditReadOnly => crate::audit::AUDIT_READ_ONLY,
             WriteError::SeatRefused { .. } => "seat_refused",
@@ -1055,11 +1109,12 @@ impl WriteError {
         }
     }
 
-    /// The app's code of a rejection (`rejected`, and a stored `rejected`).
+    /// The app's code of a rejection (`rejected`, and a stored `rejected`), and the package's code of `offboard_refused`.
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         match self {
             WriteError::Rejected { reason, .. } => Some(reason),
+            WriteError::Offboard { refusal: Some((code, _)), .. } => Some(code),
             WriteError::Stored { reason, .. } => reason.as_deref(),
             _ => None,
         }
@@ -1069,7 +1124,8 @@ impl WriteError {
     /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only` and
     /// `unknown_actor` (the user can be enabled) and `seat_check_failed` can pass on a retry, and `key_reused` and a
     /// stored answer are not new refusals, so none of them is stored. `seat_refused` is the app's decision, as `rejected`
-    /// is: it is stored, and a hook's write that gets it can catch it.
+    /// is: it is stored, and a hook's write that gets it can catch it. An offboard error is not a decision about a
+    /// payload: a package can decide otherwise on a retry.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -1081,6 +1137,7 @@ impl WriteError {
                 | WriteError::UnknownActor(_)
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
+                | WriteError::Offboard { .. }
                 | WriteError::SeatCheckFailed
         )
     }
@@ -2048,7 +2105,7 @@ fn least(first: (Duration, Limit), second: (Duration, Limit)) -> (Duration, Limi
 
 /// The wall end of the hooks of a transaction from now: the earliest of the rest of the wall limit for hooks and, in
 /// an explicit transaction, the end of `db.transaction`. On a tie the wall limit for hooks names it.
-fn hook_wall_end(w: &Writing<'_, '_>) -> Deadline {
+pub(crate) fn hook_wall_end(w: &Writing<'_, '_>) -> Deadline {
     Deadline::after(w.timer.as_ref(), w.limits.wall.saturating_sub(w.batch.clock.wall), Limit::HookWall).earliest(w.cap)
 }
 
@@ -2477,6 +2534,7 @@ fn run_before_hooks(
         let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
         time.cpu = time.cpu.saturating_add(cpu);
         match (operation, reply) {
+            (_, HookReply::Counts(_)) => return Err(wrong_reply(collection, operation, "a before hook returned counts")),
             (Operation::Delete, HookReply::Done) => {}
             (Operation::Delete, HookReply::Record(_)) => {
                 return Err(wrong_reply(collection, operation, "a delete hook returned a record; it can only reject"));
@@ -2518,7 +2576,7 @@ fn run_guards(
         let deadline = op_deadline(w, place, time);
         let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
         time.cpu = time.cpu.saturating_add(cpu);
-        if let HookReply::Record(_) = reply {
+        if reply != HookReply::Done {
             return Err(wrong_reply(collection, operation, "a guard returned a value; it can only reject"));
         }
     }
@@ -2535,7 +2593,7 @@ fn wrong_reply(collection: &CollectionName, operation: Operation, what: &str) ->
 /// the session reports it) and its wall time count in the hook time of the transaction. After the call, an error
 /// that a nested write left in `Batch::fatal` fails the op, whatever the hook answered. Returns the reply and the CPU
 /// time of the call.
-fn call_hook(
+pub(crate) fn call_hook(
     w: &mut Writing<'_, '_>,
     session: &mut dyn HookSession,
     call: HookCall,
@@ -2606,6 +2664,13 @@ fn call_hook(
         Some(fatal) => Err(fatal.clone()),
         None => outcome,
     }
+}
+
+/// The deadline of the next offboard hook of a user delete (ruling F3): the CPU budget is the rest of the transaction
+/// limit for hooks; the wall end is the rest of the wall limit for hooks.
+pub(crate) fn offboard_deadline(w: &Writing<'_, '_>) -> Deadline {
+    let transaction = (w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    Deadline { cpu: Some(transaction), ..hook_wall_end(w) }
 }
 
 /// The deadline of the next `beforeCommit` hook of a collection whose hooks used `used` CPU time so far: the CPU budget
@@ -2683,7 +2748,7 @@ pub(crate) fn run_before_commit(
             let (reply, cpu) = call_hook(w, session, call, deadline, &place)?;
             let total = used.entry(collection.clone()).or_default();
             *total = total.saturating_add(cpu);
-            if let HookReply::Record(_) = reply {
+            if reply != HookReply::Done {
                 tracing::error!(collection = %collection, "a beforeCommit hook returned a value; it can only write through its transaction or reject");
                 return Err(WriteError::ServerError(format!("collection \"{collection}\", beforeCommit: a hook returned a value")));
             }
@@ -3309,6 +3374,81 @@ fn system_batch(
     Ok((seq, true))
 }
 
+/// The check of a user delete with an offboard, in the auth scope: it gives the parties of the offboard.
+type PartiesJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send>;
+
+/// The last step of a user delete with an offboard, in the auth scope, with the report of the reassign.
+type ReportJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<(), WriteError> + Send>;
+
+/// Runs a user delete with its offboard in one transaction (plan offboard, ruling F1). The caller sets the auth scope.
+/// `first` runs in the scope; then the writer leaves the scope for the offboard stage (`crate::offboard::run_stage`: the
+/// core reassign and the steps of the packages); then the ops (full authority, no session) and `also` run in the scope
+/// again, and `finish_batch` commits; a dry run rolls back after `also` (ruling C5). The statement cache is flushed at each
+/// change of the scope: the guard decides when a statement is prepared, so a statement that one side prepared must not
+/// run on the other side.
+fn offboard_batch(
+    conn: &mut Connection,
+    schema: &Schema,
+    feed: &Feed<'_>,
+    (tools, scope, actor): (Tools<'_>, &ScopeFlag, AuditActor),
+    (first, plan, ops, also, at): (PartiesJob, OffboardPlan, Vec<Op>, ReportJob, i64),
+) -> Result<OffboardEnd, WriteError> {
+    let (tx, seq) = match begin_batch(conn, None)? {
+        Begun::Open(tx, seq) => (tx, seq),
+        // A batch with no key is never a replay.
+        Begun::Replayed(_) => return Err(WriteError::Storage("an offboard write with no key was taken as a replay".into())),
+    };
+    let parties = first(&tx)?;
+    let dry_run = parties.dry_run;
+    // The actor of the audit rows is `actor`, not one of the origin: the origin has no caller, so the steps run as before.
+    let origin = plain_origin(None);
+    let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
+    let staged = {
+        tx.flush_prepared_statement_cache();
+        let _outside = scope.leave();
+        let staged = crate::offboard::run_stage(&mut w, &origin, parties, plan);
+        tx.flush_prepared_statement_cache();
+        staged
+    };
+    let report = staged?;
+    let place = Place { origin: &origin, outer: None, chain: &[], guards_in_tx: false, records: false };
+    for op in ops {
+        apply(&mut w, None, &Authority::Full, &place, op, None)?;
+    }
+    let Writing { batch, .. } = w;
+    if let Some(error) = batch.fatal.clone().or_else(|| transaction_gone(&tx)) {
+        return Err(error);
+    }
+    also(&tx, &report)?;
+    if dry_run {
+        // The drop rolls back each change of the write: rows, private tables and the jobs that it enqueued.
+        drop(tx);
+        return Ok(OffboardEnd::DryRun);
+    }
+    let changed_rows = feed.capture.recorded() > 0;
+    if !changed_rows && batch.jobs_added == 0 && batch.kv_written == 0 && batch.seeded_written == 0 {
+        audit_refused()?;
+        // Only private tables changed: they are not collections, so no new number and no commit event.
+        tx.commit().map_err(write_storage)?;
+        let current = u64::try_from(seq - 1).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        return Ok(OffboardEnd::Unchanged(current));
+    }
+    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, tools.audit(schema, &actor))?;
+    tools.wake_jobs(batch.jobs_added);
+    tracing::debug!(seq, "offboard commit");
+    Ok(OffboardEnd::Committed(seq))
+}
+
+/// How an offboard write ended.
+enum OffboardEnd {
+    /// It committed with this new number.
+    Committed(u64),
+    /// It changed no collection row: no new number; this is the current number.
+    Unchanged(u64),
+    /// A dry run: it rolled back.
+    DryRun,
+}
+
 /// Stores a decided refusal under its key, in its own small transaction: the batch's transaction is
 /// rolled back and holds nothing. A failure is logged and the refusal still goes to the caller; a retry
 /// then runs the batch again, which refuses again.
@@ -3587,6 +3727,11 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<TrimReport, WriterError>>,
     },
+    /// `PRAGMA optimize` at once (`Database::optimize_now`), outside change capture.
+    Optimize {
+        span: crate::TraceContext,
+        reply: Sender<Result<OptimizeReport, WriterError>>,
+    },
     /// A command of the job runner (spec 11.3 and 11.5): a claim, the end of a run, or the recovery after a stop. Each
     /// is its own small transaction on `_jobs`, at the writer's time.
     Jobs {
@@ -3632,6 +3777,18 @@ pub(crate) enum WriterCommand {
         cause: Option<crate::seat::SeatCause>,
         span: crate::TraceContext,
         reply: Sender<Result<u64, WriteError>>,
+    },
+    /// A user delete with its offboard (`offboard_batch`): a system write whose middle stage runs outside the auth scope.
+    Offboard {
+        /// The actor of the audit rows of the write (`Database::offboard_write_as`).
+        actor: AuditActor,
+        first: PartiesJob,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: ReportJob,
+        span: crate::TraceContext,
+        /// The number of the commit; `None` for a dry run.
+        reply: Sender<Result<Option<u64>, WriteError>>,
     },
     /// The guard of the auth tables (part 1c, spec 5.5), on the writer; then each row of the changes table goes out.
     Guard {
@@ -3714,9 +3871,11 @@ impl WriterCommand {
             | WriterCommand::Run { .. }
             | WriterCommand::Operation { .. }
             | WriterCommand::Trim { .. }
+            | WriterCommand::Optimize { .. }
             | WriterCommand::Jobs { .. }
             | WriterCommand::StoreRefusal { .. }
             | WriterCommand::System { .. }
+            | WriterCommand::Offboard { .. }
             | WriterCommand::Enqueue { .. }
             | WriterCommand::Kv { .. }
             | WriterCommand::Code { .. }
@@ -3742,9 +3901,11 @@ impl WriterCommand {
             WriterCommand::Run { .. } => "run",
             WriterCommand::Operation { .. } => "operation",
             WriterCommand::Trim { .. } => "trim",
+            WriterCommand::Optimize { .. } => "optimize",
             WriterCommand::Jobs { .. } => "jobs",
             WriterCommand::StoreRefusal { .. } => "store_refusal",
             WriterCommand::System { .. } => "system",
+            WriterCommand::Offboard { .. } => "offboard",
             WriterCommand::Enqueue { .. } => "enqueue",
             WriterCommand::Kv { .. } => "kv",
             WriterCommand::Code { .. } => "code",
@@ -3787,6 +3948,9 @@ impl WriterCommand {
             WriterCommand::Trim { reply, .. } => {
                 let _ = reply.send(Err(WriterError::ReadOnly));
             }
+            WriterCommand::Optimize { reply, .. } => {
+                let _ = reply.send(Err(WriterError::ReadOnly));
+            }
             WriterCommand::Jobs { reply, .. } => {
                 let _ = reply.send(Err(WriteError::ReadOnly));
             }
@@ -3794,6 +3958,10 @@ impl WriterCommand {
                 let _ = reply.send(Err(WriteError::ReadOnly));
             }
             WriterCommand::System { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Offboard { plan, reply, .. } => {
+                drop(plan);
                 let _ = reply.send(Err(WriteError::ReadOnly));
             }
             WriterCommand::Enqueue { reply, .. } => {
@@ -3926,24 +4094,72 @@ pub(crate) struct Reads {
     /// (`Database::script_reads_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     script: std::collections::VecDeque<bool>,
+    /// The trace of each statement of the reads (`Database::trace_reads_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    trace: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
 }
 
 struct RunningRead {
     handle: rusqlite::InterruptHandle,
     stopped: Arc<AtomicBool>,
+    /// A read as a user (`Database::begin_user_read`): it is in the registry for its whole life, also between two
+    /// statements, and `shutdown` ends it first.
+    user: bool,
+    /// The waker of a read as a user: a stop round and `shutdown` end the read through it also when no statement runs.
+    on_stop: Option<SyncSender<crate::user_read::ReadMsg>>,
+    /// True while a statement of a read as a user works (a prepare or a batch of steps): only then does a cancel
+    /// interrupt the connection.
+    section: bool,
+    /// Set by a cancel that interrupted the work of a section (a read as a user).
+    cancelled: Arc<AtomicBool>,
+    /// Set by `shutdown` for a read as a user that it ends.
+    shutdown: bool,
+}
+
+impl RunningRead {
+    fn new(handle: rusqlite::InterruptHandle, stopped: Arc<AtomicBool>) -> RunningRead {
+        RunningRead { handle, stopped, user: false, on_stop: None, section: false, cancelled: Arc::default(), shutdown: false }
+    }
 }
 
 /// The registry of the reads that run, shared by the `Database` and its writer thread.
-type ReadRegistry = Arc<Mutex<Reads>>;
+pub(crate) type ReadRegistry = Arc<Mutex<Reads>>;
 
 impl Reads {
-    /// Sets `stopped` and interrupts each read that runs; returns how many there were.
+    /// Sets `stopped` and interrupts each read that runs, and wakes each read as a user; returns how many there were.
     fn stop_all(&self) -> usize {
         for read in self.running.values() {
             read.stopped.store(true, Ordering::SeqCst);
             read.handle.interrupt();
+            if let Some(on_stop) = &read.on_stop {
+                // A full queue has requests that the read serves next: it sees `stopped` at each one.
+                let _ = on_stop.try_send(crate::user_read::ReadMsg::Stop);
+            }
         }
         self.running.len()
+    }
+
+    /// Ends each read as a user (`shutdown`): it is marked, its statement is interrupted and it is woken.
+    fn end_user_reads(&mut self) {
+        for read in self.running.values_mut().filter(|read| read.user) {
+            read.shutdown = true;
+            read.stopped.store(true, Ordering::SeqCst);
+            read.handle.interrupt();
+            if let Some(on_stop) = &read.on_stop {
+                let _ = on_stop.try_send(crate::user_read::ReadMsg::Shutdown);
+            }
+        }
+    }
+
+    /// Interrupts the statement of the read `entry` when one works now (a cancel of server code). A cancel when no
+    /// statement works stops nothing and is not kept for the next statement.
+    pub(crate) fn cancel(&mut self, entry: u64) {
+        if let Some(read) = self.running.get_mut(&entry)
+            && read.section
+        {
+            read.cancelled.store(true, Ordering::SeqCst);
+            read.handle.interrupt();
+        }
     }
 }
 
@@ -4039,6 +4255,13 @@ pub struct Database {
     owner_role: OwnerRole,
     /// The read-only mode of the app (plan 9-1, ruling 14); the writer thread holds the same value.
     read_only: crate::ReadOnly,
+    /// The statistics generation: the writer raises it after each optimize that analyzed a table (`optimize`), and a
+    /// reader of an older generation is not reused (`Database::take_reader`). It belongs to the database: two databases
+    /// of one process never share it.
+    stats: Arc<AtomicU64>,
+    /// The readers that `take_reader` opened (`Database::readers_opened_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    readers_opened: AtomicU64,
     /// The code source of the seat check (`Database::attach_seat_code`); `None` until the binary attaches one.
     seat_code: Mutex<Option<crate::seat::SeatCodeSource>>,
 }
@@ -4050,23 +4273,100 @@ struct ReaderUse {
     closing: bool,
 }
 
-/// One reader that a query holds, counted in `Database::use_state` on every way out (also a panic of the query).
-struct ReaderInUse<'a> {
-    database: &'a Database,
+/// One reader that a query holds, counted in `Database::use_state` on every way out (also a panic of the query). `D` is
+/// `&Database` for a read inside one call, and `Arc<Database>` for a read as a user, whose task owns it (ruling 8): the
+/// drop counts the reader out before the `Arc` goes.
+struct ReaderInUse<D: std::ops::Deref<Target = Database>> {
+    database: D,
 }
 
-impl<'a> ReaderInUse<'a> {
-    fn take(database: &'a Database) -> Self {
+impl<D: std::ops::Deref<Target = Database>> ReaderInUse<D> {
+    fn take(database: D) -> Self {
         database.lock_use().in_use += 1;
         ReaderInUse { database }
     }
 }
 
-impl Drop for ReaderInUse<'_> {
+impl<D: std::ops::Deref<Target = Database>> Drop for ReaderInUse<D> {
     fn drop(&mut self) {
         let mut state = self.database.lock_use();
         state.in_use -= 1;
         self.database.use_changed.notify_all();
+    }
+}
+
+/// The reader of a read as a user, for the life of the read: taken from the pool (or opened), in the registry of the
+/// reads that run from the start to the end, so that a stop round finds the read also between two statements. The drop
+/// takes the read out of the registry, rolls its transaction back, gives the reader back to the pool (a reader whose
+/// `ROLLBACK` failed is closed, not pooled), and then counts the reader out and lets the `Arc<Database>` go, in this
+/// order (ruling 8).
+pub(crate) struct ReaderLease {
+    reader: Option<Reader>,
+    entry: u64,
+    stopped: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    /// After `reader`: a field is dropped after the body of `drop`, in the order of the fields.
+    in_use: ReaderInUse<Arc<Database>>,
+}
+
+impl ReaderLease {
+    /// The connection of the read; `None` only after the drop began.
+    pub(crate) fn conn(&self) -> Option<&Connection> {
+        self.reader.as_ref().map(|reader| &reader.conn)
+    }
+
+    /// The flags that a stop round and a cancel set.
+    pub(crate) fn watch(&self) -> crate::user_read::Watch {
+        crate::user_read::Watch { stopped: self.stopped.clone(), cancelled: self.cancelled.clone() }
+    }
+
+    /// True after a stop round or `shutdown` stopped the read.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// The registry of the reads of the database: a cancel interrupts through it.
+    pub(crate) fn registry(&self) -> ReadRegistry {
+        self.in_use.database.reads.clone()
+    }
+
+    /// True when `shutdown` ended the read.
+    pub(crate) fn is_shutdown(&self) -> bool {
+        lock_or_inner(&self.in_use.database.reads).running.get(&self.entry).is_some_and(|read| read.shutdown)
+    }
+
+    /// Marks the start (`true`) or the end (`false`) of the work of a statement, under the lock of the registry: a cancel
+    /// interrupts only inside it. At the end, returns whether a cancel interrupted the work.
+    pub(crate) fn section(&self, on: bool) -> bool {
+        let mut reads = lock_or_inner(&self.in_use.database.reads);
+        if let Some(read) = reads.running.get_mut(&self.entry) {
+            read.section = on;
+        }
+        if on {
+            self.cancelled.store(false, Ordering::SeqCst);
+            false
+        } else {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+}
+
+impl Drop for ReaderLease {
+    fn drop(&mut self) {
+        let database = &self.in_use.database;
+        // Out of the registry before the end of the transaction: no round or cancel interrupts the `ROLLBACK`.
+        lock_or_inner(&database.reads).running.remove(&self.entry);
+        let Some(reader) = self.reader.take() else { return };
+        if !reader.conn.is_autocommit()
+            && let Err(error) = reader.conn.execute_batch("ROLLBACK")
+        {
+            tracing::error!(error = %chain_text(&error), "a read as a user cannot roll its transaction back; its reader is closed");
+        }
+        // A connection that failed to end its transaction is not safe to reuse; after `shutdown` began no reader is kept.
+        if !reader.conn.is_autocommit() || database.lock_use().closing {
+            return;
+        }
+        database.keep_reader(reader);
     }
 }
 
@@ -4238,9 +4538,13 @@ struct Reader {
     scope: ScopeFlag,
     guarded: bool,
     triggers: TriggerMap,
+    /// The statistics generation (`Database::stats`) when the reader was opened: SQLite loads `sqlite_stat1` into a
+    /// connection when it reads the schema, and a later `ANALYZE` does not change the schema, so a reader of an older
+    /// generation can plan with older statistics.
+    stats: u64,
 }
 
-fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
+fn open_reader(dir: &Path, stats: u64) -> Result<Reader, OpenError> {
     let path = db_path(dir);
     let conn = crate::connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     // Raw SQL of server code prepares each statement on a reader first (`Database::sql`): a write of `users` is prepared
@@ -4252,7 +4556,7 @@ fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     crate::guard::register_owner_role_function(&conn, OwnerRole::default())
         .map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
-    Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default() })
+    Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default(), stats })
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
@@ -4468,6 +4772,71 @@ fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, r
     }
 }
 
+/// The rows of `sqlite_stat1`; 0 when the table does not exist (no `ANALYZE` ran yet).
+fn stat_rows(conn: &Connection) -> rusqlite::Result<u64> {
+    let tables: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'sqlite_stat1'", [], |row| row.get(0))?;
+    if tables == 0 {
+        return Ok(0);
+    }
+    let rows: i64 = conn.query_row("SELECT count(*) FROM sqlite_stat1", [], |row| row.get(0))?;
+    Ok(u64::try_from(rows).unwrap_or(0))
+}
+
+/// `PRAGMA optimize` on the writer (design 9 of plan user-sql-read), outside a write batch: it writes only
+/// `sqlite_stat1`, which the change capture does not see (no preupdate hook and no trigger runs on it), so it makes no
+/// change row, no sequence number and no commit. `analysis_limit` bounds the rows that `ANALYZE` reads per index.
+///
+/// The mask `0x10002` checks every table, not only those that this connection's planner marked: the writer seldom plans
+/// the reads, so the default mask would re-analyze almost nothing after the first run. A debug pass (`0x10003`) first
+/// lists the `ANALYZE` statements that the run would make; when it lists one, the run follows and `generation` goes up, so
+/// that no pooled reader plans with the statistics of before (`Database::take_reader`).
+///
+/// It runs in the auth scope: it is the writer's own work, not server code, and the guard refuses a pragma that sets a
+/// value and an `ANALYZE` of a private table. No statement is cached, so nothing that the scope let pass is found again
+/// outside it.
+fn optimize(conn: &Connection, scope: &ScopeFlag, generation: &AtomicU64) -> rusqlite::Result<OptimizeReport> {
+    let started = Instant::now();
+    let stat_rows_before = stat_rows(conn)?;
+    let planned = {
+        let _scope = scope.enter();
+        conn.execute_batch("PRAGMA analysis_limit = 1000")?;
+        let planned: Vec<String> = {
+            let mut debug = conn.prepare("PRAGMA optimize = 0x10003")?;
+            let rows = debug.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !planned.is_empty() {
+            conn.execute_batch("PRAGMA optimize = 0x10002")?;
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        planned
+    };
+    let stat_rows_after = stat_rows(conn)?;
+    let duration = started.elapsed();
+    let tables_analyzed = planned.len();
+    tracing::info!(
+        event = "sql_optimize",
+        duration_ms = millis(duration),
+        tables_analyzed,
+        stat_rows_before,
+        stat_rows_after,
+        "sql_optimize"
+    );
+    Ok(OptimizeReport { stat_rows_before, stat_rows_after, tables_analyzed, duration })
+}
+
+/// Runs `optimize` at most once in [`OPTIMIZE_INTERVAL`], before a write. A clock that went back runs it at once.
+fn optimize_when_due(conn: &Connection, (scope, generation): (&ScopeFlag, &AtomicU64), last_optimize: &mut i64, now: i64) {
+    if now < *last_optimize || now - *last_optimize >= millis(OPTIMIZE_INTERVAL) {
+        *last_optimize = now;
+        if let Err(error) = optimize(conn, scope, generation) {
+            // The write still runs: old statistics give the plans of yesterday, which are still correct.
+            tracing::error!(error = %error, "the optimize failed");
+        }
+    }
+}
+
 /// Sends the commit `seq` of the capture's changes to `on_commit`, then moves the commit watch to `seq`. The commit
 /// is done: a failing listener must not turn it into an error, and the watch moves also after a panic of the listener.
 fn publish(
@@ -4516,6 +4885,8 @@ struct WriterSide {
     next_job: Arc<AtomicU64>,
     /// The read-only mode of the app (`Database::read_only`): the writer turns it on, and refuses each write while it is on.
     read_only: crate::ReadOnly,
+    /// The statistics generation (`Database::stats`): the writer raises it after an optimize that analyzed a table.
+    stats: Arc<AtomicU64>,
 }
 
 fn writer_loop(
@@ -4527,7 +4898,7 @@ fn writer_loop(
     wake: &tokio::sync::watch::Sender<u64>,
     side: WriterSide,
 ) -> WriterEnd {
-    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only } = side;
+    let WriterSide { mut wal, scope, again, served, commit_wake, watched, next_job, read_only, stats } = side;
     let mut watched = Arc::new(watched);
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -4592,6 +4963,10 @@ fn writer_loop(
     };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
+    // The time of the last `PRAGMA optimize`: the open, so that a database whose owner runs `optimize_now` after its
+    // migrations (the server's start) runs no second one at its first write, and a database that no one optimizes runs
+    // its first one a day after the open.
+    let mut last_optimize: i64 = clock.now_ms();
     let capture = Capture::default();
     capture.install(&conn);
     let triggers = TriggerMap::default();
@@ -4679,6 +5054,7 @@ fn writer_loop(
                 }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
+                optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed {
@@ -4884,6 +5260,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
+                optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -4939,6 +5316,7 @@ fn writer_loop(
                 }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention, &watched);
+                optimize_when_due(&conn, (&scope, &stats), &mut last_optimize, now);
                 capture.clear();
                 let feed = Feed {
                     capture: &capture,
@@ -5071,6 +5449,11 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, &retention, &watched).map_err(WriterError::Storage));
             }
+            WriterCommand::Optimize { span, reply } => {
+                let _entered = span.enter();
+                last_optimize = clock.now_ms();
+                let _ = reply.send(optimize(&conn, &scope, &stats).map_err(WriterError::Storage));
+            }
             WriterCommand::System { in_scope, quiet_unchanged, kind, first, ops, also, seat, cause, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
@@ -5124,6 +5507,70 @@ fn writer_loop(
                         let message = panic_message(payload);
                         tracing::error!(panic = %message, "a system write panicked; it rolled back");
                         Err(WriteError::Storage(format!("the system write panicked: {message}")))
+                    }
+                };
+                changes_after(&conn, auth, changes_from, &*on_user_changes);
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Offboard { actor, first, plan, ops, also, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                capture.clear();
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
+                    watched: &watched,
+                    audit: schema.audit(),
+                };
+                let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
+                let changes_from = changes_before(&conn, auth);
+                // A statement that an earlier command prepared outside the scope must not run in it.
+                conn.flush_prepared_statement_cache();
+                let ran = {
+                    let _scope = scope.enter();
+                    std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope, actor), (first, plan, ops, also, now))
+                    }))
+                };
+                // A statement that the scope let pass must not be found again in the cache outside it.
+                conn.flush_prepared_statement_cache();
+                if let Err(problem) = close_open_transaction(&conn, "offboard") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after an offboard write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let answer = match ran {
+                    Ok(Ok(OffboardEnd::Committed(seq))) => {
+                        // No `after` hook runs for the commit: its origin has no generation (ruling F9). The delete
+                        // writes in the auth scope and through the offboard steps, with no rule of a user.
+                        let commit_of = (&plain_origin(None), HookAuthority::Full);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                        published = seq;
+                        wal.after_commit();
+                        Ok(Some(seq))
+                    }
+                    Ok(Ok(OffboardEnd::Unchanged(seq))) => {
+                        capture.clear();
+                        Ok(Some(seq.min(published)))
+                    }
+                    Ok(Ok(OffboardEnd::DryRun)) => {
+                        capture.clear();
+                        Ok(None)
+                    }
+                    Ok(Err(error)) => {
+                        capture.clear();
+                        Err(error)
+                    }
+                    Err(payload) => {
+                        capture.clear();
+                        let message = panic_message(payload);
+                        tracing::error!(panic = %message, "an offboard write panicked; it rolled back");
+                        Err(WriteError::Storage(format!("the offboard write panicked: {message}")))
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
@@ -5217,6 +5664,78 @@ pub(crate) fn select_rows(
     Ok(out)
 }
 
+/// The rows of the condition, as `select_rows` with `limit`, while the sum of their stored bytes (`stored_bytes`) is
+/// at most `max_bytes`. Each row is measured on its raw columns before it is copied: the first row that does not fit is
+/// not copied, and the stop names its id and its bytes. The rows are not projected.
+pub(crate) fn select_rows_within(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    limit: usize,
+    max_bytes: std::num::NonZeroU64,
+) -> Result<RowsWithin, QueryError> {
+    let (text, params) = select_statement(condition, Some(limit))?;
+    let columns = condition.definition.fields.len() + 1;
+    let id_column = condition
+        .definition
+        .fields
+        .keys()
+        .position(|field| field == "id")
+        .ok_or_else(|| QueryError::Internal(format!("collection \"{name}\" has no id field")))?;
+    let (mut rows, mut stop, mut sum) = (Vec::new(), None, 0_u64);
+    each_row_measured(
+        conn,
+        name,
+        condition.definition,
+        &text,
+        &params,
+        |raw| {
+            let bytes = stored_bytes(raw, columns)?;
+            match sum.checked_add(bytes) {
+                Some(next) if next <= max_bytes.get() => {
+                    sum = next;
+                    Ok(true)
+                }
+                _ => {
+                    stop = Some(ByteStop { next: raw_row_id(raw, id_column)?, next_bytes: bytes });
+                    Ok(false)
+                }
+            }
+        },
+        |row| {
+            rows.push(row);
+            Ok(())
+        },
+    )?;
+    Ok(RowsWithin { rows, stop })
+}
+
+/// The stored bytes of the first `columns` columns of a raw row: the byte length of a TEXT or a BLOB, 8 for an INTEGER
+/// or a REAL, 0 for NULL. It reads each `ValueRef`, so it copies no value.
+fn stored_bytes(raw: &rusqlite::Row<'_>, columns: usize) -> Result<u64, QueryError> {
+    use rusqlite::types::ValueRef;
+    let mut sum = 0_u64;
+    for index in 0..columns {
+        let bytes = match raw.get_ref(index).map_err(storage)? {
+            ValueRef::Null => 0,
+            ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        };
+        sum = sum.saturating_add(bytes);
+    }
+    Ok(sum)
+}
+
+/// The id of a raw row, read from its `id` column.
+fn raw_row_id(raw: &rusqlite::Row<'_>, index: usize) -> Result<RowId, QueryError> {
+    match raw.get_ref(index).map_err(storage)? {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).map(RowId::from).map_err(|cause| QueryError::Storage(format!("a stored id is not UTF-8: {cause}")))
+        }
+        _ => Err(QueryError::Storage("a stored id is not text".into())),
+    }
+}
+
 /// Runs a statement whose columns are the fields of `collection` (in field order), then `_version`, and
 /// gives each row to `each` in the statement's order. An error of `each` stops the read and is the result.
 fn each_row(
@@ -5225,11 +5744,29 @@ fn each_row(
     collection: &Collection,
     text: &str,
     params: &[Scalar],
+    each: impl FnMut(Row) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    each_row_measured(conn, name, collection, text, params, |_| Ok(true), each)
+}
+
+/// `each_row` with a measure step: `measure` reads the raw columns of each row before the row is copied. When it gives
+/// `false`, the read stops before that row and the row is not copied. An error of `measure` or `each` stops the read and
+/// is the result.
+fn each_row_measured(
+    conn: &Connection,
+    name: &CollectionName,
+    collection: &Collection,
+    text: &str,
+    params: &[Scalar],
+    mut measure: impl FnMut(&rusqlite::Row<'_>) -> Result<bool, QueryError>,
     mut each: impl FnMut(Row) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     let mut statement = conn.prepare(text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     while let Some(raw) = rows.next().map_err(storage)? {
+        if !measure(raw)? {
+            break;
+        }
         let mut row = Row::new();
         for (index, (field, spec)) in collection.fields.iter().enumerate() {
             let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
@@ -6352,6 +6889,8 @@ impl Database {
         let writer_owner_role = owner_role.clone();
         let read_only = crate::ReadOnly::default();
         let writer_read_only = read_only.clone();
+        let stats = Arc::new(AtomicU64::new(0));
+        let writer_stats = stats.clone();
         // The writer of this database runs in the span of its open: a line of a write goes to the org of the database.
         let writer_thread = ferrobase_spawn::thread("ferrobase-writer")
             .spawn(move || {
@@ -6392,6 +6931,7 @@ impl Database {
                                 watched,
                                 next_job: writer_next_job,
                                 read_only: writer_read_only,
+                                stats: writer_stats,
                             };
                             writer_loop(conn, writer_schema, columns, commands, options, &writer_wake, side)
                         }));
@@ -6417,7 +6957,7 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         let writer_thread_id = writer_thread.thread().id();
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
-        let readers = (0..reader_sizes.open).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
+        let readers = (0..reader_sizes.open).map(|_| open_reader(dir, 0)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database {
             dir: dir.to_path_buf(),
             served,
@@ -6442,6 +6982,9 @@ impl Database {
             next_job,
             owner_role,
             read_only,
+            stats,
+            #[cfg(any(test, feature = "test-support"))]
+            readers_opened: AtomicU64::new(0),
             seat_code: Mutex::new(None),
         })
     }
@@ -7113,6 +7656,30 @@ impl Database {
         }
     }
 
+    /// Sends each statement of the next reads on reader connections to `trace` (`SQLITE_TRACE_STMT`), from their
+    /// `BEGIN` to their `ROLLBACK`; `None` ends it. The trace runs on the thread of the read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trace_reads_for_tests(&self, trace: Option<fn(rusqlite::trace::TraceEvent<'_>)>) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.trace = trace;
+        }
+    }
+
+    /// Runs `PRAGMA optimize` (with `analysis_limit = 1000`) at once, on the writer thread, outside change capture: it
+    /// writes `sqlite_stat1` only, with no change row, no sequence number and no commit. It logs one `sql_optimize`
+    /// event. The server runs it after its migrations; the writer also runs it before a write batch when
+    /// [`OPTIMIZE_INTERVAL`] has passed since the last run.
+    ///
+    /// # Errors
+    ///
+    /// A stopped writer, the read-only mode ([`WriterError::ReadOnly`]), or a SQLite failure ([`WriterError::Storage`]).
+    pub fn optimize_now(&self) -> Result<OptimizeReport, WriterError> {
+        self.not_on_writer()?;
+        let (reply, answer) = mpsc::channel();
+        self.writer.send(WriterCommand::Optimize { span: crate::TraceContext::capture(), reply }).map_err(|_| WriterError::Stopped)?;
+        answer.recv().map_err(|_| WriterError::Stopped)?
+    }
+
     /// Runs `work` as a read on a reader connection, as each read of the database runs; the error of `work` becomes a
     /// [`QueryError`] as the errors of the database's own reads do.
     ///
@@ -7123,6 +7690,151 @@ impl Database {
     #[cfg(any(test, feature = "test-support"))]
     pub fn read_for_tests<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Result<T, QueryError> {
         self.with_reader(|conn| work(conn).map_err(storage))
+    }
+
+    /// The fragment of `collection` for `user` (`read_fragment::fragment`, made on a reader in one read): its text and
+    /// its values (`?1` first).
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fragment_for_tests(&self, user: &User, collection: &CollectionName) -> Result<(String, Vec<SqlValue>), DbError> {
+        let (mut sqls, values, _) = self.fragments_for_tests(user, std::slice::from_ref(collection))?;
+        Ok((sqls.pop().unwrap_or_default(), values))
+    }
+
+    /// The fragments of `collections`, in order, made in ONE read with one set of values and one cache: their texts,
+    /// the values (`?1` first), and the count of the statements that the fragments ran on the reader (grant reads and
+    /// folded `exists`).
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fragments_for_tests(&self, user: &User, collections: &[CollectionName]) -> Result<(Vec<String>, Vec<SqlValue>, usize), DbError> {
+        let schema = self.schema();
+        self.with_reader(|conn| {
+            let mut scope = crate::read_fragment::ReadScope::new(user.clone());
+            let mut sqls = Vec::with_capacity(collections.len());
+            for collection in collections {
+                sqls.push(crate::read_fragment::fragment(conn, &schema, collection, &mut scope)?.sql);
+            }
+            Ok((sqls, scope.values().to_vec(), scope.reads()))
+        })
+        .map_err(|error| DbError::from(&error))
+    }
+
+    /// The rows of `SELECT * FROM <fragment>` for `user`, in one read (one reader, one `BEGIN`): each column as the JSON
+    /// value of `db.sql` (a hidden field is null).
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, or a failed statement, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fragment_rows_for_tests(&self, user: &User, collection: &CollectionName) -> Result<Vec<SqlRow>, DbError> {
+        let schema = self.schema();
+        self.with_reader(|conn| {
+            let mut scope = crate::read_fragment::ReadScope::new(user.clone());
+            let made = crate::read_fragment::fragment(conn, &schema, collection, &mut scope)?;
+            crate::read_fragment::rows_for_tests(conn, &format!("SELECT * FROM {}", made.sql), scope.values())
+        })
+        .map_err(|error| DbError::from(&error))
+    }
+
+    /// One read statement as `user`, for code of the package of `scope`, in one read (one reader, one `BEGIN`): the
+    /// assembly of `pieces` with `values` (`user_read::assemble`), its prepare under the read layer
+    /// (`user_read::prepare_read`) and its rows (`user_read::run_all`, at most [`MAX_SQL_RESULT_BYTES`]). The progress
+    /// handler stops it at the limit of `db.transaction`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the three steps, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_once_for_tests(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        pieces: &[crate::user_read::Piece],
+        values: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, DbError> {
+        self.user_read_once(user, scope, (pieces, values), false)
+    }
+
+    /// As [`Database::read_once_for_tests`], with `user_read::explain` in place of the run: the rows of `EXPLAIN QUERY
+    /// PLAN` (`id`, `parent`, `detail`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::read_once_for_tests`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn explain_once_for_tests(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        pieces: &[crate::user_read::Piece],
+        values: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, DbError> {
+        self.user_read_once(user, scope, (pieces, values), true)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn user_read_once(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        (pieces, values): (&[crate::user_read::Piece], &[SqlValue]),
+        plan: bool,
+    ) -> Result<Vec<SqlRow>, DbError> {
+        let schema = self.schema();
+        let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
+        self.with_watched_reader(|conn, stopped| {
+            let watch = crate::user_read::Watch { stopped: stopped.clone(), cancelled: Arc::default() };
+            let cap = crate::raw_sql::MAX_SQL_RESULT_BYTES;
+            let _limits = match crate::user_read::ReadLimits::install(conn, cap) {
+                Ok(limits) => limits,
+                Err(error) => return Ok(Err(error)),
+            };
+            let mut ctx = crate::user_read::ReadContext::new(conn, schema, scope.clone(), user.clone());
+            let (statement, names) = match crate::user_read::assemble(pieces, values, &mut ctx).and_then(|made| Ok((made, ctx.names()?))) {
+                Ok(made) => made,
+                Err(error) => return Ok(Err(error)),
+            };
+            let rows = if plan {
+                crate::user_read::explain(conn, (&statement, &names), end, &self.timer, &watch)
+            } else {
+                crate::user_read::prepare_read(conn, (&statement, &names), end, &self.timer, &watch)
+                    .and_then(|prepared| crate::user_read::run_all(conn, prepared, cap, end, &self.timer))
+            };
+            Ok(rows.map_err(RawFailure::into_db_error))
+        })
+        .map_err(|error| DbError::from(&error))?
+    }
+
+    /// Prepares `statement` on a reader under the read layer (`user_read::prepare_read`), with no scan and no assembly,
+    /// and runs nothing: the second and third locks of a read as a user, for a statement built by hand.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of `prepare_read`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prepare_statement_for_tests(&self, statement: crate::user_read::Statement) -> Result<(), DbError> {
+        let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
+        self.with_watched_reader(|conn, stopped| {
+            let watch = crate::user_read::Watch { stopped: stopped.clone(), cancelled: Arc::default() };
+            let _limits = match crate::user_read::ReadLimits::install(conn, crate::raw_sql::MAX_SQL_RESULT_BYTES) {
+                Ok(limits) => limits,
+                Err(error) => return Ok(Err(error)),
+            };
+            let names = match crate::user_read::table_names(conn) {
+                Ok(names) => Arc::new(names),
+                Err(error) => return Ok(Err(DbError::from(&storage(error)))),
+            };
+            Ok(crate::user_read::prepare_read(conn, (&statement, &names), end, &self.timer, &watch)
+                .map(drop)
+                .map_err(RawFailure::into_db_error))
+        })
+        .map_err(|error| DbError::from(&error))?
     }
 
     /// One raw statement of server code, outside a transaction (spec section 6.5), with full authority and under
@@ -7370,6 +8082,70 @@ impl Database {
         self.system_write_job((true, false, kind), Some(Box::new(first)), ops, also)
     }
 
+    /// A user delete with its offboard (plan offboard, D2, D3 and rulings F1, C2, C3, C5), in one transaction:
+    /// 1. `first` runs in the auth scope: the check of the delete, which gives the parties ([`OffboardParties`]).
+    /// 2. Outside the auth scope: the `before` steps of `plan`, in package-name order; then, with a new owner, core writes
+    ///    it into each declared reassign field (`Schema::offboard_fields`) of each row that points at the leaver (one
+    ///    validated update for each row, full authority, no rules, no hooks, change capture on); then the main steps, in
+    ///    package-name order. Core checks the counts that each step gives back.
+    /// 3. In the auth scope again: the ops (full authority, no session), then `also` with the report.
+    ///
+    /// The commit runs no `beforeCommit` hook and no `after` hook. A dry run (`OffboardParties::dry_run`) runs all of it
+    /// and then rolls back: nothing commits and nothing is published. Returns the commit's number (`None` for a dry run)
+    /// and the value of `also`.
+    ///
+    /// The commit writes the audit rows of each change of a registered collection: the reassign, the writes of the steps
+    /// and the ops. Their actor is `system`; [`Database::offboard_write_as`] gives another. A dry run writes none.
+    ///
+    /// # Errors
+    ///
+    /// The error of `first`, of an update of the reassign (a unique clash gives [`WriteError::ReassignConflict`]), of an op
+    /// or of `also`; [`WriteError::Offboard`] when a step refused or failed or gave bad counts; `storage` for a panic. Each
+    /// rolls the whole write back.
+    pub fn offboard_write<T: Send + 'static>(
+        &self,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
+        let system = AuditActor { kind: ActorKind::System, user: None, named: false };
+        self.offboard_write_as(system, first, plan, ops, also)
+    }
+
+    /// [`Database::offboard_write`] whose audit rows record `actor`: the kind `cli` for a delete of the control socket,
+    /// and a user for a delete that a user started. When `actor.named` is true, the commit checks the user against
+    /// `users` and refuses a disabled or deleted one (`unknown_actor`), as for `Origin::actor`. When it is false, the
+    /// commit records the user with no check, as it records the caller of a session.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::offboard_write`]; `unknown_actor` for a named actor that is not an enabled, not-deleted
+    /// user.
+    pub fn offboard_write_as<T: Send + 'static>(
+        &self,
+        actor: AuditActor,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
+        self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
+        let (value_tx, value_rx) = mpsc::channel();
+        let also: ReportJob = Box::new(move |tx, report| {
+            let value = also(tx, report)?;
+            let _ = value_tx.send(value);
+            Ok(())
+        });
+        let (reply, answer) = mpsc::channel();
+        let span = crate::TraceContext::capture();
+        let command = WriterCommand::Offboard { actor, first: Box::new(first), plan, ops, also, span, reply };
+        self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
+        let value = value_rx.recv().map_err(|_| WriteError::Storage("the offboard write gave no value".into()))?;
+        Ok((seq, value))
+    }
+
     /// [`Database::system_write_checked`] with the cause of the seat check (`crate::seat`): each insert of `users` of
     /// the write that grants a seat runs the seat hooks with the kind `cause.kind`, and each op with the actor
     /// `cause.actor`. An update gets its kind from the change. The other system writes run the same check with the kind
@@ -7557,22 +8333,24 @@ impl Database {
             return Err(QueryError::Stopped);
         }
         let _in_use = ReaderInUse::take(self);
-        let pooled = self.readers.lock().map_err(storage)?.pop();
-        let mut reader = match pooled {
-            Some(reader) => reader,
-            None => open_reader(&self.dir).map_err(|e| storage(chain_text(&e)))?,
-        };
+        let mut reader = self.take_reader().map_err(|e| storage(chain_text(&e)))?;
         if let (Some(guard), false) = (self.guard.get(), reader.guarded) {
             crate::guard::install_chain(&reader.conn, Some(*guard), &reader.scope);
             reader.guarded = true;
         }
         let conn = &reader.conn;
+        #[cfg(any(test, feature = "test-support"))]
+        let traced = self.reads.lock().map_err(storage)?.trace;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(trace) = traced {
+            conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let entry = {
             let mut reads = self.reads.lock().map_err(storage)?;
             let entry = reads.next;
             reads.next += 1;
-            reads.running.insert(entry, RunningRead { handle: conn.get_interrupt_handle(), stopped: stopped.clone() });
+            reads.running.insert(entry, RunningRead::new(conn.get_interrupt_handle(), stopped.clone()));
             entry
         };
         let result = (|| {
@@ -7595,17 +8373,55 @@ impl Database {
             Ok(mut reads) => reads.running.remove(&entry),
             Err(poisoned) => poisoned.into_inner().running.remove(&entry),
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if traced.is_some() {
+            conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
         // A connection that failed to end its transaction is not safe to reuse.
         if !conn.is_autocommit() || self.lock_use().closing {
             return result;
         }
-        let mut readers = self.readers.lock().map_err(storage)?;
-        // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
+        self.keep_reader(reader);
+        result
+    }
+
+    /// A reader of the current statistics generation: one of the pool, or a new one. A pooled reader of an older
+    /// generation is closed here, so that no read plans with statistics older than the last optimize that analyzed a
+    /// table. A reader in use keeps its snapshot and its statistics until it comes back.
+    fn take_reader(&self) -> Result<Reader, OpenError> {
+        // Read before the open: a raise during the open gives the new reader the older number, and it is only closed
+        // sooner.
+        let current = self.stats.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            // The guard of the pool ends at this statement: an old reader is closed outside the lock.
+            let popped = lock_or_inner(&self.readers).pop();
+            let Some(reader) = popped else { break };
+            if reader.stats >= current {
+                return Ok(reader);
+            }
+            drop(reader);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.readers_opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open_reader(&self.dir, current)
+    }
+
+    /// Puts `reader` back in the pool, unless the pool holds `max_idle` readers already (a burst opens readers beyond
+    /// the bound; they close here) or an optimize analyzed a table since the reader was opened: then it closes.
+    fn keep_reader(&self, reader: Reader) {
+        if reader.stats < self.stats.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut readers = lock_or_inner(&self.readers);
         if readers.len() < self.reader_sizes.max_idle {
             readers.push(reader);
         }
-        drop(readers);
-        result
+    }
+
+    /// The readers that the pool opened since the open of the database (not the readers of the open itself).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn readers_opened_for_tests(&self) -> u64 {
+        self.readers_opened.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn lock_use(&self) -> std::sync::MutexGuard<'_, ReaderUse> {
@@ -7619,6 +8435,94 @@ impl Database {
     pub fn open_connections(&self) -> usize {
         let writer = lock_or_inner(&self.writer_thread).as_ref().map_or(0, |thread| usize::from(!thread.is_finished()));
         writer + lock_or_inner(&self.readers).len() + self.lock_use().in_use
+    }
+
+    /// Waits until no read holds a reader, at most `guard` (the hang guard of a test); true when none does. A reader that
+    /// a read gives back is in the pool before its read stops counting.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn wait_readers_free_for_tests(&self, guard: Duration) -> bool {
+        let state = self.lock_use();
+        let (state, _) =
+            self.use_changed.wait_timeout_while(state, guard, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_use == 0
+    }
+
+    /// Begins a read with SQL as `user`, for code of the package of `scope` (design section 7 of plan user-sql-read). A
+    /// blocking task takes one reader for the life of the read and serves the requests of the handle in order, in one
+    /// snapshot (`BEGIN DEFERRED`: the snapshot starts at the first statement). The read is in the registry of the reads
+    /// that run for its whole life: a stop round of the WAL ceiling ends it, running or idle (`server_busy`), and so does
+    /// `shutdown`. It ends at [`UserRead::end`], at the drop of the handle, and at the end of `options.hold`
+    /// (`read_expired`); then it rolls back and gives its reader back to the pool.
+    ///
+    /// Call it inside a Tokio runtime: the task is a blocking task of it.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a hold of 0 or above `HookLimits::read_hold_max`; `server_busy` after `shutdown` began;
+    /// `storage` when no reader can be opened or no Tokio runtime runs.
+    pub fn begin_user_read(
+        self: &Arc<Database>,
+        user: User,
+        scope: SqlScope,
+        options: crate::user_read::ReadOptions,
+    ) -> Result<crate::user_read::UserRead, DbError> {
+        let most = self.limits.read_hold_max;
+        if options.hold.is_zero() || options.hold > most {
+            return Err(DbError {
+                code: "invalid_request",
+                message: format!("the hold of a read must be 1 to {} ms", most.as_millis()),
+                field: None,
+                reason: None,
+            });
+        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| DbError::from(&QueryError::Internal("a read as a user needs a Tokio runtime".into())))?;
+        let (tx, rx) = mpsc::sync_channel(crate::user_read::READ_QUEUE);
+        let lease = self.lease_reader(tx.clone())?;
+        // After the read is in the registry: `shutdown` sets `closing` before it ends the reads of the registry, so either
+        // it ends this read or this check sees it.
+        if self.lock_use().closing {
+            return Err(crate::user_read::shut_down());
+        }
+        let hold_end = later(self.timer.now(), options.hold);
+        let real_end = (!timer_is_held(self.timer.as_ref())).then(|| later(Instant::now(), options.hold));
+        let task = crate::user_read::ReadTask {
+            id: lease.entry,
+            wal: wal_path(&self.dir).display().to_string(),
+            schema: self.schema(),
+            timer: self.timer.clone(),
+            read_statement: self.limits.read_statement,
+            user,
+            scope,
+            cap: options.cap_bytes,
+            hold_end,
+            real_end,
+        };
+        Ok(crate::user_read::UserRead::start(&runtime, task, lease, tx, rx))
+    }
+
+    /// Takes a reader for a read as a user and puts the read in the registry, with `on_stop` as its waker.
+    fn lease_reader(self: &Arc<Database>, on_stop: SyncSender<crate::user_read::ReadMsg>) -> Result<ReaderLease, DbError> {
+        let in_use = ReaderInUse::take(self.clone());
+        let mut reader = self.take_reader().map_err(|error| DbError::from(&storage(chain_text(&error))))?;
+        if let (Some(guard), false) = (self.guard.get(), reader.guarded) {
+            crate::guard::install_chain(&reader.conn, Some(*guard), &reader.scope);
+            reader.guarded = true;
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let entry = {
+            let mut reads = lock_or_inner(&self.reads);
+            let entry = reads.next;
+            reads.next += 1;
+            let mut running = RunningRead::new(reader.conn.get_interrupt_handle(), stopped.clone());
+            running.user = true;
+            running.on_stop = Some(on_stop);
+            running.cancelled = cancelled.clone();
+            reads.running.insert(entry, running);
+            entry
+        };
+        Ok(ReaderLease { reader: Some(reader), entry, stopped, cancelled, in_use })
     }
 
     /// Waits until `shutdown` has begun (for a test).
@@ -9085,6 +9989,11 @@ impl Database {
         let mut state = self.lock_use();
         state.closing = true;
         self.use_changed.notify_all();
+        drop(state);
+        // A read as a user waits for its next request up to its hold (10 min at most): it ends first (ruling 9). Other
+        // reads end by themselves, as before.
+        lock_or_inner(&self.reads).end_user_reads();
+        let state = self.lock_use();
         drop(self.use_changed.wait_while(state, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
         lock_or_inner(&self.readers).clear();
         writer
@@ -9174,7 +10083,7 @@ mod tests {
         let dir = ferrobase_testlog::private_tempdir();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), 1);
-        assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
+        assert_eq!(pragma(&open_reader(dir.path(), 0).unwrap().conn), 1);
     }
 
     /// Double-quoted text is off on each connection (the ruling in the data core spec): `"x"` is a name only.
@@ -9186,7 +10095,7 @@ mod tests {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
         assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default(), &OwnerRole::default()).unwrap()), (false, false));
-        assert_eq!(quotes(&open_reader(dir.path()).unwrap().conn), (false, false));
+        assert_eq!(quotes(&open_reader(dir.path(), 0).unwrap().conn), (false, false));
         let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
         let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));
         assert!(matches!(&missing, Err(QueryError::Storage(m)) if m.starts_with(r#"no such column: "missing""#)), "{missing:?}");
@@ -9784,5 +10693,52 @@ mod tests {
         let refused = db.query_expanded(&member(), &notes, None, None, &backwards, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::Internal(_)), "{refused:?}");
         assert_eq!(refused.code(), "storage");
+    }
+
+    /// Y6 (plan dav-3, fact B4): the read of `find_records_within` with the filter `and(eq(parent, P), eq(uid, U))`, as a
+    /// user, searches the index on (parent, uid) and never scans the table. The statement is the one that `find_on` and
+    /// `find_on_within` run (`condition_in`, `select_statement` with `LIMIT ?`). Ruling O1 (a) of plan dav-3: as in the
+    /// other EXPLAIN tests of this module, the test puts `EXPLAIN QUERY PLAN` before the SQL text that the core made, with
+    /// `format!`; that is test code only, and each value stays bound.
+    #[test]
+    fn an_and_of_two_eq_uses_the_two_column_index() {
+        const SCHEMA: &str = r#"{"formatVersion":6,"collections":{"objs":{
+            "fields":{
+                "owner":{"type":"text","required":true},
+                "parent":{"type":"text","required":true},
+                "uid":{"type":"text","required":true},
+                "body":{"type":"text","required":false}},
+            "indexes":[{"fields":["parent","uid"],"unique":true}],
+            "rules":{"read":{"owner":{"_eq":{"_user":"id"}}}}}}}"#;
+        const DDL: &str = r#"CREATE TABLE "demo_objs" ("id" TEXT PRIMARY KEY, "body" TEXT, "owner" TEXT NOT NULL, "parent" TEXT NOT NULL,
+                "uid" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE UNIQUE INDEX "ix_demo_objs:parent,uid" ON "demo_objs" ("parent", "uid");"#;
+        let dir = ferrobase_testlog::private_tempdir();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();
+        let name = CollectionName::parse("demo/objs").unwrap();
+        let schema = db.schema();
+        let definition = Database::definition(&schema, &name).unwrap();
+        let filter = serde_json::json!({ "_and": [{ "parent": { "_eq": crate::test_id("cal1") } }, { "uid": { "_eq": "event-1" } }] });
+        let filter = crate::condition_from_str(&filter.to_string()).unwrap();
+        definition.check_filter_for(&filter, &as_member()).unwrap();
+        let condition = condition_in(&schema, definition, &as_member(), &name, Some(&filter), CheckedOrder::ID).unwrap();
+        let (text, params) = select_statement(&condition, Some(50)).unwrap();
+        assert!(text.ends_with(r#"ORDER BY r."id" COLLATE BINARY ASC LIMIT ?"#), "{text}");
+        assert!(params.contains(&Scalar::Text("event-1".into())), "the uid is a bound value: {params:?}");
+        let plan = db
+            .with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap();
+        assert!(!plan.is_empty());
+        assert!(
+            plan.iter().any(|step| step.starts_with(r#"SEARCH r USING INDEX ix_demo_objs:parent,uid (parent=? AND uid=?)"#)),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|step| step == "SCAN r" || step.starts_with("SCAN r ")), "{plan:?}");
     }
 }

@@ -26,6 +26,7 @@
 
 mod after;
 pub mod audit;
+pub mod auth_delete;
 pub mod auth_events;
 mod bundle;
 mod bytes;
@@ -45,6 +46,7 @@ pub mod listeners;
 pub mod mail;
 mod migration_step;
 mod package_config;
+pub mod pages;
 mod pool;
 mod primitives;
 mod pure;
@@ -64,6 +66,7 @@ mod stack;
 mod table;
 mod tokens;
 mod trace;
+mod user_reads;
 mod watchdog;
 mod web;
 mod web_crypto;
@@ -86,6 +89,7 @@ pub use listener_call::{
 pub use listeners::{ListenerEntry, ListenerOptions};
 pub use migration_step::PoolDataSteps;
 pub use package_config::{PackageConfig, PackageSecretError, PackageSecrets};
+pub use pages::FrameAncestors;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{
@@ -110,7 +114,7 @@ pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
+    MAX_REGISTRATIONS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;

@@ -125,6 +125,9 @@ const READ_PRAGMAS: &[&str] = &[
     "freelist_count",
     "encoding",
     "busy_timeout",
+    // The virtual table modules of the connection: a read as a user reads them before its read layer is on, so its scan
+    // refuses their names (plan user-sql-read). It has no value form.
+    "module_list",
 ];
 
 /// True for a pragma that reads only, by the two lists. The name can have a schema (`main.table_info`).
@@ -170,9 +173,16 @@ impl ScopeFlag {
         let before = self.0.swap(true, Ordering::SeqCst);
         InScope { flag: self.0.clone(), before }
     }
+
+    /// Clears the scope until the value is dropped; then the scope is as it was before. A stage of a system write that
+    /// runs code of packages (the offboard of a user delete) uses it, so that the guard holds for that code.
+    pub(crate) fn leave(&self) -> InScope {
+        let before = self.0.swap(false, Ordering::SeqCst);
+        InScope { flag: self.0.clone(), before }
+    }
 }
 
-/// The auth scope of a connection, set while this value lives.
+/// The auth scope of a connection, set (or cleared, [`ScopeFlag::leave`]) while this value lives.
 #[derive(Debug)]
 pub(crate) struct InScope {
     flag: Arc<AtomicBool>,

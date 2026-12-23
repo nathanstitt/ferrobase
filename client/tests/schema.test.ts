@@ -212,6 +212,73 @@ describe('compiled schema', () => {
         expect(Object.keys(compiled.collections.all?.fields.f ?? {})).toEqual(['type', 'values', 'required'])
     })
 
+    it('relation offboard reassign compiles to the key', () => {
+        const { compiled } = defineSchema({
+            tasks: collection({
+                fields: {
+                    assignee: relation('users', { offboard: 'reassign' }),
+                    owner: relation('users', { required: true }),
+                },
+            }),
+        })
+        expect(compiled.collections.tasks?.fields.assignee).toEqual({
+            type: 'relation',
+            target: 'users',
+            onDelete: 'restrict',
+            required: false,
+            offboard: 'reassign',
+        })
+        expect(new Set(Object.keys(compiled.collections.tasks?.fields.owner ?? {}))).toEqual(new Set(['type', 'target', 'onDelete', 'required']))
+    })
+
+    it('relation offboard reassign to the core address ferrobase/users compiles, also with a local users', () => {
+        // The server reads `ferrobase/users` as the core collection, so it takes the option there.
+        const { compiled } = defineSchema({ tasks: collection({ fields: { assignee: relation('ferrobase/users', { offboard: 'reassign' }) } }) })
+        expect(compiled.collections.tasks?.fields.assignee).toEqual({
+            type: 'relation',
+            target: 'ferrobase/users',
+            onDelete: 'restrict',
+            required: false,
+            offboard: 'reassign',
+        })
+        const local = defineSchema({
+            users: collection({ fields: { title: text() } }),
+            tasks: collection({ fields: { assignee: relation('ferrobase/users', { offboard: 'reassign' }) } }),
+        })
+        expect(local.compiled.collections.tasks?.fields.assignee).toEqual({
+            type: 'relation',
+            target: 'ferrobase/users',
+            onDelete: 'restrict',
+            required: false,
+            offboard: 'reassign',
+        })
+    })
+
+    it('offboard on a relation to another collection throws offboard_field_invalid', () => {
+        const build = () =>
+            defineSchema({
+                notes: collection({ fields: { title: text() } }),
+                tasks: collection({ fields: { note: relation('notes', { offboard: 'reassign' } as never) } }),
+            })
+        expect(build).toThrow(/^offboard_field_invalid: collection "tasks", field "note": /)
+        const local = () =>
+            defineSchema({
+                users: collection({ fields: { title: text() } }),
+                tasks: collection({ fields: { assignee: relation('users', { offboard: 'reassign' }) } }),
+            })
+        expect(local).toThrow(/^offboard_field_invalid: collection "tasks", field "assignee": /)
+    })
+
+    it('offboard with another value or on a field that is not a relation throws offboard_field_invalid', () => {
+        // A JS schema has no types, so the run-time check is the only guard.
+        const keep = () => defineSchema({ tasks: collection({ fields: { assignee: relation('users', { offboard: 'keep' } as never) } }) })
+        expect(keep).toThrow(/^offboard_field_invalid: collection "tasks", field "assignee": unknown offboard "keep"; use reassign$/)
+        // text() never copies the key, so the spec is made by hand, as a JS schema can.
+        const handMade = { compiled: { type: 'text', required: false, offboard: 'reassign' }, unique: false } as never
+        const notRelation = () => defineSchema({ tasks: collection({ fields: { title: handMade } }) })
+        expect(notRelation).toThrow(/^offboard_field_invalid: collection "tasks", field "title": .*this field is not a relation$/)
+    })
+
     it('compiles a file field with each option, and with none', () => {
         const { compiled } = defineSchema({
             notes: collection({

@@ -34,6 +34,7 @@ use crate::seed::{SeedRunInfo, SeedServices};
 use crate::shared::SharedTestCounts;
 use crate::shared::{self, CallError, ThreadStart, Threads, TopCall};
 use crate::tokens::TokenKey;
+use crate::user_reads::SchemaNames;
 use crate::watchdog;
 use crate::{Bundle, EngineCounts, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
@@ -424,6 +425,9 @@ pub(crate) struct Shared {
     pub(crate) seed: Option<Arc<ferrobase_data::seed::SeedSource>>,
     /// The counts of the start of the server: each runtime that restarts gets them.
     pub(crate) counts: Arc<EngineCounts>,
+    /// The schema names of the pool (ruling 1 of plan user-sql-read): each runtime that restarts gets them. The schema
+    /// and the peers of a pool do not change in its life.
+    pub(crate) schema_names: Arc<SchemaNames>,
     /// The turn limit of a seed call (`PoolSettings::seed_turn_limit`).
     pub(crate) seed_turn_limit: Option<Duration>,
     /// True while the one call of a serial pool waits for time only and its thread is parked (`Pool::stalled`).
@@ -536,7 +540,12 @@ impl Shared {
 
     /// What each thread of the pool gets at its start: a restarted thread gets the same as the first one.
     pub(crate) fn shares(&self) -> PoolShares {
-        PoolShares { package_config: self.package_config.clone(), seed: self.seed.clone(), counts: self.counts.clone() }
+        PoolShares {
+            package_config: self.package_config.clone(),
+            seed: self.seed.clone(),
+            counts: self.counts.clone(),
+            schema_names: self.schema_names.clone(),
+        }
     }
 }
 
@@ -564,7 +573,7 @@ fn shared_start(settings: &PoolSettings) -> ThreadStart {
 /// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
 fn load(
     bundle: Bundle,
-    schema: &Schema,
+    (schema, names): (&Schema, &Arc<SchemaNames>),
     settings: &PoolSettings,
     timer: &Arc<dyn HookTimer>,
     dispatch: &tracing::Dispatch,
@@ -588,6 +597,7 @@ fn load(
                     package_config: settings.package_config.clone(),
                     seed: settings.seed.clone(),
                     counts: settings.counts.clone(),
+                    schema_names: names.clone(),
                 };
                 ferrobase_log::spawn_scoped(scope, move || {
                     tracing::dispatcher::with_default(dispatch, || {
@@ -620,6 +630,7 @@ fn load(
     for routes in checked.routes.values_mut() {
         routes.set_generation(number);
     }
+    checked.frames.set_generation(number);
     let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
         return Err(PoolError::Settings(refusal));
@@ -713,6 +724,8 @@ pub struct Pool {
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
     /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
+    /// The user delete of `auth.admin.remove` and `auth.removeSelf` (`attach_auth_delete`).
+    auth_delete: Mutex<Option<Arc<dyn crate::auth_delete::AppAuthDelete>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
@@ -761,7 +774,8 @@ impl Pool {
             return Err(PoolError::Settings(refusal));
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let Loaded { write, shared: shared_threads, generation } = load(bundle, &schema, &settings, &timer, &dispatch, 0)?;
+        let names = Arc::new(SchemaNames::new(schema.clone(), Arc::new(bundle.access.clone()), &settings.guard_limits));
+        let Loaded { write, shared: shared_threads, generation } = load(bundle, (&schema, &names), &settings, &timer, &dispatch, 0)?;
         let egress = Arc::new(Egress::new(&settings.egress)?);
         let watch = Arc::new(tokio::sync::Notify::new());
         for thread in write.iter().chain(&shared_threads) {
@@ -792,6 +806,7 @@ impl Pool {
             package_config: settings.package_config.clone(),
             seed: settings.seed.clone(),
             counts: settings.counts.clone(),
+            schema_names: names,
             seed_turn_limit: settings.seed_turn_limit,
             stalled: tokio::sync::watch::Sender::new(false),
             dispatch,
@@ -823,6 +838,7 @@ impl Pool {
             push: Mutex::new(None),
             convert: Mutex::new(None),
             auth_events: Mutex::new(None),
+            auth_delete: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -886,7 +902,7 @@ impl Pool {
         }
         // The load holds no lock of the queue or of the shared threads: calls go on while it runs.
         let Loaded { write, shared: shared_threads, generation } =
-            load(bundle, &self.schema, &self.settings, &shared.timer, &shared.dispatch, number)?;
+            load(bundle, (&self.schema, &shared.schema_names), &self.settings, &shared.timer, &shared.dispatch, number)?;
         for thread in write.iter().chain(&shared_threads) {
             thread.on_turn(shared.watch.clone());
         }
@@ -1397,6 +1413,17 @@ impl Pool {
         self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Gives the pool the user delete of `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6). With
+    /// none attached, both throw `unavailable_here`.
+    pub fn attach_auth_delete(&self, delete: Arc<dyn crate::auth_delete::AppAuthDelete>) {
+        *self.auth_delete.lock().unwrap_or_else(PoisonError::into_inner) = Some(delete);
+    }
+
+    /// The attached user delete.
+    pub(crate) fn auth_delete(&self) -> Option<Arc<dyn crate::auth_delete::AppAuthDelete>> {
+        self.auth_delete.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Gives the pool the services of the seed calls (plan 4d): `ctx.users` and `ctx.assets`. With none attached, a seed
     /// that uses them gets `unavailable_here`.
     pub fn attach_seed(&self, services: Arc<dyn SeedServices>) {
@@ -1878,6 +1905,23 @@ impl Pool {
         self.database.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The memory limit of a call on a shared thread: the byte cap of the answer of `read.all` (ruling 17 of plan
+    /// user-sql-read).
+    pub(crate) fn call_memory_bytes(&self) -> usize {
+        self.settings.shared_call_memory_bytes
+    }
+
+    /// The hold of a read as a user with no `holdMs`: `default`, at most the operator's longest hold
+    /// (`HookLimits::read_hold_max`), so a lower `--read-hold-max-ms` never refuses a read that names no hold.
+    pub(crate) fn read_hold(&self, default: Duration) -> Duration {
+        default.min(self.guard_limits.read_hold_max)
+    }
+
+    /// The default work budget of a statement of a read as a user (`HookLimits::read_statement`).
+    pub(crate) fn read_statement(&self) -> Duration {
+        self.guard_limits.read_statement
+    }
+
     /// The clock that the calls of the pool use for their timers: the clock of the database, or, for the seed pool of an
     /// in-place run (`PoolSettings::seed_timers`), the seed clock with the waits of the inner clock.
     pub(crate) fn call_clock(&self) -> Option<Arc<dyn ferrobase_data::Clock>> {
@@ -2014,6 +2058,21 @@ impl ServerCode for Pool {
             return Err(Busy);
         }
         if self.shared.current().registrations.hooks.seat.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
+    }
+
+    /// The session of the offboard hooks of a user delete (plan offboard, F2): a write runtime of the current generation.
+    /// `Ok(None)` with no runtime taken when no package has an offboard hook of either phase; `Busy` when the pool is
+    /// retired, or when no write runtime is free in `queue_wait`.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        if self.is_retired() {
+            return Err(Busy);
+        }
+        let current = self.shared.current();
+        let hooks = &current.registrations.hooks;
+        if hooks.offboard.is_empty() && hooks.offboard_before.is_empty() {
             return Ok(None);
         }
         Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
@@ -2157,8 +2216,8 @@ impl Pool {
                 batch_wall = batch_wall.saturating_add(self.shared.timer.now().saturating_duration_since(started));
                 match outcome.reply {
                     Ok(HookReply::Done) => {}
-                    Ok(HookReply::Record(_)) => {
-                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a record");
+                    Ok(HookReply::Record(_) | HookReply::Counts(_)) => {
+                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a value");
                         return Err(WriteError::ServerError(format!(
                             "collection \"{collection}\", {}: a guard returned a value; it can only reject",
                             operation.as_str()

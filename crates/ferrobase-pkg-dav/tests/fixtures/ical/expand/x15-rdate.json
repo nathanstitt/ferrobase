@@ -1,0 +1,10 @@
+{
+  "cases": [
+    { "window": ["2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"], "instances": [
+      { "comp": 1, "start": "2026-01-05T09:00:00Z", "end": "2026-01-05T10:00:00Z", "recurrence_id": "2026-01-05T09:00:00Z", "all_day": false, "status": null, "transp": null },
+      { "comp": 1, "start": "2026-01-07T09:00:00Z", "end": "2026-01-07T10:00:00Z", "recurrence_id": "2026-01-07T09:00:00Z", "all_day": false, "status": null, "transp": null },
+      { "comp": 2, "start": "2026-01-11T15:00:00Z", "end": "2026-01-11T16:00:00Z", "recurrence_id": "2026-01-11T09:00:00Z", "all_day": false, "status": null, "transp": null } ] },
+    { "ics": "x15-single.ics", "window": ["2026-01-05T00:00:00Z", "2026-01-06T00:00:00Z"], "instances": [
+      { "comp": 2, "start": "2026-01-05T12:00:00Z", "end": "2026-01-05T13:00:00Z", "recurrence_id": "2026-01-05T09:00:00Z", "all_day": false, "status": null, "transp": null } ] }
+  ]
+}

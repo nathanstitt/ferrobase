@@ -1,4 +1,4 @@
-//! The answer of an error (spec 11): `{"error": {"code", "message", "retryAfter"?}}` with its status, `no-store`,
+//! The answer of an error (spec 11): `{"error": {"code", "message", "retryAfter"?, "detail"?}}` with its status, `no-store`,
 //! `nosniff`, and `Retry-After` when the error has a wait.
 use axum::{
     http::{HeaderValue, StatusCode, header},
@@ -21,6 +21,9 @@ impl IntoResponse for AuthError {
         let mut error = json!({"code": self.code, "message": self.message});
         if let Some(seconds) = self.retry_after {
             error["retryAfter"] = json!(seconds);
+        }
+        if let Some(detail) = &self.detail {
+            error["detail"] = (**detail).clone();
         }
         let mut response = (status, axum::Json(json!({"error": error}))).into_response();
         api_headers(&mut response);
