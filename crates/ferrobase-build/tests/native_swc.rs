@@ -1168,6 +1168,18 @@ fn a_node_modules_script_with_no_field_to_remove_keeps_its_bytes() {
     }
 }
 
+/// The field removal keeps the comments of the file, as Metro's Babel does: a `/*#__PURE__*/` mark (tree-shaking), a
+/// `/*! */` and a `// @license` comment.
+#[test]
+fn the_field_removal_keeps_the_comments() {
+    let code = "/*! lic */\n// @license x\nfunction f() { return 1 }\nexport const v = /*#__PURE__*/ f();\nexport class A { x; }\n";
+    let out = native_module_for_tests("/a/node_modules/cls/c.js", code, None).unwrap().unwrap_or_else(|| code.to_string());
+    for comment in ["/*! lic */", "// @license x", "/*#__PURE__*/"] {
+        assert!(out.contains(comment), "{comment:?} is not in:\n{out}");
+    }
+    assert!(!out.contains("x;"), "{out}");
+}
+
 /// The form of the build that gives a map has the same text.
 #[test]
 fn the_field_removal_has_the_same_text_with_a_map() {

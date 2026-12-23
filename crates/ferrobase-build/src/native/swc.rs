@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use swc_common::{
     BytePos, DUMMY_SP, FileName, GLOBALS, Globals, Mark, SourceMap, Span, SyntaxContext,
+    comments::{Comments, SingleThreadedComments},
     errors::{DiagnosticBuilder, HANDLER, Handler},
     sync::Lrc,
 };
@@ -77,6 +78,10 @@ enum Read {
     /// As `Program`, with no error that only strict mode gives: the ESM text of a dev chunk holds the `__commonJS`
     /// bodies of packages, which are sloppy code ([`hermes_dev_text`]).
     SloppyProgram,
+    /// As `Program`, and the printer keeps the comments of the source (`/*#__PURE__*/`, `/*! */`, `@license`): the
+    /// steps that change a file of `node_modules` that Metro's Babel would print with its comments. The Flow strip
+    /// prints with none (the recorded bundle ids hold that text).
+    ProgramWithComments,
 }
 
 /// Whether `kind` is an error only in strict mode code. A module is strict, so the parser gives these for sloppy code
@@ -119,7 +124,22 @@ fn run_mapped(
     maps: bool,
     pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
 ) -> Result<Stepped, BuildError> {
-    transform_mapped(step, file, code, syntax, Read::Program, minify, maps, |cm, program| {
+    run_read(step, file, code, syntax, Read::Program, minify, maps, pass)
+}
+
+/// [`run_mapped`], with the way the source is read (`Read::ProgramWithComments` keeps the comments).
+#[expect(clippy::too_many_arguments, reason = "the arguments of `run_mapped` and the way of the read")]
+fn run_read(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    read: Read,
+    minify: bool,
+    maps: bool,
+    pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
+) -> Result<Stepped, BuildError> {
+    transform_mapped(step, file, code, syntax, read, minify, maps, |cm, program| {
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, matches!(syntax, Syntax::Flow(_))).process(program);
@@ -169,9 +189,11 @@ fn transform_mapped(
             HELPERS.set(&helpers, || {
                 let source = cm.new_source_file(FileName::Custom(file.to_string()).into(), code.to_string());
                 let mut recovered = Vec::new();
+                let comments = matches!(read, Read::ProgramWithComments).then(SingleThreadedComments::default);
+                let comments = comments.as_ref().map(|comments| comments as &dyn Comments);
                 let parsed = match read {
-                    Read::Program | Read::SloppyProgram => {
-                        parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered)
+                    Read::Program | Read::SloppyProgram | Read::ProgramWithComments => {
+                        parse_file_as_program(&source, syntax, EsVersion::latest(), comments, &mut recovered)
                     }
                     Read::Module => parse_file_as_module(&source, syntax, EsVersion::latest(), None, &mut recovered).map(Program::Module),
                 };
@@ -197,7 +219,7 @@ fn transform_mapped(
                     let mut emitter = Emitter {
                         cfg: swc_ecma_codegen::Config::default().with_minify(minify),
                         cm: cm.clone(),
-                        comments: None,
+                        comments,
                         wr: JsWriter::new(cm.clone(), "\n", &mut out, maps.then_some(&mut places)),
                     };
                     emitter.emit_program(&program).map_err(|e| failed(format!("cannot print the result: {e}")))?;
@@ -800,8 +822,10 @@ pub(crate) fn strip_untyped_fields(id: &str, file: &str, code: &str, maps: bool)
         return Ok(None);
     }
     let syntax = Syntax::Es(EsSyntax { jsx: true, ..Default::default() });
-    run_mapped(CLASS_FIELDS, file, code, syntax, false, maps, |_, _, _| Box::new(swc_ecma_visit::visit_mut_pass(BabelFlowClassFields)))
-        .map(Some)
+    run_read(CLASS_FIELDS, file, code, syntax, Read::ProgramWithComments, false, maps, |_, _, _| {
+        Box::new(swc_ecma_visit::visit_mut_pass(BabelFlowClassFields))
+    })
+    .map(Some)
 }
 
 /// Whether `code` parses as JavaScript with JSX with no recovered error and has a field that [`BabelFlowClassFields`]
