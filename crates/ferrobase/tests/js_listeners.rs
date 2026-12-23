@@ -113,6 +113,12 @@ impl Logged {
     }
 }
 
+/// A `POST` of the control route `path` of the test server at `url`, with JSON and the control token of its ready line.
+fn control_post(url: &str, ready: &Value, path: &str) -> ureq::Request {
+    let token = ready["controlToken"].as_str().unwrap_or_else(|| panic!("no controlToken: {ready}"));
+    ureq::post(&format!("{url}{path}")).set("Content-Type", "application/json").set(ferrobase::test_server::CONTROL_HEADER, token)
+}
+
 fn port_in(ready: &Value, name: &str) -> u16 {
     let port = ready["listeners"][name].as_u64().unwrap_or_else(|| panic!("no listener {name} in {ready}"));
     u16::try_from(port).unwrap()
@@ -882,12 +888,14 @@ fn a_reset_of_the_test_server_keeps_the_ports_of_its_listeners() {
     let app = app();
     let server = Logged::start(test_server_command(app.path(), &[], "ferrobase=info"));
     let (hello, second) = (server.port(HELLO), server.port("notes.second"));
-    let answer = ureq::post(&format!("{}/_test/reset", server.server.url))
-        .set("Content-Type", "application/json")
+    let answer = control_post(&server.server.url, &server.ready, "/_test/reset")
         .send_string("{}")
         .unwrap_or_else(|error| panic!("/_test/reset: {error}"));
     assert_eq!(answer.status(), 200);
-    assert_eq!(serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap(), json!({}));
+    // The app has no seed, and no superuser: the answer has the setup token of the new database only (ruling 4).
+    let answer = serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap();
+    let keys: Vec<&String> = answer.as_object().map_or_default(|fields| fields.keys().collect());
+    assert_eq!(keys, ["setupToken"], "{answer}");
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         for (name, port) in [(HELLO, hello), ("notes.second", second)] {
             let open = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
@@ -995,8 +1003,7 @@ impl Lines {
 
     /// `POST /_test/clock`: the shifted clock moves forward by `ms`.
     fn advance(&self, ms: u64) {
-        let response = ureq::post(&format!("{}/_test/clock", self.server.url))
-            .set("Content-Type", "application/json")
+        let response = control_post(&self.server.url, &self.ready, "/_test/clock")
             .send_string(&json!({"advanceMs": ms}).to_string())
             .unwrap_or_else(|error| panic!("the clock: {error}"));
         assert_eq!(response.status(), 200);

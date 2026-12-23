@@ -445,7 +445,7 @@ impl Instance {
                 database: Arc::downgrade(&database),
                 pools: live.weak_pool_source(),
             };
-            test_server::control_router(Arc::new(running), port)
+            test_server::control_router(Arc::new(running), port, harness.control)
         });
         // The routes of the Rust packages: those of the live generation, which an operation replaces (a package that it
         // installs is inactive until a restart, ruling 7 of plan 4c). Each request reads the generation once.

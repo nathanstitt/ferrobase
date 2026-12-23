@@ -1816,16 +1816,30 @@ async fn a_linked_companion_is_picked_up() {
     h.stop().await;
 }
 
-/// Task 8, fix round 1, item 9: `dev` has none of the test control routes. `/_test/session` mints a session for any email,
-/// so it must not be there; the answer is the one of `serve` for a route that does not exist (405 and `Allow: GET, HEAD`).
+/// Task 8, fix round 1, item 9, and item C of the Task 5 review of plan test-e2e: `dev` has none of the `/_test` paths of
+/// test-server (`control_paths` and `RESET_PATH`; `/_test/session` mints a session for any email). For each of them, a `GET`
+/// and a `POST` with the headers of a control call get the status of a path that does not exist, never 401 or 403, and no
+/// answer has the error code `forbidden` of the control guard.
 #[tokio::test]
 async fn dev_has_no_test_session_route() {
     let h = start().await;
-    // Task 5 of plan test-e2e: nor the routes of the captured mail and push, the stats and the records.
-    for path in ["/_test/session", "/_test/mail", "/_test/push", "/_test/stats", "/_test/record"] {
-        let head = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
-        let (status, headers) = h.raw(&head).await;
-        assert!(matches!(status, 404 | 405), "{path}: {status} {headers:?}");
+    let head = |method: &str, path: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nx-ferrobase-control: fbc_probe\r\nContent-Length: 0",
+            h.port
+        )
+    };
+    let unknown = "/_test/no-such-route-7f3a";
+    for method in ["GET", "POST"] {
+        let (wanted, unknown_text) = h.raw_text(&head(method, unknown)).await;
+        assert!(!matches!(wanted, 401 | 403), "{method} {unknown}: {unknown_text}");
+        let paths = ferrobase::test_server::control_paths().into_iter().chain([ferrobase::test_server::RESET_PATH]);
+        for path in paths {
+            let (status, text) = h.raw_text(&head(method, path)).await;
+            assert_eq!(status, wanted, "{method} {path}: {text}");
+            assert!(!matches!(status, 401 | 403), "{method} {path}: {text}");
+            assert!(!text.contains("forbidden"), "{method} {path}: {text}");
+        }
     }
     h.stop().await;
 }

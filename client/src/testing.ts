@@ -247,6 +247,19 @@ function setupTokenOf(event: object): string | undefined {
     return event.setupToken
 }
 
+/**
+ * The header of the control token: `test-server` refuses each `/_test` call that does not send the `controlToken` of its
+ * ready line in it (403 `forbidden`).
+ */
+export const CONTROL_HEADER = 'x-ferrobase-control'
+
+/** The `controlToken` of a ready line, or `undefined` when it has none; another value throws. */
+function controlTokenOf(event: object): string | undefined {
+    if (!('controlToken' in event) || event.controlToken === undefined) return undefined
+    if (typeof event.controlToken !== 'string') throw new Error('the controlToken of the ready line is not a text')
+    return event.controlToken
+}
+
 /** What `launch` gives once the child printed its ready line. */
 interface Launched {
     child: ChildProcess
@@ -254,6 +267,7 @@ interface Launched {
     listeners: Record<string, ListenerAddress>
     seed: SeedStart | undefined
     setupToken: string | undefined
+    controlToken: string | undefined
     exited: Promise<Exit>
     stderr: () => string
 }
@@ -298,16 +312,18 @@ function launch(binary: string, args: string[]): Promise<Launched> {
             let listeners: Record<string, ListenerAddress>
             let seed: SeedStart | undefined
             let setupToken: string | undefined
+            let controlToken: string | undefined
             try {
                 listeners = listenersOf(event)
                 seed = seedOf(event)
                 setupToken = setupTokenOf(event)
+                controlToken = controlTokenOf(event)
             } catch (error) {
                 child.kill('SIGTERM')
                 rejectStart(error)
                 return
             }
-            resolveStart({ child, url: event.url, listeners, seed, setupToken, exited, stderr: () => stderr })
+            resolveStart({ child, url: event.url, listeners, seed, setupToken, controlToken, exited, stderr: () => stderr })
         })
     })
 }
@@ -333,12 +349,20 @@ function signedIn(url: string, path: string, answer: unknown): SignedIn {
     }
 }
 
+/** The server of a control call: its URL and the control token of its ready line. */
+interface ControlTarget {
+    url: string
+    token: string | undefined
+}
+
 /** `POST` of a control route: the answer as it came. */
-function post(url: string, path: string, body: unknown): Promise<Response> {
-    // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
-    return fetch(new URL(path, url), {
+async function post(target: ControlTarget, path: string, body: unknown): Promise<Response> {
+    if (target.token === undefined) throw new Error(`${path}: the ready line of the server has no controlToken`)
+    // `Content-Type`, `Host` and the control token are what the control routes require (they refuse a form post, a
+    // rebound name and a caller that did not read the ready line).
+    return fetch(new URL(path, target.url), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Host: new URL(url).host },
+        headers: { 'Content-Type': 'application/json', Host: new URL(target.url).host, [CONTROL_HEADER]: target.token },
         body: JSON.stringify(body),
     })
 }
@@ -350,8 +374,8 @@ async function bodyOf(path: string, response: Response): Promise<unknown> {
     return JSON.parse(text)
 }
 
-async function control(url: string, path: string, body: unknown): Promise<unknown> {
-    return bodyOf(path, await post(url, path, body))
+async function control(target: ControlTarget, path: string, body: unknown): Promise<unknown> {
+    return bodyOf(path, await post(target, path, body))
 }
 
 /** The array `key` of an answer of `path`; another answer throws. */
@@ -434,10 +458,12 @@ export async function startServer(options: {
     for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
     const launched = await launch(binary, args)
     const { child, url, listeners, exited, stderr } = launched
+    // Each control call sends the control token of the ready line; a reset keeps it.
+    const target: ControlTarget = { url, token: launched.controlToken }
     // The seed and the setup token of the current database: a reset replaces them.
     let current: ResetAnswer = { seed: launched.seed, setupToken: launched.setupToken }
     const advanceClock = async (ms: number) => {
-        const answer = await control(url, '/_test/clock', { advanceMs: ms })
+        const answer = await control(target,'/_test/clock', { advanceMs: ms })
         if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
             throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
         }
@@ -453,7 +479,7 @@ export async function startServer(options: {
             return current.setupToken
         },
         async reset() {
-            const answer = await control(url, '/_test/reset', {})
+            const answer = await control(target,'/_test/reset', {})
             if (typeof answer !== 'object' || answer === null) throw new Error(`/_test/reset answered ${JSON.stringify(answer)}`)
             current = { seed: seedOf(answer), setupToken: setupTokenOf(answer) }
             return current
@@ -461,12 +487,12 @@ export async function startServer(options: {
         fetch: (path, init) => fetch(new URL(path, url), init),
         jobs: {
             async idle() {
-                await control(url, '/_test/jobs-idle', {})
+                await control(target,'/_test/jobs-idle', {})
             },
         },
         hooks: {
             async settled() {
-                await control(url, '/_test/settled', {})
+                await control(target,'/_test/settled', {})
             },
         },
         clock: {
@@ -474,27 +500,27 @@ export async function startServer(options: {
             now: () => advanceClock(0),
         },
         async signIn(options) {
-            return signedIn(url, '/_test/user', await control(url, '/_test/user', { role: options?.role ?? 'member' }))
+            return signedIn(url, '/_test/user', await control(target,'/_test/user', { role: options?.role ?? 'member' }))
         },
         async signInAs(email) {
-            return signedIn(url, '/_test/session', await control(url, '/_test/session', { email }))
+            return signedIn(url, '/_test/session', await control(target,'/_test/session', { email }))
         },
         async session(email, options) {
-            const response = await post(url, '/_test/session', { email, cookie: options.cookie })
+            const response = await post(target,'/_test/session', { email, cookie: options.cookie })
             const setCookie = response.headers.get('set-cookie')
             const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response))
             if (setCookie === null) throw new Error('/_test/session answered no Set-Cookie')
             return { ...user, setCookie }
         },
         async mail(filter) {
-            const answer = await control(url, '/_test/mail', { to: filter?.to, kind: filter?.kind })
+            const answer = await control(target,'/_test/mail', { to: filter?.to, kind: filter?.kind })
             return itemsOf('/_test/mail', listOf('/_test/mail', answer, 'mails'), isMail)
         },
         async push() {
-            return itemsOf('/_test/push', listOf('/_test/push', await control(url, '/_test/push', {}), 'pushes'), isPush)
+            return itemsOf('/_test/push', listOf('/_test/push', await control(target,'/_test/push', {}), 'pushes'), isPush)
         },
         async stats() {
-            const answer = await control(url, '/_test/stats', {})
+            const answer = await control(target,'/_test/stats', {})
             if (typeof answer !== 'object' || answer === null || !('openSockets' in answer) || typeof answer.openSockets !== 'number') {
                 throw new Error(`/_test/stats answered ${JSON.stringify(answer)}`)
             }
@@ -502,7 +528,7 @@ export async function startServer(options: {
         },
         records: {
             async get(collection, id) {
-                const response = await post(url, '/_test/record', { op: 'get', collection, id })
+                const response = await post(target,'/_test/record', { op: 'get', collection, id })
                 if (response.status === 404) {
                     await response.body?.cancel()
                     return null
@@ -510,13 +536,13 @@ export async function startServer(options: {
                 return recordOf(await bodyOf('/_test/record', response))
             },
             async create(collection, data) {
-                return recordOf(await control(url, '/_test/record', { op: 'create', collection, data }))
+                return recordOf(await control(target,'/_test/record', { op: 'create', collection, data }))
             },
             async update(collection, id, data) {
-                return recordOf(await control(url, '/_test/record', { op: 'update', collection, id, data }))
+                return recordOf(await control(target,'/_test/record', { op: 'update', collection, id, data }))
             },
             async delete(collection, id) {
-                await control(url, '/_test/record', { op: 'delete', collection, id })
+                await control(target,'/_test/record', { op: 'delete', collection, id })
             },
         },
         async stop() {

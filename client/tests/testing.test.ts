@@ -272,6 +272,24 @@ it('signIn of a role that is not a role name rejects with the answer of the serv
     await expect(server.signIn({ role: 'Not A Role' })).rejects.toThrow(/\/_test\/user answered 422.*invalid_role/s)
 })
 
+// The Task 5 review of plan test-e2e: each `/_test` call needs the control token of the ready line. A call with no token or
+// with another one is refused with 403 `forbidden`; the harness sends it, so its own calls pass.
+it('a control call with no control token or a wrong one is refused', async () => {
+    const server = await start()
+    const call = (headers: Record<string, string>) =>
+        fetch(`${server.url}/_test/user`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ role: 'member' }) })
+    const refused: Record<string, string>[] = [{}, { 'x-ferrobase-control': 'fbc_wrong' }]
+    for (const headers of refused) {
+        const answer = await call(headers)
+        expect(answer.status).toBe(403)
+        expect(await answer.json()).toMatchObject({ error: { code: 'forbidden' } })
+    }
+    const reset = await fetch(`${server.url}/_test/reset`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    expect(reset.status).toBe(403)
+    await reset.body?.cancel()
+    expect((await server.signIn()).id).toMatch(/^[0-9A-Z]{26}$/)
+})
+
 it('serve has no /_test/user', async () => {
     const served = await startServe()
     try {

@@ -17,7 +17,10 @@ use std::{
 
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
-use ferrobase::test_server::{BrowserSession, Control, NewUser, RecordRequest, UserRefusal, control_router};
+use ferrobase::test_server::{
+    BrowserSession, CONTROL_HEADER, Control, ControlToken, NewUser, RESET_PATH, RecordRequest, Slot, UserRefusal, control_paths,
+    control_router,
+};
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
@@ -86,6 +89,13 @@ fn harness() -> &'static Harness {
     })
 }
 
+/// The control token of a ready line: the prefix `fbc_` and 43 characters of base64url (32 random bytes).
+fn control_token_of(ready: &Value) -> &str {
+    let token = ready["controlToken"].as_str().unwrap_or_else(|| panic!("no controlToken: {ready}"));
+    assert!(token.strip_prefix("fbc_").is_some_and(|rest| rest.len() == 43), "{token}");
+    token
+}
+
 fn json_of(response: ureq::Response) -> Value {
     serde_json::from_str(&response.into_string().unwrap()).unwrap()
 }
@@ -142,8 +152,18 @@ impl TestServer {
     }
 
     fn control(&self, path: &str, body: &Value) -> Value {
-        let response = ureq::post(&format!("{}{path}", self.url)).set("Content-Type", "application/json").send_string(&body.to_string());
+        let response = self.control_post(path).send_string(&body.to_string());
         json_of(response.unwrap_or_else(|error| panic!("{path}: {error}")))
+    }
+
+    /// The control token of the ready line.
+    fn control_token(&self) -> &str {
+        control_token_of(&self.ready)
+    }
+
+    /// A `POST` of the control route `path` with the headers that the control guard wants: JSON and the control token.
+    fn control_post(&self, path: &str) -> ureq::Request {
+        ureq::post(&format!("{}{path}", self.url)).set("Content-Type", "application/json").set(CONTROL_HEADER, self.control_token())
     }
 
     fn get(&self, path: &str) -> Value {
@@ -517,22 +537,47 @@ fn the_test_server_gives_tokens_and_codes_a_key() {
     server.end_stdin();
 }
 
-/// X4: `serve` has none of the control routes (Task 5 of plan test-e2e: nor `/_test/mail`, `/_test/push`, `/_test/stats`
-/// and `/_test/record`).
+/// A path that no server has, under `/_test/` as the control routes.
+const UNKNOWN_TEST_PATH: &str = "/_test/no-such-route-7f3a";
+
+/// The status, the `Allow` header and the text of `method path` on `url`, with the headers that the control guard wants
+/// (JSON, a loopback host and a control token) and a JSON body for a `POST`.
+fn probe(url: &str, method: &str, path: &str) -> (u16, Option<String>, String) {
+    let host = url.trim_start_matches("http://");
+    let request = ureq::request(method, &format!("{url}{path}"))
+        .set("Host", host)
+        .set("Content-Type", "application/json")
+        .set(CONTROL_HEADER, "fbc_probe");
+    let answer = if method == "POST" { request.send_string("{}") } else { request.call() };
+    let response = match answer {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{method} {path}: no answer: {error}"),
+    };
+    let (status, allow) = (response.status(), response.header("Allow").map(str::to_string));
+    (status, allow, response.into_string().unwrap_or_default())
+}
+
+/// X4, X9, X10 and item C of the Task 5 review: `serve` has none of the `/_test` paths of test-server (`control_paths` and
+/// `RESET_PATH`). For each of them, a `GET` and a `POST` with the headers of a control call get what a path that does not
+/// exist gets (the page of the app for a `GET`, 405 and `Allow: GET, HEAD` for a `POST`), never 401 or 403, and
+/// no answer has the error code `forbidden` of the control guard.
 #[test]
-fn the_control_routes_are_not_on_serve() {
+fn the_control_paths_are_not_on_serve() {
     let harness = harness();
     let data = ferrobase_testlog::private_tempdir();
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
-    for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock", "/_test/mail", "/_test/push", "/_test/stats", "/_test/record"] {
-        let answer = ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string("{\"advanceMs\":1}");
-        // The static-file fallback of `serve` answers a method that is not GET or HEAD with 405 and its `Allow`.
-        match answer {
-            Err(ureq::Error::Status(code, response)) => {
-                assert_eq!(code, 405, "{path}");
-                assert_eq!(response.header("Allow"), Some("GET, HEAD"), "{path}");
-            }
-            other => panic!("{path} is not a route of serve: {other:?}"),
+    let unknown_get = probe(&server.url, "GET", UNKNOWN_TEST_PATH);
+    let unknown_post = probe(&server.url, "POST", UNKNOWN_TEST_PATH);
+    // The static-file fallback of `serve` answers a `GET` of a path that is no file with the page of the app (200, the SPA
+    // fallback), and a `POST` with 405 and its `Allow`.
+    assert!(unknown_get.0 == 200 && unknown_get.2.contains("<!DOCTYPE html>"), "{unknown_get:?}");
+    assert_eq!((unknown_post.0, unknown_post.1.as_deref()), (405, Some("GET, HEAD")), "{unknown_post:?}");
+    for path in control_paths().into_iter().chain([RESET_PATH]) {
+        for (method, unknown) in [("GET", &unknown_get), ("POST", &unknown_post)] {
+            let answer = probe(&server.url, method, path);
+            assert_eq!((answer.0, &answer.1), (unknown.0, &unknown.1), "{method} {path}: {answer:?}");
+            assert!(!matches!(answer.0, 401 | 403), "{method} {path}: {answer:?}");
+            assert!(!answer.2.contains("forbidden"), "{method} {path}: {answer:?}");
         }
     }
 }
@@ -550,7 +595,12 @@ fn test_server_has_no_data_option() {
     );
 }
 
-struct Stub;
+/// A control target of the router tests: it counts the calls of `/_test/record`, so that a test sees that a refused request
+/// did not run.
+#[derive(Default)]
+struct Stub {
+    records: std::sync::atomic::AtomicUsize,
+}
 
 impl Control for Stub {
     fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -591,22 +641,12 @@ impl Control for Stub {
     }
 
     fn record(&self, _request: RecordRequest) -> Pin<Box<dyn Future<Output = Result<Value, UserRefusal>> + Send>> {
+        self.records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(json!({})) })
     }
 }
 
-/// The real control router, served on a socket of the test with the peer address `peer` for each connection.
-async fn serve_control(peer: &str) -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let peer: SocketAddr = peer.parse().unwrap();
-    let router = control_router(Arc::new(Stub), port).layer(MockConnectInfo(peer));
-    ferrobase_log::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    port
-}
-
+/// Each route of `control_router` with a body that it takes. `RESET_PATH` is on the outer router of test-server.
 const CONTROL_ROUTES: [(&str, &str); 10] = [
     ("/_test/settled", "{}"),
     ("/_test/jobs-idle", "{}"),
@@ -620,52 +660,95 @@ const CONTROL_ROUTES: [(&str, &str); 10] = [
     ("/_test/record", "{\"op\":\"get\",\"collection\":\"kinds/cards\",\"id\":\"x\"}"),
 ];
 
-async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
-    let mut request = ferrobase_client_tls::builder()
-        .unwrap()
-        .build()
-        .unwrap()
-        .post(format!("http://127.0.0.1:{port}{path}"))
-        .header("Content-Type", content_type)
-        .body(body.to_string());
-    if let Some(host) = host {
-        request = request.header("Host", host);
-    }
-    let response = request.send().await.unwrap();
-    (response.status().as_u16(), response.text().await.unwrap())
+/// The port that the routers of the guard test take as their own.
+const GUARD_PORT: u16 = 4321;
+
+/// The headers of a request: each name and its value.
+type Headers = Vec<(&'static str, String)>;
+
+/// The headers of a request of the guard test that each check passes, with the control token `token`.
+fn right_headers(token: &str) -> Headers {
+    vec![("Host", format!("127.0.0.1:{GUARD_PORT}")), ("Content-Type", "application/json".to_string()), (CONTROL_HEADER, token.to_string())]
 }
 
-/// X5b: the router itself refuses a peer that is not loopback, a wrong host and a type that is not JSON, and answers the
-/// twin with each header right: a router with no guard fails here, where the table of `control_guard` cannot see it.
+/// `POST path` with `body` and `headers` through `router` in this process (tower `oneshot`, no socket), from the peer
+/// `peer` (`ConnectInfo`): the status and the text of the answer.
+async fn through(router: &axum::Router, peer: &str, path: &str, body: &str, headers: &Headers) -> (u16, String) {
+    use tower::ServiceExt as _;
+    let peer: SocketAddr = peer.parse().unwrap();
+    let mut request = axum::http::Request::builder().method("POST").uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let request = request.body(axum::body::Body::from(body.to_string())).unwrap();
+    let response = router.clone().layer(MockConnectInfo(peer)).oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// X5b, and the guard test of the Task 5 review (items A and B): each `/_test` path of test-server, through the real
+/// routers in this process (the control router and the outer router with `/_test/reset`), refuses with 403 `forbidden` a
+/// peer that is not loopback, a wrong host, two hosts, a type that is not JSON, no control token and a wrong one, and
+/// `/_test/record` does not run then. The twin: with each check right no path answers 403, and the record runs. The set
+/// of paths is the set of the routers (`control_paths`), so a new route that `CONTROL_ROUTES` does not list fails here.
 #[tokio::test]
-async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_or_content_type() {
-    let outside = serve_control("203.0.113.7:4000").await;
-    for (path, body) in CONTROL_ROUTES {
-        let host = format!("127.0.0.1:{outside}");
-        let (status, text) = post(outside, path, body, Some(&host), "application/json").await;
-        assert_eq!(status, 403, "{path} from a peer that is not loopback: {text}");
-        assert!(text.contains("forbidden"), "{text}");
+async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
+    let given: std::collections::BTreeSet<&str> = CONTROL_ROUTES.iter().map(|(path, _)| *path).collect();
+    let real: std::collections::BTreeSet<&str> = control_paths().into_iter().collect();
+    assert_eq!(given, real, "CONTROL_ROUTES names each route of the control router");
+    assert!(!real.contains(RESET_PATH), "the reset route is on the outer router only");
+
+    let token = ControlToken::generate().unwrap();
+    let stub = Arc::new(Stub::default());
+    let control = control_router(stub.clone(), GUARD_PORT, token.clone());
+    let outer = Slot::empty_outer_for_tests(GUARD_PORT, token.clone());
+    let targets: Vec<(&axum::Router, &str, &str)> =
+        CONTROL_ROUTES.iter().map(|(path, body)| (&control, *path, *body)).chain([(&outer, RESET_PATH, "{}")]).collect();
+    let right = right_headers(token.text());
+    let with = |name: &str, value: Option<&str>| -> Headers {
+        let mut headers: Headers = right.iter().filter(|(given, _)| *given != name).cloned().collect();
+        if let Some(value) = value {
+            let name = right.iter().find(|(given, _)| *given == name).map(|(given, _)| *given).unwrap();
+            headers.push((name, value.to_string()));
+        }
+        headers
+    };
+    let mut two_hosts = right.clone();
+    two_hosts.push(("Host", format!("localhost:{GUARD_PORT}")));
+    let other_token = ControlToken::generate().unwrap();
+    let refused: Vec<(&str, &str, Headers)> = vec![
+        ("a peer that is not loopback", "203.0.113.7:4000", right.clone()),
+        ("a wrong host", "127.0.0.1:4000", with("Host", Some("evil.example:4321"))),
+        ("two hosts", "127.0.0.1:4000", two_hosts),
+        ("a type that is not JSON", "127.0.0.1:4000", with("Content-Type", Some("text/plain"))),
+        ("no control token", "127.0.0.1:4000", with(CONTROL_HEADER, None)),
+        ("a wrong control token", "127.0.0.1:4000", with(CONTROL_HEADER, Some(other_token.text()))),
+    ];
+    for (router, path, body) in &targets {
+        for (case, peer, headers) in &refused {
+            let (status, text) = through(router, peer, path, body, headers).await;
+            assert_eq!(status, 403, "{path} with {case}: {text}");
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["code"], "forbidden", "{path} with {case}: {text}");
+        }
     }
-    let port = serve_control("127.0.0.1:4000").await;
-    for (path, body) in CONTROL_ROUTES {
-        let (status, text) = post(port, path, body, Some("evil.example:80"), "application/json").await;
-        assert_eq!(status, 403, "{path} with a wrong host: {text}");
-        let host = format!("127.0.0.1:{port}");
-        let (status, text) = post(port, path, body, Some(&host), "text/plain").await;
-        assert_eq!(status, 403, "{path} with a type that is not JSON: {text}");
-        let (status, text) = post(port, path, body, Some(&host), "application/json").await;
-        assert_eq!(status, 200, "{path} with each header right: {text}");
-        let host = format!("localhost:{port}");
-        let (status, _) = post(port, path, body, Some(&host), "application/json").await;
-        assert_eq!(status, 200, "{path} by the name localhost");
+    assert_eq!(stub.records.load(std::sync::atomic::Ordering::SeqCst), 0, "/_test/record did not run for a refused request");
+    for (router, path, body) in &targets {
+        let (status, text) = through(router, "127.0.0.1:4000", path, body, &right).await;
+        assert_ne!(status, 403, "{path} with each check right: {text}");
+        let (status, text) = through(router, "[::1]:4000", path, body, &with("Host", Some("localhost:4321"))).await;
+        assert_ne!(status, 403, "{path} by the name localhost from ::1: {text}");
     }
-    let host = format!("127.0.0.1:{port}");
-    let (_, text) = post(port, "/_test/clock", "{\"advanceMs\":5}", Some(&host), "application/json").await;
+    assert_eq!(stub.records.load(std::sync::atomic::Ordering::SeqCst), 2, "the record ran for each request that passed");
+    let (status, text) = through(&outer, "127.0.0.1:4000", RESET_PATH, "{}", &right).await;
+    assert_eq!((status, serde_json::from_str::<Value>(&text).unwrap()["error"]["code"].clone()), (503, json!("server_stopped")));
+
+    let (_, text) = through(&control, "127.0.0.1:4000", "/_test/clock", "{\"advanceMs\":5}", &right).await;
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"now": 1_005}));
-    let (status, _) = post(port, "/_test/clock", "{\"advanceMs\":-1}", Some(&host), "application/json").await;
+    let (status, _) = through(&control, "127.0.0.1:4000", "/_test/clock", "{\"advanceMs\":-1}", &right).await;
     assert_eq!(status, 400, "a negative advance is refused");
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
-    let (status, text) = post(port, "/_test/clock", &overflow, Some(&host), "application/json").await;
+    let (status, text) = through(&control, "127.0.0.1:4000", "/_test/clock", &overflow, &right).await;
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
 }
 
@@ -689,7 +772,7 @@ fn get_with(url: &str, token: Option<&str>) -> (u16, Value) {
 }
 
 fn post_user(server: &TestServer, body: &str) -> (u16, Value) {
-    answer_of(ureq::post(&format!("{}/_test/user", server.url)).set("Content-Type", "application/json").send_string(body))
+    answer_of(server.control_post("/_test/user").send_string(body))
 }
 
 /// X8: `/_test/user` makes a user and an access token of a new session of it (1c's `user_create` and `session_token`). The
@@ -753,43 +836,6 @@ fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
     assert_eq!(response.into_string().unwrap(), "hello");
 }
 
-/// X9: `serve` has no `/_test/user`: its static-file fallback answers a POST with 405, as for the other control routes.
-#[test]
-fn the_user_route_is_not_on_serve() {
-    let harness = harness();
-    let data = ferrobase_testlog::private_tempdir();
-    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
-    let answer = ureq::post(&format!("{}/_test/user", server.url))
-        .set("Content-Type", "application/json")
-        .send_string("{\"role\":\"member\",\"superuser\":true}");
-    match answer {
-        Err(ureq::Error::Status(code, response)) => {
-            assert_eq!(code, 405);
-            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
-        }
-        other => panic!("/_test/user is not a route of serve: {other:?}"),
-    }
-}
-
-/// X10: `serve` has no `/_test/session`. A route of `serve` that is not there falls to its static-file fallback, which
-/// answers a POST with 405 and its `Allow` (as X4 and X9), so a route that mints a session for any email is not there.
-#[test]
-fn the_session_route_is_not_on_serve() {
-    let harness = harness();
-    let data = ferrobase_testlog::private_tempdir();
-    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
-    let answer = ureq::post(&format!("{}/_test/session", server.url))
-        .set("Content-Type", "application/json")
-        .send_string("{\"email\":\"ann@example.test\"}");
-    match answer {
-        Err(ureq::Error::Status(code, response)) => {
-            assert_eq!(code, 405);
-            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
-        }
-        other => panic!("/_test/session is not a route of serve: {other:?}"),
-    }
-}
-
 /// The web build of the seed fixture of Task 6 (`demo` and `extra`), made once for each test process, in a private
 /// directory of that process (as the harness). The build does not depend on the copy of the app that a test serves, so
 /// each test copies the fixture itself: the cache of snapshots is in the copy.
@@ -812,11 +858,7 @@ fn start_seeded(app: &Path, tmp: &Path, more: &[&str], log: &Path) -> TestServer
 }
 
 fn session_of(server: &TestServer, email: &str) -> (u16, Value) {
-    answer_of(
-        ureq::post(&format!("{}/_test/session", server.url))
-            .set("Content-Type", "application/json")
-            .send_string(&json!({ "email": email }).to_string()),
-    )
+    answer_of(server.control_post("/_test/session").send_string(&json!({ "email": email }).to_string()))
 }
 
 /// The id of the user `email` and the titles that the route of `demo` answers to its session.
@@ -996,7 +1038,7 @@ fn port_of(server: &TestServer) -> u16 {
 
 /// `POST /_test/reset` with the body `{}`: the status and the answer.
 fn reset_of(server: &TestServer) -> (u16, Value) {
-    answer_of(ureq::post(&format!("{}/_test/reset", server.url)).set("Content-Type", "application/json").send_string("{}"))
+    answer_of(server.control_post(RESET_PATH).send_string("{}"))
 }
 
 /// The entries of `tmp`: with `--prebuilt`, the data directory of the test server that `TMPDIR` names.
@@ -1164,9 +1206,9 @@ fn a_reset_during_the_stop_ends_in_order_and_leaves_no_data_directory() {
     let token = member["token"].as_str().unwrap().to_string();
     let rt = runtime();
     let (mut socket, _) = rt.block_on(ferrobase_sync::test_support::Client::connect_with_token(port, &token));
-    let url = format!("{}/_test/reset", server.url);
+    let request = server.control_post(RESET_PATH);
     // The status and the body of the answer; no status when the connection ended with the server.
-    let reset = ferrobase_log::spawn_thread(move || match ureq::post(&url).set("Content-Type", "application/json").send_string("{}") {
+    let reset = ferrobase_log::spawn_thread(move || match request.send_string("{}") {
         Ok(response) | Err(ureq::Error::Status(_, response)) => (Some(response.status()), response.into_string().unwrap_or_default()),
         Err(error) => (None, error.to_string()),
     });
@@ -1200,18 +1242,19 @@ fn a_reset_that_cannot_open_stops_the_server_with_an_error() {
     assert!(entries_of(tmp.path()).is_empty(), "no data directory is left");
 }
 
-/// `/_test/reset` is behind the control guard (ruling 1e): a body that is not JSON and a host of another name are refused
-/// with 403 `forbidden`, and the server serves on.
+/// `/_test/reset` is behind the control guard (ruling 1e) in the real process: a body that is not JSON, a host of another
+/// name and a request with no control token are refused with 403 `forbidden`, and the server serves on.
 #[test]
 fn the_reset_route_is_behind_the_control_guard() {
     let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
-    let url = format!("{}/_test/reset", server.url);
-    let (status, answer) = answer_of(ureq::post(&url).set("Content-Type", "text/plain").send_string("{}"));
+    let (status, answer) = answer_of(server.control_post(RESET_PATH).set("Content-Type", "text/plain").send_string("{}"));
     assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
-    let (status, answer) =
-        answer_of(ureq::post(&url).set("Content-Type", "application/json").set("Host", "evil.example").send_string("{}"));
+    let (status, answer) = answer_of(server.control_post(RESET_PATH).set("Host", "evil.example").send_string("{}"));
     assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "{answer}");
+    let url = format!("{}{RESET_PATH}", server.url);
+    let (status, answer) = answer_of(ureq::post(&url).set("Content-Type", "application/json").send_string("{}"));
+    assert_eq!((status, &answer["error"]["code"]), (403, &json!("forbidden")), "no control token: {answer}");
     assert_eq!(server.get("/api/notes/ping")["pong"], true);
 }
 
@@ -1342,25 +1385,9 @@ fn set_refuses_a_link_of_another_origin_and_the_keys_that_test_server_owns() {
     assert!(entries_of(tmp.path()).is_empty(), "a refused start leaves no data directory");
 }
 
-/// `serve` has no `/_test/reset`: its static-file fallback answers a POST with 405, as for the other control routes.
-#[test]
-fn the_reset_route_is_not_on_serve() {
-    let harness = harness();
-    let data = ferrobase_testlog::private_tempdir();
-    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
-    let answer = ureq::post(&format!("{}/_test/reset", server.url)).set("Content-Type", "application/json").send_string("{}");
-    match answer {
-        Err(ureq::Error::Status(code, response)) => {
-            assert_eq!(code, 405);
-            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
-        }
-        other => panic!("/_test/reset is not a route of serve: {other:?}"),
-    }
-}
-
 /// `POST <path>` of a control route with the text `body`: the status and the answer.
 fn control_of(server: &TestServer, path: &str, body: &str) -> (u16, Value) {
-    answer_of(ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string(body))
+    answer_of(server.control_post(path).send_string(body))
 }
 
 /// The mails of `/_test/mail` with the filter `filter`.
@@ -1559,10 +1586,8 @@ fn the_session_route_with_cookie_sets_the_refresh_cookie_and_keeps_it_out_of_the
     let (_, member) = post_user(&server, "{\"role\":\"member\"}");
     let email = format!("{}@example.test", member["id"].as_str().unwrap().to_ascii_lowercase());
     let session = |body: &Value| {
-        let response = ureq::post(&format!("{}/_test/session", server.url))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string())
-            .unwrap_or_else(|error| panic!("/_test/session: {error}"));
+        let response =
+            server.control_post("/_test/session").send_string(&body.to_string()).unwrap_or_else(|error| panic!("/_test/session: {error}"));
         let cookie = response.header("Set-Cookie").map(str::to_string);
         (cookie, json_of(response))
     };

@@ -49,6 +49,55 @@ const BODY_MAX: usize = 1 << 20;
 /// The most bytes of a filter of `/_test/mail` (`to`, `kind`).
 const MAIL_FILTER_MAX: usize = 320;
 
+/// The header of the control token (plan test-e2e, Task 5 review): each `/_test` request sends the token of the ready line
+/// in it, else the control guard answers 403 `forbidden`.
+pub const CONTROL_HEADER: &str = "x-ferrobase-control";
+
+/// The path of the reset route, which is on the outer router of test-server (ruling 1e), not in [`control_router`].
+pub const RESET_PATH: &str = "/_test/reset";
+
+/// The control token of one start of test-server: 32 bytes of the OS random source, made one time per process and the same
+/// across resets. It is only in the ready line on stdout (`controlToken`): never in a log, a reset answer or a `Debug` text.
+/// Another process of the same user that cannot read that stdout cannot use the control routes, even from a loopback peer.
+#[derive(Clone)]
+pub struct ControlToken(Arc<zeroize::Zeroizing<String>>);
+
+impl ControlToken {
+    /// A new random token.
+    ///
+    /// # Errors
+    ///
+    /// The OS gives no random bytes.
+    pub fn generate() -> anyhow::Result<ControlToken> {
+        let token = random::token("fbc_").map_err(|error| anyhow::anyhow!("cannot make the control token: {}", error.message))?;
+        Ok(ControlToken(Arc::new(token)))
+    }
+
+    /// The text of the token, for the ready line (and for a test that sends it).
+    #[must_use]
+    pub fn text(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Whether `given` is the token, in constant time.
+    fn matches(&self, given: &[u8]) -> bool {
+        ferrobase_data::mac_eq(self.0.as_bytes(), given)
+    }
+}
+
+impl std::fmt::Debug for ControlToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ControlToken(..)")
+    }
+}
+
+/// What the control guard checks a request against: the port of the listener (the `Host`) and the control token.
+#[derive(Debug, Clone)]
+struct GuardState {
+    port: u16,
+    token: ControlToken,
+}
+
 /// What the control routes act on.
 pub trait Control: Send + Sync {
     /// Resolves when no `after` hook runs or waits.
@@ -149,6 +198,8 @@ pub struct Harness {
     /// The clock of the writer, so of the jobs, the cron and the timers. The limits of the hooks and of the calls stay on
     /// real time (ruling 27).
     pub(crate) clock: Arc<ShiftedClock>,
+    /// The control token of the process: each instance that a reset opens takes the same one.
+    pub(crate) control: ControlToken,
 }
 
 /// The arguments of `ferrobase test-server`.
@@ -214,8 +265,9 @@ fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_js
 }
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--set <key>=<value>]...`: `serve` with a temporary data
-/// directory, the shifted clock and the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}`
-/// (with `"listeners": {"<package>.<name>": port}` when a listener is bound, `"seed": {"day": "YYYY-MM-DD", "startMs": ms,
+/// directory, the shifted clock and the control routes. It prints one ready line
+/// `{"event":"ready","url":...,"buildId":...,"controlToken":...}` (the token that each `/_test` request sends in
+/// [`CONTROL_HEADER`]; with `"listeners": {"<package>.<name>": port}` when a listener is bound, `"seed": {"day": "YYYY-MM-DD", "startMs": ms,
 /// "utcOffsetMinutes": minutes, "env": name, "key": key}` when the app has a seed, and `"setupToken"` while no superuser
 /// exists) and stops at the end of its stdin or at SIGTERM or SIGINT, then removes its data directory and its build
 /// directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
@@ -238,9 +290,12 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
             () = stdin_ended() => "the end of stdin",
         }
     };
-    let ready = |line: &serde_json::Value| -> anyhow::Result<()> {
+    let control = ControlToken::generate()?;
+    let ready_token = control.clone();
+    let ready = move |line: &serde_json::Value| -> anyhow::Result<()> {
         use std::io::Write;
-        let mut ready = json!({"event": "ready", "url": line["url"], "buildId": line["buildId"]});
+        // The control token is in this line on stdout only: never in the log, never in a reset answer.
+        let mut ready = json!({"event": "ready", "url": line["url"], "buildId": line["buildId"], "controlToken": ready_token.text()});
         if let Some(listeners) = line.get("listeners") {
             ready["listeners"] = listeners.clone();
         }
@@ -278,7 +333,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     only_ipv4_loopback(&crate::listener_settings::resolve(&layers, &registry)?)?;
     let settings = Settings {
         // The clock of the writer and of the JS listeners (their idle and frame limits; plan 3c-2, ruling 17, fact B4).
-        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
+        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()), control }),
         js_listener_defaults: true,
         server_code,
         auth,
@@ -404,6 +459,7 @@ async fn serve_bound(
     tokio::pin!(kept);
     // The settings of each reset: a clone of the first, read once (ruling 2).
     let mut again = settings.clone();
+    let control = settings.harness.as_ref().map(|harness| harness.control.clone()).context("test-server starts with a harness")?;
     let spec = crate::InstanceSpec {
         app_dir: app,
         data,
@@ -443,6 +499,7 @@ async fn serve_bound(
         settings: std::sync::Mutex::new(again),
         engine_counts,
         port,
+        control,
         dirs: Arc::clone(dirs),
     };
     let slot = Slot::with_reset(instance, reopen);
@@ -600,6 +657,8 @@ struct Reopen {
     settings: std::sync::Mutex<Settings>,
     engine_counts: Arc<ferrobase_js::EngineCounts>,
     port: u16,
+    /// The control token of the process, which the guard of `/_test/reset` checks.
+    control: ControlToken,
     dirs: Arc<DataDir>,
 }
 
@@ -672,11 +731,35 @@ impl Slot {
     fn outer(self: &Arc<Self>) -> Router {
         let outer = match &self.reopen {
             Some(reopen) => {
-                Router::new().route("/_test/reset", post(reset)).route_layer(middleware::from_fn_with_state(reopen.port, guard))
+                let state = GuardState { port: reopen.port, token: reopen.control.clone() };
+                Router::new().route(RESET_PATH, post(reset)).route_layer(middleware::from_fn_with_state(state, guard))
             }
             None => Router::new(),
         };
         outer.fallback(forward).with_state(self.clone())
+    }
+
+    /// The outer router of a test server whose slot holds no instance, with the guard of `port` and `control` (feature
+    /// `test-support`): the guard test drives the real `/_test/reset` route in process. A reset that passes the guard
+    /// answers 503 `server_stopped` (there is no instance to close), and each other request 503 too.
+    #[cfg(feature = "test-support")]
+    pub fn empty_outer_for_tests(port: u16, control: ControlToken) -> Router {
+        let reopen = Reopen {
+            app: PathBuf::new(),
+            prebuilt: PathBuf::new(),
+            settings: std::sync::Mutex::new(Settings::default()),
+            engine_counts: ferrobase_js::EngineCounts::new(),
+            port,
+            control,
+            dirs: Arc::new(DataDir(std::sync::Mutex::new(None))),
+        };
+        let slot = Arc::new(Slot {
+            router: tokio::sync::RwLock::new(None),
+            instance: tokio::sync::Mutex::new(None),
+            reopen: Some(reopen),
+            state: tokio::sync::watch::Sender::new(SlotState::default()),
+        });
+        slot.outer()
     }
 
     /// The error of a reset that failed, as the error of the test server.
@@ -1181,28 +1264,44 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...]}`, `/_test/push` `{}` answers `{"pushes": [...]}`,
 /// `/_test/stats` `{}` answers `{"openSockets": n}`, and `/_test/record` `{"op", "collection", "id"?, "data"?}` reads or
 /// writes one record with full authority. A body of these four that does not read is 400 `bad_request`. A body over 1 MiB
-/// is 413. Each route is behind [`control_guard`]. `port` is the port that the server listens on.
-pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
-    Router::new()
-        .route("/_test/settled", post(settled))
-        .route("/_test/jobs-idle", post(jobs_idle))
-        .route("/_test/clock", post(clock))
-        .route("/_test/user", post(user))
-        .route("/_test/session", post(session))
-        .route("/_test/mail", post(mail))
-        .route("/_test/push", post(push))
-        .route("/_test/stats", post(stats))
-        .route("/_test/record", post(record))
+/// is 413. Each route is behind [`control_guard`]. `port` is the port that the server listens on, and `token` the control
+/// token of the process, which each request sends in [`CONTROL_HEADER`].
+pub fn control_router(control: Arc<dyn Control>, port: u16, token: ControlToken) -> Router {
+    let routes = control_routes().into_iter().fold(Router::new(), |router, (path, route)| router.route(path, route));
+    routes
         .layer(DefaultBodyLimit::max(BODY_MAX))
-        .layer(middleware::from_fn_with_state(port, guard))
+        .layer(middleware::from_fn_with_state(GuardState { port, token }, guard))
         .with_state(control)
+}
+
+/// The paths of [`control_router`], in its order. With [`RESET_PATH`] they are each `/_test` path of test-server: the guard
+/// test and the test of the absence on `serve` and `dev` read them here, so a new route cannot be missed.
+#[must_use]
+pub fn control_paths() -> Vec<&'static str> {
+    control_routes().into_iter().map(|(path, _)| path).collect()
+}
+
+/// The one list of the control routes, which [`control_router`] and [`control_paths`] both read.
+fn control_routes() -> [(&'static str, axum::routing::MethodRouter<Arc<dyn Control>>); 9] {
+    [
+        ("/_test/settled", post(settled)),
+        ("/_test/jobs-idle", post(jobs_idle)),
+        ("/_test/clock", post(clock)),
+        ("/_test/user", post(user)),
+        ("/_test/session", post(session)),
+        ("/_test/mail", post(mail)),
+        ("/_test/push", post(push)),
+        ("/_test/stats", post(stats)),
+        ("/_test/record", post(record)),
+    ]
 }
 
 /// The guard of each control route (ruling 26): the peer of the connection is a loopback address, `Host` is
 /// `127.0.0.1:<port>` or `localhost:<port>` (no DNS rebinding: a page of another site whose name resolves to 127.0.0.1
-/// sends its own name), and `Content-Type` is `application/json` (a browser sends a cross-site form post with no
-/// preflight, and only as a form or `text/plain`); else 403 `forbidden`.
-fn control_guard(peer: SocketAddr, headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
+/// sends its own name), `Content-Type` is `application/json` (a browser sends a cross-site form post with no preflight,
+/// and only as a form or `text/plain`), and [`CONTROL_HEADER`] is the control token of the process, compared in constant
+/// time (another local process cannot read the ready line); else 403 `forbidden`.
+fn control_guard(peer: SocketAddr, headers: &HeaderMap, state: &GuardState) -> Result<(), StatusCode> {
     if !is_loopback(peer.ip()) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1211,12 +1310,19 @@ fn control_guard(peer: SocketAddr, headers: &HeaderMap, port: u16) -> Result<(),
         (Some(host), None) => host.to_str().map_err(|_| StatusCode::FORBIDDEN)?,
         _ => return Err(StatusCode::FORBIDDEN),
     };
-    if !(is_host_of(host, "127.0.0.1", port) || is_host_of(host, "localhost", port)) {
+    if !(is_host_of(host, "127.0.0.1", state.port) || is_host_of(host, "localhost", state.port)) {
         return Err(StatusCode::FORBIDDEN);
     }
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).ok_or(StatusCode::FORBIDDEN)?;
     let essence = content_type.split_once(';').map_or(content_type, |(essence, _)| essence).trim();
-    if essence.eq_ignore_ascii_case("application/json") { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
+    if !essence.eq_ignore_ascii_case("application/json") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut tokens = headers.get_all(CONTROL_HEADER).iter();
+    match (tokens.next(), tokens.next()) {
+        (Some(given), None) if state.token.matches(given.as_bytes()) => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
+    }
 }
 
 fn is_host_of(host: &str, name: &str, port: u16) -> bool {
@@ -1233,14 +1339,14 @@ fn is_loopback(ip: IpAddr) -> bool {
 }
 
 fn forbidden() -> Response {
-    let body = json!({"error": {"code": "forbidden", "message": "the control routes answer only a loopback peer that sends JSON to this server's own host"}});
+    let body = json!({"error": {"code": "forbidden", "message": "the control routes answer only a loopback peer that sends JSON and the control token to this server's own host"}});
     (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 /// The extractor reads the peer of the connection (`ConnectInfo`), never a header; a router that no server of this crate
 /// made has no peer, and the extractor refuses the request.
-async fn guard(State(port): State<u16>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next) -> Response {
-    if control_guard(peer, request.headers(), port).is_ok() { next.run(request).await } else { forbidden() }
+async fn guard(State(state): State<GuardState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next) -> Response {
+    if control_guard(peer, request.headers(), &state).is_ok() { next.run(request).await } else { forbidden() }
 }
 
 async fn settled(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {
@@ -1489,7 +1595,10 @@ mod tests {
         let serve = crate::Settings::default();
         assert_eq!(super::mail_kept(&serve), None);
         let harness = crate::Settings {
-            harness: Some(super::Harness { clock: std::sync::Arc::new(ferrobase_data::ShiftedClock::new()) }),
+            harness: Some(super::Harness {
+                clock: std::sync::Arc::new(ferrobase_data::ShiftedClock::new()),
+                control: super::ControlToken::generate().unwrap(),
+            }),
             ..crate::Settings::default()
         };
         assert_eq!(super::mail_kept(&harness), Some(super::MAIL_KEPT));
@@ -1531,8 +1640,17 @@ mod tests {
         assert_eq!(run(10).await, (false, 4), "the bound ends the loop and says that it was not quiet");
     }
 
+    const TOKEN: &str = "fbc_unit-test-token";
+
+    /// The guard state of these tests: the port [`PORT`] and the token [`TOKEN`].
+    fn state() -> super::GuardState {
+        super::GuardState { port: PORT, token: super::ControlToken(std::sync::Arc::new(zeroize::Zeroizing::new(TOKEN.to_string()))) }
+    }
+
+    /// The headers of a request with the right token, and `host` and `content_type` when given.
     fn headers(host: Option<&str>, content_type: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
+        headers.insert(super::CONTROL_HEADER, HeaderValue::from_static(TOKEN));
         if let Some(host) = host {
             headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
         }
@@ -1555,7 +1673,7 @@ mod tests {
     #[test]
     fn the_loopback_check_refuses_each_other_peer() {
         for good in ["127.0.0.1:5000", "127.9.9.9:1", "[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
-            assert_eq!(control_guard(peer(good), &right(), PORT), Ok(()), "{good}");
+            assert_eq!(control_guard(peer(good), &right(), &state()), Ok(()), "{good}");
         }
         for bad in [
             "203.0.113.7:4000",
@@ -1569,7 +1687,7 @@ mod tests {
             "[::ffff:203.0.113.7]:1",
             "[fe80::1]:1",
         ] {
-            assert_eq!(control_guard(peer(bad), &right(), PORT), Err(StatusCode::FORBIDDEN), "{bad}");
+            assert_eq!(control_guard(peer(bad), &right(), &state()), Err(StatusCode::FORBIDDEN), "{bad}");
         }
     }
 
@@ -1579,7 +1697,7 @@ mod tests {
     fn only_the_two_loopback_names_with_the_port_pass_the_host_check() {
         let loopback = peer("127.0.0.1:5000");
         for good in ["127.0.0.1:4321", "localhost:4321", "LOCALHOST:4321"] {
-            assert_eq!(control_guard(loopback, &headers(Some(good), Some("application/json")), PORT), Ok(()), "{good}");
+            assert_eq!(control_guard(loopback, &headers(Some(good), Some("application/json")), &state()), Ok(()), "{good}");
         }
         for bad in [
             "evil.example:4321",
@@ -1590,12 +1708,16 @@ mod tests {
             "127.0.0.1:4321 ",
             "[::1]:4321",
         ] {
-            assert_eq!(control_guard(loopback, &headers(Some(bad), Some("application/json")), PORT), Err(StatusCode::FORBIDDEN), "{bad}");
+            assert_eq!(
+                control_guard(loopback, &headers(Some(bad), Some("application/json")), &state()),
+                Err(StatusCode::FORBIDDEN),
+                "{bad}"
+            );
         }
-        assert_eq!(control_guard(loopback, &headers(None, Some("application/json")), PORT), Err(StatusCode::FORBIDDEN));
+        assert_eq!(control_guard(loopback, &headers(None, Some("application/json")), &state()), Err(StatusCode::FORBIDDEN));
         let mut two = right();
         two.append(header::HOST, HeaderValue::from_static("localhost:4321"));
-        assert_eq!(control_guard(loopback, &two, PORT), Err(StatusCode::FORBIDDEN));
+        assert_eq!(control_guard(loopback, &two, &state()), Err(StatusCode::FORBIDDEN));
     }
 
     /// A page of another site can send `text/plain`, a form type or no type without a preflight; only JSON passes.
@@ -1603,7 +1725,7 @@ mod tests {
     fn only_json_passes_the_content_type_check() {
         let loopback = peer("127.0.0.1:5000");
         for good in ["application/json", "application/json; charset=utf-8", "Application/JSON"] {
-            assert_eq!(control_guard(loopback, &headers(Some("127.0.0.1:4321"), Some(good)), PORT), Ok(()), "{good}");
+            assert_eq!(control_guard(loopback, &headers(Some("127.0.0.1:4321"), Some(good)), &state()), Ok(()), "{good}");
         }
         for bad in [
             "text/plain",
@@ -1614,8 +1736,36 @@ mod tests {
             "application/json-seq",
             "",
         ] {
-            assert_eq!(control_guard(loopback, &headers(Some("127.0.0.1:4321"), Some(bad)), PORT), Err(StatusCode::FORBIDDEN), "{bad}");
+            assert_eq!(control_guard(loopback, &headers(Some("127.0.0.1:4321"), Some(bad)), &state()), Err(StatusCode::FORBIDDEN), "{bad}");
         }
-        assert_eq!(control_guard(loopback, &headers(Some("127.0.0.1:4321"), None), PORT), Err(StatusCode::FORBIDDEN));
+        assert_eq!(control_guard(loopback, &headers(Some("127.0.0.1:4321"), None), &state()), Err(StatusCode::FORBIDDEN));
+    }
+
+    /// The control token of the Task 5 review: only the one token of the process passes; no token, another token, a part
+    /// or a longer text of it, and two token headers are refused.
+    #[test]
+    fn only_the_control_token_of_the_process_passes() {
+        let loopback = peer("127.0.0.1:5000");
+        assert_eq!(control_guard(loopback, &right(), &state()), Ok(()));
+        let mut none = right();
+        none.remove(super::CONTROL_HEADER);
+        assert_eq!(control_guard(loopback, &none, &state()), Err(StatusCode::FORBIDDEN), "no token");
+        for bad in ["", "fbc_other-token", "fbc_unit-test-toke", "fbc_unit-test-token2", "FBC_UNIT-TEST-TOKEN"] {
+            let mut given = right();
+            given.insert(super::CONTROL_HEADER, HeaderValue::from_str(bad).unwrap());
+            assert_eq!(control_guard(loopback, &given, &state()), Err(StatusCode::FORBIDDEN), "{bad:?}");
+        }
+        let mut two = right();
+        two.append(super::CONTROL_HEADER, HeaderValue::from_static(TOKEN));
+        assert_eq!(control_guard(loopback, &two, &state()), Err(StatusCode::FORBIDDEN), "two token headers");
+    }
+
+    /// The token is 32 random bytes as base64url after its prefix, new at each call, and its `Debug` text holds none of it.
+    #[test]
+    fn a_control_token_is_random_and_its_debug_text_hides_it() {
+        let (first, second) = (super::ControlToken::generate().unwrap(), super::ControlToken::generate().unwrap());
+        assert_ne!(first.text(), second.text());
+        assert_eq!(first.text().len(), "fbc_".len() + 43, "{}", first.text().len());
+        assert_eq!(format!("{first:?}"), "ControlToken(..)");
     }
 }
