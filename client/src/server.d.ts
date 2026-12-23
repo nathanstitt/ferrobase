@@ -225,8 +225,9 @@ declare module 'ferrobase:server' {
     export type HookAuthority = 'user' | 'full'
 
     /**
-     * Where a write came from: `client` for a batch of a client (the sync write path), `server` for a write of server
-     * code (a route, an RPC, a job, a cron run, a seed, a migration, the CLI, a registry, a listener, a channel) and for
+     * Where a write came from: `client` for a batch of a client (the sync write path, and `records/write` of the HTTP
+     * data API with its dry run, which a remote CLI `record write` uses), `server` for a write of server code (a route, an
+     * RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and for
      * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
      * hook makes inside the transaction of another write, whatever that write was. `client` is set only for a real client
      * batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from clients, use
