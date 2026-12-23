@@ -380,7 +380,6 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
             .route("/api/fbtest/hang", get(hang))
-            .route("/api/fbtest/hangs", get(hangs))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .route("/api/fbtest/param/{name}", get(param))
@@ -790,25 +789,20 @@ fn storage_failure(message: &str) -> Response {
     failure(StatusCode::INTERNAL_SERVER_ERROR, "fbtest_storage", "the database call failed")
 }
 
-/// The count of the `GET /api/fbtest/hang` requests that have begun, in this process.
-static HANGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// The seam that ends the `GET /api/fbtest/hang` requests that wait: each connection to the listener `greet`. A test of
 /// `test-server` whose reset holds the slot cannot end a hang through HTTP (each request waits behind the reset), and
 /// `greet` is a listener of the package, outside the slot.
 static HANG_END: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// `GET /api/fbtest/hang`: a request that does not end on its own, also after the close of its instance and after its
-/// client went away, to test a stop and a reset while a request cannot end. It counts itself first, so a test knows when it
-/// runs (`GET /api/fbtest/hangs`, or the log line `fbtest_hang_begun`). A connection to `greet` ends it ([`HANG_END`]): it logs `fbtest_hang_ended` and answers
+/// client went away, to test a stop and a reset while a request cannot end. It logs `fbtest_hang_begun` first, so a test
+/// knows when it runs. A connection to `greet` ends it ([`HANG_END`]): it logs `fbtest_hang_ended` and answers
 /// `{"ended": true}`. A hang whose future is dropped before that logs `fbtest_hang_dropped`.
 async fn hang() -> Response {
     let ended = HANG_END.notified();
     tokio::pin!(ended);
-    // Registered before the count, so that a connection to `greet` after the test saw the count is not lost.
+    // Registered before the line, so that a connection to `greet` after the test saw the line is not lost.
     ended.as_mut().enable();
-    HANGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    // After the count, so a test that waits for this line sees the hang begun with no poll.
     tracing::info!(event = "fbtest_hang_begun", "a hang request began");
     let mut dropped = HangDropped(true);
     ended.await;
@@ -826,11 +820,6 @@ impl Drop for HangDropped {
             tracing::info!(event = "fbtest_hang_dropped", "a hang request was dropped before its seam ended it");
         }
     }
-}
-
-/// `GET /api/fbtest/hangs`: `{"begun": n}`, the count of the `hang` requests that have begun.
-async fn hangs() -> Response {
-    Json(json!({ "begun": HANGS.load(std::sync::atomic::Ordering::SeqCst) })).into_response()
 }
 
 async fn state(State(cx): State<Arc<PackageContext>>) -> Response {

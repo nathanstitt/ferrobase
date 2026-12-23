@@ -9,9 +9,9 @@
 //! adds `ferrobase test-server` (a process, spec 8.13: a free port for each JS listener, the shifted clock) and a `dev`
 //! session in this process (the harness of `tests/common/dev.rs`).
 //!
-//! Test rules: no sleep, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a failure path. One poll waits
-//! for an event that has no signal (the start of `GET /api/fbtest/hang`); its deadline is `HANG_GUARD`. No random input. Each server and each listener binds `127.0.0.1:0`; the fixed port of a bind that must
-//! fail is never bound, since the start fails before it binds.
+//! Test rules: no sleep, no bound on elapsed time; the one time bound is `HANG_GUARD`, on a failure path. No poll: the
+//! start of `GET /api/fbtest/hang` is the log line `fbtest_hang_begun`. No random input. Each server and each listener binds
+//! `127.0.0.1:0`; the fixed port of a bind that must fail is never bound, since the start fails before it binds.
 use crate::common;
 use crate::dev;
 
@@ -99,17 +99,6 @@ impl Logged {
     fn stop(self) -> String {
         drop(self.server);
         self.log.join().unwrap()
-    }
-
-    /// Stops the server in order (SIGTERM) and gives its exit status and its whole log. The wait for the exit fails the
-    /// test at `HANG_GUARD`.
-    fn stop_with_status(mut self) -> (std::process::ExitStatus, String) {
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-        let status = common::wait_guarded(&mut self.server.child).unwrap_or_else(|message| panic!("{message}"));
-        // The child has ended: the drop of `Server` sees it and sends nothing.
-        drop(self.server);
-        (status, self.log.join().unwrap())
     }
 }
 
@@ -910,28 +899,20 @@ fn a_reset_of_the_test_server_keeps_the_ports_of_its_listeners() {
 }
 
 /// Ruling 3b of plan test-e2e: a stop of `test-server` ends while a request cannot end. `GET /api/fbtest/hang` never
-/// answers and holds the slot; the stop closes the instance, waits for that request at most `STOP_LIMIT`, logs
-/// `stop_requests_running`, and goes on, so the process ends and removes its directories. `HANG_GUARD` bounds the stop.
+/// answers and holds the slot (the test waits for its log line `fbtest_hang_begun`); the stop closes the instance, waits
+/// for that request at most `STOP_LIMIT`, logs `stop_requests_running`, and goes on, so the process ends and removes its
+/// directories. `HANG_GUARD` bounds the stop.
 #[test]
 fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
     let app = app_with_fbtest();
     let tmp = ferrobase_testlog::private_tempdir();
-    let mut command = test_server_command(app.path(), &[], "ferrobase=info");
+    let mut command = test_server_command(app.path(), &[], "ferrobase=info,ferrobase_pkg_fbtest=info");
     command.env("TMPDIR", tmp.path());
-    let server = Logged::start(command);
-    let url = server.server.url.clone();
-    let hang_url = format!("{url}/api/fbtest/hang");
+    let server = Lines::start(command);
+    let hang_url = format!("{}/api/fbtest/hang", server.server.url);
     // The answer does not matter: the end of the process ends the connection.
     let hang = ferrobase_log::spawn_thread(move || drop(ureq::get(&hang_url).call()));
-    let begun = |url: &str| -> u64 {
-        let answer = ureq::get(&format!("{url}/api/fbtest/hangs")).call().unwrap_or_else(|error| panic!("hangs: {error}"));
-        serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()["begun"].as_u64().unwrap()
-    };
-    // The route gives no event to wait on, so this is a wait with a deadline: a request that never began fails here.
-    let deadline = std::time::Instant::now() + HANG_GUARD;
-    while begun(&url) == 0 {
-        assert!(std::time::Instant::now() < deadline, "GET /api/fbtest/hang did not begin within {HANG_GUARD:?}");
-    }
+    server.lines_until(&["fbtest_hang_begun"]);
     let (status, log) = server.stop_with_status();
     assert!(status.success(), "the stop ends in order: {status}\n{log}");
     assert!(log.contains("stop_requests_running"), "{log}");
@@ -1056,6 +1037,28 @@ impl Lines {
                 return lines;
             }
         }
+    }
+
+    /// Stops the server in order (SIGTERM) and gives its exit status and the lines that it wrote after the ones already
+    /// read. The wait for the exit and for the end of stderr fails the test at `HANG_GUARD`.
+    fn stop_with_status(mut self) -> (std::process::ExitStatus, String) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let status = common::wait_guarded(&mut self.server.child).unwrap_or_else(|message| panic!("{message}"));
+        // The child has ended: the drop of `Server` sees it and sends nothing.
+        drop(self.server);
+        let mut log = String::new();
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => {
+                    log.push_str(&line);
+                    log.push('\n');
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(error) => panic!("stderr did not end: {error}\n{log}"),
+            }
+        }
+        (status, log)
     }
 
     /// `POST /_test/clock`: the shifted clock moves forward by `ms`.
