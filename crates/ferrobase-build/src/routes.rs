@@ -1823,11 +1823,11 @@ mod tests {
         with_package_routes(app.path(), &serde_json::json!({ "dir": "a/(app)", "publicDir": "p" }));
         let packages = [ClientPackage { public_routes: Some("public".into()), ..package(app.path(), "notes", Some("routes")) }];
         let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
-        let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
+        let result = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts);
         assert!(
-            matches!(&error, BuildError::InvalidRouteFile { file, reason }
+            matches!(&result, Err(BuildError::InvalidRouteFile { file, reason })
                 if file == "packages/notes/routes/x.tsx" && reason.contains("packages/notes/public/x.tsx")),
-            "{error:?}"
+            "a hard link in two mounts must be invalid_route_file: {result:?}"
         );
         // Case: `Routes` is `routes` where the file system folds case.
         let app = app_with(&["packages/notes/routes/x.tsx"]);
@@ -1835,8 +1835,11 @@ mod tests {
             with_package_routes(app.path(), &serde_json::json!({ "dir": "a/(app)", "publicDir": "p" }));
             let packages = [ClientPackage { public_routes: Some("Routes".into()), ..package(app.path(), "notes", Some("routes")) }];
             let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
-            let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
-            assert_eq!(error.code(), "invalid_route_file", "{error:?}");
+            let result = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts);
+            assert!(
+                matches!(&result, Err(BuildError::InvalidRouteFile { .. })),
+                "one directory by two names must be invalid_route_file: {result:?}"
+            );
         }
     }
 
