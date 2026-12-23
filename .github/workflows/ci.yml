@@ -227,6 +227,14 @@ jobs:
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # The checks of the e2e-native harness need no device, simulator, emulator or build: the tests of
+            # e2e-native/lib, the self-tests of its tools and `shellcheck -x` (tools/check-e2e-native-harness.sh lists
+            # the macOS-only ones). The second client test needs the node of the step above.
+            - uses: taiki-e/install-action@v2.91.6
+              with:
+                  tool: shellcheck@0.11.0
+            - name: The e2e-native harness checks
+              run: tools/check-e2e-native-harness.sh
             # The output of the doc tests also goes to a log, for the __eh_frame check.
             - name: Doc tests
               run: |
