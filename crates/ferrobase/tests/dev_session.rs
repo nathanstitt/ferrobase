@@ -1338,11 +1338,12 @@ async fn dev_refuses_an_old_data_directory_and_changes_nothing() {
 }
 
 /// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
-const SEEDED: [(&str, &str); 8] = [
+const SEEDED: [(&str, &str); 9] = [
     ("packages/demo/manifest.ts", include_str!("fixtures/seed/packages/demo/manifest.ts")),
     ("packages/demo/schema.ts", include_str!("fixtures/seed/packages/demo/schema.ts")),
     ("packages/demo/seed.ts", include_str!("fixtures/seed/packages/demo/seed.ts")),
     ("packages/demo/migrations/0001_init.sql", include_str!("fixtures/seed/packages/demo/migrations/0001_init.sql")),
+    ("packages/demo/migrations/0002_dates.sql", include_str!("fixtures/seed/packages/demo/migrations/0002_dates.sql")),
     ("packages/demo/server/index.ts", include_str!("fixtures/seed/packages/demo/server/index.ts")),
     ("packages/demo/seed-assets/seed-titles.txt", include_str!("fixtures/seed/packages/demo/seed-assets/seed-titles.txt")),
     ("packages/extra/manifest.ts", include_str!("fixtures/seed/packages/extra/manifest.ts")),
@@ -1384,6 +1385,33 @@ async fn dev_seed_at_the_start() {
     assert_eq!(capture.named("seed_snapshot_made").len(), 1, "the second start made no snapshot");
     let emails = column(&table(&db, "users"), "email");
     assert!(emails.contains(&"zed@example.test".to_string()) && emails.contains(&"ann@example.test".to_string()), "{emails:?}");
+}
+
+/// Ruling 15: the in-place run of `dev --seed` takes the clock and the offset of its own start. The first start restores a
+/// snapshot made at 2026-03-15 with offset 60; the second start, on the same directory, has a later day and another offset,
+/// and its in-place run rewrites the dated rows of `n1`.
+#[tokio::test]
+async fn dev_seed_in_place_takes_the_clock_of_the_start() {
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_MARCH_15_PLUS_60, dates_of, db_of};
+
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let clocked = |day: &'static str, offset: &'static str| {
+        move |options: &mut ferrobase::dev::session::SessionOptions| {
+            options.seed = Some(Some("test".to_string()));
+            options.settings.auth.set.push(("seed.clock".to_string(), day.to_string()));
+            options.settings.auth.set.push(("seed.utcOffsetMinutes".to_string(), offset.to_string()));
+        }
+    };
+    let dirs = Harness::start_on(&app, &data, vec![dir], clocked("2026-03-15", "60")).await.stop().await;
+    let db = db_of(&data);
+    let (due, start, anchor, first) = dates_of(&db);
+    assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"), "the snapshot");
+
+    let _dirs = Harness::start_on(&app, &data, dirs, clocked("2026-04-02", "-300")).await.stop().await;
+    let (due, start, anchor, second) = dates_of(&db);
+    // Three months before April 2026 is January 2026, day 1.
+    assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"), "the in-place run");
+    assert!(second > first, "a new version: {first} then {second}");
 }
 
 /// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the

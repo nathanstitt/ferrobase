@@ -580,6 +580,20 @@ export default defineSeed(async (ctx) => {
 - On a data directory that is not a dev directory (no `dev` mark in `_meta`), `seed` also needs `--production-seed`. A seed then runs with `ctx.mode` `dev` and a warning line.
 - `ferrobase dev --seed` restores the snapshot at the start of the dev session, also when the dev database has data: dev data is not precious, and the flag says so.
 
+### 15.6 Seed dates (plan 2026-12-22 seed-dates)
+
+A seed writes most dates relative to one anchor day, so the data stays fresh. A fixed date stays allowed.
+
+- **The anchor** is the UTC day of the start of the seed clock (`seed.clock`): `2026-01-01` for `fixed`, the day for `today` and for `YYYY-MM-DD`. It is the same for each package of a run; it does not move with the ticks of the clock.
+- **Midnight** is UTC midnight of the anchor day minus `seed.utcOffsetMinutes` (an optional sign and digits, from -840 to 840, default 0; the same input paths as `seed.clock`: `--set` of `dev`, the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, `.env`, `[seed] utcOffsetMinutes` for `ferrobase seed`, and `ferrobase.seed.utcOffsetMinutes` in `package.json` as a number or a string). Another value stops the start with `invalid_config`, which names the key and its source. The offset is an input of the snapshot key.
+- **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one, at most 6 digits each, at most 32 characters (`-1d`, `+10m`, `+1d10m`, `+2h30m`). Hours above 23 and minutes above 59 are permitted. A day is 24 hours. The value is the ms of a `date` field, always a whole minute. Any other text is an error.
+- **A day** (`YYYY-MM-DD`, for a `text` field) is `{ days }` (|days| ≤ 3,660,000), `{ months, day? }` (|months| ≤ 120,000) or `{ years, month?, day? }` (|years| ≤ 10,000) from the anchor. `day` is 1 to 31 or `'end'`, by default the anchor's day; `month` is 1 to 12, by default the anchor's month. A day after the end of its month becomes the last day (29 February becomes 28 February in a common year). A field of another form, a value that is not an integer or is out of range, and a result year outside 1 to 9999 are errors.
+- **The anchor argument** is `{ day, utcOffsetMinutes }` (`SeedAnchor`). Each call checks it: `day` a real `YYYY-MM-DD` from 1970-01-01 to 9999-12-31, the offset an integer from -840 to 840.
+- **In a seed:** `ctx.clock` is a frozen object, built for each seed call from the `clock` of `SeedRunInfo`: `day`, `utcOffsetMinutes`, `at(interval, day?)` (`day` replaces the anchor day; the offset stays) and `dayAt(spec)`. A `RangeError` or `TypeError` of the shared module becomes the error `invalid_seed_date`. A Rust package reads `SeedContext::clock_day()` and `SeedContext::utc_offset_minutes()`; it has no `at` or `dayAt`.
+- **In a test:** `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed` (with the types `SeedAnchor`, `SeedInterval`, `DaySpec`), for example with the `seed` of the ready line of the test server (`{"day","startMs","utcOffsetMinutes"}`; `server.seed` of `startServer`). They throw `RangeError` for a bad value and `TypeError` for a wrong type. The file is `client/src/seed-clock.js`. The engine embeds the same file as the module `ferrobase:seed-clock`, which only the runtime module can import, so the two cannot disagree when the app's `@ferrobase/client` has the version of the binary. No code of it reads a local time, a global or a prototype method when a function runs.
+- **A later run** with a later clock gives new values, and `ctx.put` rewrites the dated rows that the seed owns. A run with the same clock and offset changes nothing.
+- **Through a running server:** `ferrobase seed` on a directory that a server holds sends the op `seed.run`, which uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command.
+
 ## 16. Security
 
 ### 16.1 The trust model

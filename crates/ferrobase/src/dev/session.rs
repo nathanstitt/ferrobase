@@ -1550,6 +1550,7 @@ impl DevSession {
                 kind,
                 env,
                 start_ms: on.start_ms,
+                utc_offset_minutes: on.utc_offset_minutes,
                 limit: on.limit,
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),

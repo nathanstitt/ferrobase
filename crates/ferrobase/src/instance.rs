@@ -72,8 +72,8 @@ pub struct Opened {
     /// The open instance. Close it with [`Instance::close`].
     pub instance: Instance,
     /// The ready value: `{"event":"ready","seq":...,"buildId":...}`, and with `Standalone` the `url` of the listener and
-    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day` and `startMs`) when the start
-    /// seeded.
+    /// the `tls` ports when TLS is on; `updates` and `listeners` when present; `seed` (`day`, `startMs`,
+    /// `utcOffsetMinutes`) when the start seeded.
     pub ready: serde_json::Value,
 }
 
@@ -298,7 +298,7 @@ impl Instance {
             reloader,
             ota,
             updates,
-            seed_start_ms,
+            seed_start,
             auth,
             files,
             mailer,
@@ -356,8 +356,9 @@ impl Instance {
         if !listeners.is_empty() {
             ready["listeners"] = serde_json::json!(listeners);
         }
-        if let Some(start_ms) = seed_start_ms {
-            ready["seed"] = serde_json::json!({"day": ferrobase_data::seed::day_text(start_ms), "startMs": start_ms});
+        if let Some((start_ms, utc_offset_minutes)) = seed_start {
+            let day = ferrobase_data::seed::day_text(start_ms);
+            ready["seed"] = serde_json::json!({"day": day, "startMs": start_ms, "utcOffsetMinutes": utc_offset_minutes});
         }
         // The hooks of the tests below read stdin. A shard holds many supervised instances on one stdin, so they start only
         // for a standalone instance (plan 9-1, Task 6); a test of a supervised instance calls the seams directly

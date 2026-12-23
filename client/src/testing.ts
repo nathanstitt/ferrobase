@@ -16,7 +16,8 @@ export interface TestServer {
     /**
      * The start of the seed clock, when the app has a seed (else `undefined`): `day` is its UTC day `YYYY-MM-DD` and
      * `startMs` the time where `Date` of the seed starts (UTC noon of the day for `seed.clock` `today` or a day; midnight of
-     * `2026-01-01` for `fixed`). A test anchors its expected dates on it.
+     * `2026-01-01` for `fixed`); `utcOffsetMinutes` is `seed.utcOffsetMinutes` (0 by default). A test anchors its expected
+     * dates on it.
      */
     readonly seed?: SeedStart
     /** `fetch` of `path` against `url`. */
@@ -60,7 +61,12 @@ export interface ListenerAddress {
 export interface SeedStart {
     readonly day: string
     readonly startMs: number
+    /** `seed.utcOffsetMinutes`: the minutes that the seed's local midnight comes before UTC midnight, -840 to 840. */
+    readonly utcOffsetMinutes: number
 }
+
+/** The most minutes of `seed.utcOffsetMinutes` either side of UTC. */
+const MAX_UTC_OFFSET_MINUTES = 840
 
 /** A user that `TestServer.signIn` made. */
 export interface SignedIn {
@@ -115,8 +121,8 @@ function listenersOf(event: object): Record<string, ListenerAddress> {
 }
 
 /**
- * The `seed` of a ready line (`"seed": {"day": "YYYY-MM-DD", "startMs": ms}`), or `undefined` when the line has none. A
- * value of another shape throws: the harness does not guess the day of a seed.
+ * The `seed` of a ready line (`"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes}`), or
+ * `undefined` when the line has none. A value of another shape throws: the harness does not guess the day of a seed.
  */
 function seedOf(event: object): SeedStart | undefined {
     if (!('seed' in event) || event.seed === undefined) return undefined
@@ -129,11 +135,15 @@ function seedOf(event: object): SeedStart | undefined {
         !/^\d{4}-\d{2}-\d{2}$/.test(given.day) ||
         !('startMs' in given) ||
         typeof given.startMs !== 'number' ||
-        !Number.isSafeInteger(given.startMs)
+        !Number.isSafeInteger(given.startMs) ||
+        !('utcOffsetMinutes' in given) ||
+        typeof given.utcOffsetMinutes !== 'number' ||
+        !Number.isInteger(given.utcOffsetMinutes) ||
+        Math.abs(given.utcOffsetMinutes) > MAX_UTC_OFFSET_MINUTES
     ) {
-        throw new Error(`the ready line has a seed that is not {day, startMs}: ${JSON.stringify(given)}`)
+        throw new Error(`the ready line has a seed that is not {day, startMs, utcOffsetMinutes}: ${JSON.stringify(given)}`)
     }
-    return { day: given.day, startMs: given.startMs }
+    return { day: given.day, startMs: given.startMs, utcOffsetMinutes: given.utcOffsetMinutes }
 }
 
 /** What `launch` gives once the child printed its ready line. */
