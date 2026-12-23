@@ -87,7 +87,11 @@ test('a page that closes gives its entries to the page that is open', async ({ c
     expect((await loadStore(c)).keys).toEqual([])
 })
 
-test('a page that crashes gives its entries to the page that is open', async ({ browserName, context }) => {
+// The subject of this test needs page A and page B in separate renderer processes: B lives on after the process of A
+// ends. Flashwright's default isolation 'recycled' starts Chromium with --renderer-process-limit=1, so the two tabs share
+// one process and the crash of A ends B too. The tag puts the test in the project `chromium-own-renderer` of
+// playwright.storage.config.ts, which uses 'strict': the process model of a real browser.
+test('a page that crashes gives its entries to the page that is open', { tag: '@own-renderer' }, async ({ browserName, context }) => {
     test.skip(browserName !== 'chromium', 'chrome://crash ends a page only in Chromium')
     const s = serverOf()
     const a = await openPage(context)
