@@ -121,8 +121,10 @@ pub(crate) fn packages_module(
     code
 }
 
-/// The export `build` of `ferrobase:packages` (G85 ruling 8): the build identity, each object frozen, `packages` with a
-/// null prototype as `slots`, so a package name of data (`__proto__`) is an own key.
+/// The export `build` of `ferrobase:packages` (G85 ruling 8): the build identity, each object frozen. `packages` has a
+/// null prototype, as `slots` has, so it has no inherited key (`toString`, `constructor`): a lookup by a name that is not
+/// a package gives `undefined`. No key is `__proto__`, which a literal would take as the prototype: a package name is
+/// `^[a-z][a-z0-9]{0,31}$` (`PackageName`).
 fn build_export(build: &ferrobase_data::BuildIdentity) -> String {
     let or_null = |text: Option<&str>| text.map_or_else(|| "null".to_string(), json);
     let built_at = build.app.built_at.map_or_else(|| "null".to_string(), |at| at.to_string());

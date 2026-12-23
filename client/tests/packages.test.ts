@@ -285,6 +285,8 @@ describe('types', () => {
         }
         // @ts-expect-error a field of the identity is read-only
         identity.app.commit = null
+        // @ts-expect-error the index signature of the packages is read-only
+        identity.packages.mail = { version: '2.0.0', commit: null }
         expect(identity.packages.notes?.commit).toBe(null)
     })
 })
