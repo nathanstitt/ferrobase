@@ -410,6 +410,30 @@ fn a_lost_directory_stops_with_package_removed() {
     assert_eq!(kept, [vec!["kept in the backup".to_string()]], "the backup restores the rows of applater");
 }
 
+/// R19: an app package with `sessions` that leaves the app between two starts: the second start ends its live
+/// sessions with the reason `package_revoked` before it serves. A session of another kind stays live.
+#[test]
+fn a_removed_app_package_ends_its_sessions() {
+    let fixture = Fixture::new();
+    let grants = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grants");
+    copy_dir(&grants.join("starter-1.0.0"), &fixture.app().join("packages/starter"));
+    common::write_session_roles(fixture.data());
+    let serving = fixture.serve(&[], &[]);
+    let (session, _) = common::demo_session(&serving.server.url, fixture.data(), "starter", "rma");
+    token_for(fixture.data(), "rmb");
+    drop(serving);
+    assert_eq!(common::session_end(fixture.data(), &session), None, "a stop ends no session");
+
+    std::fs::remove_dir_all(fixture.app().join("packages/starter")).unwrap();
+    let serving = fixture.serve(&[], &["--allow-uninstall", "starter"]);
+    assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
+    let live: i64 = database(fixture.data())
+        .query_row("SELECT count(*) FROM _sessions WHERE kind <> 'package' AND ended_at IS NULL", [], |row| row.get(0))
+        .unwrap();
+    assert!(live >= 1, "the session of the token stays live");
+    drop(serving);
+}
+
 /// T3 (ruling 4): an operator directory that moved stops the start with `package_source_gone` and changes no byte; the
 /// twin: back in its place, the start passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1043,6 +1043,19 @@ pub(crate) fn finish_backend(
             convert: convert.clone(),
         };
         attach_services(&pool, &services, &inputs.app);
+        // R19, once for each start and before the hub takes a request: a package session lives only while its package is
+        // in the app with `sessions` in force. This covers a package that left between two starts, a manifest that
+        // dropped `sessions`, and an uninstall or a revoke by the CLI with no server, none of which had an `Auth`.
+        let ended = service
+            .end_package_sessions_not_in(&inputs.app.session_packages())
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
+        if ended > 0 {
+            tracing::info!(
+                event = "package_sessions_ended",
+                ended,
+                "package_sessions_ended: the start ended the sessions of packages with no sessions grant"
+            );
+        }
         // The pool of the jobs and the schedules: the pool of this backend, or the pool source of `serve`, which an
         // operation replaces (ruling 16 of plan 4c).
         let source: ferrobase_js::JobsPoolSource = match source {

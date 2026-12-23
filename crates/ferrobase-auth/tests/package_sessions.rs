@@ -356,6 +356,34 @@ async fn set_demo_package_refuses_managers_and_superusers() {
     assert_eq!(demo_events(&auth).len(), 4, "a clear of no marker writes no event");
 }
 
+/// R19: a clear of the demo marker ends the user's demo sessions of the old package (reason `demo_cleared`) in the
+/// write, and closes their sockets (4003). An email-proof session of the same package, and a demo session of another
+/// user, stay live. A change of the marker to another package ends the demo sessions of the old package too.
+#[tokio::test]
+async fn a_marker_clear_ends_demo_sessions() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let cli = Actor::Cli { uid: 0 };
+    let member = marked_member(&auth).await;
+    let other = marked_member(&auth).await;
+    let demo = auth.package_session(&member, "demo", "r", Proof::Demo).await.session.id;
+    let email = auth.package_session(&member, "demo", "r", Proof::Email).await.session.id;
+    let kept = auth.package_session(&other, "demo", "r", Proof::Demo).await.session.id;
+    let demo_token = auth.package_session(&member, "demo", "r", Proof::Demo).await;
+    let (mut client, ready) = auth.socket(&demo_token.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+
+    set_demo(&auth, &cli, &member.id, None).await.expect("a clear");
+    let rows: std::collections::BTreeMap<String, Option<String>> = package_rows(&auth, &member.id).into_iter().collect();
+    let cleared = Some("demo_cleared".to_string());
+    let expected = [(demo, cleared.clone()), (email, None), (demo_token.session.id.clone(), cleared.clone())];
+    assert_eq!(rows, expected.into_iter().collect());
+    assert_eq!(client.close_before_pong().await, Some(4003), "the socket of the demo session closes");
+    assert_eq!(package_rows(&auth, &other.id), [(kept, None)], "the session of another user stays");
+
+    set_demo(&auth, &cli, &other.id, Some("other")).await.expect("a change to another package");
+    assert_eq!(package_rows(&auth, &other.id)[0].1, cleared, "a change ends the demo sessions of the old package");
+}
+
 /// R43 of `id` with `body` and the bearer `token`.
 async fn r43(auth: &TestAuth, token: &str, id: &str, body: &Value) -> Reply {
     let bytes = serde_json::to_vec(body).expect("json");

@@ -465,6 +465,62 @@ async fn a_sighup_base_set_keeps_operator_grants() {
     assert_eq!(answer, json!({"n": 1}));
 }
 
+/// The copy with the `starter` directories (1.0.0 and 1.1.0 with `sessions`, 1.2.0 with none) and the roles of
+/// [`common::write_session_roles`], started once; then a running `serve` with `starter` 1.0.0 installed with its grant.
+async fn serving_starter() -> (Arc<Fixture>, Serving) {
+    let fixture = Fixture::new();
+    for name in ["starter-1.0.0", "starter-1.1.0", "starter-1.2.0"] {
+        copy_dir(&Path::new(FIXTURE).join(name), &fixture.root.path().join(name));
+    }
+    common::write_session_roles(fixture.data());
+    drop(start_app(&fixture.app(), fixture.data()));
+    let fixture = Arc::new(fixture);
+    let serving = fixture.serving();
+    fixture.op_async(&["install", &fixture.spec("starter-1.0.0"), "--grant", "starter:sessions"]).await.done();
+    (fixture, serving)
+}
+
+/// [`common::demo_session`] of `starter` for `name`, on a blocking thread.
+async fn starter_session(fixture: &Arc<Fixture>, serving: &Serving, name: &'static str) -> (String, String) {
+    let (url, data) = (serving.server.url.clone(), fixture.data().to_path_buf());
+    ferrobase_log::spawn_blocking(move || common::demo_session(&url, &data, "starter", name)).await.unwrap()
+}
+
+/// [`common::refresh_code`] on a blocking thread.
+async fn refresh_code(serving: &Serving, refresh: &str) -> (u16, String) {
+    let (url, refresh) = (serving.server.url.clone(), refresh.to_string());
+    ferrobase_log::spawn_blocking(move || common::refresh_code(&url, &refresh)).await.unwrap()
+}
+
+/// R19: a live uninstall of an operator package ends its live package sessions with the reason `package_revoked`, and
+/// R3 of such a session is then `invalid_refresh`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uninstall_ends_the_package_sessions() {
+    let (fixture, serving) = serving_starter().await;
+    let (session, refresh) = starter_session(&fixture, &serving, "una").await;
+    assert_eq!(common::session_end(fixture.data(), &session), None, "the session is live");
+
+    fixture.op_async(&["uninstall", "starter"]).await.done();
+    assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
+    assert_eq!(refresh_code(&serving, &refresh).await, (401, "invalid_refresh".to_string()));
+}
+
+/// R19: a live upgrade that keeps the same `sessions` keeps the live sessions of the package; an upgrade whose manifest
+/// has no `sessions` ends them with the reason `package_revoked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_without_sessions_ends_them() {
+    let (fixture, serving) = serving_starter().await;
+    let (session, refresh) = starter_session(&fixture, &serving, "upa").await;
+
+    fixture.op_async(&["upgrade", &fixture.spec("starter-1.1.0")]).await.done();
+    assert_eq!(common::session_end(fixture.data(), &session), None, "the same sessions keep the session");
+    let (status, code) = refresh_code(&serving, &refresh).await;
+    assert_eq!(status, 200, "{code}");
+
+    fixture.op_async(&["upgrade", &fixture.spec("starter-1.2.0")]).await.done();
+    assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
+}
+
 /// The roles of the settings of a sessions test: `admin` is a manager role, `owner` the first role.
 const SESSION_ROLES: &str =
     "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n";

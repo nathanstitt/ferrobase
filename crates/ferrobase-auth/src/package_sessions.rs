@@ -2,6 +2,7 @@
 //! The session has the kind `package`; in `/api/auth` it can only refresh (R3), sign out (R4), read itself (R6) and read
 //! its own row (R9). The demo marker `users.demo_package` (R10) names the one package that can start a session of the
 //! user with no proof.
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -616,6 +617,47 @@ impl Auth {
         self.set_demo_marker(actor, user, None, &Source::default(), Some(package.as_str()))
     }
 
+    /// Ends each live session of `package` with `reason` (R19: a removal of the package, or a revoke of its `sessions`
+    /// grant), and closes their sockets. Returns how many sessions ended.
+    ///
+    /// # Errors
+    ///
+    /// `storage`; nothing ended then.
+    pub fn end_package_sessions(&self, package: &str, reason: &str) -> AuthResult<usize> {
+        self.end_sessions(Which::PackageSessionsOf(package), reason, &Actor::System, None)
+    }
+
+    /// The sweep of a start (R19): in one write, ends with the reason `package_revoked` each live package session whose
+    /// package is not in `keep` (the packages of the app now whose grant in force has `sessions`). It covers a package
+    /// that left the app between two starts, a manifest that dropped `sessions`, and an uninstall or a revoke by the CLI
+    /// with no server. Returns how many sessions ended.
+    ///
+    /// # Errors
+    ///
+    /// `storage`; nothing ended then.
+    pub fn end_package_sessions_not_in(&self, keep: &BTreeSet<String>) -> AuthResult<usize> {
+        let (auth, keep, now) = (self.arc()?, keep.clone(), self.timer.now_ms());
+        let (_, ended) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let live: Vec<String> = {
+                    let mut statement = tx.prepare(
+                        "SELECT DISTINCT package FROM _sessions WHERE kind = 'package' AND package IS NOT NULL AND ended_at IS NULL",
+                    )?;
+                    statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+                };
+                let mut ended = Vec::new();
+                for package in live.iter().filter(|package| !keep.contains(*package)) {
+                    ended.extend(auth.ended_in(tx, Which::PackageSessionsOf(package), "package_revoked", now)?);
+                }
+                Ok::<_, WriteError>(ended)
+            })
+            .map_err(storage)?;
+        let count = ended.len();
+        self.after_end(ended);
+        Ok(count)
+    }
+
     /// [`Auth::set_demo_package`] with the source of a request in the events; true when the marker changed.
     pub(crate) fn set_demo_package_from(
         &self,
@@ -688,14 +730,22 @@ impl Auth {
         let set: Row = [("demo_package".to_string(), wanted.map_or(DataValue::Null, DataValue::Text))].into_iter().collect();
         let (now, actor, target, source) = (self.timer.now_ms(), actor.clone(), user.to_string(), source.clone());
         let ops = vec![Op::Update { collection: users()?, id: target.clone().into(), set }];
-        self.db
+        // A clear or a change of the marker ends the user's demo sessions of the old package in the same write (R19):
+        // the check in `first` makes sure that the old package is the marker that this write replaces.
+        let (auth, cleared) = (self.arc()?, old.marker);
+        let ended = self
+            .db
             .system_write_checked(first, ops, move |tx| {
                 for (event, detail) in notes {
                     note_from(tx, event, Some(&target), &actor, now, detail, &source)?;
                 }
-                Ok(())
+                let Some(cleared) = cleared else { return Ok(Vec::new()) };
+                let user = UserId::from(target);
+                Ok(auth.ended_in(tx, Which::DemoSessionsOf(&user, &cleared), "demo_cleared", now)?)
             })
-            .map_err(|error| refusal.or(error, map_guard))?;
+            .map_err(|error| refusal.or(error, map_guard))?
+            .1;
+        self.after_end(ended);
         Ok(true)
     }
 }

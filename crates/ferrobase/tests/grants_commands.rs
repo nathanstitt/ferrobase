@@ -518,6 +518,25 @@ async fn a_revoke_on_a_running_server_applies_at_once() {
     assert_eq!(fixture.grants("sqluser"), SQLUSER_REVOKED);
 }
 
+/// R19: `package revoke <pkg>:sessions` on a running server ends the live sessions of the package with the reason
+/// `package_revoked`, after the swap; a revoke of another package leaves them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_revoke_of_sessions_ends_them() {
+    let fixture = Fixture::with_sqluser(false);
+    copy_dir(&Path::new(FIXTURE).join("starter-1.0.0"), &fixture.root.path().join("starter-1.0.0"));
+    common::write_session_roles(fixture.data());
+    fixture.op(&["install", &fixture.spec("starter-1.0.0"), "--grant", "starter:sessions"]).done();
+    let fixture = Arc::new(fixture);
+    let serving = fixture.serving(&[]);
+    let (url, data) = (serving.url(), fixture.data().to_path_buf());
+    let (session, _) = ferrobase_log::spawn_blocking(move || common::demo_session(&url, &data, "starter", "rva")).await.unwrap();
+
+    fixture.grants_op_async(&["revoke", "sqluser:sql"]).await.ok();
+    assert_eq!(common::session_end(fixture.data(), &session), None, "a revoke of another package keeps the session");
+    fixture.grants_op_async(&["revoke", "starter:sessions"]).await.ok();
+    assert_eq!(common::session_end(fixture.data(), &session).as_deref(), Some("package_revoked"));
+}
+
 /// GC3: each refusal comes before any write; a twin shows that a valid change passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grant_changes_are_refused_before_any_write() {

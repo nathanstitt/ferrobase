@@ -428,14 +428,9 @@ impl From<OpRefused> for GrantFailure {
 
 /// The blocking work of a grant change (ruling 28): the row is read, checked and written, the pool generation is swapped
 /// with the server bundle that the pool serves and the new grant of the package, and the generation of `live` takes the
-/// new row (ruling 27). When the swap fails the old grants are written back. The caller holds the one-run mutex.
-fn grant_work(
-    live: &Live,
-    database: &Database,
-    spec: &GrantSpec,
-    kind: GrantChange,
-    auth: &ferrobase_auth::settings::AuthSettings,
-) -> Result<Value, GrantFailure> {
+/// new row (ruling 27). When the swap fails the old grants are written back. After the swap, a grant in force with no
+/// `sessions` ends the live sessions of the package (R19). The caller holds the one-run mutex.
+fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantChange, auth: &Auth) -> Result<Value, GrantFailure> {
     let failed = |error: &dyn std::fmt::Display| GrantFailure::Failed(AuthError::storage(error.to_string()));
     let read = |name: &str| -> Result<Option<ferrobase_data::PackageRow>, GrantFailure> {
         let rows = database.package_rows().map_err(|error| failed(&error))?;
@@ -443,7 +438,7 @@ fn grant_work(
     };
     let old_row = read(&spec.package)?.ok_or_else(|| crate::grants_command::not_installed(&spec.package))?;
     // Each refusal of the rules comes before the write.
-    let new = grants_change(&old_row, spec.capability, kind, Some(auth))?;
+    let new = grants_change(&old_row, spec.capability, kind, Some(auth.settings()))?;
     let old = Grants::parse(&old_row.grants).map_err(|error| failed(&error))?;
     // The grant in force comes from the manifest that the app loaded (the directory), as `App::set_grants` has it, not from
     // the manifest of the stored row: after an edit of the directory and a reload they differ (M1 of the final review).
@@ -452,6 +447,7 @@ fn grant_work(
         Some(effective) => effective,
         None => crate::grants_command::effective_of_row(&old_row, &new).map_err(|error| failed(&format!("{error:#}")))?,
     };
+    let keeps_sessions = effective.sessions.is_some();
     let package = PackageName::parse(&spec.package).map_err(|error| failed(&error))?;
     if !database.set_grants(&spec.package, &new).map_err(|error| failed(&error))? {
         return Err(crate::grants_command::not_installed(&spec.package).into());
@@ -489,6 +485,16 @@ fn grant_work(
     // new grants (the stored time of change is not read by any consumer of the generation).
     live.replace_grants(bundle, ferrobase_data::PackageRow { grants: new.to_json(), ..old_row }, &new);
     tracing::info!(event = "grant_changed", package = %spec.package, capability = spec.capability.name(), "grant_changed: the grant is in force for new calls");
+    // R19: the grant in force after the swap decides. The swap refuses new starts already; this ends the sessions that
+    // started before it. A failure leaves them for the sweep of the next start, and the answer says so.
+    if !keeps_sessions && let Err(error) = auth.end_package_sessions(&spec.package, "package_revoked") {
+        tracing::error!(event = "package_sessions_not_ended", package = %spec.package, error = %error.message, "package_sessions_not_ended: the grant is in force; the next start ends the sessions");
+        return Err(GrantFailure::Failed(AuthError::new(
+            "sessions_not_ended",
+            500,
+            format!("the grant is in force, and the sessions of {} did not end: {}", spec.package, error.message),
+        )));
+    }
     crate::grants_command::answer(spec, &new).map_err(|error| failed(&format!("{error:#}")))
 }
 
@@ -592,8 +598,9 @@ impl Operations {
         let _guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
         let live = self.parts.live.upgrade().ok_or_else(stopping)?;
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
-        // The settings of this start bound the roles of a `sessions` grant, as the start checked the grants in force.
-        let auth = self.parts.auth.upgrade().ok_or_else(stopping)?.settings().clone();
+        // The settings of this start bound the roles of a `sessions` grant, as the start checked the grants in force; the
+        // service ends the sessions of a revoked `sessions`.
+        let auth = self.parts.auth.upgrade().ok_or_else(stopping)?;
         #[cfg(feature = "test-support")]
         let gate = self.parts.data.join(TEST_GATE);
         let done = blocking(move || {
@@ -1187,6 +1194,8 @@ impl Operations {
                 Ok(())
             }
         };
+        // R19: after the commit, only the packages of the new set with `sessions` in force keep their package sessions.
+        let session_packages = planned.new_app.session_packages();
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,
@@ -1307,6 +1316,21 @@ impl Operations {
                 }
                 // The change is in the database and the swap ran: the operation is done with errors (ruling 28).
                 Some(step_error("writer", "migrate", &error.to_string()))
+            }
+        };
+        // R19: the commit stands, so an uninstalled package and a package that lost `sessions` end their live sessions.
+        // The hold has no `Auth`, so the end comes here, as soon as the hold ends. A failure leaves them for the sweep of
+        // the next start, and the operation is done with errors.
+        let committed = {
+            let auth = context.auth.clone();
+            match blocking(move || auth.end_package_sessions_not_in(&session_packages)).await {
+                Ok(Ok(_)) => committed,
+                Ok(Err(error)) | Err(error) => {
+                    tracing::error!(operation = %id, error = %error.message, "package_sessions_not_ended: the change is in force; the next start ends the sessions");
+                    let message =
+                        format!("the change is in force, and the sessions of its removed packages did not end: {}", error.message);
+                    committed.or_else(|| Some(step_error("sessions_not_ended", "swap", &message)))
+                }
             }
         };
         loaded.site.own_dir(ops_dir.to_path_buf());
