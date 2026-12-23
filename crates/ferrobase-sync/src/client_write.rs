@@ -158,10 +158,13 @@ pub fn write_failure_body(failure: &WriteError, request_id: &str) -> ErrorBody {
     }
 }
 
-/// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
+/// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10); an
+/// unknown collection is `unknown_collection`, as the writer gives it.
 fn read_failure(error: QueryError) -> WriteError {
     match error {
         QueryError::Stopped => WriteError::Busy,
+        // An op of a collection that the schema does not have: the refusal of the writer, not a fault of the store.
+        QueryError::UnknownCollection(name) => WriteError::UnknownCollection(name),
         other => WriteError::Storage(other.to_string()),
     }
 }

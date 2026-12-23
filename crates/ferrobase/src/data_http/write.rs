@@ -108,7 +108,7 @@ pub fn prepare(bytes: &Bytes, headers: &HeaderMap) -> Result<Prepared, ApiError>
         .into_iter()
         .map(Op::try_from)
         .collect::<Result<Vec<Op>, _>>()
-        .map_err(|failure| ApiError::new(404, "unknown_collection", &failure.to_string()))?;
+        .map_err(|failure| ApiError::new(404, "unknown_collection", &super::errors::shown_name(&failure.to_string())))?;
     let ids = ops
         .iter()
         .map(|op| op_id(op).ok_or_else(|| ApiError::invalid_request("an insert needs an id")))

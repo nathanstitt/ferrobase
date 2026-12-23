@@ -68,7 +68,7 @@ pub fn address_name(address: &str) -> Option<CollectionName> {
 
 /// The collection of `address`; an address that does not parse is `unknown_collection`, as on the socket.
 fn collection(address: &str) -> Result<CollectionName, ApiError> {
-    CollectionName::parse(address).map_err(|error| ApiError::new(404, "unknown_collection", &error.to_string()))
+    CollectionName::parse(address).map_err(|_| ApiError::unknown_collection(address))
 }
 
 /// The filter of a `where` value, read as the socket reads it.

@@ -44,6 +44,13 @@ impl ApiError {
         ApiError::new(404, "not_found", message)
     }
 
+    /// `404 unknown_collection` for the client's name `name`, shown with [`shown_name`]: a name that parses has no length
+    /// limit, so the answer does not echo all of it.
+    #[must_use]
+    pub fn unknown_collection(name: &str) -> ApiError {
+        ApiError::new(404, "unknown_collection", &format!("unknown collection \"{}\"", shown_name(name)))
+    }
+
     /// `500 storage`: a fault of the server. The message is fixed; the caller logs the cause.
     #[must_use]
     pub fn storage() -> ApiError {
@@ -83,10 +90,30 @@ impl ApiError {
     }
 }
 
+/// The most bytes of a name of the client that an error message shows.
+pub const SHOWN_NAME_BYTES: usize = 128;
+
+/// `name` as an error message shows it: at most [`SHOWN_NAME_BYTES`] bytes, cut on a character boundary, then `…` when
+/// it was cut.
+#[must_use]
+pub fn shown_name(name: &str) -> String {
+    if name.len() <= SHOWN_NAME_BYTES {
+        return name.to_owned();
+    }
+    let mut end = SHOWN_NAME_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", name.get(..end).unwrap_or_default())
+}
+
 /// The answer of a refused read: the status of each `QueryError` code. A storage fault has a fixed message; its cause
 /// goes to the log only.
 #[must_use]
 pub fn of_query(error: &QueryError) -> ApiError {
+    if let QueryError::UnknownCollection(name) = error {
+        return ApiError::unknown_collection(&name.to_string());
+    }
     let code = error.code();
     let status = match code {
         "server_busy" => 503,
@@ -129,6 +156,9 @@ pub fn write_status(code: &str) -> u16 {
 /// (`server_busy`, `hook_timeout`, `read_only`) has `Retry-After: 1`, as a 503 of a read has.
 #[must_use]
 pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
+    if let WriteError::UnknownCollection(name) = error {
+        return ApiError::unknown_collection(&name.to_string());
+    }
     let body = write_failure_body(error, request_id);
     let status = write_status(&body.code);
     let mut answer = ApiError::new(status, &body.code, &body.message);
@@ -236,6 +266,19 @@ mod tests {
             let error = error_of(answer.response_of("api-9")).await;
             assert_eq!(error.get("requestId"), None, "{error}");
         }
+    }
+
+    /// Item (c): a name over 128 bytes is cut on a character boundary, then `…`; a name of 128 bytes or less is whole.
+    #[test]
+    fn a_long_name_is_cut_on_a_character_boundary() {
+        let exact = "a".repeat(SHOWN_NAME_BYTES);
+        assert_eq!(shown_name(&exact), exact, "128 bytes are shown whole");
+        assert_eq!(shown_name(&format!("{exact}b")), format!("{exact}…"));
+        // 127 bytes, then a character of 2 bytes over the boundary: the cut is before it.
+        let split = format!("{}é tail", "a".repeat(SHOWN_NAME_BYTES - 1));
+        assert_eq!(shown_name(&split), format!("{}…", "a".repeat(SHOWN_NAME_BYTES - 1)));
+        let unknown = of_query(&QueryError::UnknownCollection(CollectionName::parse("rmt/items").expect("an address")));
+        assert_eq!(unknown.message, r#"unknown collection "rmt/items""#);
     }
 
     /// The status of each code of a refused read.

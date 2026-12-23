@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::remote_support::{RemoteApp, document, request_raw, run};
+use crate::remote_support::{RemoteApp, document, request_raw, run, write_request_with_id};
 
 /// The ids of the records of a `record list --json` document.
 fn ids_of(doc: &Value) -> BTreeSet<String> {
@@ -55,6 +55,41 @@ async fn each_user_reads_only_its_own_rows() {
     let unknown = run(&mut app.remote(ann_home.path(), &["record", "list", "rmt/items", "--fields", "title,nope", "--json"]));
     assert_eq!(unknown.status.code(), Some(7), "an unknown field: {}", String::from_utf8_lossy(&unknown.stderr));
     assert_eq!(document(&unknown)["error"]["code"], "invalid_request", "{}", document(&unknown));
+}
+
+/// Item (c) of the final review: the 404 `unknown_collection` of a valid name of 64 KiB shows at most 128 bytes of the
+/// name, then `…`, for a query and a write (a get: a name of 2 KiB, as the URL is limited). Twin: a short unknown name is
+/// shown in full.
+#[test]
+fn an_unknown_collection_name_is_cut() {
+    let app = RemoteApp::start();
+    let token = app.scoped_token("ann", &["read", "write"]);
+    let long = format!("rmt/{}", "a".repeat(64 * 1024));
+    let shown = format!("{}…", &long[..128]);
+    let message = |body: &Value| body["error"]["message"].as_str().unwrap_or_default().to_owned();
+
+    let query = format!(r#"{{"collection": "{long}"}}"#);
+    let (status, _, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/records/query", Some(&token), query.as_bytes());
+    assert_eq!((status, body["error"]["code"].as_str()), (404, Some("unknown_collection")), "query");
+    assert!(message(&body).contains(&shown) && message(&body).len() < 256, "query: {}", message(&body).len());
+    // A URL of 64 KiB is 414 at the listener, so the get uses a name of 2 KiB.
+    let path = format!("/api/ferrobase/v1/records/{}/r1", &long[..2048]);
+    let (status, _, body) = request_raw(app.url(), "GET", &path, Some(&token), b"");
+    assert_eq!((status, body["error"]["code"].as_str()), (404, Some("unknown_collection")), "get");
+    assert!(message(&body).contains(&shown) && message(&body).len() < 256, "get: {}", message(&body).len());
+    let row = serde_json::json!({"ops": [{"op": "insert", "collection": long, "row": {"id": "01JF8Z1Q0Q4W7N2C1H9K3B6D5E"}}]});
+    let (status, _, body) = write_request_with_id(app.url(), &token, Some("c-key-long-name-01"), &row);
+    assert_eq!((status, body["error"]["code"].as_str()), (404, Some("unknown_collection")), "write");
+    assert!(message(&body).contains(&shown) && message(&body).len() < 256, "write: {}", message(&body).len());
+
+    let (status, _, body) =
+        request_raw(app.url(), "POST", "/api/ferrobase/v1/records/query", Some(&token), br#"{"collection": "rmt/nope"}"#);
+    assert_eq!((status, message(&body)), (404, r#"unknown collection "rmt/nope""#.to_owned()), "a short name in full");
+    // The write of an unknown collection is the refusal `unknown_collection`, not a `storage` fault, also when the
+    // server code reads the old rows before its guard.
+    let short = serde_json::json!({"ops": [{"op": "insert", "collection": "rmt/nope", "row": {"id": "01JF8Z1Q0Q4W7N2C1H9K3B6D5F"}}]});
+    let (status, _, body) = write_request_with_id(app.url(), &token, Some("c-key-short-name-1"), &short);
+    assert_eq!((status, message(&body)), (404, r#"unknown collection "rmt/nope""#.to_owned()), "a short name in a write");
 }
 
 /// Q7: a query body over 1 MiB is 413 `too_large` (B12, the code of the body limit of the routes); `--limit 1001` is
