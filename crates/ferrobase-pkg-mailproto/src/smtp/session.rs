@@ -14,9 +14,11 @@
 //! CRLF-strict: only a line `.\r\n` after a line that ends in `\r\n` ends the data, so `.\n` and `\n.\r\n` do not (SMTP
 //! smuggling; ruling 5).
 //!
-//! In this part of the plan, `RCPT` stores each recipient of a domain of the app with inbound mail, and `DATA` and `BDAT`
-//! read and drop their bytes and answer `554 5.3.0` (Tasks 4 and 6 replace both).
+//! `RCPT` checks each recipient in the order of ruling 10 ([`RcptRefusal`]): the recipient limit, the DNSBL listing
+//! (Task 5 fills it), the routing, and the quota of the mailboxes that the recipient reaches. In this part of the plan,
+//! `DATA` and `BDAT` read and drop their bytes and answer `554 5.3.0` (Task 6 replaces both).
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use ferrobase_listen::{Conn, ListenError};
-use smtp_proto::{MAIL_BODY_8BITMIME, MAIL_SMTPUTF8, MailFrom, RcptTo, Request};
+use smtp_proto::{MAIL_BODY_8BITMIME, MAIL_SMTPUTF8, MailFrom, Request};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
 
@@ -32,7 +34,9 @@ use super::codec::{self, Reply};
 use super::{Envelope, MAX_LINE, SessionLimits, SessionMode, Transaction};
 use crate::ids::{ClockIds, RowIds};
 use crate::instance::MailInstance;
-use crate::route::{Recipient, RouteError, resolve};
+use crate::model::Verdict;
+use crate::quota::{QuotaRoom, room};
+use crate::route::{Recipient, RouteError, resolve, targets};
 
 /// The reply to `STARTTLS` before the handshake (RFC 3207).
 const TLS_GO: &[u8] = b"220 2.0.0 Ready to start TLS\r\n";
@@ -48,6 +52,72 @@ const DISCARD: usize = 64 * 1024;
 /// server write its replies at any time). One command adds at most one EHLO list, so the buffer holds less than this
 /// value and the replies of one command.
 pub const OUT_CAP: usize = 8 * 1024;
+
+/// Why `RCPT` refuses a recipient (ruling 10). The checks run in the order of the variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcptRefusal {
+    /// The transaction has `maxRecipients` recipients: `452 4.5.3`.
+    TooMany,
+    /// The client address is listed by the DNSBL `zone` and `dnsbl.action` is `reject`: `550 5.7.1`. `postmaster@` and
+    /// `abuse@` are not refused by this check (spec 12.3).
+    Listed {
+        /// The zone that lists the client (a value of the settings, not of the client).
+        zone: String,
+    },
+    /// The domain is not a domain of the app with `inbound = true`, or the path has no domain: `550 5.7.1`.
+    NotOurs,
+    /// No row and no catch-all, a group with no member that can receive, or `postmaster@` or `abuse@` with no admin
+    /// that has a personal mailbox: `550 5.1.1`.
+    Unknown,
+    /// Each mailbox that the recipient reaches is full, or has no room for the `SIZE` of `MAIL FROM`: `452 4.2.2`.
+    Full,
+    /// A read of the routing, the admins or a quota failed: `451 4.3.0`, so the sender tries again.
+    Lookup,
+}
+
+impl RcptRefusal {
+    /// The reply: the code, the enhanced status code (RFC 3463) and the text. The text holds no text of the client.
+    #[must_use]
+    pub fn reply(&self) -> (u16, &'static str, String) {
+        let (code, _, status, text) = self.parts();
+        (code, status, text.into_owned())
+    }
+
+    /// The reply in the form of the codec.
+    fn as_reply(&self) -> Reply {
+        let (code, status, _, text) = self.parts();
+        Reply { code, status, text }
+    }
+
+    /// The code, the enhanced status code as numbers and as text, and the text.
+    fn parts(&self) -> (u16, [u8; 3], &'static str, Cow<'static, str>) {
+        match self {
+            RcptRefusal::TooMany => (452, [4, 5, 3], "4.5.3", Cow::Borrowed("Too many recipients")),
+            RcptRefusal::Listed { zone } => (550, [5, 7, 1], "5.7.1", Cow::Owned(format!("Client address listed by {zone}"))),
+            RcptRefusal::NotOurs => (550, [5, 7, 1], "5.7.1", Cow::Borrowed("Relay access denied")),
+            RcptRefusal::Unknown => (550, [5, 1, 1], "5.1.1", Cow::Borrowed("No such user")),
+            RcptRefusal::Full => (452, [4, 2, 2], "4.2.2", Cow::Borrowed("Mailbox full")),
+            RcptRefusal::Lookup => (451, [4, 3, 0], "4.3.0", Cow::Borrowed("Temporary lookup failure")),
+        }
+    }
+}
+
+/// The path of one `RCPT TO`.
+enum RcptPath {
+    /// An address as `smtp-proto` parsed it (`""` for the null path `<>`).
+    Address(String),
+    /// A local part with no domain, read from the line ([`codec::bare_recipient`]).
+    Bare(String),
+}
+
+impl RcptPath {
+    /// The path as the client sent it, for the envelope.
+    fn text(&self) -> &str {
+        match self {
+            RcptPath::Address(text) | RcptPath::Bare(text) => text,
+        }
+    }
+}
 
 /// One SMTP session (see the module text).
 pub struct SmtpSession {
@@ -244,6 +314,9 @@ impl SmtpSession {
 
     /// Answers one command line.
     async fn command(&mut self, line: &[u8]) -> Then {
+        if let Some(local) = codec::bare_recipient(line) {
+            return self.rcpt(RcptPath::Bare(local), true).await;
+        }
         let request = match codec::parse(line) {
             Ok(request) => request,
             Err(reply) => return self.answer(&reply),
@@ -252,7 +325,10 @@ impl SmtpSession {
             Request::Ehlo { host } => self.hello(host, true),
             Request::Helo { host } => self.hello(host, false),
             Request::Mail { from } => self.mail(from),
-            Request::Rcpt { to } => self.rcpt(to).await,
+            Request::Rcpt { to } => {
+                let offered = codec::rcpt_parameters_offered(&to);
+                self.rcpt(RcptPath::Address(to.address), offered).await
+            }
             Request::Data => self.data().await,
             Request::Bdat { chunk_size, is_last } => self.bdat(chunk_size, is_last).await,
             Request::Rset => {
@@ -337,34 +413,111 @@ impl SmtpSession {
         self.answer(&codec::SENDER_OK)
     }
 
-    /// `RCPT TO`: inside a transaction. A recipient of a domain of the app with inbound mail is stored; another domain
-    /// is `550 5.7.1`; a failed read is `451 4.3.0`.
-    async fn rcpt(&mut self, to: RcptTo<String>) -> Then {
-        if self.transaction.is_none() {
-            return self.answer(&codec::BAD_SEQUENCE);
-        }
-        if !codec::rcpt_parameters_offered(&to) {
+    /// `RCPT TO`: inside a transaction, with no parameter (`offered`). The checks of ruling 10 run in order
+    /// ([`SmtpSession::check_recipient`]); an accepted recipient is added to the envelope, so the envelope never holds
+    /// more than `maxRecipients` recipients.
+    async fn rcpt(&mut self, path: RcptPath, offered: bool) -> Then {
+        let Some(transaction) = self.transaction.as_ref() else { return self.answer(&codec::BAD_SEQUENCE) };
+        if !offered {
             return self.answer(&codec::UNKNOWN_PARAMETER);
         }
-        let address = to.address;
-        let resolved = match self.resolve(address.clone()).await {
-            Ok(recipient) => recipient,
-            // A placeholder until Task 4 of mail-3, which answers `550 5.1.1` here: an address of one of our domains with
-            // no row is stored. The `DATA` of this part stores nothing, so no mail reaches the admins by it.
-            Err(RouteError::Unknown) => Recipient::Admins,
-            Err(RouteError::NotOurs) => return self.refuse(&codec::RELAY_DENIED),
-            Err(RouteError::Lookup(_)) => return self.refuse(&codec::LOOKUP_FAILED),
-        };
-        if let Some(transaction) = self.transaction.as_mut() {
-            transaction.envelope.rcpts.push((address, resolved));
+        let count = transaction.envelope.rcpts.len();
+        let add = transaction.envelope.size_hint.unwrap_or(0);
+        match self.check_recipient(&path, count, add).await {
+            Ok(recipient) => {
+                if let Some(transaction) = self.transaction.as_mut() {
+                    transaction.envelope.rcpts.push((path.text().to_string(), recipient));
+                }
+                self.answer(&codec::RECIPIENT_OK)
+            }
+            Err(refusal) => self.refuse(&refusal),
         }
-        self.answer(&codec::RECIPIENT_OK)
+    }
+
+    /// The checks of ruling 10 for one recipient of a transaction that has `count` recipients, for a message of `add`
+    /// bytes (the `SIZE` of `MAIL FROM`, 0 with none): the limit, the DNSBL listing, the routing, then the quota.
+    async fn check_recipient(&self, path: &RcptPath, count: usize, add: u64) -> Result<Recipient, RcptRefusal> {
+        if count >= self.limits.max_recipients {
+            return Err(RcptRefusal::TooMany);
+        }
+        if let Some(refusal) = self.listing(path) {
+            return Err(refusal);
+        }
+        let recipient = self.route(path).await?;
+        let admins = if recipient == Recipient::Admins { self.admins().await? } else { Vec::new() };
+        self.room(recipient.clone(), admins, add).await?;
+        Ok(recipient)
+    }
+
+    /// The DNSBL step of ruling 10 (2). Task 5 fills it; until then no client is listed.
+    fn listing(&self, _path: &RcptPath) -> Option<RcptRefusal> {
+        None
+    }
+
+    /// The routing of `path` (ruling 10 (3)). A bare `<Postmaster>` in any case (RFC 5321 4.5.1) is `Admins`; another
+    /// bare local part has no domain, so it is relay.
+    async fn route(&self, path: &RcptPath) -> Result<Recipient, RcptRefusal> {
+        let address = match path {
+            RcptPath::Bare(local) if local.eq_ignore_ascii_case("postmaster") => return Ok(Recipient::Admins),
+            RcptPath::Bare(_) => return Err(RcptRefusal::NotOurs),
+            RcptPath::Address(address) => address.clone(),
+        };
+        // The null path `<>` has no `@`, so `resolve` gives `NotOurs` for it.
+        self.resolve(address).await.map_err(|error| match error {
+            RouteError::NotOurs => RcptRefusal::NotOurs,
+            RouteError::Unknown => RcptRefusal::Unknown,
+            RouteError::Lookup(_) => RcptRefusal::Lookup,
+        })
+    }
+
+    /// The enabled users of the manager roles (`PackageUsers::admins`). A failed read is `Lookup`, never `Unknown`.
+    async fn admins(&self) -> Result<Vec<String>, RcptRefusal> {
+        let Some(users) = self.inst.cx.users() else {
+            tracing::warn!(event = "mail_smtp_admins_failed", id = self.id.as_str(), code = "no_users", "the admins cannot be read");
+            return Err(RcptRefusal::Lookup);
+        };
+        users.admins().await.map_err(|error| {
+            tracing::warn!(event = "mail_smtp_admins_failed", id = self.id.as_str(), code = error.code, "the admins cannot be read");
+            RcptRefusal::Lookup
+        })
+    }
+
+    /// The quota step of ruling 10 (4), on a blocking thread: the mailboxes that `recipient` reaches (`route::targets`,
+    /// with `admins` for `Admins`), and room for `add` bytes in one of them. No mailbox is `Unknown` (the admins with no
+    /// personal mailbox); no mailbox with room is `Full`. A group is full only when each member mailbox is full; a full
+    /// member mailbox is left out at the end of the data.
+    async fn room(&self, recipient: Recipient, admins: Vec<String>, add: u64) -> Result<(), RcptRefusal> {
+        // A system() handle, as for the routing: the reads are of the group members, the mailboxes and their quota;
+        // nothing is written.
+        let Some(data) = self.inst.cx.system() else { return Err(RcptRefusal::Lookup) };
+        let settings = Arc::clone(&self.inst.settings);
+        let id = self.id.clone();
+        let check = move || {
+            // `targets` gives no error but `Lookup`, and it logs the code of the failure.
+            let copies = targets(&data, &admins, &[(String::new(), recipient)], Verdict::Accept).map_err(|_| RcptRefusal::Lookup)?;
+            if copies.is_empty() {
+                return Err(RcptRefusal::Unknown);
+            }
+            for copy in &copies {
+                match room(&data, &settings, &copy.mailbox, add) {
+                    Ok(QuotaRoom::Fits) => return Ok(()),
+                    Ok(QuotaRoom::Full | QuotaRoom::OverAfter) => {}
+                    Err(error) => {
+                        tracing::warn!(event = "mail_smtp_quota_failed", id = id.as_str(), code = error.code(), "a quota read failed");
+                        return Err(RcptRefusal::Lookup);
+                    }
+                }
+            }
+            Err(RcptRefusal::Full)
+        };
+        ferrobase_spawn::spawn_blocking(check).await.unwrap_or(Err(RcptRefusal::Lookup))
     }
 
     /// A refused recipient: one `debug` line with the reply code only (ruling 27), and the reply.
-    fn refuse(&mut self, reply: &Reply) -> Then {
+    fn refuse(&mut self, refusal: &RcptRefusal) -> Then {
+        let reply = refusal.as_reply();
         tracing::debug!(event = "mail_smtp_rcpt_refused", id = self.id.as_str(), code = reply.code, "a recipient was refused");
-        self.answer(reply)
+        self.answer(&reply)
     }
 
     /// `route::resolve` of `address` on a blocking thread.
@@ -475,9 +628,11 @@ impl SmtpSession {
             log_end(&self.inst, &self.id, reason);
             return Err(());
         }
-        let SmtpSession { inst, conn, mode, limits, id, out, .. } = self;
+        let SmtpSession { inst, conn, mode, limits, id, .. } = self;
         match tokio::time::timeout(limits.idle, conn.start_tls(TLS_GO)).await {
-            Ok(Ok(conn)) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out }),
+            // A new reply buffer: no reply of the plain part reaches the TLS part, also when a later change does not
+            // flush first (RFC 3207 4.2).
+            Ok(Ok(conn)) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new() }),
             Ok(Err(error)) => {
                 tracing::debug!(event = "mail_smtp_tls_failed", id = id.as_str(), error = %error, "a STARTTLS handshake failed");
                 log_end(&inst, &id, "tls_failed");

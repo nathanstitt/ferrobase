@@ -2,7 +2,7 @@
 //! C39).
 //!
 //! Each test starts a `MailHarness` (its `hostname` is `mx.example.test`) with the `domains` row `a.test`
-//! (`inbound = true`), and serves one `127.0.0.1:0` socket with `TlsMode::Plain`, no `MailTls`, a throttle that admits
+//! (`inbound = true`) and a catch-all of `a.test` to a shared mailbox, and serves one `127.0.0.1:0` socket with `TlsMode::Plain`, no `MailTls`, a throttle that admits
 //! each peer, `ListenLimits::mail()` and `InboundHandler`. The same listener also serves the connections of a channel
 //! source (`ChannelAccept`): a test that needs a stream with a small buffer gives one end of an in-memory pipe to it.
 //!
@@ -48,6 +48,18 @@ struct Fx {
     _stop: watch::Sender<bool>,
 }
 
+/// The shared mailbox `box` (no quota value: the default quota) and the catch-all `*@a.test` to it, so that each address
+/// of `a.test` passes `RCPT`.
+fn catch_all(h: &MailHarness) {
+    let row = |fields: &[(&str, &str)]| -> Row {
+        fields.iter().map(|(key, value)| ((*key).to_string(), Value::Text((*value).to_string()))).collect()
+    };
+    let mailbox = test_id("box");
+    h.system().insert("mailproto/mailboxes", row(&[("id", &mailbox), ("kind", "shared"), ("name", "box")])).expect("the mailbox row");
+    let address = row(&[("id", &test_id("a-catch")), ("local_part", "*"), ("domain", &test_id("a")), ("mailbox", &mailbox)]);
+    h.system().insert("mailproto/addresses", address).expect("the catch-all row");
+}
+
 /// A fixture with `settings` as the settings of the package.
 async fn fixture(settings: &[(&str, &str)]) -> Fx {
     let h = MailHarness::start(settings).await;
@@ -61,6 +73,7 @@ async fn fixture(settings: &[(&str, &str)]) -> Fx {
     .map(|(key, value)| (key.to_string(), value))
     .collect();
     h.system().insert("mailproto/domains", row).expect("the domain row");
+    catch_all(&h);
     let inst = MailInstance::of_context(h.cx()).expect("an instance");
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("the address");

@@ -67,10 +67,6 @@ pub const BAD_ARGUMENT: Reply = Reply::fixed(501, [5, 5, 4], "Syntax error in pa
 pub const UNKNOWN_PARAMETER: Reply = Reply::fixed(555, [5, 5, 4], "Parameter not recognized or not implemented");
 /// A `SIZE` above `maxMessageBytes` (spec 12.1).
 pub const TOO_BIG: Reply = Reply::fixed(552, [5, 3, 4], "Message size exceeds the limit");
-/// A read of the data of the app failed: the client tries again later (spec 11.1).
-pub const LOOKUP_FAILED: Reply = Reply::fixed(451, [4, 3, 0], "Temporary lookup failure");
-/// A recipient of a domain that is not a domain of the app with inbound mail (spec 11.1).
-pub const RELAY_DENIED: Reply = Reply::fixed(550, [5, 7, 1], "Relay access denied");
 /// The end of the data until Task 6 of mail-3 stores the message.
 pub const DATA_NOT_YET: Reply = Reply::fixed(554, [5, 3, 0], "not yet");
 /// The reply to each command after the stop of the listener (ruling 26).
@@ -153,6 +149,30 @@ pub fn rcpt_parameters_offered(to: &RcptTo<String>) -> bool {
     to.flags == 0 && to.orcpt.is_none() && to.rrvs == 0
 }
 
+/// The path of a `RCPT TO:<path>` line whose path is a bare local part: no `@`, only the characters of a dot-atom (RFC
+/// 5321 4.1.2), and nothing after the `>` but spaces. `None` for each other line.
+///
+/// `smtp-proto` gives the address `""` for both `<Postmaster>` and the null path `<>`, and refuses another bare local
+/// part as a bad address (B3). The session reads this form from the line before the parse, so that `<Postmaster>`
+/// (RFC 5321 4.5.1) reaches the admins, and another bare local part is relay, not a syntax error (ruling 10). A line
+/// with a parameter after the path goes to the parse, which checks the parameter.
+#[must_use]
+pub fn bare_recipient(line: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(line).ok()?.trim_end_matches(['\r', '\n']);
+    let (verb, rest) = line.split_at_checked(4)?;
+    if !verb.eq_ignore_ascii_case("RCPT") || !rest.starts_with(' ') {
+        return None;
+    }
+    let (to, rest) = rest.trim_start_matches(' ').split_at_checked(2)?;
+    if !to.eq_ignore_ascii_case("TO") {
+        return None;
+    }
+    let rest = rest.trim_start_matches(' ').strip_prefix(':')?.trim_start_matches(' ');
+    let path = rest.strip_prefix('<')?.trim_end_matches(' ').strip_suffix('>')?;
+    let atom = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&byte);
+    (!path.is_empty() && path.bytes().all(atom)).then(|| path.to_string())
+}
+
 /// The most bytes of a HELO or EHLO name (ruling 9).
 const MAX_NAME: usize = 255;
 
@@ -227,6 +247,25 @@ mod tests {
         };
         assert!(rcpt_parameters_offered(&to(b"RCPT TO:<u@a.test>\r\n")));
         assert!(!rcpt_parameters_offered(&to(b"RCPT TO:<u@a.test> NOTIFY=NEVER\r\n")));
+    }
+
+    #[test]
+    fn smtp_a_bare_recipient_is_read_from_the_line() {
+        let bare = |line: &str| bare_recipient(line.as_bytes());
+        assert_eq!(bare("RCPT TO:<Postmaster>\r\n").as_deref(), Some("Postmaster"));
+        assert_eq!(bare("rcpt to : <ann.b> \n").as_deref(), Some("ann.b"), "the spaces that smtp-proto accepts");
+        for other in [
+            "RCPT TO:<>\r\n",
+            "RCPT TO:<ann@a.test>\r\n",
+            "RCPT TO:<Postmaster> NOTIFY=NEVER\r\n",
+            "RCPT TO:Postmaster\r\n",
+            "RCPTTO:<Postmaster>\r\n",
+            "MAIL FROM:<Postmaster>\r\n",
+            "RCPT TO:<a b>\r\n",
+            "RCPT TO:<\"x\">\r\n",
+        ] {
+            assert_eq!(bare(other), None, "{other:?}");
+        }
     }
 
     #[test]

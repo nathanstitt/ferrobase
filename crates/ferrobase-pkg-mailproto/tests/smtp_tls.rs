@@ -1,7 +1,7 @@
 //! STARTTLS on port 25 (plan mail-3, Task 3; spec 12.1, 12.2; RFC 3207; rulings 5, 6, 12; security C2, C3).
 //!
 //! Each test starts a `MailHarness` (its `hostname` is `mx.example.test`) with the `domains` row `a.test`
-//! (`inbound = true`), and serves one `127.0.0.1:0` socket and a channel source (`ChannelAccept`) with `InboundHandler`,
+//! (`inbound = true`) and a catch-all of `a.test` to a shared mailbox, and serves one `127.0.0.1:0` socket and a channel source (`ChannelAccept`) with `InboundHandler`,
 //! `ListenLimits::mail()` and a throttle that admits each peer. The TLS listener is `TlsMode::StartTls` with a `MailTls`
 //! for the name `mx.a.test`: a leaf signed by a test CA, both made with rcgen from the fixed keys of the listen layer's
 //! tests (`crates/ferrobase-listen/tests/fixtures`). The client trusts the DER form of that CA.
@@ -86,6 +86,18 @@ struct Fx {
     _stop: watch::Sender<bool>,
 }
 
+/// The shared mailbox `box` (no quota value: the default quota) and the catch-all `*@a.test` to it, so that each address
+/// of `a.test` passes `RCPT`.
+fn catch_all(h: &MailHarness) {
+    let row = |fields: &[(&str, &str)]| -> Row {
+        fields.iter().map(|(key, value)| ((*key).to_string(), Value::Text((*value).to_string()))).collect()
+    };
+    let mailbox = test_id("box");
+    h.system().insert("mailproto/mailboxes", row(&[("id", &mailbox), ("kind", "shared"), ("name", "box")])).expect("the mailbox row");
+    let address = row(&[("id", &test_id("a-catch")), ("local_part", "*"), ("domain", &test_id("a")), ("mailbox", &mailbox)]);
+    h.system().insert("mailproto/addresses", address).expect("the catch-all row");
+}
+
 /// A fixture with `settings` as the settings of the package, and a listener of `mode`, with the TLS of [`pki`] when
 /// `with_tls` is true.
 async fn fixture(settings: &[(&str, &str)], mode: TlsMode, with_tls: bool) -> Fx {
@@ -100,6 +112,7 @@ async fn fixture(settings: &[(&str, &str)], mode: TlsMode, with_tls: bool) -> Fx
     .map(|(key, value)| (key.to_string(), value))
     .collect();
     h.system().insert("mailproto/domains", row).expect("the domain row");
+    catch_all(&h);
     let inst = MailInstance::of_context(h.cx()).expect("an instance");
     let (tls, ca) = pki();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -297,4 +310,20 @@ async fn a_client_that_does_not_read_the_go_reply_is_closed() {
     assert_eq!(client.reply().await, (220, "mx.example.test ESMTP".to_string()), "the greeting");
     let mut client = client.upgrade(&twin.ca, NAME).await;
     assert_eq!(ask(&mut client, "EHLO c.test\r\n").await.0, 250, "twin");
+}
+
+/// S7 (carry of the Task 3 review): a handshake that fails ends the session with `tls_failed`, and the server writes no
+/// clear-text reply after the go reply: the bytes after it are empty or one TLS record (content type 21, an alert). The
+/// client sends SMTP commands in place of a ClientHello. Twin: S1, where the handshake passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_handshake_ends_with_no_plain_reply() {
+    const ALERT: u8 = 21;
+    let fx = tls_fixture(&[]).await;
+    let mut client = fx.greeted().await;
+    assert_eq!(ask(&mut client, "STARTTLS\r\n").await, (220, "2.0.0 Ready to start TLS".to_string()));
+    client.send(b"EHLO c.test\r\nNOOP\r\n").await;
+    assert_eq!(fx.first_end().await, "tls_failed");
+    let rest = client.rest().await;
+    assert!(rest.first().is_none_or(|byte| *byte == ALERT), "no clear-text reply after the go reply: {:?}", String::from_utf8_lossy(&rest));
+    assert!(fx.envelopes().is_empty(), "no transaction");
 }
