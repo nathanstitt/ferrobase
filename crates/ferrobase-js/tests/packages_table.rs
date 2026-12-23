@@ -45,6 +45,7 @@ fn bundle(entries: &[(&str, &str)], access: PackageAccess) -> Bundle {
         access,
         grants: Default::default(),
         build_id: "table".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
     }
 }

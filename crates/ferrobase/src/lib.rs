@@ -940,7 +940,15 @@ fn read_server_bundle(
     for step in &manifest.server.step_modules {
         step_modules.insert(step.key.clone(), read_server_file(dir, &step.file, &manifest.server.files)?);
     }
-    Ok(Bundle { modules, packages, access, grants, build_id: manifest.build_id.clone(), step_modules })
+    Ok(Bundle {
+        modules,
+        packages,
+        access,
+        grants,
+        build_id: manifest.build_id.clone(),
+        build: ferrobase_data::BuildIdentity::unknown(),
+        step_modules,
+    })
 }
 
 /// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of

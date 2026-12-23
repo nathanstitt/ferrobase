@@ -404,7 +404,7 @@ impl Unit {
             self.state.refusals.clear();
             let (resolver, loader) = crate::resolver::for_bundle(bundle, self.state.refusals.clone());
             self.runtime.set_loader(resolver, loader).await;
-            let (loading, stage) = self.start_runtime().await?;
+            let (loading, stage) = self.start_runtime(&bundle.build.to_json()).await?;
             let mut stage = Some(stage);
             self.settle(loading).await?;
             // A read of the test build only: a test clock that moves at each read moves in the glue here.
@@ -457,11 +457,12 @@ impl Unit {
 
     /// Sets the shared natives, declares `ferrobase:seed-clock`, and evaluates `ferrobase:runtime` (its synchronous part),
     /// which imports it. Gives the function `stage` of the module, read from its namespace: no code of a package can import
-    /// the module, so only Rust holds it.
-    async fn start_runtime(&self) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
+    /// the module, so only Rust holds it. `build_json` is the JSON text of the build identity of the bundle, which the module
+    /// parses one time into the export `build` of each package.
+    async fn start_runtime(&self, build_json: &str) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
         self.context
             .with(|ctx| -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
-                set_natives(&ctx, &self.state)?;
+                set_natives(&ctx, &self.state, build_json)?;
                 // Declared, not evaluated: it is evaluated as the import of the runtime module, the one module that the
                 // resolver lets import it. The loader never serves it.
                 Module::declare(ctx.clone(), SEED_CLOCK_MODULE, SEED_CLOCK_TEXT).map_err(|error| LoadError::Glue(describe(&ctx, error)))?;

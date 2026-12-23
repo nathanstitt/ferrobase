@@ -156,6 +156,7 @@ fn bundle(hooked: bool) -> Bundle {
         access: access(),
         grants: Default::default(),
         build_id: "seat".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
     }
 }

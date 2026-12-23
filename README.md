@@ -5188,7 +5188,18 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 
 ### The exports of `ferrobase:server`
 
-`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
+`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. Of the other exports, only `build` works at load.
+
+`build` is a value, not a function: the identity of the build that holds the code (see "What build.json holds"). It has the same values as `build` of `ferrobase:packages` in the client of the same build: `app.commit`, `app.builtAt`, `server.version`, and `packages[<name>].version` and `.commit`. It is frozen at each level, and each package gets the same object. A write to it in a module throws a `TypeError`. No package can change the value that another package reads.
+
+```ts
+import { build, routes } from 'ferrobase:server'
+
+// `build` works at load: this read runs while the entry loads.
+const commit = build.app.commit
+
+routes.get('/version', () => Response.json({ commit, notes: build.packages['notes']?.version ?? null }))
+```
 
 ```ts
 import { hooks, reject } from 'ferrobase:server'

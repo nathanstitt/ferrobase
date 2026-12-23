@@ -948,6 +948,7 @@ rpc.define('crm.publish', async (args) => { try { await channels.publish(args.ch
         access: PackageAccess::new([(notes(), Peers::default()), (crm.clone(), Peers::default())].into()),
         grants: ferrobase_data::PackageGrants::app_code([notes(), crm]),
         build_id: "publish".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
     };
     let server = server_on(bundle, shared_settings(1, 8));

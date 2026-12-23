@@ -86,6 +86,7 @@ fn bundle_of(entries: &[(&str, &str)]) -> Bundle {
         access: access(),
         grants: Default::default(),
         build_id: "package-config".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
     }
 }

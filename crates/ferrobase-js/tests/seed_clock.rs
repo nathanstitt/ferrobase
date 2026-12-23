@@ -58,6 +58,7 @@ fn seeded(seed_body: &str) -> Seeded {
         access: PackageAccess::new([(name("demo"), ferrobase_data::Peers::default())].into_iter().collect()),
         grants: ferrobase_data::PackageGrants::app_code([name("demo")]),
         build_id: "seed".to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
         step_modules: Default::default(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {

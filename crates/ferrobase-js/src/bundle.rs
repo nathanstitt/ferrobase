@@ -3,7 +3,7 @@
 //! [`PackageName`], by two fixed functions: no text of server code and no request holds a package name.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{PackageAccess, PackageGrants, PackageName};
+use ferrobase_data::{BuildIdentity, PackageAccess, PackageGrants, PackageName};
 
 use crate::LoadError;
 
@@ -49,6 +49,9 @@ pub struct Bundle {
     pub grants: PackageGrants,
     /// The build id of the build that holds the bundle.
     pub build_id: String,
+    /// The identity of the build that holds the bundle: the export `build` of `ferrobase:server`, the same value for each
+    /// package of the bundle.
+    pub build: BuildIdentity,
     /// The standalone module of each data step that has a `down`, by the key of the step (`<package>/<file stem>`; plan 4c,
     /// ruling 32). A pool keeps them with the generation; the migration ledger stores them. The runtimes of the bundle do
     /// not load them.
@@ -65,6 +68,7 @@ impl Bundle {
             access: PackageAccess::default(),
             grants: PackageGrants::default(),
             build_id: String::new(),
+            build: BuildIdentity::unknown(),
             step_modules: BTreeMap::new(),
         }
     }
@@ -80,6 +84,7 @@ impl Bundle {
             grants: PackageGrants::app_code([package.clone()]),
             access: PackageAccess::single(package),
             build_id: build_id.into(),
+            build: BuildIdentity::unknown(),
             step_modules: BTreeMap::new(),
         }
     }
@@ -179,6 +184,7 @@ mod tests {
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
             grants: PackageGrants::default(),
             build_id: "b".to_string(),
+            build: ferrobase_data::BuildIdentity::unknown(),
             step_modules: Default::default(),
         }
     }

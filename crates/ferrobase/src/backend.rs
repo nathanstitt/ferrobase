@@ -1605,7 +1605,15 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     let step_modules = server.step_modules.iter().map(|step| (step.key.clone(), step.code.clone())).collect();
-    Ok(Bundle { modules, packages, access: access_of(app)?, grants: app.grants(), build_id: build_id.to_string(), step_modules })
+    Ok(Bundle {
+        modules,
+        packages,
+        access: access_of(app)?,
+        grants: app.grants(),
+        build_id: build_id.to_string(),
+        build: ferrobase_data::BuildIdentity::unknown(),
+        step_modules,
+    })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
