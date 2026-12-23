@@ -344,6 +344,10 @@ fn a_package_is_no_npm_edge() {
     let refusal = case(r#", "dependencies": {"@acme/ferrobase-calendar": "^1"}"#).refused(Map::new());
     assert_eq!(refusal.code, "npm_dependency_is_package");
     assert!(detail_has(&refusal, "@acme/crm@1.0.0 → @acme/ferrobase-calendar@^1: "), "{refusal:?}");
+    // Ruling 17 of plan package-imports: the text names the way that works.
+    for part in ["peerDependencies", "peerVersions", "npm name"] {
+        assert!(detail_has(&refusal, part), "{part}: {refusal:?}");
+    }
 }
 
 #[test]

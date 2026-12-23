@@ -552,7 +552,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 delay_ms,
             }))
         }
-        // `kv.get`, `kv.set`, `kv.delete` and `kv.list` (ruling 20): the JS half checked the limits, and the data core checks
+        // `kv.get`, `kv.set`, `kv.delete`, `kv.list` and `kv.limit` (ruling 20): the JS half checked the limits, and the data core checks
         // them again. The request names no package: a field `package` is ignored, and the package is the one of the call.
         "kv" => Request::Data(TxRequest::Kv(kv_of(&message, package, &name)?)),
         // `tokens.sign`, `tokens.verify`, `codes.issue` and `codes.redeem` (ruling 23): the JS half checked the limits, and
@@ -671,7 +671,7 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
                 TxRequest::Write { .. }
                     | TxRequest::Sql { .. }
                     | TxRequest::Enqueue(_)
-                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. })
+                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
     let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
@@ -794,7 +794,7 @@ fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<
     }
 }
 
-/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit }`.
+/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit, max, windowMs }`.
 fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Result<KvOp, DbError> {
     let package = package.as_str().to_string();
     let key = || -> Result<String, DbError> { Ok(text_of(message, "key", name)?.to_string()) };
@@ -817,6 +817,12 @@ fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Res
                 after: optional_text(message, "after", name)?,
                 limit: limit.ok_or_else(|| invalid(name, "a limit is a whole number"))?,
             })
+        }
+        "limit" => {
+            let whole = |field: &str| {
+                message.get(field).and_then(Value::as_i64).ok_or_else(|| invalid(name, &format!("{field} is a whole number")))
+            };
+            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")? })
         }
         _ => Err(invalid(name, "the request names no known kind of KV operation")),
     }
@@ -1250,7 +1256,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
                 Ok(Stored::Begin(job_key)) => job_key,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
-            match begin(outside, actor.as_ref()).await {
+            match begin(outside, actor.as_ref(), bound.is_some()).await {
                 Ok(tx) => {
                     *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
                     TxReply::Done
@@ -1403,8 +1409,10 @@ impl Drop for AbandonOnDrop {
 /// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first (a wait that holds no thread, spec
 /// 7.5); then the command to the writer, whose "begun" the caller awaits. When the call ends first (its future is
 /// dropped), the blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction
-/// back. `actor` is the user that `db.withActor` named for the commit of the transaction.
-async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Result<TxHandle, DbError> {
+/// back. `actor` is the user that `db.withActor` named for the commit of the transaction. `bound` (a transaction of a
+/// route's `ctx.db`) makes it a transaction of the caller's rules, which its `beforeCommit` and `after` hooks see as the
+/// authority `user`; else it has full authority.
+async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>, bound: bool) -> Result<TxHandle, DbError> {
     let pool = &outside.pool;
     let session: Box<dyn HookSession> = match pool.server_session(SessionFor::Transaction, outside.ends).await {
         Ok(Some(lease)) => Box::new(lease),
@@ -1414,7 +1422,8 @@ async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Res
     let gone = Gone::new();
     let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), write_origin(outside, actor));
     let begun = blocking(move || {
-        let handle = database.transaction(origin, session).map_err(|cause| DbError::from(&cause))?;
+        let authority = if bound { ferrobase_data::HookAuthority::User } else { ferrobase_data::HookAuthority::Full };
+        let handle = database.transaction_for(origin, authority, session).map_err(|cause| DbError::from(&cause))?;
         if flag.load(Ordering::SeqCst) {
             drop(handle);
             return Err(error("hook_timeout", "the call ended before its transaction began"));
@@ -1709,7 +1718,7 @@ fn with_session(
         let stored = database.stored_rows(user, &ids).map_err(|cause| DbError::from(&cause))?;
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = pool.guard_until(lease, user, &origin.request_id, &ops, &old, ends) {
+        if let Err(refusal) = pool.guard_until(lease, user, &origin, &ops, &old, ends) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
                 Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),
@@ -1767,6 +1776,9 @@ fn kv_answer(answer: &KvAnswer) -> Value {
         KvAnswer::Set(done) => json!({ "set": done }),
         KvAnswer::Deleted(done) => json!({ "deleted": done }),
         KvAnswer::Keys { rows, more } => json!({ "keys": rows, "more": more }),
+        KvAnswer::Limit { allowed, remaining, retry_after_ms } => {
+            json!({ "limit": { "allowed": allowed, "remaining": remaining, "retryAfterMs": retry_after_ms } })
+        }
     }
 }
 

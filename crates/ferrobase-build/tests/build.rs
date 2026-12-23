@@ -91,7 +91,7 @@ async fn refused_web_build_with(app: &Path, server_entries: ferrobase_build::Ser
         assert!(!String::from_utf8_lossy(&text).contains("MARKER_SERVER_ONLY"), "{}", entry.path().display());
     }
     match error {
-        ferrobase_build::BuildError::ServerCodeImported { importer, import } => (importer, import),
+        ferrobase_build::BuildError::ServerCodeImported { importer, import, .. } => (importer, import),
         other => panic!("{other}"),
     }
 }

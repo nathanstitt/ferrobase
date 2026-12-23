@@ -17,7 +17,6 @@ use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::Method;
 use axum::http::request::Parts;
 use axum::response::Response;
-use ferrobase_auth::http::guard::forwarded_for;
 use ferrobase_data::files::{FilePlace, FileRecord, Files, SourceCopy, SourceError};
 use ferrobase_data::{FieldType, is_ulid};
 use ferrobase_thumbs::{SOURCE_MAX_BYTES, SourceFormat, ThumbError, ThumbSize, make_thumb};
@@ -26,7 +25,7 @@ use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, TryAcquireEr
 use ferrobase_js::ScopeNeed;
 
 use crate::files_http::{Admit, FileService, Served, access_of, not_found, send_served};
-use crate::routes_http::{before, busy, error_answer, refuse, refused};
+use crate::routes_http::{before, busy, error_answer, refuse, refused, request_client};
 use serde_json::json;
 
 /// The decodes at one time (ruling 15).
@@ -355,7 +354,7 @@ fn unsupported(message: &str) -> Response {
 
 async fn serve(service: &Arc<FileService>, parts: &Parts, peer: IpAddr, id: &str, size_text: &str, head: bool) -> Response {
     let headers = &parts.headers;
-    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+    if let Err(refusal) = service.caller.admit(request_client(service.caller.as_ref(), headers, peer)) {
         return refused(&refusal);
     }
     // A size that is no size gives the answer of a file that is not there: nothing is read for it.

@@ -188,7 +188,6 @@ async fn a_native_hello_with_the_secret_of_an_earlier_session_is_closed_with_400
     // The earlier session: the shared session of this test binary, which started before this one.
     let (earlier, _) = shared_ios().bundle("ios").await;
     let mut h = ios().await;
-    assert_ne!(h.bundle("ios").await.0["session"], earlier["session"]);
     let message = h.stock_socket("/message?role=ios").await;
     h.stock.until_message_sockets(1).await;
     let mut socket = hello_with_secret(&h, &earlier, earlier["secret"].as_str()).await;
@@ -206,6 +205,8 @@ async fn a_native_hello_with_the_secret_of_an_earlier_session_is_closed_with_400
     .await;
     assert_eq!(built, Action::Reload);
     assert_eq!(message.close_and_read().await, [RELOAD_FRAME]);
+    // Only after the reload: a good bundle of this session would put the iOS app in its start (G81).
+    assert_ne!(h.bundle("ios").await.0["session"], earlier["session"]);
     h.stop().await;
 }
 

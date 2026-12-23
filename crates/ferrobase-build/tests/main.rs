@@ -43,6 +43,7 @@ mod precheck_corpus;
 mod proof;
 mod react_compiler;
 mod react_compiler_cache;
+mod require_condition;
 mod resolve;
 mod routes;
 mod schema;

@@ -1,6 +1,7 @@
 //! The one list of the top keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`, `seed`),
 //! the settings of the packages (`pkg`), the packages that come from a source (`packages`), the build's options
-//! (`reactCompiler`, `nativeAppName`, `nativeFiles`) and the bundle id of `dev` on iOS (`iosBundleId`). Each reader
+//! (`reactCompiler`, `nativeAppName`, `nativeFiles`), the bundle id of `dev` on iOS (`iosBundleId`) and the packages
+//! that the shell imports with `?optional` (`optionalPackages`). Each reader
 //! names a variant, so a reader cannot read a key that the list does not have, and the start refuses each other key.
 //! A new key is a new variant.
 
@@ -27,6 +28,8 @@ pub enum AppKey {
     NativeFiles,
     /// `iosBundleId`: the bundle id that `dev` starts on iOS.
     IosBundleId,
+    /// `optionalPackages`: the npm name of each package that the shell imports with `?optional`, by package name.
+    OptionalPackages,
 }
 
 /// `"ferrobase"` in `package.json` is not an object.
@@ -35,7 +38,7 @@ pub struct NotAnObject;
 
 impl AppKey {
     /// Each key, in the order of the docs.
-    pub const ALL: [AppKey; 9] = [
+    pub const ALL: [AppKey; 10] = [
         AppKey::Auth,
         AppKey::Http,
         AppKey::Seed,
@@ -45,6 +48,7 @@ impl AppKey {
         AppKey::NativeAppName,
         AppKey::NativeFiles,
         AppKey::IosBundleId,
+        AppKey::OptionalPackages,
     ];
 
     /// The name of the key in `package.json`.
@@ -60,6 +64,7 @@ impl AppKey {
             AppKey::NativeAppName => "nativeAppName",
             AppKey::NativeFiles => "nativeFiles",
             AppKey::IosBundleId => "iosBundleId",
+            AppKey::OptionalPackages => "optionalPackages",
         }
     }
 
@@ -142,7 +147,8 @@ mod tests {
     fn the_names_are_unique() {
         let names: BTreeSet<&str> = AppKey::ALL.iter().map(|key| key.name()).collect();
         let expected: BTreeSet<&str> =
-            ["auth", "http", "seed", "pkg", "packages", "reactCompiler", "nativeAppName", "nativeFiles", "iosBundleId"].into();
+            ["auth", "http", "seed", "pkg", "packages", "reactCompiler", "nativeAppName", "nativeFiles", "iosBundleId", "optionalPackages"]
+                .into();
         assert_eq!(names, expected);
     }
 

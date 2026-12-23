@@ -8,6 +8,16 @@ use ferrobase_data::{HookCall, HookDeadline, HookError, HookOutcome, HookReply, 
 
 use crate::timer::TestTimer;
 
+/// An explicit transaction of full authority (`Database::transaction_for` with `HookAuthority::Full`): that of a job's
+/// or a hook's `db.transaction`, the only kind the tests of this crate open.
+pub fn full_transaction(
+    db: &ferrobase_data::Database,
+    origin: ferrobase_data::Origin,
+    session: Box<dyn HookSession>,
+) -> Result<ferrobase_data::TxHandle, ferrobase_data::WriteError> {
+    db.transaction_for(origin, ferrobase_data::HookAuthority::Full, session)
+}
+
 /// One hook: it gets the call, the transaction, the session (for a nested write) and the deadline. It is a
 /// shared `Fn`, so that a hook that writes its own collection can run again inside itself (the depth test);
 /// a hook with state keeps it in an atomic or a mutex.

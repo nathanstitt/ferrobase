@@ -339,6 +339,48 @@ async fn a_write_in_an_ignored_directory_gives_no_batch() {
     assert!(changes.iter().all(|change| !change.path.starts_with(&data)), "{changes:#?}");
 }
 
+/// Writes files below the native project directories of `dir` (`ios`, `android`, `.expo`), as a native debug build
+/// does.
+fn write_native_build(dir: &Dir) {
+    for i in 0..50 {
+        dir.write(&format!("ios/build/d{}/f{i}.o", i / 10), "o");
+        dir.write(&format!("android/app/build/d{}/f{i}.class", i / 10), "c");
+    }
+    dir.write(".expo/devices.json", "{}");
+}
+
+/// Ruling 5 (G40): files that a native build writes below `<app>/ios`, `<app>/android` and `<app>/.expo` give no
+/// batch: the next batch, which a write of `main.ts` gives, names only `main.ts`. A directory with such a name deeper
+/// down is watched.
+#[tokio::test]
+async fn a_write_below_a_native_project_directory_gives_no_batch() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.root.join("ios")).unwrap();
+    let (mut source, _control) = WatcherSource::start(&dir.roots(), false).unwrap();
+    write_native_build(&dir);
+    let main = dir.write("main.ts", "export {}\n");
+    let changes = batch_with(&mut source, &main).await;
+    assert_eq!(changes, [FileChange { path: main, kind: ChangeKind::Create }]);
+    let nested = dir.write("src/ios/c.ts", "export {}\n");
+    let changes = batch_with(&mut source, &nested).await;
+    assert!(has(&changes, &nested, ChangeKind::Create), "{changes:#?}");
+}
+
+/// Ruling 5 (G40): the same for a root added while watching (a linked package).
+#[tokio::test]
+async fn a_write_below_a_native_project_directory_of_an_added_root_gives_no_batch() {
+    let dir = Dir::new();
+    let other = Dir::new();
+    other.write("ios/Podfile", "platform :ios\n");
+    let (mut source, control) = WatcherSource::start(&dir.roots(), false).unwrap();
+    control.add_root(&other.root).unwrap();
+    write_native_build(&other);
+    other.write("ios/Podfile", "platform :ios, '15.1'\n");
+    let main = other.write("main.ts", "export {}\n");
+    let changes = batch_with(&mut source, &main).await;
+    assert_eq!(changes, [FileChange { path: main, kind: ChangeKind::Create }]);
+}
+
 #[tokio::test]
 async fn a_linked_directory_is_watched() {
     let dir = Dir::new();

@@ -728,7 +728,7 @@ async fn native_bundle_refuses_server_code() {
         let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("{import}: the native bundle built") };
         assert_eq!(error.code(), "server_code_imported", "{import}: {error}");
         assert!(
-            matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/srv.tsx" && i == import),
+            matches!(&error, BuildError::ServerCodeImported { importer, import: i, .. } if importer == "app/srv.tsx" && i == import),
             "{import}: {error}"
         );
     }

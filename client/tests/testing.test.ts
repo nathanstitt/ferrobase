@@ -66,6 +66,13 @@ async function startWithEnv(name: string, value: string): Promise<TestServer> {
     }
 }
 
+/** As `start`, with the loopback address as the trusted proxy (`trustProxy: true`), so that `fetchFrom` can set the client. */
+async function startTrusting(): Promise<TestServer> {
+    const server = await startServer({ app, prebuilt: web, binary, trustProxy: true })
+    started.push(server)
+    return server
+}
+
 afterEach(async () => {
     for (const server of started.splice(0)) await server.stop()
 })
@@ -238,6 +245,75 @@ it('signIn gives a fetch that reaches a private route as that user', async () =>
     // The fetch keeps the other headers of the caller.
     const withHeader = await member.fetch('/api/notes/whoami', { headers: { Accept: 'application/json' } })
     expect(withHeader.status).toBe(200)
+})
+
+// With no trusted proxy, the server ignores X-Forwarded-For, so `fetchFrom` refuses before it sends a request. The stub's
+// url is port 1: a request that went out fails with a connection error, not with this message.
+it('fetchFrom without trustProxy throws and sends nothing', async () => {
+    const stub = await startServer({ app, binary: readyStub('untrusting-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
+    try {
+        await expect(Promise.resolve().then(() => stub.fetchFrom('203.0.113.1', '/x'))).rejects.toThrow(/trustProxy/)
+    } finally {
+        await stub.stop()
+    }
+    const server = await start()
+    const user = await server.signIn()
+    await expect(Promise.resolve().then(() => user.fetchFrom('203.0.113.1', '/api/notes/client-me'))).rejects.toThrow(/trustProxy/)
+})
+
+// The address goes into a header value, so only an IP address is accepted (no header injection, no host name).
+it('fetchFrom rejects a text that is no IP address', async () => {
+    const server = await startTrusting()
+    await expect(Promise.resolve().then(() => server.fetchFrom('203.0.113.1\r\nx: y', '/api/notes/client'))).rejects.toThrow(/address/)
+    await expect(Promise.resolve().then(() => server.fetchFrom('example.com', '/api/notes/client'))).rejects.toThrow(/address/)
+})
+
+/** The statuses of `count` sequential posts to the limited route from `address`, and the body of the last one. */
+async function submitsFrom(server: TestServer, address: string, count: number): Promise<{ statuses: number[]; last: unknown }> {
+    const statuses: number[] = []
+    let last: unknown
+    for (let submit = 0; submit < count; submit++) {
+        const response = await server.fetchFrom(address, '/api/notes/submit', { method: 'POST' })
+        statuses.push(response.status)
+        last = await response.json()
+    }
+    return { statuses, last }
+}
+
+it('a limited route gives 200 five times then 429, and another address still passes', async () => {
+    const server = await startTrusting()
+    const { statuses, last } = await submitsFrom(server, '203.0.113.1', 6)
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 429])
+    expect(last).toMatchObject({ allowed: false, remaining: 0 })
+    const retryAfterMs = typeof last === 'object' && last !== null && 'retryAfterMs' in last ? last.retryAfterMs : undefined
+    expect(retryAfterMs).toBeGreaterThanOrEqual(1)
+    expect((await submitsFrom(server, '203.0.113.2', 1)).statuses).toEqual([200])
+})
+
+// R10 through the real binary: parallel hits of one key count exactly `max`.
+it('parallel requests from one address pass exactly max', async () => {
+    const server = await startTrusting()
+    const posts = Array.from({ length: 12 }, () => server.fetchFrom('198.51.100.4', '/api/notes/submit', { method: 'POST' }))
+    const statuses = (await Promise.all(posts)).map((response) => response.status)
+    expect(statuses.filter((status) => status === 200)).toHaveLength(5)
+    expect(statuses.filter((status) => status === 429)).toHaveLength(7)
+})
+
+it('ctx.client is the forwarded address only with trustProxy', async () => {
+    const plain = await start()
+    const spoofed = await plain.fetch('/api/notes/client', { headers: { 'X-Forwarded-For': '203.0.113.1' } })
+    expect(await spoofed.json()).toEqual({ address: '127.0.0.1', network: '127.0.0.1/32' })
+    const trusting = await startTrusting()
+    const forwarded = await trusting.fetchFrom('2001:db8::7', '/api/notes/client')
+    expect(await forwarded.json()).toEqual({ address: '2001:db8::7', network: '2001:db8::/64' })
+})
+
+it('SignedIn.fetchFrom sends the bearer and the address', async () => {
+    const server = await startTrusting()
+    const user = await server.signIn()
+    const answer = await user.fetchFrom('203.0.113.5', '/api/notes/client-me')
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).toEqual({ id: user.id, client: { address: '203.0.113.5', network: '203.0.113.5/32' } })
 })
 
 it('signIn of a role that is not a role name rejects with the answer of the server', async () => {

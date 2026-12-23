@@ -60,6 +60,8 @@ fail_setup() {
 
 # shellcheck source=lib/ios.sh
 source "$HERE/lib/$PLATFORM.sh"
+# shellcheck source=lib/device-gate.sh
+source "$HERE/lib/device-gate.sh"
 # shellcheck source=lib/wait.sh
 source "$HERE/lib/wait.sh"
 # shellcheck source=lib/fixture.sh
@@ -87,6 +89,7 @@ for tool in jq curl openssl; do
     command -v "$tool" > /dev/null || fail_setup "$tool not found"
 done
 platform_tools
+load_max > /dev/null || fail_setup "the load gate has no limit (see the line above)"
 if [ "$PLATFORM" = android ] && [ -z "${FERROBASE_E2E_ANDROID_SERIAL:-}" ]; then
     # An emulator of a Play Store image refuses adb root, so the user CA cannot be written: stop before the boot.
     AVD_CONFIG="$HOME/.android/avd/$ANDROID_AVD.avd/config.ini"
@@ -139,8 +142,10 @@ HASH=
 
 app_start() {
     if [ "$PLATFORM" = ios ]; then
+        device_gate app-start
         xcrun simctl launch "$DEVICE" "$APP_ID" > /dev/null
     else
+        device_gate app-start
         adb_device shell am start -W -n "$APP_ID/.MainActivity" > /dev/null
     fi
 }
@@ -224,6 +229,7 @@ else
 fi
 
 echo "== device"
+load_gate boot || fail_setup "the load gate before the boot failed (see the line above)"
 device_start
 echo "device $DEVICE (started by this run: $STARTED_DEVICE)"
 if [ "$PLATFORM" = ios ]; then
@@ -235,6 +241,7 @@ if [ "$PLATFORM" = ios ]; then
     fi
     mkdir -p "$RUN/copy"
     cp -R "$DEBUG_BINARY" "$RUN/copy/Fixture.app"
+    device_gate install
     install_clean "$RUN/copy"
     point_app "$PORT" || fail_setup "the app could not be pointed at the dev server on port $PORT"
 else
@@ -249,6 +256,7 @@ else
     adb_device wait-for-device
     [ "$(adb_device shell id -u | tr -d '\r')" = 0 ] || fail_setup "adb root did not give a root shell on $DEVICE"
     HASH=$(openssl x509 -subject_hash_old -noout -in "$CA") || fail_setup "openssl cannot read $CA"
+    device_gate install
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
     adb_device install -g "$DEBUG_BINARY" > /dev/null
     # The reverse of the HTTP port and debug_http_host, then the reverse of the TLS port, so the app uses `localhost`,
@@ -261,10 +269,12 @@ log_reader_start
 marker() { runner_log "trust-$1 $$" > /dev/null || { record FAIL "the marker $1 could not be written"; return 1; }; }
 MARKER_TEXT() { printf 'e2e-runner trust-%s %s' "$1" "$$"; }
 maestro() { # maestro <step>: the flow dev-tls.yaml; a failure is a FAIL (the log checks count the passes)
+    device_gate "dev-tls $1"
     if ! (cd "$RUN" && MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 maestro_on_device test \
         --test-output-dir "$RUN/maestro-$1" -e APP_ID="$APP_ID" -e MARK=1 -e STEP="$1" "$HERE/maestro/dev-tls.yaml") \
         > "$RUN/maestro-$1.log" 2>&1; then
         record FAIL "the flow dev-tls $1: $(grep -E 'FAILED|Assertion is false|not found' "$RUN/maestro-$1.log" | head -2 | tr '\n' ' ')"
+        device_dialog_check "dev-tls $1"
     fi
 }
 connected() {

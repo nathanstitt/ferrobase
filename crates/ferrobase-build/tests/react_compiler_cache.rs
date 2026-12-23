@@ -463,9 +463,11 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 25: `ClientPackage` has slot types, slot entries and optional peers (G32): a test literal of react_compiler.rs
     // changed; the step is the same.
     (25, "5c8ecb19e874d9550981aa5b3c4d266ba381aca272e239dae8632b1925cb893c"),
-    // 26: only the number changed (nb-g38 Task 6, the class-field rule of plain scripts of `node_modules`): the bump
+    // 26: one tag writer (`write_tag`) for every cache directory, with a generic tag text (G83); the step is the same.
+    (26, "b5712c11b13c8a568b92295219d0afa2d0afe3281b5f8e2588c87ad825b466e1"),
+    // 27: only the number changed (nb-g38 Task 6, the class-field rule of plain scripts of `node_modules`): the bump
     // invalidates the old entries. The cache does not hold the class-field step, which runs after the compiler.
-    (26, "b29eacdefc0e39f3e8dc3bdf8b2e61d43ef2f1adabacabbf76a7833c1170fbc3"),
+    (27, "fd07c05ae2f03434c38b851d81dfab7861b724e4d92ed8bec02d0decfe24aea7"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

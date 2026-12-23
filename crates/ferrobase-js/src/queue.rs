@@ -263,6 +263,12 @@ impl Changes {
         self.changed.notify_all();
     }
 
+    /// The count of the changes.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn count(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Blocks until `done` gives true, at most `guard`: false when the guard ended the wait. `done` reads the state of
     /// the pool; it runs with no lock of this value.
     pub(crate) fn wait_until(&self, done: impl Fn() -> bool, guard: Duration) -> bool {

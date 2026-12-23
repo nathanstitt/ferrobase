@@ -221,11 +221,11 @@ type Sent = Receiver<Result<Written, WriteError>>;
 fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Result<Written, WriteError> {
     let user = alice();
     let mut session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+    let origin = Origin::client(request_id.to_string(), user.clone());
     if let Some(session) = session.as_mut() {
         let old = vec![None; ops.len()];
-        pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
+        pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
     }
-    let origin = Origin::new(request_id.to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
