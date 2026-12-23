@@ -996,23 +996,15 @@ async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import
 }
 
 /// A stand-in `@tanstack/db` with the layout of the real one: `main` is `dist/cjs/index.cjs`, `module` and the `import`
-/// condition are `dist/esm/index.js`. With `require_first`, the `exports` map has `require` before `import`: the web
-/// conditions have `import` for each kind of import (`resolve::WEB_CONDITIONS`), so only that order gives a
-/// `require()` on the web the CommonJS file.
-fn dual_tanstack_db(root: &Path, require_first: bool) {
+/// condition are `dist/esm/index.js`. The `exports` map has `import` before `require`, as the real one has. On the web
+/// the resolver adds `import` for an import and `require` for a `require()`, so a `require()` gets the CommonJS file.
+fn dual_tanstack_db(root: &Path) {
     let db = root.join("node_modules/@tanstack/db");
-    let conditions = if require_first {
-        "\"require\": \"./dist/cjs/index.cjs\", \"import\": \"./dist/esm/index.js\""
-    } else {
-        "\"import\": \"./dist/esm/index.js\", \"require\": \"./dist/cjs/index.cjs\""
-    };
     write(
         &db,
         "package.json",
-        &format!(
-            "{{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
-             \"exports\": {{\".\": {{{conditions}}}}}}}"
-        ),
+        "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
+         \"exports\": {\".\": {\"import\": \"./dist/esm/index.js\", \"require\": \"./dist/cjs/index.cjs\"}}}",
     );
     write(&db, "dist/esm/index.js", "export const marker = 'MARKER_DB_ESM'\n");
     write(&db, "dist/cjs/index.cjs", "module.exports = { marker: 'MARKER_DB_CJS' }\n");
@@ -1021,7 +1013,7 @@ fn dual_tanstack_db(root: &Path, require_first: bool) {
 /// G47, R3: the backstop compares the files of each entry of a one-copy package. Two files of `@tanstack/db` stop the
 /// build with `client_package_two_copies`, which names both files and both importers: (a) a tsconfig alias to the
 /// package's CommonJS file next to a bare import (the `import` file), (b) a `require()` and an `import` of the dual
-/// package (on the web with `require` before `import` in its `exports`, the only order that splits there). Twin: the
+/// package (on the web, where a `require()` takes the `require` condition). Twin: the
 /// same apps with neither the alias nor the `require()` build.
 #[tokio::test]
 async fn two_files_of_one_copy_package_stop_the_build() {
@@ -1035,7 +1027,7 @@ async fn two_files_of_one_copy_package_stop_the_build() {
                 let fixture = alias_app(mode, alias, "@tanstack/db", "@tanstack/react-db");
                 let root = &fixture.root;
                 if matches!(mode, Mode::Web | Mode::DevWeb) {
-                    dual_tanstack_db(root, shape == 'b');
+                    dual_tanstack_db(root);
                 }
                 bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
                 if user == "fx-cjs-user" {
@@ -1088,7 +1080,7 @@ async fn three_files_of_one_copy_package_give_one_message() {
         let fixture =
             alias_app(mode, "\"@tanstack/db\": [\"./node_modules/@tanstack/db/dist/umd/index.js\"]", "@tanstack/db", "@tanstack/react-db");
         let root = &fixture.root;
-        dual_tanstack_db(root, true);
+        dual_tanstack_db(root);
         write(&root.join("node_modules/@tanstack/db"), "dist/umd/index.js", "export const marker = 'MARKER_DB_UMD'\n");
         bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
         let cjs_user = root.join("node_modules/fx-cjs-user");
@@ -1155,7 +1147,7 @@ async fn a_dev_build_takes_the_new_entry_file_of_a_one_copy_package() {
     let root = &fixture.root;
     // `alias_app` made `node_modules/@tanstack` a directory of links: the stand-in replaces the link, not the fixture.
     std::fs::remove_file(root.join("node_modules/@tanstack/db")).unwrap();
-    dual_tanstack_db(root, false);
+    dual_tanstack_db(root);
     bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
     let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
     first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
