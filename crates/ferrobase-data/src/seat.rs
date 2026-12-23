@@ -10,8 +10,9 @@
 //! `write_as` with any authority, a client write, a write of a Rust package (`PackageDb::write_for_user`), and a write of
 //! a hook's `db`. Raw SQL (a hook's `sql`, the work of `PackageDb::write`, the `put` work of a package seed
 //! (`Database::seed_put`, which can address `users`), `Database::with_writer`, and an app trigger that a migration made)
-//! is not checked: it is the reviewed exception of spec 1c 5.5, as for every other check of the record path. A future auth path that writes
-//! `users` with SQL in the `first` or `also` step of a system write skips the check too: write `users` as an [`Op`].
+//! is not checked: it is the reviewed exception of spec 1c 5.5, as for every other check of the record path. A future
+//! auth path that writes `users` with SQL in the `first` or `also` step of a system write skips the check too: write
+//! `users` as an [`Op`].
 //!
 //! A seat hook is pure. Its transaction server refuses each request (no read, no write, no SQL, no KV, no job), its
 //! answer is ignored (it cannot change the record), and each failure refuses the write (fail closed).
@@ -284,9 +285,10 @@ fn failed(kind: SeatKind, id: &str, cause: &str) -> WriteError {
 }
 
 /// As [`failed`], for a seat hook that threw: the one line also has the frames of the mapped stack, so that the line of
-/// the rule that failed can be found. A frame holds a file, a line and a function name, no value. The message is the
-/// app's text and can hold a value of the row (an email address), so it stays out, with each stack line that is not a
-/// frame (a header line can repeat the message).
+/// the rule that failed can be found. A frame holds a file, a line and a function name. The message is the app's text
+/// and can hold a value of the row (an email address), so it stays out, with each stack line that is not a frame (a
+/// header line can repeat the message). App code that names a function from row data, or sets `stack` itself, can
+/// still put a value in a frame line; server code is trusted, and it can log any value with `log` too.
 fn failed_with_stack(kind: SeatKind, id: &str, stack: &str) -> WriteError {
     let frames = stack.lines().filter(|line| line.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n");
     tracing::error!(event = "seat_check_failed", kind = kind.as_str(), user = %id, cause = "the hook threw", stack = %frames, "the seat rule could not be checked; the write is refused");
