@@ -59,18 +59,35 @@ pub const MANAGER_EVENTS: &[(&str, &[&str])] = &[
     ("token.cli", &["session"]),
 ];
 
-/// Who reads the audit log, read again from the caller's session at the call.
+/// Who reads the audit log, read again from the caller's session at the call. Outside this module only
+/// [`EventReader::of`] makes a manager reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventReader {
     /// A superuser: each row, as stored.
     Superuser,
     /// A manager (a role in `auth.managerRoles` and in `auth.roles`): the manager view.
-    Manager {
-        /// The user id of the manager.
-        id: String,
-        /// The role of the manager.
-        role: String,
-    },
+    Manager(ManagerReader),
+}
+
+/// A manager that reads the audit log. Its fields are private: only [`EventReader::of`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerReader {
+    id: String,
+    role: String,
+}
+
+impl ManagerReader {
+    /// The user id of the manager.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The role of the manager.
+    #[must_use]
+    pub fn role(&self) -> &str {
+        &self.role
+    }
 }
 
 fn forbidden() -> AuthError {
@@ -94,7 +111,15 @@ impl EventReader {
         if *api_token || !is_manager(settings, role) {
             return Err(forbidden());
         }
-        Ok(EventReader::Manager { id: id.to_string(), role: role.clone() })
+        Ok(EventReader::Manager(ManagerReader { id: id.to_string(), role: role.clone() }))
+    }
+
+    /// A manager reader with any `role`, for the test of the check of [`Auth::read_events`] that refuses a role that is
+    /// not a manager role. Only in a build with the feature `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn manager_for_tests(id: &str, role: &str) -> EventReader {
+        EventReader::Manager(ManagerReader { id: id.to_string(), role: role.to_string() })
     }
 }
 
@@ -131,10 +156,10 @@ const SUPERUSER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.ses
 /// The read of a manager: the terms of the manager view. `?7` is the JSON list of the kinds of [`MANAGER_EVENTS`],
 /// `?8` the manager's id, `?9` the JSON list of the roles at or above the manager's role. A role that is not in
 /// `auth.roles`, also the empty role of a deleted user, is below each listed role. The last column is true when the
-/// request fields are another actor's: the actor is not the subject, or the session is an impersonation session.
+/// request fields are another actor's: the actor is not the subject, or the row is marked as a row of an impersonation
+/// session (its own mark: the session row can be gone after the trim).
 const MANAGER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.session, e.api_token, e.ip, e.user_agent, e.detail, \
-     (e.actor IS NOT NULL AND e.actor IS NOT e.user) \
-     OR EXISTS (SELECT 1 FROM _sessions s WHERE s.id = e.session AND s.kind = 'impersonation') \
+     (e.actor IS NOT NULL AND e.actor IS NOT e.user) OR e.impersonation = 1 \
      FROM _auth_events e \
      WHERE (?1 IS NULL OR e.user = ?1) AND (?2 IS NULL OR e.event = ?2) AND (?3 IS NULL OR e.at >= ?3) \
      AND (?4 IS NULL OR e.at < ?4) AND e.id < ?5 \
@@ -177,7 +202,7 @@ impl Auth {
         let limit = i64::from(limit.clamp(1, EVENTS_PAGE));
         let manager = match reader {
             EventReader::Superuser => None,
-            EventReader::Manager { id, role } => {
+            EventReader::Manager(ManagerReader { id, role }) => {
                 if !is_manager(&self.settings, role) {
                     return Err(forbidden());
                 }

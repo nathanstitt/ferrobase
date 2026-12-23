@@ -120,7 +120,8 @@ CREATE INDEX IF NOT EXISTS "_oauth_flows_expires_at" ON "_oauth_flows" ("expires
 CREATE TABLE IF NOT EXISTS "_auth_events" (
     "id" INTEGER PRIMARY KEY, "at" INTEGER NOT NULL, "event" TEXT NOT NULL, "user" TEXT, "actor" TEXT, "session" TEXT,
     "api_token" TEXT, "ip" TEXT NOT NULL, "user_agent" TEXT NOT NULL, "detail" TEXT NOT NULL,
-    "subject_superuser" INTEGER NOT NULL CHECK ("subject_superuser" IN (0, 1))
+    "subject_superuser" INTEGER NOT NULL CHECK ("subject_superuser" IN (0, 1)),
+    "impersonation" INTEGER NOT NULL CHECK ("impersonation" IN (0, 1))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS "_auth_events_user_at" ON "_auth_events" ("user", "at");
 CREATE INDEX IF NOT EXISTS "_auth_events_at" ON "_auth_events" ("at");
@@ -428,6 +429,17 @@ pub fn install(db: &Database) -> AuthResult<()> {
         if !marked {
             return Err(WriteError::Storage(
                 "the table _auth_events has an older shape (no subject_superuser); start with a new data directory".into(),
+            ));
+        }
+        let impersonation: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_auth_events') \
+             WHERE name = 'impersonation' AND type = 'INTEGER' AND \"notnull\" = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !impersonation {
+            return Err(WriteError::Storage(
+                "the table _auth_events has an older shape (no impersonation); start with a new data directory".into(),
             ));
         }
         drop_unlisted_triggers(tx)?;

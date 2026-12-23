@@ -260,7 +260,8 @@ async fn manager_view_matrix() {
     auth.user_changes_settled().await;
 
     let as_manager = reader_of(&auth, &manager).await.expect("a manager reads");
-    assert_eq!(as_manager, EventReader::Manager { id: manager.id.clone(), role: "admin".to_string() });
+    let EventReader::Manager(of_manager) = &as_manager else { panic!("a manager reader: {as_manager:?}") };
+    assert_eq!((of_manager.id(), of_manager.role()), (manager.id.as_str(), "admin"));
     let as_root = reader_of(&auth, &root).await.expect("a superuser reads");
     assert_eq!(as_root, EventReader::Superuser);
     let refused = reader_of(&auth, &member).await.expect_err("reader member: forbidden");
@@ -361,6 +362,76 @@ async fn request_fields_are_blank_for_another_actor() {
         assert_eq!(row.actor, root_row.actor, "{name}: the actor is as stored");
         assert_eq!(row.actor.is_some(), actor.is_some(), "{name}");
     }
+}
+
+/// The `impersonation` marks of the rows `ids`, in the order of the ids.
+fn impersonation_marks(auth: &TestAuth, ids: &[i64]) -> Vec<i64> {
+    let ids = serde_json::to_string(ids).expect("json");
+    auth.database()
+        .auth_read(move |conn| {
+            conn.prepare("SELECT impersonation FROM _auth_events WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id")?
+                .query_map([ids], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+        })
+        .expect("the marks")
+}
+
+/// Review of Task 2, Critical 1: the rows of an impersonation session stay blank for a manager after the trim deletes
+/// the ended session row (`auth.sessionKeepDays`), because the row keeps its own mark. The start and the stop of the
+/// impersonation are marked too; a sign-in of the user is not. A superuser reads the fields as stored.
+#[tokio::test]
+async fn impersonation_rows_stay_blank_after_the_trim() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let manager = auth.make_user("admin").await;
+    let member = auth.make_user("member").await;
+    auth.sign_in(&member).await;
+    let client = auth.http().with_header("User-Agent", "impersonating-browser/1.0");
+    let signed_root = auth.sign_in(&root).await;
+    let started = client.clone().with_bearer(&signed_root.access_token).post("/api/auth/impersonate", &json!({"user": member.id})).await;
+    assert_eq!(started.status, 200, "R33: {started:?}");
+    let token = started.json()["accessToken"].as_str().expect("an access token").to_string();
+    let out = client.with_bearer(&token).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "R4 in the impersonation session: {out:?}");
+    let rows: Vec<_> = auth.events().into_iter().filter(|event| event.user.as_deref() == Some(member.id.as_str())).collect();
+    let id_of = |kind: &str| rows.iter().find(|row| row.event == kind).unwrap_or_else(|| panic!("no {kind}: {rows:?}")).clone();
+    let (sign_in, start, sign_out, stop) = (id_of("sign_in"), id_of("impersonation.start"), id_of("sign_out"), id_of("impersonation.stop"));
+    assert_eq!(sign_out.actor.as_deref(), Some(member.id.as_str()), "the actor of a row in the session is the target");
+    let session = sign_out.session.clone().expect("the impersonation session");
+    assert_eq!(start.session.as_deref(), Some(session.as_str()));
+    assert_eq!(stop.session.as_deref(), Some(session.as_str()));
+
+    auth.clock().advance(Duration::from_secs(31 * 24 * 60 * 60));
+    auth.auth().trim().expect("the trim");
+    let kept = session.clone();
+    let left: i64 = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _sessions WHERE id = ?1", [kept], |row| row.get(0)))
+        .expect("a count");
+    assert_eq!(left, 0, "the trim deleted the ended impersonation session");
+
+    let as_manager = reader_of(&auth, &manager).await.expect("a manager");
+    let query = EventQuery { user: Some(member.id.clone()), ..EventQuery::default() };
+    let of = |reader: &EventReader| -> BTreeMap<i64, EventView> {
+        read_all(&auth, reader, &query).into_iter().map(|event| (event.id, event)).collect()
+    };
+    let (managed, full) = (of(&as_manager), of(&EventReader::Superuser));
+    for (name, row) in [("impersonation.start", &start), ("sign_out", &sign_out), ("impersonation.stop", &stop)] {
+        let seen = managed.get(&row.id).unwrap_or_else(|| panic!("{name}: the manager reads the row"));
+        assert_eq!(
+            (seen.ip.as_str(), seen.user_agent.as_str(), seen.session.as_deref(), seen.api_token.as_deref()),
+            ("", "", None, None),
+            "{name}: blank for the manager after the trim"
+        );
+        let stored = full.get(&row.id).unwrap_or_else(|| panic!("{name}: the superuser reads the row"));
+        assert_eq!(stored.session.as_deref(), Some(session.as_str()), "{name}: the superuser reads the session");
+    }
+    let stored = &full[&sign_out.id];
+    assert_eq!((stored.ip.as_str(), stored.user_agent.as_str()), ("127.0.0.0/24", "impersonating-browser/1.0"), "the superuser");
+    let own = &managed[&sign_in.id];
+    assert_eq!(own.ip, "127.0.0.0/24", "the user's own sign-in keeps its address");
+    // The marks are written with the rows, so the trim does not change them.
+    assert_eq!(impersonation_marks(&auth, &[sign_in.id, start.id, sign_out.id, stop.id]), [0, 1, 1, 1], "the marks of the rows");
 }
 
 /// The kinds that only a superuser reads (design, "Superuser-only").
@@ -573,8 +644,9 @@ async fn the_reader_of_an_actor() {
     assert_eq!(EventReader::of(&settings, &user(true, "member", false)).ok(), Some(EventReader::Superuser));
     assert_eq!(EventReader::of(&settings, &user(true, "member", true)).ok(), Some(EventReader::Superuser), "an API token");
     for role in ["owner", "admin"] {
-        let expected = EventReader::Manager { id: "someone".to_string(), role: role.to_string() };
-        assert_eq!(EventReader::of(&settings, &user(false, role, false)).ok(), Some(expected), "{role}");
+        let reader = EventReader::of(&settings, &user(false, role, false)).expect(role);
+        let EventReader::Manager(manager) = &reader else { panic!("{role}: a manager reader: {reader:?}") };
+        assert_eq!((manager.id(), manager.role()), ("someone", role), "{role}");
     }
     let refused = [
         ("a member", user(false, "member", false)),
@@ -589,7 +661,7 @@ async fn the_reader_of_an_actor() {
         let error = EventReader::of(&settings, &actor).expect_err(name);
         assert_eq!(code(&error), "forbidden", "{name}");
     }
-    let not_a_manager = EventReader::Manager { id: "someone".to_string(), role: "member".to_string() };
+    let not_a_manager = EventReader::manager_for_tests("someone", "member");
     let error = auth.auth().read_events(&not_a_manager, EventQuery::default()).expect_err("not a manager");
     assert_eq!(code(&error), "forbidden");
 }

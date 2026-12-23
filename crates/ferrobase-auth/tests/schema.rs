@@ -238,6 +238,26 @@ fn an_older_events_table_stops_install() {
     );
     let columns = columns(&db, "_auth_events");
     assert!(!columns.iter().any(|(name, _, _)| name == "subject_superuser"), "no column is added: {columns:?}");
+    // The fix round of Task 2: a table with `subject_superuser` but no `impersonation` stops too, with its own message.
+    let marked = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(marked.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_auth_events\" (\"id\" INTEGER PRIMARY KEY, \"at\" INTEGER NOT NULL, \"event\" TEXT NOT NULL, \
+         \"user\" TEXT, \"actor\" TEXT, \"session\" TEXT, \"api_token\" TEXT, \"ip\" TEXT NOT NULL, \
+         \"user_agent\" TEXT NOT NULL, \"detail\" TEXT NOT NULL, \
+         \"subject_superuser\" INTEGER NOT NULL CHECK (\"subject_superuser\" IN (0, 1))) STRICT"
+            .into(),
+    )
+    .expect("the table with no impersonation");
+    let error = install(&db).expect_err("an _auth_events with no impersonation stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _auth_events has an older shape (no impersonation); start with a new data directory"),
+        "{error:?}"
+    );
+    let shape = crate::schema::columns(&db, "_auth_events");
+    assert!(!shape.iter().any(|(name, _, _)| name == "impersonation"), "no column is added: {shape:?}");
     let fresh = ferrobase_testlog::private_tempdir();
     let (db, _) = open_bare(fresh.path());
     install(&db).expect("a new database installs");
