@@ -568,23 +568,28 @@ async fn g16_a_failed_command_logs_its_stderr_tail_with_no_secret() {
     }
 }
 
-/// G16 (A1, A2): a value of an env source in double or single quotes is redacted as the core reads it (with no
-/// quotes), and an env value of 4 characters is redacted too (no length floor for env values). The twins: an empty env
-/// value redacts nothing (the marker line stays whole), and the text around the values stays.
+/// G16 (A1; A2 as the coordinator overruled it): a value of an env source in double or single quotes is redacted as
+/// the core reads it (with no quotes), and a short value of 4 characters of a name with the word `TOKEN` is redacted as
+/// a whole word. The twins: a short value of a plain name (`7`) and an empty env value redact nothing (the marker line
+/// stays whole), and the text around the values stays.
 #[tokio::test]
-async fn g16_quoted_and_short_env_values_are_redacted() {
+async fn g16_quoted_and_short_secret_env_values_are_redacted() {
     let capture = ferrobase_testlog::Capturing::start();
     let world = World::start(Mode::Direct).await;
     world.create("acme", "basic").await;
-    org_env(&world, "acme", "FERROBASE_X_ONE=\"secret-val\"\nFERROBASE_X_TWO='other-val'\nFERROBASE_X_SHORT=qzxw\nFERROBASE_X_EMPTY=\n");
+    org_env(
+        &world,
+        "acme",
+        "FERROBASE_X_ONE=\"secret-val\"\nFERROBASE_X_TWO='other-val'\nFERROBASE_X_TOKEN=qzxw\nFERROBASE_X_PLAIN=7\nFERROBASE_X_EMPTY=\n",
+    );
     let echo = world.parent.path().join("echo.txt");
-    std::fs::write(&echo, "echo: [secret-val] [other-val] [qzxw] end\n").unwrap();
+    std::fs::write(&echo, "echo: [secret-val] [other-val] [qzxw] [7] end\n").unwrap();
     private_file(&world.gates.join("loud-package"), &echo.display().to_string());
     let error = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap_err();
     assert!(error.message.contains("command"), "{error}");
     let texts = log_texts(&capture);
     assert!(texts.iter().any(|text| text.contains("marker: the package failed")), "the marker line stays whole: {texts:#?}");
-    assert!(texts.iter().any(|text| text.contains("echo: [[redacted]] [[redacted]] [[redacted]] end")), "{texts:#?}");
+    assert!(texts.iter().any(|text| text.contains("echo: [[redacted]] [[redacted]] [[redacted]] [7] end")), "{texts:#?}");
     for text in &texts {
         for value in ["secret-val", "other-val", "qzxw"] {
             assert!(!text.contains(value), "the value {value} is in the log: {text}");

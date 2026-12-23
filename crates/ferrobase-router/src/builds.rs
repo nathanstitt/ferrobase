@@ -1,5 +1,5 @@
 //! The builds of each package set (plan 9-2, rulings 10, 28, 43, 48, 49 and 55): `ferrobase build --data` of an org into
-//! `builds/tmp-<n>/`, sealed read-only into `builds/<key>/`; the start clean-up of `tmp-<n>` directories; and the sweep
+//! `builds/tmp-<n>/out/`, sealed read-only into `builds/<key>/`; the start clean-up of `tmp-<n>` directories; and the sweep
 //! of the builds that no org names.
 //!
 //! A build runs the privileged steps in this order (checklist 73): `make_build_dir`, `give(Org(slug), Slot(job))`,
@@ -295,31 +295,81 @@ const TAIL_LINES: usize = 40;
 /// The most bytes of stderr of a failed job that its log line holds.
 const TAIL_BYTES: usize = 8 * 1024;
 
-/// The shortest value of the `set` of an org that [`redact`] replaces: a shorter value (`5`, `UTC`, `true`) holds no
-/// secret, because ruling 7 keeps each secret key out of `set`, and its replacement would cut the text up. An env value
-/// (a secret goes there) has no floor (A2).
-const MIN_REDACTED: usize = 6;
+/// The shortest value (in bytes) that [`redact`] replaces at each place, whatever its name (the coordinator's ruling,
+/// which overrules "no length floor" of A2). A shorter value (`1`, `UTC`, `true`) would cut up each number and word of
+/// the text, and its pattern would still show it.
+const MIN_REDACTED: usize = 8;
+
+/// The words of a name that mark its value as a secret: a value of such a name is redacted at any length, as a whole
+/// word ([`Match::Word`]).
+const SECRET_WORDS: [&str; 4] = ["key", "secret", "token", "password"];
 
 /// The values of the org files of an org that [`redact`] replaces.
 #[derive(Default)]
 struct Secrets {
-    /// The values of the `set`: each one of at least [`MIN_REDACTED`] characters.
-    set: Vec<String>,
-    /// The values of the env sources as the core reads them (one pair of quotes removed, A1): each one that is not
-    /// empty.
-    env: Vec<String>,
+    /// The keys and values of the `set`.
+    set: Vec<(String, String)>,
+    /// The names and values of the env sources as the core reads them (one pair of quotes removed, A1).
+    env: Vec<(String, String)>,
+}
+
+/// How [`redact`] finds a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    /// At each place, also inside a word: a value of at least [`MIN_REDACTED`] bytes.
+    Anywhere,
+    /// Only where no letter, digit or `_` touches it: a shorter value of a name with a word of [`SECRET_WORDS`].
+    Word,
+}
+
+/// True when a word of `name` is a word of [`SECRET_WORDS`], in any case. The words of a name are its parts between
+/// the characters that are not letters or digits, and between a lower case letter or a digit and an upper case letter
+/// (`FERROBASE_API_KEY`, `secretKey`); `MONKEY` holds no such word.
+fn secret_name(name: &str) -> bool {
+    let mut words = Vec::new();
+    for part in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let mut start = 0;
+        let mut previous: Option<char> = None;
+        for (at, c) in part.char_indices() {
+            if previous.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()) && c.is_ascii_uppercase() {
+                words.push(&part[start..at]);
+                start = at;
+            }
+            previous = Some(c);
+        }
+        words.push(&part[start..]);
+    }
+    words.iter().any(|word| SECRET_WORDS.iter().any(|secret| word.eq_ignore_ascii_case(secret)))
 }
 
 impl Secrets {
-    /// The values to replace, the longer ones first.
-    fn values(&self) -> Vec<&str> {
-        let set = self.set.iter().map(String::as_str).filter(|value| value.chars().count() >= MIN_REDACTED);
-        let env = self.env.iter().map(String::as_str).filter(|value| !value.is_empty());
-        let mut values: Vec<&str> = set.chain(env).collect();
-        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        values.dedup();
+    /// The values to replace and how to find each, the longer ones first: a value of at least [`MIN_REDACTED`] bytes,
+    /// and a shorter one that is not empty when its name marks a secret ([`secret_name`]).
+    fn values(&self) -> Vec<(&str, Match)> {
+        let mut values: Vec<(&str, Match)> = self
+            .set
+            .iter()
+            .chain(&self.env)
+            .filter_map(|(name, value)| {
+                if value.len() >= MIN_REDACTED {
+                    Some((value.as_str(), Match::Anywhere))
+                } else if !value.is_empty() && secret_name(name) {
+                    Some((value.as_str(), Match::Word))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // For a value of two names, `Anywhere` comes first and the dedup keeps it.
+        values.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(b.0)).then(a.1.cmp(&b.1)));
+        values.dedup_by(|later, first| later.0 == first.0);
         values
     }
+}
+
+/// True when the character `c` is part of a word for [`Match::Word`].
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The last stderr lines of a job: at most [`TAIL_LINES`] lines and [`TAIL_BYTES`] bytes; an older line goes first.
@@ -355,17 +405,22 @@ impl StderrTail {
     }
 }
 
-/// `text` with each value of `secrets` ([`Secrets::values`]) replaced by `[redacted]`, and each `fb_` token form (`fb_`
+/// `text` with each value of `secrets` ([`Secrets::values`]: at each place, or as a whole word for a short value of a
+/// secret name) replaced by `[redacted]`, and each `fb_` token form (`fb_`
 /// and the letters, digits, `_` and `-` after it) by `fb_[redacted]`. A secret never shows in part (re-review ruling):
 /// each place of each value is found first (also places that overlap), the places that overlap or touch are merged,
 /// and each merged range is replaced once. A value never matches inside a `[redacted]` that the replace wrote.
 fn redact(text: &str, secrets: &Secrets) -> String {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for value in secrets.values() {
+    for (value, how) in secrets.values() {
         let mut from = 0;
         while let Some(at) = text.get(from..).and_then(|rest| rest.find(value)) {
             let start = from + at;
-            ranges.push((start, start + value.len()));
+            let end = start + value.len();
+            let whole = !text[..start].chars().next_back().is_some_and(word_char) && !text[end..].chars().next().is_some_and(word_char);
+            if how == Match::Anywhere || whole {
+                ranges.push((start, end));
+            }
             // The next search starts one character after this place, so places that overlap are found too.
             from = start + text[start..].chars().next().map_or(1, char::len_utf8);
         }
@@ -782,9 +837,9 @@ impl Builds {
             .env
             .lines()
             .filter_map(|line| line.split_once('='))
-            .map(|(_, value)| ferrobase_config::unquoted_env_value(value.trim()).to_string())
+            .map(|(name, value)| (name.trim().to_string(), ferrobase_config::unquoted_env_value(value.trim()).to_string()))
             .collect();
-        Ok(Secrets { set: read.set.into_values().collect(), env })
+        Ok(Secrets { set: read.set.into_iter().collect(), env })
     }
 
     /// Deletes each build that no org names, that no open org uses, and that has been unnamed for `builds.keepDays` at
@@ -924,9 +979,14 @@ impl Builds {
 mod tests {
     use super::{Secrets, redact};
 
-    /// The env secrets `values`.
+    /// The env values `values`, each of a name that marks no secret.
     fn env(values: &[&str]) -> Secrets {
-        Secrets { set: Vec::new(), env: values.iter().map(|value| (*value).to_string()).collect() }
+        named(&values.iter().map(|value| ("FERROBASE_X_VALUE", *value)).collect::<Vec<_>>())
+    }
+
+    /// The env values `pairs` (name, value).
+    fn named(pairs: &[(&str, &str)]) -> Secrets {
+        Secrets { set: Vec::new(), env: pairs.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect() }
     }
 
     /// True when no character of a value of `values` is left in `text` outside of the `[redacted]` marks.
@@ -954,18 +1014,44 @@ mod tests {
     /// A short secret that lies inside a longer one goes with it, and its other places go too.
     #[test]
     fn a_short_secret_inside_a_longer_one_goes() {
-        let values = ["long-secret-value", "qk"];
-        let out = redact("a long-secret-value b qk c", &env(&values));
+        let values = [("FERROBASE_X_VALUE", "long-secret-value"), ("FERROBASE_X_TOKEN", "qk")];
+        let out = redact("a long-secret-value b qk c", &named(&values));
         assert_eq!(out, "a [redacted] b [redacted] c");
-        let inside = ["xqkx-secret", "qk"];
-        let out = redact("a xqkx-secret b", &env(&inside));
-        assert!(nothing_left(&out, &inside), "{out:?}");
+        let inside = [("FERROBASE_X_VALUE", "xqkx-secret"), ("FERROBASE_X_TOKEN", "qk")];
+        let out = redact("a xqkx-secret b", &named(&inside));
+        assert!(nothing_left(&out, &["xqkx-secret", "qk"]), "{out:?}");
     }
 
-    /// Two places of one secret that overlap each other ("aaa" in "aaaa") leave no part of it.
+    /// Two places of one secret that overlap each other ("abab" in "ababab") leave no part of it.
     #[test]
     fn overlapping_places_of_one_secret_leave_no_part() {
-        let out = redact("x zzazzaz y", &env(&["zzaz"]));
+        let out = redact("x abababababab y", &env(&["abababab"]));
         assert_eq!(out, "x [redacted] y");
+    }
+
+    /// The coordinator's ruling (it overrules "no length floor"): a value of fewer than 8 bytes whose name marks no
+    /// secret stays, so a `1` of `FERROBASE_TEST_VALUE` does not cut up each number of a log line.
+    #[test]
+    fn a_short_value_of_a_plain_name_stays() {
+        let text = "2026-12-23T03:57:41Z code 1 of 13; 7 bytes: abcdefg";
+        let out = redact(text, &named(&[("FERROBASE_TEST_VALUE", "1"), ("FERROBASE_X_MONKEY", "abcdefg")]));
+        assert_eq!(out, text, "MONKEY is not the word KEY");
+    }
+
+    /// A value of 8 bytes or more is redacted at each place, whatever its name, also inside a longer word.
+    #[test]
+    fn a_value_of_eight_bytes_is_redacted() {
+        let out = redact("at abcdefgh! xabcdefghx", &env(&["abcdefgh"]));
+        assert_eq!(out, "at [redacted]! x[redacted]x");
+    }
+
+    /// A short value of a name with the word KEY, SECRET, TOKEN or PASSWORD (in any case) is redacted as a whole word
+    /// only: not inside another word, and not where a letter, a digit or `_` touches it.
+    #[test]
+    fn a_short_value_of_a_secret_name_is_redacted_as_a_whole_word() {
+        for name in ["FERROBASE_X_TOKEN", "ferrobase_api_key", "FERROBASE_SECRET", "FERROBASE_DB_PASSWORD_2"] {
+            let out = redact("qzx aqzxb qzx_1 2qzx (qzx) qzx", &named(&[(name, "qzx")]));
+            assert_eq!(out, "[redacted] aqzxb qzx_1 2qzx ([redacted]) [redacted]", "{name}");
+        }
     }
 }
