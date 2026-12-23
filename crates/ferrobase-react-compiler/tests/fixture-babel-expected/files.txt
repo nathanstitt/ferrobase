@@ -122,6 +122,7 @@ example/app/help/index.tsx
 example/app/index.tsx
 example/app/invite.tsx
 example/app/memo.tsx
+example/app/p/forms/[token].tsx
 example/app/settings/[package]/[id].tsx
 example/app/settings/index.tsx
 example/app/sign-in.tsx

@@ -1142,7 +1142,9 @@ async fn last_superuser_guard_routes() {
     // The positive control.
     auth.make_superuser().await;
     let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
-    assert_eq!(reply.status, 204, "{reply:?}");
+    // R44 answers its counts (plan offboard, ruling C2).
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.json(), json!({"reassigned": {}, "packages": {}, "dryRun": false}));
     assert_eq!(enabled_superusers(&auth), 1);
     // Two superusers delete each other at once.
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -1154,9 +1156,9 @@ async fn last_superuser_guard_routes() {
         by_first.send("DELETE", &path_second, Some("application/json"), Vec::new()),
         by_second.send("DELETE", &path_first, Some("application/json"), Vec::new()),
     );
-    let passed = [&a, &b].iter().filter(|reply| reply.status == 204).count();
+    let passed = [&a, &b].iter().filter(|reply| reply.status == 200).count();
     assert_eq!(passed, 1, "{a:?} {b:?}");
-    let refused = if a.status == 204 { &b } else { &a };
+    let refused = if a.status == 200 { &b } else { &a };
     // The refused one lost at the trigger (`last_superuser`), or came after the commit: its session ended then, or its
     // actor row was not a manager when it was read, or the row, which stays in the state "deleted" (spec 6a), was
     // disabled when the bearer route read it before the end reached the ended-session set (`user_disabled`).

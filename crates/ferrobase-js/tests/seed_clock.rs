@@ -59,6 +59,7 @@ fn seeded(seed_body: &str) -> Seeded {
         grants: ferrobase_data::PackageGrants::app_code([name("demo")]),
         build_id: "seed".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let pool = match Pool::start_with_timer(bundle, Arc::new(schema.clone()), settings, timer.clone()) {
         Ok(pool) => pool,

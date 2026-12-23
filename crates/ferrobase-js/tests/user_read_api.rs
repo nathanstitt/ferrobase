@@ -86,7 +86,7 @@ fn user(name: &str, role: &str) -> User {
 }
 
 fn identity(name: &str, role: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, role), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, role), scopes: None, mark: None, session: None, recheck: None }
 }
 
 /// The rows of the tests: alice is in company c1 and bob in c2; mia is a manager in no company.
@@ -189,8 +189,13 @@ fn server_timed(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>) -
 /// A server whose pool has `settings` and whose database has the hook limits `limits` (the server gives both the same
 /// limits).
 fn server_with(code: &str, settings: PoolSettings, timer: Arc<dyn HookTimer>, limits: HookLimits) -> Server {
+    server_of(bundle(code), settings, timer, limits)
+}
+
+/// The server of the bundle `bundle`, as `server_with`.
+fn server_of(bundle: Bundle, settings: PoolSettings, timer: Arc<dyn HookTimer>, limits: HookLimits) -> Server {
     let events = collect_events();
-    let pool = match Pool::start_with_timer(bundle(code), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -757,6 +762,28 @@ fn read_all_past_the_call_memory_is_too_many_rows() {
 }))",
     );
     assert_eq!(server.ran("big"), json!({ "big": ["too_many_rows", true], "small": [1_048_576, 1_048_576] }));
+}
+
+/// Ruling 17 of user-sql-read: the cap of `read.all` is the memory limit of the call. A route of a package with
+/// `routeMemoryMb: 64` reads 20 rows of 1 MiB (above 16 MiB, below 64 MiB); the same route of a package with no
+/// `routeMemoryMb` gets `too_many_rows`.
+#[test]
+fn a_raised_route_reads_past_the_call_memory() {
+    let code = "routes.get('/twenty', async (request, ctx) => {
+    try {
+        const rows = await ctx.db.read(async (read) =>
+            read.all(read.sql`SELECT printf('%*s', 1048576, 'x') AS v FROM json_each(${Array.from({ length: 20 }, () => 1)})`))
+        return Response.json({ rows: rows.length, bytes: rows.reduce((sum, row) => sum + row.v.length, 0) })
+    } catch (error) {
+        return Response.json({ code: error.code })
+    }
+})";
+    let mut raised = bundle(code);
+    raised.route_memory.insert(package("books"), 64 * 1024 * 1024);
+    let raised = server_of(raised, shared_settings(1, 8), TestTimer::held(), HookLimits::default());
+    assert_eq!(raised.route("/twenty", identity("alice", "member")), json!({ "rows": 20, "bytes": 20 * 1_048_576 }));
+    let normal = server(code);
+    assert_eq!(normal.route("/twenty", identity("alice", "member")), json!({ "code": "too_many_rows" }));
 }
 
 /// `holdMs` is 1 ms to the operator's maximum (600,000 ms by default), in JS and in Rust.

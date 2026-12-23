@@ -78,6 +78,47 @@ pub struct Capabilities {
     pub sessions: Option<SessionsGrant>,
 }
 
+/// The most origins of `csp.connectSrc` (plan G73).
+pub const MAX_CONNECT_SRC: usize = 16;
+
+/// The schemes of an origin of `csp.connectSrc`.
+pub const CONNECT_SCHEMES: [&str; 4] = ["https", "wss", "http", "ws"];
+
+/// What a package adds to the Content Security Policy of the app HTML (plan G73).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManifestCsp {
+    /// The origins that join `connect-src`: `scheme://host[:port]` in lowercase, each once, at most
+    /// [`MAX_CONNECT_SRC`].
+    ///
+    /// A stored manifest reads this list without a check: one bad row must not stop `serve` or block its own
+    /// uninstall, and the origins of a policy come from the manifest compiled again at start.
+    #[serde(default)]
+    pub connect_src: Vec<String>,
+}
+
+/// The origins of `list` in lowercase, in their order: at most [`MAX_CONNECT_SRC`], each a strict origin of
+/// [`CONNECT_SCHEMES`], each once. The error is the message of the first wrong entry.
+fn connect_origins(list: &[String]) -> Result<Vec<String>, String> {
+    if list.len() > MAX_CONNECT_SRC {
+        return Err(format!("more than {MAX_CONNECT_SRC} entries"));
+    }
+    let mut origins = Vec::with_capacity(list.len());
+    for entry in list {
+        let Some(origin) = ferrobase_js::pages::web_origin(entry, &CONNECT_SCHEMES) else {
+            return Err(format!(
+                "\"{}\" is not an origin: use https, wss, http or ws, a host and an optional port, with no path",
+                clip(entry)
+            ));
+        };
+        if origins.contains(&origin) {
+            return Err(format!("\"{}\" is given two times", clip(entry)));
+        }
+        origins.push(origin);
+    }
+    Ok(origins)
+}
+
 /// One entry of the app's navigation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -185,7 +226,8 @@ pub struct HelpTokenSource {
     pub setting: String,
 }
 
-/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always.
+/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always
+/// but `routeMemoryMb`, which is written only when it has a value.
 ///
 /// `migrations` is `None` (`null`) when the manifest gives no path and the directory `migrations` is absent
 /// (ruling 6: a path that the manifest omits gets its default only when the file or directory exists).
@@ -222,10 +264,20 @@ pub struct CompiledManifest {
     pub secrets: BTreeMap<String, SecretKey>,
     /// What the package asks for.
     pub capabilities: Capabilities,
+    /// The origins that the package adds to the policy of the app HTML. A stored manifest with no `csp` adds none
+    /// (ruling C2).
+    #[serde(default)]
+    pub csp: ManifestCsp,
     /// The client parts.
     pub client: ClientParts,
     /// The native modules of the client.
     pub native_modules: Vec<String>,
+    /// The memory limit of the call of each route and `rpc.define` function of the package, in MiB (`routeMemoryMb`);
+    /// `None` keeps the memory of a
+    /// call of a shared thread (`--shared-call-memory-mb`). The only key that a manifest with no value leaves out, so that
+    /// it stores the JSON of an older binary (ruling 26 of user-sql-read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_memory_mb: Option<u32>,
 }
 
 impl CompiledManifest {
@@ -294,8 +346,13 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     let secrets = raw.secrets.unwrap_or_default();
     check_settings(&ctx, &config, &secrets)?;
     let capabilities = check_capabilities(&ctx, raw.capabilities.unwrap_or_default())?;
+    let csp = check_csp(&ctx, raw.csp.unwrap_or_default())?;
     check_client(&ctx, &client, &config)?;
     let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
+    // The operator maximum (`--call-memory-max-mb`) is not known here: the package operation checks it.
+    if raw.route_memory_mb == Some(0) {
+        return Err(ctx.err("manifest_field", "routeMemoryMb", "must be a whole number of MiB of at least 1"));
+    }
 
     Ok(CompiledManifest {
         format_version: MANIFEST_FORMAT,
@@ -313,8 +370,10 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
         config,
         secrets,
         capabilities,
+        csp,
         client,
         native_modules,
+        route_memory_mb: raw.route_memory_mb,
     })
 }
 
@@ -342,8 +401,11 @@ struct RawManifest {
     config: Option<BTreeMap<String, ConfigKey>>,
     secrets: Option<BTreeMap<String, SecretKey>>,
     capabilities: Option<RawCapabilities>,
+    #[serde(default)]
+    csp: Option<RawCsp>,
     client: Option<ClientParts>,
     native_modules: Option<Vec<String>>,
+    route_memory_mb: Option<u32>,
 }
 
 /// `capabilities` as given: `sql` keeps `false` apart from absent, so that a given `false` can be refused.
@@ -366,6 +428,14 @@ struct RawSessions {
     start: Vec<String>,
     create: Option<String>,
     demo: Option<serde_json::Value>,
+}
+
+/// `csp` as given; each origin is checked by `check_csp`.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawCsp {
+    #[serde(default)]
+    connect_src: Vec<String>,
 }
 
 type Checked<T> = Result<T, ManifestError>;
@@ -787,6 +857,12 @@ fn check_sessions(ctx: &Ctx, raw: RawSessions) -> Checked<SessionsGrant> {
         Some(_) => return Err(fail("demo is true or { maxStartsPerHour }")),
     };
     Ok(SessionsGrant { start: raw.start, create: raw.create, demo })
+}
+
+/// `csp` (plan G73): the origins of `connectSrc` in lowercase, each once.
+fn check_csp(ctx: &Ctx, raw: RawCsp) -> Checked<ManifestCsp> {
+    let connect_src = connect_origins(&raw.connect_src).map_err(|message| ctx.err("manifest_csp", "csp.connectSrc", message))?;
+    Ok(ManifestCsp { connect_src })
 }
 
 fn is_label(text: &str) -> bool {

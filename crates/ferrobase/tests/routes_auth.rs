@@ -15,17 +15,21 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::{HeaderMap, HeaderValue};
 use bytes::Bytes;
+use ferrobase::page_frames::{FRAME_CALL_PERMITS, frame_policy};
 use ferrobase::routes_http::{AuthRouteCaller, RouteCaller, RouteService, RouteSettings, router};
 use ferrobase_auth::http::address::limit_key;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth, TestUser};
 use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
 use ferrobase_data::{CollectionName, FrozenTimer, Op, PackageName, Row, Schema, Value as DataValue, WriteError};
+use ferrobase_js::FrameAncestors;
 use ferrobase_js::{Pool, PoolSettings};
 use ferrobase_sync::test_support::{CORE_SCHEMA, HANG_GUARD, test_id};
 use reqwest::header::{AUTHORIZATION, COOKIE, RETRY_AFTER};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
 /// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
@@ -50,6 +54,8 @@ struct Scene {
     auth: TestAuth,
     base: String,
     client: reqwest::Client,
+    /// The service of the router on the socket: the frame policy of a page uses it too.
+    service: Arc<RouteService>,
     /// The pool and the copy of the fixture stay as long as the scene.
     _pool: Arc<Pool>,
     _app: tempfile::TempDir,
@@ -101,9 +107,9 @@ impl Scene {
             auth.auth().settings().public_origin(),
             Arc::new(auth.clock().clone()),
         ));
-        let app_router = router(service).into_make_service_with_connect_info::<SocketAddr>();
+        let app_router = router(service.clone()).into_make_service_with_connect_info::<SocketAddr>();
         ferrobase_log::spawn(axum::serve(ferrobase_sync::server::listener(listener), app_router).into_future());
-        Scene { auth, base, client: ferrobase_client_tls::builder().unwrap().build().unwrap(), _pool: pool, _app: app }
+        Scene { auth, base, client: ferrobase_client_tls::builder().unwrap().build().unwrap(), service, _pool: pool, _app: app }
     }
 
     /// A route router of the same pool and auth service with the rule `plain_http`, for requests that a test sends with
@@ -757,4 +763,85 @@ async fn the_forwarded_headers_never_reach_a_route() {
     for name in ADDRESS_HEADERS {
         assert!(!names.contains(&name), "{name} reached the route: {names:?}");
     }
+}
+
+/// The headers of a page load with the `X-Forwarded-For` value `value`.
+fn headers_with_xff(value: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+    headers
+}
+
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// The frame policy of `path` for the headers `headers` from `peer`, with a cap of its own that is free.
+async fn framed(scene: &Scene, path: &str, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<FrameAncestors> {
+    let calls = Semaphore::new(FRAME_CALL_PERMITS);
+    guard("a frame policy", frame_policy(&scene.service, &calls, path, headers, peer)).await
+}
+
+/// Fills 2999 hits of class R for `client`: the next hit is the last one that passes.
+fn fill_class_r(scene: &Scene, client: &str) {
+    let key = ThrottleKey::Address(limit_key(client.parse::<IpAddr>().unwrap()));
+    for _ in 0..2999 {
+        scene.auth.auth().throttle().check(LimitClass::R, &key).unwrap();
+    }
+}
+
+/// G11, ruling 3: a page whose path matches a page pattern counts once in class R by the client address of PR 1 (the
+/// forwarded client of a trusted proxy), before the call; a refused count calls no function and gives `'none'`.
+#[tokio::test]
+async fn a_framed_page_counts_once_in_class_r_by_the_client_address() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    fill_class_r(&scene, "203.0.113.9");
+    let headers = headers_with_xff("203.0.113.9");
+    assert_eq!(framed(&scene, "/p/forms/x", &headers, Some(LOOPBACK)).await, Some(FrameAncestors::Any), "the 3000th hit passes");
+    assert_eq!(framed(&scene, "/p/forms/x", &headers, Some(LOOPBACK)).await, Some(FrameAncestors::None), "the count is refused");
+    let other = headers_with_xff("203.0.113.10");
+    assert_eq!(framed(&scene, "/p/forms/x", &other, Some(LOOPBACK)).await, Some(FrameAncestors::Any), "another client has its own count");
+}
+
+/// G11, ruling 3: a page that no pattern matches is not counted (as before the frame policy).
+#[tokio::test]
+async fn a_page_with_no_pattern_is_not_counted() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    fill_class_r(&scene, "203.0.113.11");
+    let headers = headers_with_xff("203.0.113.11");
+    assert_eq!(framed(&scene, "/a", &headers, Some(LOOPBACK)).await, None, "no pattern matches");
+    assert_eq!(framed(&scene, "/p/forms/x", &headers, Some(LOOPBACK)).await, Some(FrameAncestors::Any), "this is the 3000th hit");
+}
+
+/// Security checklist 1: an `X-Forwarded-For` of a peer that is not a trusted proxy changes nothing: the peer is counted.
+#[tokio::test]
+async fn a_spoofed_forwarded_for_of_an_untrusted_peer_counts_the_peer() {
+    let scene = Scene::start().await;
+    fill_class_r(&scene, "127.0.0.1");
+    let headers = headers_with_xff("10.9.9.9");
+    assert_eq!(framed(&scene, "/p/forms/x", &headers, Some(LOOPBACK)).await, Some(FrameAncestors::Any), "the 3000th hit of the peer");
+    assert_eq!(framed(&scene, "/p/forms/x", &headers, Some(LOOPBACK)).await, Some(FrameAncestors::None), "the peer is over its limit");
+}
+
+/// A matched page with no peer address cannot be counted: no call, `'none'`.
+#[tokio::test]
+async fn a_page_with_no_peer_gives_none() {
+    let scene = Scene::start().await;
+    assert_eq!(framed(&scene, "/p/forms/x", &HeaderMap::new(), None).await, Some(FrameAncestors::None));
+}
+
+/// Ruling C1: at most `FRAME_CALL_PERMITS` frame calls run at one time. A page load that gets no permit at once gives
+/// `'none'` and calls no function (the function of `/p/counted/:token` writes one note for each run).
+#[tokio::test]
+async fn a_frame_call_past_the_cap_gives_none_and_calls_no_function() {
+    let scene = Scene::start().await;
+    let calls = Semaphore::new(FRAME_CALL_PERMITS);
+    let headers = HeaderMap::new();
+    let policy = || guard("a frame policy", frame_policy(&scene.service, &calls, "/p/counted/x", &headers, Some(LOOPBACK)));
+    assert_eq!(policy().await, Some(FrameAncestors::Any), "the positive control: a free permit runs the function");
+    assert_eq!(scene.count("demo_notes"), 1, "the positive control: the function ran once");
+    let held = calls.try_acquire_many(u32::try_from(FRAME_CALL_PERMITS).unwrap()).unwrap();
+    assert_eq!(policy().await, Some(FrameAncestors::None), "no permit: no origin can frame the page");
+    assert_eq!(scene.count("demo_notes"), 1, "no permit: the function did not run");
+    drop(held);
+    assert_eq!(policy().await, Some(FrameAncestors::Any), "a free permit again runs the function");
+    assert_eq!(scene.count("demo_notes"), 2);
 }

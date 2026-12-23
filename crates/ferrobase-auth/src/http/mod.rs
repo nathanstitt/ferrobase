@@ -760,6 +760,18 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::AnyScope,
         step_up: StepUp::No,
     },
+    // The self-delete (plan offboard, ruling C6): a session of the user with step-up; no impersonation session and no
+    // API token.
+    RouteInfo {
+        id: "R57",
+        method: Method::DELETE,
+        path: "/me",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        limited: LimitedKinds::No,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].

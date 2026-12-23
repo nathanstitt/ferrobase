@@ -345,6 +345,14 @@ impl ServerCode for LiveCode {
             None => Err(Busy),
         }
     }
+
+    /// The offboard session of the pool of the current generation. A server that stops is busy: the delete is refused.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.offboard_session(),
+            None => Err(Busy),
+        }
+    }
 }
 
 /// The test route `GET /_test/live` (feature `test-support`): the number, the build ids and the schema version of the

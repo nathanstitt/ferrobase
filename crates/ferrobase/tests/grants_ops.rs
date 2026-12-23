@@ -5,7 +5,8 @@
 //!
 //! The fixture is `tests/fixtures/grants`: the app has `demo` (asks for `fetch: ['127.0.0.1']` and `sql`) and `plain`
 //! (asks for nothing); `fetcher-1.0.0` asks for `fetch: ['127.0.0.1']`, `fetcher-1.1.0` for a wider host list and for
-//! `sql`, `fetcher-1.2.0` for the narrow list again, and `sqluser-1.0.0` for `sql`.
+//! `sql`, `fetcher-1.2.0` for the narrow list again, and `sqluser-1.0.0` for `sql`. `heap-1.0.0` asks for no capability
+//! and gives its routes 512 MiB (`routeMemoryMb`).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input, no fixed port. Data and app directories are `tempdir`s
 //! with mode 0700. A test waits on the ready line, a log line, the answer of a command, a frame or the exit of a process;
@@ -28,7 +29,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/grant
 /// The fixture of plan 4c: its `more` is a new app package that asks for no capability.
 const OPS_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ops");
 /// The operator directories of the fixture.
-const OPERATOR_DIRS: [&str; 4] = ["fetcher-1.0.0", "fetcher-1.1.0", "fetcher-1.2.0", "sqluser-1.0.0"];
+const OPERATOR_DIRS: [&str; 5] = ["fetcher-1.0.0", "fetcher-1.1.0", "fetcher-1.2.0", "sqluser-1.0.0", "heap-1.0.0"];
 /// The stored grants of `fetcher` 1.0.0 after its grant.
 const FETCHER_GRANTED: &str = r#"{"fetch":["127.0.0.1"],"sql":false,"listen":[],"sessions":null}"#;
 /// The stored grants of `sqluser` after its grant.
@@ -77,8 +78,14 @@ impl Fixture {
     /// `ferrobase package <args> --app <app> --data <data> --json`: with no server, or through the server that holds the
     /// data directory.
     fn op(&self, args: &[&str]) -> Run {
+        self.op_with(args, &[])
+    }
+
+    /// [`Fixture::op`] with the env values `env`.
+    fn op_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let mut command = ferrobase(&["package"]);
         command.args(args).arg("--app").arg(self.app()).arg("--data").arg(self.data()).arg("--json");
+        command.envs(env.iter().copied());
         Run::of(&mut command)
     }
 
@@ -95,9 +102,15 @@ impl Fixture {
 
     /// `serve` with the loopback address open to `fetch`, and the lines of its log.
     fn serving(&self) -> Serving {
+        self.serving_with(&[])
+    }
+
+    /// [`Fixture::serving`] with the env values `env`.
+    fn serving_with(&self, env: &[(&str, &str)]) -> Serving {
         let mut command = ferrobase(&["serve", "--app", self.app().to_str().unwrap(), "--data", self.data().to_str().unwrap()]);
         command.args(["--port", "0", "--public-url", PUBLIC_URL, "--test-held-limits", "--fetch-allow-cidr", "127.0.0.1/32"]);
         command.env("RUST_LOG", "info");
+        command.envs(env.iter().copied());
         Serving::start(command)
     }
 
@@ -204,6 +217,19 @@ impl Serving {
                     }
                 }
                 Err(error) => panic!("no wanted line on stderr in {HANG_GUARD:?}: {error}\n{}", self.seen.join("\n")),
+            }
+        }
+    }
+
+    /// Stops the server (`SIGTERM`) and gives each line of its log, from the first one to its end.
+    fn all_lines(self) -> Vec<String> {
+        let Serving { server, lines, mut seen } = self;
+        drop(server);
+        loop {
+            match lines.recv_timeout(HANG_GUARD) {
+                Ok(line) => seen.push(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return seen,
+                Err(error) => panic!("the log did not end in {HANG_GUARD:?}: {error}\n{}", seen.join("\n")),
             }
         }
     }
@@ -571,4 +597,42 @@ fn grant_invalid_stops_the_install() {
     assert!(detail.contains("sessadmin") && detail.contains("admin") && detail.contains("auth.managerRoles"), "{refused}");
     assert_eq!(fixture.state(), before, "a refusal writes nothing");
     assert!(ops_rows(fixture.data()).is_empty());
+}
+
+/// The env name of `serverCode.callMemoryMaxMb`.
+const CALL_MEMORY_MAX_ENV: &str = "FERROBASE_SERVER_CODE_CALL_MEMORY_MAX_MB";
+
+/// Ruling 16 of user-sql-read: an install of a package whose `routeMemoryMb` (512) is above `--call-memory-max-mb` (256 by
+/// default) is refused with `route_memory_above_maximum` before any change. The twin: with a maximum of 512 it is done.
+#[test]
+fn an_install_above_the_call_memory_maximum_is_refused() {
+    let fixture = Fixture::started();
+    let before = fixture.state();
+    let refused = fixture.op(&["install", &fixture.spec("heap-1.0.0")]).refused();
+    assert_eq!(refused["code"], "route_memory_above_maximum", "{refused}");
+    assert_eq!(refused["details"], json!(["heap: routeMemoryMb 512"]), "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("--call-memory-max-mb (256)"), "{refused}");
+    assert_eq!(fixture.state(), before, "a refusal writes nothing");
+    fixture.op_with(&["install", &fixture.spec("heap-1.0.0")], &[(CALL_MEMORY_MAX_ENV, "512")]).done();
+}
+
+/// Ruling 16 of user-sql-read: a stored package whose `routeMemoryMb` (512) is above the maximum of the start (256 by
+/// default) does not stop the start: its route calls get the maximum, and the log has one `error` line that names it.
+/// The twin: a start with a maximum of 512 has no such line.
+#[test]
+fn a_start_cuts_a_stored_route_memory_to_the_maximum() {
+    let fixture = Fixture::started();
+    fixture.op_with(&["install", &fixture.spec("heap-1.0.0")], &[(CALL_MEMORY_MAX_ENV, "512")]).done();
+    let cut_lines = |env: &[(&str, &str)]| -> Vec<String> {
+        let serving = fixture.serving_with(env);
+        let url = serving.server.url.clone();
+        assert_eq!(get_json(&url, "/api/heap/ok"), json!({"ok": true}), "the start is not stopped");
+        let lines = serving.all_lines();
+        lines.into_iter().filter(|line| line.contains("route_memory_cut")).collect()
+    };
+    let cut = cut_lines(&[]);
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert!(cut[0].contains("ERROR") && cut[0].contains("heap"), "{cut:?}");
+    assert!(cut[0].contains(&format!("given_bytes={}", 256 * 1024 * 1024)), "{cut:?}");
+    assert_eq!(cut_lines(&[(CALL_MEMORY_MAX_ENV, "512")]), Vec::<String>::new());
 }

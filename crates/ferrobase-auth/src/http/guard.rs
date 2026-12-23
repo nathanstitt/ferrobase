@@ -254,6 +254,22 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     }
 }
 
+/// An optional JSON body of type `T`: an empty body is `None`; another body is read as [`JsonBody`] reads it.
+pub struct MaybeJsonBody<T>(pub Option<T>);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for MaybeJsonBody<T> {
+    type Rejection = AuthError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(request, state).await.map_err(|_| too_large())?;
+        if bytes.is_empty() {
+            return Ok(MaybeJsonBody(None));
+        }
+        let request = Request::new(Body::from(bytes));
+        JsonBody::<T>::from_request(request, state).await.map(|JsonBody(value)| MaybeJsonBody(Some(value)))
+    }
+}
+
 /// A bearer token: a secret. It has no `Debug` that prints it.
 pub struct BearerToken(Zeroizing<String>);
 

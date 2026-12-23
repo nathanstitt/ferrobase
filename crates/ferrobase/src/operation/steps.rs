@@ -693,6 +693,32 @@ impl Drop for PlanTrim<'_> {
     }
 }
 
+/// Refuses an operation that installs or changes a package whose `routeMemoryMb` is above `--call-memory-max-mb`
+/// (`maximum`, in MiB), with `route_memory_above_maximum` (ruling 16 of user-sql-read). A package that the operation does
+/// not change keeps its value: the start cuts it to the maximum.
+fn refuse_route_memory_above_maximum(app: &App, changed: &BTreeSet<&str>, maximum: usize) -> Result<(), OpRefused> {
+    let above: Vec<String> = app
+        .packages
+        .iter()
+        .filter(|package| changed.contains(package.name.as_str()))
+        .filter_map(|package| {
+            let asked = package.manifest.route_memory_mb?;
+            (usize::try_from(asked).unwrap_or(usize::MAX) > maximum).then(|| format!("{}: routeMemoryMb {asked}", package.name))
+        })
+        .collect();
+    if above.is_empty() {
+        return Ok(());
+    }
+    Err(OpRefused {
+        code: "route_memory_above_maximum".to_string(),
+        message: format!(
+            "the operation gives {} more memory for the calls of its routes than --call-memory-max-mb ({maximum}) allows",
+            above.join(", ")
+        ),
+        details: above,
+    })
+}
+
 #[expect(clippy::too_many_lines, reason = "the steps of the plan, in the order of ruling 25")]
 async fn plan_inner(
     app_dir: &Path,
@@ -808,6 +834,7 @@ async fn plan_inner(
     new_app.set_grants(&plan.new_grants);
     // The grants in force of the whole new set, the packages of the app with them.
     new_app.check_session_grants(&dir.auth).map_err(|message| OpRefused::with_detail("grant_invalid", message))?;
+    refuse_route_memory_above_maximum(&new_app, &changed, dir.server_code.call_memory_max_mb)?;
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;

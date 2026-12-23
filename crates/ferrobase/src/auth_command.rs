@@ -170,7 +170,7 @@ pub enum AuthCommand {
         #[arg(long)]
         user: String,
     },
-    /// Delete a user.
+    /// Delete a user. The server must run: the delete runs the offboard of the packages.
     DeleteUser {
         /// The data directory and the output.
         #[command(flatten)]
@@ -178,6 +178,15 @@ pub enum AuthCommand {
         /// An id or an email.
         #[arg(long)]
         user: String,
+        /// The new owner of the user's rows (an id or an email). Without it the rows stay with the deleted user.
+        #[arg(long)]
+        transfer_to: Option<String>,
+        /// The options for the offboard of the packages: one JSON object of at most 4096 bytes.
+        #[arg(long)]
+        options: Option<String>,
+        /// Run all of the delete and roll it back: the answer has the counts, and nothing changes.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// End each session of a user.
     EndSessions {
@@ -591,7 +600,20 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         AuthCommand::SetDemo { user, package, .. } => Ok(("user.set_demo".into(), json!({"user": user, "package": package}))),
         AuthCommand::Disable { user, .. } => user_op("user.disable", user),
         AuthCommand::Enable { user, .. } => user_op("user.enable", user),
-        AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),
+        AuthCommand::DeleteUser { user, transfer_to, options, dry_run, .. } => {
+            let mut args = json!({"user": user});
+            if let Some(to) = transfer_to {
+                args["transfer_to"] = Value::from(to.as_str());
+            }
+            if let Some(options) = options {
+                // The op checks that it is an object and its size.
+                args["options"] = serde_json::from_str(options).context("--options must be JSON")?;
+            }
+            if *dry_run {
+                args["dry_run"] = Value::Bool(true);
+            }
+            Ok(("user.delete".into(), args))
+        }
         AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
         AuthCommand::ResetMfa { user, .. } => user_op("user.reset_mfa", user),
         AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),

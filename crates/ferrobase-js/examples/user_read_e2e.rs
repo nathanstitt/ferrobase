@@ -723,7 +723,7 @@ fn main() -> Res<()> {
     pool.attach(db.clone());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let user = ferrobase_data::test_user(test_id("u000"), "member");
-    let caller = RouteIdentity { user, scopes: None, mark: None, recheck: None };
+    let caller = RouteIdentity { user, scopes: None, mark: None, session: None, recheck: None };
     let raw = ferrobase_data::connection::open(path.join("data.sqlite"))?;
     raw.execute_batch("PRAGMA query_only = ON;")?;
     let server = Server { raw, db, pool, runtime, caller };

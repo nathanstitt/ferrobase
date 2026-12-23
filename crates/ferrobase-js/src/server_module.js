@@ -399,8 +399,24 @@ function emit(write, level, context, message, extra, fromConsole) {
     }
 }
 
+/**
+ * `hooks.offboard(run)` and `hooks.offboard.before(run)`: the offboard hooks of the package, which a user delete calls in
+ * its transaction (`before` runs before the core reassign, the main hook after it). Each has no collection: the operation
+ * names the phase. Rust refuses a second hook of one phase in one package (`offboard_twice`).
+ */
+function offboardOf(P) {
+    function offboard(run) {
+        register(P, 'offboard', 'hooks.offboard', null, 'main', null, null, run)
+    }
+    defineValue(offboard, 'before', (run) => {
+        register(P, 'offboard', 'hooks.offboard.before', null, 'before', null, null, run)
+    })
+    return ObjectFreeze(offboard)
+}
+
 function hooksOf(P) {
     return ObjectFreeze({
+        offboard: offboardOf(P),
         guard(collection, operation, run) {
             register(P, 'guard', 'hooks.guard', collection, operation, null, null, run)
         },
@@ -788,6 +804,16 @@ function listenerApiOf(P) {
     })
 }
 
+// `pages.frameAncestors(pattern, fn)`: the function gives the `frame-ancestors` sources of each page document whose path
+// matches the pattern. Rust checks the pattern; a call after the load throws `unavailable_here`.
+function pagesOf(P) {
+    return ObjectFreeze({
+        frameAncestors(pattern, run) {
+            register(P, 'frameAncestors', 'pages.frameAncestors', null, null, null, null, run, null, null, null, null, pattern)
+        },
+    })
+}
+
 function routesOf(P) {
     return ObjectFreeze({
         get(path, run, options) {
@@ -1030,6 +1056,83 @@ function authOf(P) {
     const users = ObjectFreeze({ __proto__: null, ensure: (options) => authEnsure(P, options) })
     const sessions = ObjectFreeze({ __proto__: null, start: (userId, options) => authStart(P, userId, options) })
     return ObjectFreeze({ __proto__: null, events: (filter) => authEvents(P, filter), users, sessions })
+}
+
+// `auth.admin.remove` and `auth.removeSelf` of the module (plan offboard, rulings C4 and C6): the side request `auth.delete`.
+// Rust serves it only in a route call with a caller, an rpc call and a listener call with a user, as that user; it takes
+// the user and the session from the call, never from this request. This half checks the form; Rust checks it again.
+const AUTH_REMOVE_KEYS = ObjectFreeze(['transferTo', 'options', 'dryRun'])
+const AUTH_REMOVE_SELF_KEYS = ObjectFreeze(['options', 'dryRun'])
+const AUTH_DELETE_IN_A_HOOK = 'a guard or a hook holds a write runtime, and the delete needs the writer'
+
+/** Throws `unavailable_here` where a user delete cannot run: at the load, in a hook, a seat rule and a transaction. */
+function checkAuthDelete(name) {
+    if (!native.inCall()) throw unavailable(name, AT_LOAD)
+    if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
+    // Defence in depth: `Lease::serve` and the route scope of the side request refuse a delete in a hook too, so no
+    // test can see this check alone. It gives the clearest message.
+    if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'offboard') {
+        throw unavailable(name, AUTH_DELETE_IN_A_HOOK)
+    }
+    if (openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+}
+
+/** The fields of the request of `name` from its `options`, which may have the keys `keys` only. */
+function authDeleteFields(name, options, keys) {
+    const fields = {}
+    if (options === undefined || options === null) return fields
+    if (!isPlainObject(options)) throw typeError(name, 'the options must be a plain object')
+    const unknown = unknownKey(options, keys)
+    if (unknown !== null) throw new FerrobaseError('invalid_request', `${StringSlice(unknown, 0, 64)} is not an option of ${name}`)
+    const transferTo = ownOption(name, options, 'transferTo')
+    if (transferTo !== undefined && transferTo !== null) {
+        if (typeof transferTo !== 'string') throw typeError(name, 'transferTo must be a string')
+        defineValue(fields, 'transferTo', transferTo)
+    }
+    const given = ownOption(name, options, 'options')
+    if (given !== undefined && given !== null) {
+        if (!isPlainObject(given)) throw typeError(name, 'options.options must be a plain object')
+        // A side request carries primitives only: the options go as their JSON text.
+        defineValue(fields, 'options', JSONStringify(given))
+    }
+    const dryRun = ownOption(name, options, 'dryRun')
+    if (dryRun !== undefined && dryRun !== null) {
+        if (typeof dryRun !== 'boolean') throw typeError(name, 'dryRun must be a boolean')
+        defineValue(fields, 'dryRun', dryRun)
+    }
+    return fields
+}
+
+async function authDelete(P, fields) {
+    // `askIn` throws the `FerrobaseError` of an answer with an error.
+    const answer = await askIn(P, sideRequest('auth.delete', newSideHandle(), fields))
+    return { reassigned: answer.reassigned, packages: answer.packages, dryRun: answer.dryRun }
+}
+
+function authApiOf(P) {
+    const admin = ObjectFreeze({
+        __proto__: null,
+        remove(userId, options) {
+            const name = 'auth.admin.remove'
+            checkAuthDelete(name)
+            if (typeof userId !== 'string') throw typeError(name, 'the user id must be a string')
+            const fields = authDeleteFields(name, options, AUTH_REMOVE_KEYS)
+            defineValue(fields, 'self', false)
+            defineValue(fields, 'user', userId)
+            return authDelete(P, fields)
+        },
+    })
+    return ObjectFreeze({
+        __proto__: null,
+        admin,
+        removeSelf(options) {
+            const name = 'auth.removeSelf'
+            checkAuthDelete(name)
+            const fields = authDeleteFields(name, options, AUTH_REMOVE_SELF_KEYS)
+            defineValue(fields, 'self', true)
+            return authDelete(P, fields)
+        },
+    })
 }
 
 /** The error of `config.get`: Rust throws `config_unknown_key: …` as a plain `Error`, and this gives it its `code`. */
@@ -1774,8 +1877,11 @@ function checkScope(name, view) {
     // A seat rule has no view of the database at all: not the module's `db`, not `ctx.db`.
     if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
     // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
-    // A listener call has the same two views.
-    if (view === 'global' && (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener')) {
+    // A listener call has the same two views, and a frame function (`pages.frameAncestors`) has `ctx.admin.db` only.
+    if (
+        view === 'global' &&
+        (callKind === 'route' || callKind === 'rpc' || callKind === 'channelRule' || callKind === 'listener' || callKind === 'frameAncestors')
+    ) {
         throw unavailable(name, IN_A_ROUTE)
     }
     if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
@@ -2389,7 +2495,7 @@ function dbFor(P, kind) {
     if (kind === 'route') return routeStubDb
     if (kind === 'seat') return seatStubDb
     if (kind === 'guard') return P.guardDb
-    if (kind === 'before' || kind === 'beforeCommit') return P.hookDb
+    if (kind === 'before' || kind === 'beforeCommit' || kind === 'offboard') return P.hookDb
     return P.db
 }
 
@@ -2635,9 +2741,11 @@ async function runCall(kind, index, input) {
     if (kind === 'route') return runRoute(entry, context)
     if (kind === 'rpc') return runRpc(entry, context)
     if (kind === 'channelRule') return runChannelRule(entry, context)
+    if (kind === 'frameAncestors') return runFrameAncestors(entry, context)
     if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'listener') return runListener(entry, context)
     if (kind === 'seed') return runSeed(entry, context)
+    if (kind === 'offboard') return runOffboard(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -2655,6 +2763,31 @@ async function runCall(kind, index, input) {
         if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
     }
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
+}
+
+/** `value` and each object and array in it, frozen. `value` comes from `JSON.parse`, so it has no cycle. */
+function deepFreeze(value) {
+    if (value === null || typeof value !== 'object') return value
+    const keys = ReflectOwnKeys(value)
+    for (let i = 0; i < keys.length; i++) deepFreeze(value[keys[i]])
+    return ObjectFreeze(value)
+}
+
+/**
+ * An offboard hook (`hooks.offboard` or `hooks.offboard.before`): `run(ctx)` with `ctx = { user, to, actor, options,
+ * dryRun, self, db }`, where `db` is the hook `Tx` on the transaction of the delete. `options` is frozen. The result is
+ * nothing (`undefined` or `null`) or a plain object of counts; each other value fails the delete. Rust checks the keys
+ * and the counts (ruling C2).
+ */
+async function runOffboard(entry, context) {
+    defineValue(context, 'options', deepFreeze(isPlainObject(context.options) ? context.options : {}))
+    defineValue(context, 'db', entry.P.hookDb)
+    const value = await entry.run(ObjectFreeze(context))
+    if (value === undefined || value === null) return { __proto__: null, result: 'null', record: null }
+    if (!isPlainObject(value)) {
+        throw new TypeErrorConstructor('an offboard hook returns nothing or a plain object of counts')
+    }
+    return { __proto__: null, result: JSONStringify(value), record: null }
 }
 
 /**
@@ -2725,6 +2858,7 @@ export function bind() {
         cron: cronOf(P),
         registries: registriesOf(P),
         routes: routesOf(P),
+        pages: pagesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
         listeners: listenerApiOf(P),
@@ -2740,6 +2874,7 @@ export function bind() {
         db: P.db,
         can: canOf(P),
         authorize: authorizeOf(P),
+        auth: authApiOf(P),
         reject,
         newId,
         log: logOf(P),

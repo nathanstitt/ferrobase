@@ -91,6 +91,7 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
 - **Sessions from a package route:** the route of a package can sign a visitor in, after the visitor proves an email with a code that the server mails, or as the demo user of the package. Such a session has the kind `package` and can do almost nothing in `/api/auth`. See "Sessions from a package route" below.
+- **User delete:** a delete can give the user's rows to another user (`transferTo`), and each package can hand over or clean up in the same transaction (`hooks.offboard`, `RustPackage::offboard`). See "User delete and offboard" below.
 - **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column, whose `_sessions` has no `package` column, whose `_credentials` has no `package_made_at` column, or whose `_route_codes` has no `proof` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
@@ -253,6 +254,55 @@ A superuser, a manager or a user of the first role cannot get the marker (`inval
 cargo run --release -p ferrobase -- auth set-demo --data /tmp/ferrobase-data --user demo@example.test --package demo
 cargo run --release -p ferrobase -- auth set-demo --data /tmp/ferrobase-data --user demo@example.test --clear
 ```
+
+### User delete and offboard
+
+The spec is section 6c of `docs/specs/2026-12-10-auth-1c-design.md`. A user delete keeps the `users` row in the state "deleted" (section 6a). In the same writer transaction, it runs the offboard: the packages hand over or clean up what the leaver owns.
+
+- **Two modes.** Keep (no `transferTo`): the rows of the leaver stay and point at the deleted row. Transfer (`transferTo` is a user id): core writes the new owner into each field that a schema declares as a reassign field. The hooks of the packages run in both modes; in Keep mode `ctx.to` is null.
+- **A reassign field.** Declare it in `schema.ts` with `relation('users', { offboard: 'reassign' })`. Only a single relation to the core collection `users` can have the key; each other use is the schema error `offboard_field_invalid`. The option adds no column, so it needs no migration. Core rewrites each row with a validated update (types, required, unique, relations, change capture) with full authority, with no rules and no hooks. There is no row cap: the writer holds the transaction for the time that the rewrite takes. A unique clash stops the delete with `conflict`. Use the hook, not the declaration, for a table of memberships.
+
+  ```ts
+  tasks: collection({
+      fields: {
+          title: text(),
+          owner: relation('users', { onDelete: 'setNull', offboard: 'reassign' }),
+      },
+  }),
+  ```
+
+- **The order** in the transaction: the `before` hooks of each package (`hooks.offboard.before`, `RustPackage::offboard_before`), the core reassign, the main hooks (`hooks.offboard`, `RustPackage::offboard`), then the state "deleted", the clean-up, the end of the sessions and the event. Each phase runs in package-name order. The leaver is still live while the hooks run. The delete runs no `beforeCommit` hook and no `after` hook.
+- **Fail closed.** A refusal or a failure of any part rolls the whole delete back: no reassign, no package write, no state change, no event.
+- **Dry run.** `dryRun` runs all of the delete, then rolls it back. The answer has the same counts. No event, no session end, and a `jobs.enqueue` of a hook is dropped.
+
+The calls:
+
+- **R44** `DELETE /api/auth/admin/users/{id}?transferTo=<user id>&dryRun=true`, with an optional body `{ "options": {…} }`. A manager with step-up, as before. `options` is one JSON object of at most 4096 bytes, which core does not read: it goes to the hooks and to the event. The answer is 200 `{ reassigned, packages, dryRun }`. `reassigned` maps each `<package>/<collection>.<field>` to the count of rewritten rows; `packages` maps each package to the counts of its hooks. The client call is `auth.admin.remove(id, { transferTo?, options?, dryRun? })`.
+- **R57** `DELETE /api/auth/me?dryRun=true`, with the same optional body: the user deletes the own account. It needs step-up. An impersonation session and an API token get `not_allowed`. It is Keep mode only: `transferTo` is `invalid_request`. The client call is `auth.deleteAccount({ options?, dryRun? })`.
+- **Server code:** `auth.admin.remove(userId, { transferTo?, options?, dryRun? })` and `auth.removeSelf({ options?, dryRun? })` of `ferrobase:server`, in a route, an RPC function or a listener. They act as the user of the call (see "Server code", "The offboard hooks").
+- **The CLI and the control socket:** `ferrobase auth delete-user --user <id or email> [--transfer-to <id or email>] [--options <json>] [--dry-run]`, and the op `user.delete` with `{ user, transfer_to?, options?, dry_run? }`. The command needs a running server: with no server it fails with `offboard_unavailable`, because only the server runs the hooks of the packages.
+- **Seeds:** `ctx.users.delete` and the seed clean-up run the offboard in Keep mode before the purge. A refusal fails the seed step. A seed run starts no Rust package, so a seed delete runs no Rust step.
+
+The new owner must be a user that is not deleted, not disabled, and not the leaver. The delete checks this in its transaction. Core allows a guest; a package can refuse one (mail does).
+
+The event `user.deleted` (R48, superuser) has the detail `{ email, transfer_to, options, reassigned, packages }`, also `self: true` for a self-delete and `via: <package>` for a delete of server code. It commits with the delete or not at all. The record audit log records the reassign and the writes of the hooks: the actor is `system` for R44 and a seed, `cli` for the CLI, the user of the call for `auth.admin.remove`, and the leaver for R57 and `auth.removeSelf`.
+
+The codes:
+
+| Code | Status | When |
+|---|---|---|
+| `transfer_target_invalid` | 400 | The new owner is not a user, is deleted or disabled, or is the leaver |
+| `invalid_request` | 400 | A bad `options` (no object, over 4096 bytes), another query key, a key twice, `transferTo` on R57 |
+| `not_allowed` | 403 | An impersonation session or an API token; server code with no user of the call, or with no right over the target |
+| `reauth_required` | 403 | R57 and `auth.removeSelf` with no fresh step-up proof |
+| `conflict` | 409 | A reassign clashes with a unique index. `error.detail` is `{ field, index, package }` |
+| `offboard_refused` | 409 | A package refused. `error.detail` is `{ package, reason, message }` |
+| `last_owner`, `last_superuser` | 409 | The delete would remove the last owner or the last enabled superuser |
+| `offboard_failed` | 500 | A hook threw, timed out, hit the memory limit or gave bad counts; a Rust step failed. `error.detail` is `{ package }`; the cause goes to the server log only |
+| `server_busy` | 503 | No runtime of the server code is free for the hooks; send the request again |
+| `offboard_unavailable` | 503 | The CLI with no server |
+
+The client calls throw a `FerrobaseError` whose `detail` holds `error.detail`.
 
 ### Behind a reverse proxy
 
@@ -873,6 +923,33 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 - One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
 
 Without `--prebuilt`, `serve` builds the web app and the server bundle at start into `<data>/build`, with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
+
+### A page in a frame of another site
+
+Each HTML answer has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no other site can show the app in a frame. A package can let other sites frame some pages. Server code registers a page pattern and a function while the entry module loads:
+
+```ts
+import { kv, pages } from 'ferrobase:server'
+
+// The origins that may frame the form page of a token, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+```
+
+- **The pattern** is a page path in the grammar of `routes`, with literals and `:name` only. A `*name` is refused, so a sub-path never matches. A pattern whose first segment is `api`, `ws`, `ota`, `assets` or `_test` (any case) is refused. The pattern `/` is refused, because it is the app index. Two patterns of one shape, in one package or in two packages, refuse the load (`frame_conflict`).
+- **The match.** Only the app document of a page path asks the function: a path that is not a file of the build, that the request accepts as HTML (see above). An exact file, an asset, `/api` and `/ws` never ask it. A trailing `/` matches. A path with an encoded `/` (`/p/forms/a%2Fb`) is a 404, not a page. `HEAD` asks the function as `GET` does. A literal segment matches only its own bytes, as in the client router: `/p/%66orms/x` does not match `/p/forms/:token`, and keeps `'none'`. A `:name` matches its decoded value.
+- **One screen for each matched path.** The client router must show only the framable screen at each path that the pattern matches. Do not put other client screens of the same shape under the prefix of the pattern.
+- **The call** is `fn({ params, path }, ctx)`. `params` has the decoded value of each `:name`. `path` is the raw request path, with its percent forms and with no query. `ctx` is `{ params, admin: { db } }`, and the objects are frozen. The call has no user. `ctx.admin.db` has full authority, and the imported `db` throws `unavailable_here`. `kv` works, as in a route. The call takes a place of the routes. It waits at most 1 s for a place and runs at most 2 s (or the route limits, when they are shorter). At most 4 frame calls run at one time in one instance. A page load past this cap calls no function.
+- **The answer** is `'any'` (each origin can frame the page: `frame-ancestors *`), `'none'`, or a list of at most 32 origins (`https://host[:port]` or `http://host[:port]`). The server writes each origin in lowercase, one time. An empty list is `'none'`. An `http` origin is accepted for local development; list `https` origins in production, because a network attacker can change a page of an `http` origin.
+- **The headers.** The server replaces only the `frame-ancestors` part of the policy. Each other byte of `Content-Security-Policy` stays the same. `X-Frame-Options` goes only when the answer lets an origin frame the page. With `'none'` it stays `DENY`.
+- **Fail closed.** A throw, a timeout, no place in time, a value of another shape, more than 32 origins, an answer of more than 16 KiB, one origin that is not valid, a page load past the cap of 4 calls, a refused class-R count and a request with no peer address each give `frame-ancestors 'none'` and `X-Frame-Options: DENY`. The page itself still loads. Each failure of the call logs one warn line `frame_ancestors_failed`.
+- **No cache.** The server calls the function at each load of a matched page. Each such load counts one request in class R (the limit of routes), by the client address of "Behind a reverse proxy" (the forwarded client only behind a trusted proxy). A page that no pattern matches is not counted. `index.html` has `Cache-Control: no-cache`, so a browser asks again, and a 304 carries the policy of now. A removed origin stops at the next load or revalidation.
+- **Signed out in the frame.** The refresh cookie is `SameSite=Strict` and the cookie of the provider flow is `SameSite=Lax`. A browser does not send them in a frame of another site, so the framed page has no session. Make the page work with no user (a public route for its data). An origin of the same site (another subdomain of the same registrable domain) gets the `SameSite=Strict` cookie, so list only origins of other sites, or expect a same-site host to frame a signed-in page.
+- **Only the document that the server sent.** The policy holds for that one document. The server cannot see a navigation of the client router inside the frame. So a page that allows a frame must not link into the rest of the app, and must not offer sign-in.
+- **Messages to the host.** Post a message to the origin of the host page, never to `'*'`: `location.ancestorOrigins[0]` (Chromium and WebKit), else the origin of `document.referrer`. Firefox has no `ancestorOrigins`, so a host page that sends no referrer gets no messages in Firefox. The host page checks `event.origin` and `event.source` of each message.
+- **Scripts and fetch from another site.** `serve` sends no `Cross-Origin-Resource-Policy` header, so a page of another site can load a file of `public/` (for example `/forms-embed.js`) with `<script>`. With a static file, `serve` sends no CORS header, so a `fetch` from another site cannot read the answer. A package route can set its own CORS headers, but routes have no `OPTIONS` method, so only a request that needs no preflight can read its answer.
+- **Development.** `ferrobase dev` calls no frame function, and its HTML has no policy. It refuses each request that a frame of another site sends (`Sec-Fetch-Site: cross-site` gets 403), and each dev answer has `Cross-Origin-Resource-Policy: same-origin`. Test a frame of another site against `ferrobase serve` or `ferrobase test-server`, with or without `--prebuilt`.
+
+The example app has a form at `/p/forms/:token` (`example/app/p/forms/[token].tsx`), the frame function in `example/packages/notes/server/index.ts`, the route `POST /api/notes/embeds` that stores the origins of a token, and the host script `example/public/forms-embed.js`. See also `client/README.md`, "Pages in a frame of another site".
 
 ## Build a native bundle
 
@@ -1580,6 +1657,8 @@ export default defineManifest({
 - `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `ferrobase`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
 - `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
 - A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
+- `routeMemoryMb` (optional) is the memory limit, in MiB, of the runtime of each call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route does). It must be a whole number of at least 1 (else `manifest_field`). With no value, these calls have the memory of a call on a shared thread (16 MiB, `--shared-call-memory-mb`). A value below that memory is raised to it, so these calls never have less memory than another call. Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call. A raised call takes more places of its shared thread: `ceil(routeMemoryMb / call memory)` places, so 48 MiB takes 3 places of 16 MiB. The memory of the calls of a thread together never passes `--shared-thread-memory-mb`. Places go in arrival order: while a raised call waits for its places, the route and function calls that come after it wait behind it, and the calls that came before it do not. When the raised call gets its places, or its wait ends (`routes.waitMs`), the later calls go on. A raised call also has a larger `read.all` (see "Read SQL as a user"). The operator sets the maximum with `--call-memory-max-mb`. The default is 256 MiB, clamped to the memory of the whole places of a thread, `floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb` (96 MiB for a thread of 100 MiB and calls of 16 MiB). A package operation that asks for more is refused with `route_memory_above_maximum`. At the start, a stored package that asks for more gets the maximum, and the log has one `error` line, `route_memory_cut`.
+- `csp` adds to the Content Security Policy of the app HTML. `csp.connectSrc` is a list of at most 16 origins that join `connect-src`, after the sources of `http.csp`, in the order of the packages: `csp: { connectSrc: ['https://api.example.com', 'wss://push.example.com:8443'] }`. Each origin is `https`, `wss`, `http` or `ws`, a host and an optional port, with no path, no `*` and no user. Use `https` and `wss` in production. A bad entry, a duplicate or a 17th entry is the error `manifest_csp`. The server checks each origin again when it makes the policy: an entry that is not valid, or an entry past 16, is not in `connect-src`, and the server logs a warn line (`package_connect_src_dropped`, `package_connect_src_excess`).
 - Each error of a manifest has a code that starts with `manifest_` (for example `manifest_range`, `manifest_path`, `manifest_import`, `manifest_eval` and `manifest_bundle_failed`) and names the package, the file and the field.
 
 The migrations of the packages run in dependency order: a package runs after each peer that is installed, and packages with no order between them run in name order. A migration of a package must follow these rules:
@@ -1950,7 +2029,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id?, demo? })` makes an account. With `demo: true` the user gets the demo marker of the package of the seed (see "Sessions from a package route"), and `password` may be absent: such a user has no password and signs in only through the route of the package. A demo user cannot be a superuser, a manager or a user of `auth.firstRole` (`invalid_target`). A rerun without `demo` clears the marker of this package. A rerun with `demo: true` and no `password` does not remove a password: a password that an earlier run set stays. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id?, demo? })` makes an account. With `demo: true` the user gets the demo marker of the package of the seed (see "Sessions from a package route"), and `password` may be absent: such a user has no password and signs in only through the route of the package. A demo user cannot be a superuser, a manager or a user of `auth.firstRole` (`invalid_target`). A rerun without `demo` clears the marker of this package. A rerun with `demo: true` and no `password` does not remove a password: a password that an earlier run set stays. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It and the clean-up run the offboard of the packages in Keep mode before the purge (see "User delete and offboard"); a refusal of a package fails the seed step, and the user stays. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -2276,6 +2355,13 @@ A Rust package gets a narrow handle to the server pool. The handle cannot replac
 **What a package can address.** A package addresses the core collections, its own, the collections of its required peers and the collections of its installed optional peers. It also addresses a collection that a peer package gave in a data registry that the declaration of the package has. The registry value holds the address as a text, at a depth of 32 or less, and the package that gave the value owns the collection. Any other collection is `collection_not_addressable`. The raw SQL handle does not get the registry rule.
 
 **Files.** `files()` gives `put`, `get`, `open`, `duplicate` and `duplicate_for`. `put` takes a `limit` and uses the smaller of it and `files.maxUploadMb`. A put to a full disk or quota (`StorageFull` or `QuotaExceeded`) is `no_space` (507). It leaves no temp file and no row. An S3 store never gives `no_space`. `duplicate` makes a new unattached file row of the same blob, with the owner of the source. `duplicate_for(record, owner)` does the same, but the new row is `owner`'s: a write as a user attaches only a file of that user, so a copy that a user makes needs it. Each reads the source row and makes the new row in one step, so a row names the blob at all times and a sweep cannot delete it. When the source row is gone, the result is `not_found` and no row is made.
+
+**Offboard.** A Rust package can hand over or clean up the rows of a deleted user (see "Auth", "User delete and offboard"). It implements `RustPackage::offboard_before` (before the core reassign) and `RustPackage::offboard` (after it). Each gets an `OffboardContext` and returns `Result<OffboardCounts, OffboardError>`; the default of each does nothing. The steps run in the delete transaction, in package-name order, with the JS hooks of the same phase. Only an active, started package has a step, so a seed delete runs no Rust step.
+
+- `OffboardContext` gives `user()`, `to()` (`None` in Keep mode), `actor()`, `options()`, `dry_run()`, `self_delete()`, `read(work)` (bound SQL under the layer of the package) and `write(ops)` (validated ops, only on collections that the package can address).
+- Use only the context for data. Each other handle (`PackageData`, `PackageDb`, `Database`, `PackageContext::system`) sends a command to the writer, which runs the step, so the call waits for itself and the writer stops forever.
+- Cause no effect outside the transaction (a mail, a request, a file): a dry run and a failed delete roll it back.
+- `OffboardError::Refused { code, message }` refuses the delete (`offboard_refused`). `OffboardError::Failed` and each refused read or write fail it (`offboard_failed`; the cause goes to the log only). Core checks the counts as for a JS hook (at most 32 keys). A Rust step has no time limit: it is trusted code.
 
 **Changes.** `changes()` gives the handle for sync tokens.
 
@@ -2691,8 +2777,18 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
 - An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
-- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest reads no `domains`, `domain_groups` or `addresses`.
+- A user reads and changes its own `identities` (an address of a mailbox where the user is a writer) and `profiles` (`default_identity`, `notify`). A manager sets `email_name`. A guest and a deleted user read no `identities` (also not one that the server wrote for them), `domains`, `domain_groups` or `addresses`: the rules have the term `aMailUser` (not a guest, and a role that is not empty).
 - The `rule` addresses are the reconciler's: no client writes or deletes one.
+
+**A deleted user.** `Mail::offboard` runs in the transaction of a user delete (see "Auth", "User delete and offboard"; mail spec, section 11.3):
+
+- It deletes the leaver's identities, and each identity that sends from the leaver's personal mailbox or with one of its addresses.
+- It deletes the `rule` addresses of the leaver's personal mailbox.
+- With a new owner (`transferTo`), it moves each `manual` address of the leaver's personal mailbox to the new owner's personal mailbox, so new mail goes there. In Keep mode (also each self-delete), it deletes them, so inbound mail to them is refused as an unknown address.
+- With a new owner, it makes the new owner a direct `owner` of each shared mailbox whose only owner is the leaver. In Keep mode the reconciler then writes `mail_shared_no_owner`.
+- It refuses a guest as the new owner (`offboard_refused`, reason `mail_target_guest`) when the guest would get an address or a mailbox, and a new owner with no personal mailbox (`mail_target_no_mailbox`) when `manual` addresses must move. The whole delete then rolls back.
+- The old mail of the personal mailbox stays, and nobody gets access to it.
+- Its counts (only those that are not zero): `addressesMoved`, `addressesClosed`, `identitiesDeleted`, `mailboxesHandedOver`.
 
 **The store.** The package stores each message one time, as its raw bytes in the files store (see "Files"). Copies of one message in many mailboxes share the blob. The `messages` row of a copy is its index: the headers for a list, the thread, a snippet of 200 characters, the part list, the verdict and `delivered_to`.
 
@@ -5404,6 +5500,7 @@ The imported `db` and `ctx.db` work in these places:
 | A function (`rpc.define`) | Throws `unavailable_here` | The rights of the caller. A read needs the `read` scope of an API token, and a write needs `write`. `ctx.admin.db` has full authority |
 | A function rule of a channel | Throws `unavailable_here` | The rights of the user. A rule has no `ctx.admin` |
 | A listener | Throws `unavailable_here` | The rights of the user of the connection. It throws `unavailable_here` until the call after a successful `ctx.authenticate`. `ctx.admin.db` has full authority |
+| A frame function (`pages.frameAncestors`) | Throws `unavailable_here` | No `ctx.db`: the call has no user. `ctx.admin.db` has full authority |
 
 While a `db.transaction` of the call is open, `db`, `ctx.db` and `ctx.admin.db` throw `unavailable_here`: use `tx`.
 
@@ -5522,6 +5619,8 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 | `limit_exceeded` | The call has too many reads of the log and fetches in flight (past the cap of reads in flight in one call) |
 | `server_error` | A fault of the server; the log has the cause |
 
+`pages.frameAncestors(pattern, fn)` lets other sites frame the page documents whose path matches `pattern`. Like `routes`, it works only while the entry module loads. At each load of a matched page, `serve` calls `fn({ params, path }, { params, admin })` with no user, and the answer (`'any'`, `'none'` or a list of origins) becomes the `frame-ancestors` part of the policy of that page. Each failure gives `'none'`. The full rules are in "A page in a frame of another site".
+
 #### Sessions from a route
 
 A route of a package can sign a visitor in (see "Auth", "Sessions from a package route"). The package needs the capability `sessions`. Two routes do it: one mails a code, one takes the code back and starts the session.
@@ -5628,6 +5727,30 @@ hooks.beforeSeat(({ kind, user, seats }) => {
 - A bundle with a seat rule gives a write runtime to each `db.transaction` and to each write of `users`, as a bundle with a `guard` or a `before` hook does.
 - A Rust package cannot register a seat rule yet (a later item). Its writes of `users` through the data layer are checked against the JS seat rule.
 
+### The offboard hooks
+
+`hooks.offboard(run)` and `hooks.offboard.before(run)` are not hooks of a collection. A user delete (R44, R57, the CLI, server code and seeds) calls them in its transaction (see "Auth", "User delete and offboard"). `offboard.before` runs before core writes the new owner into the reassign fields; `offboard` runs after it. Each phase runs the hooks of all packages in package-name order. A package has at most one hook of each phase: a second is the load error `offboard_twice`.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+// The new owner gets a note that names the leaver. A guest cannot be the new owner.
+hooks.offboard(async (ctx) => {
+    if (ctx.to?.role === 'guest') throw reject('guest_heir', 'a guest cannot take the notes')
+    if (ctx.to === null) return
+    await ctx.db.create('notes/notes', { title: `The notes of ${ctx.user.name}`, private: true, owner: ctx.to.id })
+    return { notesMade: 1 }
+})
+```
+
+- `ctx` is `{ user, to, actor, options, dryRun, self, db }`. `user` is the leaver as the row was before the delete (`id`, `name`, `email`, `username`, `role`); the row is still live. `to` is the new owner (`id`, `name`, `role`), or `null` in Keep mode (always for a self-delete). `actor` is the `Caller` who deletes, or `null` for the CLI and a seed; for `auth.admin.remove` it is the user of the call with the session kind `server`. `options` is the frozen `options` of the request (`{}` when absent). `self` is true for a self-delete. `db` is the `Tx` of the delete transaction, with full authority, as a `before` hook gets. Both phases get the same values.
+- The hook returns nothing or a record of counts, such as `{ addressesMoved: 2 }`: at most 32 keys, each key matches `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to `Number.MAX_SAFE_INTEGER`. The answer of the delete and the event carry the counts of each package under `packages`.
+- `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` with `{ package, reason: code, message }`. A `reject` of a `before` hook of a write of `ctx.db` that the hook does not catch refuses in the same way. Each other throw, a timeout (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit and bad counts give `offboard_failed`; the cause goes to the log only. Nothing of the delete commits.
+- A write of `ctx.db` runs its guards and its `before` hooks. The delete runs no `beforeCommit` hook and no `after` hook: a package that needs work after the commit follows `users` (`deleted` true). `ctx.db` cannot change the guarded `users` columns or read the private auth tables; such a write fails the delete, also when the hook catches the error.
+- `fetch`, `mail`, the timers and the other side requests throw `unavailable_here`. `jobs.enqueue` is held to the commit, so a dry run or a failed delete drops it.
+
+`auth.admin.remove(userId, { transferTo?, options?, dryRun? })` and `auth.removeSelf({ options?, dryRun? })` delete a user as the user of the call, in a route, a function of `rpc.define` and a listener call. The call needs a user of a sign-in session: no user, an API token and an impersonation session get `not_allowed`. `auth.admin.remove` needs a superuser, or a manager whose role is above the target's role (never the own row, never a superuser); it skips step-up, because the route owns the confirmation. `auth.removeSelf` needs the fresh step-up proof of the session of the call (`reauth_required`). In a guard, a hook, an offboard hook, a seat rule, a transaction, a job, `after`, cron and a seed, both throw `unavailable_here`. The answer is that of R44, and the event `user.deleted` has `via: <package>`.
+
 ### Limits and their flags
 
 Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last eight rows) are flags of `ferrobase dev` and `ferrobase test-server` too. `test-server` also reads each limit from the process environment, as `serve` does (`FERROBASE_SERVER_CODE_CALL_LIMIT_MS` for `--call-limit-ms`): a test can raise the limit of a hook that waits for the test. A value that is not valid is refused at the start, with the name of its flag.
@@ -5639,6 +5762,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
 | Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
+| Most memory that a package can give a call of one of its routes or `rpc.define` functions (`routeMemoryMb` of its manifest). A package operation that asks for more is refused. At the start, a stored package that asks for more gets this value, and the log has an `error` line | 256 MiB, or the nearest value from `--shared-call-memory-mb` to the whole places of a thread (`floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A given value must be in that range | `--call-memory-max-mb` |
 | JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
@@ -5881,7 +6005,7 @@ routes.get('/notes/titles', async (request, ctx) => {
   The message names the word, the piece and the byte position. So write `${'notes_notes'}`, not `'notes_notes'`. A CTE, an alias or a column with such a name is refused too. A CTE with another name works, also `SELECT count(*) FROM c`.
 - **Read only.** A write word outside strings and comments is `forbidden_sql` with reason `read_only`. The write words are `INSERT`, `UPDATE`, `DELETE`, `REPLACE` (but not `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`, `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`. Write a column with such a name with `read.field`. The authorizer allows only `SELECT`, a read of a table that a fragment holds, a CTE of the statement, `json_each` and `json_tree` (over a bound value, and also over a column of a fragment, such as a `json` field), and the functions of the allow-list. Each other action is `forbidden_sql`. The statement must be one read-only statement.
 - **One space between pieces.** The server puts one space between each two pieces, so a piece never joins a word, a string or a name of the next piece.
-- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call (16 MiB, `--shared-call-memory-mb`): the server counts the bytes of the JSON text, with each escape (a `"` counts 2 bytes), not the size of the rows in the JS heap, which can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that alone is larger than this bound is `too_many_rows` too. A large result streams.
+- **`read.all(q, { timeoutMs, signal })`** gives all rows, with no fixed row count. The JSON of the answer is bounded by the memory of the call: 16 MiB (`--shared-call-memory-mb`), or the `routeMemoryMb` of the package in a route call or an `rpc.define` call of a package that sets it (see "Packages"). SQLite's `SQLITE_LIMIT_LENGTH` of the read has the same bound. The server counts the bytes of the JSON text, with each escape (a `"` counts 2 bytes), not the size of the rows in the JS heap, which can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`. One row that alone is larger than this bound is `too_many_rows` too. A large result streams, or its package raises `routeMemoryMb`.
 - **`read.stream(q, { timeoutMs, signal, batch })`**, also `` read.stream`…` ``, gives batches of rows of one statement on one cursor. A batch has at most `batch` rows (1 to 1,000, default 500) and at most 1 MiB (one row alone can pass it). A `break` or a throw in the loop closes the statement. One stream at a time is open in a read; a second one is `invalid_request`.
 - **A large route body streams too.** A route body that is larger than the memory of the call must be a `ReadableStream`. Each pull of the stream reads one batch, and the read stays open until the last batch. Do not join the batches into one body: that body can pass the memory of the call, and the route then answers `server_error`. The `fn` of `db.read` stays pending while the stream pulls, and it ends after the last batch (or at `cancel`):
 

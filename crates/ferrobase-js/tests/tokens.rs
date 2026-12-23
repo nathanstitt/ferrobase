@@ -1167,6 +1167,7 @@ fn the_proof_does_not_cross() {
         user: ferrobase_data::test_user(ferrobase_data::test_id("ann"), "member"),
         scopes: None,
         mark: None,
+        session: None,
         recheck: None,
     };
     let request = ferrobase_js::rpc::RpcRequest {

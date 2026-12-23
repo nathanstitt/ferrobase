@@ -61,7 +61,7 @@ fn user(name: &str, role: &str) -> User {
 }
 
 fn identity(name: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 /// The limit of a call is 10 seconds of the held timer: only `advance` ends it.
@@ -396,6 +396,23 @@ fn a_function_rule_reads_with_sql_as_its_user() {
     assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n1), "alice"));
     assert!(!server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "alice"), "the rule of alice hides the note of bob");
     assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "bob"));
+}
+
+/// Ruling 16 of user-sql-read: a function rule keeps the memory of a call (16 MiB) also in a package with
+/// `routeMemoryMb: 64`; only the routes and the functions of `rpc.define` of the package get it. The rule passes only
+/// for the memory of a call (a throw is `false` too, so `true` is the proof).
+#[test]
+fn a_function_rule_keeps_the_memory_of_a_call() {
+    let code = format!(
+        "channels.define('notes.memory', {{ subscribe: async () =>
+    JSON.parse(await __test.request(JSON.stringify({{ op: 'test.memory' }}))).memoryBytes === {}
+}})",
+        support::CALL_MEMORY
+    );
+    let mut raised = bundle(&format!("{PRELUDE}{code}"));
+    raised.route_memory.insert(notes(), 64 * 1024 * 1024);
+    let server = server_on(raised, shared_settings(1, 8));
+    assert!(server.decides("notes.memory", RuleUse::Subscribe, None, "alice"), "a rule of a package with routeMemoryMb: 64");
 }
 
 /// A rule that is not a function, a use with no rule and a name that the table does not have run nothing: the run fails
@@ -967,6 +984,7 @@ rpc.define('crm.publish', async (args) => { try { await channels.publish(args.ch
         grants: ferrobase_data::PackageGrants::app_code([notes(), crm]),
         build_id: "publish".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     };
     let server = server_on(bundle, shared_settings(1, 8));
     let recorder = Recorder::attach(&server);

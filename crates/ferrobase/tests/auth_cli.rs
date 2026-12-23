@@ -179,7 +179,8 @@ fn app_password_cli_lists_and_revokes() {
 
 /// Spec 26.1 and spec 28 `cli_without_server`: `create-user`, `disable` and `settings set` with no server. The rows
 /// have `_seq` and a tombstone as a system write gives; the events have the actor `cli`; a server that starts then
-/// serves the result.
+/// serves the result. `delete-user` needs the server (plan offboard, F7): with none it is `offboard_unavailable`, and
+/// the user stays.
 #[test]
 fn cli_without_server() {
     let data = ferrobase_testlog::private_tempdir();
@@ -190,7 +191,7 @@ fn cli_without_server() {
     let bob_id = bob["user"]["id"].as_str().expect("id").to_string();
     assert_eq!(carol["created"], true);
     ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
-    ok(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], ""));
+    assert_eq!(failed(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], "")), "offboard_unavailable");
     // `--app` gives the settings of the app's package.json on the direct path.
     let app = example_copy();
     ok(&auth(data.path(), &["settings", "set", "requireMfa", "true", "--json", "--app", app.path().to_str().expect("a path")], ""));
@@ -201,14 +202,13 @@ fn cli_without_server() {
             .expect("alice");
         assert!(seq > 0, "the system write gave the row a _seq");
         assert!(disabled);
-        // The delete keeps the row in the state "deleted" (spec 1c, section 6a), as a system write: a new `_seq`.
-        let deleted: (i64, bool, bool, Option<String>) = db
-            .query_row("SELECT _seq, deleted, disabled, email FROM users WHERE id = ?1", [&bob_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        // The refused delete changed nothing.
+        let kept: (bool, bool, Option<String>) = db
+            .query_row("SELECT deleted, disabled, email FROM users WHERE id = ?1", [&bob_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .expect("bob stays");
-        assert!(deleted.0 > 0, "the system write gave the row a _seq");
-        assert_eq!((deleted.1, deleted.2, deleted.3), (true, true, None), "the delete is the state deleted");
+        assert_eq!(kept, (false, false, Some("bob@example.test".to_string())), "bob is live");
         let actors: Vec<(String, Option<String>)> = db
             .prepare("SELECT event, actor FROM _auth_events ORDER BY id")
             .expect("events")
@@ -216,14 +216,20 @@ fn cli_without_server() {
             .expect("events")
             .collect::<rusqlite::Result<_>>()
             .expect("events");
-        for name in ["password.set", "user.disabled", "user.deleted", "mfa.required_changed"] {
+        for name in ["password.set", "user.disabled", "mfa.required_changed"] {
             let rows: Vec<_> = actors.iter().filter(|(event, _)| event == name).collect();
             assert!(!rows.is_empty(), "{name}: {actors:?}");
             assert!(rows.iter().all(|(_, actor)| actor.as_deref() == Some("cli")), "{name}: {actors:?}");
         }
+        assert!(actors.iter().all(|(event, _)| event != "user.deleted"), "no delete: {actors:?}");
     }
     let server = start_app(app.path(), data.path());
     assert!(data.path().join("control.sock").exists(), "the server made the control socket");
+    // The positive control: beside the server, the same delete runs.
+    ok(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], ""));
+    let deleted: bool =
+        read_db(data.path()).query_row("SELECT deleted FROM users WHERE id = ?1", [&bob_id], |row| row.get(0)).expect("bob");
+    assert!(deleted, "the delete is the state deleted");
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "carol@example.test", "password": PASSWORD}));
     assert_eq!(status, 200, "{body}");
     // The org setting of the CLI: carol has no enrolment, so she must enrol (spec 19.1, rule 2).
@@ -606,6 +612,33 @@ fn cli_token_beside_server() {
     let text = String::from_utf8(plain.stdout).expect("text");
     let (status, _) = get_with(&format!("http://127.0.0.1:{}/api/auth/me", server.port()), text.trim());
     assert_eq!(status, 200);
+}
+
+/// Plan offboard, D4 and rulings C1, C2, C5: `delete-user` beside a server takes `--transfer-to` (an email, which the
+/// op resolves), `--options` and `--dry-run`, and prints the counts. A dry run changes nothing; an unknown target is
+/// `transfer_target_invalid`; `--options` that are no JSON object are refused.
+#[test]
+fn the_socket_op_and_the_cli_take_transfer_to() {
+    let data = ferrobase_testlog::private_tempdir();
+    let _server = start_app(Path::new(EXAMPLE), data.path());
+    let leaver = create(data.path(), "leaver@example.test", "member")["user"]["id"].as_str().expect("id").to_string();
+    create(data.path(), "heir@example.test", "member");
+    let deleted = |id: &str| -> bool {
+        read_db(data.path()).query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0)).expect("a user")
+    };
+    let base = ["delete-user", "--user", "leaver@example.test", "--transfer-to", "heir@example.test", "--json"];
+    let dry = ok(&auth(data.path(), &[&base[..], &["--dry-run", "--options", r#"{"keep":true}"#]].concat(), ""));
+    assert_eq!(dry, json!({"reassigned": {}, "packages": {}, "dryRun": true}));
+    assert!(!deleted(&leaver), "the dry run changed nothing");
+    let unknown = ["delete-user", "--user", "leaver@example.test", "--transfer-to", "nobody@example.test", "--json"];
+    assert_eq!(failed(&auth(data.path(), &unknown, "")), "transfer_target_invalid");
+    assert_eq!(failed(&auth(data.path(), &[&base[..], &["--options", "[1]"]].concat(), "")), "invalid_request");
+    assert!(!deleted(&leaver));
+    assert_eq!(ok(&auth(data.path(), &base, "")), json!({"reassigned": {}, "packages": {}, "dryRun": false}));
+    assert!(deleted(&leaver));
+    let events = ok(&auth(data.path(), &["events", "--event", "user.deleted", "--json"], ""));
+    let detail = &events["events"][0]["detail"];
+    assert_eq!(detail["transfer_to"].as_str().map(str::len), Some(26), "the id of the heir: {events}");
 }
 
 /// An enrolment of the user `id` with 10 recovery codes, written with no server (a test fixture: the values are not a
@@ -1051,10 +1084,12 @@ fn cli_last_superuser_without_server() {
     for args in [
         &["set-superuser", "--user", "root@example.test", "--off", "--json"][..],
         &["disable", "--user", "root@example.test", "--json"][..],
-        &["delete-user", "--user", "root@example.test", "--json"][..],
     ] {
         assert_eq!(failed(&auth(data.path(), args, "")), "last_superuser", "{args:?}");
     }
+    // A delete needs the server (plan offboard, F7): it is refused before any check of the last superuser.
+    let args = ["delete-user", "--user", "root@example.test", "--json"];
+    assert_eq!(failed(&auth(data.path(), &args, "")), "offboard_unavailable");
     made("second@example.test");
     ok(&auth(data.path(), &["disable", "--user", "root@example.test", "--json"], ""));
 }

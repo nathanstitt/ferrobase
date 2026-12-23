@@ -511,6 +511,59 @@ declare module 'ferrobase:server' {
         readonly db: Db
     }
 
+    /** The leaver of a user delete, as its `users` row was before the delete. */
+    export interface OffboardUser {
+        readonly id: string
+        readonly name: string
+        readonly email: string | null
+        readonly username: string | null
+        readonly role: string
+    }
+
+    /** The new owner of the leaver's rows. */
+    export interface OffboardTarget {
+        readonly id: string
+        readonly name: string
+        readonly role: string
+    }
+
+    /**
+     * The counts that an offboard hook can return, such as `{ addressesMoved: 2 }`: at most 32 keys, each key matches
+     * `^[a-z][a-zA-Z0-9_]{0,31}$`, each value is a whole number from 0 to `Number.MAX_SAFE_INTEGER`.
+     */
+    export type OffboardCounts = Readonly<Record<string, number>>
+
+    /** The context of an offboard hook (`hooks.offboard`, `hooks.offboard.before`). Both phases get the same values. */
+    export interface OffboardContext {
+        /** The leaver, as the row was before the delete. The row is still live while the hooks run. */
+        readonly user: OffboardUser
+        /** The new owner of the declared rows; null when the delete keeps them (always for a self-delete). */
+        readonly to: OffboardTarget | null
+        /**
+         * The user who deletes; null for the CLI and the system (a seed). For a delete by `auth.admin.remove` of server
+         * code it is the user of the calling route with the session kind `server`.
+         */
+        readonly actor: Caller | null
+        /** The options of the request, which core does not read; `{}` when it has none. Frozen. */
+        readonly options: Readonly<Record<string, unknown>>
+        /** True for a dry run: all of the delete runs, then it rolls back. */
+        readonly dryRun: boolean
+        /** True when the leaver deletes the own account. */
+        readonly self: boolean
+        /** The transaction of the delete, with full authority (as the `db` of a `before` hook). */
+        readonly db: Tx
+    }
+
+    /** An offboard hook: it returns nothing or the counts of what it did. */
+    export type OffboardRun = (context: OffboardContext) => OffboardCounts | null | void | Promise<OffboardCounts | null | void>
+
+    /** The answer of a user delete: the rewritten rows of each declared field, the counts of each package, the dry run mark. */
+    export interface DeleteAnswer {
+        readonly reassigned: Readonly<Record<string, number>>
+        readonly packages: Readonly<Record<string, OffboardCounts>>
+        readonly dryRun: boolean
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
@@ -536,6 +589,29 @@ declare module 'ferrobase:server' {
          * hook, other pending work of that hook that calls `db`, `kv` or a timer gets `unavailable_here`.
          */
         beforeSeat(run: Run<SeatContext>): void
+        /**
+         * The offboard hook of the package: a user delete (an admin delete, a self-delete, a seed delete) calls it in its
+         * transaction, after core wrote the new owner into each field that a schema declares with `offboard: 'reassign'`
+         * and before the users row becomes deleted. `offboard.before(run)` registers a hook that runs before that rewrite.
+         * Each phase runs the hooks of all packages in package-name order. A package has at most one hook of each phase
+         * (a second is the load error `offboard_twice`).
+         *
+         * `throw reject(code, message)` refuses the delete: the caller gets `offboard_refused` (409) with the package, the
+         * reason and the message. A `reject` that a `before` hook of a write of `ctx.db` throws, and that this hook does not
+         * catch, refuses the delete the same way, with the reason of that hook. Each other throw, a timeout
+         * (`--transaction-hook-limit-ms`, `--hook-wall-limit-ms`), the memory limit, and a return value that is not
+         * nothing or a record of counts fail the delete with `offboard_failed` (500); the cause goes to the log only.
+         * Either way nothing of the delete commits.
+         *
+         * The writes of `ctx.db` run their guards and `before` hooks; the delete runs no `beforeCommit` and no `after`
+         * hook. `ctx.db` cannot change the guarded `users` columns or read the private auth tables. `fetch`, `mail`, the
+         * timers and the other side requests throw `unavailable_here`; `jobs.enqueue` is held to the commit, so a dry run
+         * drops it.
+         */
+        offboard: {
+            (run: OffboardRun): void
+            before(run: OffboardRun): void
+        }
         after<A extends Address>(collection: A, operation: 'create', run: Run<AfterCreateContext<NoInfer<A>>>): void
         after<A extends Address>(collection: A, operation: 'update', run: Run<AfterUpdateContext<NoInfer<A>>>): void
         after<A extends Address>(collection: A, operation: 'delete', run: Run<AfterDeleteContext<NoInfer<A>>>): void
@@ -720,6 +796,45 @@ declare module 'ferrobase:server' {
         put: RouteRegistration
         patch: RouteRegistration
         delete: RouteRegistration
+    }
+
+    /** The request of a page document for a `pages.frameAncestors` function. */
+    export interface FrameRequest {
+        /** The decoded value of each `:name` of the pattern. */
+        readonly params: Readonly<Record<string, string>>
+        /** The raw path of the request: the percent forms stay, and the query is not in it. */
+        readonly path: string
+    }
+    /**
+     * The context of a `pages.frameAncestors` function. It has no user. `admin.db` has full authority; the module's `db`
+     * throws `unavailable_here` in the call.
+     */
+    export interface FrameContext {
+        readonly params: Readonly<Record<string, string>>
+        /** Full authority, as `ctx.admin.db` of a route. The visitor of the page has no session, so no `ctx.db` acts for a user. */
+        readonly admin: { readonly db: AdminDb }
+    }
+    /**
+     * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins
+     * (`https://host[:port]` or `http://host[:port]`; no `*`, no user, no path, query or fragment). An empty list is
+     * `'none'`.
+     */
+    export type FrameAncestorsAnswer = 'any' | 'none' | readonly string[]
+    /**
+     * The frame policy of the page documents of the app (not of `/api`, files or assets). `pattern` is a page path in the
+     * grammar of `routes` with literals and `:name` only: a `*name` is refused, so a sub-path never matches. A pattern whose
+     * first segment is `api`, `ws`, `ota`, `assets` or `_test` is refused, and so is `/` (the app index). A literal segment
+     * matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`). Two patterns of one shape, in one package or in
+     * two packages, refuse the load (`frame_conflict`). It works only while the entry module loads.
+     *
+     * The server calls `fn` at each load of a page document whose path matches. A throw, a timeout, an answer of another
+     * shape, or one origin that is not valid gives `'none'` (the page cannot be framed).
+     */
+    export const pages: {
+        frameAncestors(
+            pattern: string,
+            fn: (request: FrameRequest, ctx: FrameContext) => FrameAncestorsAnswer | Promise<FrameAncestorsAnswer>,
+        ): void
     }
 
     /** The context of a function of `rpc.define`. It has no `params` and no `route`: a call is no request. */
@@ -1254,6 +1369,32 @@ declare module 'ferrobase:server' {
         record: Readonly<Rec<NoInfer<A>>> | Readonly<New<NoInfer<A>>>,
         set?: Readonly<Partial<New<NoInfer<A>>>>
     ): Promise<void>
+
+    /**
+     * User deletes as the user of the call: in a route call, a function of `rpc.define` and a listener call. The call needs
+     * a user of a sign-in session; a call with no user, an API token and an impersonation session get `not_allowed`. In a
+     * guard, a hook, an offboard hook, a seat rule, a transaction, a job, `after`, cron and a seed, each throws
+     * `unavailable_here`. The answer is that of R44. The errors are those of R44 and R57: `not_allowed`,
+     * `transfer_target_invalid`, `offboard_refused` (with `reason`), `offboard_failed`, `last_owner`, `last_superuser`,
+     * `invalid_request`, `server_busy`.
+     */
+    export const auth: {
+        readonly admin: {
+            /**
+             * Deletes the user `userId`. The user of the call must be a superuser, or a manager whose role is above the
+             * target's role (never the own row, never a superuser). No step-up: the route owns the confirmation.
+             */
+            remove(
+                userId: string,
+                options?: { readonly transferTo?: string; readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }
+            ): Promise<DeleteAnswer>
+        }
+        /**
+         * Deletes the account of the user of the call (keep mode: no `transferTo`). The session of the call needs a fresh
+         * step-up proof (`reauth_required` otherwise). The last owner and the last superuser cannot.
+         */
+        removeSelf(options?: { readonly options?: Readonly<Record<string, unknown>>; readonly dryRun?: boolean }): Promise<DeleteAnswer>
+    }
 
     /** The error that rejects a write: `throw reject('last_owner', 'A project needs one owner', { field: 'role' })`. */
     export function reject(code: string, message: string, options?: { readonly field?: string }): Error & {

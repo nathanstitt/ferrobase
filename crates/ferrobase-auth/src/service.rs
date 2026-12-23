@@ -340,6 +340,9 @@ pub struct Auth {
     secrets: Secrets,
     /// The ops of another part of the server, set once at its start (1e-6 ruling 21).
     extra_ops: std::sync::OnceLock<Arc<dyn crate::control::ExtraOps>>,
+    /// Where the offboard steps of a user delete come from (plan offboard, F6, F7). A new generation of server code or a
+    /// new start of the packages sets it again. `None`: no user delete runs (`offboard_unavailable`).
+    offboard: RwLock<Option<Arc<dyn ferrobase_data::OffboardSource>>>,
     /// The keys that an admin write must not change, set once when the service is the auth of an org of a shard
     /// ([`Auth::supervise`]). Empty when unset.
     held_keys: std::sync::OnceLock<BTreeSet<String>>,
@@ -557,6 +560,7 @@ impl Auth {
             outbox: Arc::default(),
             secrets,
             extra_ops: std::sync::OnceLock::new(),
+            offboard: RwLock::new(None),
             held_keys: std::sync::OnceLock::new(),
             session_packages: Mutex::default(),
             data,
@@ -769,6 +773,36 @@ impl Auth {
     /// The extra ops, if a hook was set.
     pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
         self.extra_ops.get()
+    }
+
+    /// Sets where the offboard steps of a user delete come from (plan offboard, F6). A later call replaces the source: a
+    /// new generation of server code or a new start of the packages gives a new one.
+    pub fn set_offboard(&self, source: Arc<dyn ferrobase_data::OffboardSource>) {
+        *self.offboard.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    /// Removes the source of the offboard steps, so that each user delete is `offboard_unavailable`. Only in a build with
+    /// the feature `test-support`: a server never goes back to no source.
+    #[cfg(feature = "test-support")]
+    pub fn clear_offboard(&self) {
+        *self.offboard.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The offboard steps of one user delete. The lock ends before the source makes the plan: the plan can wait for a
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// `offboard_unavailable` (503) with no source (F7: the CLI with no server), `server_busy` (503) when no runtime of the
+    /// server code is free in time (F2).
+    pub(crate) fn offboard_plan(&self) -> AuthResult<ferrobase_data::OffboardPlan> {
+        let source = self.offboard.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let source = source.ok_or_else(|| {
+            AuthError::new("offboard_unavailable", 503, "start the server: a user delete runs the offboard of the packages")
+        })?;
+        source.plan().map_err(|ferrobase_data::Busy| {
+            AuthError::new("server_busy", 503, "no runtime of the server code is free for the offboard; send the request again")
+        })
     }
 
     /// Makes the service the auth of an org of a shard (plan 9-1, ruling 3), once (a second call is ignored and gives

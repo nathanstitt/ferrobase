@@ -382,6 +382,7 @@ impl Scene {
             user: ferrobase_data::test_user(ferrobase_data::test_id("ann"), "member"),
             scopes: None,
             mark: None,
+            session: None,
             recheck: None,
         };
         let request = ferrobase_js::rpc::RpcRequest {
@@ -461,6 +462,7 @@ impl Scene {
             user: ferrobase_data::test_user(ferrobase_data::test_id("ann"), "member"),
             scopes: None,
             mark: None,
+            session: None,
             recheck: None,
         };
         let request = ferrobase_js::rpc::RpcRequest {
@@ -753,7 +755,7 @@ impl Scene {
     /// The function `name` of an rpc call of `user` (with its session values) and no arguments.
     async fn rpc_as(&self, name: &str, user: ferrobase_data::User) -> Value {
         let found = self.pool.find_function(name).expect("the function");
-        let identity = ferrobase_js::RouteIdentity { user, scopes: None, mark: None, recheck: None };
+        let identity = ferrobase_js::RouteIdentity { user, scopes: None, mark: None, session: None, recheck: None };
         let request = ferrobase_js::rpc::RpcRequest {
             args: Value::Null,
             call_id: "call-1".to_string(),

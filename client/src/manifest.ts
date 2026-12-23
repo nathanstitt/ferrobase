@@ -46,6 +46,12 @@ export interface ManifestDefinition {
         /** Sessions that a route of the package starts: the roles of `start`, the role of a new user, the demo start. */
         sessions?: SessionsCapability
     }
+    /**
+     * Additions to the Content Security Policy of the app HTML. `connectSrc`: at most 16 origins
+     * (`https://api.example.com`, `wss://push.example.com:8443`) that join `connect-src`. Each origin is https, wss,
+     * http or ws, a host and an optional port, with no path and no `*`. Use https and wss in production.
+     */
+    csp?: { connectSrc?: string[] }
     client?: {
         /** The directory of the routes. Default `routes` when the directory exists. */
         routes?: string
@@ -61,6 +67,14 @@ export interface ManifestDefinition {
         slots?: Record<string, SlotEntryDefinition | SlotEntryDefinition[]>
     }
     nativeModules?: string[]
+    /**
+     * The memory limit of the call of each route and `rpc.define` function of the package, in MiB: a whole number of at
+     * least 1. Jobs, `after` hooks, registry functions, listeners and channel function rules keep the memory of a call.
+     * Without it, a route call has the memory of a call (`--shared-call-memory-mb`, 16 MiB by default). The server
+     * refuses an install or a change above `--call-memory-max-mb` (256 by default); a stored package above it gets that
+     * maximum. A call with more memory takes more of the call places of its thread.
+     */
+    routeMemoryMb?: number
 }
 
 /** Gives the types of a manifest and returns it: the default export of `manifest.ts`. */

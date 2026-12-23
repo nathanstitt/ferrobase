@@ -87,7 +87,7 @@ fn user(name: &str, role: &str) -> User {
 
 /// A caller with the role `role`, signed in with a session, with no recheck.
 fn caller(name: &str, role: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, role), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, role), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {

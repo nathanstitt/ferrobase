@@ -105,6 +105,7 @@ fn bundle(notes: &str, crm: &str, grants: PackageGrants) -> Bundle {
         grants,
         build_id: "capabilities".to_string(),
         step_modules: Default::default(),
+        route_memory: Default::default(),
     }
 }
 

@@ -79,6 +79,9 @@ pub(crate) enum SideKind {
     /// `ctx.auth.sessions.start` (the package-sessions design, R13): a session of the kind `package`. Served only in a
     /// route call, outside a transaction, before the answer, one time for each call.
     AuthSessionsStart,
+    /// `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6): a user delete as the user of the
+    /// call. Served only in a route call, a call of `rpc.define` and a listener call.
+    AuthDelete,
     /// The `signal` of a statement of `ctx.db.read` aborted (ruling 2 of plan user-sql-read): interrupts the statement of
     /// that read of the call that works now. Served at once, also while a request of the read waits.
     ReadCancel,
@@ -136,6 +139,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "auth.events" => Some(SideKind::AuthEvents),
         "auth.users.ensure" => Some(SideKind::AuthUsersEnsure),
         "auth.sessions.start" => Some(SideKind::AuthSessionsStart),
+        "auth.delete" => Some(SideKind::AuthDelete),
         "read.cancel" => Some(SideKind::ReadCancel),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
@@ -181,6 +185,7 @@ impl SideKind {
             SideKind::AuthEvents => "auth.events",
             SideKind::AuthUsersEnsure => "auth.users.ensure",
             SideKind::AuthSessionsStart => "auth.sessions.start",
+            SideKind::AuthDelete => "auth.delete",
             SideKind::ReadCancel => "read.cancel",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
@@ -220,6 +225,7 @@ impl SideKind {
                 | SideKind::AuthEvents
                 | SideKind::AuthUsersEnsure
                 | SideKind::AuthSessionsStart
+                | SideKind::AuthDelete
                 | SideKind::ReadCancel
         )
     }
@@ -237,6 +243,7 @@ impl SideKind {
                 | SideKind::AuthEvents
                 | SideKind::AuthUsersEnsure
                 | SideKind::AuthSessionsStart
+                | SideKind::AuthDelete
                 | SideKind::PushSend
                 | SideKind::FilesPut
                 | SideKind::FilesGet
@@ -279,6 +286,8 @@ impl SideKind {
             SideKind::AuthEvents => false,
             // An ensure and a start write through the single writer, which an open transaction of the call holds (R11).
             SideKind::AuthUsersEnsure | SideKind::AuthSessionsStart => true,
+            // A delete is a write: a transaction that waits for it holds the writer that the delete needs.
+            SideKind::AuthDelete => true,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing | SideKind::TestProof => false,
         }
@@ -586,6 +595,8 @@ pub(crate) struct SideContext {
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
     /// The sessions service of `ctx.auth` (the package-sessions design); `None` when none is attached to the pool.
     pub(crate) sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
+    /// The user delete that `auth.delete` uses; `None` when none is attached to the pool.
+    pub(crate) auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
     /// The cancels of the open reads of the call (`read.cancel`, ruling 2 of plan user-sql-read): the reads of this call
     /// only, never a read that a request names by another table.
     pub(crate) reads: crate::user_reads::ReadCancels,
@@ -710,6 +721,10 @@ impl Side {
                 Err(answer) => self.answer_now(request, answer),
             },
             Some(SideKind::AuthSessionsStart) => match crate::package_sessions::prepare_start(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthDelete) => match crate::auth_delete::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -1007,6 +1022,7 @@ mod tests {
             seq: None,
             auth_events: None,
             sessions: None,
+            auth_delete: None,
             reads: crate::user_reads::ReadCancels::default(),
         }
     }

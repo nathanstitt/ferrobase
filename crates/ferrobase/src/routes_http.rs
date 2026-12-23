@@ -284,7 +284,16 @@ pub(crate) fn binding_recheck_of(authenticator: Arc<dyn Authenticator>, binding:
 /// The identity of a route caller from the identity of the authenticator.
 pub(crate) fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
     let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-    RouteIdentity { user: identity.user, scopes, mark: identity.mark, recheck }
+    let session = session_of(&identity.binding);
+    RouteIdentity { user: identity.user, scopes, mark: identity.mark, session, recheck }
+}
+
+/// The id of the session row of `binding`; `None` for an API token.
+pub(crate) fn session_of(binding: &Binding) -> Option<String> {
+    match binding {
+        Binding::Session(id) => Some(id.clone()),
+        Binding::ApiToken(_) => None,
+    }
 }
 
 /// The caller of a token as it is now. Each refusal of the authenticator (an ended session, a disabled user, an actor who
