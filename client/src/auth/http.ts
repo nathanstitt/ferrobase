@@ -280,6 +280,26 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The first field of `body` that a session answer must have and that is missing or of the wrong type (`accessToken`,
+ * `expiresAt`, `refreshToken`, `user.id`, `session.id`), or null when `body` is a session answer. It names the field only:
+ * a session answer holds live tokens, so no message prints the value.
+ */
+export function sessionAnswerProblem(body: unknown): string | null {
+    if (!isObject(body)) return 'the answer'
+    if (typeof body.accessToken !== 'string') return 'accessToken'
+    if (typeof body.expiresAt !== 'number') return 'expiresAt'
+    if (!(body.refreshToken === undefined || typeof body.refreshToken === 'string')) return 'refreshToken'
+    if (!isObject(body.user) || typeof body.user.id !== 'string') return 'user.id'
+    if (!isObject(body.session) || typeof body.session.id !== 'string') return 'session.id'
+    return null
+}
+
+/** True when `body` has the fields of a session answer that the client reads ({@link sessionAnswerProblem}). */
+export function isSessionAnswer(body: unknown): body is SessionAnswer {
+    return sessionAnswerProblem(body) === null
+}
+
+/**
  * Calls a route of `base` (the server's URL) and gives the parsed body (null for 204). An error answer throws a
  * FerrobaseError with its code; an answer that is not JSON throws `invalid_message`. A failure of the network rejects as
  * `fetch` does (a `TypeError`), so that the caller can tell it from an answer. A request that has no whole answer after

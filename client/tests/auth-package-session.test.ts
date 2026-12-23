@@ -178,5 +178,20 @@ describe('a session of the kind package', () => {
         await expect(auth.adoptSession({ accessToken: 'a' } as unknown as SessionAnswer)).rejects.toThrow(TypeError)
         expect(auth.state).not.toBe('signedIn')
         expect(() => server.adopt(pending as unknown as SessionAnswer)).toThrow(TypeError)
+        // The message names the field, and never prints the answer: it holds live tokens.
+        const secret = 'fb_rt_a-live-secret'
+        const noSession = { accessToken: secret, expiresAt: 0, refreshToken: secret, user: { id: 'u' } }
+        const runs: (() => unknown)[] = [() => server.adopt(noSession as unknown as SessionAnswer), () => auth.adoptSession(noSession as unknown as SessionAnswer)]
+        for (const run of runs) {
+            const thrown = await Promise.resolve()
+                .then(run)
+                .then(
+                    () => null,
+                    (error: unknown) => error
+                )
+            expect(thrown).toBeInstanceOf(TypeError)
+            expect((thrown as TypeError).message).toContain('session.id')
+            expect((thrown as TypeError).message).not.toContain(secret)
+        }
     })
 })

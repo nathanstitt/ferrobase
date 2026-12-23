@@ -15,6 +15,8 @@ import {
     callRoute,
     errorCodeOf,
     type EventPage,
+    isSessionAnswer,
+    sessionAnswerProblem,
     type InviteView,
     type PendingAnswer,
     type Proof,
@@ -276,20 +278,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function malformed(what: string): FerrobaseError {
     return new FerrobaseError('invalid_message', `The server's answer has no valid ${what}`)
-}
-
-/** True when `body` has the fields of a session answer that this module reads. */
-function isSessionAnswer(body: unknown): body is SessionAnswer {
-    return (
-        isObject(body) &&
-        typeof body.accessToken === 'string' &&
-        typeof body.expiresAt === 'number' &&
-        (body.refreshToken === undefined || typeof body.refreshToken === 'string') &&
-        isObject(body.user) &&
-        typeof body.user.id === 'string' &&
-        isObject(body.session) &&
-        typeof body.session.id === 'string'
-    )
 }
 
 /** The session answer in `body`, checked for the fields that this module reads. */
@@ -770,8 +758,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
         },
         async adoptSession(answer) {
-            if (!isSessionAnswer(answer)) {
-                throw new TypeError('auth.adoptSession: the answer is not a session answer {accessToken, expiresAt, user, session}')
+            const problem = sessionAnswerProblem(answer)
+            if (problem !== null) {
+                throw new TypeError(`auth.adoptSession: not a session answer: ${problem} is missing or of the wrong type`)
             }
             await signedInWith(answer, generation)
         },

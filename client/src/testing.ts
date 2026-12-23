@@ -3,7 +3,7 @@
 // own, a clock that the test moves and the control routes below `/_test/`.
 import { type ChildProcess, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import type { SessionAnswer } from './auth/http.ts'
+import { isSessionAnswer, type SessionAnswer, sessionAnswerProblem } from './auth/http.ts'
 
 /** A running `ferrobase test-server`. */
 export interface TestServer {
@@ -253,23 +253,14 @@ function signedIn(url: string, path: string, answer: unknown): SignedIn {
     return { id, token, fetch: bearerFetch(url, token) }
 }
 
-function isSessionAnswer(answer: unknown): answer is SessionAnswer {
-    if (typeof answer !== 'object' || answer === null) return false
-    const { accessToken, refreshToken, user, session } = answer as Record<string, unknown>
-    return (
-        typeof accessToken === 'string' &&
-        (refreshToken === undefined || typeof refreshToken === 'string') &&
-        typeof user === 'object' &&
-        user !== null &&
-        typeof (user as Record<string, unknown>).id === 'string' &&
-        typeof session === 'object' &&
-        session !== null
-    )
-}
-
-/** The session of `answer` on the server at `url` (`TestServer.adopt`). An answer of another shape throws `TypeError`. */
+/**
+ * The session of `answer` on the server at `url` (`TestServer.adopt`). An answer of another shape throws `TypeError`,
+ * which names the field and never the value (the answer holds live tokens).
+ */
 function adopted(url: string, answer: unknown): AdoptedSession {
-    if (!isSessionAnswer(answer)) throw new TypeError(`adopt: not a session answer: ${JSON.stringify(answer)}`)
+    if (!isSessionAnswer(answer)) {
+        throw new TypeError(`adopt: not a session answer: ${sessionAnswerProblem(answer)} is missing or of the wrong type`)
+    }
     return {
         id: answer.user.id,
         token: answer.accessToken,
