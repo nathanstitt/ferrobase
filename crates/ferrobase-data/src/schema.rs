@@ -23,7 +23,8 @@ use crate::{
 /// The `formatVersion` of the compiled schema that this crate reads. Format 5 holds the additions of two
 /// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
 /// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
-/// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
+/// `{"_session": "mfa"}`, `{"_session": "kind"}`, `{"_session": "package"}` and `{"_session": "reason"}` of a rule (1c
+/// spec section 22a; the last two from the package-sessions plan). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
 /// `thumbs` (part 1e-2).
 pub const FORMAT_VERSION: u64 = 6;

@@ -166,7 +166,7 @@ const OPERAND: &str = r#"an operand is a literal, {"_field": name} or {"_user": 
 
 const USER_KEYS_MESSAGE: &str = r#""_user" takes "id" or "role""#;
 
-const SESSION_KEYS_MESSAGE: &str = r#""_session" takes "mfa" or "kind""#;
+const SESSION_KEYS_MESSAGE: &str = r#""_session" takes "mfa", "kind", "package" or "reason""#;
 
 /// The entries of an object, sorted by key as text: the order of `And` does not depend on the text. A
 /// key that appears twice is refused.
@@ -261,7 +261,8 @@ fn read_user(value: &Json) -> Result<Expr, String> {
     Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::And(parts) })
 }
 
-/// `{"mfa": {operators}, "kind": {operators}}`: the operators hold for that value of the session (1c spec section 22a).
+/// `{"mfa": {operators}, "kind": {operators}}` (also `package` and `reason`): the operators hold for that value of the
+/// session (1c spec section 22a).
 fn read_session(value: &Json) -> Result<Expr, String> {
     let entries = match value {
         Json::Object(entries) if !entries.is_empty() => entries,

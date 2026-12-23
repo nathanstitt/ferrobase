@@ -507,6 +507,16 @@ describe('session values (spec 1c, section 22a)', () => {
             void filter
             // @ts-expect-error no ordering on a session value
             void lt(session.kind, 'z')
+            // @ts-expect-error no ordering on session.package
+            void lt(session.package, 'z')
+            // @ts-expect-error no ordering on session.reason
+            void lt(session.reason, 'z')
+            // @ts-expect-error session.package is a text, not a number
+            void eq(session.package, 1)
+            // The positive controls: a text, and `package` as a kind.
+            void eq(session.package, 'demo')
+            void ne(session.reason, 'support')
+            void eq(session.kind, 'package')
             // The positive controls: a rule part holds either; a plain expression is a RuleExpr and a FilterExpr.
             const part: RuleExpr | SessionExpr = eq(session.mfa, true)
             const plain: FilterExpr = eq(user.id, 'x')

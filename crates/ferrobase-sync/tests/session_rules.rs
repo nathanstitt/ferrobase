@@ -174,6 +174,86 @@ async fn impersonation_rule_values() {
     assert_eq!(kinds(&mut person, "p", "proved").await.len(), 4, "the positive control: a user session with mfa");
 }
 
+/// The package-sessions plan, Task 2: one readable row for each of the rules on `session.package`, `session.reason` and
+/// `session.kind = 'package'`. `demo` passes a package session of `demo`, `bare` a session with no package, `helped` a
+/// package session with the reason `support`, and `packaged` any package session.
+const PACKAGE_SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "demo": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "_session": { "package": { "_eq": "demo" } } }, "create": {}, "update": null, "delete": null }
+        },
+        "bare": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "_session": { "package": { "_is_null": true } } }, "create": {}, "update": null, "delete": null }
+        },
+        "helped": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "_session": { "reason": { "_eq": "support" } } }, "create": {}, "update": null, "delete": null }
+        },
+        "packaged": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "_session": { "kind": { "_eq": "package" } } }, "create": {}, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+/// A server with one row in each collection of `PACKAGE_SCHEMA`, written as server code.
+async fn serve_packages() -> TestServer {
+    let server = start(PACKAGE_SCHEMA).await;
+    let writes: Vec<Value> = ["demo", "bare", "helped", "packaged"]
+        .iter()
+        .map(|name| json!({"op": "insert", "collection": format!("notes/{name}"), "row": {"id": test_id(name), "title": name}}))
+        .collect();
+    server.write_as(&User::server(UserId::from(alice()), "member".into()), json!(writes)).expect("the seed rows");
+    server
+}
+
+/// A connection of alice in a package session that `package` started with `reason`.
+async fn connect_package(server: &TestServer, package: &str, reason: &str, session: &str) -> (Client, Value) {
+    Client::connect_with_token(server.port, &TestAuthenticator::package_token(&alice(), package, reason, session)).await
+}
+
+/// A read rule `eq(session.package, 'demo')` passes a package session of `demo` and refuses one of `other` and a `user`
+/// session (null is not equal). `isNull(session.package)` passes the `user` session and refuses the package session.
+/// `eq(session.reason, 'support')` passes only the package session with that reason.
+#[tokio::test]
+async fn a_rule_reads_the_package_of_the_session() {
+    let server = serve_packages().await;
+    let (mut demo, ready) = connect_package(&server, "demo", "support", "g1").await;
+    assert_eq!(ready["auth"]["kind"], "package", "{ready}");
+    assert_eq!(rows(&mut demo, "d", "demo").await.len(), 1, "the package session of demo reads the row");
+    assert!(rows(&mut demo, "b", "bare").await.is_empty(), "a package session has a package");
+    assert_eq!(rows(&mut demo, "h", "helped").await.len(), 1, "the reason support passes");
+    let (mut other, _) = connect_package(&server, "other", "member", "g2").await;
+    assert!(rows(&mut other, "d", "demo").await.is_empty(), "the package session of other does not read the row");
+    assert!(rows(&mut other, "h", "helped").await.is_empty(), "the reason member does not pass");
+    let (mut person, _) = connect(&server, SessionKind::User, false, "s1").await;
+    assert!(rows(&mut person, "d", "demo").await.is_empty(), "a user session has no package: null is not equal");
+    assert!(rows(&mut person, "h", "helped").await.is_empty(), "a user session has no reason: null is not equal");
+    assert_eq!(rows(&mut person, "b", "bare").await.len(), 1, "isNull of the package passes a user session");
+}
+
+/// `eq(session.kind, 'package')` passes only a package session; a session of each other kind that a token can have
+/// gets no row.
+#[tokio::test]
+async fn session_kind_package_matches() {
+    let server = serve_packages().await;
+    let (mut package, _) = connect_package(&server, "demo", "support", "g1").await;
+    assert_eq!(rows(&mut package, "p", "packaged").await.len(), 1, "the package session passes");
+    let others = [SessionKind::User, SessionKind::ApiToken, SessionKind::Impersonation];
+    assert!(!others.is_empty());
+    for (n, kind) in others.into_iter().enumerate() {
+        let (mut client, _) = connect(&server, kind, false, &format!("k{n}")).await;
+        assert!(rows(&mut client, "p", "packaged").await.is_empty(), "{kind:?} is not a package session");
+    }
+}
+
 /// No token gives `ready.auth.kind` `server`: a `TestAuthenticator` token of that kind is refused, and each kind that a
 /// token can have reaches the rules as itself (the mark of its kind), never as `server`. (`AuthAuthenticator` builds
 /// its kind from `SessionKind`, which has no `server`.)

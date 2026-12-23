@@ -141,12 +141,20 @@ export const user: { readonly id: UserRef; readonly role: UserRef } = Object.fre
 
 /**
  * The session of the signed-in user (spec 1c, section 22a): `session.mfa` is true when the session proved a second
- * factor (false for an API token, impersonation and server code), and `session.kind` is `user`, `api_token`,
- * `impersonation` or `server`. A rule can read them; a filter cannot.
+ * factor (false for an API token, impersonation, a package session and server code), and `session.kind` is `user`,
+ * `api_token`, `impersonation`, `package` or `server`. `session.package` is the package that started a package session
+ * and `session.reason` is its reason; both are null for another kind. A rule can read them; a filter cannot.
  */
-export const session: { readonly mfa: SessionRef<boolean>; readonly kind: SessionRef<SessionKindName> } = Object.freeze({
+export const session: {
+    readonly mfa: SessionRef<boolean>
+    readonly kind: SessionRef<SessionKindName>
+    readonly package: SessionRef<string | null>
+    readonly reason: SessionRef<string | null>
+} = Object.freeze({
     mfa: madeOperand({ session: 'mfa' as const }),
     kind: madeOperand({ session: 'kind' as const }),
+    package: madeOperand({ session: 'package' as const }),
+    reason: madeOperand({ session: 'reason' as const }),
 })
 
 function containsExists(expr: RuleExpr): boolean {

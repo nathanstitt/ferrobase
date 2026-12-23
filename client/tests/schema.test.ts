@@ -1276,6 +1276,22 @@ describe('session values in rules (spec 1c, section 22a)', () => {
         expect(compiled.collections.docs?.fields.secret?.read).toEqual({ _session: { kind: { _neq: 'api_token' } } })
     })
 
+    it('compiles session.package and session.reason (the package-sessions plan, Task 2)', () => {
+        const { compiled } = docs({
+            read: () => eq(session.package, 'demo'),
+            create: () => isNull(session.reason),
+            update: () => inList(session.kind, ['package']),
+            delete: (doc) => eq(doc.kind, session.reason),
+        })
+        const rules = compiled.collections.docs?.rules
+        expect(rules?.read).toEqual({ _session: { package: { _eq: 'demo' } } })
+        expect(rules?.create).toEqual({ _session: { reason: { _is_null: true } } })
+        expect(rules?.update).toEqual({ _session: { kind: { _in: ['package'] } } })
+        expect(rules?.delete).toEqual({ kind: { _eq: { _session: 'reason' } } })
+        expect(Object.isFrozen(session.package)).toBe(true)
+        expect(Object.isFrozen(session.reason)).toBe(true)
+    })
+
     it('freezes the session marker and refuses one that the module did not make', () => {
         expect(Object.isFrozen(session)).toBe(true)
         expect(Object.isFrozen(session.mfa)).toBe(true)
