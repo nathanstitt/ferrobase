@@ -39,8 +39,9 @@ import {
 // - A user who is not signed in reads nothing. A guest reads no row of the shared lists (domains, addresses), and no row
 //   of a mailbox, also with a `members` row (spec 11.3).
 // - Each mailbox has shared state: one `states` row for each message, one `thread_states` row for each thread, and one
-//   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is private to its author:
-//   its message and its state row (`states.user` holds the author) are read only by that author.
+//   set of folders. A `reader` member reads them and writes none of them (spec 9.1). A draft is shared in the same way:
+//   each member reads it and each writer changes its state row (`messages.sent_by` keeps who wrote it). The draft marker
+//   of a state row is a null `thread`, which only the server writes.
 // - The cost of each rule in `exists` (at most 8; a join step counts 2) is in the comment of the rule. `member` costs 3
 //   and `writer` costs 6. `states.update` and `folders.update` are at 8 of 8.
 
@@ -50,14 +51,19 @@ const manager = () => inList(user.role, [MANAGER_ROLES_MARKER])
 /** A signed-in user who is not a guest. */
 const notAGuest = () => ne(user.role, 'guest')
 
-/** A user who is not a guest and is a member of `mailbox` with any role: the read test of the mailbox's rows [3]. */
+/** A user of mail: not a guest and not deleted. The delete of a user (core spec 6a) keeps its `members` rows and sets its
+ * role to the empty text, which core never gives a live user; core also ends its sessions. The test costs no `exists`.
+ * It relies on that empty role: the test `a_deleted_user_has_the_empty_role` fails if core stops writing it. */
+const aMailUser = () => and(notAGuest(), ne(user.role, ''))
+
+/** A user of mail who is a member of `mailbox` with any role: the read test of the mailbox's rows [3]. */
 function member(mailbox: Operand) {
-    return and(notAGuest(), memberOf(mailbox))
+    return and(aMailUser(), memberOf(mailbox))
 }
 
-/** A user who is not a guest and is an `owner` or a `member` of `mailbox` (not a `reader`): the write test [6]. */
+/** A user of mail who is an `owner` or a `member` of `mailbox` (not a `reader`): the write test [6]. */
 function writer(mailbox: Operand) {
-    return and(notAGuest(), or(memberOf(mailbox, 'owner'), memberOf(mailbox, 'member')))
+    return and(aMailUser(), or(memberOf(mailbox, 'owner'), memberOf(mailbox, 'member')))
 }
 
 /** The write rule of a field that only the server writes: no user passes it. */
@@ -86,10 +92,10 @@ function exactlyOne(a: Operand, b: Operand) {
 /** The local parts that only a manager gives to an address: the catch-all and the role names of RFC 2142. */
 const RESERVED_LOCAL_PARTS = ['*', 'postmaster', 'abuse']
 
-/** A user who is not a guest and is an `owner` of `mailbox`: the write test of its `members` rows [3]. A guest keeps an
- * `owner` row (the reconciler does not remove it) but writes nothing of the mailbox (spec 11.3). */
+/** A user of mail who is an `owner` of `mailbox`: the write test of its `members` rows [3]. A guest or a deleted user
+ * keeps an `owner` row (the reconciler does not remove it) but writes nothing of the mailbox (spec 11.3). */
 function owner(mailbox: Operand) {
-    return and(notAGuest(), memberOf(mailbox, 'owner'))
+    return and(aMailUser(), memberOf(mailbox, 'owner'))
 }
 
 /** An owner of `mailbox` (not a guest) when `mailbox` is a shared mailbox (an address of a shared mailbox) [4]. */
@@ -316,7 +322,7 @@ const folders = collection({
                 )
             ),
         // Only an empty folder is deleted: a delete must not take the messages of the other members with it. The
-        // `exists` reads every state row, also a draft of another member (the read rule of `states` does not apply). [7]
+        // `exists` reads every state row (the read rule of `states` does not apply). [7]
         delete: (row) => and(isNull(row.special), writer(row.mailbox), not(exists(states, (s) => eq(s.folder, row.id)))),
     },
     fieldRules: {
@@ -382,25 +388,21 @@ const messages = collection({
         { fields: ['thread', 'date'] },
         { fields: ['mailbox', 'received_at'] },
         { fields: ['raw'] },
-        // The sweep of orphan drafts reads the drafts of the org in pages by id at each run, not each message.
-        { fields: ['direction', 'id'] },
     ],
     search: { fields: ['subject', 'from_address', 'from_name', 'to_text', 'body_text', 'attachment_text'], analyzer: 'words' },
     rules: {
-        // A draft is read only by its author (`sent_by`). [3]
-        read: (row) => and(member(row.mailbox), or(ne(row.direction, 'draft'), eq(row.sent_by, user.id))),
+        // Each member reads each message of the mailbox, a draft too. [3]
+        read: (row) => member(row.mailbox),
     },
 })
 
 const states = collection({
     fields: {
         message: relation('messages', { required: true, onDelete: 'cascade' }),
-        // The author of a draft; null on each row that is not a draft. The server keeps `user = sent_by` of the message
-        // exactly when its `direction` is `draft`. A nullable field: no `exists` pair names it.
-        user: relation('users', { onDelete: 'cascade' }),
         // The watched scope of All Mail and Starred (IMAP).
         mailbox: relation('mailboxes', { required: true, onDelete: 'cascade' }),
-        // Null only for a draft.
+        // Null exactly for a draft: the server writes it, a draft gets no thread until it is sent, and a thread delete
+        // cascades (it never sets null). So a null `thread` is the draft marker of the row.
         thread: relation('threads', { onDelete: 'cascade' }),
         // The watched scope of a real folder and of Drafts (IMAP).
         folder: relation('folders', { required: true, onDelete: 'cascade' }),
@@ -419,26 +421,24 @@ const states = collection({
         { fields: ['folder', 'received_at'] },
         { fields: ['mailbox', 'received_at'] },
         { fields: ['thread'] },
-        { fields: ['user'] },
     ],
     rules: {
-        // A shared row is read by each member; a draft only by its author. [3]
-        read: (row) => and(member(row.mailbox), or(isNull(row.user), eq(row.user, user.id))),
+        // Each member reads each row, a draft's too. [3]
+        read: (row) => member(row.mailbox),
         // A field rule cannot use `exists`, so the folder checks are here (ruling 54). They run on the stored row and on
-        // the new row: a writer changes a shared row, and the author changes a draft; the folder is of the same mailbox;
-        // a shared row does not go into Drafts. [8]
+        // the new row: a writer changes the row; the folder is of the same mailbox; a row that is not a draft does not go
+        // into Drafts. [8]
         update: (row) =>
             and(
-                or(and(isNull(row.user), writer(row.mailbox)), eq(row.user, user.id)),
+                writer(row.mailbox),
                 exists(folders, (f) => and(eq(f.id, row.folder), eq(f.mailbox, row.mailbox))),
-                or(not(isNull(row.user)), not(exists(folders, (f) => and(eq(f.id, row.folder), eq(f.special, 'drafts')))))
+                or(isNull(row.thread), not(exists(folders, (f) => and(eq(f.id, row.folder), eq(f.special, 'drafts')))))
             ),
     },
     fieldRules: {
         // A draft stays in Drafts until it is sent.
-        folder: { write: (row) => isNull(row.user) },
+        folder: { write: (row) => not(isNull(row.thread)) },
         message: serverOnly,
-        user: serverOnly,
         mailbox: serverOnly,
         thread: serverOnly,
         received_at: serverOnly,

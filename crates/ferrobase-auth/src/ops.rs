@@ -1214,6 +1214,19 @@ pub fn app_password_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&s
     Ok(revoked)
 }
 
+/// `user.password_reset_link` (plan 9-2, owner answer Q1): a reset token of the user, as R45 makes it, with no mail.
+/// The answer `{token, link, expiresAt}` is the only copy of the token; `link` is `None` when the app set no URL
+/// template of the kind. An invited user is refused: only the invite makes an invited user active.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `conflict` (the user is invited), `user_disabled`, `storage`.
+pub fn user_password_reset_link(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<InviteAnswer> {
+    let id = auth.resolve_user(user)?;
+    let issued = auth.password_reset_link_from(actor, &id, SendMail::default(), &cli_source())?;
+    Ok(InviteAnswer::from(issued))
+}
+
 /// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
 /// each session and pending step ends, each open mail token goes, with the event `mfa.reset` of the actor and the notice
 /// mail `MfaReset` to the user. The CLI may do it to each user, a superuser too. Returns the count of the sessions that

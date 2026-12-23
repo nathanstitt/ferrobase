@@ -68,14 +68,9 @@ fn is_name(name: &str) -> bool {
     chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The value with one pair of matching quotes removed.
+/// The value with one pair of matching quotes removed (the one rule, which the router's redaction shares).
 fn unquoted(value: &str) -> &str {
-    for quote in ['"', '\''] {
-        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            return &value[1..value.len() - 1];
-        }
-    }
-    value
+    ferrobase_config::unquoted_env_value(value)
 }
 
 /// Reads the `FERROBASE_` values of the `.env` file at `path`.

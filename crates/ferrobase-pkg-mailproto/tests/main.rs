@@ -14,5 +14,4 @@ mod route;
 mod rules;
 mod schema;
 mod seed;
-mod sweep;
 mod test_routes;

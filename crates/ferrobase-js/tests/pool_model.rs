@@ -195,6 +195,8 @@ fn server_with(pool_settings: PoolSettings, hook_limits: HookLimits) -> Server {
             transaction: Duration::from_secs(3600),
             db_transaction: Duration::from_secs(3600),
             guard: Duration::from_secs(3600),
+            // The moves of the clock end calls of jobs (10 s and more) while client hooks wait: no hook limit ends them.
+            wall: Duration::from_secs(3600),
             ..hook_limits
         },
         clock: Arc::new(clock.clone()),

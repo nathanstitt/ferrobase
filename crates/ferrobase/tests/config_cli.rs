@@ -366,3 +366,16 @@ fn x12_the_idle_runtimes_follow_a_listen_grant() {
     let path = config(&data, "[serverCode]\nsharedIdleRuntimes = 0\n");
     assert_eq!(shown(&listening), format!("{key} = 0  # {} (the configuration file)", path.display()), "a given 0 wins");
 }
+
+/// Ruling 5 of lane hook-limit-cpu: `show` gives the wall limit for hooks that `serve` takes. With no value it follows
+/// `serverCode.transactionHookLimitMs`, and it is marked derived.
+#[test]
+fn x13_the_wall_limit_for_hooks_follows_the_transaction_limit_for_hooks() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let data = dir.path().join("data");
+    let key = "serverCode.hookWallLimitMs";
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 5000>  # the default"));
+    config(&data, "[serverCode]\ntransactionHookLimitMs = 6000\n");
+    assert_eq!(key_line(&show(&data, &[]), key), format!("{key} = <derived: 6000>  # the default"));
+}

@@ -2,14 +2,14 @@
 //!
 //! A copy is one `PackageData::batch_also` of `system()` (ruling 39): the index row, the mailbox counters with the
 //! `_version` that was read, the one state row of the message (the state of a mailbox is shared), the thread row, the
-//! `thread_states` row of the thread, and the private statements `extra` of the caller (ruling 40). A draft is private
-//! to its author until it is sent: its state row has `user` = its author (`sent_by`), and it has no thread and no
-//! summary. Each other state row has no `user`. The duplicate check, the thread lookup and the mailbox read are inside
-//! the retry loop (ruling 13): a `Stale` answer reads all of them again, so two copies at one time never make two
-//! threads, two rows of one message or a wrong count.
+//! `thread_states` row of the thread, and the private statements `extra` of the caller (ruling 40). A draft is shared by
+//! the members of its mailbox as each other copy; until it is sent it has no thread and no summary, so its state row has
+//! a null `thread` (the draft marker of a state row), and each other state row has a thread. The duplicate check, the
+//! thread lookup and the mailbox read are inside the retry loop (ruling 13): a `Stale` answer reads all of them again, so
+//! two copies at one time never make two threads, two rows of one message or a wrong count.
 //!
-//! Privacy is decided from `messages.direction` and `states.user`, never from the `states.draft` flag: a client writes
-//! that flag (IMAP `\Draft`).
+//! What is a draft is decided from `messages.direction` and `states.thread`, never from the `states.draft` flag: a client
+//! writes that flag (IMAP `\Draft`).
 
 use ferrobase_data::files::FileRecord;
 use ferrobase_data::{Direction as Order, Expr, Nulls, OrderTerm, Row, Scalar, Value, WriteError};
@@ -34,12 +34,12 @@ pub struct CopyTarget {
     /// The id of the `addresses` row of the first recipient in RCPT order that reached the mailbox; `None` for a copy to
     /// an admin's mailbox for `postmaster@` or `abuse@` with no row (ruling 30).
     pub delivered_to: Option<String>,
-    /// The state row of the copy, shared by the members of the mailbox (a draft's row is its author's).
+    /// The state row of the copy, shared by the members of the mailbox (a draft's row too).
     pub state: StateTarget,
 }
 
-/// The state row of one copy. Its `user` is not given: the store sets it from [`CopyMeta`] (the author of a draft, else
-/// none), so the invariant `user = sent_by` exactly for a draft holds on each path.
+/// The state row of one copy. Its `thread` is not given: the store sets it (none for a draft, else the thread of the
+/// copy), so the invariant "`thread` is null exactly for a draft" holds on each path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateTarget {
     /// The special folder of the row: `Drafts` for a draft, and only for a draft.
@@ -125,10 +125,6 @@ pub enum StoreError {
     /// Nothing is written.
     #[error("draft")]
     Draft,
-    /// The sweep delete ([`delete_draft`]) found a row that is not a draft, or a draft with another `_version` than the
-    /// one that the sweep read. Nothing is written.
-    #[error("draft_changed")]
-    DraftChanged,
 }
 
 impl From<DataError> for StoreError {
@@ -230,16 +226,11 @@ fn not_draft() -> Expr {
     Expr::Not(Box::new(eq("direction", Direction::Draft.as_str())))
 }
 
-/// The filter of the duplicate candidates of a copy: a draft is a duplicate only of a draft of its author, and a copy
-/// that is not a draft only of a row that is not a draft. So a copy never answers with the id of another member's
-/// draft, and a draft never hides a received message.
-fn same_kind(meta: &CopyMeta, author: Option<&str>) -> Expr {
-    match author {
-        Some(author) if meta.direction == Direction::Draft => {
-            Expr::And(vec![eq("direction", Direction::Draft.as_str()), eq("sent_by", author)])
-        }
-        _ => not_draft(),
-    }
+/// The filter of the duplicate candidates of a copy: a draft is a duplicate only of a draft (of any author: the drafts
+/// of a mailbox are shared), and a copy that is not a draft only of a row that is not a draft. So a draft never hides a
+/// received message, and a received copy never answers with the id of a draft.
+fn same_kind(draft: bool) -> Expr {
+    if draft { eq("direction", Direction::Draft.as_str()) } else { not_draft() }
 }
 
 /// The newest message of `mailbox` that is not a draft, with the `message_id` `id`.
@@ -449,11 +440,9 @@ pub(crate) struct StateFields<'a> {
     pub(crate) id: &'a str,
     /// The id of the message.
     pub(crate) message: &'a str,
-    /// The author of a draft; `None` for each copy that is not a draft (the row is shared).
-    pub(crate) author: Option<&'a str>,
     /// The id of the mailbox of the copy.
     pub(crate) mailbox: &'a str,
-    /// The id of the thread of the copy; `None` for a draft.
+    /// The id of the thread of the copy; `None` for a draft, and only for a draft (the draft marker of the row).
     pub(crate) thread: Option<&'a str>,
     /// The id of the folder of the row.
     pub(crate) folder: &'a str,
@@ -461,35 +450,32 @@ pub(crate) struct StateFields<'a> {
     pub(crate) received_at: i64,
 }
 
-/// The state row of `state` for the copy of `fields`. The seed makes it too.
+/// The state row of `state` for the copy of `fields`: its `draft` flag is set for a draft (a row with no thread). The
+/// seed makes it too.
 pub(crate) fn state_row(fields: StateFields<'_>, state: &StateTarget) -> Row {
     row_of(vec![
         ("id", Value::Text(fields.id.to_string())),
         ("message", Value::Text(fields.message.to_string())),
-        ("user", opt_text(fields.author)),
         ("mailbox", Value::Text(fields.mailbox.to_string())),
         ("thread", opt_text(fields.thread)),
         ("folder", Value::Text(fields.folder.to_string())),
         ("seen", Value::Bool(state.seen)),
         ("flagged", Value::Bool(state.flagged)),
-        ("draft", Value::Bool(fields.author.is_some())),
+        ("draft", Value::Bool(fields.thread.is_none())),
         ("received_at", Value::Int(fields.received_at)),
     ])
 }
 
-/// The author of a copy: `sent_by` for a draft, else `None`.
+/// Whether a copy is a draft, after the check that a draft has its author (`sent_by`: who wrote it) and is in Drafts.
 ///
 /// # Errors
 /// `Draft` for a draft with no `sent_by`, for a draft that is not in Drafts, and for a copy in Drafts that is not a draft.
-fn author_of<'a>(target: &CopyTarget, meta: &'a CopyMeta) -> Result<Option<&'a str>, StoreError> {
+fn draft_of(target: &CopyTarget, meta: &CopyMeta) -> Result<bool, StoreError> {
     let draft = meta.direction == Direction::Draft;
-    if draft != (target.state.folder == SpecialFolder::Drafts) {
+    if draft != (target.state.folder == SpecialFolder::Drafts) || (draft && meta.sent_by.is_none()) {
         return Err(StoreError::Draft);
     }
-    if !draft {
-        return Ok(None);
-    }
-    meta.sent_by.as_deref().map(Some).ok_or(StoreError::Draft)
+    Ok(draft)
 }
 
 /// The answer of one try of a copy or a delete: `None` when the write was `Stale`.
@@ -512,11 +498,11 @@ fn try_copy(
     target: &CopyTarget,
     meta: &CopyMeta,
     extra: &[PrivateWrite],
-    (folders, author): (&SpecialIds, Option<&str>),
+    (folders, draft): (&SpecialIds, bool),
     seam: Seam,
 ) -> Tried<CopyOutcome> {
     let mailbox = store.data.get(MAILBOXES, &target.mailbox)?.ok_or(DataError::NotFound)?;
-    let kind = same_kind(meta, author);
+    let kind = same_kind(draft);
     if let Some(message) = duplicate_of(store, (&target.mailbox, kind), parsed.message_id.as_deref(), blob)? {
         return Ok(Some(CopyOutcome::Duplicate { message }));
     }
@@ -538,22 +524,20 @@ fn try_copy(
         version: seam.version(version_of(&mailbox)?),
     }];
     // A draft has no thread until it is sent, so it joins none and is in no summary.
-    let thread_id = match author {
-        Some(_) => None,
-        None => {
-            let thread = thread_of(store, &target.mailbox, parsed, meta.received_at)?;
-            let (thread_id, thread_op) = thread_ops(store, thread.as_ref(), parsed, target, meta)?;
-            ops.push(thread_op);
-            Some((thread_id, thread.is_some()))
-        }
+    let thread_id = if draft {
+        None
+    } else {
+        let thread = thread_of(store, &target.mailbox, parsed, meta.received_at)?;
+        let (thread_id, thread_op) = thread_ops(store, thread.as_ref(), parsed, target, meta)?;
+        ops.push(thread_op);
+        Some((thread_id, thread.is_some()))
     };
     let thread = thread_id.as_ref().map(|(id, _)| id.as_str());
     ops.push(DataOp::Insert { collection: MESSAGES.to_string(), row: message_row(blob, parsed, target, meta, thread)? });
     let state = &target.state;
     let folder = special_id(folders, state.folder);
     let id = store.ids.new_id()?;
-    let fields =
-        StateFields { id: &id, message: &meta.id, author, mailbox: &target.mailbox, thread, folder, received_at: meta.received_at };
+    let fields = StateFields { id: &id, message: &meta.id, mailbox: &target.mailbox, thread, folder, received_at: meta.received_at };
     ops.push(DataOp::Insert { collection: STATES.to_string(), row: state_row(fields, state) });
     if let Some((thread, joined)) = &thread_id {
         let mut summary = if *joined { summary_of(store.data, thread, None)? } else { Summary::default() };
@@ -624,11 +608,11 @@ fn copy_with_tries(
     mut seam: impl FnMut(usize) -> Result<Seam, StoreError>,
 ) -> Result<CopyOutcome, StoreError> {
     reasons_text(&meta.reasons)?;
-    let author = author_of(target, meta)?;
+    let draft = draft_of(target, meta)?;
     let folders = ensure_special(store.data, store.ids, &target.mailbox)?;
     for number in 0..=MAX_RETRIES {
         let seam = seam(number)?;
-        if let Some(outcome) = try_copy(store, (blob, parsed), target, meta, extra, (&folders, author), seam)? {
+        if let Some(outcome) = try_copy(store, (blob, parsed), target, meta, extra, (&folders, draft), seam)? {
             return Ok(outcome);
         }
     }
@@ -655,22 +639,11 @@ pub fn store_copy_with_hook(
     copy_with_tries(store, (blob, parsed), target, meta, extra, |number| Ok(Seam { stale: hook(number)? }))
 }
 
-/// One try of a delete: the reads, then `between` (the test seam; production gives a no-op), then the one write. With
-/// `draft_version`, the row must still be a draft with that `_version`; the delete op carries the `_version` of the read,
-/// so a change after the read gives `Stale`, and the next try refuses it. It gives the thread that the delete keeps (a
-/// thread with other messages), or `None` (a draft, or the last message of its thread).
-fn try_delete(
-    data: &PackageData,
-    message: &str,
-    draft_version: Option<i64>,
-    between: &mut dyn FnMut() -> Result<(), StoreError>,
-) -> Tried<Option<String>> {
+/// One try of a delete: the reads, then `between` (the test seam; production gives a no-op), then the one write. The
+/// delete op carries the `_version` of the read, so a change after the read gives `Stale`. It gives the thread that the
+/// delete keeps (a thread with other messages), or `None` (a draft, or the last message of its thread).
+fn try_delete(data: &PackageData, message: &str, between: &mut dyn FnMut() -> Result<(), StoreError>) -> Tried<Option<String>> {
     let row = data.get(MESSAGES, message)?.ok_or(DataError::NotFound)?;
-    if let Some(version) = draft_version
-        && (text(&row, "direction") != Some(Direction::Draft.as_str()) || version_of(&row)? != Some(version))
-    {
-        return Err(StoreError::DraftChanged);
-    }
     let mailbox_id = text(&row, "mailbox").unwrap_or_default().to_string();
     let mailbox = data.get(MAILBOXES, &mailbox_id)?.ok_or(DataError::NotFound)?;
     let size = int(&row, "size").unwrap_or(0);
@@ -743,15 +716,15 @@ fn thread_ops_of_delete(
 /// and the files trim removes a blob that no row names (ruling 31). A `Stale` answer reads again, at most
 /// [`MAX_RETRIES`] times.
 ///
-/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). This function has no user-facing caller
-/// yet. Its one system caller is the sweep of orphan drafts, through its variant [`delete_draft`]. A later user-facing
-/// caller (an expunge, a draft replace) must check the user's right to the delete before the call, and must give the
-/// delete a real actor for the audit log (S5-S7 review, item 1).
+/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). This function has no caller yet. A later
+/// user-facing caller (an expunge, a draft replace) must check, before the call, that the user is a writer of the mailbox
+/// of the message (`writer(mailbox)`; a draft is shared by the members of its mailbox, so its author is not a term), and
+/// must give the delete a real actor for the audit log (S5-S7 review, item 1).
 ///
 /// # Errors
 /// `Data(NotFound)` for no row; `Data(Stale)` after the last retry; `Data` for each other read or write error.
 pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreError> {
-    delete_checked(data, message, None, &mut |_| Ok(()))
+    delete_checked(data, message, &mut |_| Ok(()))
 }
 
 /// [`delete_message`] with a test seam (feature `test-support`): `hook` gets the number of the try (0 for the first)
@@ -765,28 +738,13 @@ pub fn delete_message_with_hook(
     message: &str,
     hook: &mut dyn FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    delete_checked(data, message, None, hook)
+    delete_checked(data, message, hook)
 }
 
-/// Blocking. The delete of the sweep of orphan drafts: as [`delete_message`], but it deletes the row `message` only when
-/// it is still a draft (`direction = draft`) with the `_version` `version` that the sweep read.
-///
-/// # Errors
-/// `DraftChanged` for a row that is not a draft or that has another `_version`; else the errors of [`delete_message`].
-pub fn delete_draft(data: &PackageData, message: &str, version: i64) -> Result<(), StoreError> {
-    delete_checked(data, message, Some(version), &mut |_| Ok(()))
-}
-
-/// [`delete_message`] and [`delete_draft`]: `draft_version` is the `_version` of the draft that the sweep read, or `None`
-/// for a delete of any message. `between` is the test seam of each try, by its number.
-fn delete_checked(
-    data: &PackageData,
-    message: &str,
-    draft_version: Option<i64>,
-    between: &mut dyn FnMut(usize) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
+/// [`delete_message`]: `between` is the test seam of each try, by its number.
+fn delete_checked(data: &PackageData, message: &str, between: &mut dyn FnMut(usize) -> Result<(), StoreError>) -> Result<(), StoreError> {
     for number in 0..=MAX_RETRIES {
-        let Some(kept) = try_delete(data, message, draft_version, &mut || between(number))? else { continue };
+        let Some(kept) = try_delete(data, message, &mut || between(number))? else { continue };
         // The core gives the write no read of a collection in its transaction (the `also` step reaches private tables
         // only), so the summary of the write can miss a state change that committed after its reads. The thread task of
         // the follower also handles that change: when it writes the summary before the delete commits, the delete gets

@@ -236,11 +236,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -385,11 +396,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -447,11 +469,22 @@
                 {
                   "_and": [
                     {
-                      "_user": {
-                        "role": {
-                          "_neq": "guest"
+                      "_and": [
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": "guest"
+                            }
+                          }
+                        },
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": ""
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     {
                       "_or": [
@@ -547,11 +580,22 @@
                 {
                   "_and": [
                     {
-                      "_user": {
-                        "role": {
-                          "_neq": "guest"
+                      "_and": [
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": "guest"
+                            }
+                          }
+                        },
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": ""
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     {
                       "_or": [
@@ -690,11 +734,22 @@
                 {
                   "_and": [
                     {
-                      "_user": {
-                        "role": {
-                          "_neq": "guest"
+                      "_and": [
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": "guest"
+                            }
+                          }
+                        },
+                        {
+                          "_user": {
+                            "role": {
+                              "_neq": ""
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     {
                       "_or": [
@@ -835,11 +890,22 @@
                         {
                           "_and": [
                             {
-                              "_user": {
-                                "role": {
-                                  "_neq": "guest"
+                              "_and": [
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": "guest"
+                                    }
+                                  }
+                                },
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": ""
+                                    }
+                                  }
                                 }
-                              }
+                              ]
                             },
                             {
                               "_or": [
@@ -980,11 +1046,22 @@
                         {
                           "_and": [
                             {
-                              "_user": {
-                                "role": {
-                                  "_neq": "guest"
+                              "_and": [
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": "guest"
+                                    }
+                                  }
+                                },
+                                {
+                                  "_user": {
+                                    "role": {
+                                      "_neq": ""
+                                    }
+                                  }
                                 }
-                              }
+                              ]
                             },
                             {
                               "_or": [
@@ -1123,11 +1200,22 @@
                     {
                       "_and": [
                         {
-                          "_user": {
-                            "role": {
-                              "_neq": "guest"
+                          "_and": [
+                            {
+                              "_user": {
+                                "role": {
+                                  "_neq": "guest"
+                                }
+                              }
+                            },
+                            {
+                              "_user": {
+                                "role": {
+                                  "_neq": ""
+                                }
+                              }
                             }
-                          }
+                          ]
                         },
                         {
                           "_or": [
@@ -1405,11 +1493,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1524,11 +1623,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1675,11 +1785,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -1731,11 +1852,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1835,11 +1967,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -1968,11 +2111,22 @@
             {
               "_and": [
                 {
-                  "_user": {
-                    "role": {
-                      "_neq": "guest"
+                  "_and": [
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
+                      }
+                    },
+                    {
+                      "_user": {
+                        "role": {
+                          "_neq": ""
+                        }
+                      }
                     }
-                  }
+                  ]
                 },
                 {
                   "_or": [
@@ -2124,11 +2278,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -2347,13 +2512,6 @@
             "raw"
           ],
           "unique": false
-        },
-        {
-          "fields": [
-            "direction",
-            "id"
-          ],
-          "unique": false
         }
       ],
       "rules": {
@@ -2369,56 +2527,47 @@
                   }
                 },
                 {
-                  "_or": [
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "user": {
-                            "_user": "id"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          }
-                        },
-                        "_through": {
-                          "_collection": "ferrobase/group_members",
-                          "_on": {
-                            "group_id": {
-                              "_other": "group_id"
-                            },
-                            "user": {
-                              "_user": "id"
-                            }
-                          }
-                        }
-                      }
+                  "_user": {
+                    "role": {
+                      "_neq": ""
                     }
-                  ]
+                  }
                 }
               ]
             },
             {
               "_or": [
                 {
-                  "direction": {
-                    "_neq": "draft"
+                  "_exists": {
+                    "_collection": "members",
+                    "_on": {
+                      "mailbox": {
+                        "_field": "mailbox"
+                      },
+                      "user": {
+                        "_user": "id"
+                      }
+                    }
                   }
                 },
                 {
-                  "sent_by": {
-                    "_eq": {
-                      "_user": "id"
+                  "_exists": {
+                    "_collection": "members",
+                    "_on": {
+                      "mailbox": {
+                        "_field": "mailbox"
+                      }
+                    },
+                    "_through": {
+                      "_collection": "ferrobase/group_members",
+                      "_on": {
+                        "group_id": {
+                          "_other": "group_id"
+                        },
+                        "user": {
+                          "_user": "id"
+                        }
+                      }
                     }
                   }
                 }
@@ -2454,15 +2603,6 @@
             "_or": []
           }
         },
-        "user": {
-          "type": "relation",
-          "target": "users",
-          "onDelete": "cascade",
-          "required": false,
-          "write": {
-            "_or": []
-          }
-        },
         "mailbox": {
           "type": "relation",
           "target": "mailboxes",
@@ -2487,8 +2627,8 @@
           "onDelete": "cascade",
           "required": true,
           "write": {
-            "user": {
-              "_is_null": true
+            "thread": {
+              "_is_null": false
             }
           }
         },
@@ -2556,12 +2696,6 @@
             "thread"
           ],
           "unique": false
-        },
-        {
-          "fields": [
-            "user"
-          ],
-          "unique": false
         }
       ],
       "rules": {
@@ -2577,56 +2711,47 @@
                   }
                 },
                 {
-                  "_or": [
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          },
-                          "user": {
-                            "_user": "id"
-                          }
-                        }
-                      }
-                    },
-                    {
-                      "_exists": {
-                        "_collection": "members",
-                        "_on": {
-                          "mailbox": {
-                            "_field": "mailbox"
-                          }
-                        },
-                        "_through": {
-                          "_collection": "ferrobase/group_members",
-                          "_on": {
-                            "group_id": {
-                              "_other": "group_id"
-                            },
-                            "user": {
-                              "_user": "id"
-                            }
-                          }
-                        }
-                      }
+                  "_user": {
+                    "role": {
+                      "_neq": ""
                     }
-                  ]
+                  }
                 }
               ]
             },
             {
               "_or": [
                 {
-                  "user": {
-                    "_is_null": true
+                  "_exists": {
+                    "_collection": "members",
+                    "_on": {
+                      "mailbox": {
+                        "_field": "mailbox"
+                      },
+                      "user": {
+                        "_user": "id"
+                      }
+                    }
                   }
                 },
                 {
-                  "user": {
-                    "_eq": {
-                      "_user": "id"
+                  "_exists": {
+                    "_collection": "members",
+                    "_on": {
+                      "mailbox": {
+                        "_field": "mailbox"
+                      }
+                    },
+                    "_through": {
+                      "_collection": "ferrobase/group_members",
+                      "_on": {
+                        "group_id": {
+                          "_other": "group_id"
+                        },
+                        "user": {
+                          "_user": "id"
+                        }
+                      }
                     }
                   }
                 }
@@ -2638,117 +2763,108 @@
         "update": {
           "_and": [
             {
-              "_or": [
+              "_and": [
                 {
                   "_and": [
                     {
-                      "user": {
-                        "_is_null": true
+                      "_user": {
+                        "role": {
+                          "_neq": "guest"
+                        }
                       }
                     },
                     {
-                      "_and": [
-                        {
-                          "_user": {
-                            "role": {
-                              "_neq": "guest"
-                            }
-                          }
-                        },
-                        {
-                          "_or": [
-                            {
-                              "_or": [
-                                {
-                                  "_exists": {
-                                    "_collection": "members",
-                                    "_on": {
-                                      "mailbox": {
-                                        "_field": "mailbox"
-                                      },
-                                      "user": {
-                                        "_user": "id"
-                                      },
-                                      "role": "owner"
-                                    }
-                                  }
-                                },
-                                {
-                                  "_exists": {
-                                    "_collection": "members",
-                                    "_on": {
-                                      "mailbox": {
-                                        "_field": "mailbox"
-                                      },
-                                      "role": "owner"
-                                    },
-                                    "_through": {
-                                      "_collection": "ferrobase/group_members",
-                                      "_on": {
-                                        "group_id": {
-                                          "_other": "group_id"
-                                        },
-                                        "user": {
-                                          "_user": "id"
-                                        }
-                                      }
-                                    }
-                                  }
-                                }
-                              ]
-                            },
-                            {
-                              "_or": [
-                                {
-                                  "_exists": {
-                                    "_collection": "members",
-                                    "_on": {
-                                      "mailbox": {
-                                        "_field": "mailbox"
-                                      },
-                                      "user": {
-                                        "_user": "id"
-                                      },
-                                      "role": "member"
-                                    }
-                                  }
-                                },
-                                {
-                                  "_exists": {
-                                    "_collection": "members",
-                                    "_on": {
-                                      "mailbox": {
-                                        "_field": "mailbox"
-                                      },
-                                      "role": "member"
-                                    },
-                                    "_through": {
-                                      "_collection": "ferrobase/group_members",
-                                      "_on": {
-                                        "group_id": {
-                                          "_other": "group_id"
-                                        },
-                                        "user": {
-                                          "_user": "id"
-                                        }
-                                      }
-                                    }
-                                  }
-                                }
-                              ]
-                            }
-                          ]
+                      "_user": {
+                        "role": {
+                          "_neq": ""
                         }
-                      ]
+                      }
                     }
                   ]
                 },
                 {
-                  "user": {
-                    "_eq": {
-                      "_user": "id"
+                  "_or": [
+                    {
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "owner"
+                            }
+                          }
+                        },
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "owner"
+                            },
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "_or": [
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "user": {
+                                "_user": "id"
+                              },
+                              "role": "member"
+                            }
+                          }
+                        },
+                        {
+                          "_exists": {
+                            "_collection": "members",
+                            "_on": {
+                              "mailbox": {
+                                "_field": "mailbox"
+                              },
+                              "role": "member"
+                            },
+                            "_through": {
+                              "_collection": "ferrobase/group_members",
+                              "_on": {
+                                "group_id": {
+                                  "_other": "group_id"
+                                },
+                                "user": {
+                                  "_user": "id"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
                     }
-                  }
+                  ]
                 }
               ]
             },
@@ -2768,8 +2884,8 @@
             {
               "_or": [
                 {
-                  "user": {
-                    "_is_null": false
+                  "thread": {
+                    "_is_null": true
                   }
                 },
                 {
@@ -2850,11 +2966,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [
@@ -2973,11 +3100,22 @@
         "read": {
           "_and": [
             {
-              "_user": {
-                "role": {
-                  "_neq": "guest"
+              "_and": [
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": "guest"
+                    }
+                  }
+                },
+                {
+                  "_user": {
+                    "role": {
+                      "_neq": ""
+                    }
+                  }
                 }
-              }
+              ]
             },
             {
               "_or": [

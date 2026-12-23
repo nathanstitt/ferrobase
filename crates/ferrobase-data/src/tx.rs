@@ -679,7 +679,7 @@ impl Database {
 mod tests {
     use std::{
         sync::{Arc, Mutex},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::*;
@@ -688,7 +688,7 @@ mod tests {
         names::PackageName,
         scalar::{Row, Value},
         schema::Schema,
-        session::{HookCall, HookError, HookLimits, HookReply, HookTable, Written},
+        session::{HookCall, HookDeadline, HookError, HookLimits, HookOutcome, HookTable, Written},
     };
 
     /// A wait for an event that does not come within this time is a hang: the test fails.
@@ -701,8 +701,8 @@ mod tests {
             &self.0
         }
 
-        fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
-            Err(HookError::Failed("no hook is registered".into()))
+        fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: HookDeadline) -> HookOutcome {
+            HookOutcome { reply: Err(HookError::Failed("no hook is registered".into())), cpu: Duration::ZERO }
         }
     }
 

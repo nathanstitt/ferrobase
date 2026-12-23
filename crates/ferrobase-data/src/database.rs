@@ -39,8 +39,8 @@ use crate::{
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
     seed::SeedSource,
     session::{
-        DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
-        write_error,
+        DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply,
+        TxRequest, Written, write_error,
     },
     stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
@@ -341,11 +341,16 @@ pub struct CommitMark {
 /// result of the request.
 pub type RequestFault = Box<dyn Fn(&Connection, &TxRequest) -> Option<WriteError> + Send + Sync>;
 
-/// What measures the hook time of a transaction (spec section 8.7: `hooks_slow` and the transaction limit for
-/// hooks). The deadlines of hook calls use the real clock, because a session compares them with the real clock.
+/// What measures the hook time of a transaction (spec section 8.7): the wall clock of the wall limit for hooks and of
+/// the ends of scopes, and the thread CPU clock of a session. The wall ends that a session gets use the real clock,
+/// because a session compares them with the real clock.
 pub trait HookTimer: Send + Sync {
     /// The current time.
     fn now(&self) -> Instant;
+
+    /// The CPU time of the calling thread on the clock of this timer: only the difference of two reads on the same
+    /// thread has a meaning. `None` when the clock cannot be read; then the caller counts wall time (fail closed).
+    fn thread_cpu(&self) -> Option<Duration>;
 
     /// True for a clock of tests whose limits are held: a limit comes only when the test moves the clock, never by
     /// real time. Then the end of a deadline that a session and the wait of a transaction get is the end on this
@@ -401,17 +406,34 @@ impl HookTimer for FrozenTimer {
         self.0
     }
 
+    /// A constant, so that no CPU limit ends.
+    fn thread_cpu(&self) -> Option<Duration> {
+        Some(Duration::ZERO)
+    }
+
     fn held(&self) -> bool {
         true
     }
 }
 
-/// The real monotonic clock.
+/// The real monotonic clock, and the CPU clock of the calling thread.
 pub struct SystemTimer;
 
 impl HookTimer for SystemTimer {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    /// `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`; `None` when the read fails or the OS has no such clock.
+    fn thread_cpu(&self) -> Option<Duration> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd"))]
+        {
+            nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok().map(Duration::from)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd")))]
+        {
+            None
+        }
     }
 }
 
@@ -1882,35 +1904,76 @@ impl Batch {
 /// The hook time of one transaction (spec section 8.7).
 #[derive(Default)]
 pub(crate) struct HookClock {
-    /// The wall time of the outermost hook calls so far, from the send to the result. A nested call is
-    /// inside the time of the call that made it, so it does not count again.
+    /// The CPU time of the outermost hook calls so far, as each session reported it (`HookOutcome::cpu`). The CPU time
+    /// of a nested call is inside the CPU time of the call that made it, so it does not count again.
     used: Duration,
+    /// The wall time of the outermost hook calls so far, from the send to the result, on the clock of the writer's
+    /// [`HookTimer`]. A nested call is inside the time of the call that made it, so it does not count again.
+    wall: Duration,
     /// The hook calls so far, nested calls too.
     calls: usize,
     /// The collections of the hooks that ran.
     collections: BTreeSet<CollectionName>,
 }
 
-/// The deadline of the hooks of one op (or the end of an explicit transaction), and the limit that sets it.
+/// The deadline of a hook call (or the end of an explicit transaction): its wall end and the limit that sets it, and
+/// for a hook call its CPU budget and the limit that sets that.
 #[derive(Clone, Copy)]
 pub(crate) struct Deadline {
-    /// On the clock of the writer's [`HookTimer`]: each check of the writer compares it with `HookTimer::now`.
+    /// The wall end on the clock of the writer's [`HookTimer`]: each check of the writer compares it with
+    /// `HookTimer::now`. The end of a scope (`TxScope`), of a raw statement and of a stamp is this wall end.
     pub(crate) at: Instant,
     /// The same end on the real clock, made at the same time as `at`: a session gets it, because a session waits on
     /// the real clock. It is read from the real clock just after `at` is read from the timer: with [`SystemTimer`]
     /// it is `at` or a moment later, never earlier.
     pub(crate) real: Instant,
+    /// The limit of the wall end.
     pub(crate) limit: Limit,
+    /// The CPU time that the call can use, and the limit that sets it. `None` for an end with no CPU budget (the end of
+    /// an explicit transaction, of a raw statement, of a migration).
+    pub(crate) cpu: Option<(Duration, Limit)>,
 }
 
 impl Deadline {
-    /// The deadline `duration` from now, on the clock of `timer` and on the real clock. With a held timer
-    /// (`HookTimer::held`) `real` is `at`: the session reads it on the timer's clock, and no wait ends by real time.
+    /// The wall end `duration` from now, on the clock of `timer` and on the real clock, with no CPU budget. With a held
+    /// timer (`HookTimer::held`) `real` is `at`: the session reads it on the timer's clock, and no wait ends by real
+    /// time.
     pub(crate) fn after(timer: &dyn HookTimer, duration: Duration, limit: Limit) -> Deadline {
         let at = later(timer.now(), duration);
         let real = if timer_is_held(timer) { at } else { later(Instant::now(), duration) };
-        Deadline { at, real, limit }
+        Deadline { at, real, limit, cpu: None }
     }
+
+    /// The earlier wall end of `self` and `other`; on a tie, `self`. The CPU budget of `self` stays.
+    fn earliest(self, other: Option<Deadline>) -> Deadline {
+        match other {
+            Some(other) if other.at < self.at => Deadline { cpu: self.cpu, ..other },
+            _ => self,
+        }
+    }
+
+    /// The deadline that a session gets: the CPU budget and the wall end on the real clock (on the timer's clock when it
+    /// is held).
+    pub(crate) fn hook(&self) -> HookDeadline {
+        HookDeadline { cpu: self.cpu.map(|(cpu, _)| cpu), wall: self.real }
+    }
+
+    /// The limit of the CPU budget (with no budget, the limit of the wall end) and the limit of the wall end, as
+    /// `write_error` takes them.
+    pub(crate) fn limits(&self) -> (Limit, Limit) {
+        (self.cpu.map_or(self.limit, |(_, limit)| limit), self.limit)
+    }
+}
+
+/// The smaller CPU budget of `first` and `second`; on a tie, `first`.
+fn least(first: (Duration, Limit), second: (Duration, Limit)) -> (Duration, Limit) {
+    if second.0 < first.0 { second } else { first }
+}
+
+/// The wall end of the hooks of a transaction from now: the earliest of the rest of the wall limit for hooks and, in
+/// an explicit transaction, the end of `db.transaction`. On a tie the wall limit for hooks names it.
+fn hook_wall_end(w: &Writing<'_, '_>) -> Deadline {
+    Deadline::after(w.timer.as_ref(), w.limits.wall.saturating_sub(w.batch.clock.wall), Limit::HookWall).earliest(w.cap)
 }
 
 /// `now + duration`, or a time far away when the sum does not fit in an `Instant`.
@@ -2129,13 +2192,13 @@ pub(crate) fn apply(
     expect: Option<i64>,
 ) -> Result<Option<Row>, WriteError> {
     let guard_user = authority.user().filter(|_| place.guards_in_tx && session.is_some()).cloned();
-    // The deadline of this op's hooks, set at its first hook call: the record limit covers them together.
-    let mut deadline = None;
+    // The time of this op's hooks and guards: the record limit covers their CPU time together.
+    let mut time = OpTime::default();
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(w.schema, &collection)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut deadline, &collection, Operation::Create, user, Some(&row), None)?;
+                run_guards(w, session, place, &mut time, &collection, Operation::Create, user, Some(&row), None)?;
             }
             let (sent, row) = prepare_insert(spec, row);
             // The rules see the new row after defaults and normalization, before the hook and before it is stored.
@@ -2144,7 +2207,7 @@ pub(crate) fn apply(
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = match session.as_deref_mut() {
-                Some(session) => run_before_hooks(w, session, place, &mut deadline, &collection, Operation::Create, row, None)?,
+                Some(session) => run_before_hooks(w, session, place, &mut time, &collection, Operation::Create, row, None)?,
                 None => row,
             };
             normalize(spec, &mut row);
@@ -2165,7 +2228,7 @@ pub(crate) fn apply(
             // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut deadline, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
+                run_guards(w, session, place, &mut time, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             check_version(&collection, &id, &old, expect)?;
@@ -2175,7 +2238,7 @@ pub(crate) fn apply(
             authorize_update(w.conn, w.schema, &collection, spec, authority, &id, &old, &set, &new)?;
             check_types(&collection, spec, &set, false)?;
             let mut new = match session.as_deref_mut() {
-                Some(session) => run_before_hooks(w, session, place, &mut deadline, &collection, Operation::Update, new, Some(&old))?,
+                Some(session) => run_before_hooks(w, session, place, &mut time, &collection, Operation::Update, new, Some(&old))?,
                 None => new,
             };
             normalize(spec, &mut new);
@@ -2193,14 +2256,14 @@ pub(crate) fn apply(
             let spec = unknown(w.schema, &collection)?;
             let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
-                run_guards(w, session, place, &mut deadline, &collection, Operation::Delete, user, None, stored.as_ref())?;
+                run_guards(w, session, place, &mut time, &collection, Operation::Delete, user, None, stored.as_ref())?;
             }
             let old = stored.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             check_version(&collection, &id, &old, expect)?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
             authorize_delete(w.conn, w.schema, &collection, spec, authority, &old)?;
             if let Some(session) = session {
-                run_before_hooks(w, session, place, &mut deadline, &collection, Operation::Delete, old, None)?;
+                run_before_hooks(w, session, place, &mut time, &collection, Operation::Delete, old, None)?;
             }
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
@@ -2239,16 +2302,27 @@ fn stored_record(
         .ok_or_else(|| WriteError::Storage(format!("collection \"{collection}\": the row \"{id}\" is not there after its statement")))
 }
 
-/// The deadline of an op's hooks: for a nested write the deadline of the hook that made it; else the earliest of
-/// the record limit from now, the rest of the transaction limit for hooks from now, and in an explicit transaction
-/// the end of `db.transaction` (spec section 8.7). On a tie the earlier limit of that list names the time-out.
-fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
+/// The time of the hooks and guards of one op: the wall end, set at its first call, and the CPU time of its calls so
+/// far.
+#[derive(Default)]
+struct OpTime {
+    wall: Option<Deadline>,
+    cpu: Duration,
+}
+
+/// The deadline of the next hook call of an op: for a nested write the deadline of the hook that made it. Else the CPU
+/// budget is the smaller of the rest of the record limit (less the CPU time of the op's calls so far) and the rest of
+/// the transaction limit for hooks, both read again before each call; and the wall end, set at the op's first call, is
+/// the earliest of the rest of the wall limit for hooks and in an explicit transaction the end of `db.transaction`
+/// (spec section 8.7). On a tie the earlier limit of each list names the time-out.
+fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>, time: &mut OpTime) -> Deadline {
     if let Some(outer) = place.outer {
         return outer;
     }
-    let record = Deadline::after(w.timer.as_ref(), w.limits.record, Limit::Record);
-    let transaction = Deadline::after(w.timer.as_ref(), w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
-    [Some(transaction), w.cap].into_iter().flatten().fold(record, |earliest, next| if next.at < earliest.at { next } else { earliest })
+    let wall = *time.wall.get_or_insert_with(|| hook_wall_end(w));
+    let record = (w.limits.record.saturating_sub(time.cpu), Limit::Record);
+    let transaction = (w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    Deadline { cpu: Some(least(record, transaction)), ..wall }
 }
 
 /// Runs the `before` hooks of `collection` and `operation`, in registration order: each gets the record as the
@@ -2259,7 +2333,7 @@ fn run_before_hooks(
     w: &mut Writing<'_, '_>,
     session: &mut dyn HookSession,
     place: &Place<'_>,
-    deadline: &mut Option<Deadline>,
+    time: &mut OpTime,
     collection: &CollectionName,
     operation: Operation,
     mut record: Row,
@@ -2276,8 +2350,10 @@ fn run_before_hooks(
             input,
             origin: place.origin.clone(),
         };
-        let at = *deadline.get_or_insert_with(|| op_deadline(w, place));
-        match (operation, call_hook(w, session, call, at, place)?) {
+        let deadline = op_deadline(w, place, time);
+        let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
+        time.cpu = time.cpu.saturating_add(cpu);
+        match (operation, reply) {
             (Operation::Delete, HookReply::Done) => {}
             (Operation::Delete, HookReply::Record(_)) => {
                 return Err(wrong_reply(collection, operation, "a delete hook returned a record; it can only reject"));
@@ -2290,13 +2366,13 @@ fn run_before_hooks(
 }
 
 /// Runs the guards of `collection` and `operation` inside the transaction, in registration order, for `user`.
-/// Their time counts in the deadline of the op (the record limit). A guard answers `Done`.
+/// Their CPU time counts in the record limit of the op, and they share its wall end. A guard answers `Done`.
 #[expect(clippy::too_many_arguments, reason = "each argument is one input of the guard call; a struct would only rename them")]
 fn run_guards(
     w: &mut Writing<'_, '_>,
     session: &mut dyn HookSession,
     place: &Place<'_>,
-    deadline: &mut Option<Deadline>,
+    time: &mut OpTime,
     collection: &CollectionName,
     operation: Operation,
     user: &User,
@@ -2314,8 +2390,10 @@ fn run_guards(
             input,
             origin: place.origin.clone(),
         };
-        let at = *deadline.get_or_insert_with(|| op_deadline(w, place));
-        if let HookReply::Record(_) = call_hook(w, session, call, at, place)? {
+        let deadline = op_deadline(w, place, time);
+        let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
+        time.cpu = time.cpu.saturating_add(cpu);
+        if let HookReply::Record(_) = reply {
             return Err(wrong_reply(collection, operation, "a guard returned a value; it can only reject"));
         }
     }
@@ -2328,16 +2406,17 @@ fn wrong_reply(collection: &CollectionName, operation: Operation, what: &str) ->
 }
 
 /// Sends one hook call to the session and waits for its result, while the session sends the hook's database
-/// requests to a [`TxScope`]. A panic in the session fails only this batch. The wall time of an outermost call
-/// counts in the hook time of the transaction. After the call, an error that a nested write left in
-/// `Batch::fatal` fails the op, whatever the hook answered.
+/// requests to a [`TxScope`]. A panic in the session fails only this batch. The CPU time of an outermost call (as
+/// the session reports it) and its wall time count in the hook time of the transaction. After the call, an error
+/// that a nested write left in `Batch::fatal` fails the op, whatever the hook answered. Returns the reply and the CPU
+/// time of the call.
 fn call_hook(
     w: &mut Writing<'_, '_>,
     session: &mut dyn HookSession,
     call: HookCall,
     deadline: Deadline,
     place: &Place<'_>,
-) -> Result<HookReply, WriteError> {
+) -> Result<(HookReply, Duration), WriteError> {
     let (collection, kind) = (call.collection.clone(), call.kind);
     let mut chain = place.chain.to_vec();
     chain.push(collection.clone());
@@ -2348,25 +2427,33 @@ fn call_hook(
     };
     let started = w.timer.now();
     // A limit that is used up ends the op before the call: a session that answers at once must not let the hooks of
-    // a batch go on past the transaction limit for hooks, or past the end of `db.transaction`.
-    if started >= deadline.at {
-        tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = deadline.limit.as_str(), "the time of a hook was used up before its call; its batch fails");
-        return Err(WriteError::HookTimeout { limit: deadline.limit });
+    // a batch go on past a CPU limit, the wall limit for hooks, or the end of `db.transaction`.
+    let used_up = match deadline.cpu {
+        Some((cpu, limit)) if cpu.is_zero() => Some(limit),
+        _ => (started >= deadline.at).then_some(deadline.limit),
+    };
+    if let Some(limit) = used_up {
+        tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "the time of a hook was used up before its call; its batch fails");
+        return Err(WriteError::HookTimeout { limit });
     }
     let result = {
         let mut scope = TxScope::for_hook(&mut *w, &call.origin, deadline, chain, guard);
-        std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut scope, deadline.real)))
+        std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut scope, deadline.hook())))
     };
+    let wall = w.timer.now().saturating_duration_since(started);
+    // A session that panicked reports no CPU time: its wall time counts instead (fail closed).
+    let cpu = result.as_ref().map_or(wall, |outcome| outcome.cpu);
     if place.outer.is_none() {
-        w.batch.clock.used = w.batch.clock.used.saturating_add(w.timer.now().saturating_duration_since(started));
+        w.batch.clock.used = w.batch.clock.used.saturating_add(cpu);
+        w.batch.clock.wall = w.batch.clock.wall.saturating_add(wall);
     }
     w.batch.clock.calls += 1;
     w.batch.clock.collections.insert(collection.clone());
-    let outcome = match result {
-        Ok(Ok(reply)) => Ok(reply),
+    let outcome = match result.map(|outcome| outcome.reply) {
+        Ok(Ok(reply)) => Ok((reply, cpu)),
         Ok(Err(error)) => {
             let thrown = error.thrown();
-            let error = write_error(error, deadline.limit, &collection);
+            let error = write_error(error, deadline.limits(), &collection);
             match (&error, thrown) {
                 (WriteError::HookTimeout { limit }, _) => {
                     tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
@@ -2396,13 +2483,14 @@ fn call_hook(
     }
 }
 
-/// The deadline of the next `beforeCommit` hook of a collection whose hooks used `used` of the commit limit so far: the
-/// earliest of the rest of the commit limit, the rest of the transaction limit for hooks, and in an explicit
-/// transaction the end of `db.transaction` (spec section 8.7). On a tie the earlier limit of that list names it.
+/// The deadline of the next `beforeCommit` hook of a collection whose hooks used `used` CPU time so far: the CPU budget
+/// is the smaller of the rest of the commit limit and the rest of the transaction limit for hooks; the wall end is the
+/// earliest of the rest of the wall limit for hooks and in an explicit transaction the end of `db.transaction` (spec
+/// section 8.7). On a tie the earlier limit of each list names it.
 fn commit_deadline(w: &Writing<'_, '_>, used: Duration) -> Deadline {
-    let commit = Deadline::after(w.timer.as_ref(), w.limits.commit.saturating_sub(used), Limit::Commit);
-    let transaction = Deadline::after(w.timer.as_ref(), w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
-    [Some(transaction), w.cap].into_iter().flatten().fold(commit, |earliest, next| if next.at < earliest.at { next } else { earliest })
+    let commit = (w.limits.commit.saturating_sub(used), Limit::Commit);
+    let transaction = (w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    Deadline { cpu: Some(least(commit, transaction)), ..hook_wall_end(w) }
 }
 
 /// One turn of the walk of the `beforeCommit` hooks: the collection of the hook, and the number of its changes by
@@ -2460,12 +2548,10 @@ pub(crate) fn run_before_commit(w: &mut Writing<'_, '_>, session: Option<&mut dy
                 input: HookInput::BeforeCommit { changes },
                 origin: origin.clone(),
             };
-            let started = w.timer.now();
-            let reply = call_hook(w, session, call, deadline, &place);
-            let spent = w.timer.now().saturating_duration_since(started);
+            let (reply, cpu) = call_hook(w, session, call, deadline, &place)?;
             let total = used.entry(collection.clone()).or_default();
-            *total = total.saturating_add(spent);
-            if let HookReply::Record(_) = reply? {
+            *total = total.saturating_add(cpu);
+            if let HookReply::Record(_) = reply {
                 tracing::error!(collection = %collection, "a beforeCommit hook returned a value; it can only write through its transaction or reject");
                 return Err(WriteError::ServerError(format!("collection \"{collection}\", beforeCommit: a hook returned a value")));
             }

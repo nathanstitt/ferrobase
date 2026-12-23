@@ -103,6 +103,8 @@ The commands below run while the server of the quick start runs; they go through
 - `app-password list` prints the app passwords of a user (with no secret).
 - `app-password revoke` deletes one app password (`--id <id>`) or each one (`--all`) of a user.
 
+The control socket also has the op `user.password_reset_link` (args `{user}`). It gives a one-time password reset token of an active user as `{token, link, expiresAt}`, and sends no mail. `link` is `null` when `auth.urls.reset` is not set. An invited user gets `conflict`. No CLI command sends this op: the router uses it to give the first superuser of a new org a way to sign in (see "The router").
+
 <!-- test: auth-commands -->
 ```bash
 cargo run --release -p ferrobase -- auth token --data /tmp/ferrobase-data --user alice@example.test
@@ -303,6 +305,7 @@ The `ready` line has an `addresses` list. Each device uses the address of its ki
 - **The server certificate** is made at each start, in memory, for `localhost`, `127.0.0.1`, `::1`, `10.0.2.2` and the `--lan` address (90 days, at most to the end of the CA). Its key is never written to a file.
 - **The risk of the CA key.** A device that trusts the CA trusts each certificate that `ca.key` signs. So the CA has name constraints (critical): it is valid only for `localhost`, the names below `.local`, and the loopback, private and link-local ranges (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, `::1`, fc00::/7, fe80::/10). Its extended key usage is `serverAuth` only, so it cannot sign for e-mail or code. Even so, a person with `ca.key` can make a server that your devices trust on your local network. Keep the key private, and run `ferrobase dev trust --remove` when you no longer use it.
 - **The URL of the CA.** `GET /__ferrobase/dev/ca.pem` on each listener gives the CA certificate (never the key), as `application/x-pem-file`. Without `--tls` it is 404.
+- **The TLS port for an app.** `GET /__ferrobase/dev/tls-port` on each listener gives `{"port":<tls port>}` (`application/json`, `no-store`), so a debug app can read the TLS port from the dev server of its bundle when the server has `--tls-port 0`. Without `--tls` it is 404.
 - **Compare the fingerprint before you trust the CA.** A phone downloads the CA over plain HTTP, so another device on the network could give it a CA of its own. The `ready` line (`caFingerprint`), the log of `ferrobase dev --tls` and the output of `ferrobase dev trust` show the SHA-256 fingerprint of the CA. Before you turn on trust on a phone, compare it with the SHA-256 fingerprint that the phone shows for the profile or the certificate (iOS: Settings > General > VPN & Device Management > the profile > More Details; Android: Settings > Encryption & credentials > the certificate). If they are not the same, do not trust it. After the first trust, the phone can download `ca.pem` again over `https` from the TLS listener, where its browser verifies the server.
 - **iPhone:** open the `caUrl` (on the LAN: `http://<lan address>:<port>/__ferrobase/dev/ca.pem`) in Safari and allow the download. Install the profile in Settings > General > VPN & Device Management. Then turn on full trust in Settings > General > About > Certificate Trust Settings.
 - **Android phone:** download the same URL. Install it in Settings > Security > Encryption & credentials > Install a certificate > CA certificate. Android trusts a user CA only in an app whose network config trusts user CAs: the debug config of the fixture does (see "The network config of your debug binary").
@@ -480,7 +483,7 @@ The server bundle is the app's server code: for each package that has server cod
 | `--json` | Print the result as one JSON object. |
 | `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. With the flag and the key, the state is `off (option)`. Default: React Compiler runs. |
 | `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. A relative path starts at the current directory, not at `--app`. Default: no cache. See "The React Compiler cache" below. |
-| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
+| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`: CPU time from the start of the entry module, with a wall backstop of two times the limit. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
 
 The command reads no environment variable for React Compiler or for its cache.
 
@@ -885,7 +888,7 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the scripts give the tools, the environment variables and each step.
 - `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server on a free port (`--port 0`; the runner points the app at that port, so another process on 8081 does not stop a run: iOS `RCT_jsLocation`, Android `debug_http_host` and an `adb reverse` of that port, which the runner removes; the address setting stays in the fixture app after the run, and the next run installs the app again) and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component), `server` (a changed rule starts the backend again; a second client writes a row that the app shows) and `unused` (a new file that no module uses starts no build; a new file repairs a failed import). Its reads wait on the dev server's events and never on a time.
-- `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --tls` with a CA in a temporary directory, checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
+- `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --port 0 --tls --tls-port 0` with a CA in a temporary directory (both ports are free ports of the OS, read from the `ready` line, so a program on 8081 or 8443 does not stop it; the app reads the TLS port from `GET /__ferrobase/dev/tls-port`; on Android it reverses both ports and removes the reverses at exit), checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
 - The flow `gesture` taps a tap gesture with `runOnJS(true)` (its callbacks run on the JS thread). Then it swipes a pan gesture with no `runOnJS(true)`: its callbacks run on the UI runtime. The swipe fails when a worklet of react-native-gesture-handler is not a worklet in the bundle (G43).
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
 - The flow `safe-area` proves One's `<Stack>` and `<Tabs>` with One's copy of `react-native-safe-area-context` (the fixture does not list the package): the two layouts show their screens, the app logs `[fixture] safe-area same=true` (the insets of the import of the package and of One's `useSafeAreaInsets` are the same object), and no log line names `RNCSafeArea`.
@@ -2241,10 +2244,10 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 
 **Shared state.** Each message has one `states` row, shared by the members of its mailbox: its folder, `seen`, `flagged`, `answered`, `deleted` and `keywords` (labels) are the same for each member. When one writer reads, moves or deletes a message, it is read, moved or deleted for all members. A delete frees the quota at once. A new member reads the existing messages at once, and a member who leaves loses them at once. `thread_states` has one summary for each thread. A group address does not share state: it stores one copy in the personal mailbox of each member of the group. (TinyCld keeps the state of a thread for each user; this package keeps it for each mailbox.)
 
-**Drafts are private.** A draft (`messages.direction = 'draft'`) is private to its author (`sent_by`) until it is sent: no other member reads its `messages` row, its `states` row (`user` = the author), its parts or its search words. A draft has no thread and is in no thread summary. It counts in the quota of its mailbox. At the start and at each hourly run, the reconciler deletes each draft whose author is no longer a writer of its mailbox (the author left, became a `reader` or a guest, or was deleted), and frees its quota.
+**Drafts are shared.** A draft (`messages.direction = 'draft'`) is shared by the members of its mailbox, as each other message: each member reads its `messages` row, its `states` row, its parts and its search words, and each writer changes its flags and `keywords`. `sent_by` keeps the user who wrote it. A draft has no thread (its `states.thread` is null) and is in no thread summary. It stays in `drafts` until it is sent. It counts in the quota of its mailbox. A draft stays when its author leaves the mailbox, becomes a `reader` or a guest, or is deleted (`sent_by` keeps the id of the deleted user). It also stays when a seed purges the user row (then `sent_by` is null). A deleted user reads and writes no draft.
 
 - A `reader` member reads the mailbox and writes nothing: no state, no folder.
-- A writer changes the folder, the flags and `keywords` of a shared `states` row (not into `drafts`, and only to a folder of the same mailbox), and makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted. The author of a draft changes its flags and `keywords`, not its folder.
+- A writer changes the flags and `keywords` of each `states` row, and the folder of a row that is not a draft (not into `drafts`, and only to a folder of the same mailbox). A writer makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted.
 - A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
 - An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
@@ -2285,13 +2288,13 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - On macOS (development only) the worker has no memory limit, no read limit and no seccomp filter. Deploy on Linux.
 - An app can add an extractor with the registry `mailproto.extract` (a function, 10 s). Its input is `{ type, name, size, bytes }` (`bytes` is base64 of the decoded part). A result `{ text }` wins over the built-in extractor; `undefined` passes the part on.
 
-**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses; a guest is not a writer, so the next start or hourly run deletes the drafts in that mailbox. The reconciler also makes the six special folders of each new mailbox.
+**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses. The reconciler deletes no draft. The reconciler also makes the six special folders of each new mailbox.
 
 The reconciler runs at start, each hour, after a change of domains, addresses or core groups, and at `POST /api/mailproto/reconcile`. The core does not tell a package about a new user, so **a new user can wait up to one hour** for a profile and an address. Call the route after you add users to skip the wait.
 
 **Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
 
-**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one private draft of the owner of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
+**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one draft of the owner of `support`, shared by the members of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
 
 **Codes.**
 
@@ -4827,11 +4830,12 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
-| Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
-| `before` hooks of one record | 100 ms | `--hook-limit-ms` |
-| `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
-| All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
-| Guards of one op | 100 ms | `--guard-limit-ms` |
+| Load of the bundle in one runtime: the CPU time of the runtime thread from the start of the entry module of the first package. A load also ends at a wall backstop of two times the limit, from the same point | 5 s | `--runtime-load-limit-ms` |
+| CPU time of the `before` hooks of one record | 100 ms | `--hook-limit-ms` |
+| CPU time of the `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
+| CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
+| Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
+| CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
@@ -4857,7 +4861,7 @@ A call of a function (`rpc.define`, over the sync socket) takes a route place to
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
-When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+When a hook passes its limit, the client write gets `hook_timeout`. The hook limits count CPU time: the CPU time of the runtime thread while the hook runs, and of the writer thread while it serves the database calls of the hook. The time in which a thread waits for the OS scheduler does not count, so the wait for the scheduler does not use the CPU limits of a fast hook. Under very high load, a hook can still pass the wall limit for hooks (5 s by default). The wall limit for hooks (`--hook-wall-limit-ms`) still ends a hook that blocks or waits. The `error` event names the limit in its field `limit` (`record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or `hook_wall`). Server code that catches the error of a database call in a hook gets the same name in `reason`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
 The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
@@ -5174,7 +5178,7 @@ ferrobase shard \
     --set shard.memoryMb=16384
 ```
 
-The directory of each socket must exist, must not be a link, must belong to the user of the shard and must have the mode 0700. The shard makes each socket file with the mode 0600. If a socket file is there and a connect to it fails, the shard removes the file. If the socket answers, the start fails with `socket_in_use`: a shard never takes the socket of a live shard. When the three sockets accept, stdout gets one line:
+The directory of each socket must exist, must not be a link, must belong to the user of the shard and must have the mode 0700. The shard makes each socket file with the mode 0600. A supervisor that runs as another user gives `--supervisor-gid <gid>` and `--supervisor-uid <uid>` (both or neither; a value of 0 is refused). Then each socket directory must have the mode 0710 and the supervisor group (its owner is still the user of the shard), each socket file gets the mode 0660 and the supervisor group, and the config socket closes at once each connection whose uid is not the uid of the shard or the supervisor uid. Without the two flags, only the uid of the shard can use the config socket. The supervisor group must hold no other user: the HTTP socket and the listener socket are open to it. If a socket file is there and a connect to it fails, the shard removes the file. If the socket answers, the start fails with `socket_in_use`: a shard never takes the socket of a live shard. When the three sockets accept, stdout gets one line:
 
 ```json
 {"event":"ready","configSocket":"/run/fb/config.sock","httpSocket":"/run/fb/http.sock","listenSocket":"/run/fb/listen.sock"}
@@ -5195,10 +5199,11 @@ The routes of the config socket:
 | `POST /org/read-only` | `{on}` | `{readOnly, seq}`; no `seq` when the mode is off |
 | `POST /org/snapshot` | `{dir}` | `{seq, files}` |
 | `GET /org/events` | none | `{events, dropped}` |
+| `POST /org/control` | `{org, op, args}` | the answer of the control op: `{ok, result}` or `{ok: false, error}` |
 
-A request of `/org/*` names its org with exactly one `Ferrobase-Org` header. A refusal has a status that is not 2xx and the body `{"error": {"code", "message"}}`. The codes are: `invalid_org`, `invalid_request`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`, `invalid_config` (400); `not_open` (404); `already_open`, `data_dir_locked`, `not_read_only` (409); `shard_full`, `memory_full`, `stopping`, `closing` (503); `open_failed`, `stop_failed`, `read_only_failed`, `snapshot_failed` (500).
+A request of `/org/*` names its org with exactly one `Ferrobase-Org` header; `POST /org/control` names it in its body. A refusal has a status that is not 2xx and the body `{"error": {"code", "message"}}`. The codes are: `invalid_org`, `invalid_request`, `shard_level_key`, `listener_in_shard`, `prebuilt_required`, `prebuilt_mismatch`, `private_target`, `invalid_config` (400); `op_not_allowed` (403); `not_open`, `unknown_org` (404); `already_open`, `data_dir_locked`, `not_read_only` (409); `shard_full`, `memory_full`, `stopping`, `closing` (503); `open_failed`, `stop_failed`, `read_only_failed`, `snapshot_failed` (500).
 
-The supervisor is trusted. Only the user of the shard can reach the sockets.
+The supervisor is trusted. Only the user of the shard, and the supervisor uid of `--supervisor-uid`, can reach the sockets.
 
 ### Open
 
@@ -5267,6 +5272,10 @@ While the mode is on:
 - A `claim` is a request from the code of the org, not a fact. The supervisor must verify each claim before it routes a name to the org, for example that the org owns the domain. Else one org can claim a name of another org and get its traffic.
 - The queue stays after the close of the org until a poll takes its last event, so the `release` events of the stop are not lost. A poll of an org that is not open and has no event gets `not_open`.
 
+### Control ops
+
+`POST /org/control` with `{"org": "acme", "op": "user.create", "args": {...}}` runs one control op of an open org, as the control socket of the org (`<data>/control.sock`) runs it, with the CLI actor of the uid of the caller. The answer is the answer of the control socket. Only these ops run: `user.create`, `user.set_superuser`, `user.password_reset_link`, `backup.now` and `backup.list`. Each other op gets `op_not_allowed` and runs nothing. An org that is not open, or whose close started, gets `unknown_org`. A body with an unknown field, or a body larger than 64 KiB, gets `invalid_request`. The shard logs the name of the op and the org only, never the arguments or the answer: the answer of `user.password_reset_link` holds a sign-in link. The supervisor uses this route, not the control socket of the org: that socket takes only the user of the shard and root.
+
 ### The header and the preamble
 
 On the HTTP socket each request must have exactly one `Ferrobase-Org` header (the case of the name is not important). Its value must be the name of an org of the shard. Else the answer is 421 `misdirected`. Its text does not name an org, and the shard logs a `warn` line with no header value. The shard removes the header before the org sees the request. Each request has the peer address `127.0.0.1:0`, and the one trusted proxy of each org is `127.0.0.1/32`. Thus the auth layer reads the client address from `X-Forwarded-For`. The supervisor must always set `X-Forwarded-For`. One connection can carry the requests of more than one org: each request goes to the org of its own header. After the upgrade of a WebSocket, the connection carries the frames of that org only.
@@ -5320,7 +5329,7 @@ A superuser of an org keeps its rights in the org, with three exceptions:
 - the package operations (`package_ops_supervised`, see below);
 - the first-run setup token: a shard never prints it.
 
-The supervisor makes the first superuser through the control socket of the data directory of the org.
+The supervisor makes the first superuser through `POST /org/control` of the config socket (see "Control ops").
 
 ### Sizes of each org and the ceilings
 
@@ -5386,6 +5395,398 @@ These numbers are from macOS (Apple silicon, 14 cores, 48 GiB), a release build,
 - The default `shard.maxOrgs` 550 is where the RSS reaches 75% of the default `shard.memoryMb` (6144 MiB), rounded down to a multiple of 10.
 - 550 orgs need about 5500 threads. On Linux, a systemd unit with the default `TasksMax` (often 15% of `pid_max`, for example 4915) stops a shard at about 490 orgs. Set a higher `TasksMax` for the unit of a shard.
 - The example app is small. An app with a large bundle uses more memory in each runtime, so the cap is an average, not a bound.
+
+On Linux (a release build, an org of the small test app of the router), a shard with one org has an RSS of 109 MiB and 64 threads, and a second org adds 52 MiB and 10 threads. This test app is not the example app, so do not compare these numbers with the table.
+
+## The router
+
+`ferrobase-router` is the supervisor of many shards (see "Shard mode"). It is a separate binary of the crate `crates/ferrobase-router`. No crate of the core depends on it, and it does not depend on the server crate `ferrobase` (a test checks both). The router:
+
+- keeps the list of orgs in its control database;
+- starts and watches the shard processes, and puts each org in a shard;
+- opens an org at its first request, and closes (parks) it when it is idle;
+- routes each HTTP request by its host name to the shard of its org, with the trusted `Ferrobase-Org` header;
+- builds the package set of each org (`ferrobase build --data`), and runs the package operations of an org;
+- makes a new org and its first superuser.
+
+The router does not end TLS, does not get certificates, does not serve custom host names, does not route mail, and does not move an org to another host. A TLS proxy in front of the router ends TLS. Part 9-3 adds TLS, ACME, custom host names, mail routing and moves.
+
+### Start it
+
+```bash
+ferrobase-router serve --root /srv/ferrobase-router
+```
+
+The root must be an absolute path. It holds `router.toml` (see "`router.toml`"). The router checks the settings and the root, takes an exclusive lock of `<root>/control/lock`, reaps the shards that an earlier router left (see "Pid files and the reap"), and binds its two sockets. Then it writes one line to stdout:
+
+```json
+{"event":"ready","adminSocket":"/srv/ferrobase-router/control/admin.sock","httpAddress":"127.0.0.1:8080","reaped":[]}
+```
+
+A second router on the same root does not start: the lock is held. The router never runs as root, in each mode: as root, the start fails. Only the root helper runs as root (see "The root helper").
+
+### The root directory
+
+| Path | What it holds |
+|---|---|
+| `router.toml` | The settings. |
+| `operator.env` | The env values of all orgs (optional). |
+| `control/` | `router.sqlite` (the orgs, the operations and the events), `admin.sock`, `lock`, the log database `db/logs.sqlite`, the env file of each org `orgs/<slug>.env`, and the copies before each package operation `deploy/<slug>/pre-op-<n>/`. |
+| `orgs/<slug>/` | `data/` (the data directory of the org), `runtime/` (`set.json` and `operator.env` of the org), `tmp/`. |
+| `builds/<key>/` | The sealed builds, read-only. |
+| `shards/<name>/` | `home/` and `tmp/` of a shard. |
+| `run/<shard>/<generation>/` | The three sockets of a shard, and beside it the pid file `<generation>.pid`. |
+| `run/jobs/` | The pid files of the builds and package jobs (`Direct` mode, Linux). |
+| `helper/` | `helper.sock` of the root helper (`Helper` mode). |
+
+The process umask is 077 from the start. The router has two modes:
+
+- **`Direct`** (no `shards.uidBase`): each shard, build and package job runs with the uid of the router. Each directory is 0700 and each file 0600 of the router's uid. The router makes the missing directories. At start the router logs one `warn` line, `per_shard_uids_off`.
+- **`Helper`** (with `shards.uidBase`, Linux only): each shard and each job runs with a uid of its own, and the root helper does each step that needs root. The helper makes `<root>`, `helper/` and `builds/` (0711 of root), `control/` (0700 of the router's uid), and `orgs/`, `run/` and `shards/` (0711 of the router's uid: others can pass but not list). Each `orgs/<slug>/` and `shards/<name>/` is 0700 and belongs to the uid that uses it at that time. A `run/<shard>/<generation>/` of a live shard belongs to the shard's uid, with the mode 2710 and the router's group.
+
+The start refuses a link, another owner or another mode at each of these paths. `router.toml` is 0600 of the router's uid; `operator.env` is 0600 or 0400 of the router's uid. The longest socket path, `<root>/run/<shard>/<generation>/config.sock`, must fit the platform (107 bytes on Linux, 103 on macOS), so the root can have at most 44 bytes on Linux and 40 on macOS. A longer root is a start error.
+
+### `router.toml`
+
+```toml
+[router]
+baseDomain = "example.com"
+ferrobaseBin = "/usr/local/bin/ferrobase"
+
+[router.http]
+bind = "127.0.0.1:8080"
+trustedProxy = ["10.0.0.0/24"]
+
+[apps]
+notes = { dir = "/srv/apps/notes", resetPath = "/reset#token={token}" }
+
+[plans.basic]
+shared = true
+idleMinutes = 30
+set = { "files.maxUploadMb" = 50 }
+
+[plans.dedicated]
+shared = false
+idleMinutes = 0
+
+[shards]
+cgroupRoot = "/sys/fs/cgroup/system.slice/ferrobase-router-helper.service/shards"
+memoryMb = 8192
+pids = 1024
+cpu = 400
+uidBase = 200000
+uidRange = 64
+
+[builds]
+concurrency = 2
+```
+
+A key that the file does not know is a start error. A parse error names the line, not its text. But a value of the wrong type (for example a text where a number must be) can be in the text of the error. Thus do not put a secret into `router.toml`: secrets go into `operator.env`.
+
+`[router]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `baseDomain` | required | Each org is `<slug>.<baseDomain>`. |
+| `ferrobaseBin` | required | The absolute path of the `ferrobase` binary of the shards and the jobs. The router reads its SHA-256 at the start. |
+| `publicScheme` | `https` | The scheme of the public URL of each org (`http` or `https`). |
+| `publicPort` | none | The port of the public URL, when it is not the port of the scheme. |
+| `apexRedirect` | none | An `http` or `https` URL. The base domain itself redirects to it with 307. With no value, the base domain gets a fixed page. |
+| `shardSentryDsn` | none | The Sentry DSN of the shards (`https://`, at most 1 KiB). It goes to each shard as `FERROBASE_LOG_SENTRY_DSN`. |
+
+`[router.http]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `bind` | required | The address of the plain HTTP front. |
+| `trustedProxy` | none | The CIDR ranges of the TLS proxies in front of the router. An IPv4 range wider than /8 and an IPv6 range wider than /16 are start errors. |
+| `maxConnections` | 10000 | The open connections of the front in all. |
+| `maxConnectionsPerAddress` | 256 | The open connections of one client address. At most `maxConnections`. An IPv6 address counts for its /64. |
+
+`[apps]`: each entry is `<name> = "<dir>"`, or a table `{ dir, resetPath }`. `dir` is the absolute path of the app directory. A name has the form of a slug. `resetPath` is the path template of the password reset link of the app: it starts with one `/`, holds `{token}` once after a `#` (in the fragment, so that the token never gets to the access log of a server), and has no scheme, no host, no whitespace and no `\`. Else the start fails. The router joins `resetPath` to the public origin of each org of the app, and writes it as the first line of the `operator.env` of the org: `FERROBASE_AUTH_URLS_RESET=https://acme.example.com/reset#token={token}`. The core takes the last line of a name, so a line of `<root>/operator.env` or of `control/orgs/<slug>.env` wins over it, and the plan's `set` wins over all. With no `resetPath`, the answer of `org create` has a token and no link.
+
+`[plans.<name>]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `shared` | `false` | `true`: the orgs of the plan share shards, up to `shards.cap` orgs in each. `false`: each org has a shard of its own. |
+| `idleMinutes` | 30 | The minutes with no activity before the router parks an org. 0 means never. |
+| `set` | none | The keys of the core that the router gives to each org of the plan. |
+
+`[shards]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cap` | 50 | The most orgs of one shared shard. It is also `shard.maxOrgs` of each shard. |
+| `max` | 16 | The most shard processes at one time. |
+| `memoryMb` | none | `memory.max` of the cgroup of a shard. The router sets `shard.memoryMb` to 90% of it. |
+| `pids` | none | `pids.max` of the cgroup of a shard. At least 64 + 12 × `cap`. |
+| `cpu` | none | `cpu.max` of the cgroup of a shard, in percent of one CPU (200 is two CPUs). |
+| `cgroupRoot` | none | The delegated cgroup v2 directory of the shards and the jobs (see "Cgroups"). With it, `memoryMb`, `pids` and `cpu` are required. |
+| `idleStopMinutes` | 10 | The minutes that a shard with no org runs before the router stops it. 0 means never. |
+| `maxOpens` | 4 | The most opens of orgs at one time. |
+| `poolPerShard` | 32 | The most idle connections from the front to one shard. |
+| `uidBase`, `uidRange` | none | The uid range of the shards and the jobs (see "Per-shard uids"). |
+| `set` | none | The keys `shard.*`, `convert.*`, `log.sentry.environment` and `log.sentry.sampleRate`, on the command line of each shard. Not `shard.maxOrgs` (the router sets it from `cap`), and not `shard.memoryMb` when `memoryMb` is set. A `shard.*` value is a whole number. |
+
+At the start the router computes the most orgs that `shard.memoryMb` holds with the `shard.org.*` sizes in force (144 MiB for each org with the default sizes). A `cap` above that number is a start error that names both numbers.
+
+`[builds]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `memoryMb` | 1024 | The memory limit of one build or package job, in MiB: `--max-memory` of the build, and `memory.max` of its cgroup. |
+| `seconds` | 600 | The time limit of one build or package job. The router kills the job 10 s after it. |
+| `keepDays` | 7 | The days that a build that no org names stays on the disk. |
+| `concurrency` | 2 | The most builds and package jobs at one time. They share one pool. |
+| `maxMb` | 2048 | The largest sum of the file sizes of a build, in MiB (at most 65536). The seal refuses a larger build. |
+| `copyMaxMb` | `maxMb` × 4 | The largest data directory that a package operation copies, in MiB (see "Package operations"). |
+| `pids`, `cpu` | `shards.pids`, `shards.cpu` | The cgroup limits of a job. |
+
+### Plans and the keys that a plan cannot set
+
+Each key of a plan's `set` must be a key of the core (the router reads the list of `crates/ferrobase/tests/fixtures/keys.txt` at compile time). These keys are refused, and the start fails:
+
+- each key of the shard level, except `fetch.allowCidr`;
+- each secret (a secret goes only through an env file);
+- `http.*`, `tls.*`, `listeners.*`, `convert.*`, `shard.*` and `log.sentry.*`;
+- `backup.dir`, `storage.readers`, `storage.maxIdleReaders`, `storage.walCeilingMb`, `serverCode.writeRuntimes`, `serverCode.sharedThreads`, `serverCode.runtimeMemoryMb`, `serverCode.sharedCallMemoryMb` and `serverCode.sharedThreadMemoryMb`.
+
+**Warning:** a plan can set `fetch.allowCidr`. It lets the server code of each org of the plan reach these address ranges. Do not give a private range of your network to a plan whose orgs you do not trust.
+
+The router writes the `set` of each org into `orgs/<slug>/runtime/set.json`. It holds:
+
+- the plan's `set`;
+- `http.publicUrl` = `<publicScheme>://<slug>.<baseDomain>[:<publicPort>]`;
+- `backup.s3.prefix` = `<plan prefix>/<org id>`, or `<org id>` when the plan has no prefix, when the plan's `set` or the env sources of the org set `backup.target` to `s3` or give a `backup.s3.*` key. `files.s3.prefix` has the same rule with `files.store` and the `files.s3.*` keys. Only these sources can hold the operator's S3 keys, so those keys never reach the objects of another org. An org with a local store gets no prefix, and its open logs no `files_s3_keys_unused` or `backup_s3_keys_unused`.
+- each process ceiling that is a key of the org (for example `sync.maxConnections`, `files.maxUploadMb`, `routes.calls`, `serverCode.jobConcurrency`, `serverCode.sharedIdleRuntimes`): the plan's value, else the default of the core. Thus a file of the org cannot raise it. The list is `CEILINGS` in `crates/ferrobase-router/src/org_files.rs`.
+
+The `operator.env` of the org is the reset link line (see `[apps]`), then `<root>/operator.env`, then `control/orgs/<slug>.env` (it wins). Only `FERROBASE_*` lines are kept. At least one of the two sources must exist, and each must be a regular file of the router's uid with the mode 0600 or 0400. Else the org does not open. `FERROBASE_SECRET_KEY` is refused in both: each org makes its own `secret.key`. Both files are written through a temp file, an fsync and a rename. A shard never owns `control/`, so a shard cannot change its own env source.
+
+`org plan <slug> <plan>` changes the plan in the store only. The new plan applies at the next open of the org: when it gives other org files, that open builds first (see "Builds"). `org plan <slug> <plan> --now` closes the org, builds it and opens it. The org is offline for the build.
+
+### The CLI
+
+The CLI sends one op to `control/admin.sock`. The socket takes only the router's uid and root, so run the CLI as the router's user or as root:
+
+```bash
+sudo -u ferrobase-router ferrobase-router --root /srv/ferrobase-router org list
+```
+
+| Command | What it does |
+|---|---|
+| `org create <slug> --plan <plan> --app <app> --owner-email <email>` | Makes an org and its first superuser. |
+| `org list`, `org show <slug>` | The orgs, one org. |
+| `org suspend <slug>`, `org resume <slug>` | Closes the org, and keeps it closed until the resume. |
+| `org hide <slug>`, `org unhide <slug>` | A hidden org (a drill org) gets the 404 page, also for its operator. |
+| `org delete <slug>` | Archives the org and closes it. Its directory stays until the purge. |
+| `org purge <slug> --confirm <slug>` | Deletes the directory of an archived org, with its local backups (`<data>/backups/local`), its pre-op copies and `control/orgs/<slug>.env`. When a purge stops half way, the org stays `purging`, and the same command runs it again. |
+| `org plan <slug> <plan> [--now]` | Gives the org another plan. |
+| `org package <slug> <command> …` | A package operation (see "Package operations"). |
+| `org events <slug>` | The events of the org: the changes of the admin ops (for example `suspended`, `hidden`, `plan`); `open`, `close`, `park` and `crash`; `operation_started` and `operation_ended` of a package operation (`{"id","op","state"}`); and `refused` with the reason of a refused open (for example `operation`, `no_build`, `back_off`, `shard_refused`). A `refused` row comes once for a reason until the org opens again. |
+| `shard list` | The shards: for each one its `name`, its key (`app` and the `binary` SHA-256), `generation`, `pid`, `slot` (`Helper` mode), `shared`, `cap`, `orgs`, `full` (it holds `cap` orgs, or it answered that it is full) and `ending` (it ended or stops; no org goes there). |
+
+A slug passes the org name rule of the shard (1 to 63 of `a-z`, `0-9` and `-`, not first a hyphen). These slugs are reserved: `admin`, `www`, `services`, `imap`, `smtp`, `api`, `mail`, `mx`, `archived`, `autoconfig`, `autodiscover`, `mta-sts`, and each slug that starts with `archived-`. A slug is never free again: a deleted or purged org keeps its row. A purge that a restart cut goes on at the next start. The body of an admin request is at most 64 KiB, and the head and the body of a request must come in 30 s. The op itself has no time limit: a build or a package operation can run for longer.
+
+### Create an org
+
+`org create` makes the row (`provisioning`), the directories and the org files, builds the org on an empty data directory, and opens it (its migrations run). Then it makes the first superuser through the shard's `POST /org/control`: `user.create` with a random password of 32 bytes that the router never stores or logs, `user.set_superuser`, and `user.password_reset_link`. The answer of the admin socket is the only place of the one-time link (or of the token, with a note, when the app has no `resetPath`). The router then sets `active`. A create that stopped half way stays `provisioning`, and `org create` with the same slug, plan and app runs it again.
+
+### Host routing
+
+| Host | Answer |
+|---|---|
+| `<slug>.<base>` | The org. |
+| `<base>` | 307 to `router.apexRedirect`, or a fixed page. |
+| `www.<base>` | 308 to the base domain. |
+| A host outside the base domain | 421 `unknown_host`. |
+| An unknown, suspended, archived, purging, reserved or hidden slug, a name that is not a slug, and a name of more than one label below the base | One fixed 404 page, with the same bytes and headers for each. No open and no extra work. |
+
+The org comes only from `Host`: two `Host` headers, none, a bad one, or an absolute URI whose authority is not `Host` is 400. A port and one last dot are removed, and letters are made lower case. `CONNECT` gets 405.
+
+### The front
+
+`router.http.bind` serves plain HTTP. A TLS proxy in front of it ends TLS. The front refuses each request of a peer that is not loopback and not in `trustedProxy` with 403 `insecure_transport`, before any lookup of the org.
+
+**Note:** a TLS proxy on loopback must be listed in `trustedProxy`. Else the front does not read its `X-Forwarded-For`, so each client counts as the proxy's address.
+
+For each request the front removes the hop-by-hop headers (also the names that `Connection` lists), each client copy of `Ferrobase-Org` (in any case), `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded`, and each request trailer. `Content-Length` with `Transfer-Encoding` is 400. Then it sets its own `Ferrobase-Org`, `X-Forwarded-For` with exactly one address (the peer, or from a trusted proxy the right-most address of the header past the trusted proxies), `X-Forwarded-Proto` (the `publicScheme`) and `X-Forwarded-Host`. The answer headers pass through, except `Ferrobase-Org`, `Ferrobase-Shard-Answer` and the hop-by-hop headers. Bodies stream both ways with no buffer. A WebSocket upgrade is joined both ways.
+
+The front holds a pool of idle connections to the HTTP socket of each shard (`shards.poolPerShard`). An idle connection closes after 20 s. A connection that ended early, had an error or was upgraded never goes back to the pool. A connection over `maxConnections`, or over `maxConnectionsPerAddress` for one peer, closes at its accept. A client of a trusted proxy over its cap gets 429 with `Retry-After`. A head and an idle connection have 30 s.
+
+When the shard answers with its own 421 `misdirected` or 503 `closing` (marked with `Ferrobase-Shard-Answer: 1`), the front waits for the close and looks up the org once more. It does this only when no byte of the request body went to the shard; else the answer is 503 with `Retry-After: 2`. An app's own 421 or 503 passes on.
+
+The start reads `RLIMIT_NOFILE`, and logs one `warn` line (`nofile_low`) when it is lower than 3 × (`maxConnections` + `shards.max` × `poolPerShard`). With the default caps that is 31 536, and the default soft limit of systemd is 1024, so the router unit sets `LimitNOFILE=65536` (see "The systemd units"). The router does not lower its caps by itself: when you raise a cap, raise `LimitNOFILE` too.
+
+### Open, park and crash
+
+**Open.** The first request of an org opens it. A shared plan puts the org in the shard of its key (the app directory and the SHA-256 of the binary) with the fewest orgs below `shards.cap`; when no shard has room, the router starts a new one. An org of a plan that does not share gets a shard of its own. The router writes the org files, gives the org directory to the shard's uid, and sends `POST /shard/open`. Many requests of one org share one open, and the open goes on when the first caller goes away. At most `shards.maxOpens` opens run at one time. At most 100 requests wait for one org and 1000 in all; more get 503 with `Retry-After: 2`. A browser request (an `Accept` with `text/html`) that waits more than 3 s gets a "starting" page (503, `Refresh: 2`). Another request waits up to 30 s, then gets 503 with `Retry-After: 2`. The open goes on.
+
+An open whose inputs changed since the build of the org builds first (see "Builds"); its requests wait as for any open. An org with no build gets 503. After `open_failed` the router does not use that shard for that org again until the shard ends. After 3 failed opens of one org in 10 minutes the org backs off (1 s, doubled to 60 s).
+
+**Park.** Every 30 s the router reads `GET /shard/orgs` of each shard. It closes (parks) an org with no sync socket, no listener connection, no request in flight in the router, and no activity for `idleMinutes` of its plan, with a drain of 10 s. 0 means never. A shard with no org for `shards.idleStopMinutes` stops; 0 means never. A sync socket that stays open keeps its org open.
+
+A parked org runs no cron job, no job of its queue and no scheduled backup. Thus before a park, when the org has a `backup.schedule` and its newest set is due again (or there is no set), the router sends `backup.now` through `POST /org/control`. The park waits for the backup for at most 10 minutes. When the backup fails, the org stays open, one `error` line is written, and the next try is after 30 minutes. An org with a broken backup target is never parked.
+
+**Crash.** A shard that exits by itself is a crash. Its orgs are marked closed, and each org directory goes back to the router's uid. Each org opens again at its next request, after a back-off of 1 s that doubles to 60 s for each crash of that shard key in 10 minutes. The log line names the exit code: 70 is a failed stop of an org, a dead writer, or too many kept runtimes; 1 is a failure at start. After an unclean stop the database of an org gets a new id, so each access token of that org stops working, and its clients refresh.
+
+### Builds
+
+The router builds the package set of each org with `ferrobase build --app <app> --data <org data> --set … --env-file <org>/runtime/operator.env --out <root>/builds/tmp-<n>/out --json`, with a job uid and in a cgroup when they are set. Only `builds/tmp-<n>/` belongs to the job uid: the build writes its temp directory beside its output, in that directory. The seal makes the tree read-only (directories 0555, files 0444, owner root in `Helper` mode), renames it to `builds/<key>/`, and removes `tmp-<n>`. The key is the SHA-256 of the sealed tree, a hyphen, and 16 hex characters of the SHA-256 of the `inputs` of `build.json`. Orgs with equal builds share one directory. The seal refuses a tree with a link, a hard-linked file, a special file, more than 200 000 entries or more than `builds.maxMb`.
+
+A build runs at `org create`, in a package operation, at `org plan --now`, and at an open whose inputs changed. The build records a stamp: the hash of the org files and of the binary. Each open compares it with the stamp of the org now. When they differ (a change of the plan, of an env source, or of the binary), the open builds first, under the org lock and in the pool of the builds. When the app directory changed, the shard refuses the old build (`prebuilt_mismatch`), and the open builds once and tries again. While the build runs, a browser gets the "starting" page and another request waits or gets 503, as for each open. A failed build gives 503: the org never opens with the old build when its inputs changed. The `error` line and the `refused` event (`build_failed:<code>`) give the code of the failure, and the open does not build the same inputs again for 10 minutes. When the shard refuses the new build too (the app directory changed again during the build), the refused event is `prebuilt_mismatch`, and each open in the next 10 minutes gets `build_failed:prebuilt_mismatch` with no build. The start of the router builds nothing: after an upgrade of the binary, the first request of each org waits for its build. A build that no org names for `builds.keepDays` is deleted. `builds/` is 0711 of root in `Helper` mode, so a shard can read a build whose name it knows but cannot list them. A build holds code and `FERROBASE_PUBLIC_*` values only, no secret.
+
+### Package operations
+
+```bash
+ferrobase-router --root /srv/ferrobase-router org package acme install @acme/extra@1.2.0 --grant @acme/extra:fetch
+```
+
+The commands are `install`, `upgrade`, `downgrade`, `uninstall`, `grant` and `revoke`. The flags are only `--grant <package:capability>`, `--grant-all`, `--dry-run`, `--allow-data-loss` and `--files-gone`. A local path as a spec is made canonical, and is refused inside the root.
+
+The org is offline for the operation:
+
+1. The router closes the org (drain) and writes the row of the operation.
+2. It copies the whole data directory to `control/deploy/<slug>/pre-op-<n>/`. A link is copied as a link, a socket is left out, and a special file stops the copy. When the files of the data directory hold more than `builds.copyMaxMb`, the operation is refused with 409 `data_too_large` and the org opens with no change. A copy-free operation is a later item.
+3. It gives the org directory to a job uid, runs `ferrobase package <command> … --data <org data> --json` with the `packages.*` values of the org as `FERROBASE_PACKAGES_*`, and gives the directory back.
+4. It builds the org and opens it.
+
+When the command, the build or the open fails, the router restores the copy and opens the org with its old build. The error is in the answer. One operation runs for each org at a time; a second one gets `busy`. An operation that a stop cut is restored at the next start, before the router accepts a request. When a restore fails, the operation stays open (`restoring`), and the org does not open until a restore succeeds. The router tries the restore again every 30 s, with no restart. While the root helper is lost, each try fails, so each stuck org gets one `error` line every 30 s until the helper answers again. While the operation is open, a new operation of the org gets `operation_open` (409).
+
+A failed build or package job gives one `error` line with the end of its stderr (at most 40 lines and 8 KiB) and its last stdout line (its JSON result). These values are replaced by `[redacted]`. A value comes from `operator.env`, from `control/orgs/<slug>.env` (with its quotes removed, as the core reads it) or from the plan's `set`.
+
+- Each value of 8 bytes or more, at each place, also inside a word.
+- A shorter value whose name has the word `KEY`, `SECRET`, `TOKEN` or `PASSWORD` (in any case; for example `FERROBASE_API_KEY`). It is replaced only as a whole word, where no letter, digit or `_` touches it.
+- Each `fb_` token.
+
+Another short value (for example `1` of `FERROBASE_TEST_VALUE`) and an empty value are not replaced. Give a secret 8 bytes or more, or a name with one of these words. No part of a value shows: places of values that overlap or touch are replaced as one `[redacted]`.
+
+### Per-shard uids
+
+On Linux, `shards.uidBase` and `shards.uidRange` give each shard a uid of its own: slot `s` has the uid and gid `uidBase + s`. A shard takes the lowest free slot at its start. A build or a package job takes a slot of its own for its time. Before each open the org directory goes to the shard's uid, and after each close, crash or job it goes back to the router's uid, before the slot is used again. So a later shard with the same uid cannot read an org that it does not serve. The change of owner walks by descriptors from the root, never follows a link, and refuses a hard-linked file, a special file and an owner outside the router's uid and the range: then the org does not open and the router writes one `error` line. When a directory goes back to the router's uid, the walk removes each socket in it (for example the `control.sock` that a killed shard left). On a small test org of 23 entries, one walk takes 0.83 ms (a release build on Linux). A large org takes more time; it was not measured.
+
+The start of the router fails when:
+
+- the system is not Linux;
+- `uidBase` is 0, or the range holds the router's uid or reaches the largest uid;
+- `uidRange` is smaller than `shards.max` + `builds.concurrency`, or more than 65536;
+- a uid of the range has a passwd entry;
+- `/proc/sys/fs/protected_hardlinks` is not 1;
+- no root helper answers on `helper/helper.sock`, the peer of the socket is not root, or the `Hello` of the helper names another `uidBase`, `uidRange`, router uid, router gid, binary SHA-256 or `cgroupRoot`.
+
+With per-shard uids, also do these steps on the host:
+
+- Block the private address ranges for the uids of the range in the firewall. A shard checks only literal addresses of `files.s3.endpoint`, `backup.s3.endpoint` and `mail.smtp.host`, so an org can make its shard connect to a private host through a DNS name.
+- Mount `/proc` with `hidepid=2`, so that a shard cannot read the command lines and the state of other processes.
+
+The front, the proxy, the store and the admin socket run with no privilege. Only `ferrobase-router helper` runs as root, and its code does not reach the front, the store or the proxy.
+
+### The root helper
+
+`ferrobase-router helper` is the only root process. systemd (or the operator) starts it as root before the router; the router never starts it. It serves only the router's uid, on `<root>/helper/helper.sock` (0600 of the router's uid, in a directory that only root can write). Each side checks the other by the peer credentials of the socket: the helper takes only `--router-uid`, and the router takes only a peer of uid 0. The helper never reads `router.toml`: its settings come only from its command line.
+
+| Flag | Meaning |
+|---|---|
+| `--root <dir>` | The root of the router. |
+| `--router-uid <uid>`, `--router-gid <gid>` | The uid and gid of the router. Not 0, and not in the range. |
+| `--uid-base <n>`, `--uid-range <n>` | The uid range. They must be equal to `shards.uidBase` and `shards.uidRange`. `--uid-range` is at most 65536. |
+| `--ferrobase-bin <path>` | The program of each child: an absolute path to a regular file of root with no write bit for the group or others, in directories of root with no such write bit. |
+| `--cgroup-root <dir>` | Required. A delegated cgroup v2 directory of root that the group and others cannot write, whose `cgroup.subtree_control` holds `memory pids cpu`. It must be equal to `shards.cgroupRoot`. |
+
+The helper also refuses to start when it is not root or not on Linux, when a uid of the range has a passwd entry, when `fs.protected_hardlinks` is not 1, when `<root>` is not a directory of root with the mode 0711 (or its parent is not a directory of root that the group and others cannot write), and when the group `--router-gid` lists a member. The router's group must hold no other user: the HTTP and listen sockets of each shard are open to it.
+
+The helper does a closed list of steps: give a directory below the root to the router's uid or to a uid of the range, start a shard, a build or a package job with a uid of the range and in a cgroup of its own, send SIGTERM or SIGKILL to a child of the session, make a build directory, seal a build, and list and delete builds. The router sends typed names, never a path or an argument list. The helper refuses each request that does not parse, has an unknown field, names a path outside its directories, names a uid outside the range, signals a child that it did not start, or puts a secret key on a command line. A frame from the router is at most 64 KiB, and its body must come in 30 s. A session has at most 200 requests a second and 60 starts a minute. The helper logs the op name, the code and the checked names only, never a value of `set`, of the env, the Sentry DSN, a line of a child or `build.json`.
+
+The helper relays the output lines of each child to the router. A line is at most 1 MiB (the rest is read and dropped), and a shard has at most 200 lines a second (more are counted and dropped). The router logs them as `shard output` with `shard=<name>`.
+
+When the router dies, the helper sends SIGTERM to each child of the session, and SIGKILL with `cgroup.kill` after 15 s. A new router gets its `Hello` answer only after these children exited and the helper reaped again. So a router restart stops each shard and closes each org. When the helper dies, its children die with it (`KillMode=control-group`). The router then marks each shard crashed, opens no org (503 with `Retry-After: 2`), and connects again with a back-off of 1 s that doubles to 30 s. After a new `Hello` it gives each org directory back to its own uid. So a helper restart closes every org. A new helper gives sessions and child ids from 1 again: the router keeps the epoch of the session with each child id, and sends no signal for a child of an older epoch. While the helper works on a request, it sends a progress frame every 5 s. The router marks the helper lost when no frame comes for 30 s while a request waits, and when the rest of a frame does not come in 30 s after its first byte. So a slow give or seal of a large tree goes on, and a helper that hangs is lost after 30 s.
+
+### The systemd units
+
+Make the user `ferrobase-router` with the uid `<R>` and its own group `<G>`, both outside the uid range. Put `router.toml` (and `operator.env`, when you use it) into the root, with the owner `ferrobase-router` and the mode 0600.
+
+```ini
+# /etc/systemd/system/ferrobase-router-helper.service
+[Unit]
+Description=Ferrobase router: the root helper
+
+[Service]
+ExecStartPre=/bin/sh -c 'echo "+memory +pids +cpu" > /sys/fs/cgroup/system.slice/ferrobase-router-helper.service/cgroup.subtree_control'
+ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/system.slice/ferrobase-router-helper.service/shards
+ExecStartPre=/bin/sh -c 'echo "+memory +pids +cpu" > /sys/fs/cgroup/system.slice/ferrobase-router-helper.service/shards/cgroup.subtree_control'
+ExecStart=/usr/local/bin/ferrobase-router helper --root /srv/ferrobase-router --router-uid <R> --router-gid <G> --uid-base 200000 --uid-range 64 --ferrobase-bin /usr/local/bin/ferrobase --cgroup-root /sys/fs/cgroup/system.slice/ferrobase-router-helper.service/shards
+User=root
+Delegate=yes
+DelegateSubgroup=helper
+KillMode=control-group
+Restart=on-failure
+```
+
+```ini
+# /etc/systemd/system/ferrobase-router.service
+[Unit]
+Description=Ferrobase router
+Requires=ferrobase-router-helper.service
+After=ferrobase-router-helper.service
+
+[Service]
+ExecStart=/usr/local/bin/ferrobase-router serve --root /srv/ferrobase-router
+User=ferrobase-router
+NoNewPrivileges=yes
+LimitNOFILE=65536
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The cgroup root must be a child cgroup of the helper's unit, and the helper must not stay in the cgroup of its unit. The reason is the "no internal process" rule of cgroup v2 (`Documentation/admin-guide/cgroup-v2.rst`, "No Internal Process Constraint"): a cgroup with processes cannot enable the `memory` controller for its children (the write to `cgroup.subtree_control` fails with `EBUSY`). The helper does not move itself. `DelegateSubgroup=helper` (systemd 254 or later) starts it in `<unit>/helper`, and the `ExecStartPre` lines (which systemd runs in `<unit>/.control`) enable the controllers of the unit and of `<unit>/shards`. The helper checks `shards/cgroup.subtree_control` at its start. Because the shards are below the unit, a stop or a crash of the helper kills them.
+
+The router does not use socket activation: when `LISTEN_PID` is its own pid, the router and the helper do not start ("socket activation is not supported: the router binds its own sockets").
+
+### The supervisor group and `POST /org/control`
+
+In `Helper` mode each shard has another uid than the router. The router starts each shard with `--supervisor-gid <G> --supervisor-uid <R>`, so its socket directory is 0710 (2710) with the router's group, its sockets are 0660 with that group, and its config socket takes only the shard's uid and the router's uid (see "The three sockets"). In `Direct` mode the router gives neither flag.
+
+The router never connects to the control socket of an org. It sends each control op of an org (create, backups) through the shard's `POST /org/control`, in both modes. The shard runs only five ops there: `user.create`, `user.set_superuser`, `user.password_reset_link`, `backup.now` and `backup.list` (see "Control ops").
+
+### Cgroups
+
+On Linux with `shards.cgroupRoot`, each shard gets a child cgroup with `memory.max` = `shards.memoryMb`, `pids.max` = `shards.pids` and `cpu.max` from `shards.cpu`. Each build and package job gets a cgroup with the limits of `[builds]`. The order at a start is: the limits, the child, its pid in `cgroup.procs`, then the first open. When a write fails, the child does not start. In `Helper` mode the helper writes the cgroup files; in `Direct` mode the router writes them, and `shards.cgroupRoot` must be delegated to the router's uid. A slot is free again only when the cgroup of its child is empty.
+
+With no `shards.cgroupRoot` the router logs one `warn` line at start, `cgroups_off`, and runs the shards with no cgroup. **Warning:** then a shard has no hard memory bound on Linux, and a process that a child left with `setsid` is out of reach. Set `shards.cgroupRoot` on a Linux production host. In `Helper` mode it is required.
+
+### Pid files and the reap
+
+The router writes the pid file `run/<shard>/<generation>.pid` (the pid and the start time of the process) after each shard start, and deletes it after the exit. At its start, after the lock of the root, the router reaps each shard that a pid file names: it kills the pid with its process group (SIGKILL) only when a connect to the config socket of that shard succeeds and the peer pid is that pid, or when the process still has the start time of the file, a uid of a child, and its own process group. The socket, its directory and the peer must belong to a uid of the range (`Direct` mode: the router's uid). Then it removes the generation directory and the pid file. The reap waits up to 5 s for each killed process to end, and writes one `error` line at that bound. In `Helper` mode the helper reaps at its start and before each `Hello` answer, and the router logs the pids.
+
+In `Direct` mode on Linux each build and package job gets the pid file `run/jobs/<pid>.pid` (its pid and start time). A killed router leaves its jobs. The next start kills each job whose pid still has that start time, with its process group, before it restores a cut operation. A router that is killed between the start of a job and the write of its pid file leaves a job that the next start cannot find. In `Helper` mode the router writes no job pid file: the helper ends the children when the router dies. On another system there is no job pid file, so a killed router can leave a job.
+
+### Children, descriptors and the time zone
+
+The router starts each child (`ferrobase shard`, `ferrobase build`, `ferrobase package`) in its own process group, with stdin `/dev/null`, stdout and stderr as pipes, and only these env values: `HOME` and `TMPDIR` (`shards/<name>/home` and `shards/<name>/tmp` for a shard, `orgs/<slug>/tmp` for a job), `PATH=/usr/bin:/bin`, `TZ=UTC`, and for a shard `FERROBASE_LOG_SENTRY_DSN` when `shardSentryDsn` is set. A package job also gets its `FERROBASE_PACKAGES_*` values. With `TZ=UTC`, server JS runs on UTC. The `tmp` directory of a shard is deleted after its exit.
+
+Each descriptor that the router or the helper opens has close-on-exec, so no child gets one. The router closes no descriptor that it inherited: the shard closes each inherited descriptor above 2 at its start, before its runtime starts. A build and a package job keep what they inherit, so the launcher (systemd) must pass no descriptor to the router.
+
+A shard must write its ready line in 30 s, and the line must name the three socket paths that the router gave. Else the router kills it.
+
+### The stop
+
+At SIGTERM or SIGINT the router stops the accept of the front and waits up to 10 s for the requests in flight. Then it sends SIGTERM to each shard (a shard closes its orgs with their drain), and SIGKILL (with `cgroup.kill`) to the process group of each shard that is alive after 15 s. Then it waits up to 15 s more until each org directory went back to the router's uid. When a bound passes (for example a root helper that does not answer), the router writes one `error` line with the shards and orgs that are left, and ends. The next start reaps the shards and gives the org directories back. At the end the router removes `admin.sock`, stops its log writer and unlocks the root. A job in flight at the stop keeps its pid file, its operation and its copy, and the next start reaps and restores it.
+
+The router has no socket hand-off: a restart of the router closes the connections of each org, and the clients connect again.
+
+### Logs of the router
+
+The router logs to stderr and to its own log database, `control/db/logs.sqlite` (14 days). `RUST_LOG` sets the filter (default `info`). The `events` table holds the admin changes, the `open`, `close`, `park`, `crash` and `refused` events, and the start and the end of each package operation of each org, for `org events`. The rows of the package operations, with their notes, are in the table `operations`. The root helper logs to stderr only. The logs of each org go to the org (see "Logs of each org").
+
+### Not in this version
+
+- TLS, ACME, custom host names, mail routing and moves (part 9-3).
+- A socket hand-off at a restart of the router.
+- A live push of plan settings: a plan change applies at the next open.
+- A package operation without a copy of the data directory.
+- Mount and PID namespaces of each shard.
 
 ## Restore a data directory: `ferrobase data new-id`
 

@@ -16,8 +16,11 @@ mod config;
 mod events;
 mod http;
 mod listen;
-pub mod protocol;
 mod slot;
+
+/// The messages of the three sockets of a shard: the crate `ferrobase-shard-protocol`, which the router uses with no
+/// link to the server (plan 9-2, ruling 24).
+pub use ferrobase_shard_protocol as protocol;
 
 #[cfg(feature = "test-support")]
 pub use crate::instance::HEADERS_PATH_FOR_TESTS;
@@ -61,9 +64,6 @@ pub const EXIT_STOP_FAILED: u8 = 70;
 /// The key of the public URL of an org: the `set` of each open must give it.
 const PUBLIC_URL_KEY: &str = "http.publicUrl";
 
-/// The longest name of an org: a DNS label.
-const MAX_ORG_NAME: usize = 63;
-
 /// The name of an org (ruling 4): `^[a-z0-9][a-z0-9-]{0,62}$`, a DNS label, because the supervisor uses it as a host
 /// label.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,13 +76,10 @@ impl OrgName {
     ///
     /// `invalid_org` for a text that is not a DNS label of lower case letters, digits and hyphens.
     pub fn parse(text: &str) -> Result<OrgName, ShardError> {
-        let bytes = text.as_bytes();
-        let first = bytes.first().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-        let rest = bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-');
-        if first && rest && bytes.len() <= MAX_ORG_NAME {
+        if protocol::is_org_name(text) {
             return Ok(OrgName(text.to_string()));
         }
-        let shown: String = text.chars().take(MAX_ORG_NAME + 1).collect();
+        let shown: String = text.chars().take(protocol::MAX_ORG_NAME + 1).collect();
         Err(ShardError::new(
             ShardCode::InvalidOrg,
             format!("the org name {shown:?} is not a DNS label: 1 to 63 lower case letters, digits and hyphens, not first a hyphen"),
@@ -220,6 +217,10 @@ pub enum ShardCode {
     Closing,
     /// A request of the HTTP socket that does not name one open org in one `Ferrobase-Org` header (ruling 18).
     Misdirected,
+    /// `POST /org/control` names an org that is not open in the shard (plan 9-2, ruling 42).
+    UnknownOrg,
+    /// `POST /org/control` names an op that is not in `CONTROL_OPS` (plan 9-2, ruling 42): it runs nothing.
+    OpNotAllowed,
 }
 
 impl ShardCode {
@@ -248,6 +249,8 @@ impl ShardCode {
             ShardCode::SnapshotFailed => "snapshot_failed",
             ShardCode::Closing => "closing",
             ShardCode::Misdirected => "misdirected",
+            ShardCode::UnknownOrg => "unknown_org",
+            ShardCode::OpNotAllowed => "op_not_allowed",
         }
     }
 
@@ -278,7 +281,8 @@ impl ShardCode {
             | ShardCode::PrivateTarget
             | ShardCode::InvalidConfig => 400,
             ShardCode::AlreadyOpen | ShardCode::DataDirLocked | ShardCode::NotReadOnly => 409,
-            ShardCode::NotOpen => 404,
+            ShardCode::NotOpen | ShardCode::UnknownOrg => 404,
+            ShardCode::OpNotAllowed => 403,
             ShardCode::Misdirected => 421,
             ShardCode::ShardFull | ShardCode::MemoryFull | ShardCode::Stopping | ShardCode::Closing => 503,
             ShardCode::OpenFailed | ShardCode::StopFailed | ShardCode::ReadOnlyFailed | ShardCode::SnapshotFailed => 500,
@@ -1008,8 +1012,52 @@ pub struct ShardArgs {
     pub listen_socket: PathBuf,
     /// Each `--set shard.<key>=<value>`.
     pub set: Vec<(String, String)>,
+    /// The supervisor of `--supervisor-gid` and `--supervisor-uid`, if any (plan 9-2, ruling 42).
+    pub supervisor: Option<Supervisor>,
     /// The seams of the tests.
     pub seams: ShardSeams,
+}
+
+/// A supervisor that runs as another user than the shard (plan 9-2, ruling 42): `--supervisor-gid` and
+/// `--supervisor-uid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Supervisor {
+    /// The group of the socket directory and of the three sockets.
+    pub gid: u32,
+    /// The uid that the config socket takes in addition to the uid of the shard.
+    pub uid: u32,
+}
+
+impl Supervisor {
+    /// The supervisor of the flags `--supervisor-gid` (`gid`) and `--supervisor-uid` (`uid`): both or neither.
+    ///
+    /// # Errors
+    ///
+    /// One flag alone, or a value of 0; the message names the flag.
+    pub fn from_flags(gid: Option<u32>, uid: Option<u32>) -> anyhow::Result<Option<Supervisor>> {
+        let (gid, uid) = match (gid, uid) {
+            (None, None) => return Ok(None),
+            (Some(_), None) => bail!("--supervisor-gid is given without --supervisor-uid: give both or neither"),
+            (None, Some(_)) => bail!("--supervisor-uid is given without --supervisor-gid: give both or neither"),
+            (Some(gid), Some(uid)) => (gid, uid),
+        };
+        // Root is never the supervisor of a shard: the group 0 and the uid 0 would open the sockets to root by name.
+        if gid == 0 {
+            bail!("--supervisor-gid is 0: the supervisor group must not be the group of root");
+        }
+        if uid == 0 {
+            bail!("--supervisor-uid is 0: the supervisor must not be root");
+        }
+        Ok(Some(Supervisor { gid, uid }))
+    }
+}
+
+/// True when a peer with the uid `peer` may use the config socket of a shard that runs as `own` with `supervisor`: the
+/// uid of the shard, or the uid of the supervisor. With no supervisor only the uid of the shard passes (plan 9-2, ruling
+/// 42). Root has no place of its own here.
+#[must_use]
+pub fn supervisor_peer_ok(peer: u32, own: u32, supervisor: Option<Supervisor>) -> bool {
+    peer == own || supervisor.is_some_and(|supervisor| supervisor.uid == peer)
 }
 
 /// The command `ferrobase shard`: the settings of the shard, the check of the directory of each socket (ruling 5), the
@@ -1021,9 +1069,9 @@ pub struct ShardArgs {
 ///
 /// A value of `--set` that is not a key `shard.*` or not valid; a socket path that is not absolute, that names the path
 /// of another socket, or that names a file that is not a socket; `socket_in_use` for a socket that answers; a socket
-/// directory that does not exist, is a link or not a directory, belongs to another user, has a mode other than 0700, or
-/// changes during the bind; a socket that cannot be bound; a ready line that cannot be written. The sockets that were
-/// bound are removed.
+/// directory that does not exist, is a link or not a directory, belongs to another user, has a mode other than 0700 (0710
+/// and the supervisor group with a [`Supervisor`]), or changes during the bind; a socket that cannot be bound or whose
+/// group cannot be set; a ready line that cannot be written. The sockets that were bound are removed.
 pub async fn run(args: ShardArgs, log_routes: ferrobase_log::LogRoutes) -> anyhow::Result<u8> {
     let settings = shard_settings_of(&args.set)?;
     // The Sentry of the shard itself (ruling 16), from its own process environment and `--set` (ruling 7). The lines
@@ -1049,16 +1097,17 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
         if paths[..index].contains(path) {
             bail!("the socket path {} is given for two sockets", path.display());
         }
-        dirs.push(check_socket_dir(path, euid)?);
+        dirs.push(check_socket_dir(path, euid, args.supervisor)?);
     }
     // Before a socket is bound: a shard that cannot start a convert worker does not start.
     let worker = crate::convert_settings::worker_command()?;
     // Before the ready line: a SIGTERM after it always reaches the stop.
     let stop = crate::stop_signal().context("the shard cannot catch SIGTERM and SIGINT")?;
     let mut bound = BoundSockets(Vec::new());
-    let config_listener = bind_socket(&args.config_socket, &dirs[0], &mut bound)?;
-    let http_listener = bind_socket(&args.http_socket, &dirs[1], &mut bound)?;
-    let listen_listener = bind_socket(&args.listen_socket, &dirs[2], &mut bound)?;
+    let config_listener = bind_socket(&args.config_socket, &dirs[0], args.supervisor, &mut bound)?;
+    let http_listener = bind_socket(&args.http_socket, &dirs[1], args.supervisor, &mut bound)?;
+    let listen_listener = bind_socket(&args.listen_socket, &dirs[2], args.supervisor, &mut bound)?;
+    let config_listener = config::PeerChecked::new(config_listener, euid, args.supervisor);
     #[cfg(feature = "test-support")]
     let hold_boots = args.seams.hold_boots;
     let shard = Arc::new(Shard::with_seams(settings, log_routes, worker, args.seams));
@@ -1076,7 +1125,8 @@ async fn serve_shard(args: ShardArgs, settings: ShardSettings, log_routes: ferro
         });
     }
     // Workers of the whole process: detached, with no span of an org.
-    let config_router = ferrobase_tls::linger::lingering(config::router(shard.clone()));
+    let config_router =
+        ferrobase_tls::linger::lingering(config::router(shard.clone())).into_make_service_with_connect_info::<config::ConfigPeer>();
     let config = ferrobase_log::spawn_detached(axum::serve(config_listener, config_router).into_future());
     let http = ferrobase_log::spawn_detached(http::serve(http_listener, Arc::clone(&shard)));
     let listen = ferrobase_log::spawn_detached(listen::serve(listen_listener, Arc::clone(&shard)));
@@ -1176,21 +1226,24 @@ fn shard_log_of(
     Ok((log, dsn))
 }
 
-/// The directory of a socket as the check found it: its path, its device and its inode.
+/// The directory of a socket as the check found it: its path, its device, its inode, and the directory itself, open.
 struct SocketDir {
     path: PathBuf,
     dev: u64,
     ino: u64,
+    /// The directory that the check read: the group of each socket is set through it.
+    opened: std::fs::File,
 }
 
 /// Checks a socket path (ruling 5): it is absolute, and its directory exists, is a directory and not a link (it is opened
 /// with `O_DIRECTORY | O_NOFOLLOW` and read with `fstat`), belongs to the user `euid` and has the mode 0700, so that no
-/// other user can reach the socket.
+/// other user can reach the socket. With a `supervisor` (plan 9-2, ruling 42) the directory has the mode 0710 and the
+/// group of the supervisor: the supervisor can reach a socket by its name, and can list no file.
 ///
 /// # Errors
 ///
 /// Each check that fails, with the path.
-fn check_socket_dir(path: &Path, euid: u32) -> anyhow::Result<SocketDir> {
+fn check_socket_dir(path: &Path, euid: u32, supervisor: Option<Supervisor>) -> anyhow::Result<SocketDir> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     if !path.is_absolute() {
         bail!("the socket path {} is not absolute", path.display());
@@ -1209,10 +1262,21 @@ fn check_socket_dir(path: &Path, euid: u32) -> anyhow::Result<SocketDir> {
         bail!("the socket directory {} belongs to the user {}, not to the user of the shard ({euid})", dir.display(), meta.uid());
     }
     let mode = meta.mode() & 0o777;
-    if mode != 0o700 {
-        bail!("the socket directory {} has the mode {mode:04o}; it must have the mode 0700", dir.display());
+    let wanted = if supervisor.is_some() { 0o710 } else { 0o700 };
+    if mode != wanted {
+        bail!("the socket directory {} has the mode {mode:04o}; it must have the mode {wanted:04o}", dir.display());
     }
-    Ok(SocketDir { path: dir.to_path_buf(), dev: meta.dev(), ino: meta.ino() })
+    if let Some(supervisor) = supervisor
+        && meta.gid() != supervisor.gid
+    {
+        bail!(
+            "the socket directory {} belongs to the group {}, not to the supervisor group ({})",
+            dir.display(),
+            meta.gid(),
+            supervisor.gid
+        );
+    }
+    Ok(SocketDir { path: dir.to_path_buf(), dev: meta.dev(), ino: meta.ino(), opened })
 }
 
 /// The socket files that a start bound: each goes at the drop (the stop, or a start that fails after a bind).
@@ -1228,15 +1292,22 @@ impl Drop for BoundSockets {
     }
 }
 
-/// Binds a Unix socket at `path` in the checked directory `dir`, with the mode 0600, and adds it to `bound`. A socket
-/// file of an earlier process at the path is removed when a connect to it fails; a socket that answers belongs to a
-/// process that runs. After the bind, the directory must still be the one that the check found.
+/// Binds a Unix socket at `path` in the checked directory `dir`, with the mode 0600, and adds it to `bound`. With a
+/// `supervisor` (plan 9-2, ruling 42), the socket then gets the group of the supervisor (set through the open directory,
+/// with no link followed) and the mode 0660. A socket file of an earlier process at the path is removed when a connect
+/// to it fails; a socket that answers belongs to a process that runs. After the bind, the directory must still be the
+/// one that the check found.
 ///
 /// # Errors
 ///
-/// A file at the path that is not a socket; `socket_in_use` for a socket that answers; a bind or a change of the mode
-/// that fails; a directory that another one replaced during the bind.
-fn bind_socket(path: &Path, dir: &SocketDir, bound: &mut BoundSockets) -> anyhow::Result<tokio::net::UnixListener> {
+/// A file at the path that is not a socket; `socket_in_use` for a socket that answers; a bind, a change of the group or
+/// a change of the mode that fails; a directory that another one replaced during the bind.
+fn bind_socket(
+    path: &Path,
+    dir: &SocketDir,
+    supervisor: Option<Supervisor>,
+    bound: &mut BoundSockets,
+) -> anyhow::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => {
@@ -1253,6 +1324,21 @@ fn bind_socket(path: &Path, dir: &SocketDir, bound: &mut BoundSockets) -> anyhow
     bound.0.push(path.to_path_buf());
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("the mode of the socket {} cannot be set", path.display()))?;
+    if let Some(supervisor) = supervisor {
+        let Some(name) = path.file_name() else { bail!("the socket path {} has no file name", path.display()) };
+        nix::unistd::fchownat(
+            &dir.opened,
+            name,
+            None,
+            Some(nix::unistd::Gid::from_raw(supervisor.gid)),
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .with_context(|| {
+            format!("the group of the socket {} cannot be set to the supervisor group ({})", path.display(), supervisor.gid)
+        })?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+            .with_context(|| format!("the mode of the socket {} cannot be set", path.display()))?;
+    }
     let now =
         std::fs::symlink_metadata(&dir.path).with_context(|| format!("the socket directory {} cannot be read", dir.path.display()))?;
     if now.dev() != dir.dev || now.ino() != dir.ino {

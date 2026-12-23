@@ -400,7 +400,7 @@ async fn send_as_members_only() {
 
 /// T5b (core spec 6a): a deleted user is not a user of mail, as a guest is not, although the `members` rows that name the
 /// user stay. After the delete of ann, she sends as no address of her mailbox, has no mailbox, and is no user of
-/// `support` (so no writer: the sweep takes her drafts). The twin: before the delete, she is each of these.
+/// `support` (so no writer). The twin: before the delete, she is each of these.
 #[tokio::test]
 async fn a_deleted_user_is_no_member() {
     let fx = fixture().await;

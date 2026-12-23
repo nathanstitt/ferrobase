@@ -2228,6 +2228,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         hook_limit_ms = ms(settings.hook_limit),
         before_commit_limit_ms = ms(settings.before_commit_limit),
         transaction_hook_limit_ms = ms(settings.transaction_hook_limit),
+        hook_wall_limit_ms = ms(settings.hook_wall_limit),
         guard_limit_ms = ms(settings.guard_limit),
         call_limit_ms = ms(settings.call_limit),
         transaction_limit_ms = ms(settings.transaction_limit),

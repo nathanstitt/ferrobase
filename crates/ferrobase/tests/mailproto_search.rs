@@ -93,11 +93,12 @@ fn search_follows_the_read_rule() {
     drop(s.server.stop());
 }
 
-/// HS2 and HS3 (shared-state plan S8; spec 11.3): `dan`, a `member` of bob's mailbox, finds no word of bob's draft (not
-/// the subject word `budget`, not the attachment word `quarterly`); `gus`, a guest with a `member` row, finds no message
-/// of the mailbox. The twins: bob finds his draft, and dan finds the received message (`plan`).
+/// HS2 and HS3 (shared-state plan S8; spec 11.3; owner decision: a draft is shared): `gus`, a guest with a `member` row,
+/// finds no message of the mailbox, the draft too (not the subject word `budget`, not the attachment word `quarterly`).
+/// The twins: `dan`, a `member` of bob's mailbox, and bob, the author, find the draft, and dan finds the received
+/// message (`plan`).
 #[test]
-fn a_draft_and_a_guest_member_find_nothing() {
+fn a_member_finds_the_draft_and_a_guest_finds_nothing() {
     let s = scene();
     let mailboxes = s.server.rows(&s.bob_session, "mailproto/mailboxes");
     assert_eq!(mailboxes.len(), 1, "bob reads his personal mailbox only: {mailboxes:?}");
@@ -111,7 +112,7 @@ fn a_draft_and_a_guest_member_find_nothing() {
     assert!(s.server.extracted(2) >= 2);
 
     for word in ["budget", "quarterly"] {
-        assert_eq!(s.server.search(&s.dan, MESSAGES, word, false), Vec::<String>::new(), "dan, another member: {word}");
+        assert_eq!(s.server.search(&s.dan, MESSAGES, word, false), std::slice::from_ref(&draft), "dan, another member: {word}");
         assert_eq!(s.server.search(&gus, MESSAGES, word, false), Vec::<String>::new(), "gus, a guest: {word}");
         assert_eq!(s.server.search(&s.bob_session, MESSAGES, word, false), std::slice::from_ref(&draft), "bob, the author: {word}");
     }

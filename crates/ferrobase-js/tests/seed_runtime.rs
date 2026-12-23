@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use ferrobase_data::seed::{SEED_EPOCH_MS, SeedSource};
 use ferrobase_data::{
-    Clock, Database, Durability, HookReply, HookSession, Options, PackageAccess, PackageName, Peers, Schema, SystemClock, TestClock, Value,
+    Clock, Database, Durability, HookReply, Options, PackageAccess, PackageName, Peers, Schema, SystemClock, TestClock, Value,
 };
 use ferrobase_js::{Bundle, BundleModule, BundlePackage, Pool, PoolSettings, TokenKey};
-use support::{MemoryTx, before_create, far, note, pool_with, shared_settings, tokio_runtime};
+use support::{CallUntil, MemoryTx, before_create, far, note, pool_with, shared_settings, tokio_runtime};
 
 /// The job `probe` of `notes`: the five reads of the five natives, in a fixed order.
 const PROBE: &str = "import { newId } from 'ferrobase:server'
@@ -100,7 +100,7 @@ fn a_load_reads_no_seed_value() {
 fn hook_title(settings: PoolSettings) -> String {
     let pool = pool_with("hooks.before('notes/notes', 'create', ({ record }) => { record.title = String(Date.now()) })\n", settings);
     let mut lease = pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"));
-    match lease.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
+    match lease.call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
         Ok(HookReply::Record(record)) => match record.get("title") {
             Some(Value::Text(title)) => title.clone(),
             other => panic!("no title: {other:?}"),

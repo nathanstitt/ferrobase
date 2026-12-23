@@ -189,10 +189,14 @@ pub enum Limit {
     Guard,
     /// The guards of one batch, together.
     GuardBatch,
+    /// The wall limit for hooks: the wall time of all outermost hook calls of one transaction, together. The backstop of
+    /// the limits that count CPU time, so that a hook that blocks or waits still ends.
+    HookWall,
 }
 
 impl Limit {
-    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard` or `guard_batch`.
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or
+    /// `hook_wall`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -202,8 +206,37 @@ impl Limit {
             Limit::DbTransaction => "db_transaction",
             Limit::Guard => "guard",
             Limit::GuardBatch => "guard_batch",
+            Limit::HookWall => "hook_wall",
         }
     }
+}
+
+/// Which end of a [`HookDeadline`] ended a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutKind {
+    /// The CPU budget of the call was used up.
+    Cpu,
+    /// The wall end of the call came.
+    Wall,
+}
+
+/// The ends of one hook call. The call ends at the first of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookDeadline {
+    /// The CPU time that the call can use (spec section 8.7: its turns and nested calls on the runtime thread, and the
+    /// serves of its database requests on the writer thread). `None`: the call has no CPU budget, only the wall end.
+    pub cpu: Option<Duration>,
+    /// The wall end: on the real clock, or on the clock of the timer when the timer is held (`HookTimer::held`).
+    pub wall: Instant,
+}
+
+/// The result of one hook call and the CPU time that it used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookOutcome {
+    /// What the hook gave back, or why it failed.
+    pub reply: Result<HookReply, HookError>,
+    /// The CPU time of the call, its nested calls included; each serve of a database request counts once.
+    pub cpu: Duration,
 }
 
 /// Why a hook call failed.
@@ -240,8 +273,8 @@ pub enum HookError {
     },
     /// The runtime reached its memory limit.
     OutOfMemory,
-    /// The deadline of the call passed.
-    Timeout,
+    /// An end of the call passed: its CPU budget or its wall end.
+    Timeout(TimeoutKind),
 }
 
 impl HookError {
@@ -262,8 +295,11 @@ pub struct HookLimits {
     pub record: Duration,
     /// The `beforeCommit` hooks of one collection in one transaction, together (the commit limit).
     pub commit: Duration,
-    /// All `before` and `beforeCommit` hooks of one transaction (the transaction limit for hooks).
+    /// The CPU time of all `before` and `beforeCommit` hooks of one transaction (the transaction limit for hooks).
     pub transaction: Duration,
+    /// The wall time of all outermost `before` and `beforeCommit` hooks of one transaction (the wall limit for hooks):
+    /// the backstop of the limits that count CPU time.
+    pub wall: Duration,
     /// The limit of `db.transaction`, from "begun" to the commit.
     pub db_transaction: Duration,
     /// The guards of one op, together.
@@ -278,6 +314,7 @@ impl Default for HookLimits {
             record: Duration::from_millis(100),
             commit: Duration::from_millis(100),
             transaction: Duration::from_secs(5),
+            wall: Duration::from_secs(5),
             db_transaction: Duration::from_secs(1),
             guard: Duration::from_millis(100),
             depth: 8,
@@ -484,13 +521,11 @@ pub trait HookSession: Send {
     /// The registrations of the bundle of the session.
     fn table(&self) -> &HookTable;
 
-    /// Runs one hook and returns its result. While the hook runs, each database request of it goes to `tx.serve(request, self)`.
-    /// At `deadline` the call returns `HookError::Timeout`; it does not wait for the hook to stop.
-    ///
-    /// # Errors
-    ///
-    /// The hook's refusal or failure, the memory limit, or the deadline.
-    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError>;
+    /// Runs one hook and returns its result and the CPU time that it used. While the hook runs, each database request of
+    /// it goes to `tx.serve(request, self)`. When the call used up `deadline.cpu`, or at `deadline.wall`, the reply is
+    /// `HookError::Timeout` of that kind; the call does not wait for the hook to stop. The reply is the hook's refusal
+    /// or failure, the memory limit, or an end of the deadline when the hook did not give a result.
+    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: HookDeadline) -> HookOutcome;
 
     /// The generation of the server code of the session (a number of the pool; spec 7.6), which the writer puts in the
     /// `Commit` of its write: the `after` hooks of the commit are those of this generation. `None` when the session
@@ -570,10 +605,11 @@ pub struct Written {
     pub records: Vec<Row>,
 }
 
-/// The `WriteError` of a failed hook call of `collection`. `limit` is the limit whose deadline the call had. The write
-/// path and the guards of a client batch (`ServerCode::guard`) use this one map.
+/// The `WriteError` of a failed hook call of `collection`. `cpu` is the limit of the CPU budget of the call, and `wall`
+/// the limit of its wall end: a time-out names the one of its kind. The write path and the guards of a client batch
+/// (`ServerCode::guard`) use this one map.
 #[must_use]
-pub fn write_error(error: HookError, limit: Limit, collection: &CollectionName) -> WriteError {
+pub fn write_error(error: HookError, (cpu, wall): (Limit, Limit), collection: &CollectionName) -> WriteError {
     match error {
         HookError::InvalidRow { field, message } => WriteError::InvalidRow {
             collection: collection.clone(),
@@ -590,6 +626,7 @@ pub fn write_error(error: HookError, limit: Limit, collection: &CollectionName) 
         HookError::Failed(text) => WriteError::ServerError(text),
         HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
-        HookError::Timeout => WriteError::HookTimeout { limit },
+        HookError::Timeout(TimeoutKind::Cpu) => WriteError::HookTimeout { limit: cpu },
+        HookError::Timeout(TimeoutKind::Wall) => WriteError::HookTimeout { limit: wall },
     }
 }

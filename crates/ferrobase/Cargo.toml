@@ -113,10 +113,14 @@ ferrobase-s3 = { path = "../ferrobase-s3" }
 ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# The wire types of the shard's sockets, exported again as `shard::protocol` (plan 9-2, ruling 24).
+ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 # The hidden `convert-worker` command (`main` runs it as its first step).
 ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.
 ferrobase-log = { path = "../ferrobase-log" }
+# `shard` closes its inherited descriptors before its runtime (plan 9-2, ruling R-6-D1b).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 rusqlite.workspace = true
 # `--fetch-allow-cidr`: the type of the ranges of the flag.
 ipnet.workspace = true
