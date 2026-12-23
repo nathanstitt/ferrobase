@@ -5,8 +5,8 @@
 //! with no caller, a job, `after`, cron, a hook, a seed, a migration step, a listener call and a function rule of a
 //! channel get `unavailable_here`. The caller comes from the call (`SideContext::route`), never from the text of the
 //! request. The caller is read again first (its `Recheck`): a caller that is gone gets `session_ended`, a fault
-//! `server_busy`. An API token gets `forbidden`. The service then reads as that caller; it never reads with full
-//! authority.
+//! `server_busy`. An API token gets `forbidden`, and so does each kind of session that is not a sign-in session or an
+//! impersonation session (fail closed). The service then reads as that caller; it never reads with full authority.
 //!
 //! The JS half checks that the filter is a plain object of primitives (`server_module.js`). This half reads each field
 //! again and trusts none: the names, the types and the whole numbers are checked here; the service checks the values
@@ -52,9 +52,9 @@ pub type AuthEventsFuture = Pin<Box<dyn Future<Output = Result<Value, AuthEvents
 
 /// The read of the audit log for server code; the binary gives it (`AuthEventsService`).
 pub trait AppAuthEvents: Send + Sync {
-    /// A page of the audit log for `caller`, with `filter`. The caller was read again just before, and is not an API
-    /// token. The service counts the call in class G by the caller's user id, reads the reader from the users row of
-    /// that id, checks the filter, and reads the page.
+    /// A page of the audit log for `caller`, with `filter`. The caller was read again just before, and is the caller of a
+    /// sign-in session or of an impersonation session (never an API token). The service counts the call in class G by
+    /// the caller's user id, reads the reader from the users row of that id, checks the filter, and reads the page.
     fn events(&self, caller: RouteIdentity, filter: AuthEventsFilter) -> AuthEventsFuture;
 }
 
@@ -172,6 +172,14 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
         // An API token never reads the audit log through server code (ruling 7), also when its user is a superuser.
         if caller.scopes.is_some() || caller.user.session.kind == SessionKindValue::ApiToken {
             return error_message("forbidden", "ctx.auth.events: an API token cannot read the audit log");
+        }
+        // Fail closed: only a sign-in session and an impersonation session read. Each other kind (`server`, and any kind
+        // that comes later) is refused.
+        if !matches!(caller.user.session.kind, SessionKindValue::User | SessionKindValue::Impersonation) {
+            return error_message(
+                "forbidden",
+                "ctx.auth.events: only the caller of a sign-in session or of an impersonation session can read the audit log",
+            );
         }
         match service.events(caller, filter).await {
             Ok(page) => page.to_string(),
