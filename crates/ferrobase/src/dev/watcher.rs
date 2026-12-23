@@ -2,7 +2,7 @@
 //! fact U10) on the app directory and on each linked package directory, with its debounce. Each batch of the library
 //! is one batch of the source; the session merges the batches that wait (Task 15).
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     ops::Bound,
     path::{Path, PathBuf},
@@ -237,7 +237,7 @@ impl WatchControl for Roots {
             let mut handler = self.handler.lock().unwrap_or_else(PoisonError::into_inner);
             handler.roots.retain(|root| root != dir);
             handler.files.remove_below(dir);
-            handler.tagged.retain(|tagged, _| !tagged.starts_with(dir));
+            handler.forget_tags_below(dir);
         }
         // Dropping the watcher stops its stream and joins the stream thread. The debouncer thread is only told to stop: it
         // can still call the handler once, and the root filter of the handler leaves that event out. The handler lock is
@@ -363,23 +363,12 @@ struct Handler {
     /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan.
     ignored: Vec<PathBuf>,
     sender: UnboundedSender<Vec<FileChange>>,
-    /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`.
-    tagged: HashMap<PathBuf, bool>,
+    /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`. Ordered, so that the directories
+    /// below a path are one range.
+    tagged: BTreeMap<PathBuf, bool>,
     /// The watched files that exist, as the walk at the start and the events since give them, each with its stamp.
     files: KnownFiles,
-}
-
-/// The files that the handler knows, each with its stamp, and an index from device and inode to the known paths that
-/// have it (the old side of a rename, [`Handler::moved_away`]). Each change goes through this type, so the index and
-/// the files stay in step.
-#[derive(Default)]
-struct KnownFiles {
-    /// Ordered, so that the files below a directory are one range.
-    files: BTreeMap<PathBuf, Option<Stamp>>,
-    /// The known paths of each device and inode. A file with no stamp has no entry; an empty set is removed.
-    #[cfg(unix)]
-    by_inode: HashMap<(u64, u64), BTreeSet<PathBuf>>,
-    /// Each path that a lookup below a directory or by inode reads adds one (a test counts the work with it).
+    /// Each directory of `tagged` that a lookup below a path reads adds one (a test counts the work with it).
     visits: Visits,
 }
 
@@ -398,92 +387,130 @@ impl Visits {
     }
 }
 
-impl KnownFiles {
-    fn get(&self, path: &Path) -> Option<&Option<Stamp>> {
-        self.files.get(path)
-    }
+/// The keys of `map` at `dir` and below it. `Path` sorts by component, so they are one range from `dir`; the first key
+/// that is not below `dir` ends it. Each key that the range reads adds one to `visits`.
+fn keys_below<V>(map: &BTreeMap<PathBuf, V>, dir: &Path, visits: &mut Visits) -> Vec<PathBuf> {
+    map.range::<Path, _>((Bound::Included(dir), Bound::Unbounded))
+        .map(|(path, _)| path)
+        .inspect(|_| visits.add(1))
+        .take_while(|path| path.starts_with(dir))
+        .cloned()
+        .collect()
+}
 
-    fn contains(&self, path: &Path) -> bool {
-        self.files.contains_key(path)
-    }
-
-    /// Each known path, sorted.
-    #[cfg(test)]
-    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.files.keys()
-    }
-
-    /// Puts `path` with `stamp`; gives the stamp that it had, when it was known.
-    fn insert(&mut self, path: PathBuf, stamp: Option<Stamp>) -> Option<Option<Stamp>> {
-        #[cfg(unix)]
-        if let Some(stamp) = stamp {
-            self.by_inode.entry(inode_of(&stamp)).or_default().insert(path.clone());
-        }
-        let old = self.files.insert(path.clone(), stamp);
-        #[cfg(unix)]
-        if let Some(Some(old)) = old
-            && stamp.is_none_or(|stamp| inode_of(&stamp) != inode_of(&old))
-        {
-            self.unindex(&path, &old);
-        }
-        old
-    }
-
-    fn extend(&mut self, files: impl IntoIterator<Item = (PathBuf, Option<Stamp>)>) {
-        for (path, stamp) in files {
-            self.insert(path, stamp);
-        }
-    }
-
-    fn remove(&mut self, path: &Path) -> Option<Option<Stamp>> {
-        let old = self.files.remove(path);
-        #[cfg(unix)]
-        if let Some(Some(old)) = old {
-            self.unindex(path, &old);
-        }
-        old
-    }
-
-    /// Removes `path` from the index entry of the stamp `old`.
+/// The known files of the handler, in a module of their own: only the methods of [`known::KnownFiles`] change its
+/// fields, so the index stays in step with the files.
+mod known {
+    use std::collections::BTreeMap;
     #[cfg(unix)]
-    fn unindex(&mut self, path: &Path, old: &Stamp) {
-        let inode = inode_of(old);
-        if let Some(paths) = self.by_inode.get_mut(&inode) {
-            paths.remove(path);
-            if paths.is_empty() {
-                self.by_inode.remove(&inode);
+    use std::collections::{BTreeSet, HashMap};
+    use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    use super::inode_of;
+    use super::{Stamp, Visits, keys_below};
+
+    /// The files that the handler knows, each with its stamp, and an index from device and inode to the known paths
+    /// that have it (the old side of a rename, `Handler::moved_away`). Each change goes through this type, so the index
+    /// and the files stay in step.
+    #[derive(Default)]
+    pub(super) struct KnownFiles {
+        /// Ordered, so that the files below a directory are one range.
+        files: BTreeMap<PathBuf, Option<Stamp>>,
+        /// The known paths of each device and inode. A file with no stamp has no entry; an empty set is removed.
+        #[cfg(unix)]
+        by_inode: HashMap<(u64, u64), BTreeSet<PathBuf>>,
+        /// Each path that a lookup below a directory or by inode reads adds one (a test counts the work with it).
+        visits: Visits,
+    }
+
+    impl KnownFiles {
+        pub(super) fn get(&self, path: &Path) -> Option<&Option<Stamp>> {
+            self.files.get(path)
+        }
+
+        pub(super) fn contains(&self, path: &Path) -> bool {
+            self.files.contains_key(path)
+        }
+
+        /// Each known path, sorted.
+        #[cfg(test)]
+        pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+            self.files.keys()
+        }
+
+        /// The count of the paths that the lookups read.
+        #[cfg(test)]
+        pub(super) fn visits(&self) -> usize {
+            self.visits.0
+        }
+
+        /// Puts `path` with `stamp`; gives the stamp that it had, when it was known.
+        pub(super) fn insert(&mut self, path: PathBuf, stamp: Option<Stamp>) -> Option<Option<Stamp>> {
+            #[cfg(unix)]
+            if let Some(stamp) = stamp {
+                self.by_inode.entry(inode_of(&stamp)).or_default().insert(path.clone());
+            }
+            let old = self.files.insert(path.clone(), stamp);
+            #[cfg(unix)]
+            if let Some(Some(old)) = old
+                && stamp.is_none_or(|stamp| inode_of(&stamp) != inode_of(&old))
+            {
+                self.unindex(&path, &old);
+            }
+            old
+        }
+
+        pub(super) fn extend(&mut self, files: impl IntoIterator<Item = (PathBuf, Option<Stamp>)>) {
+            for (path, stamp) in files {
+                self.insert(path, stamp);
             }
         }
-    }
 
-    /// The known paths at `dir` and below it. `Path` sorts by component, so they are one range from `dir`; the first
-    /// path that is not below `dir` ends it.
-    fn below(&mut self, dir: &Path) -> Vec<PathBuf> {
-        let visits = &mut self.visits;
-        self.files
-            .range::<Path, _>((Bound::Included(dir), Bound::Unbounded))
-            .map(|(path, _)| path)
-            .inspect(|_| visits.add(1))
-            .take_while(|path| path.starts_with(dir))
-            .cloned()
-            .collect()
-    }
+        pub(super) fn remove(&mut self, path: &Path) -> Option<Option<Stamp>> {
+            let old = self.files.remove(path);
+            #[cfg(unix)]
+            if let Some(Some(old)) = old {
+                self.unindex(path, &old);
+            }
+            old
+        }
 
-    /// Forgets the known paths at `dir` and below it.
-    fn remove_below(&mut self, dir: &Path) {
-        for path in self.below(dir) {
-            self.remove(&path);
+        /// Removes `path` from the index entry of the stamp `old`.
+        #[cfg(unix)]
+        fn unindex(&mut self, path: &Path, old: &Stamp) {
+            let inode = inode_of(old);
+            if let Some(paths) = self.by_inode.get_mut(&inode) {
+                paths.remove(path);
+                if paths.is_empty() {
+                    self.by_inode.remove(&inode);
+                }
+            }
+        }
+
+        /// The known paths at `dir` and below it.
+        pub(super) fn below(&mut self, dir: &Path) -> Vec<PathBuf> {
+            keys_below(&self.files, dir, &mut self.visits)
+        }
+
+        /// Forgets the known paths at `dir` and below it.
+        pub(super) fn remove_below(&mut self, dir: &Path) {
+            for path in self.below(dir) {
+                self.remove(&path);
+            }
+        }
+
+        /// The known paths whose stamp has the device and inode `inode`.
+        #[cfg(unix)]
+        pub(super) fn with_inode(&mut self, inode: (u64, u64)) -> Vec<PathBuf> {
+            let paths: Vec<PathBuf> = self.by_inode.get(&inode).map_or_default(|paths| paths.iter().cloned().collect());
+            self.visits.add(paths.len());
+            paths
         }
     }
-
-    /// The known paths whose stamp has the device and inode `inode`.
-    #[cfg(unix)]
-    fn with_inode(&mut self, inode: (u64, u64)) -> Vec<PathBuf> {
-        let paths: Vec<PathBuf> = self.by_inode.get(&inode).map_or_default(|paths| paths.iter().cloned().collect());
-        self.visits.add(paths.len());
-        paths
-    }
 }
+
+use known::KnownFiles;
 
 /// The device and inode of `stamp`.
 #[cfg(unix)]
@@ -629,7 +656,14 @@ impl Handler {
     fn with_found(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>, files: BTreeSet<PathBuf>) -> Self {
         let mut known = KnownFiles::default();
         known.extend(stamped(files));
-        Self { roots, ignored, sender, tagged: HashMap::new(), files: known }
+        Self { roots, ignored, sender, tagged: BTreeMap::new(), files: known, visits: Visits::default() }
+    }
+
+    /// Forgets the answers about tags at `dir` and below it.
+    fn forget_tags_below(&mut self, dir: &Path) {
+        for tagged in keys_below(&self.tagged, dir, &mut self.visits) {
+            self.tagged.remove(&tagged);
+        }
     }
 
     /// Whether a directory between `path` and its root (the root not included) holds a `CACHEDIR.TAG`.
@@ -692,7 +726,7 @@ impl Handler {
                 // systems: every file below it goes with it, so that a new file at one of their paths is a `Create`.
                 self.files.remove_below(&event.path);
                 // A directory made again at the same path has no tag until one is written.
-                self.tagged.retain(|dir, _| !dir.starts_with(&event.path));
+                self.forget_tags_below(&event.path);
                 ChangeKind::Delete
             }
         }
@@ -1188,7 +1222,7 @@ mod tests {
             batches.try_recv().expect("a batch").into_iter().map(|change| (change.path, change.kind)).collect();
         let want: BTreeSet<(PathBuf, ChangeKind)> = new.iter().map(|path| (path.clone(), ChangeKind::Create)).collect();
         assert_eq!(got, want);
-        let visits = handler.files.visits.0;
+        let visits = handler.files.visits();
         assert!(visits <= 4 * FILES, "visits {visits} for {FILES} events");
     }
 
@@ -1212,7 +1246,7 @@ mod tests {
             batches.try_recv().expect("a batch").into_iter().map(|change| (change.path, change.kind)).collect();
         let want: BTreeSet<(PathBuf, ChangeKind)> = again.iter().map(|path| (path.clone(), ChangeKind::Update)).collect();
         assert_eq!(got, want);
-        let visits = handler.files.visits.0;
+        let visits = handler.files.visits();
         assert!(visits <= 4 * AGAIN, "visits {visits} for {AGAIN} events");
     }
 
@@ -1270,5 +1304,29 @@ mod tests {
             batches.try_recv().ok(),
             Some(vec![FileChange { path: a, kind: ChangeKind::Delete }, FileChange { path: moved, kind: ChangeKind::Create }])
         );
+    }
+
+    /// A `Delete` forgets the answers about tags below its path. The handler reads only the directories below that
+    /// path, not every directory that it has an answer for, for each `Delete` (review of Task 2).
+    #[test]
+    fn deletes_with_many_tag_answers_visit_only_the_answers_below_them() {
+        const TAGGED: usize = 20_000;
+        const DELETES: usize = 2_000;
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        for i in 0..TAGGED {
+            handler.tagged.insert(root.join(format!("t/d{i}")), false);
+        }
+        let below = root.join("gone0/sub");
+        handler.tagged.insert(below.clone(), false);
+        let gone: Vec<PathBuf> = (0..DELETES).map(|i| root.join(format!("gone{i}"))).collect();
+        handler.handle_events(gone.iter().map(|path| FsEvent::new(path.clone(), WatcherChangeKind::Delete)).collect());
+        let got: BTreeSet<(PathBuf, ChangeKind)> =
+            batches.try_recv().expect("a batch").into_iter().map(|change| (change.path, change.kind)).collect();
+        let want: BTreeSet<(PathBuf, ChangeKind)> = gone.iter().map(|path| (path.clone(), ChangeKind::Delete)).collect();
+        assert_eq!(got, want);
+        assert!(!handler.tagged.contains_key(&below), "the answer below a deleted path is forgotten");
+        assert!(handler.tagged.contains_key(&root.join("t/d0")), "an answer below no deleted path stays");
+        let visits = handler.visits.0 + handler.files.visits();
+        assert!(visits <= 4 * DELETES, "visits {visits} for {DELETES} events");
     }
 }
