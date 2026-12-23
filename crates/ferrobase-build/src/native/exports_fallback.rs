@@ -79,8 +79,12 @@ impl ExportsFallback {
     /// order, as Metro does: with its `exports`, then with its own fallback; its file must be inside it, and the same
     /// stop rule applies to it. A farther copy is resolved from the `node_modules` directory of the lookup path that
     /// holds it, so a copy that is a link to a directory outside every `node_modules` (pnpm `link:`) resolves too.
-    pub(crate) fn resolve(&self, origin: &Path, specifier: &str, kind: ImportKind, error: &ResolveError) -> Option<ResolveReturn> {
+    ///
+    /// The warning is judged as Metro gives it: for the first copy (where its `exports` failed), and for each farther
+    /// copy whose `exports` failed too ([`metro_warns`] on each).
+    pub(crate) fn resolve(&self, origin: &Path, specifier: &str, kind: ImportKind, error: &ResolveError) -> Option<Fallback> {
         let name = crate::sources::package_name(specifier)?;
+        let subpath = specifier.strip_prefix(name)?.trim_start_matches('/');
         let named = match error {
             ResolveError::NotFound(_) => None,
             _ => Some(exports_error_package(error)?),
@@ -95,20 +99,16 @@ impl ExportsFallback {
             }
             None => {
                 let dir = self.package_copies(origin, name).into_iter().next()?.dir;
-                // The guards of a read in a resolve hook (no link, no FIFO, a size cap), with the package as the only root.
-                let text = crate::resolve::read_package_json(&dir.join("package.json"), std::slice::from_ref(&dir))?;
-                let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-                // `"exports": null` is no `exports`, as in Node.
-                if json.get("exports").is_none_or(serde_json::Value::is_null) {
+                if !has_exports(&dir) {
                     return None;
                 }
                 dir
             }
         };
+        let mut warns = metro_warns(&package, subpath);
         if let Some(found) = inside(&package, self.resolver.resolve(Some(origin), specifier, kind, false)) {
-            return Some(found);
+            return Some(Fallback { found, warns });
         }
-        let subpath = specifier.strip_prefix(name)?.trim_start_matches('/');
         if ends_the_lookup(&package, subpath) {
             return None;
         }
@@ -122,12 +122,15 @@ impl ExportsFallback {
             let found = match self.with_exports.resolve(Some(modules), specifier, kind, false) {
                 Ok(found) => inside(copy, Ok(found)),
                 Err(error) if exports_error_package(&error).is_some() || matches!(error, ResolveError::NotFound(_)) => {
+                    // A `NotFound` is an `exports` miss only when the copy has `exports`.
+                    let missed = exports_error_package(&error).is_some() || has_exports(copy);
+                    warns |= missed && metro_warns(copy, subpath);
                     inside(copy, self.resolver.resolve(Some(modules), specifier, kind, false))
                 }
                 Err(_) => None,
             };
-            if found.is_some() {
-                return found;
+            if let Some(found) = found {
+                return Some(Fallback { found, warns });
             }
             if ends_the_lookup(copy, subpath) {
                 return None;
@@ -156,6 +159,13 @@ impl ExportsFallback {
         }
         copies
     }
+}
+
+/// The file of Metro's fallback for a bare import, and whether Metro warns for it.
+pub(crate) struct Fallback {
+    pub(crate) found: ResolveReturn,
+    /// Whether the import gets an `exports_fallback` warning.
+    pub(crate) warns: bool,
 }
 
 /// A copy of a package on the lookup path of a bare import.
@@ -193,22 +203,27 @@ fn inside(package: &Path, found: Result<ResolveReturn, ResolveError>) -> Option<
     crate::sources::in_package_source(package, &file).then_some(found)
 }
 
-/// Whether Metro warns for the fallback of the bare import `specifier` to `file`. With Expo's
+/// Whether the root `package.json` of the copy `dir` (canonical) has `exports`, read with the guards of a read in a
+/// resolve hook (no link, no FIFO, a size cap), with the copy as the only root. `"exports": null` is no `exports`, as
+/// in Node. A file that cannot be read or parsed has none.
+fn has_exports(dir: &Path) -> bool {
+    let Some(text) = crate::resolve::read_package_json(&dir.join("package.json"), std::slice::from_ref(&dir.to_path_buf())) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|json| json.get("exports").is_some_and(|exports| !exports.is_null()))
+}
+
+/// Whether Metro warns when the `exports` of the copy `package` (canonical) give no file for `subpath`. With Expo's
 /// `unstable_resolveExportsFromPackageRoot: false` Metro reads `exports` only from the closest `package.json` at or
 /// above the target path (metro-resolver src/resolve.js:349-406, 617-619). A `package.json` in a directory between the
 /// package root (not included) and the directory of the subpath (included) is that file; it has no `exports` that
-/// oxc read, so Metro resolved the import with no `exports` and gave no warning (R5b of plan nb-nb5). The file is the
-/// same.
+/// oxc read, so Metro resolved the path in that copy with no `exports` and gave no warning (R5b of plan nb-nb5).
 ///
-/// Two cases are not judged as Metro judges them; each changes only the warning, not the file. A nested `package.json`
-/// that has `exports` also gives no warning here (Metro would apply those `exports`, and warn when they miss). A
-/// package whose real path has no `node_modules/<name>` (a link out of the app) always gives the warning.
-pub(crate) fn metro_warns(specifier: &str, file: &Path) -> bool {
-    let Some(name) = crate::sources::package_name(specifier) else { return true };
-    let Some(subpath) = specifier.strip_prefix(name) else { return true };
-    let Some(package) = file.canonicalize().ok().and_then(|file| package_dir_of(&file, name)) else { return true };
-    let mut dir = package;
-    for part in Path::new(subpath.trim_start_matches('/')).components() {
+/// One case is not judged as Metro judges it; it changes only the warning, not the file: a nested `package.json` that
+/// has `exports` also gives no warning here (Metro would apply those `exports`, and warn when they miss).
+fn metro_warns(package: &Path, subpath: &str) -> bool {
+    let mut dir = package.to_path_buf();
+    for part in Path::new(subpath).components() {
         let std::path::Component::Normal(part) = part else { return true };
         dir.push(part);
         if dir.join("package.json").is_file() {
@@ -216,19 +231,6 @@ pub(crate) fn metro_warns(specifier: &str, file: &Path) -> bool {
         }
     }
     true
-}
-
-/// The last `node_modules/<name>` directory on the path of `file` (canonical) that has `file` below it.
-fn package_dir_of(file: &Path, name: &str) -> Option<PathBuf> {
-    let parts: Vec<_> = file.components().collect();
-    let name_parts: Vec<&str> = name.split('/').collect();
-    let width = name_parts.len();
-    let start = (0..parts.len()).rev().find(|&at| {
-        at + width < parts.len().saturating_sub(1)
-            && parts[at].as_os_str() == "node_modules"
-            && parts[at + 1..=at + width].iter().zip(&name_parts).all(|(part, wanted)| part.as_os_str() == *wanted)
-    })?;
-    Some(parts[..=start + width].iter().collect())
 }
 
 #[cfg(test)]
@@ -329,7 +331,7 @@ mod tests {
             if variant(&error) != wanted_variant {
                 mismatches.push(format!("{specifier} {kind:?}: error {error:?}, wanted {wanted_variant}"));
             }
-            let got = fallback.resolve(&origin, specifier, kind, &error);
+            let got = fallback.resolve(&origin, specifier, kind, &error).map(|fallback| fallback.found);
             let matches = match (&got, wanted_file) {
                 (Some(found), Some(suffix)) => ends(found, suffix),
                 (None, None) => true,
@@ -340,8 +342,8 @@ mod tests {
             }
         }
         let local = ResolveError::NotFound("./local".into());
-        if let Some(found) = fallback.resolve(&origin, "./local", ImportKind::Import, &local) {
-            mismatches.push(format!("./local with NotFound: fallback {}", found.path));
+        if let Some(fallback) = fallback.resolve(&origin, "./local", ImportKind::Import, &local) {
+            mismatches.push(format!("./local with NotFound: fallback {}", fallback.found.path));
         }
         match plain.resolve(Some(&origin), "fx-fb-hit", ImportKind::Import, false) {
             Ok(found) if ends(&found, "fx-fb-hit/exp.js") => {}
@@ -465,7 +467,7 @@ mod tests {
                 mismatches.push(format!("{case}: error {error:?}, wanted {wanted_variant}"));
             }
             let fallback = ExportsFallback::new(&app, Platform::Ios);
-            let got = fallback.resolve(&origin, specifier, ImportKind::Import, &error).map(|found| found.path.to_string());
+            let got = fallback.resolve(&origin, specifier, ImportKind::Import, &error).map(|fallback| fallback.found.path.to_string());
             let matches = match (&got, &wanted) {
                 (Some(path), Some(wanted)) => Path::new(path) == app.join(wanted),
                 (None, None) => true,
@@ -539,7 +541,7 @@ mod tests {
             let fallback = ExportsFallback::new(&app, Platform::Ios);
             let got = fallback
                 .resolve(&origin, "fx-fb-shadow/extra", ImportKind::Import, &error)
-                .and_then(|found| Path::new(found.path.as_str()).canonicalize().ok());
+                .and_then(|fallback| Path::new(fallback.found.path.as_str()).canonicalize().ok());
             if got != wanted {
                 mismatches.push(format!("{case}: fallback {got:?}, wanted {wanted:?}"));
             }

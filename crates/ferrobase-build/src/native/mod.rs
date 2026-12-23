@@ -468,8 +468,8 @@ impl NativePlugin {
         if self.tsconfig.as_ref().is_some_and(|tsconfig| tsconfig.has_alias(specifier)) {
             return None;
         }
-        let found = self.exports_fallback.resolve(Path::new(origin), specifier, kind, error)?;
-        if exports_fallback::metro_warns(specifier, Path::new(found.path.as_str())) {
+        let exports_fallback::Fallback { found, warns } = self.exports_fallback.resolve(Path::new(origin), specifier, kind, error)?;
+        if warns {
             let shown = self.shown_importer(importer);
             self.fallbacks.lock().unwrap_or_else(PoisonError::into_inner).insert((shown, specifier.to_string()));
         }

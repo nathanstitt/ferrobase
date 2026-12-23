@@ -968,6 +968,50 @@ async fn a_farther_copy_resolves_with_its_exports_and_warns_on_native() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Plan nb-nb5, review m1: the warning of a file of a farther copy is judged on the first copy, where Metro warns.
+/// `fx-fb-shadow3`: the first copy's closest `package.json` for `d/x` is `d/package.json` with no `exports`, so Metro
+/// reads no `exports` there and gives no warning, then the app's copy resolves `./d/x` by its `exports` (probe c11).
+/// `fx-fb-shadow4`: the first copy does not list `./d/x` and Metro warns; the app's copy has `d/package.json` and
+/// resolves `d/x.js` with no `exports` and no second warning.
+#[tokio::test]
+async fn a_farther_copy_file_is_warned_as_the_first_copy_on_native() {
+    let (_work, app) = app();
+    fallback_package(&app, "fx-fb-shadow3", "\"main\": \"./main.js\", \"exports\": {\"./d/x\": \"./exp.js\"}");
+    fallback_package(&app, "fx-fb-shadow4", "\"main\": \"./main.js\", \"exports\": {\".\": \"./exp.js\"}");
+    add_package(&app, "fx-fb-shadow4", &[("d/package.json", "{}"), ("d/x.js", "export const m = 'MARKER_FXFBSHADOW4_DX'\n")]);
+    add_package(
+        &app,
+        "fx-fb-lib6",
+        &[
+            ("package.json", "{\"name\": \"fx-fb-lib6\", \"main\": \"./index.js\"}"),
+            (
+                "index.js",
+                "import { m as a } from 'fx-fb-shadow3/d/x'\nimport { m as b } from 'fx-fb-shadow4/d/x'\nexport const m = a + b\n",
+            ),
+            ("node_modules/fx-fb-shadow3/package.json", "{\"name\": \"fx-fb-shadow3\", \"exports\": {\".\": \"./exp.js\"}}"),
+            ("node_modules/fx-fb-shadow3/d/package.json", "{}"),
+            ("node_modules/fx-fb-shadow4/package.json", "{\"name\": \"fx-fb-shadow4\", \"exports\": {\".\": \"./exp.js\"}}"),
+        ],
+    );
+    import_route(&app, "fblib6", "fx-fb-lib6");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(
+        code.contains("MARKER_FXFBSHADOW3_EXP") && code.contains("MARKER_FXFBSHADOW4_DX"),
+        "the bundle has not the farther copies' files"
+    );
+    let wrong = fallback_warning_mismatches(
+        &fallback_warnings(&output),
+        &[("node_modules/fx-fb-lib6/index.js", "fx-fb-shadow4", "fx-fb-shadow4/d/x")],
+        &app,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Plan nb-nb5, a guard: a package whose `exports` match is no fallback case.
 #[tokio::test]
 async fn an_exports_hit_does_not_fall_back() {
