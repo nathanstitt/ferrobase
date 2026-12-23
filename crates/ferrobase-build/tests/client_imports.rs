@@ -1445,3 +1445,50 @@ async fn a_dev_edit_that_fixes_a_duplicate_builds() {
         }
     }
 }
+
+/// NB-2, R1 in a dev session with Fast Refresh: the dev footer (`import.meta.hot…`) makes no file a module. A file with
+/// no module syntax and two functions of one name (a script for Metro, which allows the pair) still builds, because the
+/// check reads the loaded text, not Rolldown's AST of the text with the footer. The native fixture has a refresh runtime,
+/// so the footer runs on web and on native.
+#[tokio::test]
+async fn the_dev_footer_makes_no_script_a_module() {
+    let script = "function g() { return 1 }\nfunction g() { return 2 }\n(globalThis as any).MARKER_SCRIPT = g()\n";
+    let index = "import '../lib/script'\nexport default function Page() { return 'MARKER_PAGE' }\n";
+
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(root, "app/index.tsx", index);
+    write(root, "lib/script.ts", script);
+    let options = ferrobase_build::NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, first) = DevNative::start(root, options).await.unwrap();
+    let native = match first.build {
+        Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(root, "app/index.tsx", index);
+    write(root, "lib/script.ts", script);
+    let (dev, first) = DevWeb::start(root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
+    // The index route only: other routes of the native fixture import files that the web build refuses.
+    let web = match first.build {
+        Ok(_) => {
+            dev.register_client("c1").await;
+            match dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await {
+                Ok(chunk) => Ok(chunk.code.to_string()),
+                Err(LazyError::Failed(errors)) => Err(errors),
+                Err(LazyError::Unknown) => panic!("the id of the index route is unknown"),
+            }
+        }
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    let failing: Vec<String> = [(Mode::DevNative, native), (Mode::DevWeb, web)]
+        .into_iter()
+        .filter_map(|(mode, result)| not_built_with(&result, "MARKER_SCRIPT").map(|why| format!("{mode:?}: {why}")))
+        .collect();
+    assert!(failing.is_empty(), "{failing:#?}");
+}
