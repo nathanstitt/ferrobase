@@ -64,6 +64,8 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`. Rulings marked **(Q<n>)*
 
 ## Owner questions
 
+**Answered on 2026-12-23 (binding).** Owner: Q2 = (b) live rollout (the helper's hash check and `ListBinaries` are approved); TLS keys in plain form in `router.sqlite`, 0600 in a 0700 directory (ruling 6), approved. Controller: Q1 yes; Q3 both, the DNS proof always; Q4 yes (the TXT proof is required for mail domains); Q5 yes (SNI and MX only); Q6 confirmed (Task 11 stays in this lane, `reconcile.rs` only; the greeting rule and the `Message-ID` duplicate removal go to the mail lanes as written requirements; on a conflict with mail-3 the later PR merges main); Q7 keep and document; Q8 as recommended; Q9 yes (core key `supervisor.verifyName`, set only by the router, one small core commit at the start of Task 5). The smaller items are accepted; `AmbientCapabilities=CAP_NET_BIND_SERVICE` goes in the README unit example. The text of the questions stays below as the record.
+
 Each question has a recommended answer; the plan follows it until the owner answers. The tasks that an other answer changes are named.
 
 - **Q1 (TLS certificates).** In `acme` mode the router orders one certificate for each org name (`<slug>.<base>`) and each custom name, as tinycld autocert does; there is no DNS-01, so no wildcard. Let's Encrypt allows about 50 new certificates a week for one base domain. For more orgs, the operator uses `files` mode with a wildcard that they renew (certbot with DNS-01). **Recommended:** both modes as described, no DNS-01 in 9-3. Other answer (DNS-01 with a provider API, for example Cloudflare): Task 4 grows by a DNS provider and a secret token; Tasks 5-6 unchanged.
