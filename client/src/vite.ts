@@ -4,10 +4,13 @@
 // file, which is wrong in silence.
 //
 // Presence comes only from the installed set that `ferrobase types` writes (`ferrobase-installed.json` at the app root),
-// never from node_modules: a dev dependency with the npm name of an absent package is absent, as in the build.
+// never from node_modules: a dev dependency with the npm name of an absent package is absent, as in the build. The set
+// has one scope for each package directory and one for the shell (`.`), each with the npm names that its files may
+// import with `?optional` and their presence; an importer is judged by the deepest scope that holds it, as the build
+// judges it by its own manifest.
 
-import { readFileSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { Plugin } from 'vite'
 
 /** The installed set that `ferrobase types` writes at the app root. */
@@ -27,19 +30,28 @@ export interface FerrobaseOptionalOptions {
     app?: string
 }
 
-interface InstalledSet {
-    /** Each installed package with an npm name, by npm name. */
-    installed: Map<string, string>
-    /** The npm name of each package that an optional import may name, by package name. */
-    optional: Map<string, string>
+/** One importer scope: its directories (as written and with links resolved) and the presence of each npm name. */
+interface Scope {
+    label: string
+    dirs: string[]
+    presence: Map<string, boolean>
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-// The installed set of `file`: an error that names `ferrobase types` when it is absent or not of this format.
-function readInstalledSet(file: string): InstalledSet {
+// The directory `dir` as written and, when it exists, with its links resolved: vite gives an importer by its real path.
+function directories(dir: string): string[] {
+    if (!existsSync(dir)) return [dir]
+    const real = realpathSync(dir)
+    return real === dir ? [dir] : [dir, real]
+}
+
+// The scopes of the installed set of the app `app`, deepest first: an error that names `ferrobase types` when the file is
+// absent or not of this format.
+function readScopes(app: string): Scope[] {
+    const file = join(app, INSTALLED_FILE)
     let text: string
     try {
         text = readFileSync(file, 'utf8')
@@ -55,18 +67,27 @@ function readInstalledSet(file: string): InstalledSet {
     const stale = (what: string) => new Error(`${file} ${what}: run ferrobase types for this app with this version of ferrobase`)
     if (!isObject(json)) throw stale('is not an object')
     if (json.formatVersion !== FORMAT_VERSION) throw stale(`has the format ${String(json.formatVersion)}, not ${FORMAT_VERSION}`)
-    if (!isObject(json.installed) || !isObject(json.optional)) throw stale('has no installed or optional object')
-    const installed = new Map<string, string>()
-    for (const [npm, entry] of Object.entries(json.installed)) {
-        if (!isObject(entry) || typeof entry.package !== 'string') throw stale(`has a bad entry for ${npm}`)
-        installed.set(npm, entry.package)
+    if (!isObject(json.scopes)) throw stale('has no scopes object')
+    const scopes: Scope[] = []
+    for (const [label, entries] of Object.entries(json.scopes)) {
+        if (!isObject(entries)) throw stale(`has a bad scope ${label}`)
+        const presence = new Map<string, boolean>()
+        for (const [npm, present] of Object.entries(entries)) {
+            if (typeof present !== 'boolean') throw stale(`has a bad entry ${npm} in the scope ${label}`)
+            presence.set(npm, present)
+        }
+        scopes.push({ label, dirs: directories(resolve(app, label)), presence })
     }
-    const optional = new Map<string, string>()
-    for (const [name, npm] of Object.entries(json.optional)) {
-        if (typeof npm !== 'string') throw stale(`has a bad optional entry for ${name}`)
-        optional.set(name, npm)
-    }
-    return { installed, optional }
+    const depth = (scope: Scope) => Math.max(...scope.dirs.map((dir) => dir.length))
+    return scopes.sort((a, b) => depth(b) - depth(a))
+}
+
+// The scope of the importer `importer` (an absolute file, maybe with a query): the deepest scope that holds it. An
+// importer that no scope holds has none (fail closed); a module with no importer is judged as the shell.
+function scopeOf(scopes: Scope[], importer: string | undefined): Scope | undefined {
+    if (importer === undefined) return scopes.find((scope) => scope.label === '.')
+    const file = importer.split('?')[0] ?? importer
+    return scopes.find((scope) => scope.dirs.some((dir) => file.startsWith(dir.endsWith(sep) ? dir : dir + sep)))
 }
 
 // The npm name at the start of a bare specifier (`pkg`, `@scope/pkg`), or `undefined` for a path.
@@ -79,31 +100,32 @@ function npmName(specifier: string): string | undefined {
 
 /**
  * The vite plugin that gives `import x from '<npm name>/<entry>?optional'` the value of the build: the namespace of the
- * entry when the package is installed, else `undefined`. An npm name that no `optionalPeers`/`peerSources` entry and
- * no `ferrobase.optionalPackages` entry declares is `package_import_unknown`, also when the package is installed.
+ * entry when the package is installed, else `undefined`. An npm name that the importer's scope does not declare (its
+ * package's `optionalPeers` with `peerSources`, or the shell's `ferrobase.optionalPackages`) is `package_import_unknown`,
+ * also when the package is installed.
  */
 export function ferrobaseOptional(options: FerrobaseOptionalOptions = {}): Plugin {
-    let set: InstalledSet | undefined
+    let scopes: Scope[] | undefined
     return {
         name: 'ferrobase-optional',
         enforce: 'pre',
         configResolved(config) {
-            const app = options.app === undefined ? config.root : resolve(config.root, options.app)
-            set = readInstalledSet(join(app, INSTALLED_FILE))
+            scopes = readScopes(options.app === undefined ? config.root : resolve(config.root, options.app))
         },
         async resolveId(source, importer) {
             if (!source.endsWith(QUERY)) return null
-            if (set === undefined) return this.error(`${INSTALLED_FILE} was not read: run ferrobase types for this app`)
+            if (scopes === undefined) return this.error(`${INSTALLED_FILE} was not read: run ferrobase types for this app`)
             const specifier = source.slice(0, -QUERY.length)
             const npm = npmName(specifier)
-            const declared = [...set.optional].find(([, value]) => value === npm)
-            if (npm === undefined || declared === undefined) {
+            const scope = scopeOf(scopes, importer)
+            const present = npm === undefined ? undefined : scope?.presence.get(npm)
+            if (present === undefined) {
+                const where = scope === undefined ? 'no scope of the installed set holds it' : `the scope ${scope.label} does not declare ${npm ?? specifier}`
                 return this.error(
-                    `package_import_unknown: ${importer ?? 'a module'} imports ${source}, but no optionalPeers with peerSources and no ferrobase.optionalPackages names ${npm ?? specifier}`
+                    `package_import_unknown: ${importer ?? 'a module'} imports ${source}, but ${where} (optionalPeers with peerSources, or ferrobase.optionalPackages for the shell; then run ferrobase types)`
                 )
             }
-            // An installed package of another name than the declared one is not the declared package (fail closed).
-            if (set.installed.get(npm) !== declared[0]) return ABSENT
+            if (!present) return ABSENT
             const found = await this.resolve(specifier, importer, { skipSelf: true })
             if (found === null || found.id.includes(OPTIONAL_PEER_STUB)) {
                 return this.error(

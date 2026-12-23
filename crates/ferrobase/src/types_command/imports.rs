@@ -13,7 +13,8 @@
 //!   package is a type error until the package declares its own. A package that declares the module itself gets no second
 //!   declaration. A file that ferrobase wrote is removed when the directory has no `?optional` import.
 //! - `ferrobase-installed.json` at the app root: the installed set that the vite plugin of `@ferrobase/client/vite` reads
-//!   (owner item 4 of the plan). Presence for the plugin comes only from it.
+//!   (owner item 4 of the plan): the installed packages, and one importer scope for each package directory and for the
+//!   shell, with the `?optional` npm names of that scope and their presence. Presence for the plugin comes only from it.
 //!
 //! The text depends only on the app: names and paths in a fixed order, relative paths, LF line ends. Nothing is written
 //! into `node_modules` (an npm package is the work of its author and of the package manager).
@@ -22,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use ferrobase_build::{ImportingPackage, OPTIONAL_QUERY, PackageImports, import_package_name, optional_specifiers, type_entries};
 
 use super::{HEADER, location, quote, relative_path, write_if_changed};
@@ -57,9 +58,13 @@ struct Scope<'a> {
     own: Option<&'a str>,
     /// The package name of each npm name that a `?optional` import of the scope may name.
     declared: BTreeMap<&'a str, &'a str>,
-    /// A directory that the scan of the scope leaves out (`packages/` for the shell).
-    skip: Option<PathBuf>,
+    /// The directories that the scan of the scope leaves out (for the shell: `packages/` and [`NO_SHELL_CODE`]).
+    skip: Vec<PathBuf>,
 }
+
+/// The directories of the app root that hold no shell code: build output and the native projects. (`node_modules` and
+/// dot directories, `.ferrobase` and `.git` among them, are left out at each depth of each scan.)
+const NO_SHELL_CODE: [&str; 3] = ["dist", "ios", "android"];
 
 /// The `?optional` imports of the source files of a scope, and the modules that they declare themselves.
 #[derive(Default)]
@@ -76,26 +81,30 @@ fn installed<'a>(imports: &'a PackageImports, package: &str, npm: &str) -> Optio
 /// The scope of the local package `map`: its required peers, its installed optional peers, and the npm name of each
 /// optional peer from `peerSources`.
 fn package_scope<'a>(imports: &'a PackageImports, map: &'a ImportingPackage, dir: PathBuf) -> Scope<'a> {
+    let declared = package_declared(map);
     let mut peers: Vec<&ImportingPackage> =
         map.required_peers.iter().filter_map(|peer| imports.packages().iter().find(|found| &found.name == peer)).collect();
-    let mut declared = BTreeMap::new();
-    for peer in &map.optional_peers {
-        let Some(npm) = map.peer_sources.get(peer) else { continue };
-        declared.insert(npm.as_str(), peer.as_str());
-        peers.extend(installed(imports, peer, npm));
-    }
-    Scope { dir, peers, own: map.npm.as_deref(), declared, skip: None }
+    peers.extend(declared.iter().filter_map(|(npm, package)| installed(imports, package, npm)));
+    Scope { dir, peers, own: map.npm.as_deref(), declared, skip: Vec::new() }
+}
+
+/// The package name of each npm name that a `?optional` import of a file of `map` may name: its optional peers that
+/// have a `peerSources` entry (the build refuses any other one, `package_import_unknown`).
+fn package_declared(map: &ImportingPackage) -> BTreeMap<&str, &str> {
+    map.optional_peers.iter().filter_map(|peer| map.peer_sources.get(peer).map(|npm| (npm.as_str(), peer.as_str()))).collect()
+}
+
+/// The package name of each npm name that a `?optional` import of a shell file may name: `ferrobase.optionalPackages`.
+fn shell_declared(imports: &PackageImports) -> BTreeMap<&str, &str> {
+    imports.shell_optional().iter().map(|(package, npm)| (npm.as_str(), package.as_str())).collect()
 }
 
 /// The scope of the shell: the packages of `ferrobase.optionalPackages`, the installed ones with paths.
 fn shell_scope<'a>(imports: &'a PackageImports, root: &Path) -> Scope<'a> {
-    let mut peers = Vec::new();
-    let mut declared = BTreeMap::new();
-    for (package, npm) in imports.shell_optional() {
-        declared.insert(npm.as_str(), package.as_str());
-        peers.extend(installed(imports, package, npm));
-    }
-    Scope { dir: root.to_path_buf(), peers, own: None, declared, skip: Some(root.join("packages")) }
+    let declared = shell_declared(imports);
+    let peers = declared.iter().filter_map(|(npm, package)| installed(imports, package, npm)).collect();
+    let skip = std::iter::once("packages").chain(NO_SHELL_CODE).map(|dir| root.join(dir)).collect();
+    Scope { dir: root.to_path_buf(), peers, own: None, declared, skip }
 }
 
 /// The module names of each `declare module '<name>'` of `text`.
@@ -116,7 +125,8 @@ fn declared_modules(text: &str) -> Vec<String> {
 
 /// The source files of `scope`: its `?optional` imports and its own module declarations. Directories named
 /// `node_modules`, dot directories and the scope's `skip` are left out; a link is not followed, so the scan stays in the
-/// directory.
+/// directory. (The build has no list of shell directories: it reaches shell files by import. The scan reads more files
+/// than the build, and the left-out directories are the ones that hold no shell code.)
 fn scan(scope: &Scope<'_>) -> anyhow::Result<Scanned> {
     let mut scanned = Scanned::default();
     let own_types = scope.dir.join(OPTIONAL_TYPES);
@@ -130,7 +140,7 @@ fn scan(scope: &Scope<'_>) -> anyhow::Result<Scanned> {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if kind.is_dir() {
-                if !name.starts_with('.') && name != "node_modules" && scope.skip.as_deref() != Some(path.as_path()) {
+                if !name.starts_with('.') && name != "node_modules" && !scope.skip.contains(&path) {
                     next.push(path);
                 }
                 continue;
@@ -243,10 +253,10 @@ fn optional_text(imports: &PackageImports, scope: &Scope<'_>, scanned: &Scanned)
     text
 }
 
-/// True when `path` is a file whose text has `mark`.
-fn is_ours(path: &Path, mark: &str) -> anyhow::Result<bool> {
+/// True when `path` is a file whose bytes pass `ours`.
+fn is_ours(path: &Path, ours: impl Fn(&[u8]) -> bool) -> anyhow::Result<bool> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).contains(mark)),
+        Ok(bytes) => Ok(ours(&bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(anyhow::Error::new(error).context(format!("cannot read {}", path.display()))),
     }
@@ -260,7 +270,9 @@ fn write_scope(app: &App, root: &Path, scope: &Scope<'_>, app_paths: &[(String, 
     let mut written = Vec::new();
     let tsconfig = scope.dir.join(TSCONFIG_FERROBASE);
     let has_entry = scope.peers.iter().any(|peer| !type_entries(peer).is_empty());
-    if (has_entry || !scanned.optional.is_empty() || is_ours(&tsconfig, NOTE_MARK)?)
+    // The note is a JSON value, not the first line: a file with it is ours.
+    let note = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(NOTE_MARK);
+    if (has_entry || !scanned.optional.is_empty() || is_ours(&tsconfig, note)?)
         && write_if_changed(&tsconfig, &tsconfig_text(app, root, scope, app_paths)?)?
     {
         written.push(tsconfig);
@@ -270,43 +282,38 @@ fn write_scope(app: &App, root: &Path, scope: &Scope<'_>, app_paths: &[(String, 
         if write_if_changed(&types, &optional_text(imports, scope, &scanned))? {
             written.push(types);
         }
-    } else if is_ours(&types, HEADER)? {
+    } else if is_ours(&types, |bytes| bytes.starts_with(HEADER.as_bytes()))? {
         std::fs::remove_file(&types).with_context(|| format!("cannot remove {}", types.display()))?;
     }
     Ok(written)
 }
 
-/// The text of `ferrobase-installed.json`: each installed package with an npm name, by npm name, with its package name and
-/// its directory relative to the app; and each npm name that an optional import may name, by package name (the shell's
-/// `optionalPackages` and the `peerSources` of each optional peer).
+/// The text of `ferrobase-installed.json`:
 ///
-/// # Errors
-///
-/// Two npm names for one optional package: the plugin could not tell which one an import names.
+/// - `installed`: each installed package with an npm name, by npm name, with its package name and its directory relative
+///   to the app;
+/// - `scopes`: one importer scope for each installed package, by its directory relative to the app, and `.` for the shell.
+///   Each holds the npm names that a `?optional` import of its files may name, each with its presence (true: the
+///   declared package is installed with that npm name). The vite plugin judges an importer by the deepest scope that
+///   holds it, as the build judges it by its own manifest (fix round 1 of Task 6).
 fn installed_text(app: &App, root: &Path) -> anyhow::Result<String> {
     let imports = &app.package_imports;
-    let mut installed = BTreeMap::new();
+    let presence = |declared: BTreeMap<&str, &str>| -> serde_json::Map<String, serde_json::Value> {
+        declared.into_iter().map(|(npm, package)| (npm.to_string(), installed(imports, package, npm).is_some().into())).collect()
+    };
+    let mut installed_packages = BTreeMap::new();
+    let mut scopes: BTreeMap<String, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
     for package in imports.packages() {
-        let Some(npm) = &package.npm else { continue };
         let dir = relative(root, &package_dir(app, root, package))?;
         let dir = dir.strip_prefix("./").unwrap_or(&dir).to_string();
-        installed.insert(npm.as_str(), serde_json::json!({ "package": package.name, "dir": dir }));
-    }
-    let mut optional: BTreeMap<&str, &str> = BTreeMap::new();
-    let sources = imports.packages().iter().flat_map(|package| {
-        package.optional_peers.iter().filter_map(|peer| package.peer_sources.get(peer).map(|npm| (peer.as_str(), npm.as_str())))
-    });
-    for (package, npm) in imports.shell_optional().iter().map(|(package, npm)| (package.as_str(), npm.as_str())).chain(sources) {
-        match optional.insert(package, npm) {
-            Some(other) if other != npm => {
-                bail!(
-                    "the optional package {package} has two npm names, {other} and {npm}: give it one name in each peerSources and in ferrobase.optionalPackages"
-                )
-            }
-            _ => {}
+        if let Some(npm) = &package.npm {
+            installed_packages.insert(npm.as_str(), serde_json::json!({ "package": package.name, "dir": dir }));
         }
+        // Two packages of one directory (a Rust companion that links to a JS package) share the scope.
+        scopes.entry(dir).or_default().extend(presence(package_declared(package)));
     }
-    pretty(&serde_json::json!({ "formatVersion": FORMAT_VERSION, "installed": installed, "optional": optional }))
+    scopes.entry(".".to_string()).or_default().extend(presence(shell_declared(imports)));
+    pretty(&serde_json::json!({ "formatVersion": FORMAT_VERSION, "installed": installed_packages, "scopes": scopes }))
 }
 
 /// Writes the files of the imports between packages that are not current: those of each local package in the order of
@@ -314,8 +321,7 @@ fn installed_text(app: &App, root: &Path) -> anyhow::Result<String> {
 ///
 /// # Errors
 ///
-/// The app's `tsconfig.json` cannot be read, a source file or directory cannot be read, a file cannot be written, or an
-/// optional package has two npm names.
+/// The app's `tsconfig.json` cannot be read, a source file or directory cannot be read, or a file cannot be written.
 pub(super) fn write_import_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let root = std::path::absolute(&app.dir).with_context(|| format!("cannot find the directory {}", app.dir.display()))?;
     let app_paths = ferrobase_build::app_tsconfig_paths(&root).map_err(anyhow::Error::new)?;

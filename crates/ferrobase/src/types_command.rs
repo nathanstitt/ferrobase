@@ -477,8 +477,8 @@ fn log_rust_peers(app: &App, package: &PackageName) {
 ///
 /// # Errors
 ///
-/// A `server` that links outside its package, a file that cannot be read or written, an app `tsconfig.json` that cannot
-/// be read, or an optional package with two npm names.
+/// A `server` that links outside its package, a file that cannot be read or written, or an app `tsconfig.json` that
+/// cannot be read.
 pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     for (package, dir) in server_dirs(app) {
