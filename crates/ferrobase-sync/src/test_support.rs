@@ -1853,7 +1853,9 @@ impl TestServer {
     }
 
     /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
-    /// by hand copies back (`restart` with `restore`). The copy is consistent: one `VACUUM INTO`.
+    /// by hand copies back (`restart` with `restore`). The copy is consistent: the online backup of SQLite, as the
+    /// backup of the server makes. `VACUUM INTO` is not used: it writes the copy with an insert into each table,
+    /// and the read-only layer of the authorizer refuses an insert into `audit`.
     ///
     /// # Panics
     ///
@@ -1864,7 +1866,7 @@ impl TestServer {
         let target = path.to_str().expect("a temporary path is UTF-8").to_string();
         self.database
             .with_writer(move |conn| {
-                conn.execute("VACUUM INTO ?1", [&target]).unwrap();
+                conn.backup("main", &target, None).unwrap();
                 // `with_writer` sets its crash marker before the closure, so the copy holds it: a restore
                 // would raise the horizon at the next open. A backup taken between two writes has none.
                 conn.execute("ATTACH DATABASE ?1 AS backup", [&target]).unwrap();
