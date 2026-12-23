@@ -338,3 +338,82 @@ impl HookSession for Recorder {
         self.inner.call(call, tx, deadline)
     }
 }
+
+/// A guard that waits at the gate named by the title of its note: each op of a batch has its own gate.
+const GATED_GUARD: &str = "hooks.guard('notes/notes', 'create', async ({ values }) => { await __test.wait(values.title) })\n";
+
+/// A held pool with `GATED_GUARD` and the guard limits `limits`.
+fn gated_guard_pool(limits: HookLimits) -> (Arc<Pool>, Arc<TestTimer>) {
+    let (pool, timer) = pool_timed(GATED_GUARD, PoolSettings { guard_limits: limits, ..pool_settings(1) });
+    pool.gate_hooks_for_tests("first");
+    pool.gate_hooks_for_tests("second");
+    (pool, timer)
+}
+
+/// Runs the guards of two inserts (titles `first` and `second`) on a thread named `SERVING`, which serves the requests
+/// of the guards. With `until`, the guards also end there (`guard_until`, the end of the call of a `db.as(user)` write).
+fn two_ops_serving(pool: &Arc<Pool>, until: Option<std::time::Instant>) -> Receiver<Result<(), WriteError>> {
+    let (guards, session) = (pool.clone(), lease(pool));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    ferrobase_log::thread(SERVING)
+        .spawn(move || {
+            let mut session = session;
+            let ops = [
+                Op::Insert { collection: notes(), row: note("n1", "first") },
+                Op::Insert { collection: notes(), row: note("n2", "second") },
+            ];
+            let result = match until {
+                Some(until) => guards.guard_until_for_tests(&mut session, &alice(), &ops, &[None, None], until),
+                None => guards.guard(&mut session, &alice(), "hook-cpu-test", &ops, &[None, None]),
+            };
+            let _ = sender.send(result);
+        })
+        .unwrap();
+    receiver
+}
+
+/// The guards of a batch share a CPU budget of the transaction limit for hooks: each op's guard uses 60% of it, so the
+/// guard of op 2 gets the rest of the batch (less than the guard limit) and ends at it.
+#[test]
+fn the_guards_of_a_batch_share_a_cpu_budget() {
+    let transaction = Duration::from_millis(100);
+    let (pool, timer) = gated_guard_pool(HookLimits { guard: WALL, transaction, wall: WALL, ..HookLimits::default() });
+    let running = two_ops_serving(&pool, None);
+    seen(&pool, "wait:first");
+    timer.advance_cpu_of(SERVING, transaction * 6 / 10);
+    pool.open_for_tests("first");
+    seen(&pool, "wait:second");
+    timer.advance_cpu_of(SERVING, transaction * 6 / 10);
+    pool.open_for_tests("second");
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+}
+
+/// The guards of a batch share the wall limit for hooks: each op's guard waits 60% of it off the CPU, so the guard of
+/// op 2 ends at the rest.
+#[test]
+fn the_guards_of_a_batch_share_the_wall_limit() {
+    let wall = Duration::from_millis(100);
+    let (pool, timer) = gated_guard_pool(HookLimits { guard: WALL, transaction: WALL, wall, ..HookLimits::default() });
+    let running = two_ops_serving(&pool, None);
+    seen(&pool, "wait:first");
+    timer.advance_wall(wall * 6 / 10);
+    pool.open_for_tests("first");
+    seen(&pool, "wait:second");
+    timer.advance_wall(wall * 6 / 10);
+    pool.open_for_tests("second");
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::HookWall }));
+}
+
+/// The end of the call of a `db.as(user)` write ends its guards when it comes before the wall limit for hooks.
+#[test]
+fn the_end_of_the_call_ends_the_guards_before_the_wall_limit() {
+    let (pool, timer) = gated_guard_pool(HookLimits { guard: WALL, transaction: WALL, wall: WALL, ..HookLimits::default() });
+    let call = Duration::from_millis(500);
+    let running = two_ops_serving(&pool, Some(timer.now() + call));
+    seen(&pool, "wait:first");
+    timer.advance_wall(call);
+    // Both gates open: guards that the end of the call did not stop would end with no time-out.
+    pool.open_for_tests("second");
+    pool.open_for_tests("first");
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::GuardBatch }));
+}

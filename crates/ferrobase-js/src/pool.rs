@@ -1978,6 +1978,24 @@ impl ServerCode for Pool {
 }
 
 impl Pool {
+    /// `guard_until` for the tests of the guards (feature `test-support`): the guards of `ops` of `user`, which also end
+    /// at `until` on the clock of the pool's timer, as for a `db.as(user)` write of a call.
+    ///
+    /// # Errors
+    ///
+    /// As `guard_until`.
+    #[cfg(feature = "test-support")]
+    pub fn guard_until_for_tests(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        ops: &[Op],
+        old: &[Option<Row>],
+        until: Instant,
+    ) -> Result<(), WriteError> {
+        self.guard_until(session, user, "guard-until-test", ops, old, until)
+    }
+
     /// `ServerCode::guard` for a `db.as(user)` write of a call on a shared thread: the guards also end at the end of
     /// the call, `until` on the clock of the pool's timer (part 1 fixes, M6), so that a guard does not hold its write
     /// runtime after the call ended.
