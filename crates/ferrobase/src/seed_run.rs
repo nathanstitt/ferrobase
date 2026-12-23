@@ -834,9 +834,13 @@ async fn create_user_of(
 }
 
 /// `ctx.users.create` when a deleted row holds its id `id` (core spec 6a): a seed rerun after an admin delete makes the
-/// user again with the same id, so the row is purged first, and its mark goes, when only this package and environment
-/// seeded it. A row that another package or environment also seeded is `seed_user_seeded_by_other`; a row that no seed
-/// made is `seed_user_deleted`. Both stay.
+/// user again with the same id, so the row is purged first, and the mark of this pair goes, when this package and
+/// environment is one of the seeds that own it. The marks of the other owners stay: they point to the user that is made
+/// again, and their next create sets it back (all owners share the id, which has no env part). A row that only other
+/// pairs seeded is `seed_user_seeded_by_other`; a row that no seed made is `seed_user_deleted`. Both stay.
+///
+/// The purge comes before the email lookup of the create: when a person took the freed address, the create then fails
+/// with `seed_user_not_seeded`, and the seed's own deleted row and mark are gone, which is intended.
 async fn purge_deleted_before_create(
     auth: &Arc<Auth>,
     database: &Arc<Database>,
@@ -853,7 +857,7 @@ async fn purge_deleted_before_create(
         return Err(SeedServiceError::new("seed_user_deleted", "a deleted user that no seed made holds this id; a seed never purges it"));
     }
     let (own_package, own_env) = (package.as_str(), run.env.as_str());
-    if owners.iter().any(|(owner, env)| owner != own_package || env != own_env) {
+    if !owners.iter().any(|(owner, env)| owner == own_package && env == own_env) {
         return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
     }
     let to_purge = id.to_string();

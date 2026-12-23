@@ -349,7 +349,7 @@ impl Auth {
     }
 
     /// True when the row `id` is there and in the state "deleted" (spec 6a): the seeds purge such a row before they make
-    /// the user again with its id. No row is false.
+    /// the user again with its id. No row is false. For the seeds only: no route, socket op or CLI command calls it.
     ///
     /// # Errors
     ///

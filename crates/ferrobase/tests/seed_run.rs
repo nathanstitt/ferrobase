@@ -481,18 +481,67 @@ fn a_seed_rerun_makes_a_user_that_an_admin_deleted_again() {
     assert!(marks.contains(&zoe) && marks.contains(&GIVEN_ID.to_string()), "{marks:?}");
 }
 
-/// Core spec 6a: `ctx.users.create` does not purge a deleted row that another package also seeded
-/// (`seed_user_seeded_by_other`): `ann` is seeded by `demo` and by `extra`. The run fails and the row stays deleted.
+/// Core spec 6a (fix ruling I1): a deleted user that two packages seed comes back. `ann` is seeded by `demo` and by
+/// `extra`: the create of `demo` (one of the owners) purges the deleted row and makes her again; the mark of `extra`
+/// stays, and the create of `extra` sets her back. The run succeeds.
 #[test]
-fn a_seed_does_not_make_again_a_deleted_user_of_another_package() {
+fn a_deleted_user_of_two_packages_comes_back() {
     let (app, dir) = seeded();
     let db = db_of(dir.path());
     let ann = seed_user_id("ann@example.test");
     admin_delete(dir.path(), &db, &ann);
-    let output = in_place(app.path(), dir.path(), "test");
-    assert!(!output.status.success());
-    assert!(stderr_of(&output).contains("seed_user_seeded_by_other"), "{}", stderr_of(&output));
-    assert_eq!(row(&db, "users", &ann).unwrap()["deleted"], 1, "the row stays deleted");
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report["state"], "done", "{report}");
+    let user = row(&db, "users", &ann).unwrap();
+    assert_eq!((&user["deleted"], &user["email"]), (&json!(0), &json!("ann@example.test")), "{user:?}");
+    let marks: std::collections::BTreeSet<(String, String)> = table(&db, "_seeded")
+        .iter()
+        .filter(|mark| mark["collection"] == "users" && mark["id"] == ann.as_str())
+        .map(|mark| (mark["package"].as_str().unwrap().to_string(), mark["env"].as_str().unwrap().to_string()))
+        .collect();
+    let both = [("demo", "test"), ("extra", "test")].map(|(package, env)| (package.to_string(), env.to_string()));
+    assert_eq!(marks, std::collections::BTreeSet::from(both));
+}
+
+/// Core spec 6a: `ctx.users.create` does not purge a deleted row that only another (package, env) seeded
+/// (`seed_user_seeded_by_other`). `zoe` is seeded by `demo` in the env `demo` only, and `xa` by `extra` in the env `test`
+/// only; in the env `test`, `demo` creates both. `zoe` tests the environment half of the guard, `xa` the package half.
+#[test]
+fn a_seed_does_not_make_again_a_deleted_user_of_another_pair() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let (zoe, xa) = (seed_user_id("zoe@example.test"), seed_user_id("xa@example.test"));
+    let zoe_in_demo = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            if (ctx.env === 'demo') {\n\
+                await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' })\n\
+            }\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), zoe_in_demo).unwrap();
+    let xa_seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            if (ctx.env === 'test') {\n\
+                await ctx.users.create({ email: 'xa@example.test', role: 'member', name: 'Xa', password: 'seed-password' })\n\
+            }\n\
+        })\n";
+    std::fs::write(app.path().join(EXTRA_SEED), xa_seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "demo"));
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    for id in [&zoe, &xa] {
+        admin_delete(dir.path(), &db, id);
+    }
+    let creating = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            for (const name of ['zoe', 'xa']) {\n\
+                try { await ctx.users.create({ email: name + '@example.test', role: 'member', name, password: 'seed-password' }); out.push(name + ':made') } catch (error) { out.push(name + ':' + String((error as { code?: string }).code)) }\n\
+            }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), creating).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["zoe:seed_user_seeded_by_other", "xa:seed_user_seeded_by_other"]);
+    assert_eq!(row(&db, "users", &zoe).unwrap()["deleted"], 1, "the row of zoe stays deleted");
 }
 
 /// Core spec 6a: a deleted row that no seed made is never purged by a seed. `ctx.users.delete` answers false and
