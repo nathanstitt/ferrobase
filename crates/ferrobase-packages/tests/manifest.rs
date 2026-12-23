@@ -365,32 +365,18 @@ fn a_stored_manifest_with_no_csp_reads_as_an_empty_list() {
     assert_eq!(back, manifest);
 }
 
-/// Security: the origins of a stored manifest are checked again when it is read, so a stored value that the validator
-/// would refuse never joins the policy: the read fails (fail closed).
+/// Ruling C8: a stored row with a bad origin still reads, so it cannot stop `serve` or block its own uninstall. It
+/// reaches no policy: the origins of a policy come from the manifest compiled again at start.
 #[test]
-fn a_stored_manifest_with_a_bad_origin_is_not_read() {
+fn a_stored_manifest_with_a_bad_origin_still_reads() {
     let manifest = ok(&with(&[("csp", json!({ "connectSrc": ["https://api.a.example"] }))]));
     let text = manifest.to_json().expect("json");
     let good = r#""csp":{"connectSrc":["https://api.a.example"]}"#;
     assert!(text.contains(good), "{text}");
-    assert_eq!(serde_json::from_str::<CompiledManifest>(&text).expect("the positive control parses"), manifest);
-    let many: Vec<String> = (0..17).map(|i| format!("\"https://h{i}.example\"")).collect();
-    let many = many.join(",");
-    for bad in [
-        r#""https://*.a.example""#,
-        r#""'self'""#,
-        r#""*""#,
-        r#""https://a.example; script-src *""#,
-        r#""https://a.example\r\nX-Evil: 1""#,
-        r#""HTTPS://API.a.example""#,
-        r#""https://a.example/""#,
-        r#""https://a.example","https://a.example""#,
-        many.as_str(),
-    ] {
-        let stored = text.replacen(good, &format!(r#""csp":{{"connectSrc":[{bad}]}}"#), 1);
-        let error = serde_json::from_str::<CompiledManifest>(&stored).expect_err(bad);
-        assert!(error.to_string().contains("csp.connectSrc"), "{bad}: {error}");
-    }
+    let stored = text.replacen(good, r#""csp":{"connectSrc":["*"]}"#, 1);
+    assert_ne!(stored, text, "the bad origin is in the row");
+    let back: CompiledManifest = serde_json::from_str(&stored).expect("the row reads");
+    assert_eq!(back.csp.connect_src, vec!["*".to_string()]);
 }
 
 #[test]

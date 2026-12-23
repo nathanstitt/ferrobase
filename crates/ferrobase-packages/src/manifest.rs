@@ -80,35 +80,16 @@ pub const MAX_CONNECT_SRC: usize = 16;
 const CONNECT_SCHEMES: [&str; 4] = ["https", "wss", "http", "ws"];
 
 /// What a package adds to the Content Security Policy of the app HTML (plan G73).
-///
-/// A stored manifest is checked again when it is read: a list that is not the checked form (each entry a strict
-/// origin in lowercase, each once, at most [`MAX_CONNECT_SRC`]) fails the read, so it never joins a policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StoredCsp")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManifestCsp {
     /// The origins that join `connect-src`: `scheme://host[:port]` in lowercase, each once, at most
     /// [`MAX_CONNECT_SRC`].
-    pub connect_src: Vec<String>,
-}
-
-/// `csp` of a stored manifest, before the check of [`ManifestCsp`].
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredCsp {
+    ///
+    /// A stored manifest reads this list without a check: one bad row must not stop `serve` or block its own
+    /// uninstall, and the origins of a policy come from the manifest compiled again at start.
     #[serde(default)]
-    connect_src: Vec<String>,
-}
-
-impl TryFrom<StoredCsp> for ManifestCsp {
-    type Error = String;
-
-    fn try_from(stored: StoredCsp) -> Result<ManifestCsp, String> {
-        let checked = connect_origins(&stored.connect_src).map_err(|message| format!("csp.connectSrc: {message}"))?;
-        if checked != stored.connect_src {
-            return Err("csp.connectSrc: a stored origin is not written in its checked form".to_string());
-        }
-        Ok(ManifestCsp { connect_src: checked })
-    }
+    pub connect_src: Vec<String>,
 }
 
 /// The origins of `list` in lowercase, in their order: at most [`MAX_CONNECT_SRC`], each a strict origin of
