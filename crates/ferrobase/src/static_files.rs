@@ -158,14 +158,60 @@ impl Drop for StaticSite {
     }
 }
 
+/// The `csp.connectSrc` origins of one installed package, as its manifest holds them (plan G73).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageConnect {
+    /// The name of the package.
+    pub package: String,
+    /// The origins of its manifest, in their order.
+    pub origins: Vec<String>,
+}
+
+/// The most characters of a dropped entry that its warn line repeats.
+const MAX_DROPPED_ENTRY_CHARS: usize = 120;
+
+/// The origins of `packages` in their order, each checked again as a strict origin (ruling C8). A stored manifest
+/// reads its list with no check, so no text enters the header before this check. A bad entry is dropped with the
+/// warn line `package_connect_src_dropped`, and the other origins stay.
+fn checked_package_origins(packages: &[PackageConnect]) -> Vec<String> {
+    let mut origins = Vec::new();
+    for package in packages {
+        for entry in &package.origins {
+            match ferrobase_js::pages::web_origin(entry, &ferrobase_packages::manifest::CONNECT_SCHEMES) {
+                Some(origin) => origins.push(origin),
+                None => {
+                    let shown = match entry.char_indices().nth(MAX_DROPPED_ENTRY_CHARS) {
+                        Some((end, _)) => format!("{}...", &entry[..end]),
+                        None => entry.clone(),
+                    };
+                    tracing::warn!(
+                        event = "package_connect_src_dropped",
+                        package = %package.package,
+                        entry = %shown.escape_debug(),
+                        "package_connect_src_dropped: an entry of csp.connectSrc of the package {} is not an origin, so it is not in connect-src",
+                        package.package
+                    );
+                }
+            }
+        }
+    }
+    origins
+}
+
 /// The headers of each HTML answer of the static site (auth spec 11.2): the policy, `X-Frame-Options: DENY` and
 /// `Referrer-Policy: no-referrer`. `script-src` is `'self'` and the hash of each inline script of the built
-/// `index.html` (fact B9); `http.csp` adds sources to a directive (the settings refuse what it may not add).
+/// `index.html` (fact B9); `http.csp` adds sources to a directive (the settings refuse what it may not add). After
+/// the sources of `http.csp`, `connect-src` gets the origins of `package_connect` in their order (plan G73), each
+/// source once.
 ///
 /// # Errors
 ///
 /// `storage` when the policy is not a header value (the settings let only printable ASCII through).
-pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthResult<Vec<(HeaderName, HeaderValue)>> {
+pub fn html_headers(
+    settings: &AuthSettings,
+    script_hashes: &[String],
+    package_connect: &[PackageConnect],
+) -> AuthResult<Vec<(HeaderName, HeaderValue)>> {
     let origin = settings.public_origin();
     let ws = match origin.split_once("://") {
         Some(("https", rest)) => format!("wss://{rest}"),
@@ -199,6 +245,13 @@ pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthRe
         for source in added.into_iter().flatten() {
             if !sources.contains(source) {
                 sources.push(source.clone());
+            }
+        }
+        if directive == "connect-src" {
+            for origin in checked_package_origins(package_connect) {
+                if !sources.contains(&origin) {
+                    sources.push(origin);
+                }
             }
         }
         parts.push(format!("{directive} {}", sources.join(" ")));
@@ -994,5 +1047,56 @@ mod tests {
         assert_eq!(body(stub).await, b"export default Promise.resolve()");
         let gone = site.respond(&Method::GET, "/assets/route-gone-abc.js", &headers).await;
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn settings_with_csp(csp: &str) -> AuthSettings {
+        let layers = ferrobase_config::Layers {
+            flags: vec![("http.publicUrl".into(), "https://app.example.test".into()), ("http.csp".into(), csp.into())],
+            flag_names: AuthSettings::flag_names(),
+            ..Default::default()
+        };
+        AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap()
+    }
+
+    fn connect(package: &str, origins: &[&str]) -> PackageConnect {
+        PackageConnect { package: package.to_string(), origins: origins.iter().map(ToString::to_string).collect() }
+    }
+
+    /// Ruling C8: the join checks each origin again, so an entry that did not pass the manifest check (a stored row, a
+    /// struct built by hand) never enters the header. A bad entry is dropped with one warn line that names the package
+    /// and the clipped entry; the other origins still join, each once, after `http.csp`.
+    #[test]
+    fn a_package_origin_that_is_not_an_origin_is_dropped_with_one_warn_line() {
+        let settings = settings_with_csp(r#"{"connect-src":["https://x.example"]}"#);
+        let long = format!("https://{}", "a".repeat(400));
+        let packages = [
+            connect("notes", &["https://a.example", "https://evil.example; script-src *", "wss://push.example:8443"]),
+            connect("crm", &["https://x.example", "HTTPS://A.Example/", &long]),
+        ];
+        let log = ferrobase_testlog::Capturing::start();
+        let headers = html_headers(&settings, &[], &packages).unwrap();
+        let lines: Vec<_> = log.all().into_iter().filter(|event| event.field("event") == Some("package_connect_src_dropped")).collect();
+        let policy = std::str::from_utf8(value_of(&headers, &header::CONTENT_SECURITY_POLICY).unwrap()).unwrap();
+        let connect_src = policy.split("; ").find(|part| part.starts_with("connect-src ")).unwrap();
+        assert_eq!(connect_src, "connect-src 'self' wss://app.example.test https://x.example https://a.example wss://push.example:8443");
+        assert!(!policy.contains("evil") && !policy.contains("aaaa"), "{policy}");
+        assert_eq!(policy.matches("script-src").count(), 1, "{policy}");
+        assert_eq!(policy.matches("frame-ancestors").count(), 1, "{policy}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|event| event.level == tracing::Level::WARN));
+        assert_eq!(lines[0].field("package"), Some("notes"));
+        assert_eq!(lines[0].field("entry"), Some("https://evil.example; script-src *"));
+        assert_eq!(lines[1].field("package"), Some("crm"));
+        let clipped = lines[1].field("entry").unwrap();
+        assert!(clipped.len() < 200 && clipped.ends_with("..."), "{clipped}");
+    }
+
+    /// With no package origin, the policy is the one of `http.csp` alone.
+    #[test]
+    fn no_package_origin_keeps_the_policy() {
+        let settings = settings_with_csp(r#"{"connect-src":["https://x.example"]}"#);
+        let alone = html_headers(&settings, &[], &[]).unwrap();
+        let empty = html_headers(&settings, &[], &[connect("notes", &[])]).unwrap();
+        assert_eq!(alone, empty);
     }
 }

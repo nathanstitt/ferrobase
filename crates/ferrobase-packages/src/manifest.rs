@@ -77,7 +77,7 @@ pub struct Capabilities {
 pub const MAX_CONNECT_SRC: usize = 16;
 
 /// The schemes of an origin of `csp.connectSrc`.
-const CONNECT_SCHEMES: [&str; 4] = ["https", "wss", "http", "ws"];
+pub const CONNECT_SCHEMES: [&str; 4] = ["https", "wss", "http", "ws"];
 
 /// What a package adds to the Content Security Policy of the app HTML (plan G73).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

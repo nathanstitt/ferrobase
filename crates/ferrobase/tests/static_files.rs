@@ -774,6 +774,47 @@ fn html_headers() {
     assert!(!directive(&new_policy, "script-src").contains(&csp_hash(&scripts[1]).as_str()), "the old hash is gone");
 }
 
+/// G73 (F8): the origins of `csp.connectSrc` of each installed package join `connect-src`, after `http.csp`, each once.
+#[test]
+fn the_connect_src_of_the_app_html_has_the_origins_of_the_packages() {
+    let app = example_copy();
+    let manifest = app.path().join("packages/notes/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let with_csp = text.replacen(
+        "capabilities: {",
+        "csp: { connectSrc: ['https://api.a.example', 'https://x.example', 'wss://push.a.example:8443'] },\n    capabilities: {",
+        1,
+    );
+    assert_ne!(with_csp, text);
+    std::fs::write(&manifest, with_csp).unwrap();
+    let data = ferrobase_testlog::private_tempdir();
+    let server = common::start_app_with(app.path(), data.path(), &["--set", r#"http.csp={"connect-src":["https://x.example"]}"#]);
+    let policy = navigate(&server, "/notes").header("content-security-policy").unwrap().to_string();
+    assert_eq!(
+        directive(&policy, "connect-src"),
+        ["'self'", "ws://localhost", "https://x.example", "https://api.a.example", "wss://push.a.example:8443"]
+    );
+    assert_eq!(directive(&policy, "frame-ancestors"), ["'none'"]);
+    // Only `connect-src` grows: the other directives keep their names, their order and their sources.
+    let names: Vec<&str> = policy.split("; ").filter_map(|part| part.split(' ').next()).collect();
+    assert_eq!(
+        names,
+        [
+            "default-src",
+            "script-src",
+            "style-src",
+            "img-src",
+            "font-src",
+            "connect-src",
+            "object-src",
+            "base-uri",
+            "form-action",
+            "frame-ancestors"
+        ]
+    );
+    assert_eq!(directive(&policy, "default-src"), ["'self'"]);
+}
+
 /// Spec 11: each path below `/api/` that no route takes is 404 JSON, not the page fallback; `/api/auth` comes before
 /// the static site.
 #[test]
