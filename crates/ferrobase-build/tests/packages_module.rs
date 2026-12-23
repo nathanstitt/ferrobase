@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
 use ferrobase_build::{
     BuildOptions, Bytecode, Cancel, ClientNav, ClientPackage, ClientSettings, ClientSlotEntry, CompileWatch, DevNative, Diagnostic,
-    HelpTopic, NativeOptions, NativeOutput, Platform, build_native, build_web, help_module_for_tests, packages_module_for_tests,
-    read_help_topics,
+    HelpTopic, NativeOptions, NativeOutput, PackageMounts, Platform, build_native, build_web, help_module_for_tests,
+    packages_module_for_tests, read_help_topics,
 };
 use native_app::{App, options};
 
@@ -92,6 +92,7 @@ fn notes(dir: &Path) -> ClientPackage {
         companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
+        public_routes: None,
         nav: Some(ClientNav { label: "Notes".into(), icon: "notebook".into(), order: 10 }),
         settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
         help: Some("help".into()),
@@ -255,6 +256,7 @@ export const packages = [
     name: "notes",
     version: "1.0.0",
     mount: "/notes",
+    publicMount: null,
     nav: { label: "Notes", icon: "notebook", order: 10 },
     settings: [
       { id: "general", label: "General", load: () => import("ferrobase:packages/file/notes/settings/general") },
@@ -279,16 +281,46 @@ export const build = Object.freeze({
 })
 export default packages
 "#;
-    assert_eq!(packages_module_for_tests(&packages, &topics, &identity), expected);
-    assert_eq!(packages_module_for_tests(&packages, &topics, &identity), packages_module_for_tests(&packages, &topics, &identity));
+    let none = PackageMounts::default();
+    assert_eq!(packages_module_for_tests(&packages, &topics, &none, &identity), expected);
+    assert_eq!(
+        packages_module_for_tests(&packages, &topics, &none, &identity),
+        packages_module_for_tests(&packages, &topics, &none, &identity)
+    );
     assert!(!expected.contains(root.to_str().unwrap()));
 
     let label = "Say \"hi\" </script>";
     let mut quoted = notes(&root.join("packages/notes"));
     quoted.nav = Some(ClientNav { label: label.into(), icon: "notebook".into(), order: 10 });
-    let text = packages_module_for_tests(&[quoted], &topics, &identity);
+    let text = packages_module_for_tests(&[quoted], &topics, &none, &identity);
     assert!(text.contains(&format!("label: {}", serde_json::to_string(label).unwrap())), "{text}");
     assert!(!text.contains(label), "{text}");
+}
+
+/// Ruling 6 of plan package-mounts: `mount` and `publicMount` are the real paths (groups left out); a package with only
+/// `publicRoutes` is listed, with `mount: null` (Review Focus 3); with no `ferrobase.packageRoutes` the mount is
+/// `/<package>` and there is no public mount.
+#[test]
+fn the_mounts_of_the_module() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let root = dir.path().canonicalize().unwrap();
+    let both = ClientPackage { public_routes: Some("public-routes".into()), ..notes(&root.join("packages/notes")) };
+    let public_only = ClientPackage { name: "drive".into(), public_routes: Some("public".into()), ..extra(&root.join("packages/drive")) };
+    let mounts = PackageMounts { dir: Some("a/(app)".into()), public_dir: Some("p".into()) };
+    let unknown = ferrobase_data::BuildIdentity::unknown();
+    let text = packages_module_for_tests(&[both, public_only.clone()], &BTreeMap::new(), &mounts, &unknown);
+    let entry = |name: &str, mount: &str, public: &str| {
+        format!("    name: \"{name}\",\n    version: \"1.0.0\",\n    mount: {mount},\n    publicMount: {public},\n")
+    };
+    assert!(text.contains(&entry("notes", "\"/a/notes\"", "\"/p/notes\"")), "{text}");
+    assert!(text.contains(&entry("drive", "null", "\"/p/drive\"")), "{text}");
+    // The twin: with no client part at all, the package is not listed.
+    let quiet = ClientPackage { public_routes: None, ..public_only };
+    let text = packages_module_for_tests(&[quiet], &BTreeMap::new(), &mounts, &unknown);
+    assert!(!text.contains("\"drive\""), "{text}");
+
+    let text = packages_module_for_tests(&[notes(&root.join("packages/notes"))], &BTreeMap::new(), &PackageMounts::default(), &unknown);
+    assert!(text.contains(&entry("notes", "\"/notes\"", "null")), "{text}");
 }
 
 /// P2.

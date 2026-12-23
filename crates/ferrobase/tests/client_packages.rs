@@ -163,3 +163,58 @@ async fn the_help_tokens_and_the_bool_settings_of_a_package_have_their_full_keys
     assert_eq!(notes.help_tokens, BTreeMap::from([("notes-host".to_string(), "pkg.notes.host".to_string())]));
     assert_eq!(notes.config_bools, ["pkg.notes.hideTips"]);
 }
+
+/// The `package.json` of [`mounts_app`]: the routes of each package mount below `app/a/(app)/`, its public routes below
+/// `app/p/` (plan package-mounts, ruling 1).
+const MOUNTS_PACKAGE_JSON: &str =
+    r#"{"name": "mounts", "private": true, "type": "module", "ferrobase": {"packageRoutes": {"dir": "a/(app)", "publicDir": "p"}}}"#;
+
+/// An app with the layouts `app/_layout.tsx`, `app/a/_layout.tsx`, `app/a/(app)/_layout.tsx` and `app/p/_layout.tsx`,
+/// and the package `notes` with the route `x.tsx` and the public route `share/[id].tsx`, with a link to the example's
+/// `node_modules`.
+fn mounts_app() -> tempfile::TempDir {
+    let app = ferrobase_testlog::private_tempdir();
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+    std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
+    write(&app.path().join("package.json"), MOUNTS_PACKAGE_JSON);
+    let layout = "import { Slot } from 'one'\n\nexport default function Layout() {\n    return <Slot />\n}\n";
+    for dir in ["app", "app/a", "app/a/(app)", "app/p"] {
+        write(&app.path().join(dir).join("_layout.tsx"), layout);
+    }
+    let notes = app.path().join("packages/notes");
+    write(
+        &notes.join("manifest.ts"),
+        "export default { name: 'notes', version: '1.0.0', description: 'Notes', peerVersions: { ferrobase: '*' }, \
+         client: { routes: 'routes', publicRoutes: 'public-routes' } }\n",
+    );
+    write(&notes.join("routes/x.tsx"), "export default function X() { return 'MARKER_X' }\n");
+    write(&notes.join("public-routes/share/[id].tsx"), "export default function Share() { return 'MARKER_SHARE' }\n");
+    app
+}
+
+/// Task 3 of plan package-mounts: `serve` builds the app and answers a page of each mount with the shell page, and
+/// the route table of the served entry has the page of `routes` below `app/a/(app)/` and the public page below `app/p/`.
+#[tokio::test]
+async fn a_served_app_answers_at_the_mounts() {
+    let app = mounts_app();
+    let data = ferrobase_testlog::private_tempdir();
+    let server = crate::common::start_app(app.path(), data.path());
+    let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
+    let get = |path: &str, accept: &str| client.get(format!("{}{path}", server.url)).header(reqwest::header::ACCEPT, accept).send();
+    let shell = get("/", "text/html").await.unwrap().text().await.unwrap();
+    for path in ["/a/notes/x", "/p/notes/share/1"] {
+        let answer = get(path, "text/html").await.unwrap();
+        assert_eq!(answer.status(), 200, "{path}");
+        assert_eq!(answer.text().await.unwrap(), shell, "{path}: not the shell page");
+    }
+    let entry = shell
+        .split("<script type=\"module\" src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no entry script in {shell}"));
+    let table = get(entry, "*/*").await.unwrap().text().await.unwrap();
+    for key in ["\"/app/a/(app)/notes/x.tsx\"", "\"/app/p/notes/share/[id].tsx\""] {
+        assert!(table.contains(key), "the served route table has no {key}");
+    }
+    assert!(!table.contains("\"/app/notes/"), "the served route table has the old mount /notes");
+}

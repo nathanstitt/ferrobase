@@ -596,6 +596,43 @@ fn identity_env() -> ferrobase_build::IdentityEnv {
     }
 }
 
+/// Checks `ferrobase.packageRoutes` of the app's `package.json` in `dir` (ruling 4 of plan package-mounts) with the check
+/// of the build, and that no URL path of its `dir` and `publicDir` is, holds or is below a declared top-level path of an
+/// installed Rust package of `packages`: the core gives such a path to the package before any page of the web shell.
+///
+/// # Errors
+/// `app_package_routes`; a `package.json` that cannot be read or is not JSON.
+fn package_routes_of(dir: &Path, packages: &[Package]) -> anyhow::Result<()> {
+    let refuse = |field: String, message: String| {
+        anyhow::Error::new(ManifestError {
+            code: "app_package_routes",
+            package: String::new(),
+            file: "package.json".to_string(),
+            field,
+            message,
+        })
+    };
+    let mounts = match ferrobase_build::package_mounts(dir) {
+        Ok(mounts) => mounts,
+        Err(ferrobase_build::BuildError::AppPackageRoutes { field, reason }) => return Err(refuse(field, reason)),
+        Err(error) => return Err(anyhow::Error::new(error)),
+    };
+    let overlaps =
+        |path: &str, declared: &str| crate::rust_runtime::belongs(path, declared) || crate::rust_runtime::belongs(declared, path);
+    for (field, path) in mounts.url_paths() {
+        for decl in packages.iter().filter_map(|package| package.rust()).map(|package| package.decl()) {
+            if let Some(declared) = decl.top_level_paths.iter().find(|declared| overlaps(&path, declared)) {
+                let message = format!(
+                    "{field} mounts the pages of the packages at {path}, which overlaps the path {declared} of the package {}; take another directory",
+                    decl.name
+                );
+                return Err(refuse(field.to_string(), message));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The map of the imports between packages of `packages` of the app in `dir` (rulings 1 and 5 of plan package-imports):
 /// the npm name and the `exports` of each JS package from its `package.json` (an npm package has the name of its
 /// source), the companion of a Rust package with no entries, the peers of each manifest, and the shell's
@@ -603,6 +640,7 @@ fn identity_env() -> ferrobase_build::IdentityEnv {
 ///
 /// # Errors
 /// A [`PackageLoadFailed`] with each bad `package.json` (`package_exports`, `npm_name`); `app_optional_packages`;
+/// `app_package_routes`;
 /// `package_npm_name_taken` for two packages with one npm name, or a shell entry that another npm name contradicts.
 pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Result<ferrobase_build::PackageImports> {
     let mut found = Vec::with_capacity(packages.len());
@@ -655,6 +693,7 @@ pub(crate) fn package_imports_of(dir: &Path, packages: &[Package]) -> anyhow::Re
         return Err(PackageLoadFailed(failed).into());
     }
     let shell = shell_optional_of(dir)?;
+    package_routes_of(dir, packages)?;
     // Typed: `build --json` finds the code `package_npm_name_taken` by a downcast.
     ferrobase_build::PackageImports::new(found, shell).map_err(anyhow::Error::new)
 }
@@ -995,6 +1034,7 @@ fn client_package_of(app: &Path, package: &Package, installed: &BTreeSet<&str>) 
         companion,
         companion_missing,
         routes: client.routes.clone(),
+        public_routes: client.public_routes.clone(),
         nav: client.nav.as_ref().map(|nav| ferrobase_build::ClientNav {
             label: nav.label.clone(),
             icon: nav.icon.clone(),

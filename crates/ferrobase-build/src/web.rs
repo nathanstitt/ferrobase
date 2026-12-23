@@ -1632,14 +1632,14 @@ impl RouteState {
         build: &ferrobase_data::BuildIdentity,
         imports: crate::PackageImports,
     ) -> Result<Self, BuildError> {
-        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client, build)?;
+        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client, &scan.mounts, build)?;
         Ok(Self {
             packages_code: code,
             schemas_code: schemas,
             help_modules: help,
             package_ids: ids,
             help_warnings: warnings,
-            mounts: RouteMounts::of(app, &scan.routes, client)?,
+            mounts: RouteMounts::of(app, &scan.routes, client, &scan.mounts)?,
             owners: ClientOwners::new(app, client, imports)?,
             root_layouts: scan
                 .routes
@@ -2389,6 +2389,7 @@ mod tests {
             companion: None,
             companion_missing: None,
             routes: Some("routes".into()),
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,

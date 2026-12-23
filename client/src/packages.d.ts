@@ -40,7 +40,10 @@ declare module 'ferrobase:packages' {
     export interface ClientPackageEntry {
         readonly name: string
         readonly version: string
+        /** The path of the package's `routes` (`/a/notes` with `ferrobase.packageRoutes.dir` `a/(app)`), or null. */
         readonly mount: string | null
+        /** The path of the package's `publicRoutes` (`/p/notes` with `ferrobase.packageRoutes.publicDir` `p`), or null. */
+        readonly publicMount: string | null
         readonly nav: PackageNav | null
         readonly settings: readonly PackageSettingsScreen[]
         readonly help: readonly PackageHelpTopic[]

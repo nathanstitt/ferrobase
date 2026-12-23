@@ -55,7 +55,7 @@ impl NativeEntry {
         build: &ferrobase_data::BuildIdentity,
         imports: crate::PackageImports,
     ) -> Result<Self, BuildError> {
-        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client, build)?;
+        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client, &scan.mounts, build)?;
         Ok(Self {
             packages_code: code,
             schemas_code: schemas,
@@ -63,7 +63,7 @@ impl NativeEntry {
             package_ids: ids,
             help_warnings: warnings,
             code: entry_module(&scan.routes, mode),
-            mounts: RouteMounts::of(app, &scan.routes, client)?,
+            mounts: RouteMounts::of(app, &scan.routes, client, &scan.mounts)?,
             owners: ClientOwners::new(app, client, imports)?,
         })
     }

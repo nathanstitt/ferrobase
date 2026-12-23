@@ -48,6 +48,7 @@ fn bare(name: &str, dir: PathBuf) -> ClientPackage {
         companion: None,
         companion_missing: None,
         routes: None,
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,
@@ -97,9 +98,9 @@ fn slot_set() -> Vec<ClientPackage> {
     vec![drive, notes, alpha]
 }
 
-/// The modules of `set` in `app`, with no build identity.
+/// The modules of `set` in `app`, with no mounts and no build identity.
 fn modules_of(app: &Path, set: &[ClientPackage]) -> Result<PackagesModules, BuildError> {
-    PackagesModules::of(app, set, &ferrobase_data::BuildIdentity::unknown())
+    PackagesModules::of(app, set, &PackageMounts::default(), &ferrobase_data::BuildIdentity::unknown())
 }
 
 /// The export `build` of `BuildIdentity::unknown()` (G85 ruling 8).
@@ -136,8 +137,8 @@ export function slot(name) {
         + &unknown_build()
         + "export default packages\n";
     let unknown = ferrobase_data::BuildIdentity::unknown();
-    assert_eq!(packages_module(&slot_set(), &BTreeMap::new(), &unknown), expected);
-    let built = PackagesModules::of(Path::new("/app"), &slot_set(), &unknown).unwrap();
+    assert_eq!(packages_module(&slot_set(), &BTreeMap::new(), &PackageMounts::default(), &unknown), expected);
+    let built = modules_of(Path::new("/app"), &slot_set()).unwrap();
     assert_eq!(built.code, expected);
 }
 
