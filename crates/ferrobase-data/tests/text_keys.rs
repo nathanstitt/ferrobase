@@ -63,6 +63,44 @@ fn the_shared_vectors_hold_in_sqlite() {
     }
 }
 
+/// A real argument fails, as a blob that is not UTF-8 does: Rust, SQLite and JS each write a real as other text, so
+/// the caller casts it first.
+#[test]
+fn a_real_argument_fails() {
+    let conn = connection::open_in_memory().unwrap();
+    for text in ["SELECT fold(1.5)", "SELECT natural(1e20)"] {
+        let error = conn.query_row(text, [], |r| r.get::<_, String>(0)).unwrap_err();
+        assert!(error.to_string().contains("CAST"), "{text}: {error}");
+    }
+    let cast: String = conn.query_row("SELECT natural(CAST(1.5 AS TEXT))", [], |r| r.get(0)).unwrap();
+    assert_eq!(cast, "011.015");
+}
+
+/// Both functions are deterministic and innocuous (the flags of `pragma_function_list`).
+#[test]
+fn both_functions_are_deterministic_and_innocuous() {
+    const DETERMINISTIC: i64 = 0x800;
+    const INNOCUOUS: i64 = 0x0020_0000;
+    let conn = connection::open_in_memory().unwrap();
+    for function in ["fold", "natural"] {
+        let flags: i64 = conn.query_row("SELECT flags FROM pragma_function_list WHERE name = ?1", [function], |r| r.get(0)).unwrap();
+        assert_eq!(flags & DETERMINISTIC, DETERMINISTIC, "{function}: {flags:#x}");
+        assert_eq!(flags & INNOCUOUS, INNOCUOUS, "{function}: {flags:#x}");
+    }
+}
+
+/// An index on `natural(x)` works with `trusted_schema` off, which allows only innocuous functions in the schema.
+#[test]
+fn an_index_on_natural_works_with_an_untrusted_schema() {
+    let conn = connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA trusted_schema = OFF; CREATE TABLE t (x TEXT); CREATE INDEX t_natural ON t (natural(x));").unwrap();
+    for x in ["A-10", "A-2"] {
+        conn.execute("INSERT INTO t (x) VALUES (?1)", [x]).unwrap();
+    }
+    let first: String = conn.query_row("SELECT x FROM t ORDER BY natural(x) LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(first, "A-2");
+}
+
 /// The Rust functions give the keys of the shared vectors too (a `null` vector is SQL only).
 #[test]
 fn the_rust_functions_give_the_shared_vectors() {
