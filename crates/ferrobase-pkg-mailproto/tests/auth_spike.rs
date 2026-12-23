@@ -494,6 +494,48 @@ async fn an_atps_signature_reads_its_record() {
     assert_eq!(checked.misses, 0, "the twin: {checked:?}");
 }
 
+/// N1 (the condition of ATPS): `mail-auth` reads the ATPS record only when `atps=` is a `From` domain. A valid
+/// signature with `atps=evil.test` passes with no ATPS lookup, and no read misses. The twin is
+/// [`an_atps_signature_reads_its_record`] (`atps=a.test`, looked up).
+#[tokio::test]
+async fn an_atps_of_another_domain_is_not_looked_up() {
+    let raw = format!("{}{BODY}", signature_by("third.test", "s", Some("evil.test"), BODY));
+    let mut table = table();
+    table["txt"]["s._domainkey.third.test"] = json!([rsa_record("rsa2048")]);
+    let checked = check(&table, raw.as_bytes(), client(), MAIL_FROM).await;
+    assert_eq!(checked.dkim(), &DkimResult::Pass, "{checked:?}");
+    assert_eq!(checked.misses, 0, "{checked:?}");
+    assert!(txt_queries(&checked.queries, "s._domainkey.third.test").contains("s._domainkey.third.test"), "the key is read");
+    assert_eq!(txt_queries(&checked.queries, "._atps.evil.test"), BTreeSet::new(), "{:?}", checked.queries);
+}
+
+/// N1 (the order holds for each limit): 16 signatures of `a.test`, 8 with the real selector and 8 with false selectors,
+/// each with `atps=` set to a domain of the sender. The SPF record of `a.test` needs 89 lookups (8 `mx` terms of 10
+/// hosts). The SPF walk of the aligned MAIL FROM comes before the lookups of the signatures, so the DMARC SPF result of
+/// `a.test` passes, never `temperror`, though the limit is reached.
+#[tokio::test]
+async fn aligned_signatures_come_after_the_spf_of_the_from_domain() {
+    let mut table = table();
+    let mut raw = String::new();
+    for n in 0..16 {
+        let selector = if n < 8 { "sel".to_string() } else { format!("no{n}") };
+        raw.push_str(&signature_by(FROM_DOMAIN, &selector, Some(&format!("evil{n}.test")), BODY));
+    }
+    raw.push_str(BODY);
+    table["mx"] = json!({});
+    for n in 0..8 {
+        let hosts: Vec<Value> = (0..10).map(|host| json!([10, format!("x{host}.f{n}.a.test")])).collect();
+        table["mx"][format!("f{n}.a.test")] = Value::Array(hosts);
+    }
+    let terms = (0..8).map(|n| format!("mx:f{n}.a.test")).collect::<Vec<_>>().join(" ");
+    table["txt"]["a.test"] = json!([format!("v=spf1 {terms} ip4:192.0.2.1 -all")]);
+    let checked = check(&table, raw.as_bytes(), client(), MAIL_FROM).await;
+    assert!(checked.count.lookups <= MAX_LOOKUPS, "{} lookups", checked.count.lookups);
+    assert!(checked.count.over_limit > 0, "the limit is reached: {:?}", checked.count);
+    assert_eq!(checked.spf, SpfResult::Pass, "{checked:?}");
+    assert_eq!(checked.dmarc_spf, DmarcResult::Pass, "{checked:?}");
+}
+
 /// The DNS of a hostile sender `evil.test` in `table`, and its message: 16 signatures of the domains `h<n>.evil.test`,
 /// each with a key, and the SPF records of `helo.evil.test` and `mf.evil.test`, each with 10 `mx` terms of 12 hosts
 /// (an `include` chain for `mf.evil.test`).
@@ -550,11 +592,12 @@ async fn the_lookups_of_the_from_domain_come_first() {
     assert!(checked.count.lookups <= MAX_LOOKUPS, "{} lookups", checked.count.lookups);
     assert!(checked.count.over_limit > 0, "the limit is reached: {:?}", checked.count);
     assert_eq!(checked.dmarc_spf, DmarcResult::Pass, "{checked:?}");
+    assert_eq!(checked.queries.first(), Some(&("txt".to_string(), "_dmarc.a.test".to_string())), "the first query");
 }
 
 /// I3 (the branches of the SPF walk): `ptr`, `%{p}`, an IPv6 client, an IPv4-mapped client, `mx` with 11 hosts, an
-/// `include` in an `include`, and a `redirect` in an included record. Each result is that of `mail-auth`, and no read
-/// misses the caches.
+/// `include` in an `include`, a `redirect` in an included record, the AAAA records of the MX hosts for an IPv6 client,
+/// and `%{p}` in a `redirect` with its lookup cost. Each result is that of `mail-auth`, and no read misses the caches.
 #[tokio::test]
 async fn the_spf_walk_follows_each_branch() {
     let mut table = table();
@@ -569,14 +612,23 @@ async fn the_spf_walk_follows_each_branch() {
         ("r1.test", "v=spf1 include:r2.test -all"),
         ("r2.test", "v=spf1 redirect=r3.test"),
         ("r3.test", "v=spf1 ip4:198.51.100.22 -all"),
+        ("mx6.test", "v=spf1 mx -all"),
+        ("rp.test", "v=spf1 redirect=%{p}.rp.test"),
+        ("mx.a.test.rp.test", "v=spf1 ip4:192.0.2.1 -all"),
     ];
     for (name, record) in txt {
         table["txt"][name] = json!([record]);
     }
+    // The cost of `%{p}` in a `redirect`: one lookup (RFC 7208, section 4.6.4). With 8 `a` terms, the redirect and its
+    // `%{p}` are lookups 9 and 10 (pass); with 9 `a` terms, the `%{p}` is lookup 11 (permerror).
+    for count in [8, 9] {
+        let terms = (0..count).map(|n| format!("a:n{n}.rp.test")).collect::<Vec<_>>().join(" ");
+        table["txt"][format!("rp{count}.test")] = json!([format!("v=spf1 {terms} redirect=%{{p}}.rp.test")]);
+    }
     table["a"]["mx.a.test.ok.test"] = json!(["127.0.0.2"]);
-    table["aaaa"] = json!({ "h6.v6.test": ["2001:db8::7"] });
+    table["aaaa"] = json!({ "h6.v6.test": ["2001:db8::7"], "h1.mx6.test": ["2001:db8::8"] });
     let hosts: Vec<Value> = (0..11).map(|host| json!([10, format!("h{host}.mx11.test")])).collect();
-    table["mx"] = json!({ "mx11.test": hosts });
+    table["mx"] = json!({ "mx11.test": hosts, "mx6.test": [[10, "h0.mx6.test"], [20, "h1.mx6.test"]] });
     table["a"]["h3.mx11.test"] = json!(["198.51.100.33"]);
     let raw = BODY.as_bytes();
     for (address, domain, expected) in [
@@ -593,6 +645,12 @@ async fn the_spf_walk_follows_each_branch() {
         ("198.51.100.29", "n1.test", SpfResult::Fail),
         ("198.51.100.22", "r1.test", SpfResult::Pass),
         ("198.51.100.23", "r1.test", SpfResult::Fail),
+        ("2001:db8::8", "mx6.test", SpfResult::Pass),
+        ("2001:db8::99", "mx6.test", SpfResult::Fail),
+        ("192.0.2.1", "rp.test", SpfResult::Pass),
+        ("203.0.113.9", "rp.test", SpfResult::PermError),
+        ("192.0.2.1", "rp8.test", SpfResult::Pass),
+        ("192.0.2.1", "rp9.test", SpfResult::PermError),
     ] {
         let ip: IpAddr = address.parse().expect("an address");
         let checked = check(&table, raw, ip, &format!("ann@{domain}")).await;

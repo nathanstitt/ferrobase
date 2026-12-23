@@ -56,15 +56,22 @@ use crate::dns::{Dns, DnsError, is_lookup_name};
 /// never `temperror`. The DKIM keys need no limit of their own: the parse of `mail-auth` keeps at most 16 signatures.
 pub const MAX_ARC_KEYS: usize = 10;
 
-/// The most [`Dns`] lookups of one message. [`DnsBridge::prepare`] sends first the lookups whose records the sender
-/// does not choose: the DMARC tree walk and the `np` A lookup of the From domain, then the keys (and ATPS records) of
-/// the DKIM signatures that can align with the From domain and their DMARC walks, then the walk and the SPF check of a
-/// MAIL FROM domain that can align. Then it sends the lookups that the sender chooses: the other keys, the ARC keys,
-/// SPF of a MAIL FROM domain that cannot align, SPF of the HELO name, and iprev. After the limit, each lookup is not
-/// sent and stays out of the caches, so its check is `temperror`; the DMARC result of the From domain does not read
-/// these lookups. A hostile message (16 signatures, two SPF records of 10 `mx` terms with 10 hosts each) needs about
-/// 250 lookups. Cost: a From domain whose own records need more than this limit (more than 10 lookups of 10 hosts in
-/// its SPF record) can get `temperror`.
+/// The most [`Dns`] lookups of one [`DnsBridge`] (one message). [`DnsBridge::prepare`] sends them in this order:
+/// 1. The DMARC tree walk (at most 8) and the `np` A lookup of the From domain.
+/// 2. When the SPF identity (MAIL FROM, or HELO for a null sender) can align with the From domain: its DMARC walk (at
+///    most 8, only when it is not the From domain) and its SPF walk. The sender chooses only the name below the
+///    organizational domain, not the records.
+/// 3. The keys of the DKIM signatures that can align (one each, at most 16; the sender chooses the selectors), the
+///    ATPS record of a valid key whose `atps=` is a From domain, and the DMARC walk of a signing domain with a valid key
+///    or a failed key lookup.
+/// 4. The lookups that the sender chooses: the other keys, the ARC keys, SPF of an identity that cannot align, SPF of
+///    the HELO name, and iprev.
+///
+/// Thus no lookup that the sender chooses comes before the From domain's DMARC record or its aligned SPF walk: the
+/// order holds for each value of the limit. After the limit, each lookup is not sent and stays out of the caches, so
+/// its check is `temperror`. A hostile message (16 signatures, two SPF records of 10 `mx` terms with 10 hosts each)
+/// needs about 250 lookups. Cost: a From domain whose own records need more than the limit (for example more than 8
+/// `mx` terms of 10 hosts in its SPF record) can get `temperror` for SPF, and then for its DKIM keys, which come after.
 pub const MAX_LOOKUPS: usize = 100;
 
 /// The most lookups of one SPF check (RFC 7208, section 4.6.4), as `mail-auth` counts them.
@@ -315,7 +322,9 @@ impl DnsBridge {
     /// sender). The SPF walk evaluates a macro with an empty host domain (`%{r}`, use [`DnsBridge::spf_parameters`]) and
     /// the time of the walk (`%{t}`).
     ///
-    /// The order of the lookups and their limit are those of [`MAX_LOOKUPS`]. The counts are those of this call.
+    /// The order of the lookups and their limit are those of [`MAX_LOOKUPS`]. The counts are those of this call. Call
+    /// `prepare` one time for each bridge, for one message: the limit counts each lookup of the bridge, so a second
+    /// call has only what the first call left.
     pub async fn prepare(&mut self, client: IpAddr, helo: &str, mail_from: &str, from_domain: &str, raw: &[u8]) -> PrepareCount {
         let before = self.count;
         let message = AuthenticatedMessage::parse(raw);
@@ -330,18 +339,8 @@ impl DnsBridge {
         // The policy of a domain that does not exist (`np`, DMARCbis): `mail-auth` asks the A records of the From domain.
         self.fill_a(&from).await;
         let aligns = |domain: &str| author_org.as_deref().is_some_and(|org| can_align(domain, &from, org));
-        let signatures: Vec<&Signature> =
-            message.iter().flat_map(AuthenticatedMessage::dkim_signatures).map(|signature| &signature.header).collect();
-        for signature in signatures.iter().filter(|signature| aligns(&a_label(&signature.d))) {
-            let key = self.fill_signature(signature).await;
-            // `mail-auth` reads the organizational domain of a DKIM domain only for a pass or a `temperror`.
-            let can_pass = matches!(key, TxtRecord::DomainKey(_) | TxtRecord::Error(Error::Dns(mail_auth::DnsError::Resolver(_))));
-            let domain = a_label(&signature.d);
-            if can_pass && domain != from {
-                self.target = Target::Dmarc;
-                self.walk_dmarc(&domain).await;
-            }
-        }
+        // The SPF identity of DMARC (MAIL FROM, or HELO for a null sender) comes before each signature: the sender
+        // chooses the selectors and the count of the signatures, but not the SPF record of an aligned domain.
         let mail_from_aligns = aligns(&a_label(mail_from_domain));
         if mail_from_aligns {
             let domain = a_label(mail_from_domain);
@@ -352,10 +351,23 @@ impl DnsBridge {
             self.target = Target::Spf;
             self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
         }
+        let authors: &[String] = message.as_ref().map_or(&[], AuthenticatedMessage::from_addresses);
+        let signatures: Vec<&Signature> =
+            message.iter().flat_map(AuthenticatedMessage::dkim_signatures).map(|signature| &signature.header).collect();
+        for signature in signatures.iter().filter(|signature| aligns(&a_label(&signature.d))) {
+            let key = self.fill_signature(signature, authors).await;
+            // `mail-auth` reads the organizational domain of a DKIM domain only for a pass or a `temperror`.
+            let can_pass = matches!(key, TxtRecord::DomainKey(_) | TxtRecord::Error(Error::Dns(mail_auth::DnsError::Resolver(_))));
+            let domain = a_label(&signature.d);
+            if can_pass && domain != from {
+                self.target = Target::Dmarc;
+                self.walk_dmarc(&domain).await;
+            }
+        }
 
         // Then the lookups that the sender chooses, until the limit.
         for signature in signatures.iter().filter(|signature| !aligns(&a_label(&signature.d))) {
-            self.fill_signature(signature).await;
+            self.fill_signature(signature, authors).await;
         }
         if let Some(message) = &message {
             self.fill_arc_keys(message).await;
@@ -414,11 +426,16 @@ impl DnsBridge {
     }
 
     /// The key of one DKIM signature (the parse of `mail-auth` keeps at most 16 signatures), and its ATPS record (RFC
-    /// 6541) when it has `atps=` and a key. Gives the key record.
-    async fn fill_signature(&mut self, signature: &Signature) -> TxtRecord {
+    /// 6541) when it has a key and an `atps=` equal to the domain of an address of `authors` (the `From` addresses of
+    /// the parse; the condition of `mail-auth`, `dkim/verify.rs`). Gives the key record.
+    async fn fill_signature(&mut self, signature: &Signature, authors: &[String]) -> TxtRecord {
         self.target = Target::Keys;
         let key = self.fill_txt(&signature.domain_key()).await;
-        if let (TxtRecord::DomainKey(_), Some(atps)) = (&key, &signature.atps) {
+        let atps = signature
+            .atps
+            .as_ref()
+            .filter(|atps| authors.iter().any(|author| author.rsplit_once('@').is_some_and(|(_, domain)| domain == atps.as_str())));
+        if let (TxtRecord::DomainKey(_), Some(atps)) = (&key, atps) {
             // The name of `mail-auth`: `d=`, or its hash in base32 (`atpsh=`), then `._atps.<atps>`.
             let mut name = match &signature.atpsh {
                 Some(algorithm) => BASE32_NOPAD.encode(algorithm.hash(signature.d.as_bytes()).as_ref()),
