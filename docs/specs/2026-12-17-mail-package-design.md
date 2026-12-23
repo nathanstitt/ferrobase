@@ -1069,7 +1069,6 @@ When part 2d makes RPCs, the user routes become RPCs with the same bodies.
 | `mail_domain_not_verified` | 403 | Section 16.9 |
 | `mail_send_limit` | 429 | Section 16.9 |
 | `mail_send_unavailable` | 503 | Section 16.9 |
-| `mail_last_owner` | 409 | Section 11.3 |
 | `mail_webhook_no_raw` | 422 | Section 13.3 |
 | `mail_webhook_refused` | 401 and a `warn` line | Section 13.2 |
 | `mail_filter_failed` | an `error` line | Section 23.1 |
@@ -1439,7 +1438,7 @@ This section lists what each part builds. Each part adds a "Built in" line and t
     - **The audit-core API (audit-core Task 3, commit 67e82f92, not on main on 2026-12-22).** Rust: `PackageData::system().with_actor(user_id)` keeps system authority and records `actor_kind = user`; also `Database::system_write_as` and `system_write_checked_as`. `Origin` gets `kind: ActorKind` and `actor: Option<String>`. A new error, `DataError::UnknownActor` (wire `unknown_actor`), breaks exhaustive matches: the second of #93 and audit-core to merge fixes them. JS: `db.withActor(userId)`, on the full-authority db only. A follow-up after both merges registers `mailproto/states` with the audit log and gives `delete_message` its actor with `with_actor`.
   - **Owner decision 2026-12-22: drafts are shared (plan 2026-12-22-mail-drafts-shared).** This reverses the mail-2 ruling that kept a draft from the other members until the send. Each member of a mailbox reads each draft of the mailbox; each writer changes, replaces and sends it. These items replace the draft text above where they differ: sections 3, 4, 9.1, 9.3, 9.4, 10.7, 11.3, 15.2, 16.10, 18.3, 18.3.1, 18.4 and rulings 8, 25.
     - The field `user` of `states` is removed (with its column and its index). `messages.sent_by` keeps who wrote a draft. The draft marker of a state row is a null `thread`. `messages.read` and `states.read` are `member(mailbox)` (cost 3). `states.update` is a writer, a folder of the same mailbox, and no move of a row that is not a draft into Drafts (cost 8). The field rule of `folder` keeps a draft in Drafts until it is sent.
-    - The reconciler step that deleted drafts is removed, with its index `messages(direction, id)` and the `drafts` count of the reconcile answer. A draft of an author who left the mailbox, became a `reader` or a guest, or was deleted (`sent_by` null) stays (section 11.3).
+    - The reconciler step that deleted drafts is removed, with its index `messages(direction, id)` and the `drafts` count of the reconcile answer. A draft of an author who left the mailbox, became a `reader` or a guest, or was deleted (`sent_by` keeps its id) stays, and so does a draft whose author a seed purged (`sent_by` null) (section 11.3).
     - These stay: F2 (the send checks writer and not-guest at send time; each writer can send each draft of the mailbox), and a draft gets no thread until it is sent.
     - IMAP: Drafts has one UID map for each mailbox; the map key is the Drafts folder id, as for each real folder (section 18.4). Each member sees each draft of the mailbox.
     - The duplicate check compares a draft with the drafts of the same mailbox, of any author (section 15.2).
