@@ -569,7 +569,10 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             await writeStored({ ...stored, reloadedFor: null, reloadedFrom: null })
         }
         const usable = stored.url === url && stored.updateId === runningId
-        const state = stateOfError(error, usable)
+        const refusedNow = stateOfError(error, usable)
+        // The wait state of a close 4005 stays while the server names the refused update: the sync connection stays
+        // stale, so a later check must not open the screens or drop the "wait" message.
+        const state = last.status === 'refused' && last.stale ? stateAfterStale(refusedNow) : refusedNow
         // At run time the app is open: only a refusal of the server changes what the shell shows.
         if (mode.background && state.status !== 'refused') return last
         return setState(state)
@@ -723,7 +726,14 @@ export function createUpdates(deps: UpdatesDeps): Updates {
         },
         checkUpdates,
         async checkAfterStale() {
-            const state = await checkUpdates()
+            const mine = generation
+            // As the gate (review 18, item 3): a check at run time is not taken over, because its mode keeps a refusal
+            // with the pair and a fetched update from the shell. Wait for its end, then run an own check.
+            const background = flight?.mode.background ? flight.promise : undefined
+            await background?.catch(() => undefined)
+            const state = await startFlight({ reload: true, background: false }).promise
+            // A change of server during the check: the refusal of the old server is no wait for the new one.
+            if (mine !== generation) return last
             const after = stateAfterStale(state)
             return after === state ? state : setState(after)
         },
