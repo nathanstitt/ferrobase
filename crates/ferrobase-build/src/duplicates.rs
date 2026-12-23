@@ -129,6 +129,11 @@ pub(crate) fn judge_transformed(
     changed: bool,
 ) -> Option<BuildError> {
     let judge = changed && is_typescript(id, module_type);
+    // The id is recorded before the parse, also when `check_text` then judges nothing (a text that does not parse, or an
+    // id that `syntax::source_type` cannot read; today `ModuleType::Ts`/`Tsx` comes only from a `.ts`, `.tsx`, `.mts` or
+    // `.cts` extension, which it reads). Rolldown's AST of a changed module is the steps' output, never the module as
+    // loaded: judging it would refuse what Babel accepts (the worklets strip makes an enum a `var`), so such a module
+    // stays unjudged rather than judged on the wrong text.
     {
         let mut judged = judged.lock().unwrap_or_else(PoisonError::into_inner);
         if judge {
