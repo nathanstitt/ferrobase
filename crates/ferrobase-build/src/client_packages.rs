@@ -69,6 +69,8 @@ pub struct ClientPackage {
     pub companion_missing: Option<String>,
     /// `client.routes`, relative to `dir`.
     pub routes: Option<String>,
+    /// `client.publicRoutes`, relative to `dir`: the pages that open with no session.
+    pub public_routes: Option<String>,
     /// `client.nav`.
     pub nav: Option<ClientNav>,
     /// `client.settings`, in manifest order.
@@ -99,11 +101,12 @@ pub struct ClientPackage {
 }
 
 impl ClientPackage {
-    /// Whether the package has a part that `ferrobase:packages` lists (routes, nav, a settings screen, help, a slot or a
-    /// slot entry).
+    /// Whether the package has a part that `ferrobase:packages` lists (routes, public routes, nav, a settings screen,
+    /// help, a slot or a slot entry).
     #[must_use]
     pub fn has_client_parts(&self) -> bool {
         self.routes.is_some()
+            || self.public_routes.is_some()
             || self.nav.is_some()
             || !self.settings.is_empty()
             || self.help.is_some()
@@ -198,7 +201,7 @@ pub(crate) fn check_client_packages(app: &Path, packages: &[ClientPackage]) -> R
         by_name.iter().filter_map(|package| Some((*package, package.dir.canonicalize().ok()?))).collect();
     for package in by_name.into_iter().filter(|package| package.companion.is_some()) {
         check_companion_dir(app, package, &canonical)?;
-        for (field, path) in [("routes", &package.routes), ("help", &package.help)] {
+        for (field, path) in [("routes", &package.routes), ("publicRoutes", &package.public_routes), ("help", &package.help)] {
             if path.as_deref().is_some_and(|path| !is_directory_inside(&package.dir, path)) {
                 return Err(BuildError::RustClientPath { package: package.name.clone(), field });
             }
@@ -654,6 +657,7 @@ mod native_module_tests {
             companion: None,
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,
@@ -708,6 +712,7 @@ mod companion_tests {
             companion: companion.then(|| NPM.to_string()),
             companion_missing: None,
             routes: None,
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,
@@ -782,6 +787,29 @@ mod companion_tests {
         assert_eq!(owners.labels["x"], format!("../node_modules/{NPM}"));
         assert_eq!(owners.links, [root.join("node_modules").join(NPM), app.join("../node_modules").join(NPM)]);
         assert!(owners.under_link(&root.join("node_modules").join(NPM).join("routes/index.tsx")));
+    }
+
+    /// Ruling 6 of plan package-mounts: a package with only public routes has a client part, so `ferrobase:packages`
+    /// lists it.
+    #[test]
+    fn public_routes_are_a_client_part() {
+        let mut only_public = package("drive", PathBuf::from("packages/drive"), false);
+        assert!(!only_public.has_client_parts());
+        only_public.public_routes = Some("public-routes".into());
+        assert!(only_public.has_client_parts());
+    }
+
+    /// The public routes of a companion are a directory inside it, as its routes are: `rust_client_path` with the field
+    /// `publicRoutes`. Twin: a directory of the companion passes.
+    #[test]
+    fn the_public_routes_of_a_companion_are_inside_it() {
+        let (_dir, root, app) = workspace("store/x");
+        let mut companion = package("x", app.join("node_modules").join(NPM), true);
+        companion.public_routes = Some("public".into());
+        let error = check_client_packages(&app, std::slice::from_ref(&companion)).unwrap_err();
+        assert!(matches!(&error, BuildError::RustClientPath { package, field } if package == "x" && *field == "publicRoutes"), "{error:?}");
+        std::fs::create_dir_all(root.join("store/x/public")).unwrap();
+        check_client_packages(&app, &[companion]).unwrap();
     }
 
     /// Final review of 4e, M4: an operator package (a directory outside the app with no link in it) is named

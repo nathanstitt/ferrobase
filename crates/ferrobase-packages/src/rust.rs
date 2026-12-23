@@ -194,6 +194,8 @@ pub struct ClientDecl {
     pub npm: &'static str,
     /// The routes directory, relative to the companion's root.
     pub routes: Option<&'static str>,
+    /// The public routes directory (`client.publicRoutes`), relative to the companion's root.
+    pub public_routes: Option<&'static str>,
     /// The help directory, relative to the companion's root.
     pub help: Option<&'static str>,
     /// The navigation entry.
@@ -281,7 +283,7 @@ fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>
     }
     // A JS manifest's paths are checked against its directory; a companion is not on this machine at compile time, so
     // the form is checked here and the directory at each client build (`rust_client_path`).
-    for (field, path) in [("client.routes", client.routes), ("client.help", client.help)] {
+    for (field, path) in [("client.routes", client.routes), ("client.publicRoutes", client.public_routes), ("client.help", client.help)] {
         if path.is_some_and(|path| !is_plain_relative(path)) {
             return Err(fail(field, "the path is not a relative path of normal parts with / (at most 255 bytes)".to_string()));
         }
@@ -312,6 +314,7 @@ fn client_of(ctx: &Ctx, decl: &PackageDecl, config: &BTreeMap<String, ConfigKey>
         help_tokens,
         slot_types: BTreeMap::new(),
         slots: BTreeMap::new(),
+        public_routes: client.public_routes.map(str::to_string),
     };
     check_client(ctx, &parts, config)?;
     let native_modules = check_native_modules(ctx, client.native_modules.iter().map(|module| (*module).to_string()).collect())?;

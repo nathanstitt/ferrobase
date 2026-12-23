@@ -32,6 +32,8 @@ export interface ManifestDefinition {
     client?: {
         /** The directory of the routes. Default `routes` when the directory exists. */
         routes?: string
+        /** The directory of the public routes: pages that open with no session. No default: name it to use it. */
+        publicRoutes?: string
         nav?: { label: string; icon: string; order: number }
         settings?: { id: string; label: string; component: string }[]
         /** The directory of the help topics. Default `help` when the directory exists. */

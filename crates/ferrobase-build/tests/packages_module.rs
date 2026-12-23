@@ -70,6 +70,7 @@ fn notes(dir: &Path) -> ClientPackage {
         companion: None,
         companion_missing: None,
         routes: Some("routes".into()),
+        public_routes: None,
         nav: Some(ClientNav { label: "Notes".into(), icon: "notebook".into(), order: 10 }),
         settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
         help: Some("help".into()),

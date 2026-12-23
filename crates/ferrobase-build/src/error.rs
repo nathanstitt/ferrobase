@@ -200,6 +200,15 @@ pub enum BuildError {
         /// What is wrong.
         reason: String,
     },
+    /// `ferrobase.packageRoutes` of the app's `package.json` is not an object of route directories that the packages
+    /// can mount below (ruling 4 of plan package-mounts). The load gives the same code as a `ManifestError`.
+    #[error("app_package_routes: package.json: {reason}")]
+    AppPackageRoutes {
+        /// The JSON path of the bad value: `ferrobase.packageRoutes`, or `ferrobase.packageRoutes.<key>`.
+        field: String,
+        /// What is wrong: at most 40 characters of a bad part, escaped.
+        reason: String,
+    },
     /// The app installs a Rust package whose client parts are in a companion npm package that the app does not have
     /// (plan 4e, rulings 3 and 39).
     #[error(
@@ -250,14 +259,15 @@ pub enum BuildError {
         /// `the app`, or the name of the other package.
         other: String,
     },
-    /// The `routes` or `help` of a Rust package's client part is not a directory inside its companion (ruling 39).
+    /// The `routes`, `publicRoutes` or `help` of a Rust package's client part is not a directory inside its companion
+    /// (ruling 39).
     #[error(
         "rust_client_path: the {field} directory of the package {package} is not a directory inside its companion npm package; publish the companion with it, or remove it from the decl"
     )]
     RustClientPath {
         /// The Rust package.
         package: String,
-        /// `routes` or `help`.
+        /// `routes`, `publicRoutes` or `help`.
         field: &'static str,
     },
     /// A file under `app/` that One's router refuses, for example `+name.tsx` or `(group).tsx`.
@@ -1023,6 +1033,7 @@ impl BuildError {
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::AppPackageJson { .. } => "package_json_invalid",
+            BuildError::AppPackageRoutes { .. } => "app_package_routes",
             BuildError::RustClientMissing { .. } => "rust_client_missing",
             BuildError::RustClientMoved { .. } => "rust_client_moved",
             BuildError::ClientPackageTwoCopies { .. } => "client_package_two_copies",
@@ -1158,7 +1169,10 @@ impl BuildError {
             BuildError::SlotNotAPeer { package, .. } | BuildError::SlotUnknown { package, .. } => {
                 vec![whole(Some(&format!("packages/{package}/manifest.ts")))]
             }
-            BuildError::RustClientMissing { .. } | BuildError::RustClientMoved { .. } | BuildError::AppPackageJson { .. } => {
+            BuildError::RustClientMissing { .. }
+            | BuildError::RustClientMoved { .. }
+            | BuildError::AppPackageJson { .. }
+            | BuildError::AppPackageRoutes { .. } => {
                 vec![whole(Some("package.json"))]
             }
             BuildError::ServerNodeBuiltin { chain, .. }
@@ -1363,6 +1377,7 @@ mod tests {
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
             BuildError::AppPackageJson { reason: text() },
+            BuildError::AppPackageRoutes { field: text(), reason: text() },
             BuildError::RustClientMissing { package: text(), npm: text() },
             BuildError::RustClientMoved { package: text(), npm: text() },
             BuildError::ClientPackageTwoCopies { package: text(), copies: text(), importer: text() },
@@ -1459,6 +1474,7 @@ mod tests {
                 | BuildError::RouteConflictPackage { .. }
                 | BuildError::NativeModuleMissing { .. }
                 | BuildError::AppPackageJson { .. }
+                | BuildError::AppPackageRoutes { .. }
                 | BuildError::RustClientMissing { .. }
                 | BuildError::RustClientMoved { .. }
                 | BuildError::ClientPackageTwoCopies { .. }

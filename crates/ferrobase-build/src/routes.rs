@@ -568,6 +568,174 @@ fn package_route_files(
 /// meet, and `index`, the home of the shell.
 pub const RESERVED_MOUNTS: &[&str] = &["index", "status", "message", "hot", "symbolicate"];
 
+/// The first segment of each path of `CORE_PATH_PREFIXES` in the `ferrobase` crate (a test there checks that the two
+/// lists agree): a `dir` or `publicDir` of `ferrobase.packageRoutes` cannot start with one, or the core would hide the
+/// pages of every package (ruling 4 of plan package-mounts).
+pub const CORE_PATH_FIRST_SEGMENTS: &[&str] = &[
+    "api",
+    "ws",
+    "ota",
+    ".well-known",
+    "__ferrobase",
+    "assets",
+    "index.html",
+    "manifest.json",
+    "status",
+    "message",
+    "hot",
+    "symbolicate",
+    "_one",
+];
+
+/// Where the routes of the packages mount: `ferrobase.packageRoutes` of the app's `package.json`, checked (ruling 4 of
+/// plan package-mounts). Each directory is a route directory of the shell, below `app/`; no `dir` is the mount
+/// `/<package>`, no `publicDir` is no mount for public routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageMounts {
+    /// The shell route directory of the routes of each package (`a/(app)`).
+    pub dir: Option<String>,
+    /// The shell route directory of the public routes of each package (`p`).
+    pub public_dir: Option<String>,
+}
+
+/// The field of the app key, and of each of its two keys.
+const MOUNTS_FIELD: &str = "ferrobase.packageRoutes";
+const DIR_FIELD: &str = "ferrobase.packageRoutes.dir";
+const PUBLIC_DIR_FIELD: &str = "ferrobase.packageRoutes.publicDir";
+/// The most parts of a mount directory, and the most characters of a name in a part (a group has 2 more).
+const MAX_MOUNT_PARTS: usize = 8;
+const MAX_MOUNT_NAME_CHARS: usize = 32;
+
+/// The URL path of the route directory `dir`: `/<segment>` for each part that is not a group; `""` for none.
+fn url_of(dir: &str) -> String {
+    dir.split('/').filter(|part| !is_group(part)).map(|part| format!("/{part}")).collect()
+}
+
+impl PackageMounts {
+    /// `/<dir path>/<package>` (groups removed), or `/<package>` with no `dir`.
+    #[must_use]
+    pub fn mount(&self, package: &str) -> String {
+        format!("{}/{package}", self.dir.as_deref().map_or_else(String::new, url_of))
+    }
+
+    /// `Some("/<publicDir path>/<package>")`, or `None` with no `publicDir`.
+    #[must_use]
+    pub fn public_mount(&self, package: &str) -> Option<String> {
+        self.public_dir.as_deref().map(|dir| format!("{}/{package}", url_of(dir)))
+    }
+
+    /// The URL path (groups removed) of each directory that has one, with its field: the paths that the load compares
+    /// with the declared paths of the Rust packages. A `dir` of groups only has none: its mounts are `/<package>`.
+    #[must_use]
+    pub fn url_paths(&self) -> Vec<(&'static str, String)> {
+        [(DIR_FIELD, &self.dir), (PUBLIC_DIR_FIELD, &self.public_dir)]
+            .into_iter()
+            .filter_map(|(field, dir)| Some((field, url_of(dir.as_deref()?))).filter(|(_, path)| !path.is_empty()))
+            .collect()
+    }
+}
+
+/// At most 40 characters of `text`, escaped: the form in which an error repeats a value of the app.
+fn shown(text: &str) -> String {
+    text.chars().take(40).flat_map(char::escape_debug).collect()
+}
+
+fn mount_error(field: &str, reason: String) -> BuildError {
+    BuildError::AppPackageRoutes { field: field.to_string(), reason }
+}
+
+/// A name of a part of a mount directory: 1 to 32 bytes of `a-z`, `0-9` and `-`.
+fn is_mount_name(text: &str) -> bool {
+    (1..=MAX_MOUNT_NAME_CHARS).contains(&text.len()) && text.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+/// The URL segments of the mount directory `dir` of `field` (groups removed), after the rules of ruling 4: 1 to 8 parts,
+/// each a name or a group `(<name>)`, and a first segment that is no path of the core.
+fn mount_segments<'a>(field: &str, dir: &'a str) -> Result<Vec<&'a str>, BuildError> {
+    let parts: Vec<&str> = dir.split('/').collect();
+    if parts.len() > MAX_MOUNT_PARTS {
+        return Err(mount_error(field, format!("{field} has {} parts; a route directory has 1 to {MAX_MOUNT_PARTS}", parts.len())));
+    }
+    let mut segments = Vec::new();
+    for part in parts {
+        let group = part.strip_prefix('(').and_then(|rest| rest.strip_suffix(')'));
+        if !group.map_or_else(|| is_mount_name(part), is_mount_name) {
+            let reason = format!(
+                "{field} has the part \"{}\"; a part is a name of a-z, 0-9 and - (1 to {MAX_MOUNT_NAME_CHARS} characters) or a group (<name>)",
+                shown(part)
+            );
+            return Err(mount_error(field, reason));
+        }
+        if group.is_none() {
+            segments.push(part);
+        }
+    }
+    if let Some(first) = segments.first()
+        && (RESERVED_MOUNTS.contains(first) || CORE_PATH_FIRST_SEGMENTS.contains(first))
+    {
+        return Err(mount_error(field, format!("{field} starts at /{first}, a path of the core; take another directory")));
+    }
+    Ok(segments)
+}
+
+/// Reads and checks `ferrobase.packageRoutes` of `<app>/package.json` (ruling 4 of plan package-mounts). No file, no
+/// key or `null` is no mount directory.
+///
+/// # Errors
+///
+/// [`BuildError::AppPackageRoutes`]; [`BuildError::Io`] for a file that cannot be read, and
+/// [`BuildError::AppPackageJson`] for one that is not JSON.
+pub fn package_mounts(app: &Path) -> Result<PackageMounts, BuildError> {
+    let text = match std::fs::read_to_string(app.join("package.json")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PackageMounts::default()),
+        Err(error) => return Err(io("read", "package.json")(error)),
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|error| BuildError::AppPackageJson { reason: error.to_string() })?;
+    // A `ferrobase` that is not an object names no mount here; the other readers of the app's options refuse it.
+    let Ok(Some(value)) = ferrobase_config::app_key(&json, ferrobase_config::AppKey::PackageRoutes) else {
+        return Ok(PackageMounts::default());
+    };
+    if value.is_null() {
+        return Ok(PackageMounts::default());
+    }
+    let Some(keys) = value.as_object() else {
+        let reason =
+            format!("{MOUNTS_FIELD} must be an object of shell route directories ({{\"dir\": \"a/(app)\", \"publicDir\": \"p\"}})");
+        return Err(mount_error(MOUNTS_FIELD, reason));
+    };
+    if let Some(unknown) = keys.keys().find(|key| !matches!(key.as_str(), "dir" | "publicDir")) {
+        let reason = format!("{MOUNTS_FIELD} has the key \"{}\"; its keys are dir and publicDir", shown(unknown));
+        return Err(mount_error(MOUNTS_FIELD, reason));
+    }
+    let text_of = |key: &str, field: &str| match keys.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(mount_error(field, format!("{field} must be a text: a route directory of the shell"))),
+    };
+    let mounts = PackageMounts { dir: text_of("dir", DIR_FIELD)?, public_dir: text_of("publicDir", PUBLIC_DIR_FIELD)? };
+    let dir = mounts.dir.as_deref().map(|dir| mount_segments(DIR_FIELD, dir)).transpose()?;
+    let Some(public) = mounts.public_dir.as_deref().map(|dir| mount_segments(PUBLIC_DIR_FIELD, dir)).transpose()? else {
+        return Ok(mounts);
+    };
+    if public.is_empty() {
+        let reason = format!("{PUBLIC_DIR_FIELD} has only groups; the public pages need a path of their own (\"p\")");
+        return Err(mount_error(PUBLIC_DIR_FIELD, reason));
+    }
+    // A `dir` of groups only mounts each package at `/<package>`, as no `dir` does: there is no path to compare.
+    if let Some(dir) = dir.filter(|dir| !dir.is_empty())
+        && (dir.starts_with(&public) || public.starts_with(&dir))
+    {
+        let reason = format!(
+            "{PUBLIC_DIR_FIELD} is at /{}, and {DIR_FIELD} at /{}: the two paths must differ, and neither may be below the other",
+            public.join("/"),
+            dir.join("/")
+        );
+        return Err(mount_error(PUBLIC_DIR_FIELD, reason));
+    }
+    Ok(mounts)
+}
+
 /// The targets whose route files count for ruling 6: a file that is a route of one of them is at its mount.
 const MOUNT_TARGETS: [ClientTarget; 3] =
     [ClientTarget::Web, ClientTarget::Native(crate::native::Platform::Ios), ClientTarget::Native(crate::native::Platform::Android)];
@@ -1010,6 +1178,7 @@ mod tests {
             companion: None,
             companion_missing: None,
             routes: routes.map(Into::into),
+            public_routes: None,
             nav: None,
             settings: Vec::new(),
             help: None,
@@ -1485,5 +1654,82 @@ mod tests {
         assert_eq!(file_render_mode(&["api+api"], "users.ts"), Some("api"));
         assert_eq!(file_render_mode(&["a+ssr", "b"], "x.tsx"), Some("ssr"));
         assert_eq!(file_render_mode(&[], "x.tsx"), None);
+    }
+
+    /// The mounts of an app whose `package.json` is `json`.
+    fn app_mounts_of(json: &serde_json::Value) -> Result<PackageMounts, BuildError> {
+        let app = app_with(&[]);
+        std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+        package_mounts(app.path())
+    }
+
+    /// Ruling 4 of plan package-mounts: `ferrobase.packageRoutes` names the shell route directories of the mounts.
+    #[test]
+    fn the_mounts_of_the_app() {
+        let none = app_mounts_of(&serde_json::json!({ "ferrobase": {} })).unwrap();
+        assert_eq!((none.mount("notes"), none.public_mount("notes")), ("/notes".to_string(), None));
+        assert_eq!(none, PackageMounts::default());
+        assert_eq!(package_mounts(app_with(&[]).path()).unwrap(), PackageMounts::default(), "no package.json");
+        let null = app_mounts_of(&serde_json::json!({ "ferrobase": { "packageRoutes": null } })).unwrap();
+        assert_eq!(null, PackageMounts::default());
+
+        let both = app_mounts_of(&serde_json::json!({ "ferrobase": { "packageRoutes": { "dir": "a/(app)", "publicDir": "p" } } })).unwrap();
+        assert_eq!((both.mount("notes"), both.public_mount("notes")), ("/a/notes".to_string(), Some("/p/notes".to_string())));
+        let expected: BTreeMap<&str, String> =
+            [("ferrobase.packageRoutes.dir", "/a".to_string()), ("ferrobase.packageRoutes.publicDir", "/p".to_string())].into();
+        assert_eq!(both.url_paths().into_iter().collect::<BTreeMap<_, _>>(), expected);
+        // A group adds no segment, and a `dir` of groups only is the mount of no `dir`.
+        let groups =
+            app_mounts_of(&serde_json::json!({ "ferrobase": { "packageRoutes": { "dir": "(app)", "publicDir": "(x)/share/(y)/p" } } }))
+                .unwrap();
+        assert_eq!((groups.mount("notes"), groups.public_mount("drive")), ("/notes".to_string(), Some("/share/p/drive".to_string())));
+        assert_eq!(groups.url_paths(), [("ferrobase.packageRoutes.publicDir", "/share/p".to_string())]);
+        let most = format!("{}/x", ["a"; 7].join("/"));
+        let long = "b".repeat(32);
+        let dir = app_mounts_of(
+            &serde_json::json!({ "ferrobase": { "packageRoutes": { "dir": most, "publicDir": format!("({long})/{long}") } } }),
+        );
+        assert_eq!(dir.unwrap().public_mount("n"), Some(format!("/{long}/n")));
+
+        let nine = ["a"; 9].join("/");
+        let part = "c".repeat(33);
+        for value in [
+            serde_json::json!({ "dir": "[x]" }),
+            serde_json::json!({ "dir": "a/.b" }),
+            serde_json::json!({ "dir": "_a" }),
+            serde_json::json!({ "dir": "api" }),
+            serde_json::json!({ "dir": "status/x" }),
+            serde_json::json!({ "dir": "index" }),
+            serde_json::json!({ "dir": "A" }),
+            serde_json::json!({ "dir": "a+ssg" }),
+            serde_json::json!({ "dir": "a//b" }),
+            serde_json::json!({ "dir": "" }),
+            serde_json::json!({ "dir": "()" }),
+            serde_json::json!({ "dir": 3 }),
+            serde_json::json!({ "dir": null }),
+            serde_json::json!({ "publicDir": "(g)" }),
+            serde_json::json!({ "dir": "a/(app)", "publicDir": "a/share" }),
+            serde_json::json!({ "dir": "a/share", "publicDir": "(x)/a" }),
+            serde_json::json!({ "dir": "a", "publicDir": "a" }),
+            serde_json::json!({ "dir": nine }),
+            serde_json::json!({ "dir": part }),
+            serde_json::json!({ "dir": format!("({part})") }),
+            serde_json::json!({ "publicdir": "p" }),
+            serde_json::json!("a"),
+            serde_json::json!(["a"]),
+        ] {
+            let error = app_mounts_of(&serde_json::json!({ "ferrobase": { "packageRoutes": value } })).unwrap_err();
+            assert_eq!(error.code(), "app_package_routes", "{value}: {error}");
+            assert!(error.to_string().len() < 400, "{value}: {error}");
+        }
+        // The twin of the prefix rows: a path that only starts with the same letters is apart.
+        let apart = app_mounts_of(&serde_json::json!({ "ferrobase": { "packageRoutes": { "dir": "a", "publicDir": "ab" } } })).unwrap();
+        assert_eq!((apart.mount("n"), apart.public_mount("n")), ("/a/n".to_string(), Some("/ab/n".to_string())));
+        // A bad part is repeated escaped and cut.
+        let error = app_mounts_of(&serde_json::json!({ "ferrobase": { "packageRoutes": { "dir": format!("\"{}", "x".repeat(100)) } } }))
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(&format!("\\\"{}", "x".repeat(39))) && !text.contains(&"x".repeat(40)), "{text}");
+        assert!(matches!(&error, BuildError::AppPackageRoutes { field, .. } if field == "ferrobase.packageRoutes.dir"), "{error:?}");
     }
 }

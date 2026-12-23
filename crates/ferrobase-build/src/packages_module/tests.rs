@@ -48,6 +48,7 @@ fn bare(name: &str, dir: PathBuf) -> ClientPackage {
         companion: None,
         companion_missing: None,
         routes: None,
+        public_routes: None,
         nav: None,
         settings: Vec::new(),
         help: None,

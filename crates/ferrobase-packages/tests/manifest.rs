@@ -88,8 +88,12 @@ fn the_compiled_form() {
     let manifest = run(&dir, &base()).expect("compiles");
     assert_eq!(
         manifest.to_json().expect("json"),
-        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{}},"nativeModules":[]}"#
+        r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":"schema.ts","migrations":"migrations","server":"server/index.ts","seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":null,"nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{},"publicRoutes":null},"nativeModules":[]}"#
     );
+    // A text that an older binary stored has no `publicRoutes`: it reads as none.
+    let old = r#"{"formatVersion":1,"kind":"js","name":"notes","version":"1.0.0","description":"Notes","peerVersions":{"ferrobase":"*"},"optionalPeers":[],"peerSources":{},"schema":null,"migrations":null,"server":null,"seed":null,"config":{},"secrets":{},"capabilities":{"fetch":[],"sql":false,"listen":[]},"client":{"routes":"routes","nav":null,"settings":[],"help":null,"helpTokens":{},"slotTypes":{},"slots":{}},"nativeModules":[]}"#;
+    let stored: CompiledManifest = serde_json::from_str(old).expect("an old stored text reads");
+    assert_eq!((stored.client.routes.as_deref(), stored.client.public_routes), (Some("routes"), None));
 
     let bare = ok(&base());
     assert_eq!((bare.schema, bare.migrations, bare.server, bare.seed), (None, None, None, None));
@@ -110,7 +114,7 @@ fn the_client_directories_have_defaults() {
     assert_eq!(manifest.client.help.as_deref(), Some("help"));
     let json = manifest.to_json().expect("json");
     assert!(
-        json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{},"slotTypes":{},"slots":{}}"#),
+        json.contains(r#""client":{"routes":"routes","nav":null,"settings":[],"help":"help","helpTokens":{},"slotTypes":{},"slots":{},"publicRoutes":null}"#),
         "{json}"
     );
 }
@@ -126,6 +130,56 @@ fn a_file_is_no_default_directory() {
     assert_eq!(manifest.client.routes.as_deref(), Some("screens"));
 }
 
+/// Ruling 2 of plan package-mounts: `client.publicRoutes` is a directory of the package, and it has no default: a
+/// directory `public-routes` that the manifest does not name is not public.
+#[test]
+fn public_routes_is_a_path_with_no_default() {
+    let (_tmp, dir) = package(&["public-routes/", "routes/"]);
+    let named = run(&dir, &with(&[("client", json!({"publicRoutes": "public-routes"}))])).expect("compiles");
+    assert_eq!(named.client.public_routes.as_deref(), Some("public-routes"));
+    assert!(named.to_json().expect("json").contains(r#""slots":{},"publicRoutes":"public-routes"}"#));
+
+    let unnamed = run(&dir, &base()).expect("compiles");
+    assert_eq!((unnamed.client.routes.as_deref(), unnamed.client.public_routes), (Some("routes"), None));
+
+    for bad in ["../x", "missing", ".hidden-dir/x"] {
+        let error = run(&dir, &with(&[("client", json!({"publicRoutes": bad}))])).expect_err(bad);
+        assert_eq!((error.code, error.field.as_str()), ("manifest_path", "client.publicRoutes"), "{bad}: {error}");
+    }
+    let (_tmp, dir) = package(&["node_modules/x/"]);
+    let error = run(&dir, &with(&[("client", json!({"publicRoutes": "node_modules/x"}))])).expect_err("hidden");
+    assert_eq!((error.code, error.field.as_str()), ("manifest_client", "client.publicRoutes"), "{error}");
+}
+
+/// The security checklist of plan package-mounts: one file is in one route directory only, so `client.routes` and
+/// `client.publicRoutes` are not one directory and neither is inside the other. A sibling directory is the twin.
+#[test]
+fn the_routes_and_the_public_routes_are_apart() {
+    let (_tmp, dir) = package(&["routes/public/", "public/", "routes-b/"]);
+    for (routes, public) in [("routes", "routes/public"), ("routes/public", "routes"), ("routes", "routes")] {
+        let value = with(&[("client", json!({"routes": routes, "publicRoutes": public}))]);
+        let error = run(&dir, &value).expect_err(&value.to_string());
+        assert_eq!((error.code, error.field.as_str()), ("manifest_client", "client.publicRoutes"), "{value}: {error}");
+    }
+    // The default `routes` counts too.
+    let error = run(&dir, &with(&[("client", json!({"publicRoutes": "routes/public"}))])).expect_err("default routes");
+    assert_eq!((error.code, error.field.as_str()), ("manifest_client", "client.publicRoutes"), "{error}");
+
+    let twin = run(&dir, &with(&[("client", json!({"routes": "routes", "publicRoutes": "routes-b"}))])).expect("apart");
+    assert_eq!((twin.client.routes.as_deref(), twin.client.public_routes.as_deref()), (Some("routes"), Some("routes-b")));
+    let twin = run(&dir, &with(&[("client", json!({"publicRoutes": "public"}))])).expect("apart");
+    assert_eq!(twin.client.public_routes.as_deref(), Some("public"));
+}
+
+/// A link inside the package can make two names for one directory: the check compares the real directories.
+#[test]
+fn a_link_cannot_make_the_public_routes_the_routes() {
+    let (_tmp, dir) = package(&["routes/"]);
+    symlink(dir.join("routes"), dir.join("public")).expect("link");
+    let error = run(&dir, &with(&[("client", json!({"publicRoutes": "public"}))])).expect_err("a link to the routes");
+    assert_eq!((error.code, error.field.as_str()), ("manifest_client", "client.publicRoutes"), "{error}");
+}
+
 #[test]
 fn help_tokens_name_a_string_setting() {
     let config = json!({
@@ -137,7 +191,7 @@ fn help_tokens_name_a_string_setting() {
     let tokens = |value: Value| with(&[("config", config.clone()), ("secrets", secrets.clone()), ("client", json!({"helpTokens": value}))]);
     let manifest = ok(&tokens(json!({"mail-host": {"setting": "mailHost"}})));
     let json = manifest.to_json().expect("json");
-    assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}},"slotTypes":{},"slots":{}}"#), "{json}");
+    assert!(json.contains(r#""helpTokens":{"mail-host":{"setting":"mailHost"}},"slotTypes":{},"slots":{},"publicRoutes":null}"#), "{json}");
 
     let field = |value: Value| refused(&tokens(value), "manifest_client").field;
     assert_eq!(field(json!({"server-host": {"setting": "mailHost"}})), "client.helpTokens.server-host");
