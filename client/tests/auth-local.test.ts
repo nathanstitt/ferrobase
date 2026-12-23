@@ -3,7 +3,7 @@
 // connection at a sign-out, and the local sign-out mark. Each wait is on an event.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Auth, createAuth } from '../src/auth/index.ts'
+import { ACCESS_TOKEN_MARGIN_MS, type Auth, createAuth } from '../src/auth/index.ts'
 import { authLinkOf } from '../src/auth/link.ts'
 import { keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
@@ -831,11 +831,15 @@ describe('a store write that lands late (review of Task 20)', () => {
     })
 })
 
-// Task 6 fix round 1: the client judges the end of an access token on the server clock. The offset is the `iat` of the
-// token (a second of the server clock) minus the local time when the token came. The browser clock here is one year
+// Task 6 fix round 1: the client judges the end of an access token on the server clock. The offset is the end of the
+// `iat` second of the token (a second of the server clock) minus the local time when the token came. The browser clock here is one year
 // ahead of the server, or one year behind it.
 describe('access tokens on the server clock', () => {
     const YEAR = 365 * 24 * HOUR
+
+    afterEach(() => {
+        vi.useRealTimers()
+    })
 
     /** A JWT shape with `iat` (seconds of the server clock). */
     function jwtAt(user: string, session: string, iatMs: number): string {
@@ -886,6 +890,27 @@ describe('access tokens on the server clock', () => {
         await auth.accessToken()
         expect(fake.count('/api/auth/refresh')).toBe(1)
     })
+
+    // The server cuts `iat` and `exp` to whole seconds, so `expiresAt - iat * 1000` is the whole life of the token. The
+    // server issued it later in that second (up to 999 ms): the client must judge it on the latest time of the second, or
+    // a token that lives exactly the margin is live while no local millisecond has passed (CI, test-e2e PR 142).
+    for (const ms of [0, 999]) {
+        it(`a token that lives the margin, issued at ms ${ms} of its second, is renewed with no local time passing`, async () => {
+            const at = Date.UTC(2026, 0, 1) + ms
+            vi.useFakeTimers({ toFake: ['Date'], now: at })
+            const issued = () => {
+                const iat = Math.floor(Date.now() / 1000)
+                return { ...answer('A', 'sA', iat * 1000 + ACCESS_TOKEN_MARGIN_MS), accessToken: jwtAt('A', 'sA', iat * 1000) }
+            }
+            const fake = fakeFetch({ '/api/auth/sign-in': () => json(issued()), '/api/auth/refresh': () => json(issued()) })
+            const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+            await auth.signIn('a', 'pw')
+            await auth.accessToken()
+            await auth.accessToken()
+            expect(Date.now()).toBe(at)
+            expect(fake.count('/api/auth/refresh')).toBe(2)
+        })
+    }
 
     it('with the browser clock a year ahead, the impersonation token is kept', async () => {
         const serverNow = () => Date.now() - YEAR
