@@ -974,8 +974,14 @@ fn a_reset_waits_for_a_request_whose_client_went_away() {
     let before = server.lines_until(&["reset_waits"]);
     assert!(!before.iter().any(|line| line.contains("fbtest_hang_dropped")), "{before:#?}");
     let greet = port_in(&server.ready, "fbtest.greet");
-    let greeting = tokio::runtime::Runtime::new().unwrap().block_on(async { Client::connect(greet).await.line().await });
-    assert!(greeting.is_some(), "the listener of the old instance answers while the reset waits");
+    let greeting = std::net::TcpStream::connect(("127.0.0.1", greet)).map(|stream| {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut line).map(|_| line)
+    });
+    assert!(
+        matches!(&greeting, Ok(Ok(line)) if !line.is_empty()),
+        "the listener of the old instance answers while the reset waits: {greeting:?}"
+    );
     let lines = server.lines_until(&["fbtest_hang_ended", "fbtest_hang_dropped", "reset_closes"]);
     let last = lines.last().unwrap();
     assert!(last.contains("fbtest_hang_ended"), "the hang ends by its seam before the reset closes its instance: {lines:#?}");
