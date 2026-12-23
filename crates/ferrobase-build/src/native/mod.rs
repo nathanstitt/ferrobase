@@ -1944,13 +1944,15 @@ mod tests {
 
     /// G41 scope: a plain `.js` file of the app with no `@flow` comment is not Flow, so a field with no value stays (the
     /// class defines it as `undefined`). The same file with `@flow` gets Babel's rule and loses the field. (A plain
-    /// script of `node_modules` loses it too: `untyped_fields`.)
+    /// script of `node_modules` loses it too: `untyped_fields`.) The app file keeps its bytes also when the source test
+    /// does not take it (`is_source` false): the path scope of the rule leaves it out.
     #[test]
     fn a_field_with_no_value_stays_in_a_file_that_is_not_flow() {
         let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let id = "/a/app/x.js";
         let code = "class A { x }\nexport default A;\n";
         let file = || display(Path::new("/a"), Path::new(id));
+        assert_eq!(module_transforms(id, code, None, false, file).unwrap(), None);
         let kept = module_transforms(id, code, None, true, file).unwrap().unwrap_or_else(|| code.to_string());
         assert!(compact(&kept).contains("classA{x"), "{kept}");
         let flow = format!("// @flow\n{code}");
