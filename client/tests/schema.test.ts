@@ -193,6 +193,40 @@ describe('compiled schema', () => {
         expect(Object.keys(compiled.collections.all?.fields.f ?? {})).toEqual(['type', 'values', 'required'])
     })
 
+    it('relation offboard reassign compiles to the key', () => {
+        const { compiled } = defineSchema({
+            tasks: collection({
+                fields: {
+                    assignee: relation('users', { offboard: 'reassign' }),
+                    owner: relation('users', { required: true }),
+                },
+            }),
+        })
+        expect(compiled.collections.tasks?.fields.assignee).toEqual({
+            type: 'relation',
+            target: 'users',
+            onDelete: 'restrict',
+            required: false,
+            offboard: 'reassign',
+        })
+        expect(new Set(Object.keys(compiled.collections.tasks?.fields.owner ?? {}))).toEqual(new Set(['type', 'target', 'onDelete', 'required']))
+    })
+
+    it('offboard on a relation to another collection throws offboard_field_invalid', () => {
+        const build = () =>
+            defineSchema({
+                notes: collection({ fields: { title: text() } }),
+                tasks: collection({ fields: { note: relation('notes', { offboard: 'reassign' } as never) } }),
+            })
+        expect(build).toThrow(/^offboard_field_invalid: collection "tasks", field "note": /)
+        const local = () =>
+            defineSchema({
+                users: collection({ fields: { title: text() } }),
+                tasks: collection({ fields: { assignee: relation('users', { offboard: 'reassign' }) } }),
+            })
+        expect(local).toThrow(/^offboard_field_invalid: collection "tasks", field "assignee": /)
+    })
+
     it('compiles a file field with each option, and with none', () => {
         const { compiled } = defineSchema({
             notes: collection({

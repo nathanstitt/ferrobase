@@ -634,6 +634,9 @@ pub struct Schema {
     /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
     /// that are not built-in.
     app_user_fields: BTreeSet<String>,
+    /// The fields with `offboard: 'reassign'`: a user delete with a transfer writes the new user into them. It is kept
+    /// apart from `Field`, so that the option is not a field attribute that the migration generator compares.
+    offboard: BTreeSet<(CollectionName, String)>,
 }
 
 /// Why a schema was refused.
@@ -707,15 +710,28 @@ pub enum SchemaError {
         /// The package of that collection.
         owner: String,
     },
+    /// `offboard_field_invalid`: a field has the key `offboard` with a value other than `reassign`, or is not a relation
+    /// to the core collection `users`.
+    #[error("offboard_field_invalid: collection \"{collection}\", field \"{field}\": {message}")]
+    OffboardField {
+        /// The collection's address.
+        collection: String,
+        /// The field that has the key.
+        field: String,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl SchemaError {
-    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, else `schema_invalid`.
+    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, `offboard_field_invalid`, else
+    /// `schema_invalid`.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             SchemaError::ForeignCollection { .. } => "schema_foreign_collection",
             SchemaError::OptionalPeerReference { .. } => "optional_peer_reference",
+            SchemaError::OffboardField { .. } => "offboard_field_invalid",
             _ => "schema_invalid",
         }
     }
@@ -854,6 +870,8 @@ struct CompiledField {
     thumbs: Option<Vec<String>>,
     read: Option<Json>,
     write: Option<Json>,
+    /// Not a part of the `Field`: `from_compiled_with_peers` takes it out before `compile_field`.
+    offboard: Option<String>,
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -1042,8 +1060,21 @@ fn compile_field(
     name: &str,
     compiled: CompiledField,
 ) -> Result<Field, String> {
-    let CompiledField { field_type, required, default, values, target, on_delete, public, max_bytes, types, thumbs, read, write } =
-        compiled;
+    let CompiledField {
+        field_type,
+        required,
+        default,
+        values,
+        target,
+        on_delete,
+        public,
+        max_bytes,
+        types,
+        thumbs,
+        read,
+        write,
+        offboard: _,
+    } = compiled;
     let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
     };
@@ -1111,6 +1142,20 @@ fn compile_field(
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
     Ok(Field { field_type, required, default, read, write })
+}
+
+/// Refuses an `offboard` value other than `reassign`, and the option on a field that is not a relation to the core
+/// collection `users`: a transfer writes a user id into the field, so another target would get a wrong row.
+fn check_offboard(field: &Field, option: &str) -> Result<(), String> {
+    const ONLY: &str = "offboard \"reassign\" is only for a relation to the core collection users";
+    if option != "reassign" {
+        return Err(format!("unknown offboard {}; use reassign", shown_key(option)));
+    }
+    match &field.field_type {
+        FieldType::Relation { target, .. } if target.package().is_none() && target.short() == "users" => Ok(()),
+        FieldType::Relation { target, .. } => Err(format!("{ONLY}; this field is a relation to \"{target}\"")),
+        _ => Err(format!("{ONLY}; this field is not a relation")),
+    }
 }
 
 /// The implicit `id` field of every collection. It has no field rules.
@@ -1327,6 +1372,7 @@ impl Schema {
             named.map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
+        let mut offboard = BTreeSet::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_builtin() { short.clone() } else { format!("{package}/{short}") },
@@ -1340,12 +1386,22 @@ impl Schema {
                 message,
             })?;
             let mut fields = BTreeMap::new();
-            for (field_name, field) in compiled_fields {
+            for (field_name, mut field) in compiled_fields {
                 if field_name == "id" {
                     return Err(invalid(&field_name, "id is implicit: every collection has it, and a schema cannot declare it".into()));
                 }
+                let option = field.offboard.take();
                 let field = compile_field(package, &references, &local, &field_name, field)
                     .map_err(|message| references.error(&name, || invalid(&field_name, message)))?;
+                // After `compile_field`: only the resolved target tells a core `users` from a local collection of that name.
+                if let Some(option) = option {
+                    check_offboard(&field, &option).map_err(|message| SchemaError::OffboardField {
+                        collection: name.to_string(),
+                        field: field_name.clone(),
+                        message,
+                    })?;
+                    offboard.insert((name.clone(), field_name.clone()));
+                }
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
@@ -1385,7 +1441,12 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]), app_user_fields: BTreeSet::new() })
+        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]), app_user_fields: BTreeSet::new(), offboard })
+    }
+
+    /// The fields with `offboard: 'reassign'`, in package, table, field order (the built-in package first).
+    pub fn offboard_fields(&self) -> impl Iterator<Item = (&CollectionName, &str)> {
+        self.offboard.iter().map(|(collection, field)| (collection, field.as_str()))
     }
 
     /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
@@ -1509,6 +1570,7 @@ impl Schema {
         }
         self.collections.extend(other.collections);
         self.peers.extend(other.peers);
+        self.offboard.extend(other.offboard);
         Ok(())
     }
 }
