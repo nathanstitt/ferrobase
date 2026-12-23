@@ -77,6 +77,12 @@ The pure rules of the Kotlin modules (`android/src/main/java/**/*Rules.kt`, with
 gradle -p native/android/rules-test test
 ```
 
+The pure rules of the Swift modules (`ios/**/*Rules.swift`, Foundation only) have tests in `ios/rules-test/`. They need only `swiftc` (the Xcode command line tools), not an Xcode project:
+
+```sh
+native/ios/rules-test/run.sh
+```
+
 ## Licence
 
 MIT, as the repository (`../LICENSE`).

@@ -14,6 +14,8 @@ Pod::Spec.new do |s|
 
   # The Swift code of each module. Nitrogen adds its generated files (add_nitrogen_files).
   s.source_files = ['ios/**/*.{swift}']
+  # The CLI tests of the pure rules (a program with its own main) are not part of the app.
+  s.exclude_files = ['ios/rules-test/**']
 
   # Written by nitrogen; it adds the NitroModules dependency, the generated sources and the C++ interop settings.
   load 'nitrogen/generated/ios/FerrobaseNative+autolinking.rb'
