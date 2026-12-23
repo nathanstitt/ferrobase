@@ -628,6 +628,34 @@ async fn rows_of_a_promoted_user_become_hidden() {
     assert!(before.iter().all(|id| root.contains(id)), "the superuser reads them");
 }
 
+/// The page statement checks the reader's own users row again: a manager reader that was made before its user lost the
+/// manager role, was disabled, was deleted or became a superuser reads an empty page (not `forbidden`: the reader was
+/// good when it was made, and the page shows nothing). The twin: before the change the same reader reads the rows.
+#[tokio::test]
+async fn a_reader_whose_user_changed_reads_an_empty_page() {
+    let auth = TestAuth::start(tinycld()).await;
+    auth.make_superuser().await;
+    let member = auth.make_user("member").await;
+    auth.sign_in(&member).await;
+    let query = EventQuery { user: Some(member.id.clone()), ..EventQuery::default() };
+    type Change = fn(&ferrobase_auth::Auth, &str) -> ferrobase_auth::AuthResult<()>;
+    let changes: [(&str, Change); 4] = [
+        ("a role that is not a manager role", |service, id| ferrobase_auth::ops::user_set_role(service, &CLI, id, "member").map(|_| ())),
+        ("disabled", |service, id| ferrobase_auth::ops::user_set_disabled(service, &CLI, id, true).map(|_| ())),
+        ("deleted", |service, id| ferrobase_auth::ops::user_delete(service, &CLI, id)),
+        ("a superuser", |service, id| ferrobase_auth::ops::user_set_superuser(service, &CLI, id, true).map(|_| ())),
+    ];
+    for (name, change) in changes {
+        let manager = auth.make_user("admin").await;
+        let reader = reader_of(&auth, &manager).await.expect("a manager");
+        assert!(!read_all(&auth, &reader, &query).is_empty(), "{name}: the manager reads the member's rows before the change");
+        let id = manager.id.clone();
+        cli(&auth, move |service| change(service, &id)).await;
+        let page = auth.auth().read_events(&reader, query.clone()).expect("a page");
+        assert!(page.events.is_empty() && page.next.is_none(), "{name}: the old reader reads nothing: {page:?}");
+    }
+}
+
 /// The reader of an actor: a superuser (also with an API token), a manager; each other actor is `forbidden`. A reader
 /// that is not a manager of the settings is `forbidden` at the read.
 #[tokio::test]

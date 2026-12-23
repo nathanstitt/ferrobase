@@ -214,14 +214,18 @@ const SUPERUSER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.ses
      ORDER BY e.id DESC LIMIT ?6";
 
 /// The read of a manager: the terms of the manager view. `?7` is the JSON list of the kinds of [`MANAGER_EVENTS`],
-/// `?8` the manager's id, `?9` the JSON list of the roles at or above the manager's role. A role that is not in
-/// `auth.roles`, also the empty role of a deleted user, is below each listed role. The last column is true when the
-/// request fields are another actor's: the actor is not the subject, or the row is marked as a row of an impersonation
-/// session (its own mark: the session row can be gone after the trim).
+/// `?8` the manager's id, `?9` the JSON list of the roles at or above the manager's role, `?10` the manager's role. The
+/// reader's own users row is read again in the same statement: it must still hold that role, with no superuser flag,
+/// not disabled and not deleted, or the page is empty. So a reader that was read before a change of its user cannot
+/// read after the change. A role that is not in `auth.roles`, also the empty role of a deleted user, is below each
+/// listed role. The last column is true when the request fields are another actor's: the actor is not the subject, or
+/// the row is marked as a row of an impersonation session (its own mark: the session row can be gone after the trim).
 const MANAGER_READ: &str = "SELECT e.id, e.at, e.event, e.user, e.actor, e.session, e.api_token, e.ip, e.user_agent, e.detail, \
      (e.actor IS NOT NULL AND e.actor IS NOT e.user) OR e.impersonation = 1 \
      FROM _auth_events e \
-     WHERE (?1 IS NULL OR e.user = ?1) AND (?2 IS NULL OR e.event = ?2) AND (?3 IS NULL OR e.at >= ?3) \
+     WHERE EXISTS (SELECT 1 FROM users r WHERE r.id = ?8 AND r.role = ?10 AND r.superuser = 0 AND r.disabled = 0 \
+         AND r.deleted = 0) \
+     AND (?1 IS NULL OR e.user = ?1) AND (?2 IS NULL OR e.event = ?2) AND (?3 IS NULL OR e.at >= ?3) \
      AND (?4 IS NULL OR e.at < ?4) AND e.id < ?5 \
      AND e.event IN (SELECT value FROM json_each(?7)) \
      AND e.user IS NOT NULL \
@@ -279,7 +283,9 @@ impl Auth {
     /// A page of the audit log for `reader`, newest first by id: at most `query.limit` rows (1 to [`EVENTS_PAGE`])
     /// that pass the filters. A superuser reads each row as stored; a manager reads the manager view (see the module).
     /// The filters are in the SQL, so a page is full when enough rows pass; a `user` outside the view is an empty page.
-    /// The read is one statement in one read transaction.
+    /// The read is one statement in one read transaction. For a manager that statement reads the reader's users row
+    /// again: when that row changed after the reader was made (another role, disabled, deleted, or now a superuser),
+    /// the page is empty.
     ///
     /// # Errors
     ///
@@ -301,7 +307,7 @@ impl Auth {
                 let rank = self.settings.role_rank(role);
                 let kinds = json_list(MANAGER_EVENTS.iter().map(|(name, _)| *name))?;
                 let at_or_above = json_list(self.settings.roles.iter().take(rank.saturating_add(1)).map(String::as_str))?;
-                Some((kinds, id.clone(), at_or_above))
+                Some((kinds, id.clone(), at_or_above, role.clone()))
             }
         };
         let view = manager.is_some();
@@ -326,9 +332,9 @@ impl Auth {
                 };
                 match manager {
                     None => conn.prepare(SUPERUSER_READ)?.query_map(params![user, event, since, until, before, limit + 1], read)?.collect(),
-                    Some((kinds, id, at_or_above)) => conn
+                    Some((kinds, id, at_or_above, role)) => conn
                         .prepare(MANAGER_READ)?
-                        .query_map(params![user, event, since, until, before, limit + 1, kinds, id, at_or_above], read)?
+                        .query_map(params![user, event, since, until, before, limit + 1, kinds, id, at_or_above, role], read)?
                         .collect(),
                 }
             })
