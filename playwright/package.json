@@ -21,7 +21,7 @@
         "@ferrobase/client": "link:../client"
     },
     "devDependencies": {
-        "@playwright/test": "1.65.1",
+        "@playwright/test": "npm:flashwright-test@1.64.1-flashwright.19",
         "@types/node": "^26.6.11",
         "typescript": "^7.0.2"
     }

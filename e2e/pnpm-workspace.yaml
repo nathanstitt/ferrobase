@@ -3,3 +3,10 @@ packages: []
 # dependency for each platform), and pnpm refuses an install that leaves a build script without a decision.
 allowBuilds:
     esbuild: false
+# The exact Flashwright release of `@playwright/test` (an npm alias) was younger than the minimum release age of pnpm
+# (one day) when it was pinned (published 2026-12-22 13:16 UTC). Each entry names one exact version, so no later release
+# skips the age check. Remove these lines with the next version change.
+minimumReleaseAgeExclude:
+    - flashwright-core@1.64.1-flashwright.19
+    - flashwright-test@1.64.1-flashwright.19
+    - flashwright@1.64.1-flashwright.19

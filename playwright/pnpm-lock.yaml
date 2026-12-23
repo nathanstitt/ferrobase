@@ -13,8 +13,8 @@ importers:
         version: link:../client
     devDependencies:
       '@playwright/test':
-        specifier: 1.65.1
-        version: 1.65.1
+        specifier: npm:flashwright-test@1.64.1-flashwright.19
+        version: flashwright-test@1.64.1-flashwright.19
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.12
@@ -23,11 +23,6 @@ importers:
         version: 7.1.2
 
 packages:
-
-  '@playwright/test@1.65.1':
-    resolution: {integrity: sha512-y+NCIRm2LvY4slUVWvGh1nujJ8RF/hEisIsq2mtUPgdQC4L701bq5hZGMhrpeXjACvwvO9tj5dJqhvM6TP9lbw==}
-    engines: {node: '>=20'}
-    hasBin: true
 
   '@types/node@26.6.12':
     resolution: {integrity: sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==}
@@ -158,14 +153,19 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  playwright-core@1.65.1:
-    resolution: {integrity: sha512-hqPpz7blSMPxWVdoeE1yiBSzXsKiVOd2k+kjCvmUywD2GPO2Dd9HfcWnq9NN0GHbNZDFgZ9JfBFr+X5/BLo0qw==}
-    engines: {node: '>=20'}
+  flashwright-core@1.64.1-flashwright.19:
+    resolution: {integrity: sha512-DUUfVTrIYzjSRbKvOp8wuEI9LPMWT7YgYcFww9/ucbxrpwM8upPV95W0gpE0/9ggbLWNv/psWLIJxAHD7h0IoQ==}
+    engines: {node: '>=22.18.0'}
     hasBin: true
 
-  playwright@1.65.1:
-    resolution: {integrity: sha512-vJ1FuoOrNwOKHUIVEvSt3jT1L+wjjDpwhwIstKtfvTh8XIG4FG4bIFuvNdMxi81LGfAhUgUZleVFaOLY4RIUUw==}
-    engines: {node: '>=20'}
+  flashwright-test@1.64.1-flashwright.19:
+    resolution: {integrity: sha512-fe1UNLwsK+x0EO3fZ7CTemPmIWdxYxzdZ6kCG20aot/wo+uZUPHGhLFhmVICHXpVaoR6SbEYPjurCvQG5NeBLw==}
+    engines: {node: '>=22.18.0'}
+    hasBin: true
+
+  flashwright@1.64.1-flashwright.19:
+    resolution: {integrity: sha512-9/mKFzdGrCSmPpzrBAR4qyaymGzpNLrlNz8g+wlewjsIBA4NY1m+UcBrSsjvSc0RRC9jkeg2xHKEgde8OOOuOQ==}
+    engines: {node: '>=22.18.0'}
     hasBin: true
 
   typescript@7.1.2:
@@ -177,10 +177,6 @@ packages:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
 snapshots:
-
-  '@playwright/test@1.65.1':
-    dependencies:
-      playwright: 1.65.1
 
   '@types/node@26.6.12':
     dependencies:
@@ -249,11 +245,15 @@ snapshots:
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
 
-  playwright-core@1.65.1: {}
+  flashwright-core@1.64.1-flashwright.19: {}
 
-  playwright@1.65.1:
+  flashwright-test@1.64.1-flashwright.19:
     dependencies:
-      playwright-core: 1.65.1
+      playwright: flashwright@1.64.1-flashwright.19
+
+  flashwright@1.64.1-flashwright.19:
+    dependencies:
+      playwright-core: flashwright-core@1.64.1-flashwright.19
 
   typescript@7.1.2:
     optionalDependencies:

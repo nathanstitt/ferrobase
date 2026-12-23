@@ -1,1 +1,7 @@
 packages: []
+# As e2e/pnpm-workspace.yaml: the exact Flashwright release was younger than the minimum release age of pnpm when it was
+# pinned. Remove these lines with the next version change.
+minimumReleaseAgeExclude:
+    - flashwright-core@1.64.1-flashwright.19
+    - flashwright-test@1.64.1-flashwright.19
+    - flashwright@1.64.1-flashwright.19
