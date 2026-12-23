@@ -1,5 +1,8 @@
 package com.margelo.nitro.ferrobase
 
+import com.margelo.nitro.ferrobase.DownloadRules.Hop
+import com.margelo.nitro.ferrobase.DownloadRules.Origin
+import com.margelo.nitro.ferrobase.DownloadRules.ProgressGate
 import java.net.URI
 import kotlin.test.Test
 import kotlin.test.assertEquals

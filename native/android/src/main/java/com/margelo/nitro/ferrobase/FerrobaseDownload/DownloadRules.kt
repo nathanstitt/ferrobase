@@ -31,12 +31,14 @@ enum class DownloadErrorCode {
 class DownloadException(val code: DownloadErrorCode, text: String, cause: Throwable? = null) :
     Exception("${code.name}: $text", cause)
 
-data class Origin(val scheme: String, val host: String, val port: Int)
-
-// One request of a download: its URL, the caller headers that it sends, and the count of redirects before it.
-data class Hop<H>(val url: URI, val headers: List<H>, val redirects: Int)
-
+// All Kotlin code of the pod is in one package, so the types of these rules are nested in DownloadRules: a later
+// module cannot clash with them.
 object DownloadRules {
+    data class Origin(val scheme: String, val host: String, val port: Int)
+
+    // One request of a download: its URL, the caller headers that it sends, and the count of redirects before it.
+    data class Hop<H>(val url: URI, val headers: List<H>, val redirects: Int)
+
     const val MAX_REDIRECTS = 10
     const val MAX_NAME_BYTES = 255
     const val PROGRESS_BYTES = 256L * 1024
@@ -273,23 +275,23 @@ object DownloadRules {
             codePoint < 0x10000 -> 3
             else -> 4
         }
-}
 
-// Says when to call onProgress: at most once for each 256 KiB, or for each whole percent when the total is known.
-// The caller also calls onProgress once at the end.
-class ProgressGate(private val total: Long) {
-    private var lastBytes = 0L
-    private var lastPercent = 0L
+    // Says when to call onProgress: at most once for each 256 KiB, or for each whole percent when the total is
+    // known. The caller also calls onProgress once at the end.
+    class ProgressGate(private val total: Long) {
+        private var lastBytes = 0L
+        private var lastPercent = 0L
 
-    fun shouldReport(received: Long): Boolean {
-        val percent = if (total > 0) received * 100 / total else 0L
-        val byBytes = received - lastBytes >= DownloadRules.PROGRESS_BYTES
-        val byPercent = total > 0 && percent > lastPercent
-        if (!byBytes && !byPercent) {
-            return false
+        fun shouldReport(received: Long): Boolean {
+            val percent = if (total > 0) received * 100 / total else 0L
+            val byBytes = received - lastBytes >= PROGRESS_BYTES
+            val byPercent = total > 0 && percent > lastPercent
+            if (!byBytes && !byPercent) {
+                return false
+            }
+            lastBytes = received
+            lastPercent = maxOf(lastPercent, percent)
+            return true
         }
-        lastBytes = received
-        lastPercent = maxOf(lastPercent, percent)
-        return true
     }
 }
