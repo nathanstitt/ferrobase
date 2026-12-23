@@ -408,7 +408,8 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     }
     drop(stop);
     // G40: each listener runs in its own task, so a long turn of the loop (a synchronous step of a batch) does not stop
-    // new connections. The guard ends each task at the end of the command; the stop closed its socket before that.
+    // new connections. The guard aborts each listener task when the command returns, on each path out (also on an
+    // error or a panic of the loop). On a normal stop, `close_listener` closed each socket before that.
     let listeners: Vec<_> = served.into_iter().map(ferrobase_log::spawn).collect();
     let _listeners_end = EndAtDrop(listeners.iter().map(tokio::task::JoinHandle::abort_handle).collect());
     let first_signal = {
@@ -426,7 +427,12 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         tracing::info!("stopping: the listeners are closed");
     };
     tokio::select! {
-        (ended, _, _) = futures_util::future::select_all(listeners) => {
+        (ended, _, others) = futures_util::future::select_all(listeners) => {
+            // One listener ended: abort the others first, so that no listener accepts a connection while the backend
+            // stops.
+            for other in &others {
+                other.abort();
+            }
             // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
             // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
             // serve loop has no exit today, so only a panic of a listener task reaches this branch.)
