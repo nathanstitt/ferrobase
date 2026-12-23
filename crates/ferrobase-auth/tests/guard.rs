@@ -507,6 +507,40 @@ fn raw_sql_cannot_set_deleted() {
     assert!(exists(&db, "ann") && exists(&db, "eve"));
 }
 
+/// The package-sessions design, R10: `demo_package` is a guarded column (spec 5.5), so only auth marks a demo user. An
+/// app write (on the writer and raw SQL of server code, both outside the auth scope) cannot set it on an update (the
+/// guard names `users.demo_package`) or on an insert (`auth_column`). The positive controls: an insert with no marker
+/// passes outside the scope, and an update in the scope sets it.
+#[test]
+fn server_code_cannot_write_demo_package() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    refused_with(&db, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &[&id("mallory")], "users.demo_package");
+    let error = server_sql(&db, "UPDATE users SET demo_package = 'demo' WHERE id = ?", &[&id("mallory")]).expect_err("raw SQL");
+    assert!(error.contains("auth guard") && error.contains("users.demo_package"), "{error}");
+    let error = raw(&db, "INSERT INTO users (id, demo_package) VALUES (?1, 'demo')", &[&id("eve")]).expect_err("an insert on the writer");
+    assert!(error.contains("auth_column"), "{error}");
+    let error =
+        server_sql(&db, "INSERT INTO users (id, demo_package) VALUES (?, 'demo')", &[&id("eve")]).expect_err("an insert of raw SQL");
+    assert!(error.contains("auth_column"), "{error}");
+    assert!(!exists(&db, "eve"));
+    let marker = |db: &Database| {
+        let mallory = id("mallory");
+        db.auth_read(move |c| c.query_row("SELECT demo_package FROM users WHERE id = ?1", [mallory], |r| r.get::<_, Option<String>>(0)))
+            .expect("read")
+    };
+    assert_eq!(marker(&db), None);
+    assert_eq!(given(&changes), []);
+    raw(&db, "INSERT INTO users (id, demo_package) VALUES (?1, NULL)", &[&id("ann")]).expect("no marker outside the scope");
+    let mallory = id("mallory");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute("UPDATE users SET demo_package = 'demo' WHERE id = ?1", [mallory])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("the marker in the scope");
+    assert_eq!(marker(&db).as_deref(), Some("demo"));
+}
+
 /// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
 /// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
 /// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive

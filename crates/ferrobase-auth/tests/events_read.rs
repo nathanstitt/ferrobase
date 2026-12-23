@@ -449,6 +449,9 @@ const SUPERUSER_ONLY: &[&str] = &[
     "setup.locked",
     "mail.failed",
     "mail.dropped",
+    // The package-sessions plan, D10: superuser-only until the owner rules (fail closed).
+    "user.demo_set",
+    "user.demo_cleared",
 ];
 
 /// The table `MANAGER_EVENTS` of the design, written again here.
@@ -891,6 +894,10 @@ async fn manager_payloads_hold_no_secret() {
     auth.clock().advance(Duration::from_secs(31));
     let reused = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(reused.status, 401, "{reused:?}");
+
+    // session.package_start: the route of a package starts a session of x (the package-sessions design).
+    let package = auth.package_session(&x, "demo", "a visit", ferrobase_auth::package_sessions::Proof::Email).await;
+    secrets.of(&serde_json::to_value(&package).expect("the answer as JSON"));
 
     // mfa.enabled: an enrolment in a session.
     let signed = auth.sign_in(&x).await;

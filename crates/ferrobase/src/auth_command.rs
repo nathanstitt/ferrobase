@@ -136,6 +136,22 @@ pub enum AuthCommand {
         #[arg(long)]
         off: bool,
     },
+    /// Set or clear the demo marker of a user: the one package whose route can start a session of the user with no proof.
+    #[command(group(ArgGroup::new("marker").required(true).args(["package", "clear"])))]
+    SetDemo {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The package name.
+        #[arg(long)]
+        package: Option<String>,
+        /// Clear the marker.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Disable a user: each session ends.
     Disable {
         /// The data directory and the output.
@@ -448,6 +464,7 @@ impl AuthCommand {
             | AuthCommand::SetPassword { common, .. }
             | AuthCommand::SetRole { common, .. }
             | AuthCommand::SetSuperuser { common, .. }
+            | AuthCommand::SetDemo { common, .. }
             | AuthCommand::Disable { common, .. }
             | AuthCommand::Enable { common, .. }
             | AuthCommand::DeleteUser { common, .. }
@@ -570,6 +587,8 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         }
         AuthCommand::SetRole { user, role, .. } => Ok(("user.set_role".into(), json!({"user": user, "role": role}))),
         AuthCommand::SetSuperuser { user, on, .. } => Ok(("user.set_superuser".into(), json!({"user": user, "on": on}))),
+        // `--clear` sends no package: the op clears the marker. Clap takes exactly one of the two flags.
+        AuthCommand::SetDemo { user, package, .. } => Ok(("user.set_demo".into(), json!({"user": user, "package": package}))),
         AuthCommand::Disable { user, .. } => user_op("user.disable", user),
         AuthCommand::Enable { user, .. } => user_op("user.enable", user),
         AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),

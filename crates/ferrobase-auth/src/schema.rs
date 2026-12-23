@@ -49,7 +49,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
 const TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS "_credentials" (
     "user" TEXT PRIMARY KEY NOT NULL, "email" TEXT, "username" TEXT, "password" TEXT, "password_at" INTEGER NOT NULL,
-    "lost_method_at" INTEGER
+    "lost_method_at" INTEGER, "package_made_at" INTEGER
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_credentials_email" ON "_credentials" ("email");
 CREATE UNIQUE INDEX IF NOT EXISTS "_credentials_username" ON "_credentials" ("username");
@@ -213,7 +213,8 @@ BEGIN SELECT RAISE(ABORT, 'last_owner'); END"#,
     (
         "users_auth_columns_insert",
         r#"CREATE TRIGGER "users_auth_columns_insert" BEFORE INSERT ON "users"
-WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NEW."username" IS NOT NULL OR NEW."deleted" = 1)
+WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NEW."username" IS NOT NULL OR NEW."deleted" = 1
+  OR NEW."demo_package" IS NOT NULL)
  AND ferrobase_auth_scope() = 0
 BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
     ),
@@ -356,8 +357,9 @@ const CORE_TABLE_TRIGGERS: &[(&str, &str)] = &[
 pub const AUTH_GUARD: AuthGuard = AuthGuard {
     private_tables: PRIVATE_TABLES,
     // Sign-in reads the names in `_credentials`, so only auth writes `email` and `username`, in both tables at once. Only
-    // the delete op of auth sets `deleted` (spec 6a).
-    users_columns: &["superuser", "disabled", "email", "username", "deleted"],
+    // the delete op of auth sets `deleted` (spec 6a). Only auth sets the demo marker `demo_package` (the package-sessions
+    // design, R10): it lets the route of a package start a session with no proof.
+    users_columns: &["superuser", "disabled", "email", "username", "deleted", "demo_package"],
     changes_table: "_auth_changes",
     marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,
@@ -452,6 +454,17 @@ pub fn install(db: &Database) -> AuthResult<()> {
         )?;
         if !packaged {
             return Err(WriteError::Storage("the table _sessions has an older shape (no package); start with a new data directory".into()));
+        }
+        // A user that a package made has no password and the mark `package_made_at`, which makes it no pending invite.
+        let package_made: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo('_credentials') WHERE name = 'package_made_at' AND type = 'INTEGER')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !package_made {
+            return Err(WriteError::Storage(
+                "the table _credentials has an older shape (no package_made_at); start with a new data directory".into(),
+            ));
         }
         drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {

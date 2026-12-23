@@ -1927,7 +1927,7 @@ async function seedAsk(P, op, fields) {
 function seedUserFields(user) {
     if (user === null || typeof user !== 'object') throw new TypeErrorConstructor('ctx.users.create: the user must be an object')
     const fields = {}
-    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'id']
+    const names = ['email', 'role', 'password', 'name', 'username', 'superuser', 'demo', 'id']
     for (let i = 0; i < names.length; i++) {
         const value = user[names[i]]
         if (value !== undefined) defineValue(fields, names[i], value)

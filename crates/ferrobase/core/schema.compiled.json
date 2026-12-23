@@ -160,6 +160,30 @@
           "type": "bool",
           "required": true,
           "default": false
+        },
+        "demo_package": {
+          "type": "text",
+          "required": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
         }
       },
       "indexes": [],

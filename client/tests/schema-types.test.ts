@@ -373,6 +373,7 @@ describe('part 1b: field rules, inList and exists', () => {
             disabled?: boolean
             superuser?: boolean
             deleted: boolean
+            demo_package?: string | null
         }>()
     })
 
@@ -391,6 +392,7 @@ describe('part 1b: field rules, inList and exists', () => {
             disabled?: boolean
             superuser?: boolean
             deleted: boolean
+            demo_package?: string | null
             nickname?: string | null
             metadata?: unknown
         }>()

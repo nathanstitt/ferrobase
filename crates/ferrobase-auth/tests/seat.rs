@@ -12,7 +12,7 @@ use std::{
 };
 
 use ferrobase_auth::{
-    ops::{SeedUserValues, UserCreate, seed_user_reset, user_create_as},
+    ops::{SeedDemoUser, SeedUserValues, UserCreate, seed_demo_user_create, seed_user_reset, user_create_as},
     service::Actor,
     test_support::{NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
 };
@@ -302,7 +302,7 @@ async fn a_seed_create_and_a_seed_reset_are_checked() {
         username: None,
         role: "member".to_string(),
         superuser: false,
-        password: Zeroizing::new("seed-password".to_string()),
+        password: Some(Zeroizing::new("seed-password".to_string())),
     };
     let before = snapshot(&auth);
     let error = user_create_as(auth.auth(), &Actor::System, create(), SeatKind::Seed).await.expect_err("refused");
@@ -325,6 +325,57 @@ async fn a_seed_create_and_a_seed_reset_are_checked() {
     assert!(!disabled(&auth, &seeded.id));
     let once = [(SeatKind::Seed, SeatActor::System), (SeatKind::Enable, SeatActor::System)];
     assert_eq!(kinds_and_actors(&script), [once.clone(), once].concat());
+}
+
+/// A seed demo user with no password (the package-sessions plan, Task 5; ruling 7 of the seat refusal): the insert gives
+/// the kind `seed` and the seeding package as the actor. A refusal keeps the code and the message and writes nothing.
+/// With a free seat the user has the marker of the package, no password, the mark `package_made_at`, and one event
+/// `user.demo_set` with the actor `system`.
+#[tokio::test]
+async fn a_seed_demo_user_is_checked_with_the_package_actor() {
+    let auth = TestAuth::start(tinycld()).await;
+    let (script, refuse) = switch();
+    auth.database().attach_seat_code(script.source());
+    let package = ferrobase_data::PackageName::parse("demo").expect("a package name");
+    let demo = || SeedDemoUser {
+        id: test_id("demo seed"),
+        email: "demo@example.test".to_string(),
+        name: Some("Demo".to_string()),
+        username: None,
+        role: "guest".to_string(),
+    };
+    let before = snapshot(&auth);
+    let error = seed_demo_user_create(auth.auth(), &package, demo()).await.expect_err("refused");
+    assert_eq!((error.code, error.status, error.message.as_str()), ("seat_refused", 402, PLAN_FULL));
+    assert_eq!(snapshot(&auth), before, "a refused seed writes nothing");
+    refuse.store(false, Ordering::SeqCst);
+    let user = seed_demo_user_create(auth.auth(), &package, demo()).await.expect("a free seat");
+    assert_eq!(user.id, test_id("demo seed"));
+    let once = (SeatKind::Seed, SeatActor::Package(package.clone()));
+    assert_eq!(kinds_and_actors(&script), [once.clone(), once]);
+    let id = user.id.clone();
+    let (marker, password, made): (Option<String>, Option<String>, Option<i64>) = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT u.demo_package, c.password, c.package_made_at FROM users u JOIN _credentials c ON c.user = u.id WHERE u.id = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .expect("the rows");
+    assert_eq!((marker.as_deref(), password), (Some("demo"), None));
+    assert!(made.is_some(), "the mark package_made_at");
+    let events: Vec<(String, Option<String>, Value)> =
+        auth.events().into_iter().map(|event| (event.event, event.actor, event.detail)).collect();
+    assert_eq!(events, [("user.demo_set".to_string(), Some("system".to_string()), json!({"package": "demo"}))]);
+    // The mark makes the user active, not a pending invite: R41 is `conflict`. No password signs in.
+    let owner = auth.make_user("owner").await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let again = auth.http().with_bearer(&token).post(&format!("/api/auth/admin/users/{}/invite", user.id), &json!({})).await;
+    assert_eq!((code(&again).0, code(&again).1.as_str()), (409, "conflict"), "{again:?}");
+    let sign_in = auth.http().post("/api/auth/sign-in", &json!({"name": "demo@example.test", "password": "any password at all"})).await;
+    assert_eq!((code(&sign_in).0, code(&sign_in).1.as_str()), (401, "invalid_credentials"), "{sign_in:?}");
 }
 
 /// R43: an enable, a role change and a superuser grant are each checked with their kind and the admin as the actor. A

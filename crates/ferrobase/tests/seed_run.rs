@@ -168,6 +168,108 @@ fn the_spec_seed_password_passes_the_rules() {
     assert_eq!(good["ok"], true, "{good}");
 }
 
+/// The fixture after a fresh run, with the roles `owner` (the first role), `member` and `guest` for the next runs: the
+/// default first role is the first of `auth.roles`, and a demo user cannot have it.
+fn seeded_with_guests() -> (tempfile::TempDir, tempfile::TempDir) {
+    let (app, dir) = seeded();
+    common::seed::write_private(&dir.path().join("ferrobase.toml"), "[auth]\nroles = [\"owner\", \"member\", \"guest\"]\n");
+    (app, dir)
+}
+
+/// The text of a seed of the package `demo` that runs each call of `calls` (a `ctx.users.create` argument) and records
+/// `c:ok` or `c:` with the code and the message of the refusal ([`report_lines`] finds the note by its `:`).
+fn demo_creating_seed(calls: &[&str]) -> String {
+    let lines: String = calls
+        .iter()
+        .map(|call| {
+            format!(
+                "    try {{ await ctx.users.create({call}); out.push('c:ok') }} catch (error) {{ const e = error as {{ code?: string, message?: string }}; out.push('c:' + String(e.code) + ' ' + String(e.message)) }}\n"
+            )
+        })
+        .collect();
+    format!(
+        "import {{ defineSeed }} from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {{\n\
+            const out: string[] = []\n\
+        {lines}    await ctx.put('demo/notes', {{ id: ctx.id('r'), title: out.join('\\n') }})\n\
+        }})\n"
+    )
+}
+
+/// The `user.demo_set` events, as (user, actor, package).
+fn demo_set_events(db: &Path) -> Vec<(String, String, String)> {
+    table(db, "_auth_events")
+        .into_iter()
+        .filter(|row| row["event"] == "user.demo_set")
+        .map(|row| {
+            let detail: serde_json::Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+            let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+            (text(&row["user"]), text(&row["actor"]), text(&detail["package"]))
+        })
+        .collect()
+}
+
+/// The package-sessions design, R10: `ctx.users.create({..., demo: true})` marks the user with the seed's own package;
+/// a `demo` that is not a boolean is `invalid_request`. One event `user.demo_set`, with the actor `system`.
+#[test]
+fn a_seed_marks_its_own_package() {
+    let (app, dir) = seeded_with_guests();
+    let db = db_of(dir.path());
+    let seed = demo_creating_seed(&[
+        "{ email: 'gus@example.test', role: 'guest', password: 'seed-password', demo: true }",
+        "{ email: 'oz@example.test', role: 'guest', password: 'seed-password', demo: 'other' }",
+    ]);
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let lines = report_lines(&db);
+    assert_eq!(lines[0], "c:ok", "{lines:?}");
+    assert!(lines[1].starts_with("c:invalid_request ") && lines[1].contains("demo is true or false"), "{lines:?}");
+    let gus = seed_user_id("gus@example.test");
+    assert_eq!(row(&db, "users", &gus).unwrap()["demo_package"], "demo");
+    assert!(row(&db, "users", &seed_user_id("oz@example.test")).is_none(), "the refused user is not made");
+    assert_eq!(demo_set_events(&db), [(gus.clone(), "system".to_string(), "demo".to_string())]);
+    // A rerun changes nothing: no second event.
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(demo_set_events(&db).len(), 1, "a rerun writes no event");
+}
+
+/// The package-sessions design, R10 (controller ruling): with `demo: true` a seed may give no password. The user has no
+/// password and the mark `package_made_at`, so it is not a pending invite: `create-user --invite` with its values gives
+/// no invite token. With no `demo`, the password is still required (`invalid_request`).
+#[test]
+fn a_demo_seed_user_needs_no_password() {
+    let (app, dir) = seeded_with_guests();
+    let db = db_of(dir.path());
+    let seed = demo_creating_seed(&[
+        "{ email: 'gus@example.test', role: 'guest', name: 'Gus', demo: true }",
+        "{ email: 'oz@example.test', role: 'guest', name: 'Oz' }",
+    ]);
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let lines = report_lines(&db);
+    assert_eq!(lines[0], "c:ok", "{lines:?}");
+    assert!(lines[1].starts_with("c:invalid_request "), "{lines:?}");
+    let gus = seed_user_id("gus@example.test");
+    assert_eq!(row(&db, "users", &gus).unwrap()["demo_package"], "demo");
+    let credentials = table(&db, "_credentials").into_iter().find(|row| row["user"] == gus.as_str()).unwrap();
+    assert!(credentials["password"].is_null(), "{credentials:?}");
+    assert!(credentials["package_made_at"].as_i64().is_some(), "{credentials:?}");
+    assert!(row(&db, "users", &seed_user_id("oz@example.test")).is_none());
+    assert_eq!(demo_set_events(&db).len(), 1);
+    let again = common::auth_json(
+        dir.path(),
+        &["create-user", "--id", &gus, "--email", "gus@example.test", "--name", "Gus", "--role", "guest", "--invite"],
+        "",
+    );
+    assert_eq!((again["ok"].as_bool(), again["result"]["created"].as_bool()), (Some(true), Some(false)), "{again}");
+    assert!(again["result"].get("invite").is_none(), "an active user gets no invite token: {again}");
+    // A rerun of the seed keeps the user as it is: no password, no second event.
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    let credentials = table(&db, "_credentials").into_iter().find(|row| row["user"] == gus.as_str()).unwrap();
+    assert!(credentials["password"].is_null(), "{credentials:?}");
+    assert_eq!(demo_set_events(&db).len(), 1, "a rerun writes no event");
+}
+
 /// An in-place run of `app` on the database of `dir`.
 fn in_place(app: &Path, dir: &Path, env: &str) -> std::process::Output {
     run(&mut seed_command(app, dir, env, &["--in-place"]))

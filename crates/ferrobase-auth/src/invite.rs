@@ -119,10 +119,12 @@ fn invalid_request(message: &str) -> AuthError {
 }
 
 /// True when the user `id` accepted the invite: a password or a provider identity (spec 16.1), or the mark of a forced
-/// remove of the user's last provider (`lost_method_at`, the ruling after Task 32).
+/// remove of the user's last provider (`lost_method_at`, the ruling after Task 32). A user that a package or a demo seed
+/// made with no password (`package_made_at`, the package-sessions design) is active too: it was never invited.
 pub(crate) fn active(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT coalesce((SELECT password IS NOT NULL OR lost_method_at IS NOT NULL FROM _credentials WHERE user = ?1), 0) \
+        "SELECT coalesce((SELECT password IS NOT NULL OR lost_method_at IS NOT NULL OR package_made_at IS NOT NULL \
+         FROM _credentials WHERE user = ?1), 0) \
          OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = ?1)",
         [id],
         |row| row.get(0),

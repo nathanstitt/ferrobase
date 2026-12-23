@@ -263,6 +263,34 @@ fn an_older_events_table_stops_install() {
     install(&db).expect("a new database installs");
 }
 
+/// The package-sessions plan, Task 5: a `_credentials` of the older shape (no `package_made_at`) stops `install` with
+/// `storage`; no `ALTER TABLE` adds the column. The positive control: a new database installs and has the column.
+#[test]
+fn an_older_credentials_table_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_credentials\" (\"user\" TEXT PRIMARY KEY NOT NULL, \"email\" TEXT, \"username\" TEXT, \
+         \"password\" TEXT, \"password_at\" INTEGER NOT NULL, \"lost_method_at\" INTEGER) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _credentials stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _credentials has an older shape (no package_made_at); start with a new data directory"),
+        "{error:?}"
+    );
+    let shape = columns(&db, "_credentials");
+    assert!(!shape.iter().any(|(name, _, _)| name == "package_made_at"), "no column is added: {shape:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
+    let names: BTreeSet<String> = columns(&db, "_credentials").into_iter().map(|(name, _, _)| name).collect();
+    assert!(names.contains("package_made_at"), "{names:?}");
+}
+
 /// The package-sessions plan, Task 1: a `_sessions` of the older shape (no `package`) stops `install` with `storage`;
 /// no `ALTER TABLE` adds the column. The positive control: a new database installs and has the column.
 #[test]
@@ -566,7 +594,7 @@ macro_rules! user_table {
 }
 
 const USER_TABLES: &[(&str, &str, &str)] = &[
-    user_table!("_credentials", "?1, ?2, ?3, ?4, ?5, ?6"),
+    user_table!("_credentials", "?1, ?2, ?3, ?4, ?5, ?6, ?7"),
     user_table!("_auth_tokens", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8"),
     user_table!("_pending", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8"),
     user_table!("_otp", "?1, ?2, ?3, ?4, ?5, ?6, ?7"),

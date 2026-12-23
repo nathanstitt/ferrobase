@@ -92,9 +92,16 @@ const LATER_ROUTES: [(&str, &str, &str); 3] =
 const LATER_EVENTS: [&str; 3] = ["app_password.created", "app_password.revoked", "basic_signin"];
 
 /// The control ops that later specs add to the 22 of spec 26.2 (plan dav-1a, ruling 13; the remote CLI spec, the
-/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1).
-const LATER_OPS: [&str; 6] =
-    ["app_password.list", "app_password.revoke", "api_token.create", "api_token.list", "api_token.revoke", "user.password_reset_link"];
+/// command `ferrobase auth api-token`; plan 9-2, ruling 30 and owner answer Q1; the package-sessions plan, Task 5).
+const LATER_OPS: [&str; 7] = [
+    "app_password.list",
+    "app_password.revoke",
+    "api_token.create",
+    "api_token.list",
+    "api_token.revoke",
+    "user.password_reset_link",
+    "user.set_demo",
+];
 
 /// Spec 12 and plan Task 36 `routes_table_is_the_spec`: `ROUTES` has 56 rows, R1 to R56: the method and the path of
 /// spec 12 for R1 to R53, and of [`LATER_ROUTES`] for R54 to R56.
@@ -633,6 +640,9 @@ async fn scripted_run() -> (TestAuth, Seen) {
     let package = serde_json::to_value(&package).expect("the answer as JSON");
     seen.session(&package);
     assert_eq!(seen.post(&http.clone().with_bearer(&access(&package)), "/api/auth/sign-out", json!({})).await.status, 204);
+    // The demo marker of the package (user.demo_set, user.demo_cleared), set and cleared with the CLI op.
+    seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": "demo"})).await;
+    seen.control(&auth, "user.set_demo", json!({"user": package_user.id, "package": null})).await;
 
     // A provider with a stored client secret (provider.changed), a link (identity.linked), its removal
     // (identity.unlinked), and the removal of the provider (provider.removed).

@@ -173,8 +173,8 @@ pub enum StepUp {
     Always,
     /// At a call with a bearer, not at a call with a pending step (R25, R26).
     WithBearer,
-    /// At a call whose body has this field (R43 `superuser`).
-    Field(&'static str),
+    /// At a call whose body has one of these fields (R43 `superuser` and `demoPackage`; decision D6).
+    Fields(&'static [&'static str]),
     /// At a call whose body has the field with this text (R34 `purpose` `link`).
     FieldIs(&'static str, &'static str),
 }
@@ -465,7 +465,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limited: LimitedKinds::No,
         // The answer is the whole user row, also its fields that the patch did not name.
         api_token: ApiTokenUse::ReadAdmin,
-        step_up: StepUp::Field("superuser"),
+        step_up: StepUp::Fields(&["superuser", "demoPackage"]),
     },
     // R44 also needs step-up, so an API token never calls it (spec 12.7).
     RouteInfo {

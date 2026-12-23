@@ -70,6 +70,8 @@ const CORE_COMPILED = {
                 superuser: { type: 'bool', required: true, default: false, read: PRIVATE },
                 // Spec 1c, section 6a (Q1): no field rule, so each signed-in user reads it, as `id` and `name`.
                 deleted: { type: 'bool', required: true, default: false },
+                // The package-sessions design, T3: the demo marker is private, as `role`.
+                demo_package: { type: 'text', required: false, read: PRIVATE },
             },
             indexes: [],
             rules: { read: {}, create: null, update: null, delete: null },
@@ -1209,11 +1211,12 @@ describe('the JSON form of the compiled schema (format 6)', () => {
             'disabled',
             'superuser',
             'deleted',
+            'demo_package',
         ])
         // The server fills the marker of each private field's read rule and of each write rule of the 2 group
         // collections; the marker is in no other place.
         const text = JSON.stringify(ferrobaseSchema.compiled)
-        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6 + 2 * 3)
+        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(7 + 2 * 3)
     })
 
     it('a rule with no JSON form fails with the collection and the rule in the message', () => {

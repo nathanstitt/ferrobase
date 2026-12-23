@@ -595,7 +595,8 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
             "0004_users_auth.sql",
             "0005_groups.sql",
             "0006_app_passwords.sql",
-            "0007_users_deleted.sql"
+            "0007_users_deleted.sql",
+            "0008_users_demo_package.sql"
         ]
     );
     // The example also has `drive`, which comes after its peers `dav` and `notes` in the order.

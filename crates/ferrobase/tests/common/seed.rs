@@ -154,6 +154,7 @@ pub fn table(db: &Path, table: &str) -> Vec<Map<String, Value>> {
         "_jobs" => "SELECT * FROM _jobs ORDER BY id",
         "_seeded" => "SELECT * FROM _seeded ORDER BY id, package, env",
         "_seed_runs" => "SELECT * FROM _seed_runs ORDER BY env, run",
+        "_auth_events" => "SELECT * FROM _auth_events ORDER BY id",
         other => panic!("no static statement for the table {other}"),
     };
     rows(&conn, text)

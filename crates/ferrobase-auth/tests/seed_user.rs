@@ -23,7 +23,7 @@ fn values(email: &str, role: &str) -> SeedUserValues {
         username: None,
         role: role.to_string(),
         superuser: false,
-        password: Zeroizing::new(PASSWORD.to_string()),
+        password: Some(Zeroizing::new(PASSWORD.to_string())),
     }
 }
 
@@ -128,7 +128,7 @@ async fn refusals() {
     different.username = Some("annie".to_string());
     assert_eq!(seed_user_reset(auth.auth(), &user.id, different).await.expect_err("another username").code, "conflict");
     let mut weak = values("ann@example.test", "member");
-    weak.password = Zeroizing::new("password".to_string());
+    weak.password = Some(Zeroizing::new("password".to_string()));
     assert_eq!(seed_user_reset(auth.auth(), &user.id, weak).await.expect_err("a weak password").code, "weak_password");
     assert_eq!(
         seed_user_reset(auth.auth(), &user.id, values("not an email", "member")).await.expect_err("bad email").code,

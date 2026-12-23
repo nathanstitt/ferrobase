@@ -4,11 +4,13 @@
 use std::collections::BTreeSet;
 
 use ferrobase_auth::{
+    AuthResult,
     http::{LimitedKinds, ROUTES, StepUp, guard::BODY_LIMIT},
     package_sessions::{Proof, check_reason},
-    service::SessionAnswer,
-    test_support::{HttpClient, Reply, SettingsPatch, TestAuth},
+    service::{Actor, SessionAnswer},
+    test_support::{HttpClient, Reply, SettingsPatch, TestAuth, TestUser},
 };
+use ferrobase_data::PackageName;
 use serde_json::{Value, json};
 
 /// The error code of `reply`; empty for an answer with no JSON error (such as 204).
@@ -222,4 +224,167 @@ fn reason_limits() {
     // 200 bytes of two-byte characters pass; one more byte does not.
     assert!(check_reason(&"é".repeat(100)).is_ok());
     assert!(check_reason(&format!("{}a", "é".repeat(100))).is_err());
+}
+
+/// The settings of the demo marker tests: `admin` is the one manager role and `owner` is `auth.firstRole`, so a superuser,
+/// a manager and the first role are three separate targets.
+fn demo_settings() -> SettingsPatch {
+    SettingsPatch::default().set("auth.roles", "owner,admin,member,guest").set("auth.managerRoles", "admin").set("auth.firstRole", "owner")
+}
+
+/// [`ferrobase_auth::service::Auth::set_demo_package`] of `actor` on the user `id`, on a blocking thread.
+async fn set_demo(auth: &TestAuth, actor: &Actor, id: &str, package: Option<&str>) -> AuthResult<()> {
+    let (service, actor, id) = (auth.auth().clone(), actor.clone(), id.to_string());
+    let package = package.map(|name| PackageName::parse(name).expect("a package name"));
+    ferrobase_spawn::spawn_blocking(move || service.set_demo_package(&actor, &id, package.as_ref())).await.expect("the call ends")
+}
+
+/// The demo marker of the user `id`.
+fn marker(auth: &TestAuth, id: &str) -> Option<String> {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT demo_package FROM users WHERE id = ?1", [&id], |row| row.get(0)))
+        .expect("the user row")
+}
+
+/// The events `user.demo_set` and `user.demo_cleared`, as (event, user, actor, detail).
+fn demo_events(auth: &TestAuth) -> Vec<(String, Option<String>, Option<String>, Value)> {
+    auth.events()
+        .into_iter()
+        .filter(|event| event.event.starts_with("user.demo_"))
+        .map(|event| (event.event, event.user, event.actor, event.detail))
+        .collect()
+}
+
+/// R10: `set_demo_package` refuses a superuser, a manager and the first role (`invalid_target`) and a package actor
+/// (`forbidden`), and writes no event for a refusal. On a member it sets the marker with one `user.demo_set`; a call
+/// that changes nothing writes no event; a change to another package writes `user.demo_cleared` then `user.demo_set`;
+/// `None` clears it with one `user.demo_cleared` of the old package.
+#[tokio::test]
+async fn set_demo_package_refuses_managers_and_superusers() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let cli = Actor::Cli { uid: 0 };
+    let superuser = auth.make_superuser().await;
+    let manager = auth.make_user("admin").await;
+    let owner = auth.make_user("owner").await;
+    for (name, target) in [("a superuser", &superuser), ("a manager", &manager), ("the first role", &owner)] {
+        let refused = set_demo(&auth, &cli, &target.id, Some("demo")).await.expect_err(name);
+        assert_eq!((refused.code, refused.status), ("invalid_target", 422), "{name}");
+        assert_eq!(marker(&auth, &target.id), None, "{name}");
+    }
+    let member = auth.make_user("member").await;
+    let package = Actor::Package { name: "demo".into() };
+    let refused = set_demo(&auth, &package, &member.id, Some("demo")).await.expect_err("a package actor");
+    assert_eq!(refused.code, "forbidden");
+    let missing = set_demo(&auth, &cli, &ferrobase_data::test_id("nobody"), Some("demo")).await.expect_err("no such user");
+    assert_eq!(missing.code, "not_found");
+    assert_eq!(demo_events(&auth), [], "no event for a refused call");
+
+    set_demo(&auth, &cli, &member.id, Some("demo")).await.expect("a member");
+    assert_eq!(marker(&auth, &member.id).as_deref(), Some("demo"));
+    let set = ("user.demo_set".to_string(), Some(member.id.clone()), Some("cli".to_string()), json!({"package": "demo", "uid": 0}));
+    assert_eq!(demo_events(&auth), std::slice::from_ref(&set));
+    set_demo(&auth, &cli, &member.id, Some("demo")).await.expect("the same package again");
+    assert_eq!(demo_events(&auth).len(), 1, "a call that changes nothing writes no event");
+    set_demo(&auth, &cli, &member.id, Some("other")).await.expect("another package");
+    assert_eq!(marker(&auth, &member.id).as_deref(), Some("other"));
+    let event = |name: &str, package: &str| {
+        (name.to_string(), Some(member.id.clone()), Some("cli".to_string()), json!({"package": package, "uid": 0}))
+    };
+    assert_eq!(demo_events(&auth), [set.clone(), event("user.demo_cleared", "demo"), event("user.demo_set", "other")]);
+    set_demo(&auth, &cli, &member.id, None).await.expect("a clear");
+    assert_eq!(marker(&auth, &member.id), None);
+    let names: BTreeSet<String> = demo_events(&auth).into_iter().map(|(name, ..)| name).collect();
+    assert_eq!(names, BTreeSet::from(["user.demo_set".to_string(), "user.demo_cleared".to_string()]));
+    assert_eq!(demo_events(&auth).last(), Some(&event("user.demo_cleared", "other")));
+    set_demo(&auth, &cli, &member.id, None).await.expect("a clear of no marker");
+    assert_eq!(demo_events(&auth).len(), 4, "a clear of no marker writes no event");
+}
+
+/// R43 of `id` with `body` and the bearer `token`.
+async fn r43(auth: &TestAuth, token: &str, id: &str, body: &Value) -> Reply {
+    let bytes = serde_json::to_vec(body).expect("json");
+    auth.http().with_bearer(token).send("PATCH", &format!("/api/auth/admin/users/{id}"), Some("application/json"), bytes).await
+}
+
+/// The role and the superuser flag of the user `id`.
+fn role_of(auth: &TestAuth, id: &str) -> (String, bool) {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT role, superuser FROM users WHERE id = ?1", [&id], |row| Ok((row.get(0)?, row.get(1)?)))
+        })
+        .expect("the user row")
+}
+
+/// A member with the demo marker `demo`.
+async fn marked_member(auth: &TestAuth) -> TestUser {
+    let member = auth.make_user("member").await;
+    set_demo(auth, &Actor::Cli { uid: 0 }, &member.id, Some("demo")).await.expect("the marker");
+    member
+}
+
+/// R10: a role change of a marked user to a manager role or to the first role, and a superuser grant, is
+/// `demo_user_role` (409) in R43 and in the CLI ops; the row does not change. The positive control: a change to `guest`
+/// passes.
+#[tokio::test]
+async fn a_marked_user_cannot_become_a_manager() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let member = marked_member(&auth).await;
+    for body in [json!({"role": "admin"}), json!({"role": "owner"}), json!({"superuser": true})] {
+        let reply = r43(&auth, &token, &member.id, &body).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (409, "demo_user_role"), "{body}: {reply:?}");
+        assert_eq!(role_of(&auth, &member.id), ("member".to_string(), false), "{body}");
+    }
+    for (op, args) in
+        [("user.set_role", json!({"user": member.id, "role": "admin"})), ("user.set_superuser", json!({"user": member.id, "on": true}))]
+    {
+        let answer = auth.control(&json!({"v": 1, "op": op, "args": args})).await;
+        assert_eq!(answer["error"]["code"], "demo_user_role", "{op}: {answer}");
+    }
+    assert_eq!(role_of(&auth, &member.id), ("member".to_string(), false));
+    assert_eq!(marker(&auth, &member.id).as_deref(), Some("demo"));
+    let reply = r43(&auth, &token, &member.id, &json!({"role": "guest"})).await;
+    assert_eq!(reply.status, 200, "the positive control: {reply:?}");
+    assert_eq!(role_of(&auth, &member.id).0, "guest");
+}
+
+/// R43 `demoPackage`: a manager is `forbidden`; a superuser needs step-up (a proof of 11 minutes is `reauth_required`, as
+/// for `superuser`); with a new proof the marker is set, and `null` clears it. The events have the superuser as actor.
+#[tokio::test]
+async fn r43_demo_package_needs_a_superuser_and_step_up() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let root = auth.make_superuser().await;
+    let manager = auth.make_user("admin").await;
+    let member = auth.make_user("member").await;
+    let managed = auth.sign_in(&manager).await.access_token;
+    let refused = r43(&auth, &managed, &member.id, &json!({"demoPackage": "demo"})).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (403, "forbidden"), "a manager: {refused:?}");
+    let refresh = auth.sign_in(&root).await.refresh_token;
+    auth.clock().advance(std::time::Duration::from_secs(11 * 60));
+    // A refresh does not renew the proof (spec 19.3): the proof of the session is 11 minutes old.
+    let refreshed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": refresh})).await;
+    assert_eq!(refreshed.status, 200, "{refreshed:?}");
+    let signed = refreshed.json()["accessToken"].as_str().expect("an access token").to_string();
+    let stale = r43(&auth, &signed, &member.id, &json!({"demoPackage": "demo"})).await;
+    let step = r43(&auth, &signed, &member.id, &json!({"superuser": true})).await;
+    assert_eq!((stale.status, code(&stale)), (step.status, code(&step)), "the refusal of R43 superuser");
+    assert_eq!((stale.status, code(&stale).as_str()), (403, "reauth_required"), "{stale:?}");
+    assert_eq!(marker(&auth, &member.id), None);
+    let fresh = auth.sign_in(&root).await.access_token;
+    let set = r43(&auth, &fresh, &member.id, &json!({"demoPackage": "demo"})).await;
+    assert_eq!(set.status, 200, "{set:?}");
+    assert_eq!(marker(&auth, &member.id).as_deref(), Some("demo"));
+    let cleared = r43(&auth, &fresh, &member.id, &json!({"demoPackage": null})).await;
+    assert_eq!(cleared.status, 200, "{cleared:?}");
+    assert_eq!(marker(&auth, &member.id), None);
+    let actors: Vec<(String, Option<String>)> = demo_events(&auth).into_iter().map(|(name, _, actor, _)| (name, actor)).collect();
+    let by_root = |name: &str| (name.to_string(), Some(root.id.clone()));
+    assert_eq!(actors, [by_root("user.demo_set"), by_root("user.demo_cleared")]);
+    let both = r43(&auth, &fresh, &member.id, &json!({"demoPackage": "demo", "name": "Ann"})).await;
+    assert_eq!((both.status, code(&both).as_str()), (400, "invalid_request"), "demoPackage is alone in a patch: {both:?}");
+    let bad = r43(&auth, &fresh, &member.id, &json!({"demoPackage": "Not A Package"})).await;
+    assert_eq!((bad.status, code(&bad).as_str()), (400, "invalid_request"), "a package name: {bad:?}");
 }
