@@ -708,7 +708,7 @@ pub struct Pool {
     push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The convert service of `convert` (`attach_convert`).
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
-    /// The read of the audit log of `ctx.auth.events` (`attach_auth_events`).
+    /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
@@ -1365,13 +1365,13 @@ impl Pool {
         *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
     }
 
-    /// Gives the pool the read of the audit log of `ctx.auth.events` (the read of the audit log by managers, Task 4). With
+    /// Gives the pool the read of the auth event log of `ctx.auth.events` (the read of the auth event log by managers, Task 4). With
     /// none attached, `ctx.auth.events` throws `unavailable_here`.
     pub fn attach_auth_events(&self, events: Arc<dyn AppAuthEvents>) {
         *self.auth_events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
     }
 
-    /// The attached read of the audit log.
+    /// The attached read of the auth event log.
     pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
         self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }

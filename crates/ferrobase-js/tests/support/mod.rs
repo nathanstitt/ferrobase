@@ -814,7 +814,7 @@ pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: 
     within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
 }
 
-/// The read of the audit log of the tests of `ctx.auth.events`: it records each call (the caller and the filter), and
+/// The read of the auth event log of the tests of `ctx.auth.events`: it records each call (the caller and the filter), and
 /// answers a caller of the role `admin` with one row and each other caller `forbidden`, as the binary does for a manager
 /// and a member.
 pub struct RecordingEvents {

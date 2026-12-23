@@ -681,7 +681,7 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
 }
 
 /// A rule acts only for its user and is no route or rpc call: it has no `ctx.auth`, and the raw request `auth.events` is
-/// `unavailable_here` in it (the read of the audit log by managers, Task 4). The service is never called.
+/// `unavailable_here` in it (the read of the auth event log by managers, Task 4). The service is never called.
 #[test]
 fn a_rule_has_no_read_of_the_audit_log() {
     let server = server(

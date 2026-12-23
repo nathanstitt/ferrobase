@@ -112,7 +112,7 @@ async function runChannelRule(entry, input) {
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
-    // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
+    // `ctx.auth.events` reads the auth event log for the caller; Rust refuses it in a public route with no caller.
     const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin, auth: authOf(entry.P) }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)
