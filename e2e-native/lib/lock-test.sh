@@ -295,10 +295,23 @@ SH
 chmod +x "$WORK/leader.sh"
 set -m
 "$WORK/leader.sh" 2>&- &
+leader=$!
 set +m
+# No wrapper as in start_holder: under `set -m` a wrapper, not the runner, would lead the job's group. A watcher writes
+# `ended` when the runner ended, so a runner that ends before its line makes no read wait for ever.
+{
+    wait_pid "$leader"
+    echo ended > "$FIFO1"
+} &
 read_line L
-if [ "$WORD" = locked ] && [ "$GUARD" != none ]; then
-    wait_pid "$HOLDER"
+name="the guard of a group-leader runner with a closed stderr stops its child after a kill -9 of the runner"
+if [ "$WORD" = locked ] && [ "$GUARD" = none ]; then
+    read_line L
+    status=1
+    name="$name (the runner has no guard)"
+elif [ "$WORD" = locked ]; then
+    # The watcher's line, so that no line stays in FIFO 1 for a later case.
+    read_line L
     wait_pid "$GUARD"
     if kill -0 "$CHILDREN" 2> /dev/null; then
         status=1
@@ -306,10 +319,14 @@ if [ "$WORD" = locked ] && [ "$GUARD" != none ]; then
     else
         status=0
     fi
+elif [ "$WORD" = ended ]; then
+    status=1
+    name="$name (the runner ended before it wrote its line; its stderr is closed, so its error is not seen)"
 else
     status=1
+    name="$name (an unknown line: $LINE)"
 fi
-check "the guard of a group-leader runner with a closed stderr stops its child after a kill -9 of the runner" "$status"
+check "$name" "$status"
 release
 wait_free
 
