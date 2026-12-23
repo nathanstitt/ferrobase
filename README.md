@@ -263,9 +263,11 @@ The commands go through the control socket when a server runs. With no server, t
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev
 ```
 
-The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port. The server takes new connections during a build: `GET /status` and the routes answer, and a bundle request waits for its build.
 
 A new or changed file that no module of the app uses (a Markdown note, a script, a file that a native build writes) starts no build: the page and the phone stay as they are, with no error. A new file that a failed import names starts a build, so a missing file repairs the import when you create it, with no edit of the importing file. These repairs need an edit of the importing file (or a restart of `dev`): a new package below `node_modules` with no change of `package.json` or the lockfile (`node_modules` is not watched; an install that changes those files makes the engines new), a new file outside the app and its linked packages, and a new platform file that shadows a used module (for example `x.ios.ts` beside `x.ts`, or `x.web.ts` on web).
+
+`dev` does not watch `ios`, `android` and `.expo` directly below the app, a linked package or a companion. These are the native projects and the local state of the Expo CLI, and a native debug build writes tens of thousands of files there. A JS file that you keep there gets no rebuild when it changes: the next build of another change reads it, or restart `dev`. A directory with one of these names deeper down (for example `src/ios`) is watched.
 
 ### Flags
 
@@ -301,6 +303,8 @@ What the developer sees on the device (the rules of "What goes to the page" and 
 | A module that throws when it runs again | A LogBox entry; the app stays, and the next update runs the module again |
 | A syntax error, then its fix | The red screen, then a hot update that removes it |
 | `--no-fast-refresh` | Each JavaScript change reloads the app |
+
+A change while the app starts (it asked for its bundle, and its JavaScript did not connect to the dev server yet) does not stop the start: the app reloads when it connects. If the JavaScript of a good bundle stops before it connects, start the app again. On iOS, the `/message` connection gives no app id. So one iOS app that stops before its hello holds each `/message` reload of iOS apps, until it asks for a bundle again. Start that app again.
 
 Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
@@ -1812,7 +1816,8 @@ The `resolved` URL of a row stays in the database as the registry gave it. It is
 
 A package from npm builds like a local one: its server code, its schema and its migrations are in the module tree. The server code that imports an npm library resolves it with these rules, because the server runtime has no Node built-ins:
 
-- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `import`, `default`.
+- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `default`, and `import` for an import or `require` for a `require()`.
+- On the web, the same rule applies: `import` for an import, `require` for a `require()`. So a CommonJS file that `require`s a dual package (one copy of it) beside an ESM file that imports it now gives `client_package_two_copies` (the dual-package hazard). Before, the build used the import file for both.
 - The object form of `browser` is read: it remaps a file or a bare module to another path, or stubs it with `false` (an empty module).
 - A remap that leaves the package, or that goes to a file of another package, is refused.
 - A bare import resolves inside the module tree only. A name that the package does not list as a dependency or a peer never resolves to a file of the app, or to a directory above the data directory.
@@ -1963,7 +1968,7 @@ A run on a database that a run of the same environment seeded before is safe:
 
 ### The snapshot
 
-A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place.
+A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place. `<app>/.ferrobase/cache` gets a `CACHEDIR.TAG`. No scan of a build (the class scan, the fingerprint) and no watcher of `dev` reads `.ferrobase`, and a snapshot that another start removes during a class scan is no error.
 
 A database is empty when one of these is true:
 
@@ -1984,7 +1989,7 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 - A directory with a database and no server gets a run in place.
 - When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
-- A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). The message names the command that applies the migrations, with the paths of the seed. For a database with the dev mark, it is `ferrobase dev --app <app> --data <data>`. For other databases, it is `ferrobase serve --app <app> --data <data>`. Only a start of `serve` makes the pre-migration backup. Start it once, stop it, then run the seed again.
 
 There is no `--dry-run`: a re-run of an environment is the check, because it changes only what the seed owns.
 

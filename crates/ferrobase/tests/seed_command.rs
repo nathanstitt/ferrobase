@@ -371,18 +371,49 @@ fn one_run_at_a_time() {
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
 }
 
-/// P7: a pending migration is refused before any open: the database file is as it was. The twin is P1.
+/// A second migration of `demo` that the database has not applied.
+fn add_pending_migration(app: &Path) {
+    let migration =
+        "-- ferrobase migration, format 1\n-- up\nUPDATE demo_notes SET title = title;\n-- down\nUPDATE demo_notes SET title = title;\n";
+    std::fs::write(app.join("packages/demo/migrations/0002_more.sql"), migration).unwrap();
+}
+
+/// P7: a pending migration is refused before any open: the database file is as it was. The twin is P1. The refusal of a
+/// dev-marked database names the start of `dev` with the paths of the command (ruling 10 of the plan dev-fixes).
 #[test]
 fn pending_migrations_are_refused() {
     let (app, data) = seeded();
-    let migration =
-        "-- ferrobase migration, format 1\n-- up\nUPDATE demo_notes SET title = title;\n-- down\nUPDATE demo_notes SET title = title;\n";
-    std::fs::write(app.path().join("packages/demo/migrations/0002_more.sql"), migration).unwrap();
+    add_pending_migration(app.path());
     let db = db_of(data.path());
     let before = std::fs::read(&db).unwrap();
     let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
-    assert!(stderr_of(&refused).contains("seed_migrations_pending"), "{}", stderr_of(&refused));
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("seed_migrations_pending"), "{stderr}");
+    let command = format!("ferrobase dev --app {} --data {}", app.path().display(), data.path().display());
+    assert!(stderr.contains(&command), "{stderr}");
+    assert!(!stderr.contains("ferrobase serve"), "{stderr}");
+    assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
+}
+
+/// The twin of P7 on a database with no dev mark (with `--production-seed`): the refusal names the start of `serve`, which
+/// makes the pre-migration backup.
+#[test]
+fn pending_migrations_of_a_production_database_name_serve() {
+    let app = fixture_app();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_command(&mut serve_command(app.path(), data.path())));
+    add_pending_migration(app.path());
+    let db = db_of(data.path());
+    assert!(meta(&db, "dev").is_none(), "a start of serve writes no dev mark");
+    let before = std::fs::read(&db).unwrap();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"]));
+    assert!(!refused.status.success());
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("seed_migrations_pending"), "{stderr}");
+    let command = format!("ferrobase serve --app {} --data {}", app.path().display(), data.path().display());
+    assert!(stderr.contains(&command), "{stderr}");
+    assert!(!stderr.contains("ferrobase dev"), "{stderr}");
     assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
 }
 
