@@ -86,7 +86,7 @@ interface FerrobaseDownload extends HybridObject<{ ios: 'swift'; android: 'kotli
 }
 ```
 - Name rule (S3): `fileName` is 1-255 bytes of UTF-8, not `.` or `..`, no `/`, `\`, NUL or control character; else `InvalidName`. The target is `<dir>/<fileName>`; an existing file without `overwrite` gives `Exists`.
-- Bytes go to `<dir>/.<fileName>.<id>.part` (mode 0600 on Android), then an atomic rename. Cancel, error or a process stop deletes the part file; the next `start` in that dir deletes part files that no running download owns.
+- Bytes go to `<dir>/.<fileName>.<random 128-bit hex>.ferrobase-part` (created O_EXCL|O_NOFOLLOW, mode 0600), then an atomic rename. A running download holds an exclusive file lock on its part file. Cancel or error deletes the part file; the next `start` in that dir deletes each part file whose lock it can take (its owner is gone). No process-wide state.
 - Redirects (S1): the platform does not follow them. Our code follows 301, 302, 303, 307, 308, at most 10 (`TooManyRedirects`). A new origin drops all caller headers. https → http gives `InsecureRedirect`. The method is GET, so 303 is the same as 302.
 - Cookies (S2): none sent, none stored.
 - Limits: `maxBytes` (an absent value means no limit) checked against `Content-Length` before the first byte and against the count while it writes (`TooLarge`). Free disk space smaller than `Content-Length` gives `NoSpace` before the first byte.
@@ -115,7 +115,7 @@ downloadToFile(opts: { url: string; headers?: Record<string, string>; fileName: 
   dir?: 'cache' | 'documents'; overwrite?: boolean; maxBytes?: number;
   onProgress?: (p: { received: number; total?: number }) => void; signal?: AbortSignal }): Promise<{ path: string; size: number; mimeType?: string }>
 saveFile(opts: { path: string; suggestedName: string; mimeType: string }): Promise<{ saved: true; uri: string } | { saved: false }>
-class FilesError extends Error { code: 'InvalidName' | 'InvalidPath' | 'Exists' | 'TooLarge' | 'NoSpace' | 'HttpStatus' | 'TooManyRedirects' | 'InsecureRedirect' | 'Aborted' | 'Busy' | 'Network' | 'NotLinked' | 'ApiVersion' | 'Unsupported'; status?: number }
+class FilesError extends Error { code: 'InvalidName' | 'InvalidPath' | 'Exists' | 'TooLarge' | 'NoSpace' | 'HttpStatus' | 'TooManyRedirects' | 'InsecureRedirect' | 'Aborted' | 'Busy' | 'Network' | 'Io' | 'InvalidRequest' | 'NotLinked' | 'ApiVersion' | 'Unsupported'; status?: number }
 ```
 - `files.native.ts`: maps `signal` to `cancel(id)` (an already aborted signal never starts), checks `apiVersion` (a mismatch gives `ApiVersion`: a dev binary that the dev server gives newer JS), and maps native error text `<Code>: <message>` to `FilesError`.
 - `files.ts` (web): `downloadToFile` streams `fetch` (`credentials: 'omit'`, `redirect: 'follow'`; the browser applies its own cross-origin rules) into OPFS when `FileSystemFileHandle.prototype.createWritable` exists, and gives `path` = `opfs:<dir>/<fileName>`; otherwise `Unsupported` (ruling N5: no in-memory fallback, because it brings back the G94 failure; cost if wrong: an old Safari user gets a clear error). `saveFile` uses `showSaveFilePicker` and a streamed copy where it exists, else an `<a download>` of the OPFS `File` (disk-backed, no copy into memory).
