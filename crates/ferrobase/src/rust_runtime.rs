@@ -389,25 +389,30 @@ impl TopLevel {
         Ok(self.serve(route, &claim.package, request).await)
     }
 
-    /// The answer of `route` for `request`, after the throttle and the transport rule (`admit_request`).
-    async fn serve(&self, route: &RustRoute, package: &str, request: Request) -> Response {
-        let refusal = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
-            None => Some(routes_http::refuse(500, "server_error", "the server could not answer this request")),
-            Some(ConnectInfo(peer)) => self.refusal(&request, peer.ip()),
+    /// The answer of `route` for `request`, after the throttle and the transport rule (`admit_request`). The request that
+    /// the package gets has the client address of the server as an extension ([`ferrobase_js::ClientAddress`]).
+    async fn serve(&self, route: &RustRoute, package: &str, mut request: Request) -> Response {
+        let admitted = match request.extensions().get::<ConnectInfo<SocketAddr>>() {
+            None => Err(Box::new(routes_http::refuse(500, "server_error", "the server could not answer this request"))),
+            Some(ConnectInfo(peer)) => self.admitted(&request, peer.ip()),
         };
-        let response = match refusal {
+        let response = match admitted {
             // The package reads its body itself; a refusal leaves it unread, so the layer reads the rest for a while and the
             // connection closes after the answer (as for the routes of `/api/<package>`).
-            Some(refusal) => {
+            Err(refusal) => {
                 let clock: Arc<dyn ferrobase_data::Clock> = Arc::new(ferrobase_data::SystemClock);
-                files_http::finish_unread(&clock, Some(request.into_body()), refusal)
+                files_http::finish_unread(&clock, Some(request.into_body()), *refusal)
             }
-            None => RustRoutes::answer(route, package, request).await,
+            Ok(client) => {
+                // The package reads the client address of the server; it does not compute one of its own.
+                request.extensions_mut().insert(routes_http::client_of(client));
+                RustRoutes::answer(route, package, request).await
+            }
         };
         routes_http::finish(response).await
     }
 
-    fn refusal(&self, request: &Request, peer: IpAddr) -> Option<Response> {
+    fn admitted(&self, request: &Request, peer: IpAddr) -> Result<IpAddr, Box<Response>> {
         routes_http::admit_request(self.caller.as_ref(), &self.plain_http, request.headers(), request.extensions(), peer)
     }
 }
@@ -1138,6 +1143,7 @@ mod tests {
             has_seed: false,
             client: None,
             wrapped_tables: &[],
+            audit: &[],
         }
     }
 
@@ -1784,7 +1790,7 @@ mod tests {
     struct Throttled;
 
     impl RouteCaller for Throttled {
-        fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        fn admit(&self, _client: IpAddr) -> Result<(), CallerRefusal> {
             Err(CallerRefusal { code: "rate_limited", status: 429, message: "too many requests".to_string(), retry_after: Some(1) })
         }
 
@@ -1793,6 +1799,75 @@ mod tests {
             _token: &'a str,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ferrobase_js::RouteIdentity, CallerRefusal>> + Send + 'a>> {
             Box::pin(async { Err(CallerRefusal { code: "invalid_token", status: 401, message: "no".to_string(), retry_after: None }) })
+        }
+    }
+
+    /// A caller source that trusts the proxy range `127.0.0.1/32` (as `http.trustedProxy`) and refuses each bearer.
+    struct TrustsLoopback;
+
+    impl RouteCaller for TrustsLoopback {
+        fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+            let trusted: [ipnet::IpNet; 1] = ["127.0.0.1/32".parse().unwrap()];
+            ferrobase_auth::http::address::client_address(peer, forwarded_for, &trusted)
+        }
+
+        fn caller<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ferrobase_js::RouteIdentity, CallerRefusal>> + Send + 'a>> {
+            Box::pin(async { Err(CallerRefusal { code: "invalid_token", status: 401, message: "no".to_string(), retry_after: None }) })
+        }
+    }
+
+    /// G19, ruling 12: a Rust package route reads the client address of the server as an extension of its request, below
+    /// `/api/<package>` and on a declared top-level path. Behind a trusted proxy it is the forwarded client.
+    #[tokio::test]
+    async fn a_rust_package_route_reads_the_client_address_behind_a_trusted_proxy() {
+        let reads = axum::Router::new().fallback(|request: Request| async move {
+            match request.extensions().get::<ferrobase_js::ClientAddress>() {
+                Some(client) => format!("{} {}", client.address, client.network),
+                None => "none".to_string(),
+            }
+        });
+        let routes = RustRoutes {
+            by_name: Arc::new(BTreeMap::from([("crm".to_string(), RustRoute::Active(reads))])),
+            top_level: Arc::new(DeclaredPath::of("crm", &decl("crm", &["/hook"]))),
+            ..Default::default()
+        };
+        let source: RoutesSource = Arc::new(move || routes.clone());
+        let caller: Arc<dyn RouteCaller> = Arc::new(TrustsLoopback);
+        let service = routes_http::RouteService::new(
+            Box::new(|| None),
+            caller.clone(),
+            routes_http::RouteSettings::standard(std::time::Duration::from_secs(10)),
+            "http://127.0.0.1".to_string(),
+            Arc::new(ferrobase_data::SystemClock),
+        )
+        .with_rust(source.clone());
+        let top = TopLevel::new(source, caller, PlainHttpPeers::loopback_only());
+        let app = routes_http::router(Arc::new(service)).fallback(move |request: Request| {
+            let top = top.clone();
+            async move {
+                match top.dispatch(request).await {
+                    Ok(response) => response,
+                    Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        for path in ["/api/crm/client", "/hook"] {
+            let mut request = axum::http::Request::builder()
+                .uri(path)
+                .header("x-forwarded-for", "2001:db8:1:2::5")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+            let response = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, tower::ServiceExt::oneshot(app.clone(), request))
+                .await
+                .expect("the answer did not come")
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&body), "2001:db8:1:2::5 2001:db8:1:2::/64", "{path}");
         }
     }
 

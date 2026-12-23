@@ -34,7 +34,8 @@ type Literal = string | number | boolean | null
 
 /**
  * The client's tree of a rule: the shared `Expr` (`in` included), and `exists` with the operand `{ other }` of
- * its pairs. A field rule never has `exists`. The compiled schema holds its JSON form (`ruleToWire`, wire.ts).
+ * its pairs. A field rule never has `exists`. `auditTarget` is the read rule of the built-in collection `audit` only. The
+ * compiled schema holds its JSON form (`ruleToWire`, wire.ts).
  */
 export type RuleTree =
     | { field: string }
@@ -54,6 +55,7 @@ export type RuleTree =
     | { not: RuleTree }
     | { isNull: RuleTree }
     | { exists: { collection: string; where: [RuleTree, RuleTree][]; through?: ThroughTree } }
+    | { auditTarget: Record<string, never> }
 
 /**
  * The join step of an `exists` (ruling 49 of plan mail-2): the pairs of the join collection `collection`. The first part
@@ -442,6 +444,9 @@ function checkServerFilter(node: unknown): void {
     if ('exists' in node) {
         throw new Error('toFilterJson: the filter uses exists, which is for rules only')
     }
+    if ('auditTarget' in node) {
+        throw new Error('toFilterJson: the filter uses auditTarget, which is for the read rule of audit only')
+    }
     if ('isNull' in node) {
         // The form of a rule takes a literal (`isNull('x')`, `isNull(null)`); `operand` makes a plain `{ value }` of it.
         const operand: unknown = node.isNull
@@ -635,6 +640,11 @@ function writeNode(node: unknown, rule: boolean): Json {
         case 'exists':
             if (rule) {
                 return writeExists(body)
+            }
+            throw new Error(NOT_VALID)
+        case 'auditTarget':
+            if (rule) {
+                return { _auditTarget: {} }
             }
             throw new Error(NOT_VALID)
         default: {

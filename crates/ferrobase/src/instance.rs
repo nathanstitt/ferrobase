@@ -102,6 +102,8 @@ pub struct Instance {
     reloader: Arc<reload::Reloader>,
     /// The hourly trim of the files. Ended at the close, before the database closes.
     trim: files_http::TrimGuard,
+    /// The hourly retention trim of the audit log. Dropped at the close, before the database closes.
+    audit_trim: crate::audit_trim::AuditTrim,
     /// The auth service: the mail queue of auth closes at the stop.
     mail: Arc<Auth>,
     operations: Option<Arc<operation::live::Operations>>,
@@ -281,6 +283,8 @@ impl Instance {
             Embedding::Standalone { .. } => (None, None),
             Embedding::Supervised { supervisor, convert, .. } => (Some(Arc::clone(supervisor)), Some(Arc::clone(convert))),
         };
+        // The audit trim waits on the timer of auth, as the trim of auth does; it reads the time of the database.
+        let (audit_timer, audit_settings) = (auth_timer.clone(), settings.audit);
         let parts = StartParts { auth_timer, counts: engine_counts.clone(), held, supervisor, convert: shard_convert };
         let Started {
             lock,
@@ -460,6 +464,8 @@ impl Instance {
         let data_clock = files_clock.clone();
         // Ended at the close, before the database closes; dropped (aborted) at each other end of the instance.
         let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
+        // Dropped at the close, before the database closes, and at each other end of the instance.
+        let audit_trim = crate::audit_trim::start(&database, audit_timer, audit_settings, None)?;
         let help_routes = help_values::router(Arc::new(help_values::HelpRoutes {
             values: live.help_source(),
             caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
@@ -495,7 +501,8 @@ impl Instance {
         };
         // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
         let port80_rule = plain_http.clone();
-        let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota, top_level);
+        let sync = http::SyncSocket { hub: hub.clone(), caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)) };
+        let router = http::app_router(sync, plain_http, api(auth_http), routes, site, ota, top_level);
         // Each request of a supervised instance runs in the `org` span of its org (ruling 16).
         let router = match &org_log {
             Some(_) => router.layer(axum::middleware::from_fn_with_state(span.clone(), in_org_span)),
@@ -525,6 +532,7 @@ impl Instance {
             tls_guard,
             reloader,
             trim,
+            audit_trim,
             mail,
             operations,
             backup,
@@ -730,6 +738,7 @@ impl Instance {
             tls_guard,
             reloader,
             trim,
+            audit_trim,
             mail,
             operations,
             backup,
@@ -773,6 +782,9 @@ impl Instance {
             backup.end().await;
         }
         trim.end().await;
+        // No new run of the audit trim starts, and a run on the way starts no further step; a step that runs ends with its
+        // write, before the writer closes.
+        drop(audit_trim);
         control.stop().await;
         if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(close_code, reason)).await.is_err() {
             tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");

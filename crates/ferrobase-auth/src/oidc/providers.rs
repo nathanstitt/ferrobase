@@ -430,7 +430,7 @@ impl Auth {
             let now = service.timer.now_ms();
             let env_value = service.settings.provider_secrets.get(&checked.id).cloned();
             let env_secret = env_value.is_some();
-            let written = service.db.system_write(Vec::new(), move |tx| {
+            let written = service.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
                 let Checked { id, kind, name, issuer, client_id, secret, apple, scopes, enabled, force } = checked;
@@ -559,7 +559,7 @@ impl Auth {
         let auth = self.arc()?;
         let (_, ended) = self
             .db
-            .system_write(Vec::new(), move |tx| {
+            .system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
                 let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM _oauth_providers WHERE id = ?1)", [&id], |row| row.get(0))?;

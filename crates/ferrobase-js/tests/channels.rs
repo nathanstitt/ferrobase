@@ -603,7 +603,7 @@ fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
         let pool = server.pool.clone();
         server.runtime.block_on(async move {
             let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Route)).await.expect("a place").expect("a place");
-            let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+            let origin = ferrobase_data::Origin::new(String::new(), None);
             let call = TopCall {
                 target: TopTarget::ChannelRule { index, of: ChannelRuleOf { channel: "notes.a".to_string(), rule: use_of } },
                 input: json!({ "user": { "id": test_id("alice"), "role": "member" }, "key": null }).to_string(),
@@ -673,6 +673,7 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
             call_id: "call-1".to_string(),
             request_id: "request-1".to_string(),
             identity: identity("alice"),
+            client: None,
         },
     );
     let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
@@ -793,7 +794,13 @@ impl Server {
     /// Starts the function `function` for alice with `args`, as a task.
     fn spawn_call(&self, function: &str, args: serde_json::Value) -> tokio::task::JoinHandle<serde_json::Value> {
         let found = self.pool.find_function(function).unwrap_or_else(|| panic!("no function {function}"));
-        let request = RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity: identity("alice") };
+        let request = RpcRequest {
+            args,
+            call_id: "call-1".to_string(),
+            request_id: "request-1".to_string(),
+            identity: identity("alice"),
+            client: None,
+        };
         let pool = self.pool.clone();
         ferrobase_log::spawn_on(self.runtime.handle(), async move {
             match pool.rpc(found, request, limits()).await {

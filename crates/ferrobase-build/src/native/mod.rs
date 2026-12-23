@@ -26,8 +26,8 @@ use rolldown::{
     plugin::{
         __inner::Pluginable, HookGenerateBundleArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookRenderChunkArgs,
         HookRenderChunkOutput, HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs,
-        HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
-        SharedLoadPluginContext, SharedTransformPluginContext,
+        HookTransformAstArgs, HookTransformAstReturn, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin,
+        PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
@@ -38,6 +38,7 @@ use crate::assets::extension;
 use crate::client_packages::{ClientRefusal, check_client_packages};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
+use crate::duplicates;
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
@@ -360,6 +361,8 @@ struct NativePlugin {
     entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The modules that `transform` judged for a duplicate declaration on their loaded text (NB-2, R1).
+    judged: Arc<duplicates::Judged>,
     /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
     alias_entries: Option<crate::resolve::AliasEntries>,
     /// Metro's fallback of a bare import whose package's `exports` give no file (plan nb-nb5).
@@ -1079,68 +1082,25 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
-    /// The analysis of One's iOS link set on the source as it is (`link_set`), then One's dependency patches
-    /// (`crate::depfix`), then the env checks of app code (as on the web), then
-    /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
-    /// the Flow strip, then the worklets transform.
+    /// The steps of [`NativePlugin::transform_steps`], then the duplicate check of NB-2 on the module as loaded
+    /// (`crate::duplicates`, R1): the steps change the text that Metro never sees (React Compiler, the worklets strip,
+    /// One's member rewrite, the dev footer), so a module that a step changed is judged on its loaded text here, and any
+    /// other module on Rolldown's AST in `transform_ast`.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
-        // The module is read again, so its imports are resolved again after this hook: a failed one that is gone leaves
-        // the record (plan nb-g40, R3). `resolved` keeps its entries, as before.
-        if matches!(self.mode, NativeMode::Dev { .. }) {
-            self.missing.lock().unwrap_or_else(PoisonError::into_inner).forget(args.id);
+        let output = self.transform_steps(args)?;
+        let found = duplicates::judge_transformed(&self.judged, &self.app, args.id, args.module_type, args.code, output.is_some());
+        match found {
+            Some(error) => Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+            None => Ok(output),
         }
-        // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
-        let rewritten = self.link_scan.as_ref().and_then(|scan| scan.module(args.id, args.code));
-        let source = rewritten.as_deref().unwrap_or(args.code);
-        let patched = match depfix::apply(depfix::Target::Native, args.id, source) {
-            Ok(patched) => patched,
-            Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
-        };
-        let code = patched.as_deref().unwrap_or(source);
-        if code.contains("env") && self.is_client_code(args.id) {
-            let uses = scan_env_uses(args.id, code);
-            if !uses.is_empty() {
-                let file = crate::resolve::relative(&self.app, Path::new(args.id));
-                self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
-            }
+    }
+
+    /// The duplicate check of NB-2 on Rolldown's AST of a TypeScript module that `transform` left as loaded.
+    async fn transform_ast(&self, _ctx: &PluginContext, args: HookTransformAstArgs<'_>) -> HookTransformAstReturn {
+        match duplicates::judge_ast(&self.judged, &self.app, &args) {
+            Some(error) => Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+            None => Ok(args.ast),
         }
-        let file = || display(&self.app, Path::new(args.id));
-        if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
-            return Err(self.fail(file(), worklets_missing(&self.app, file())));
-        }
-        // With maps (dev mode, stage 3) the steps also give the joined map of React Compiler and the SWC steps; the
-        // text is the same. One's dependency patches give no map: they change files of `node_modules` only.
-        let transformed = if self.maps {
-            match source_transforms_mapped(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
-                Ok(Some(stepped)) => Some(stepped),
-                Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
-                Err(error) => return Err(self.fail(file(), error)),
-            }
-        } else {
-            match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
-                Ok(Some(code)) => Some(Stepped { code, map: None }),
-                Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
-                Err(error) => return Err(self.fail(file(), error)),
-            }
-        };
-        // The dev footer goes last, after the compiler step and the SWC steps, so that it is the last statement before
-        // the registrations of the refresh transform (5d fact F3). It follows the last line, so no position moves.
-        let footer = self.refresh_runtime.is_some() && crate::react_compiler::is_source(&self.app, &self.sources, args.id);
-        let map = |map: Option<maps::Map>| map.map_or(HookTransformOutputMap::Omitted, Into::into);
-        Ok(match (transformed, footer) {
-            (Some(stepped), false) => Some(HookTransformOutput { code: Some(stepped.code), map: map(stepped.map), ..Default::default() }),
-            (None, false) => None,
-            (Some(stepped), true) => {
-                Some(HookTransformOutput { code: Some(format!("{}{FOOTER}", stepped.code)), map: map(stepped.map), ..Default::default() })
-            }
-            // `map: null` (not an omitted map): the module keeps its mappings (5d fact U9).
-            (None, true) => Some(HookTransformOutput {
-                code: Some(format!("{}{FOOTER}", source)),
-                map: HookTransformOutputMap::Null,
-                ..Default::default()
-            }),
-        })
     }
 
     /// iOS: One's rule for the SDK frameworks of the link set, on the output chunk and the module graph.
@@ -1202,10 +1162,77 @@ impl Plugin for NativePlugin {
             | HookUsage::ResolveId
             | HookUsage::Load
             | HookUsage::Transform
+            | HookUsage::TransformAst
             | HookUsage::RenderChunk
             | HookUsage::ModuleParsed
             | HookUsage::GenerateBundle
             | HookUsage::BuildEnd
+    }
+}
+
+impl NativePlugin {
+    /// The analysis of One's iOS link set on the source as it is (`link_set`), then One's dependency patches
+    /// (`crate::depfix`), then the env checks of app code (as on the web), then
+    /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
+    /// the Flow strip, then the worklets transform.
+    fn transform_steps(&self, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
+        // The module is read again, so its imports are resolved again after this hook: a failed one that is gone leaves
+        // the record (plan nb-g40, R3). `resolved` keeps its entries, as before.
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            self.missing.lock().unwrap_or_else(PoisonError::into_inner).forget(args.id);
+        }
+        // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
+        let rewritten = self.link_scan.as_ref().and_then(|scan| scan.module(args.id, args.code));
+        let source = rewritten.as_deref().unwrap_or(args.code);
+        let patched = match depfix::apply(depfix::Target::Native, args.id, source) {
+            Ok(patched) => patched,
+            Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+        };
+        let code = patched.as_deref().unwrap_or(source);
+        if code.contains("env") && self.is_client_code(args.id) {
+            let uses = scan_env_uses(args.id, code);
+            if !uses.is_empty() {
+                let file = crate::resolve::relative(&self.app, Path::new(args.id));
+                self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
+            }
+        }
+        let file = || display(&self.app, Path::new(args.id));
+        if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
+            return Err(self.fail(file(), worklets_missing(&self.app, file())));
+        }
+        // With maps (dev mode, stage 3) the steps also give the joined map of React Compiler and the SWC steps; the
+        // text is the same. One's dependency patches give no map: they change files of `node_modules` only.
+        let transformed = if self.maps {
+            match source_transforms_mapped(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+                Ok(Some(stepped)) => Some(stepped),
+                Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
+                Err(error) => return Err(self.fail(file(), error)),
+            }
+        } else {
+            match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+                Ok(Some(code)) => Some(Stepped { code, map: None }),
+                Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
+                Err(error) => return Err(self.fail(file(), error)),
+            }
+        };
+        // The dev footer goes last, after the compiler step and the SWC steps, so that it is the last statement before
+        // the registrations of the refresh transform (5d fact F3). It follows the last line, so no position moves.
+        let footer = self.refresh_runtime.is_some() && crate::react_compiler::is_source(&self.app, &self.sources, args.id);
+        let map = |map: Option<maps::Map>| map.map_or(HookTransformOutputMap::Omitted, Into::into);
+        Ok(match (transformed, footer) {
+            (Some(stepped), false) => Some(HookTransformOutput { code: Some(stepped.code), map: map(stepped.map), ..Default::default() }),
+            (None, false) => None,
+            (Some(stepped), true) => {
+                Some(HookTransformOutput { code: Some(format!("{}{FOOTER}", stepped.code)), map: map(stepped.map), ..Default::default() })
+            }
+            // `map: null` (not an omitted map): the module keeps its mappings (5d fact U9).
+            (None, true) => Some(HookTransformOutput {
+                code: Some(format!("{}{FOOTER}", source)),
+                map: HookTransformOutputMap::Null,
+                ..Default::default()
+            }),
+        })
     }
 }
 
@@ -1306,6 +1333,7 @@ fn plugin(
         server_code: crate::server_module::ServerCode::load(app, &inputs.options.watch.server_entries())?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
+        judged: Arc::default(),
         alias_entries: inputs.tsconfig.map(|_| {
             crate::resolve::AliasEntries::new(
                 app,

@@ -11,8 +11,9 @@ use rolldown::{
     JsxOptions, OutputFormat, Platform, RawMinifyOptions, SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
-        HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn,
-        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
+        HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformAstArgs, HookTransformAstReturn, HookTransformOutput,
+        HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+        SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{Output, ResolvedId, RollupPreRenderedChunk, TsConfig};
@@ -27,6 +28,7 @@ use crate::css;
 use crate::depfix;
 use crate::dev::preamble::{FOOTER, jsx_options};
 use crate::diagnostic::{Diagnostic, locate_specifier};
+use crate::duplicates;
 use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, ServerFiles, SourceMaps, write_manifest};
@@ -154,6 +156,8 @@ pub(crate) struct OneEntryPlugin {
     refused: Arc<Mutex<Vec<(String, String)>>>,
     /// The app's tsconfig, for the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The modules that `transform` judged for a duplicate declaration on their loaded text (NB-2, R1).
+    judged: Arc<duplicates::Judged>,
     /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
     alias_entries: Option<crate::resolve::AliasEntries>,
     /// One line for each import of app code that did not resolve.
@@ -939,6 +943,90 @@ impl Plugin for OneEntryPlugin {
         Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
     }
 
+    /// The steps of [`OneEntryPlugin::transform_steps`], then the duplicate check of NB-2 on the module as loaded
+    /// (`crate::duplicates`, R1): the steps change the text that Metro never sees (React Compiler, the worklets strip,
+    /// the dev footer), so a module that a step changed is judged on its loaded text here, and any other module on
+    /// Rolldown's AST in `transform_ast`.
+    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        let output = self.transform_steps(args)?;
+        let found = duplicates::judge_transformed(&self.judged, &self.app, args.id, args.module_type, args.code, output.is_some());
+        match found {
+            Some(error) => Err(self.fail_duplicate(args.id, error)),
+            None => Ok(output),
+        }
+    }
+
+    /// The duplicate check of NB-2 on Rolldown's AST of a TypeScript module that `transform` left as loaded.
+    async fn transform_ast(&self, _ctx: &PluginContext, args: HookTransformAstArgs<'_>) -> HookTransformAstReturn {
+        match duplicates::judge_ast(&self.judged, &self.app, &args) {
+            Some(error) => Err(self.fail_duplicate(args.id, error)),
+            None => Ok(args.ast),
+        }
+    }
+
+    /// The CSS files in import order: depth-first through the static imports, from the entry, then from
+    /// each route file in route order, each file once, at its first place. A file that no walk reached
+    /// (a dynamic import of a module that is no route) follows, sorted by path. A file that no static or dynamic
+    /// import reaches is not in the list: in an incremental build of dev mode, a file whose import was removed.
+    async fn build_end(&self, ctx: &PluginContext, args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
+        let mut order: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for root in &roots {
+            let mut stack = vec![root.clone()];
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if css.contains(&id) {
+                    order.push(id);
+                } else if let Some(info) = ctx.get_module_info(&id) {
+                    stack.extend(info.imported_ids.iter().rev().map(ToString::to_string));
+                }
+            }
+        }
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        let mut stack = roots;
+        while let Some(id) = stack.pop() {
+            if !reachable.insert(id.clone()) {
+                continue;
+            }
+            if let Some(info) = ctx.get_module_info(&id) {
+                stack.extend(info.imported_ids.iter().chain(&info.dynamically_imported_ids).map(ToString::to_string));
+            }
+        }
+        order.extend(css.into_iter().filter(|id| !seen.contains(id) && reachable.contains(id)));
+        *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
+        // A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+        // output. `PluginState::take_error` gives the error (it judges the same files).
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::BuildStart
+            | HookUsage::WatchChange
+            | HookUsage::ResolveId
+            | HookUsage::Load
+            | HookUsage::Transform
+            | HookUsage::TransformAst
+            | HookUsage::BuildEnd
+    }
+}
+
+impl OneEntryPlugin {
+    /// Records a `duplicate_declaration` of the module `id` as the hooks record their errors, and gives the error for
+    /// the hook to return.
+    fn fail_duplicate(&self, id: &str, error: BuildError) -> anyhow::Error {
+        let message = error.to_string();
+        let key = display_name(&self.app, Path::new(id));
+        self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+        anyhow::anyhow!(message)
+    }
+
     /// One's dependency patches of the web build (`crate::depfix`) first, then the env checks of app code (see
     /// `crate::env`: they read the source and change nothing), then React Compiler on app and package source
     /// (see `crate::react_compiler`) and the Reanimated worklets transform when the app has `react-native-worklets`
@@ -946,7 +1034,7 @@ impl Plugin for OneEntryPlugin {
     /// `one:remove-server-from-client` (the client has no AsyncLocalStorage) or uniwind's `config.js` suffix, also on
     /// the text of those steps. The patches and the last two edits are for files of `node_modules`, which the compiler
     /// never reads. Rolldown removes TypeScript and JSX after this hook.
-    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+    fn transform_steps(&self, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
         // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
         if matches!(self.mode, Mode::Dev { .. }) {
@@ -1014,52 +1102,6 @@ impl Plugin for OneEntryPlugin {
                 ..Default::default()
             },
         }))
-    }
-
-    /// The CSS files in import order: depth-first through the static imports, from the entry, then from
-    /// each route file in route order, each file once, at its first place. A file that no walk reached
-    /// (a dynamic import of a module that is no route) follows, sorted by path. A file that no static or dynamic
-    /// import reaches is not in the list: in an incremental build of dev mode, a file whose import was removed.
-    async fn build_end(&self, ctx: &PluginContext, args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
-        let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
-        let mut order: Vec<String> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for root in &roots {
-            let mut stack = vec![root.clone()];
-            while let Some(id) = stack.pop() {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if css.contains(&id) {
-                    order.push(id);
-                } else if let Some(info) = ctx.get_module_info(&id) {
-                    stack.extend(info.imported_ids.iter().rev().map(ToString::to_string));
-                }
-            }
-        }
-        let mut reachable: BTreeSet<String> = BTreeSet::new();
-        let mut stack = roots;
-        while let Some(id) = stack.pop() {
-            if !reachable.insert(id.clone()) {
-                continue;
-            }
-            if let Some(info) = ctx.get_module_info(&id) {
-                stack.extend(info.imported_ids.iter().chain(&info.dynamically_imported_ids).map(ToString::to_string));
-            }
-        }
-        order.extend(css.into_iter().filter(|id| !seen.contains(id) && reachable.contains(id)));
-        *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
-        // A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
-        // output. `PluginState::take_error` gives the error (it judges the same files).
-        if args.is_none() {
-            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::BuildStart | HookUsage::WatchChange | HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
     }
 }
 
@@ -1574,6 +1616,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         unsupported: state.unsupported.clone(),
         refused: state.refused.clone(),
         tsconfig: tsconfig.cloned(),
+        judged: Arc::default(),
         alias_entries: tsconfig.map(|_| crate::resolve::AliasEntries::new(app, rolldown_common::Platform::Browser, web_resolve_options())),
         unresolved: state.unresolved.clone(),
         defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode())),

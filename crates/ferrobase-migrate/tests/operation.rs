@@ -666,9 +666,13 @@ fn an_uninstall_operation_raises_after_its_downs_and_in_uninstall_on() {
     let dir = ferrobase_testlog::private_tempdir();
     let data = dir.path().join("data");
     let (db, s) = notes_database(&data);
-    // `uninstall_on` deletes the package's secrets: the auth crate makes `_secrets` on a real server.
+    // `uninstall_on` deletes the package's secrets and audit rows: the auth crate makes `_secrets`, and a core migration
+    // makes `audit`, on a real server.
     db.with_writer(|conn| {
-        conn.execute_batch(r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;"#)
+        conn.execute_batch(
+            r#"CREATE TABLE "_secrets" ("key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL) STRICT;
+               CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT NOT NULL) STRICT;"#,
+        )
     })
     .expect("writer")
     .expect("secrets");

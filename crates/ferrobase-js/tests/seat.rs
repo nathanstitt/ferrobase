@@ -521,7 +521,7 @@ fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
     server.pool.swap(bundle(false)).unwrap_or_else(|error| panic!("the swap failed: {error}"));
     let session = server.pool.no_hooks_session();
     assert!(!session.table().seat.is_empty(), "the session keeps the seat rules");
-    let origin = Origin { request_id: "swap-race".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("swap-race".to_string(), None);
     let tx = server.db.transaction(origin, session).unwrap();
     let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
     let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };

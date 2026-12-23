@@ -160,7 +160,7 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
     // A call has as many reads in flight as it has fetches (the same permits, taken when the JS made the request); one
     // past the cap is refused at once, as `mail.send` is.
     let permit = taken.ok_or_else(|| {
-        error_message("limit_exceeded", "a call has too many reads of the audit log or fetches in flight: wait for one to end")
+        error_message("limit_exceeded", "a call has too many reads of the auth event log or fetches in flight: wait for one to end")
     })?;
     let record = context.seq.clone();
     Ok(Box::pin(async move {
@@ -169,16 +169,16 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
             Ok(caller) => caller,
             Err(answer) => return answer,
         };
-        // An API token never reads the audit log through server code (ruling 7), also when its user is a superuser.
+        // An API token never reads the auth event log through server code (ruling 7), also when its user is a superuser.
         if caller.scopes.is_some() || caller.user.session.kind == SessionKindValue::ApiToken {
-            return error_message("forbidden", "ctx.auth.events: an API token cannot read the audit log");
+            return error_message("forbidden", "ctx.auth.events: an API token cannot read the auth event log");
         }
         // Fail closed: only a sign-in session and an impersonation session read. Each other kind (`server`, and any kind
         // that comes later) is refused.
         if !matches!(caller.user.session.kind, SessionKindValue::User | SessionKindValue::Impersonation) {
             return error_message(
                 "forbidden",
-                "ctx.auth.events: only the caller of a sign-in session or of an impersonation session can read the audit log",
+                "ctx.auth.events: only the caller of a sign-in session or of an impersonation session can read the auth event log",
             );
         }
         match service.events(caller, filter).await {

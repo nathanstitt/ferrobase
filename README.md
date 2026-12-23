@@ -90,7 +90,7 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
-- **The audit log:** each auth event is a row of `_auth_events`. A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
@@ -207,6 +207,13 @@ Over plain HTTP, `serve` takes a session only from this host or from a trusted p
 - A proxy on another address needs `--trusted-proxy <CIDR>` (or `http.trustedProxy`; the env name is `FERROBASE_HTTP_TRUSTED_PROXY`). Give the range of the proxy only, such as `10.0.0.5/32`. The server also reads `X-Forwarded-For` from this proxy to find the client address.
 - A range that holds each address of its family (`0.0.0.0/0` for IPv4, `::/0` for IPv6) lets each client of that family set its own address and send a token over plain HTTP. The start logs a warning for it.
 - The proxy must redirect plain HTTP to HTTPS on its front side. The server cannot see how a client reached the proxy.
+- `ferrobase test-server --trusted-proxy <CIDR>` has the same flag, and it can repeat. `startServer({ trustProxy: true })` of `@ferrobase/client/testing` gives `--trusted-proxy 127.0.0.1/32`, so a test can set the client address with `fetchFrom`.
+
+**The client address of server code.** A route and a function of `rpc.define` read the client address as `ctx.client` (see "The exports of `ferrobase:server`"). The server computes it one time for each request, with the rule of the auth limits: the socket peer, or, when the peer is in a trusted range, the right-most address of `X-Forwarded-For` that is not in a trusted range. The class-R limit of the request and `ctx.client` get the same value. For a call of `rpc.define`, the server computes it at the upgrade of the sync socket, or for each request of the data API.
+
+- Without `--trusted-proxy`, a server behind a proxy on another address sees the address of the proxy for each client. All clients then share one `ctx.client` and one budget of each limit.
+- A JS route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`: the server removes them, as it removes `Authorization` and `Cookie`. An untrusted peer can write each of them. Use `ctx.client`.
+- In shard mode (see "Shard mode"), each org trusts `127.0.0.1/32` and the supervisor writes one `X-Forwarded-For` with the real client. So `ctx.client` of an org is the real client.
 
 `ferrobase dev` keeps its own rule (see "Develop: `ferrobase dev`").
 
@@ -256,9 +263,11 @@ The commands go through the control socket when a server runs. With no server, t
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev
 ```
 
-The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port. The server takes new connections during a build: `GET /status` and the routes answer, and a bundle request waits for its build.
 
 A new or changed file that no module of the app uses (a Markdown note, a script, a file that a native build writes) starts no build: the page and the phone stay as they are, with no error. A new file that a failed import names starts a build, so a missing file repairs the import when you create it, with no edit of the importing file. These repairs need an edit of the importing file (or a restart of `dev`): a new package below `node_modules` with no change of `package.json` or the lockfile (`node_modules` is not watched; an install that changes those files makes the engines new), a new file outside the app and its linked packages, and a new platform file that shadows a used module (for example `x.ios.ts` beside `x.ts`, or `x.web.ts` on web).
+
+`dev` does not watch `ios`, `android` and `.expo` directly below the app, a linked package or a companion. These are the native projects and the local state of the Expo CLI, and a native debug build writes tens of thousands of files there. A JS file that you keep there gets no rebuild when it changes: the next build of another change reads it, or restart `dev`. A directory with one of these names deeper down (for example `src/ios`) is watched.
 
 ### Flags
 
@@ -294,6 +303,8 @@ What the developer sees on the device (the rules of "What goes to the page" and 
 | A module that throws when it runs again | A LogBox entry; the app stays, and the next update runs the module again |
 | A syntax error, then its fix | The red screen, then a hot update that removes it |
 | `--no-fast-refresh` | Each JavaScript change reloads the app |
+
+A change while the app starts (it asked for its bundle, and its JavaScript did not connect to the dev server yet) does not stop the start: the app reloads when it connects. If the JavaScript of a good bundle stops before it connects, start the app again. On iOS, the `/message` connection gives no app id. So one iOS app that stops before its hello holds each `/message` reload of iOS apps, until it asks for a bundle again. Start that app again.
 
 Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
@@ -622,6 +633,7 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - A slow compile cannot be stopped (see "A slow compile").
 - A component or hook in which a `catch` parameter is used, at any depth (in its body, in a callback, in a `useMemo` callback, in a function declared inside it), is not optimised: it stays as you wrote it, and `skipped` gives the reason. The compiler does not take a catch parameter as a value that changes between renders, so a compiled component can show the first error after a later one; and when a nested function uses the parameter, the compiler port can give code that does not run. The Babel plugin compiles some of these functions with the same stale value. A `catch` with no parameter (`catch { … }`), or a parameter that nothing uses, does not stop the compile. To keep the component optimised, move the `try`/`catch` into a function declared at module level (outside each component and hook) and call that function. That function must not have a component name (capitalised, and it gives JSX) or a hook name (`use…`): with such a name it is compiled itself, and the rule stops it. Else, accept that the component is not optimised.
 - JSX in a `.js` file: `build` and `build-native` read JSX in a `.js` file, as Metro does, and compile it. JSX in a `.mjs` or `.cjs` file is the error `syntax_error` at its place: these files are JavaScript with no JSX. The compiler does not read `.mjs`, `.cjs`, `.mts` or `.cts` files.
+- A TypeScript module that declares a name twice where Metro refuses it is the error `duplicate_declaration`, with the place as written in the file, also when React Compiler compiles the module.
 
 **The vendored compiler.** Oxc does not publish `oxc_react_compiler` after 0.143.0, and that version gives no source places inside a compiled function. Thus `vendor/oxc_react_compiler` is a copy of the crate from the Oxc tag `crates_v0.158.0`, the Oxc version of Rolldown, so the build links one Oxc version. The copy has two local changes, in `vendor/oxc_react_compiler/LOCAL-CHANGES.patch`. Change 1 adds three functions that read the three process-wide counters; it changes no behaviour. Change 2 makes the pass `rename_variables` walk each inner function once (it walked a function nested N deep 2^(N-1) times), and adds a walk counter; the output does not change, and the compile time no longer doubles with each level of nesting. A test fails when the copy is not the copy that `vendor/oxc_react_compiler/VENDORED.md` records, and a second test proves that the copy is upstream after the patch is reversed. An upgrade is a new copy, as `VENDORED.md` says, and a run of the large-app command above.
 
@@ -711,6 +723,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | Code | What is wrong |
 |---|---|
 | `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
+| `duplicate_declaration` | `build`, `build-native` and both dev servers: a TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a `let`/`const`/class of the same name; a value import and a later `var` or function (none before the import); a default or namespace import and any value declaration or enum; or, in a module, two function declarations, a function and a class, or a function and a `var` in one scope. It has the file, line and column of the second declaration and names the first, as written in the file. Type merges, overloads, `declare` forms, type-only imports and the function pairs of a file with no module syntax (`import`, `export`, `import.meta`, top-level `await`) stay allowed, as in Babel. JavaScript modules give `syntax_error` for these (Oxc). |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
 | `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
@@ -1591,7 +1604,7 @@ The states are `planned`, `running`, `done`, `done_with_errors`, `failed` and `i
 
 ### Uninstall
 
-An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
+An uninstall runs the stored `down` text of each applied file of the package, newest first, in one transaction. It runs no data step. After the downs, a check looks for each table, index or trigger that is still named `<package>_...` or `_<package>_...`. Such an object is `uninstall_left_objects`, and the transaction rolls back. The uninstall then deletes the rows of the package from `_kv`, `_kv_limits` (the counters of `kv.limit`), `_cron`, `_jobs`, `_route_codes`, `_tombstones`, `_seeded`, `_secrets` and `_packages`, and forgets each file that its collections reference (the blob goes to the trash that the next trim empties). The backup holds those blobs.
 
 An uninstall needs a `down` section in each applied file (`uninstall_needs_down`). A package that has none cannot be uninstalled: restore a backup, or fix the database by hand outside Ferrobase.
 
@@ -1806,7 +1819,8 @@ The `resolved` URL of a row stays in the database as the registry gave it. It is
 
 A package from npm builds like a local one: its server code, its schema and its migrations are in the module tree. The server code that imports an npm library resolves it with these rules, because the server runtime has no Node built-ins:
 
-- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `import`, `default`.
+- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `default`, and `import` for an import or `require` for a `require()`.
+- On the web, the same rule applies: `import` for an import, `require` for a `require()`. So a CommonJS file that `require`s a dual package (one copy of it) beside an ESM file that imports it now gives `client_package_two_copies` (the dual-package hazard). Before, the build used the import file for both.
 - The object form of `browser` is read: it remaps a file or a bare module to another path, or stubs it with `false` (an empty module).
 - A remap that leaves the package, or that goes to a file of another package, is refused.
 - A bare import resolves inside the module tree only. A name that the package does not list as a dependency or a peer never resolves to a file of the app, or to a directory above the data directory.
@@ -1957,7 +1971,7 @@ A run on a database that a run of the same environment seeded before is safe:
 
 ### The snapshot
 
-A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place.
+A run on a new database is kept as a snapshot in `<app>/.ferrobase/cache/seed/<key>/`. Add `.ferrobase/` to the `.gitignore` of the app: the snapshot holds a `secret.key`. `ferrobase dev --seed` and `ferrobase test-server` copy the snapshot into a database that is empty, so a start takes seconds after the first one. A database that has data is never replaced: it gets a run in place. `<app>/.ferrobase/cache` gets a `CACHEDIR.TAG`. No scan of a build (the class scan, the fingerprint) and no watcher of `dev` reads `.ferrobase`, and a snapshot that another start removes during a class scan is no error.
 
 A database is empty when one of these is true:
 
@@ -1978,13 +1992,13 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 - A directory with a database and no server gets a run in place.
 - When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
-- A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). The message names the command that applies the migrations, with the paths of the seed. For a database with the dev mark, it is `ferrobase dev --app <app> --data <data>`. For other databases, it is `ferrobase serve --app <app> --data <data>`. Only a start of `serve` makes the pre-migration backup. Start it once, stop it, then run the seed again.
 
 There is no `--dry-run`: a re-run of an environment is the check, because it changes only what the seed owns.
 
 Exit 0: done. Exit 1: an error. Exit 2: a usage error. `--json` prints the report (`env`, `run`, `state`, `seeded`, `deleted`, `kept`, `released`, `jobsRun`) as one JSON document. For a run in place, `jobsRun` is 0: the jobs that the rows set off run as normal server work.
 
-`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env`, and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
+`ferrobase dev --seed [--env <name>]` seeds at the start (see "Develop"). `ferrobase test-server --env <name>` starts with the snapshot of the environment (default `test`) when the app has a seed. An app with no seed starts as before and writes no cache. `startServer({ app, env })` of `@ferrobase/client/testing` passes `--env` (and `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`, see "Behind a reverse proxy"), and `server.signInAs(email)` gives a session of a seeded user with no password. A native e2e test is not in Node: it signs in with the seed password through the sign-in screen of the app, as a person does.
 
 ### A demo that removes the rows of visitors
 
@@ -2123,6 +2137,8 @@ A listener with a TLS mode gets its sockets, its mode, its TLS configuration and
 - *Dot segments.* The server removes the dot segments `.` and `..` (also `%2e`) from the path before it matches a declared path, a claim or a route of `/api/<package>/`. The package gets the path without them. A path that climbs above the root, or above the root of the package, is not given to the package. An encoded `/` (`%2f`) stays encoded, so `%2e%2e%2f` is a plain segment.
 - *Panics.* A panic in a predicate or in `claimed_paths` is caught, and the server writes one `error` line with the event `path_claim_panicked`. After a panic in a predicate, that claim sends each later request of the generation to the web shell with no run of the predicate. The panic hook of the process still prints the panic and sends it to Sentry.
 
+**The client address.** Before a route of `/api/<package>/`, a top-level path or a shared path gets its request, the server inserts `ferrobase_js::ClientAddress` (`address`, `network`) into the request extensions. A route reads it with `request.extensions().get::<ClientAddress>()`. It is the address of the class-R limit of that request, with the rule of "Behind a reverse proxy". A Rust package must never read `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP` itself to find the client: an untrusted peer can write each of them. The server does not remove these headers from the request of a Rust package, because a Rust package is compiled-in code that the server trusts.
+
 **The call of one package.** `PackagePool::call_registry_of(name, package, input, caller)` calls the function entries of the registry `name` that the package `package` gave, in the order of registration, on the generation that is current at its start. It runs no entry of another package. A package with no entry gives an empty list. The errors are those of `call_registry`. `PackagePool::of(pool)` makes the handle from a pool, for the binary. `PackagePool::pool_key()` gives the identity of the pool (`PoolKey::same` compares two). A live operation makes a new pool, whose generations count from 0 again, so a cache of a package keys on the pool and its generation.
 
 **Registry types.** A Rust package can give the types of its registries to JS packages. The trait method is `RustPackage::registry_types(&self) -> Option<&'static str>`. The default gives `None`. The text is a module augmentation. After optional lines of `//` comments, it starts with `declare module 'ferrobase:server' {` and holds `interface Registries {`, with its closing `}` on a line of its own. A member inside has a quoted name, and the name must be a registry of the package's declaration. The start refuses another form or another name with `manifest_registry_types`, so the types of a package never name the registry of another package. `ferrobase types` adds, for each Rust peer (required or optional) of a JS package that gives a text, one comment line `// The registries of the Rust package <peer>.` and the text at the end of the declaration file of that JS package. A JS package that has no such peer does not get them. The build sees a change of the text as a stale declaration file (`server_types_stale`). A member type must not have a line that is only `}`.
@@ -2144,6 +2160,7 @@ fn functions(&self) -> Vec<RustFunction> {
 }
 ```
 
+- **`RustCall::client()`** gives the client address of the call as `Option<&ClientAddress>` (`ctx.client` of a JS function). It is `None` for a request or a socket with no peer address.
 - **`RustCall`** gives `user()`, `call_id()`, `args()`, `setting(key)`, `secret(key)` and `over()` (it resolves when the call is over, so work that the handler detached can stop). It gives no handle of the whole `PackageContext`.
 - **`RustCall::db()`** reads and writes as the caller. `get`, `find` and `write(ops)` follow the rules of the user and the scopes of the token. A write runs the guards and the `before` and `beforeCommit` hooks of server code, as a client write does.
 - **`RustCall::admin()`** has full authority in the scope of the package (`write` and `read` with a closure on the connection). It has no rule of the caller and no scope rule, as `ctx.admin.db` of a JS function.
@@ -3099,6 +3116,85 @@ rules: {
 ```
 
 When a manager removes the membership, the user gets a delete of the row in its subscription.
+
+## The audit log
+
+The audit log records who changed a record, what changed, and when. It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`.
+
+### Register a collection
+
+A JS package gives one entry to the core registry `ferrobase.audit` for each collection, in its server entry:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+```
+
+A Rust package gives the same data in its `PackageDecl`:
+
+```rust
+audit: &[AuditDecl { collection: "notes", fields: &["title", "done"], parent: Some("project") }],
+```
+
+- `collection` is the short name of a collection of the same package. A core collection (such as `users`) cannot be registered.
+- `fields` names 1 to 64 fields. A system column (`id`, `_seq`, `_version`, `_doc`) and a field with a field read rule cannot be registered: one audit row has one read rule for all its values.
+- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see below).
+- Each collection has at most one registration. A bundle has at most 64 entries, for all its JS packages together. A Rust package has at most 64 declarations.
+
+A wrong entry refuses the JS bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with the same code.
+
+### What a row holds
+
+| Field | Contents |
+|---|---|
+| `at` | The time of the commit, in ms |
+| `op` | `create`, `update` or `delete` |
+| `collection` | The address of the collection, `<package>/<short name>` |
+| `record` | The id of the record |
+| `parent` | The value of the `parent` field (for a delete: the last value), or null |
+| `actor_kind` | `user`, `system`, `cli` (the control socket) or `job` (a job or a cron run) |
+| `actor` | The user id when `actor_kind` is `user`, else null |
+| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value |
+
+- A commit writes at most one row for each record. Two changes of one record in one transaction give one row, with the first old value and the last new value. A create and a delete in one transaction give no row.
+- An update that changes no registered field gives no row.
+- Raw SQL writes and the cascades of foreign keys give rows too.
+- A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
+- A write of a client, RPC, a route or a channel records the caller as the actor. An impersonated write records the target user. To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
+- Only the core writes `audit`. A client write, a full-authority record write, raw SQL and the SQL of a package that write `audit` fail with `audit_read_only`.
+
+### Read the rows
+
+Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API. `audit` has no relation field, so no `expand` reaches it.
+
+- A `sub` or an aggregate on `audit` must have `collection` equal to one value in its `where`. Else it fails with `audit_collection_required`. Example: `collection` is `notes/notes`, `record` is in the ids that the screen shows, ordered by `at`.
+- **The read rule.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record, as it is now. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
+- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only a superuser reads them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
+- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
+- The rule reads other tables, so a subscription on `audit` is queried again after a commit that changes the record collection, its parent collection, a table of their rules or `users`. It holds at most 10 000 rows.
+
+### Retention
+
+A core timer runs the trim every hour. Each step deletes at most 1000 rows in one write. The deletes go to subscribers as deletes.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes |
+| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record |
+
+A value out of its range stops the start.
+
+### Deleted user
+
+A user delete keeps the `users` row with `deleted` set to true, and with its name. An audit row keeps only the actor id. So a client reads the `users` row by that id and shows its name, for example "Alice (deleted)". When a client finds no `users` row, it shows "Deleted user", never "System". `actor_kind` tells a user from the system.
+
+### Package removal and schema changes
+
+- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped.
+- A package migration that drops a collection removes the audit rows of that collection, in the migration transaction. Thus a later collection with the same name never shows the old rows.
+- A migration that renames a collection removes the rows of the old name, as a drop does. The runner cannot tell a rename from a drop and an add. The renamed collection starts with no history.
+- When a removal deletes rows, a client cursor from before it gets a full read, so the client drops the rows.
 
 ## Filters and rules as JSON
 
@@ -4995,6 +5091,37 @@ export async function addNote(owner: string): Promise<void> {
 }
 ```
 
+`ctx.client` of a route and of a function of `rpc.define` is the client address: `{ address, network }`, or `null`. The object is frozen.
+
+- `address` is the address in canonical form. An IPv4 address in IPv6 form (`::ffff:192.0.2.7`) is the IPv4 address (`192.0.2.7`).
+- `network` is the range of the address for a limit: the address with `/32` for IPv4 (`192.0.2.7/32`), its `/64` for IPv6 (`2001:db8:1:2::/64`). Use it as the key of a limit, because one IPv6 client can have each address of its `/64`.
+- The server computes the address with the rule of "Behind a reverse proxy": the socket peer, or, behind a trusted proxy (`--trusted-proxy`, `http.trustedProxy`, `FERROBASE_HTTP_TRUSTED_PROXY`), the forwarded client. The class-R limit of the request uses the same value.
+- It is `null` for a request or a socket with no peer address. Mostly, this is a direct call of the pool in a Rust test. A route and a function start only from an HTTP request or the sync socket. The `ctx` of a job, a hook or a cron task has no `client`.
+- A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. Do not try to find the client from a header.
+- A route of a Rust package reads the same address from the request extension `ferrobase_js::ClientAddress`. It must never read one of these headers itself (see "Rust packages", "The client address").
+
+`kv.limit({ key, max, windowMs })` counts one hit on the fixed-window counter `key` of the package. `ctx.limit` of a route and of a function of `rpc.define` is the same function. It works in a call only (not at load, and not in a guard: `unavailable_here`).
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.post('/contact', async (request, ctx) => {
+    if (ctx.client === null) return new Response(null, { status: 400 })
+    const hit = await ctx.limit({ key: `forms:${ctx.client.network}`, max: 5, windowMs: 60_000 })
+    if (!hit.allowed) return Response.json(hit, { status: 429, headers: { 'Retry-After': String(Math.ceil(hit.retryAfterMs / 1000)) } })
+    // Store the form.
+    return Response.json({ ok: true })
+}, { public: true })
+```
+
+- **The window.** The first counted hit starts a window of `windowMs`. A hit in the window counts only when the window has fewer than `max` hits. A refused hit does not count, so a sender that goes on does not make its wait longer. After the end of the window, the next hit starts a new window with a count of 1.
+- **The answer** is `{ allowed, remaining, retryAfterMs }`. A counted hit gives `allowed: true`, `remaining` = `max` minus the count after the hit, and `retryAfterMs: 0`. A refused hit gives `allowed: false`, `remaining: 0`, and `retryAfterMs` = the milliseconds to the end of the window (at least 1).
+- **The bounds.** `key` is 1 to 512 bytes of UTF-8. `max` is a whole number from 1 to 1,000,000. `windowMs` is a whole number of milliseconds from 1 to 30 days. A value out of its range is a `TypeError`, and no request goes to the server.
+- **One key, another `max`.** A lower `max` on a window whose count is already at or above it refuses at once, and the count does not grow.
+- **Parallel hits.** Each hit is one statement under the single writer. Parallel hits on one key never count more than `max`.
+- **In a transaction.** In a hook or in `db.transaction`, a hit is part of the transaction. A rollback takes the hit back. For an abuse limit, call `kv.limit` outside `db.transaction`, so that a failed write still counts.
+- **The storage.** The counters are in the table `_kv_limits`, not in `_kv`: `kv.get`, `kv.list` and `kv.set` do not see them. A counter survives a restart. The trim of the writer deletes a counter whose window ended. An uninstall of the package deletes its counters.
+
 `convert` converts a file to another format, gives the text of a document, and reads and writes the model of a docx or an xlsx file: `convert.file`, `convert.text`, `convert.read` and `convert.write`. Each call runs in a worker process with limits. It does not work in a guard, a `before` or `beforeCommit` hook, a migration step or a transaction (see "Convert").
 
 `rpc.define(name, handler, options?)` registers a function that a client calls by name over the sync socket (`connection.call`). Like `hooks` and `routes`, it works only while the entry module loads. It gives a frozen handle `{ name }` of the type `RpcFunction<Name, Args, Result>`: export it from `server/rpc.ts` of the package, and `ferrobase types` gives the client typed arguments and a typed result.
@@ -5010,14 +5137,14 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the audit log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id }, client, limit }`. `user` is `{ id, role }`. `client` and `limit` are those of a route (see `ctx.client` and `kv.limit` above). `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
 - **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
 - A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
 
-`ctx.auth.events(filter)` reads a page of the audit log for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
+`ctx.auth.events(filter)` reads a page of the auth event log (`_auth_events`) for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
 
 The `ctx` of a job, a hook, an `after` hook, cron, a seed, a migration step, a listener or a channel rule has no `ctx.auth`, so a call of `ctx.auth.events` there is a JS `TypeError`. The server checks the call that sends the request, not the `ctx` that the function came from: a `ctx.auth` kept from a route or rpc call and called in a call that has no caller throws `unavailable_here`. So does a call in a public route with no caller, and a call when the server has no auth service.
 
@@ -5197,7 +5324,7 @@ registries.provide('<registry name>', value)
 - A **data** registry takes a JSON value. The server reads it one time at load. The value is copied with its own data properties only: a getter, a function, a class instance, `NaN` or a cycle refuses the bundle with the path of the fault.
 - A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
 - `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
-- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares none. The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
+- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares `ferrobase.audit` (see "The audit log"). The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
 
 The load refuses a bundle with one of these codes:
 
@@ -5207,6 +5334,7 @@ The load refuses a bundle with one of these codes:
 | `registry_not_a_peer` | The registry belongs to an installed package that is not a peer of the package that gives the entry |
 | `registry_conflict` | A second entry from the same package for a registry that takes one entry for each package, or more entries than the registry takes (its `max_entries`) |
 | `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
+| `audit_registration` | An entry of `ferrobase.audit` that the schema refuses (see "The audit log") |
 
 A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.
 
@@ -5433,7 +5561,7 @@ Flags of `serve`:
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
-The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+The auth API, the class-R limit of routes and `kv.limit` limit by the client address (see "Behind a reverse proxy"). Put each other limit for each client address in the reverse proxy in front of the server.
 
 The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 
@@ -6262,4 +6390,5 @@ web/                          # the website ferrobase.org (Astro), see web/READM
 - [JS runtime, jobs and logs: parts 3a and 3b](docs/specs/2026-12-06-js-runtime-3-design.md)
 - [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
 - [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
+- [The record audit log](docs/specs/2026-12-22-audit-core-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

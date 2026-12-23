@@ -179,7 +179,7 @@ impl Driver {
             parent,
             target,
             input: input.to_string(),
-            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin::new(format!("call-{id}"), None),
             deadline,
             cpu: None,
             events: events.into(),
@@ -613,7 +613,7 @@ pub fn note(id: &str, title: &str) -> Row {
 
 /// The origin of a client write of alice.
 pub fn origin() -> Origin {
-    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("pool-test".to_string(), Some(alice()))
 }
 
 /// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
@@ -768,7 +768,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
     TopCall {
         target: TopTarget::Job { package, name: name.to_string() },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
-        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
+        origin: Origin::new(format!("job-{name}"), None),
         limit,
         job: None,
         route: None,
@@ -875,7 +875,7 @@ impl ferrobase_js::auth_events::AppAuthEvents for RecordingEvents {
             } else {
                 Err(ferrobase_js::auth_events::AuthEventsRefusal {
                     code: "forbidden",
-                    message: "only a superuser or a manager can read the audit log".to_string(),
+                    message: "only a superuser or a manager can read the auth event log".to_string(),
                 })
             }
         })

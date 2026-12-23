@@ -6,6 +6,7 @@
 //! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate, [`Database::query_expanded`] for the root rows and the related rows of an expand plan, [`Database::query_keys`] and [`Database::query_keys_delta`] for the rows whose key field is one of a set of values, and [`Database::expand_rows`] for the related rows of given rows) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 pub mod aggregate;
+pub mod audit;
 mod authority;
 pub mod authorizer;
 mod capture;
@@ -54,6 +55,7 @@ pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
+pub use audit::{AUDIT_REGISTRATION, ActorKind, AuditActor, AuditEntry, AuditRegistration, AuditRegistrationError, AuditSet};
 pub use authority::{Authority, CheckOperation};
 pub use cron::CronRow;
 pub use database::{
@@ -76,7 +78,7 @@ pub use grants::{Capability, Grants, PackageGrants, is_listener_name};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
-pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
+pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{

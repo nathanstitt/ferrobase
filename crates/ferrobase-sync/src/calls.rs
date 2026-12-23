@@ -1,7 +1,7 @@
 //! The bridge from the hub to the server code that runs a function (spec 8). The hub finds the function and its scope,
 //! counts the call in flight, and hands the call to a [`Calls`]; the binary implements it over the live pool, so this
 //! crate needs no JS runtime outside its test support.
-use std::{future::Future, pin::Pin};
+use std::{future::Future, net::IpAddr, pin::Pin};
 
 use ferrobase_data::{CommitMark, User};
 
@@ -22,8 +22,8 @@ pub enum FunctionScope {
 
 /// One call of a function, for the call service.
 ///
-/// `Debug` leaves out `args` and `binding`: the arguments are the user's data, and the log does not need the id of a
-/// session.
+/// `Debug` leaves out `args`, `binding` and `client`: the arguments are the user's data, the log does not need the id of
+/// a session, and the address of the client is personal data.
 pub struct CallRequest {
     /// The full name of the function, such as `notes.add`.
     pub name: String,
@@ -42,6 +42,9 @@ pub struct CallRequest {
     /// What the connection is bound to (the session or the API token of its `hello`): the recheck of the caller before
     /// each write reads the row of the binding, not the `hello` token, which can end before the socket does.
     pub binding: Binding,
+    /// The address of the client, which the server computes one time (with its trusted proxies) at the upgrade of the
+    /// socket or for the request of the data API; `None` for a socket with no peer address.
+    pub client: Option<IpAddr>,
 }
 
 impl std::fmt::Debug for CallRequest {

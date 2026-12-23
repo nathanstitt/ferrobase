@@ -40,7 +40,7 @@ fn assert_safe_headers(status: u16, headers: &HeaderMap) {
 struct Throttled(Arc<dyn RouteCaller>);
 
 impl RouteCaller for Throttled {
-    fn admit(&self, _peer: std::net::IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+    fn admit(&self, _client: std::net::IpAddr) -> Result<(), CallerRefusal> {
         Err(CallerRefusal { code: "rate_limited", status: 429, message: "slow down".to_string(), retry_after: Some(7) })
     }
 

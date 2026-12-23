@@ -134,7 +134,7 @@ fn update(name: &str, set: &[(&str, Value)]) -> Op {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "r1".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("r1".into(), None)
 }
 
 fn refuse(message: &str) -> HookError {

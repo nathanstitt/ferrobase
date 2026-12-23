@@ -58,7 +58,7 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 ## 4. Deployment inputs
 
 - `serve` requires the public URL (`--public-url <url>`, or `FERROBASE_HTTP_PUBLIC_URL`): the origin that users type, with no path (D2). Mail links, the cookie rule, the token claim `iss` and the provider redirect URI use it. A start without it fails and names the flag.
-- `--trusted-proxy <CIDR>` can be given more than one time. The default is none. The client address is the peer address of the socket. When the peer is in a trusted range, the server reads `X-Forwarded-For` from right to left and takes the first address that is not in a trusted range (D2). Over plain HTTP, each request to `/api/auth`, each request with a bearer to the routes and the files, and each upgrade of `/ws` must come from a loopback peer or from a peer in a trusted range; any other peer gets 403 `insecure_transport`. The rule reads the socket peer and the transport of the connection, never `X-Forwarded-For`; a request over TLS is not limited (plan 2026-12-14, plain HTTP rule).
+- `--trusted-proxy <CIDR>` can be given more than one time. The default is none. The client address is the peer address of the socket. When the peer is in a trusted range, the server reads `X-Forwarded-For` from right to left and takes the first address that is not in a trusted range (D2). Over plain HTTP, each request to `/api/auth`, each request with a bearer to the routes and the files, and each upgrade of `/ws` must come from a loopback peer or from a peer in a trusted range; any other peer gets 403 `insecure_transport`. The rule reads the socket peer and the transport of the connection, never `X-Forwarded-For`; a request over TLS is not limited (plan 2026-12-14, plain HTTP rule). The routes, the RPC calls (at the upgrade of the sync socket, and for each call of the data API) and `ctx.client` of server code use this same client address, which the server computes one time for each request (TinyCld G19, js-runtime-3 spec section 23).
 - For limits, an IPv4 address counts as itself and an IPv6 address counts as its /64 prefix (D17). For storage, the server cuts an address to /24 (IPv4) or /48 (IPv6) (D8).
 - The refresh cookie exists only when the public URL is `https`, or its host is `localhost`, `127.0.0.1` or `[::1]` (D2, D9). On another plain HTTP origin, a browser sign-in is refused with `insecure_transport`. Web development on a LAN address needs dev TLS.
 - `--insecure-dev-auth` and `--dev-user` are removed. `crates/ferrobase/src/dev_users.rs` is removed (D10).
@@ -952,6 +952,8 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 - `user.verified` is not added.
 
 ## 23. The audit log (D29)
+
+This section is the auth event log (`_auth_events`). The record audit log of packages (the core collection `audit`) is a different log: `docs/specs/2026-12-22-audit-core-design.md`.
 
 - Each event is a row of `_auth_events`, written in the same transaction as the change that it records.
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name. The exception: a wrong R23 code of the `_otp` row of an address of no user is a `sign_in.failed` row with no user, and its detail `name` is a keyed hash of the row's class A name (the log label), never the address (the ruling after Task 28: R23 does the same write for each address). Its bound is the bound below, counted by that hash.

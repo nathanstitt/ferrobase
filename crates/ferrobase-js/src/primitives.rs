@@ -243,6 +243,9 @@ struct Parsed {
     named: Option<User>,
     /// The caller of a route that the transaction of this `begin` acts for (`route_rules` sets it).
     bound: Option<User>,
+    /// The user that `db.withActor` named: the actor of the audit rows of a write, a raw statement or a transaction of
+    /// the request (`Origin::actor`). Only the global `db` and `ctx.admin.db` have it.
+    actor: Option<ferrobase_data::UserId>,
 }
 
 fn error(code: &'static str, message: impl Into<String>) -> DbError {
@@ -451,6 +454,15 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
         _ => return Err(invalid(&name, "the request names no view")),
     };
     let named = user_of(message.get("as"), &name)?;
+    // `db.withActor(userId)` names the actor of the audit rows: only on the views of full authority (the global `db`
+    // and `ctx.admin.db`), never with `as`. It changes no authority; the writer checks the id against `users`.
+    let actor = match message.get("actor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() && named.is_none() && matches!(view, View::Global | View::Admin) => {
+            Some(ferrobase_data::UserId::from(id.as_str()))
+        }
+        Some(_) => return Err(invalid(&name, "withActor takes a user id, and only the db of full authority has it")),
+    };
     let authority = match &named {
         Some(user) => Authority::User(user.clone()),
         None => Authority::Full,
@@ -540,7 +552,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
                 delay_ms,
             }))
         }
-        // `kv.get`, `kv.set`, `kv.delete` and `kv.list` (ruling 20): the JS half checked the limits, and the data core checks
+        // `kv.get`, `kv.set`, `kv.delete`, `kv.list` and `kv.limit` (ruling 20): the JS half checked the limits, and the data core checks
         // them again. The request names no package: a field `package` is ignored, and the package is the one of the call.
         "kv" => Request::Data(TxRequest::Kv(kv_of(&message, package, &name)?)),
         // `tokens.sign`, `tokens.verify`, `codes.issue` and `codes.redeem` (ruling 23): the JS half checked the limits, and
@@ -614,7 +626,7 @@ fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Ar
         (Some(Value::String(result)), Request::Commit) => Some(result.clone()),
         (Some(_), _) => return Err(invalid(&name, "only a commit has a result, and a result is JSON text")),
     };
-    Ok(Parsed { name, view, request, key, result, generated, named, bound: None })
+    Ok(Parsed { name, view, request, key, result, generated, named, bound: None, actor })
 }
 
 /// The authority of a request that reads or writes records.
@@ -659,7 +671,7 @@ async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<Route
                 TxRequest::Write { .. }
                     | TxRequest::Sql { .. }
                     | TxRequest::Enqueue(_)
-                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. })
+                    | TxRequest::Kv(KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
             )
     );
     let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
@@ -782,7 +794,7 @@ fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<
     }
 }
 
-/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit }`.
+/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit, max, windowMs }`.
 fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Result<KvOp, DbError> {
     let package = package.as_str().to_string();
     let key = || -> Result<String, DbError> { Ok(text_of(message, "key", name)?.to_string()) };
@@ -805,6 +817,12 @@ fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Res
                 after: optional_text(message, "after", name)?,
                 limit: limit.ok_or_else(|| invalid(name, "a limit is a whole number"))?,
             })
+        }
+        "limit" => {
+            let whole = |field: &str| {
+                message.get(field).and_then(Value::as_i64).ok_or_else(|| invalid(name, &format!("{field} is a whole number")))
+            };
+            Ok(KvOp::Limit { package, key: key()?, max: whole("max")?, window_ms: whole("windowMs")? })
         }
         _ => Err(invalid(name, "the request names no known kind of KV operation")),
     }
@@ -1176,7 +1194,7 @@ enum Answer {
 }
 
 async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> Answer {
-    let Parsed { name, view, request, key, result, generated, bound, .. } = parsed;
+    let Parsed { name, view, request, key, result, generated, bound, actor, .. } = parsed;
     let (in_transaction, transaction_key) = match scope {
         CallScope::InTransaction { tx, key, .. } => (Some(tx.clone()), key.clone()),
         CallScope::Outside => (None, None),
@@ -1238,7 +1256,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
                 Ok(Stored::Begin(job_key)) => job_key,
                 Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
             };
-            match begin(outside).await {
+            match begin(outside, actor.as_ref()).await {
                 Ok(tx) => {
                     *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound, published: Vec::new() };
                     TxReply::Done
@@ -1246,7 +1264,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
                 Err(refusal) => TxReply::Failed(refusal),
             }
         }
-        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated).await,
+        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated, actor.as_ref()).await,
     };
     Answer::Reply(reply)
 }
@@ -1391,8 +1409,8 @@ impl Drop for AbandonOnDrop {
 /// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first (a wait that holds no thread, spec
 /// 7.5); then the command to the writer, whose "begun" the caller awaits. When the call ends first (its future is
 /// dropped), the blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction
-/// back.
-async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
+/// back. `actor` is the user that `db.withActor` named for the commit of the transaction.
+async fn begin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Result<TxHandle, DbError> {
     let pool = &outside.pool;
     let session: Box<dyn HookSession> = match pool.server_session(SessionFor::Transaction, outside.ends).await {
         Ok(Some(lease)) => Box::new(lease),
@@ -1400,7 +1418,7 @@ async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
         Err(_) => return Err(busy("transaction")),
     };
     let gone = Gone::new();
-    let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), outside.origin.clone());
+    let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), write_origin(outside, actor));
     let begun = blocking(move || {
         let handle = database.transaction(origin, session).map_err(|cause| DbError::from(&cause))?;
         if flag.load(Ordering::SeqCst) {
@@ -1414,9 +1432,24 @@ async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
     begun
 }
 
+/// The origin of a write of the call: the origin of the call, with the user that `db.withActor` named as its actor.
+fn write_origin(outside: &Outside, actor: Option<&ferrobase_data::UserId>) -> Origin {
+    match actor {
+        Some(actor) => Origin { actor: Some(actor.clone()), ..outside.origin.clone() },
+        None => outside.origin.clone(),
+    }
+}
+
 /// A request of a call outside a transaction: a read on a reader connection, a write through a server session. `key`
-/// is the key of a record write of a job run; `generated` the places of its create ops whose id the run made.
-async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobWriteKey>, generated: Vec<usize>) -> TxReply {
+/// is the key of a record write of a job run; `generated` the places of its create ops whose id the run made; `actor`
+/// the user that `db.withActor` named for a write or a raw statement.
+async fn outside_request(
+    outside: &Outside,
+    request: TxRequest,
+    key: Option<JobWriteKey>,
+    generated: Vec<usize>,
+    actor: Option<&ferrobase_data::UserId>,
+) -> TxReply {
     let database = outside.database.clone();
     let answer = match request {
         TxRequest::Get { authority, collection, id } => {
@@ -1454,7 +1487,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
         }
         TxRequest::Sql { text, params, scope } => {
             // A raw write has the claim of the request, as a record write has (a read-only statement runs on a reader).
-            let origin = outside.origin.clone();
+            let origin = write_origin(outside, actor);
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
             #[cfg(feature = "test-support")]
@@ -1475,7 +1508,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             })
         }
         TxRequest::Write { authority, ops } => {
-            let (pool, origin, ends) = (outside.pool.clone(), outside.origin.clone(), outside.ends);
+            let (pool, origin, ends) = (outside.pool.clone(), write_origin(outside, actor), outside.ends);
             // At the limit of the call, the call gives the claim up: before the writer begins the write, the blocking
             // task then writes nothing, and a write that waits for the writer does not run; after it, the end of the
             // call waits for this future (`Place::attempt`). When this future is dropped another way, the drop abandons
@@ -1740,6 +1773,9 @@ fn kv_answer(answer: &KvAnswer) -> Value {
         KvAnswer::Set(done) => json!({ "set": done }),
         KvAnswer::Deleted(done) => json!({ "deleted": done }),
         KvAnswer::Keys { rows, more } => json!({ "keys": rows, "more": more }),
+        KvAnswer::Limit { allowed, remaining, retry_after_ms } => {
+            json!({ "limit": { "allowed": allowed, "remaining": remaining, "retryAfterMs": retry_after_ms } })
+        }
     }
 }
 
