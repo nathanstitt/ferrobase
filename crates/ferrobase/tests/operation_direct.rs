@@ -7,6 +7,7 @@
 use crate::common;
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -552,7 +553,24 @@ fn planner_count(fixture: &Fixture) -> Value {
     serde_json::from_str(&body).unwrap_or_else(|error| panic!("{error}: {body}"))
 }
 
-/// The schema, the package rows and the ledger: the database apart from `_package_ops`.
+/// The builds that the log of a run names, of the server bundle, the web files and a native bundle (their spans).
+fn builds_of(run: &Run) -> BTreeSet<&'static str> {
+    ["server_module", "web_build", "native_build"].into_iter().filter(|span| run.stderr.contains(&format!("{span}{{"))).collect()
+}
+
+/// As [`Fixture::op`], with the `info` log on stderr, where each build writes its span.
+fn logged(fixture: &Fixture, args: &[&str]) -> Run {
+    fixture.op_with(args, &[("RUST_LOG", "info")])
+}
+
+/// An operation that ended `done` and, with no running server, built only the server bundle (spec 14.4.8).
+fn done_server_only(run: &Run) {
+    run.done();
+    assert_eq!(builds_of(run), BTreeSet::from(["server_module"]), "{}", run.stderr);
+}
+
+/// The schema, the package rows and the ledger: the parts of the database apart from `_package_ops` that the test
+/// compares. Data rows of other tables are not compared.
 fn schema_and_rows(data: &Path) -> Vec<Vec<String>> {
     let conn = database(data);
     let mut rows = strings(&conn, "SELECT type, name, sql FROM sqlite_schema ORDER BY name", []);
@@ -571,27 +589,32 @@ fn schema_and_rows(data: &Path) -> Vec<Vec<String>> {
 #[test]
 fn an_optional_peer_comes_and_goes_and_a_removed_export_stops_the_build() {
     let fixture = Fixture::started();
-    fixture.op(&["install", &fixture.spec("planner-1.0.0")]).done();
+    done_server_only(&logged(&fixture, &["install", &fixture.spec("planner-1.0.0")]));
     assert_eq!(planner_count(&fixture), json!(-1), "no calendar");
-    fixture.op(&["install", &fixture.spec("calendar-1.0.0")]).done();
+    done_server_only(&logged(&fixture, &["install", &fixture.spec("calendar-1.0.0")]));
     assert_eq!(planner_count(&fixture), json!(3), "the count of calendar 1.0.0");
-    fixture.op(&["uninstall", "calendar"]).done();
+    done_server_only(&logged(&fixture, &["uninstall", "calendar"]));
     assert_eq!(planner_count(&fixture), json!(-1), "calendar is gone again");
-    fixture.op(&["install", &fixture.spec("calendar-1.0.0")]).done();
+    done_server_only(&logged(&fixture, &["install", &fixture.spec("calendar-1.0.0")]));
 
     let before = fixture.state();
     let rows_before = schema_and_rows(fixture.data());
-    let run = fixture.op(&["upgrade", &fixture.spec("calendar-1.1.0")]);
+    let run = logged(&fixture, &["upgrade", &fixture.spec("calendar-1.1.0")]);
     let value = run.json();
     assert_eq!((run.code, value["state"].as_str()), (Some(1), Some("failed")), "{}\n{}", run.stdout, run.stderr);
-    assert_eq!(value["error"]["code"], "build_failed", "{value}");
-    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(value["plan"]["up"], json!([["calendar", "0001_weeks"]]), "the upgrade has a migration to run: {value}");
+    assert_eq!((value["error"]["code"].as_str(), value["error"]["step"].as_str()), (Some("build_failed"), Some("build")), "{value}");
+    let message = value["error"]["message"].as_str().unwrap_or_else(|| panic!("the error has no message: {value}"));
     assert!(message.contains("package_export_missing") && message.contains("count"), "{value}");
+    assert_eq!(builds_of(&run), BTreeSet::from(["server_module"]), "{}", run.stderr);
 
     let (_, _, ops, backups) = fixture.state();
     assert_eq!(backups, before.3, "the failed upgrade keeps no backup");
     assert_eq!(&ops[1..], before.2.as_slice(), "the earlier records stay");
     assert_eq!(ops[0][1..], ["upgrade".to_string(), "failed".into(), "cli".into()], "{ops:?}");
+    assert_eq!(objects(fixture.data(), "calendar_"), Vec::<String>::new(), "the migration of 1.1.0 did not run");
+    let ledger = strings(&database(fixture.data()), "SELECT name FROM _migrations WHERE package = 'calendar'", []);
+    assert_eq!(ledger, Vec::<Vec<String>>::new(), "no ledger row of calendar");
     assert_eq!(schema_and_rows(fixture.data()), rows_before, "the schema, the package rows and the ledger stay");
     assert_eq!(package_row(fixture.data(), "calendar")[0][3], "1.0.0");
     assert_eq!(planner_count(&fixture), json!(3), "the server still serves calendar 1.0.0");
