@@ -68,11 +68,11 @@ A server that no test used yet is at its seed, so the first test of a worker get
 
 ## The cost of a reset
 
-A reset takes about 1.8 s, the same time as a start with `--prebuilt`. So `reset: 'test'` adds about 1.8 s to each test after the first test of a worker, and `reset: 'file'` adds it to each file. For a suite with many short tests, use `reset: 'file'`, or `'never'` with rows that each test owns.
+A reset takes about 0.25 s. A start with `--prebuilt` takes about 1.8 s. So `reset: 'test'` adds about 0.25 s to each test after the first test of a worker, and `reset: 'file'` adds it to each file. For a suite with many short tests, `reset: 'file'`, or `'never'` with rows that each test owns, saves that time.
 
-The measurement: brokkr (Linux x86_64, 24 cores, load average 5.6 at the start), the release binary, the example app with its seed in the cache, a prebuilt build, 2026-12-23. A Node script started one server with `startServer`. Then 50 times it wrote one record (`server.records.create`) and timed `await server.reset()` with `performance.now()`. The result: median 1,757 ms, minimum 1,726 ms, 90th percentile 1,881 ms, maximum 1,888 ms. A start of a server in the same conditions took 1,781 ms. A first run, at a load average of 20, gave a median of 1,858 ms.
+The measurement: brokkr (Linux x86_64, 24 cores, load average 5.4 at the start), the release binary, the example app with its seed in the cache, a prebuilt build, 2026-12-23. A Node script started one server with `startServer`. Then 50 times it wrote one record (`server.records.create`) and timed `await server.reset()` with `performance.now()`. The result: median 248 ms, minimum 227 ms, 90th percentile 279 ms, maximum 290 ms. A start of a server in the same conditions took 1,760 to 1,785 ms.
 
-The log of one reset shows where the time goes. About 1.55 s is the check of the snapshot key: at each open, the server reads its own binary (214 MB) and computes its SHA-256 again. The close of the old instance, the copy of the snapshot and the open of the new instance take about 0.2 s.
+A reset closes the old instance, copies the snapshot and opens a new instance. A start also computes the SHA-256 of the server binary (about 1.5 s for a binary of 214 MB), which is a part of the snapshot key. A server computes it one time, at its start, and each reset uses the same value.
 
 ## The fixtures
 
