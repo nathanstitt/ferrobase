@@ -471,7 +471,7 @@ pub static ROUTES: &[RouteInfo] = &[
         id: "R48",
         method: Method::GET,
         path: "/admin/events",
-        auth: RouteAuth::Superuser,
+        auth: RouteAuth::Manager,
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::ReadAdmin,

@@ -162,7 +162,8 @@ async fn change_settings(State(state): State<HttpState>, bearer: Bearer, JsonBod
     Ok(Json(settings).into_response())
 }
 
-/// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R48); else
+/// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R49 to
+/// R53); else
 /// a manager or a superuser passes (spec 6). Another caller is `forbidden`.
 async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: bool) -> AuthResult<(Caller, Actor)> {
     let caller = caller(state, bearer, route).await?;
@@ -369,10 +370,12 @@ async fn sign_out_user(State(state): State<HttpState>, UlidId(id): UlidId, beare
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// R48: a page of the events of each user, newest first, with the filters `user` and `event`.
+/// R48: a page of the audit log, newest first, with the filters `user`, `event`, `since` and `until`. A superuser reads
+/// each row; a manager reads the manager view ([`EventReader`]). Another caller is `forbidden`.
 async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
-    admin(&state, &bearer, "R48", true).await?;
-    let query = query_of(query.as_deref(), &["user", "event", "before", "limit"])?;
+    let (_, actor) = admin(&state, &bearer, "R48", false).await?;
+    let reader = EventReader::of(&state.settings, &actor)?;
+    let query = query_of(query.as_deref(), &["user", "event", "since", "until", "before", "limit"])?;
     let user = query.get("user").cloned();
     if user.as_deref().is_some_and(|user| user.is_empty() || user.len() > USER_BYTES) {
         return Err(invalid(format!("user must be a user id of 1 to {USER_BYTES} bytes")));
@@ -381,9 +384,14 @@ async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query):
     if event.as_deref().is_some_and(|event| !EVENTS.contains(&event)) {
         return Err(invalid("event must be the name of an event of the audit log"));
     }
+    let since = number(query.get("since"), "since", i64::MAX)?;
+    let until = number(query.get("until"), "until", i64::MAX)?;
+    if matches!((since, until), (Some(since), Some(until)) if since >= until) {
+        return Err(invalid("since must be before until"));
+    }
     let before = number(query.get("before"), "before", i64::MAX)?;
     let limit = limit(query.get("limit"), EVENTS_PAGE)?;
-    let query = EventQuery { user, event, before, limit, ..EventQuery::default() };
-    let page = state.auth.blocking(move |auth| auth.read_events(&EventReader::Superuser, query)).await?;
+    let query = EventQuery { user, event, since, until, before, limit };
+    let page = state.auth.blocking(move |auth| auth.read_events(&reader, query)).await?;
     Ok(Json(page).into_response())
 }

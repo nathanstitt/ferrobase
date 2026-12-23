@@ -366,7 +366,7 @@ async fn admin_list() {
 }
 
 /// Spec 12.7 R48 `admin_events`: a superuser reads each user's events, with the filters `user` and `event`, newest
-/// first, in pages; a manager who is no superuser gets `forbidden`.
+/// first, in pages; a member gets `forbidden`.
 #[tokio::test]
 async fn admin_events() {
     let auth = TestAuth::start(tinycld()).await;
@@ -402,13 +402,86 @@ async fn admin_events() {
     let next = first["next"].as_i64().expect("a next page");
     let second = events(format!("/api/auth/admin/events?user={}&limit=1&before={next}", a.id)).await;
     assert_eq!(second["events"][0]["event"], "sign_in", "{second}");
-    // A manager who is no superuser, and a member.
-    let owner = auth.make_user("owner").await;
-    for user in [owner, a] {
-        let token = auth.sign_in(&user).await.access_token;
-        let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
-        assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
-    }
+    // A member is no manager.
+    let reply = auth.http().with_bearer(&a_token).get("/api/auth/admin/events").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+}
+
+fn names_and_users(page: &Value) -> Vec<(String, String)> {
+    page["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| (event["event"].as_str().unwrap_or("").to_string(), event["user"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// R48 for a manager (the manager view): an admin reads the `user.role_changed` row of a member that a real R43 of the
+/// admin made, and not the superuser's `sign_in`. A `user` filter on the superuser is an empty page. A member is
+/// `forbidden`.
+#[tokio::test]
+async fn manager_reads_events() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    auth.sign_in(&root).await;
+    let admin = auth.make_user("admin").await;
+    let admin_token = auth.sign_in(&admin).await.access_token;
+    let member = auth.make_user("member").await;
+    let member_token = auth.sign_in(&member).await.access_token;
+    let changed = patch(&auth, &admin_token, &member.id, &json!({"role": "guest"})).await;
+    assert_eq!(changed.status, 200, "{changed:?}");
+    let reply = auth.http().with_bearer(&admin_token).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let page = reply.json();
+    let rows = names_and_users(&page);
+    assert!(rows.contains(&("user.role_changed".to_string(), member.id.clone())), "{page}");
+    let changed_row = page["events"].as_array().expect("events").iter().find(|event| event["event"] == "user.role_changed");
+    let changed_row = changed_row.expect("the role change row");
+    assert_eq!(changed_row["actor"], admin.id.as_str(), "{page}");
+    assert_eq!(changed_row["detail"], json!({"old": "member", "new": "guest"}), "{page}");
+    assert!(!rows.contains(&("sign_in".to_string(), root.id.clone())), "the superuser's sign_in: {page}");
+    assert!(rows.iter().all(|(_, user)| *user != root.id.as_str()), "{page}");
+    let of_root = auth.http().with_bearer(&admin_token).get(&format!("/api/auth/admin/events?user={}", root.id)).await;
+    assert_eq!(of_root.status, 200, "{of_root:?}");
+    assert_eq!(of_root.json(), json!({"events": [], "next": null}));
+    let reply = auth.http().with_bearer(&member_token).get("/api/auth/admin/events").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+}
+
+/// R48 `since` and `until`: `since` keeps the rows with `at >= since`, `until` the rows with `at < until`.
+#[tokio::test]
+async fn admin_events_since_until() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let a = auth.make_user("member").await;
+    let a_token = auth.sign_in(&a).await.access_token;
+    auth.clock().advance(Duration::from_secs(60));
+    let renamed =
+        auth.http().with_bearer(&a_token).send("PATCH", "/api/auth/me", Some("application/json"), body(&json!({"name": "A"}))).await;
+    assert_eq!(renamed.status, 200, "{renamed:?}");
+    let events = |query: String| {
+        let http = auth.http().with_bearer(&token);
+        let path = format!("/api/auth/admin/events?user={}{query}", a.id);
+        async move {
+            let reply = http.get(&path).await;
+            assert_eq!(reply.status, 200, "{query}: {reply:?}");
+            let page = reply.json();
+            let names: Vec<String> =
+                page["events"].as_array().expect("events").iter().filter_map(|event| event["event"].as_str().map(str::to_string)).collect();
+            (page, names)
+        }
+    };
+    let (all, names) = events(String::new()).await;
+    assert_eq!(names, ["user.renamed", "sign_in"], "{all}");
+    let renamed_at = all["events"][0]["at"].as_i64().expect("at");
+    let signed_at = all["events"][1]["at"].as_i64().expect("at");
+    assert!(signed_at < renamed_at, "{all}");
+    assert_eq!(events(format!("&since={renamed_at}")).await.1, ["user.renamed"]);
+    assert_eq!(events(format!("&since={signed_at}")).await.1, ["user.renamed", "sign_in"]);
+    assert_eq!(events(format!("&until={renamed_at}")).await.1, ["sign_in"]);
+    assert_eq!(events(format!("&since={signed_at}&until={renamed_at}")).await.1, ["sign_in"]);
+    assert_eq!(events(format!("&since={}", renamed_at + 1)).await.1, Vec::<String>::new());
 }
 
 /// Spec 19.3: R44 and R43 with `superuser` need a proof of the last 10 minutes. After 11 minutes each is
