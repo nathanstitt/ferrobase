@@ -22,6 +22,7 @@ use axum::{
 };
 use ferrobase_auth::{AuthError, AuthResult, settings::AuthSettings};
 use ferrobase_build::BuildManifest;
+use ferrobase_js::FrameAncestors;
 use sha2::{Digest, Sha256};
 
 /// The total size of the manifest's files up to which they are held in memory: 64 MiB.
@@ -209,6 +210,32 @@ pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthRe
         (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
         (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
     ])
+}
+
+/// The headers of a page document with the frame policy `policy`: the one `frame-ancestors` part of the base policy
+/// gets the sources of `policy`, and each other byte of the policy stays. `X-Frame-Options` goes only when the policy
+/// lets an origin frame the page. A base with no policy, a policy with no `frame-ancestors` part or with more than one,
+/// or a new value that is not a header value gives the base (fail closed).
+pub(crate) fn framed_headers(base: &[(HeaderName, HeaderValue)], policy: &FrameAncestors) -> Vec<(HeaderName, HeaderValue)> {
+    let Some(text) = base.iter().find(|(name, _)| name == header::CONTENT_SECURITY_POLICY).and_then(|(_, value)| value.to_str().ok())
+    else {
+        return base.to_vec();
+    };
+    // `split` and `join` with the same separator give back each byte, so only the replaced part changes.
+    let mut parts: Vec<String> = text.split("; ").map(str::to_string).collect();
+    let mut frame_parts = parts.iter_mut().filter(|part| part.starts_with("frame-ancestors "));
+    let (Some(part), None) = (frame_parts.next(), frame_parts.next()) else {
+        return base.to_vec();
+    };
+    *part = format!("frame-ancestors {}", policy.source_list());
+    let Ok(value) = HeaderValue::from_str(&parts.join("; ")) else {
+        tracing::warn!("frame_ancestors_failed: the policy is not a header value, so no origin can frame the page");
+        return base.to_vec();
+    };
+    base.iter()
+        .filter(|(name, _)| !(policy.allows_frame() && name == header::X_FRAME_OPTIONS))
+        .map(|(name, old)| (name.clone(), if name == header::CONTENT_SECURITY_POLICY { value.clone() } else { old.clone() }))
+        .collect()
 }
 
 /// The texts of the inline scripts of an HTML page: each `<script>` element with no `src` attribute, in order. A text
@@ -435,6 +462,17 @@ impl StaticSite {
 
     /// The answer to a request that no other route took. Only GET and HEAD are answered.
     pub async fn respond(&self, method: &Method, url_path: &str, headers: &HeaderMap) -> Response {
+        self.respond_with(method, url_path, headers, || std::future::ready(None)).await
+    }
+
+    /// The same, with the frame policy of a page: `page_policy` is called at most once, and only when the answer is the
+    /// SPA document of a page request (not for an exact file, an asset, a stub or an error). `None` keeps the base
+    /// headers.
+    pub async fn respond_with<F, Fut>(&self, method: &Method, url_path: &str, headers: &HeaderMap, page_policy: F) -> Response
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<FrameAncestors>>,
+    {
         if method != Method::GET && method != Method::HEAD {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")])
                 .into_response();
@@ -455,7 +493,10 @@ impl StaticSite {
         if is_page_request(&key, headers)
             && let Some(index) = self.entries.get("index.html")
         {
-            return send(index, self.extra_headers(index), headers, head).await;
+            return match page_policy().await {
+                Some(policy) => send(index, &framed_headers(&self.html_headers, &policy), headers, head).await,
+                None => send(index, self.extra_headers(index), headers, head).await,
+            };
         }
         not_found()
     }
@@ -760,6 +801,158 @@ mod tests {
         let mut manifest = BuildManifest::default();
         manifest.files.insert("index.html".to_string(), FileEntry { bytes: 7, sha256: hex_sha256(b"other!!") });
         assert!(matches!(StaticSite::load(dir.path(), &manifest), Err(LoadError::Changed { .. })));
+    }
+
+    const BASE_CSP: &str = "default-src 'self'; script-src 'self' 'sha256-x'; frame-ancestors 'none'";
+
+    /// Three base headers, built by hand, as `html_headers` gives them.
+    fn base_headers() -> Vec<(HeaderName, HeaderValue)> {
+        vec![
+            (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(BASE_CSP)),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        ]
+    }
+
+    fn framed_site(dir: &Path) -> StaticSite {
+        let mut site = site(dir, &[("index.html", "<html></html>"), ("about.html", "<p>"), ("assets/a.js", "x")], MEMORY_LIMIT);
+        site.set_html_headers(base_headers());
+        site
+    }
+
+    fn value_of<'a>(headers: &'a [(HeaderName, HeaderValue)], name: &HeaderName) -> Option<&'a [u8]> {
+        headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_bytes())
+    }
+
+    /// The parts of the policy other than `frame-ancestors`, in order, and the source list of `frame-ancestors`.
+    fn split_policy(policy: &[u8]) -> (Vec<String>, Option<String>) {
+        let text = std::str::from_utf8(policy).unwrap();
+        let mut others = Vec::new();
+        let mut frame = None;
+        for part in text.split("; ") {
+            match part.strip_prefix("frame-ancestors ") {
+                Some(sources) => frame = Some(sources.to_string()),
+                None => others.push(part.to_string()),
+            }
+        }
+        (others, frame)
+    }
+
+    #[test]
+    fn framed_headers_replace_only_frame_ancestors() {
+        let base = base_headers();
+        let (base_others, _) = split_policy(BASE_CSP.as_bytes());
+        let listed = FrameAncestors::Origins(vec!["https://a.example".to_string(), "http://b.example:8080".to_string()]);
+        let table = [
+            (FrameAncestors::Any, "*", None),
+            (listed, "https://a.example http://b.example:8080", None),
+            (FrameAncestors::None, "'none'", Some(&b"DENY"[..])),
+        ];
+        for (policy, sources, frame_options) in table {
+            let framed = framed_headers(&base, &policy);
+            let csp = value_of(&framed, &header::CONTENT_SECURITY_POLICY).expect("a policy");
+            let (others, frame) = split_policy(csp);
+            assert_eq!(others, base_others, "{policy:?}: the other parts are byte-equal, in order");
+            assert_eq!(frame.as_deref(), Some(sources), "{policy:?}");
+            assert_eq!(value_of(&framed, &header::X_FRAME_OPTIONS), frame_options, "{policy:?}");
+            assert_eq!(value_of(&framed, &header::REFERRER_POLICY), Some(&b"no-referrer"[..]), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn framed_headers_of_a_base_with_no_policy_are_the_base() {
+        assert!(framed_headers(&[], &FrameAncestors::Any).is_empty());
+    }
+
+    /// The answer of `method path` with `accept`, where the policy closure counts its calls in `asked` and gives
+    /// `policy`.
+    async fn ask(
+        site: &StaticSite,
+        method: Method,
+        path: &str,
+        accept: Option<&'static str>,
+        policy: Option<FrameAncestors>,
+        asked: &std::sync::atomic::AtomicUsize,
+    ) -> Response {
+        let mut headers = HeaderMap::new();
+        if let Some(accept) = accept {
+            headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
+        }
+        site.respond_with(&method, path, &headers, || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(policy)
+        })
+        .await
+    }
+
+    fn header_of<'a>(response: &'a Response, name: &HeaderName) -> Option<&'a [u8]> {
+        response.headers().get(name).map(HeaderValue::as_bytes)
+    }
+
+    #[tokio::test]
+    async fn only_the_page_fallback_asks_for_the_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ferrobase_testlog::private_tempdir();
+        let site = framed_site(dir.path());
+        let asked = AtomicUsize::new(0);
+        let others = [
+            (Method::GET, "/index.html", StatusCode::OK),
+            (Method::GET, "/about.html", StatusCode::OK),
+            (Method::GET, "/assets/a.js", StatusCode::OK),
+            (Method::GET, "/assets/x.js", StatusCode::NOT_FOUND),
+            (Method::GET, "/assets/a_1_preload.js", StatusCode::OK),
+            (Method::GET, "/x.png", StatusCode::NOT_FOUND),
+            (Method::POST, "/p", StatusCode::METHOD_NOT_ALLOWED),
+        ];
+        for (method, path, status) in others {
+            let response = ask(&site, method.clone(), path, Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+            assert_eq!(response.status(), status, "{method} {path}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{method} {path} must not ask for the policy");
+            if path.ends_with(".html") {
+                assert_eq!(header_of(&response, &header::CONTENT_SECURITY_POLICY), Some(BASE_CSP.as_bytes()), "{path}");
+                assert_eq!(header_of(&response, &header::X_FRAME_OPTIONS), Some(&b"DENY"[..]), "{path}");
+            }
+        }
+        let page = ask(&site, Method::GET, "/p/forms/a", Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the page document asks one time");
+        let (_, frame) = split_policy(header_of(&page, &header::CONTENT_SECURITY_POLICY).expect("a policy"));
+        assert_eq!(frame.as_deref(), Some("*"));
+        assert_eq!(header_of(&page, &header::X_FRAME_OPTIONS), None);
+    }
+
+    #[tokio::test]
+    async fn head_of_a_page_asks_for_the_policy_like_get() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ferrobase_testlog::private_tempdir();
+        let site = framed_site(dir.path());
+        let asked = AtomicUsize::new(0);
+        let get = ask(&site, Method::GET, "/p/forms/a", Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let head = ask(&site, Method::HEAD, "/p/forms/a", Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a HEAD asks one time too");
+        assert_eq!(head.status(), StatusCode::OK);
+        let csp = header_of(&get, &header::CONTENT_SECURITY_POLICY).map(<[u8]>::to_vec);
+        assert_eq!(header_of(&head, &header::CONTENT_SECURITY_POLICY).map(<[u8]>::to_vec), csp);
+        assert_ne!(csp.as_deref(), Some(BASE_CSP.as_bytes()), "the policy of the answer is the framed one");
+        assert_eq!(header_of(&head, &header::X_FRAME_OPTIONS), None);
+        assert!(body(head).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_policy_is_none_keeps_the_base_headers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ferrobase_testlog::private_tempdir();
+        let site = framed_site(dir.path());
+        let asked = AtomicUsize::new(0);
+        for policy in [None, Some(FrameAncestors::None)] {
+            let page = ask(&site, Method::GET, "/p/forms/a", Some("text/html"), policy.clone(), &asked).await;
+            assert_eq!(page.status(), StatusCode::OK, "{policy:?}");
+            assert_eq!(header_of(&page, &header::CONTENT_SECURITY_POLICY), Some(BASE_CSP.as_bytes()), "{policy:?}");
+            assert_eq!(header_of(&page, &header::X_FRAME_OPTIONS), Some(&b"DENY"[..]), "{policy:?}");
+            assert_eq!(header_of(&page, &header::REFERRER_POLICY), Some(&b"no-referrer"[..]), "{policy:?}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
