@@ -583,11 +583,8 @@ fn package_routes_of(dir: &Path, packages: &[Package]) -> anyhow::Result<()> {
         Err(ferrobase_build::BuildError::AppPackageRoutes { field, reason }) => return Err(refuse(field, reason)),
         Err(error) => return Err(anyhow::Error::new(error)),
     };
-    let overlaps = |path: &str, declared: &str| {
-        path == declared
-            || path.strip_prefix(declared).is_some_and(|rest| rest.starts_with('/'))
-            || declared.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
-    };
+    let overlaps =
+        |path: &str, declared: &str| crate::rust_runtime::belongs(path, declared) || crate::rust_runtime::belongs(declared, path);
     for (field, path) in mounts.url_paths() {
         for decl in packages.iter().filter_map(|package| package.rust()).map(|package| package.decl()) {
             if let Some(declared) = decl.top_level_paths.iter().find(|declared| overlaps(&path, declared)) {

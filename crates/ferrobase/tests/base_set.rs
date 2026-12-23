@@ -474,8 +474,19 @@ async fn a_bad_package_routes_stops_the_load() {
     for routes in [serde_json::Value::Null, serde_json::json!({ "dir": "a/(app)", "publicDir": "davx" })] {
         write(routes.clone());
         let loaded = App::load(app.path(), &[], rust()).await.unwrap_or_else(|error| panic!("{routes}: {error:#}"));
-        assert_eq!(loaded.packages.len(), 2, "{routes}");
+        let names: std::collections::BTreeSet<String> = loaded.packages.iter().map(|package| package.name.to_string()).collect();
+        let expected: std::collections::BTreeSet<String> = ["dav", "notes"].map(String::from).into();
+        assert_eq!(names, expected, "{routes}");
     }
+    // Above a declared path: `/mail` is above `/mail/config-v1.1.xml` of `mailproto`.
+    let json = serde_json::json!({ "ferrobase": { "packages": ["mailproto"], "packageRoutes": { "dir": "mail" } } });
+    std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+    let failure = load_failure(app.path()).await;
+    assert_eq!(
+        (failure.code, failure.file.as_str(), failure.field.as_str()),
+        ("app_package_routes", "package.json", "ferrobase.packageRoutes.dir"),
+        "{failure}"
+    );
     // `dav` is a free name with no package `dav` installed.
     let json = serde_json::json!({ "ferrobase": { "packageRoutes": { "dir": "dav" } } });
     std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();

@@ -860,8 +860,8 @@ fn nested(a: &str, b: &str) -> bool {
 fn check_routes_apart_on_disk(ctx: &Ctx, root: &Path, client: &ClientParts) -> Checked<()> {
     let (Some(routes), Some(public)) = (&client.routes, &client.public_routes) else { return Ok(()) };
     let real =
-        |path: &str| root.join(path).canonicalize().map_err(|_| ctx.err("manifest_path", "client.publicRoutes", "the path cannot be read"));
-    let (routes, public) = (real(routes)?, real(public)?);
+        |field: &str, path: &str| root.join(path).canonicalize().map_err(|_| ctx.err("manifest_path", field, "the path cannot be read"));
+    let (routes, public) = (real("client.routes", routes)?, real("client.publicRoutes", public)?);
     if routes.starts_with(&public) || public.starts_with(&routes) {
         return Err(ctx.err("manifest_client", "client.publicRoutes", ROUTES_NOT_APART));
     }
