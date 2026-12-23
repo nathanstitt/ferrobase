@@ -38,7 +38,7 @@ fn data_dir() -> tempfile::TempDir {
 }
 
 /// The served fixture, and the ids of its users by name: `boss` (admin, a manager), `max` (member), `lee` (member, the
-/// leaver), `hal` (member, the heir) and `gil` (guest).
+/// leaver), `hal` (member, the heir), `gil` (guest) and `root` (admin, a superuser, who can impersonate).
 struct Scene {
     _app: tempfile::TempDir,
     data: tempfile::TempDir,
@@ -52,7 +52,9 @@ impl Scene {
         let data = data_dir();
         let server = start_test_server(app.path(), data.path());
         let mut scene = Scene { _app: app, data, server, ids: BTreeMap::new() };
-        for (name, role) in [("boss", "admin"), ("max", "member"), ("lee", "member"), ("hal", "member"), ("gil", "guest")] {
+        for (name, role) in
+            [("boss", "admin"), ("max", "member"), ("lee", "member"), ("hal", "member"), ("gil", "guest"), ("root", "admin")]
+        {
             let id = scene.create_user(name, role);
             scene.ids.insert(name, id);
         }
@@ -66,6 +68,9 @@ impl Scene {
         write_private(&password, &format!("{PASSWORD}\n"));
         let email = format!("{name}@example.test");
         let mut command = ferrobase(&["auth", "create-user", "--email", &email, "--role", role, "--password-stdin", "--json"]);
+        if name == "root" {
+            command.arg("--superuser");
+        }
         command.args(["--data", self.data.path().to_str().unwrap(), "--public-url", PUBLIC_URL]);
         let output = guarded_output(command.stdin(std::fs::File::open(&password).unwrap()));
         let answer: Value = serde_json::from_slice(&output.stdout)
@@ -248,4 +253,36 @@ fn auth_remove_self_needs_a_fresh_step_up() {
     assert_eq!(scene.log(), BTreeSet::from([format!("{}>kept", scene.id("lee"))]));
     let events = scene.deleted_events("lee");
     assert_eq!((&events[0].1["self"], &events[0].1["via"]), (&json!(true), &json!("crew")), "{events:?}");
+}
+
+/// An API token and an impersonation session cannot delete through server code, as they cannot through R44 and R57:
+/// `auth.admin.remove` and `auth.removeSelf` are `not_allowed` for each, and nothing changes. Each token has a fresh
+/// proof, so only the kind of its caller refuses it.
+#[test]
+fn auth_delete_from_a_route_refuses_an_api_token_and_impersonation() {
+    let scene = Scene::start();
+    scene.task("lee");
+    let before = scene.state();
+    let api_token = |name: &str| {
+        let session = scene.sign_in(name);
+        let body = json!({"name": "a script", "scopes": ["read", "write"], "expiresInDays": 30});
+        let (status, answer) = scene.call("POST", "/api/auth/tokens", Some(&session), &body);
+        assert_eq!(status, 200, "{answer}");
+        answer["token"].as_str().unwrap().to_string()
+    };
+    let impersonation = |name: &str| {
+        let root = scene.sign_in("root");
+        let (status, answer) = scene.call("POST", "/api/auth/impersonate", Some(&root), &json!({"user": scene.id(name)}));
+        assert_eq!(status, 200, "{answer}");
+        answer["accessToken"].as_str().unwrap().to_string()
+    };
+    let refused = json!({"code": "not_allowed", "reason": null});
+    let remove = json!({"id": scene.id("lee"), "transferTo": scene.id("hal")});
+    for (what, token) in [("an API token of boss", api_token("boss")), ("an impersonation of boss", impersonation("boss"))] {
+        assert_eq!(scene.call("POST", "/api/crew/remove", Some(&token), &remove), (200, refused.clone()), "{what}");
+    }
+    for (what, token) in [("an API token of lee", api_token("lee")), ("an impersonation of lee", impersonation("lee"))] {
+        assert_eq!(scene.call("POST", "/api/crew/leave", Some(&token), &json!({})), (200, refused.clone()), "{what}");
+    }
+    assert_eq!(scene.state(), before, "a refused delete changes nothing");
 }

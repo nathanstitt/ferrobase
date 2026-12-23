@@ -1183,17 +1183,28 @@ pub fn user_delete_to(auth: &Auth, actor: &Actor, user: &str, request: &DeleteRe
 ///
 /// # Errors
 ///
-/// `not_allowed` with no caller or a caller with no right; else as [`user_delete_to`].
+/// `not_allowed` with no caller, a caller that is not of a live sign-in session (an API token, an impersonation
+/// session), or a caller with no right; else as [`user_delete_to`].
 pub fn user_delete_as_server(
     auth: &Auth,
-    caller: Option<&UserId>,
+    caller: Option<&Caller>,
     package: &str,
     id: &str,
     request: &DeleteRequest,
 ) -> AuthResult<DeleteAnswer> {
     let caller = caller.ok_or_else(|| delete_not_allowed("a user delete of server code needs the user of the calling route"))?;
-    let deleter = Deleter::Server { user: caller.clone(), package: package.to_string() };
+    sign_in_only(caller)?;
+    let deleter = Deleter::Server { user: caller.user.clone(), session: caller.session.clone(), package: package.to_string() };
     delete_with(auth, &deleter, id, request, &cli_source())
+}
+
+/// Refuses a caller that is not of a sign-in session: an API token and an impersonation session cannot delete a user,
+/// as R44 and R57 refuse them (rulings C4, C6).
+fn sign_in_only(caller: &Caller) -> AuthResult<()> {
+    if caller.kind != SessionKind::User || caller.scopes.is_some() {
+        return Err(delete_not_allowed("an impersonation session or an API token cannot delete a user"));
+    }
+    Ok(())
 }
 
 /// R57 `DELETE /api/auth/me`: the user deletes the own account (plan offboard, ruling C6). Keep mode only. The session
@@ -1220,9 +1231,7 @@ pub fn account_delete_as_server(auth: &Auth, caller: Option<&Caller>, package: &
 }
 
 fn own_delete(auth: &Auth, caller: &Caller, via: Option<&str>, request: &DeleteRequest, source: &Source) -> AuthResult<DeleteAnswer> {
-    if caller.kind != SessionKind::User {
-        return Err(delete_not_allowed("an impersonation session or an API token cannot delete the account"));
-    }
+    sign_in_only(caller)?;
     if request.transfer_to.is_some() {
         return Err(invalid_request("a self-delete keeps the rows: it takes no transferTo"));
     }
@@ -1243,6 +1252,8 @@ enum Deleter {
     Server {
         /// The user of the route.
         user: UserId,
+        /// The session of the route caller: the write checks that it is a live sign-in session of `user`.
+        session: String,
         /// The package of the server code.
         package: String,
     },
@@ -1285,7 +1296,18 @@ fn deleter_in(
             check_in(settings, tx, actor, Some(target), &[Act::Delete], now)?;
             actor_user(tx, &crate::manage::actor_in(tx, actor, now)?)
         }
-        Deleter::Server { user, .. } => {
+        Deleter::Server { user, session, .. } => {
+            // The kind comes from the session row, not from the caller value: only a live sign-in session of the user
+            // deletes, never an impersonation session.
+            let kind: Option<String> = tx
+                .query_row("SELECT kind FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL", [session, user.as_str()], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(storage)?;
+            if kind.as_deref() != Some(SessionKind::User.as_str()) {
+                return Err(delete_not_allowed("only a sign-in session of the route user can delete users"));
+            }
             let found: Option<(String, bool)> = tx
                 .query_row("SELECT role, superuser FROM users WHERE id = ?1 AND deleted = 0 AND disabled = 0", [user.as_str()], |row| {
                     Ok((row.get(0)?, row.get(1)?))
@@ -1374,7 +1396,7 @@ fn deleted_event(
             }
             note_from(tx, "user.deleted", Some(target), actor, now, detail, source)
         }
-        Deleter::Server { user, package } => {
+        Deleter::Server { user, package, .. } => {
             detail["via"] = Value::from(package.as_str());
             // The actor is the user of the route; server code has no session of its own to name.
             let actor = Actor::User { id: user.clone(), session: String::new(), superuser: false, role: String::new(), api_token: false };

@@ -11,7 +11,7 @@ use std::{
 };
 
 use ferrobase_auth::{
-    AuthError,
+    AuthError, Caller,
     ops::{self, DeleteAnswer, DeleteRequest},
     test_support::{SettingsPatch, TestAuth, TestUser},
 };
@@ -22,6 +22,7 @@ use ferrobase_data::{
 use ferrobase_packages::offboard::{OffboardContext, rust_offboard_steps};
 use ferrobase_packages::rust::{CapabilitiesDecl, PackageDecl};
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, RustPackages};
+use ferrobase_sync::auth::SessionKind;
 use serde_json::json;
 
 /// The longest wait for one delete: a step that calls back to the writer would wait forever.
@@ -220,7 +221,9 @@ fn use_steps(auth: &TestAuth, packages: Vec<Arc<dyn RustPackage>>, started: &[&s
 
 /// The delete of `leaver` by the server code of `demo`, as the route user `actor`.
 async fn delete(auth: &TestAuth, actor: &TestUser, leaver: &TestUser, request: DeleteRequest) -> Result<DeleteAnswer, AuthError> {
-    let (service, actor, leaver) = (auth.auth().clone(), UserId::from(actor.id.clone()), leaver.id.clone());
+    let session = auth.sign_in(actor).await.session;
+    let actor = Caller { user: UserId::from(actor.id.clone()), session, kind: SessionKind::User, scopes: None };
+    let (service, leaver) = (auth.auth().clone(), leaver.id.clone());
     let run = ferrobase_spawn::spawn_blocking(move || ops::user_delete_as_server(&service, Some(&actor), "demo", &leaver, &request));
     tokio::time::timeout(HANG_GUARD, run).await.expect("the delete did not hang").expect("the delete ends")
 }

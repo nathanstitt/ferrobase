@@ -377,7 +377,10 @@ declare module 'ferrobase:server' {
         readonly user: OffboardUser
         /** The new owner of the declared rows; null when the delete keeps them (always for a self-delete). */
         readonly to: OffboardTarget | null
-        /** The user who deletes; null for the CLI and the system (a seed). */
+        /**
+         * The user who deletes; null for the CLI and the system (a seed). For a delete by `auth.admin.remove` of server
+         * code it is the user of the calling route with the session kind `server`.
+         */
         readonly actor: Caller | null
         /** The options of the request, which core does not read; `{}` when it has none. Frozen. */
         readonly options: Readonly<Record<string, unknown>>

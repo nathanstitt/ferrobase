@@ -982,6 +982,8 @@ const AUTH_DELETE_IN_A_HOOK = 'a guard or a hook holds a write runtime, and the 
 function checkAuthDelete(name) {
     if (!native.inCall()) throw unavailable(name, AT_LOAD)
     if (seatRules > 0) throw unavailable(name, IN_A_SEAT_RULE)
+    // Defence in depth: `Lease::serve` and the route scope of the side request refuse a delete in a hook too, so no
+    // test can see this check alone. It gives the clearest message.
     if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit' || callKind === 'offboard') {
         throw unavailable(name, AUTH_DELETE_IN_A_HOOK)
     }

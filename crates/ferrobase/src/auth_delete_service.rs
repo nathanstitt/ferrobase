@@ -10,10 +10,10 @@ use std::sync::{Arc, Weak};
 
 use ferrobase_auth::ops::{DeleteRequest, account_delete_as_server, user_delete_as_server};
 use ferrobase_auth::{Auth, AuthError, Caller};
-use ferrobase_data::PackageName;
+use ferrobase_data::{PackageName, SessionKindValue};
 use ferrobase_js::RouteIdentity;
 use ferrobase_js::auth_delete::{AppAuthDelete, AuthDeleteFuture, AuthDeleteRefusal, AuthDeleteRequest, AuthDeleteTarget};
-use ferrobase_sync::auth::SessionKind;
+use ferrobase_sync::auth::{Scopes, SessionKind};
 use serde_json::Value;
 
 /// The user delete of server code. It holds the service weakly: the pool holds this value, and the service must not live
@@ -45,23 +45,33 @@ fn refusal_of(error: AuthError) -> AuthDeleteRefusal {
     AuthDeleteRefusal { code: error.code, message: error.message, reason }
 }
 
+/// The auth caller of the route caller `caller`, with the kind and the scopes of its own session. The pool refuses an
+/// API token and an impersonation session first; the auth ops refuse them again, so the kind must be the real one. An
+/// API token has no session row here: its session is the empty text, which no row has. A route caller is never of the
+/// kind `server`; if one was, it gets a kind that the ops refuse.
+fn caller_of(caller: &RouteIdentity) -> Caller {
+    let kind = match caller.user.session.kind {
+        SessionKindValue::User => SessionKind::User,
+        SessionKindValue::ApiToken | SessionKindValue::Server => SessionKind::ApiToken,
+        SessionKindValue::Impersonation => SessionKind::Impersonation,
+    };
+    Caller {
+        user: caller.user.id.clone(),
+        session: caller.session.clone().unwrap_or_default(),
+        kind,
+        scopes: caller.scopes.map(|scopes| Scopes { read: scopes.read, write: scopes.write, admin: false }),
+    }
+}
+
 /// One delete, on a blocking thread.
 fn delete(auth: &Auth, caller: &RouteIdentity, package: &PackageName, request: AuthDeleteRequest) -> Result<Value, AuthDeleteRefusal> {
     let AuthDeleteRequest { target, transfer_to, options, dry_run } = request;
     let options = DeleteRequest::options_of(options).map_err(refusal_of)?;
     let request = DeleteRequest { transfer_to, options, dry_run };
+    let caller = caller_of(caller);
     let answer = match target {
-        AuthDeleteTarget::User(id) => user_delete_as_server(auth, Some(&caller.user.id), package.as_str(), &id, &request),
-        AuthDeleteTarget::OwnAccount => {
-            // The pool passes only the caller of a sign-in session; with no session row there is no proof to check.
-            let own = caller.session.as_ref().map(|session| Caller {
-                user: caller.user.id.clone(),
-                session: session.clone(),
-                kind: SessionKind::User,
-                scopes: None,
-            });
-            account_delete_as_server(auth, own.as_ref(), package.as_str(), &request)
-        }
+        AuthDeleteTarget::User(id) => user_delete_as_server(auth, Some(&caller), package.as_str(), &id, &request),
+        AuthDeleteTarget::OwnAccount => account_delete_as_server(auth, Some(&caller), package.as_str(), &request),
     }
     .map_err(refusal_of)?;
     serde_json::to_value(answer).map_err(|error| {

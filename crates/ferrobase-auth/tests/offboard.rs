@@ -20,7 +20,7 @@ use ferrobase_data::{
     Busy, CollectionName, OffboardCounts, OffboardError, OffboardInput, OffboardPhase, OffboardPlan, OffboardSource, Op, PackageAccess,
     PackageName, Peers, Row, RustStep, UserId, Value as DataValue, package_scope::PackageScope,
 };
-use ferrobase_sync::auth::SessionKind;
+use ferrobase_sync::auth::{Scopes, SessionKind};
 use serde_json::{Value, json};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -495,19 +495,35 @@ async fn server_delete_needs_a_caller_with_rights() {
     // Two superusers: `manage::allow` passes a superuser on any row, so only the own-row guard refuses a superuser's
     // delete of the own account (C6 needs the step-up of R57 for it). The second keeps `last_superuser` out of the way.
     let (root, _second_root) = (auth.make_superuser().await, auth.make_superuser().await);
-    let user = |test_user: &TestUser| UserId::from(test_user.id.clone());
-    let delete = |caller: Option<UserId>, id: String| {
+    let mut callers = BTreeMap::new();
+    for test_user in [&owner, &admin, &member, &root] {
+        let signed = auth.sign_in(test_user).await;
+        let caller = Caller { user: UserId::from(test_user.id.clone()), session: signed.session, kind: SessionKind::User, scopes: None };
+        callers.insert(test_user.id.clone(), caller);
+    }
+    let user = |test_user: &TestUser| callers[&test_user.id].clone();
+    let delete = |caller: Option<Caller>, id: String| {
         let service = auth.auth().clone();
         ferrobase_spawn::spawn_blocking(move || {
             ops::user_delete_as_server(&service, caller.as_ref(), "fbtest", &id, &DeleteRequest::default())
         })
     };
+    // The owner as an API token, as an impersonation session, and with the session of an impersonation of the owner
+    // that claims the kind `user`: the write reads the kind from the session row, not from the caller value.
+    let token = Caller { scopes: Some(Scopes { read: true, write: true, admin: false }), ..user(&owner) };
+    let impersonation = auth.impersonation_session(&owner, &root).await;
+    let impersonating = Caller { kind: SessionKind::Impersonation, session: impersonation.session.clone(), ..user(&owner) };
+    let claimed = Caller { session: impersonation.session, ..user(&owner) };
     let cases = [
         ("no user", None, target.id.clone()),
         ("a user at the target's role", Some(user(&admin)), target.id.clone()),
         ("a member", Some(user(&member)), target.id.clone()),
         ("the own row", Some(user(&owner)), owner.id.clone()),
         ("the own row of a superuser", Some(user(&root)), root.id.clone()),
+        ("an API token of a manager", Some(token), target.id.clone()),
+        ("an impersonation session of a manager", Some(impersonating), target.id.clone()),
+        ("an impersonation session that claims the kind user", Some(claimed), target.id.clone()),
+        ("a caller with no session row", Some(Caller { session: String::new(), ..user(&owner) }), target.id.clone()),
     ];
     for (what, caller, id) in cases {
         let refused = delete(caller, id).await.expect("the delete ends").expect_err(what);
@@ -686,6 +702,15 @@ async fn server_self_delete_needs_a_caller_with_a_fresh_proof() {
     };
     let refused = remove(None).await.expect("the delete ends").expect_err("no user");
     assert_eq!(refused.code, "not_allowed");
+    let token = Caller { scopes: Some(Scopes { read: true, write: true, admin: false }), ..caller.clone() };
+    let root = auth.make_superuser().await;
+    let impersonation = auth.impersonation_session(&user, &root).await;
+    let impersonating = Caller { kind: SessionKind::Impersonation, session: impersonation.session, ..caller.clone() };
+    for (what, refused_caller) in [("an API token", token), ("an impersonation session", impersonating)] {
+        let refused = remove(Some(refused_caller)).await.expect("the delete ends").expect_err(what);
+        assert_eq!(refused.code, "not_allowed", "{what}: {refused:?}");
+    }
+    assert!(!is_deleted(&auth, &user.id));
     auth.clock().advance(11 * MINUTE);
     let refused = remove(Some(caller.clone())).await.expect("the delete ends").expect_err("an old proof");
     assert_eq!(refused.code, "reauth_required");
