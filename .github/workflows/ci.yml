@@ -573,6 +573,10 @@ jobs:
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            # The server code of `notes` with only the schemas that it can address (its test files run in Node and are
+            # left out; the app's project checks them).
+            - run: pnpm exec tsc --noEmit -p packages/notes/server
+              working-directory: example
             # `drive` is its own project, and so is its server code: each reads the paths of its peer `notes` from
             # `packages/drive/tsconfig.ferrobase.json` (spec 14.4.6). The projects of `types_command`'s tsc tests.
             - run: pnpm exec tsc --noEmit -p packages/drive
