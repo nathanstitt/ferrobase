@@ -412,3 +412,41 @@ fn a_sighup_before_the_arguments_are_read_is_kept_and_reloads_after_ready() {
     assert_eq!(ended["fields"]["event"], "reloaded", "{ended}");
     drop(server);
 }
+
+/// The count of the rows of `audit` of the note `id`, read from the data file of `data` (read only).
+fn audit_count(data: &Path, id: &str) -> i64 {
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row("SELECT count(*) FROM audit WHERE collection = 'notes/notes' AND record = ?1", [test_id(id)], |row| row.get(0)).unwrap()
+}
+
+/// The server code of the audit test: `notes/notes` is registered for the audit log with its field `title`.
+const AUDITED: &str =
+    "import { registries } from 'ferrobase:server'\n\nregistries.provide('ferrobase.audit', { collection: 'notes', fields: ['title'] })\n";
+
+/// A6 of the audit log (design `docs/specs/2026-12-22-audit-core-design.md`, section 3.2; plan risk R3): the entry of a
+/// JS package registers its collection at the start, so a write of a note writes its row. A reload whose code drops the
+/// entry swaps the pool; after the install of the follower (`audit_installed`), a write writes no row.
+#[tokio::test]
+async fn a_reload_that_drops_an_audit_entry_stops_its_rows_after_the_install() {
+    let app = example_copy();
+    let data = ferrobase_testlog::private_tempdir();
+    set_server_code(app.path(), AUDITED);
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    assert_eq!(write_note(&server, data.path(), "n1", "first").await["ok"], true);
+    assert_eq!(audit_count(data.path(), "n1"), 1, "the start installs the entry");
+
+    set_server_code(app.path(), "export {}\n");
+    sighup(&server);
+    // The installs of the start come before this line; the install of the reload follows the swap, before or after the
+    // line `reloaded`.
+    next_event(&lines, &["reload_requested"]);
+    let ends = ["reloaded", "reload_failed", "schema_changed", "audit_installed", "audit_install_failed"];
+    let (first, second) = (next_event(&lines, &ends), next_event(&lines, &ends));
+    let mut seen = [first["fields"]["event"].clone(), second["fields"]["event"].clone()];
+    seen.sort_by_key(ToString::to_string);
+    assert_eq!(seen, ["audit_installed", "reloaded"], "{first} {second}");
+
+    assert_eq!(write_note(&server, data.path(), "n2", "second").await["ok"], true);
+    assert_eq!(audit_count(data.path(), "n2"), 0, "after the install, the dropped entry writes no row");
+}

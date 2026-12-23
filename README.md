@@ -90,7 +90,7 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
 - **Seats:** the app can refuse a write that gives a user a seat (for example, a cap of the plan) with `hooks.beforeSeat`. The refusal comes before the write, in the same transaction. See "The seat rule" below.
-- **The audit log:** each auth event is a row of `_auth_events`. A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **The auth event log:** each auth event is a row of `_auth_events`. This log is not the record audit log of packages (see "The audit log"). A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
@@ -622,6 +622,7 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - A slow compile cannot be stopped (see "A slow compile").
 - A component or hook in which a `catch` parameter is used, at any depth (in its body, in a callback, in a `useMemo` callback, in a function declared inside it), is not optimised: it stays as you wrote it, and `skipped` gives the reason. The compiler does not take a catch parameter as a value that changes between renders, so a compiled component can show the first error after a later one; and when a nested function uses the parameter, the compiler port can give code that does not run. The Babel plugin compiles some of these functions with the same stale value. A `catch` with no parameter (`catch { … }`), or a parameter that nothing uses, does not stop the compile. To keep the component optimised, move the `try`/`catch` into a function declared at module level (outside each component and hook) and call that function. That function must not have a component name (capitalised, and it gives JSX) or a hook name (`use…`): with such a name it is compiled itself, and the rule stops it. Else, accept that the component is not optimised.
 - JSX in a `.js` file: `build` and `build-native` read JSX in a `.js` file, as Metro does, and compile it. JSX in a `.mjs` or `.cjs` file is the error `syntax_error` at its place: these files are JavaScript with no JSX. The compiler does not read `.mjs`, `.cjs`, `.mts` or `.cts` files.
+- A TypeScript module that declares a name twice where Metro refuses it is the error `duplicate_declaration`, with the place as written in the file, also when React Compiler compiles the module.
 
 **The vendored compiler.** Oxc does not publish `oxc_react_compiler` after 0.143.0, and that version gives no source places inside a compiled function. Thus `vendor/oxc_react_compiler` is a copy of the crate from the Oxc tag `crates_v0.158.0`, the Oxc version of Rolldown, so the build links one Oxc version. The copy has two local changes, in `vendor/oxc_react_compiler/LOCAL-CHANGES.patch`. Change 1 adds three functions that read the three process-wide counters; it changes no behaviour. Change 2 makes the pass `rename_variables` walk each inner function once (it walked a function nested N deep 2^(N-1) times), and adds a walk counter; the output does not change, and the compile time no longer doubles with each level of nesting. A test fails when the copy is not the copy that `vendor/oxc_react_compiler/VENDORED.md` records, and a second test proves that the copy is upstream after the patch is reversed. An upgrade is a new copy, as `VENDORED.md` says, and a run of the large-app command above.
 
@@ -711,6 +712,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | Code | What is wrong |
 |---|---|
 | `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
+| `duplicate_declaration` | `build`, `build-native` and both dev servers: a TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a `let`/`const`/class of the same name; a value import and a later `var` or function (none before the import); a default or namespace import and any value declaration or enum; or, in a module, two function declarations, a function and a class, or a function and a `var` in one scope. It has the file, line and column of the second declaration and names the first, as written in the file. Type merges, overloads, `declare` forms, type-only imports and the function pairs of a file with no module syntax (`import`, `export`, `import.meta`, top-level `await`) stay allowed, as in Babel. JavaScript modules give `syntax_error` for these (Oxc). |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
 | `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
@@ -3261,6 +3263,85 @@ rules: {
 
 When a manager removes the membership, the user gets a delete of the row in its subscription.
 
+## The audit log
+
+The audit log records who changed a record, what changed, and when. It is not the auth event log (`_auth_events`, R48, `ctx.auth.events`; see "Auth"). A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`.
+
+### Register a collection
+
+A JS package gives one entry to the core registry `ferrobase.audit` for each collection, in its server entry:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+```
+
+A Rust package gives the same data in its `PackageDecl`:
+
+```rust
+audit: &[AuditDecl { collection: "notes", fields: &["title", "done"], parent: Some("project") }],
+```
+
+- `collection` is the short name of a collection of the same package. A core collection (such as `users`) cannot be registered.
+- `fields` names 1 to 64 fields. A system column (`id`, `_seq`, `_version`, `_doc`) and a field with a field read rule cannot be registered: one audit row has one read rule for all its values.
+- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see below).
+- Each collection has at most one registration. A bundle has at most 64 entries, for all its JS packages together. A Rust package has at most 64 declarations.
+
+A wrong entry refuses the JS bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with the same code.
+
+### What a row holds
+
+| Field | Contents |
+|---|---|
+| `at` | The time of the commit, in ms |
+| `op` | `create`, `update` or `delete` |
+| `collection` | The address of the collection, `<package>/<short name>` |
+| `record` | The id of the record |
+| `parent` | The value of the `parent` field (for a delete: the last value), or null |
+| `actor_kind` | `user`, `system`, `cli` (the control socket) or `job` (a job or a cron run) |
+| `actor` | The user id when `actor_kind` is `user`, else null |
+| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value |
+
+- A commit writes at most one row for each record. Two changes of one record in one transaction give one row, with the first old value and the last new value. A create and a delete in one transaction give no row.
+- An update that changes no registered field gives no row.
+- Raw SQL writes and the cascades of foreign keys give rows too.
+- A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
+- A write of a client, RPC, a route or a channel records the caller as the actor. An impersonated write records the target user. To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
+- Only the core writes `audit`. A client write, a full-authority record write, raw SQL and the SQL of a package that write `audit` fail with `audit_read_only`.
+
+### Read the rows
+
+Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API. `audit` has no relation field, so no `expand` reaches it.
+
+- A `sub` or an aggregate on `audit` must have `collection` equal to one value in its `where`. Else it fails with `audit_collection_required`. Example: `collection` is `notes/notes`, `record` is in the ids that the screen shows, ordered by `at`.
+- **The read rule.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record, as it is now. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
+- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only a superuser reads them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
+- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
+- The rule reads other tables, so a subscription on `audit` is queried again after a commit that changes the record collection, its parent collection, a table of their rules or `users`. It holds at most 10 000 rows.
+
+### Retention
+
+A core timer runs the trim every hour. Each step deletes at most 1000 rows in one write. The deletes go to subscribers as deletes.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes |
+| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record |
+
+A value out of its range stops the start.
+
+### Deleted user
+
+A user delete keeps the `users` row with `deleted` set to true, and with its name. An audit row keeps only the actor id. So a client reads the `users` row by that id and shows its name, for example "Alice (deleted)". When a client finds no `users` row, it shows "Deleted user", never "System". `actor_kind` tells a user from the system.
+
+### Package removal and schema changes
+
+- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped.
+- A package migration that drops a collection removes the audit rows of that collection, in the migration transaction. Thus a later collection with the same name never shows the old rows.
+- A migration that renames a collection removes the rows of the old name, as a drop does. The runner cannot tell a rename from a drop and an add. The renamed collection starts with no history.
+- When a removal deletes rows, a client cursor from before it gets a full read, so the client drops the rows.
+
 ## Filters and rules as JSON
 
 The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
@@ -5172,14 +5253,14 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 ```
 
 - **The name** is `<package>.<name>`. The package part must be the package of the module that calls `define`, or the load fails with `rpc_name_package`. The rest matches `^[a-z][a-zA-Z0-9]{0,63}$`. A second `define` of a name is the load error `rpc_name_taken`. Any other bad name or scope is a load error with the code `registration`. The functions of Rust packages follow the same name rules (see "Rust packages").
-- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the audit log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
+- **The context** is `{ user, db, admin: { db }, auth: { events }, call: { id } }`. `user` is `{ id, role }`. `ctx.db` acts for the caller. Each read and write follows the rules of the user and the scopes of the token. `ctx.admin.db` has full authority. `ctx.auth.events` reads the auth event log for the caller (see below). A function has no `params`, no body stream and no headers. These imports of `ferrobase:server` work as in a route: `kv`, `jobs`, `can`, `authorize`, `reject`, `files`, `mail`, `push`, `convert`, `config`, `secrets`, `tokens` and `log`.
 - **The value** that the handler returns is the `value` of the answer. It must be JSON. `undefined` gives `null`. A value that JSON cannot write (a `BigInt`, a cycle) gives `server_error`, and the log has the reason.
 - **Errors.** `reject(code, message, { field })` gives the error `rejected`. Your `code` is the `reason` of the error. The server can refuse a write of the function (`rule_denied`, `invalid_row`). If the handler does not catch the refusal, the client gets that code. Any other throw gives `server_error` with a fixed message. The log has the stack.
 - **`scope`** is `'write'` by default. The answer of a call carries data, so each call with an API token needs the `read` scope, and a `write` function also needs the `write` scope. Else the call gets `insufficient_scope` and does not run. A token with no `read` scope gets `insufficient_scope` before the name is looked up, also for a name that does not exist. A function with `{ scope: 'read' }` can be called with a token that has only `read`. In the function, a read through `ctx.db` needs `read`, and a write through `ctx.db` needs `write`.
 - **The arguments** are not checked against the TypeScript types. A function checks its own input (with zod, for example).
 - A function that is not exported from `server/rpc.ts` still works. Its call has the types `unknown`.
 
-`ctx.auth.events(filter)` reads a page of the audit log for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
+`ctx.auth.events(filter)` reads a page of the auth event log (`_auth_events`) for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
 
 The `ctx` of a job, a hook, an `after` hook, cron, a seed, a migration step, a listener or a channel rule has no `ctx.auth`, so a call of `ctx.auth.events` there is a JS `TypeError`. The server checks the call that sends the request, not the `ctx` that the function came from: a `ctx.auth` kept from a route or rpc call and called in a call that has no caller throws `unavailable_here`. So does a call in a public route with no caller, and a call when the server has no auth service.
 
@@ -5359,7 +5440,7 @@ registries.provide('<registry name>', value)
 - A **data** registry takes a JSON value. The server reads it one time at load. The value is copied with its own data properties only: a getter, a function, a class instance, `NaN` or a cycle refuses the bundle with the path of the fault.
 - A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
 - `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
-- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares none. The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
+- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares `ferrobase.audit` (see "The audit log"). The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
 - A JS package declares no registry. To give a function to its peers, a JS package exports it from a pure module, and a peer imports it by the npm name of the package (see "Imports between packages"). The function runs with the rights of its caller.
 
 The load refuses a bundle with one of these codes:
@@ -5370,6 +5451,7 @@ The load refuses a bundle with one of these codes:
 | `registry_not_a_peer` | The registry belongs to an installed package that is not a peer of the package that gives the entry |
 | `registry_conflict` | A second entry from the same package for a registry that takes one entry for each package, or more entries than the registry takes (its `max_entries`) |
 | `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
+| `audit_registration` | An entry of `ferrobase.audit` that the schema refuses (see "The audit log") |
 
 A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.
 
@@ -6425,4 +6507,5 @@ web/                          # the website ferrobase.org (Astro), see web/READM
 - [JS runtime, jobs and logs: parts 3a and 3b](docs/specs/2026-12-06-js-runtime-3-design.md)
 - [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
 - [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
+- [The record audit log](docs/specs/2026-12-22-audit-core-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

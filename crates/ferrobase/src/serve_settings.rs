@@ -83,6 +83,7 @@ const SERVE_FLAGS: &[(&str, &str)] = &[
 /// The keys of `serve` apart from auth: the list of each module, in the order of the module names. A new module adds one
 /// line in its place, so two changes that each add a module change different lines. The registry sorts the keys.
 const SERVE_KEY_GROUPS: &[&[KeySpec]] = &[
+    crate::audit_settings::KEYS,
     BackupSettings::KEYS,
     crate::channel_settings::KEYS,
     crate::convert_settings::KEYS,
@@ -182,9 +183,10 @@ pub struct StartRead {
 
 /// The one read of the settings of `serve` and `ferrobase-test serve`: the layers of `start`, the checks of
 /// [`check`], and each `resolve` and `fill_from` of the groups of keys (`http`, `sync`, `channels`, `retention`,
-/// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `tls`). A key that no group reads is refused here, so a binary that
-/// calls this never starts with a dropped value. `sync` holds the limits that a flag or a test sets (the ping, the idle
-/// time, the aggregate interval and the row limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
+/// `storage`, server code with the limits of the JS listeners, `files`, `mail`, `push`, `log`, `backup`, `audit`,
+/// `tls`). A key that no group reads is refused here, so a binary that calls this never starts with a dropped value.
+/// `sync` holds the limits that a flag or a test sets (the ping, the idle time, the aggregate interval and the row
+/// limits); the keys of `sync.*` and `http.allowOrigin` are set over it.
 ///
 /// # Errors
 /// A refusal of the layers, of a value, of the TLS port, or of a count of server code.
@@ -225,6 +227,7 @@ pub fn read(
         push: PushSettings::resolve(&layers, &registry)?,
         log: LogSettings::resolve(&layers, &registry)?,
         backup: BackupSettings::resolve(&layers, &registry, data)?,
+        audit: crate::audit_settings::AuditSettings::resolve(&layers, &registry)?,
         tls,
         auth: start,
         registry: Some(registry),

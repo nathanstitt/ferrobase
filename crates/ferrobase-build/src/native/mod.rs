@@ -26,8 +26,8 @@ use rolldown::{
     plugin::{
         __inner::Pluginable, HookGenerateBundleArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookRenderChunkArgs,
         HookRenderChunkOutput, HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs,
-        HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
-        SharedLoadPluginContext, SharedTransformPluginContext,
+        HookTransformAstArgs, HookTransformAstReturn, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin,
+        PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
@@ -38,6 +38,7 @@ use crate::assets::extension;
 use crate::client_packages::{ByName, ClientOwners, ClientRefusal, check_client_packages};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
+use crate::duplicates;
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
@@ -343,6 +344,8 @@ struct NativePlugin {
     entry_code: Arc<Mutex<NativeEntry>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
+    /// The modules that `transform` judged for a duplicate declaration on their loaded text (NB-2, R1).
+    judged: Arc<duplicates::Judged>,
     /// The package entry of a tsconfig alias to a package directory (G47), when the app has a tsconfig.
     alias_entries: Option<crate::resolve::AliasEntries>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
@@ -1074,11 +1077,100 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
+    /// The steps of [`NativePlugin::transform_steps`], then the duplicate check of NB-2 on the module as loaded
+    /// (`crate::duplicates`, R1): the steps change the text that Metro never sees (React Compiler, the worklets strip,
+    /// One's member rewrite, the dev footer), so a module that a step changed is judged on its loaded text here, and any
+    /// other module on Rolldown's AST in `transform_ast`.
+    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        let output = self.transform_steps(args)?;
+        let found = duplicates::judge_transformed(&self.judged, &self.app, args.id, args.module_type, args.code, output.is_some());
+        match found {
+            Some(error) => Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+            None => Ok(output),
+        }
+    }
+
+    /// The duplicate check of NB-2 on Rolldown's AST of a TypeScript module that `transform` left as loaded.
+    async fn transform_ast(&self, _ctx: &PluginContext, args: HookTransformAstArgs<'_>) -> HookTransformAstReturn {
+        match duplicates::judge_ast(&self.judged, &self.app, &args) {
+            Some(error) => Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+            None => Ok(args.ast),
+        }
+    }
+
+    /// iOS: One's rule for the SDK frameworks of the link set, on the output chunk and the module graph.
+    async fn generate_bundle(&self, ctx: &PluginContext, args: &mut HookGenerateBundleArgs<'_>) -> HookNoopReturn {
+        if let Some(scan) = &self.link_scan {
+            let code: String = args
+                .bundle
+                .iter()
+                .filter_map(|output| match output {
+                    Output::Chunk(chunk) => Some(chunk.code.as_str()),
+                    Output::Asset(_) => None,
+                })
+                .collect();
+            scan.bundle(ctx, &code);
+        }
+        Ok(())
+    }
+
+    /// Lowers async functions and generators (Hermes has no async generators) and block scoping (Hermes gives a loop
+    /// one binding for all its turns) in the one chunk of a production build (`swc::lower_block_scoping`).
+    /// A dev build does not lower here: the dev engine lowers the chunk at a bundle request and each patch when it is
+    /// made (`dev::lower`).
+    async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            return Ok(None);
+        }
+        match swc::lower_block_scoping(&args.code, self.minify) {
+            Ok(code) => Ok(Some(HookRenderChunkOutput { code, map: Default::default() })),
+            Err(error) => Err(self.fail(String::new(), error)),
+        }
+    }
+
+    /// In dev mode: the module's top-level `await`, by Rolldown's own flag of the parse (not by the shape of the dev
+    /// text, which gives such a module an `async` initializer). Each parse sets or clears the mark of its module.
+    async fn module_parsed(&self, _ctx: &PluginContext, info: Arc<ModuleInfo>, module: &NormalModule) -> HookNoopReturn {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            let mut marked = self.top_level_await.lock().unwrap_or_else(PoisonError::into_inner);
+            if module.ecma_view.ast_usage.contains(EcmaModuleAstUsage::TopLevelAwait) {
+                marked.insert(info.id.to_string(), module.ecma_view.source.to_string());
+            } else {
+                marked.remove(info.id.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
+    /// output. `Findings::take_error` gives the error (it judges the same files).
+    async fn build_end(&self, _ctx: &PluginContext, args: Option<&rolldown::plugin::HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        if args.is_none() {
+            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::BuildStart
+            | HookUsage::WatchChange
+            | HookUsage::ResolveId
+            | HookUsage::Load
+            | HookUsage::Transform
+            | HookUsage::TransformAst
+            | HookUsage::RenderChunk
+            | HookUsage::ModuleParsed
+            | HookUsage::GenerateBundle
+            | HookUsage::BuildEnd
+    }
+}
+
+impl NativePlugin {
     /// The analysis of One's iOS link set on the source as it is (`link_set`), then One's dependency patches
     /// (`crate::depfix`), then the env checks of app code (as on the web), then
     /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
     /// the Flow strip, then the worklets transform.
-    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+    fn transform_steps(&self, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
         // The module is read again, so its imports are resolved again after this hook, and the old ones may be gone. A dev
         // session keeps its maps for all its tasks: a failed import that is gone leaves the record (plan nb-g40, R3), and the
@@ -1148,71 +1240,6 @@ impl Plugin for NativePlugin {
                 ..Default::default()
             }),
         })
-    }
-
-    /// iOS: One's rule for the SDK frameworks of the link set, on the output chunk and the module graph.
-    async fn generate_bundle(&self, ctx: &PluginContext, args: &mut HookGenerateBundleArgs<'_>) -> HookNoopReturn {
-        if let Some(scan) = &self.link_scan {
-            let code: String = args
-                .bundle
-                .iter()
-                .filter_map(|output| match output {
-                    Output::Chunk(chunk) => Some(chunk.code.as_str()),
-                    Output::Asset(_) => None,
-                })
-                .collect();
-            scan.bundle(ctx, &code);
-        }
-        Ok(())
-    }
-
-    /// Lowers async functions and generators (Hermes has no async generators) and block scoping (Hermes gives a loop
-    /// one binding for all its turns) in the one chunk of a production build (`swc::lower_block_scoping`).
-    /// A dev build does not lower here: the dev engine lowers the chunk at a bundle request and each patch when it is
-    /// made (`dev::lower`).
-    async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {
-        if matches!(self.mode, NativeMode::Dev { .. }) {
-            return Ok(None);
-        }
-        match swc::lower_block_scoping(&args.code, self.minify) {
-            Ok(code) => Ok(Some(HookRenderChunkOutput { code, map: Default::default() })),
-            Err(error) => Err(self.fail(String::new(), error)),
-        }
-    }
-
-    /// In dev mode: the module's top-level `await`, by Rolldown's own flag of the parse (not by the shape of the dev
-    /// text, which gives such a module an `async` initializer). Each parse sets or clears the mark of its module.
-    async fn module_parsed(&self, _ctx: &PluginContext, info: Arc<ModuleInfo>, module: &NormalModule) -> HookNoopReturn {
-        if matches!(self.mode, NativeMode::Dev { .. }) {
-            let mut marked = self.top_level_await.lock().unwrap_or_else(PoisonError::into_inner);
-            if module.ecma_view.ast_usage.contains(EcmaModuleAstUsage::TopLevelAwait) {
-                marked.insert(info.id.to_string(), module.ecma_view.source.to_string());
-            } else {
-                marked.remove(info.id.as_str());
-            }
-        }
-        Ok(())
-    }
-
-    /// A scan that ended with no error has two files of one entry of a one-copy package: the build stops before its
-    /// output. `Findings::take_error` gives the error (it judges the same files).
-    async fn build_end(&self, _ctx: &PluginContext, args: Option<&rolldown::plugin::HookBuildEndArgs<'_>>) -> HookNoopReturn {
-        if args.is_none() {
-            self.one_copy.report().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::BuildStart
-            | HookUsage::WatchChange
-            | HookUsage::ResolveId
-            | HookUsage::Load
-            | HookUsage::Transform
-            | HookUsage::RenderChunk
-            | HookUsage::ModuleParsed
-            | HookUsage::GenerateBundle
-            | HookUsage::BuildEnd
     }
 }
 
@@ -1318,6 +1345,7 @@ fn plugin(
         )?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
+        judged: Arc::default(),
         alias_entries: inputs.tsconfig.map(|_| {
             crate::resolve::AliasEntries::new(
                 app,

@@ -151,6 +151,14 @@ pub enum DataError {
     /// HTTP answer is 503 with `Retry-After: 2`.
     #[error("the app is read-only now")]
     ReadOnly,
+    /// The actor that [`PackageData::with_actor`] named is not an enabled, not-deleted user: the write did not run
+    /// (`unknown_actor`).
+    #[error("the actor of this write is not an enabled, not-deleted user")]
+    UnknownActor,
+    /// The write named the core collection `audit`, which only the core writes (`audit_read_only`): nothing was written.
+    /// An HTTP answer is 403.
+    #[error("only the core writes the audit log")]
+    AuditReadOnly,
     /// The handle of a route caller whose API token has no `write` scope refused a write (`insufficient_scope`); an HTTP
     /// answer is 403.
     #[error("the token of this caller may not write")]
@@ -174,6 +182,8 @@ impl DataError {
             DataError::Address { .. } => "collection_not_addressable",
             DataError::Storage(_) => "storage",
             DataError::ReadOnly => "read_only",
+            DataError::UnknownActor => "unknown_actor",
+            DataError::AuditReadOnly => "audit_read_only",
             DataError::Scope => "insufficient_scope",
         }
     }
@@ -194,6 +204,8 @@ fn write_error(error: WriteError) -> DataError {
         "not_found" => DataError::NotFound,
         "server_busy" => DataError::Busy,
         "read_only" => DataError::ReadOnly,
+        "unknown_actor" => DataError::UnknownActor,
+        "audit_read_only" => DataError::AuditReadOnly,
         _ => DataError::Storage(error.to_string()),
     }
 }
@@ -393,11 +405,22 @@ pub struct PackageData {
     may_write: bool,
     /// The database as the package sees it: the scope of the private statements of [`PackageData::batch_also`].
     db: PackageDb,
+    /// The user that [`PackageData::with_actor`] named: the actor of the audit rows of each write (`Origin::actor`).
+    actor: Option<UserId>,
 }
 
 impl PackageData {
     pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db }
+        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None }
+    }
+
+    /// The same handle, whose writes record `user` as their actor in the audit log (design 4.3): for a user's action that
+    /// the package does with system authority, as a write of derived rows in the same transaction. The authority and the
+    /// rule checks stay those of this handle, never those of `user`. Each write fails with `unknown_actor` (and rolls
+    /// back) unless `users` has an enabled, not-deleted row with the id `user`, read in the write transaction.
+    #[must_use]
+    pub fn with_actor(&self, user: &str) -> PackageData {
+        PackageData { actor: Some(UserId::from(user)), ..self.clone() }
     }
 
     /// The handle of a checked route caller: its impersonation mark goes into each write, and an API token with no `write`
@@ -585,7 +608,8 @@ impl PackageData {
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
             code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
         }
-        let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: self.mark.clone() };
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         Ok(Ready { ops, expect, session, decided, origin })
     }
 

@@ -10,6 +10,7 @@ mod api_tokens;
 mod app_open;
 mod app_password_revoke;
 mod app_passwords;
+mod audit_actor;
 mod basic;
 mod basic_cache;
 mod config_secrets;

@@ -120,6 +120,8 @@ jobs:
                   set -o pipefail
                   cargo nextest archive --workspace --archive-file nextest-archive.tar.zst 2>&1 | tee cargo-build.log
                   ls -l nextest-archive.tar.zst
+                  shasum -a 256 nextest-archive.tar.zst > nextest-archive.tar.zst.sha256
+                  cat nextest-archive.tar.zst.sha256
                   du -sh target
                   df -h .
             - name: No __eh_frame warning of the macOS linker
@@ -133,7 +135,9 @@ jobs:
             - uses: actions/upload-artifact@v4
               with:
                   name: nextest-archive-${{ matrix.os }}
-                  path: nextest-archive.tar.zst
+                  path: |
+                      nextest-archive.tar.zst
+                      nextest-archive.tar.zst.sha256
                   retention-days: 1
                   compression-level: 0
                   if-no-files-found: error
@@ -254,9 +258,10 @@ jobs:
             # The tests of ferrobase-build and of the ferrobase crate run the compiler and the VM from target/hermesc.
             - uses: ./.github/actions/hermesc
               if: matrix.part != 'sync'
-            - uses: actions/download-artifact@v4
+            - uses: ./.github/actions/verified-download
               with:
                   name: nextest-archive-${{ matrix.os }}
+                  file: nextest-archive.tar.zst
             - uses: pnpm/action-setup@v4
               if: matrix.part != 'sync'
               with:

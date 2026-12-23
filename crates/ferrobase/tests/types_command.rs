@@ -44,6 +44,7 @@ import type { Address, Fields } from 'ferrobase:server'
 
 export const fields = {
     app_passwords: fieldRefs('app_passwords', ['id', 'user', 'name', 'scopes', 'created', 'last_used']),
+    audit: fieldRefs('audit', ['id', 'at', 'op', 'collection', 'record', 'parent', 'actor_kind', 'actor']),
     group_members: fieldRefs('group_members', ['id', 'group_id', 'user']),
     'notes/authors': fieldRefs('notes/authors', ['id', 'name', 'user', 'note_count']),
     'notes/notes': fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author']),

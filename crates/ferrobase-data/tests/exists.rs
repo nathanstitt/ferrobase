@@ -960,6 +960,7 @@ fn model_with(
             }
         }
         RuleTree::Not(inner) => part(inner).map(|value| !value),
+        RuleTree::AuditTarget => panic!("the model has no audit target"),
     }
 }
 
@@ -1130,7 +1131,7 @@ fn has_self_exists(tree: &RuleTree) -> bool {
 /// True when a `Not` of `tree` has an `Exists` below it.
 fn has_not_over_exists(tree: &RuleTree) -> bool {
     match tree {
-        RuleTree::Condition(_) | RuleTree::Exists(_) => false,
+        RuleTree::Condition(_) | RuleTree::Exists(_) | RuleTree::AuditTarget => false,
         RuleTree::And(items) | RuleTree::Or(items) => items.iter().any(has_not_over_exists),
         RuleTree::Not(inner) => !exists_of(inner).is_empty(),
     }
@@ -1271,7 +1272,7 @@ fn the_rule_strategy_gives_plain_guarded_and_false_pairs() {
 /// The `exists` nodes of a tree.
 fn exists_of(tree: &RuleTree) -> Vec<&Exists> {
     match tree {
-        RuleTree::Condition(_) => Vec::new(),
+        RuleTree::Condition(_) | RuleTree::AuditTarget => Vec::new(),
         RuleTree::Exists(node) => vec![node],
         RuleTree::And(items) | RuleTree::Or(items) => items.iter().flat_map(exists_of).collect(),
         RuleTree::Not(inner) => exists_of(inner),

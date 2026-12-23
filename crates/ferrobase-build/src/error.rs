@@ -537,6 +537,26 @@ pub enum BuildError {
         /// What is wrong.
         message: String,
     },
+    /// A TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a local value
+    /// declaration, or two function declarations in one scope of a module (`crate::duplicates`). Oxc does not
+    /// report these pairs in TypeScript.
+    #[error(
+        "{file}:{line}:{column}: the name {name} is declared twice in this module (first at line {first_line}, column {first_column}); Metro refuses such a module (Babel: Identifier '{name}' has already been declared)"
+    )]
+    DuplicateDeclaration {
+        /// The module, relative to the app (or the package path for a file outside it).
+        file: String,
+        /// The line of the second declaration, from 1.
+        line: usize,
+        /// The column of the second declaration, from 1, in characters.
+        column: usize,
+        /// The name declared twice.
+        name: String,
+        /// The line of the first declaration, from 1.
+        first_line: usize,
+        /// The column of the first declaration, from 1, in characters.
+        first_column: usize,
+    },
     /// An import that this version of the build does not support: a CSS module, a Sass, Less or Stylus
     /// file, the `?inline` or `?raw` form of a CSS file or an asset, or a file type that is no code and no asset.
     #[error("{importer} imports {import}: {reason}")]
@@ -1016,6 +1036,7 @@ impl BuildError {
             BuildError::Tsconfig { .. } => "tsconfig_unreadable",
             BuildError::TsconfigOutsideApp { .. } => "tsconfig_outside_app",
             BuildError::Css { .. } => "css_error",
+            BuildError::DuplicateDeclaration { .. } => "duplicate_declaration",
             BuildError::UnsupportedImport { .. } => "unsupported_import",
             BuildError::FileRefused { .. } => "file_refused",
             BuildError::PackageMissing { .. } => "package_missing",
@@ -1089,6 +1110,11 @@ impl BuildError {
             BuildError::WebAndServer { web, server } => web.diagnostics().into_iter().chain(server.diagnostics()).collect(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
+            }
+            BuildError::DuplicateDeclaration { file, line, column, .. } => {
+                let text = self.to_string();
+                let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
+                vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
             }
             BuildError::EnvObject { file, line, column, .. } => {
                 let text = self.to_string();
@@ -1350,6 +1376,7 @@ mod tests {
             BuildError::Tsconfig { file: text(), reason: text() },
             BuildError::TsconfigOutsideApp { file: text(), alias: text(), target: text() },
             BuildError::Css { file: text(), line: 1, column: 1, message: text() },
+            BuildError::DuplicateDeclaration { file: text(), line: 1, column: 1, name: text(), first_line: 1, first_column: 1 },
             BuildError::UnsupportedImport { importer: text(), import: text(), reason: text() },
             BuildError::FileRefused { importer: text(), import: text(), path: text(), reason: text() },
             BuildError::PackageMissing { package: text() },
@@ -1445,6 +1472,7 @@ mod tests {
                 | BuildError::Tsconfig { .. }
                 | BuildError::TsconfigOutsideApp { .. }
                 | BuildError::Css { .. }
+                | BuildError::DuplicateDeclaration { .. }
                 | BuildError::UnsupportedImport { .. }
                 | BuildError::FileRefused { .. }
                 | BuildError::PackageMissing { .. }
@@ -1513,6 +1541,28 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), count, "two variants share a code");
+    }
+
+    #[test]
+    fn a_duplicate_declaration_is_one_diagnostic_with_its_place() {
+        let error = BuildError::DuplicateDeclaration {
+            file: "lib/dup.ts".into(),
+            line: 2,
+            column: 7,
+            name: "a".into(),
+            first_line: 1,
+            first_column: 10,
+        };
+        let diagnostics = error.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let found = &diagnostics[0];
+        assert_eq!(
+            (found.code.as_str(), found.file.as_deref(), found.line, found.column),
+            ("duplicate_declaration", Some("lib/dup.ts"), Some(2), Some(7))
+        );
+        assert!(found.message.contains("the name a is declared twice"), "{}", found.message);
+        assert!(found.message.contains("line 1, column 10"), "{}", found.message);
+        assert!(!found.message.starts_with("lib/dup.ts"), "{}", found.message);
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn access_of(schema: &Schema) -> Arc<PackageAccess> {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "sql".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("sql".into(), None)
 }
 
 /// The trigger of `notes_items` that writes `crm_items`: a package that cannot address `crm` cannot make it write there.

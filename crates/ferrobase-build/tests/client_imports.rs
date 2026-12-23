@@ -2462,6 +2462,206 @@ async fn the_server_code_of_a_peer_outside_packages_is_refused() {
     }
 }
 
+/// NB-2: a value import and a `const` of its name.
+const DUP_IMPORT: &str = "import { a } from './x'\nconst a = 1\nexport const marker = ['MARKER_DUP', a]\n";
+/// NB-2: two functions of one name in a module.
+const DUP_FUNCTION: &str =
+    "export const marker = 'MARKER_TWICE'\nfunction g() { return 1 }\nfunction g() { return 2 }\nexport const v = g()\n";
+
+/// NB-2: an app for `mode` whose route shows `marker` of `lib/dup`, with a `lib/x.ts` that exports `a`, and then `files`.
+fn dup_app(mode: Mode, files: &[(&str, &str)]) -> Fixture {
+    let fixture = app(mode);
+    write(
+        &fixture.root,
+        "app/index.tsx",
+        "import { marker } from '../lib/dup'\nexport default function Page() { return String(marker) }\n",
+    );
+    write(&fixture.root, "lib/x.ts", "export const a = 2\n");
+    for (path, text) in files {
+        write(&fixture.root, path, text);
+    }
+    fixture
+}
+
+/// NB-2: why `result` does not stop with `duplicate_declaration` at `file:line:column` as its first diagnostic, with
+/// each of `says` in its message; `None` when it does.
+fn not_duplicate(result: &Result<String, Vec<Diagnostic>>, file: &str, line: usize, column: usize, says: &[&str]) -> Option<String> {
+    let Err(errors) = result else { return Some("build passed".to_string()) };
+    let Some(first) = errors.first() else { return Some("no diagnostic".to_string()) };
+    let place = (first.code.as_str(), first.file.as_deref(), first.line, first.column);
+    if place != ("duplicate_declaration", Some(file), Some(line), Some(column)) || !says.iter().all(|text| first.message.contains(text)) {
+        return Some(format!("{errors:#?}"));
+    }
+    None
+}
+
+/// NB-2: why `result` is not a build whose text holds `marker`; `None` when it is.
+fn not_built_with(result: &Result<String, Vec<Diagnostic>>, marker: &str) -> Option<String> {
+    match result {
+        Ok(text) if text.contains(marker) => None,
+        Ok(_) => Some(format!("the build has no {marker}")),
+        Err(errors) => Some(format!("{errors:#?}")),
+    }
+}
+
+/// NB-2, Metro's rule: a TypeScript module that declares a name twice where Babel refuses it stops the build, web and
+/// native, production and dev, with the file, line and column of the second declaration and the place of the first.
+#[tokio::test]
+async fn a_module_that_declares_an_import_name_again_stops_the_build() {
+    let cases = [("import", DUP_IMPORT, 2, 7, "line 1, column 10"), ("function", DUP_FUNCTION, 3, 10, "line 2, column 10")];
+    let mut failing = Vec::new();
+    for mode in WITH_DEV {
+        for (case, text, line, column, first) in cases {
+            let fixture = dup_app(mode, &[("lib/dup.ts", text)]);
+            let result = run(mode, &fixture.root, Vec::new(), "").await;
+            if let Some(why) = not_duplicate(&result, "lib/dup.ts", line, column, &[first]) {
+                failing.push(format!("{mode:?} {case}: {why}"));
+            }
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// NB-2, R1: React Compiler prints a compiled module again, so the check reads the module as written: the place is the
+/// line and column of the file. The twin builds prove that the compiler compiles this page.
+#[tokio::test]
+async fn a_compiled_component_with_a_duplicate_names_its_place_in_the_source() {
+    let page = "\nexport default function Page({ n }: { n: number }) {\n    const [v] = [n * 2]\n    return <>{v}</>\n}\n\n";
+    let no_memo = page.replace("{\n    const [v]", "{\n    'use no memo'\n    const [v]");
+    let mut compiled = Vec::new();
+    for text in [page.to_string(), no_memo] {
+        let fixture = app(Mode::Native);
+        write(&fixture.root, "app/index.tsx", &text);
+        let out = ferrobase_testlog::private_tempdir();
+        let output = build_native(&fixture.root, &out.path().join("native"), &native_options(CompileWatch::default())).await.unwrap();
+        compiled.push(output.react_compiler.compiled_files);
+    }
+    assert_eq!(compiled[0], compiled[1] + 1, "React Compiler does not compile the page: {compiled:?}");
+
+    let source = format!("import {{ a }} from '../lib/x'\n{page}const a = 1\nexport const b = a\n");
+    let mut failing = Vec::new();
+    for mode in [Mode::Native, Mode::DevNative] {
+        let fixture = dup_app(mode, &[("app/index.tsx", &source)]);
+        let result = run(mode, &fixture.root, Vec::new(), "").await;
+        if let Some(why) = not_duplicate(&result, "app/index.tsx", 8, 7, &["line 1, column 10"]) {
+            failing.push(format!("{mode:?}: {why}"));
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// NB-2, R1: the worklets step strips TypeScript (and elides an import) before Rolldown parses the module, so the check
+/// reads the module as written: the duplicate that the strip hides stops the build, and the enum that the strip makes a
+/// `var` still builds, as in Babel.
+#[tokio::test]
+async fn a_worklets_module_is_judged_as_written() {
+    let refused = "import { a } from './x'\nconst a = 1\nexport function f() { 'worklet'; return a }\nexport const marker = 'MARKER_WK'\n";
+    let accepted =
+        "import { a } from './x'\nenum a { A }\nexport function f() { 'worklet'; return 1 }\nexport const marker = ['MARKER_WK_OK', a]\n";
+    let mut failing = Vec::new();
+    for mode in [Mode::Native, Mode::DevNative] {
+        let fixture = dup_app(mode, &[("lib/dup.ts", refused)]);
+        let result = run(mode, &fixture.root, Vec::new(), "").await;
+        if let Some(why) = not_duplicate(&result, "lib/dup.ts", 2, 7, &["line 1, column 10"]) {
+            failing.push(format!("{mode:?} refused: {why}"));
+        }
+        let fixture = dup_app(mode, &[("lib/dup.ts", accepted)]);
+        if let Some(why) = not_built_with(&run(mode, &fixture.root, Vec::new(), "").await, "MARKER_WK_OK") {
+            failing.push(format!("{mode:?} accepted: {why}"));
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// NB-2, R2: a JavaScript module is left to Oxc, which refuses the same duplicate as a syntax error.
+#[tokio::test]
+async fn a_javascript_module_with_the_same_duplicate_is_still_a_syntax_error() {
+    let index = "import { marker } from '../lib/dup.js'\nexport default function Page() { return String(marker) }\n";
+    for mode in WITH_DEV {
+        let fixture = dup_app(mode, &[("app/index.tsx", index), ("lib/dup.js", DUP_IMPORT)]);
+        let Err(errors) = run(mode, &fixture.root, Vec::new(), "").await else { panic!("{mode:?}: the build passed") };
+        let first = &errors[0];
+        // Oxc's place is the first declaration (the import), where this check names the second.
+        assert_eq!(
+            (first.code.as_str(), first.file.as_deref(), first.line),
+            ("syntax_error", Some("lib/dup.js"), Some(1)),
+            "{mode:?}: {errors:#?}"
+        );
+        assert!(errors.iter().all(|e| e.code != "duplicate_declaration"), "{mode:?}: {errors:#?}");
+    }
+}
+
+/// NB-2: what Babel accepts still builds: an import and a type of one name, a type-only import and a `const`, an overload.
+#[tokio::test]
+async fn what_babel_accepts_still_builds() {
+    let dup = "import { a, type t } from './x'\ntype a = number\nconst t = 1\nfunction f(): void\nfunction f() {}\n\
+               export const marker = ['MARKER_OK', t, f]\n";
+    let mut failing = Vec::new();
+    for mode in WITH_DEV {
+        let fixture = dup_app(mode, &[("lib/dup.ts", dup), ("lib/x.ts", "export const a = 2\nexport type t = string\n")]);
+        if let Some(why) = not_built_with(&run(mode, &fixture.root, Vec::new(), "").await, "MARKER_OK") {
+            failing.push(format!("{mode:?}: {why}"));
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// The text of each lazy route of a dev web session, as [`run`] reads them, or the diagnostics of the first that fails.
+async fn lazy_text(dev: &DevWeb) -> Result<String, Vec<Diagnostic>> {
+    let mut text = String::new();
+    for id in dev.lazy_ids() {
+        match dev.lazy(&id, "c1").await {
+            Ok(chunk) => text.push_str(&chunk.code),
+            Err(LazyError::Failed(errors)) => return Err(errors),
+            Err(LazyError::Unknown) => panic!("{id}: the id of a route is unknown"),
+        }
+    }
+    Ok(text)
+}
+
+/// NB-2, in a dev session: the module that stopped the build with `duplicate_declaration` builds after the edit that
+/// fixes it (the check judges each transform of the module again).
+#[tokio::test]
+async fn a_dev_edit_that_fixes_a_duplicate_builds() {
+    let fixed = "import { a } from './x'\nexport const marker = ['MARKER_DUP', a]\n";
+
+    let fixture = dup_app(Mode::DevNative, &[("lib/dup.ts", DUP_IMPORT)]);
+    let root = &fixture.root;
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    let before = first.build.map(|_| String::new());
+    write(root, "lib/dup.ts", fixed);
+    let task = dev.change(&[FileChange { path: root.join("lib/dup.ts"), kind: ChangeKind::Update }]).await;
+    let after = match task.build {
+        Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+    let native = (before, after);
+
+    let fixture = dup_app(Mode::DevWeb, &[("lib/dup.ts", DUP_IMPORT)]);
+    let root = &fixture.root;
+    let (dev, first) = DevWeb::start(root, DevOptions::default()).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("DevWeb: the first build failed: {errors:#?}"));
+    dev.register_client("c1").await;
+    let before = lazy_text(&dev).await;
+    write(root, "lib/dup.ts", fixed);
+    let task = dev.change(&[FileChange { path: root.join("lib/dup.ts"), kind: ChangeKind::Update }]).await;
+    let after = match task.build {
+        Ok(_) => lazy_text(&dev).await,
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    for (mode, (before, after)) in [(Mode::DevNative, native), (Mode::DevWeb, (before, after))] {
+        if let Some(why) = not_duplicate(&before, "lib/dup.ts", 2, 7, &["line 1, column 10"]) {
+            panic!("{mode:?}, before the edit: {why}");
+        }
+        if let Some(why) = not_built_with(&after, "MARKER_DUP") {
+            panic!("{mode:?}, after the edit: {why}");
+        }
+    }
+}
+
 /// Final review I1, the part that predates the branch: a client file of a package outside `packages/` that imports its
 /// own `../server/secret` is `server_code_imported`, as for a package in `packages/`.
 #[tokio::test]
@@ -2479,4 +2679,51 @@ async fn an_own_server_file_of_a_package_outside_packages_is_refused() {
             assert_first(mode, &errors, "server_code_imported", &["../server/secret"]);
         }
     }
+}
+
+/// NB-2, R1 in a dev session with Fast Refresh: the dev footer (`import.meta.hot…`) makes no file a module. A file with
+/// no module syntax and two functions of one name (a script for Metro, which allows the pair) still builds, because the
+/// check reads the loaded text, not Rolldown's AST of the text with the footer. The native fixture has a refresh runtime,
+/// so the footer runs on web and on native.
+#[tokio::test]
+async fn the_dev_footer_makes_no_script_a_module() {
+    let script = "function g() { return 1 }\nfunction g() { return 2 }\n(globalThis as any).MARKER_SCRIPT = g()\n";
+    let index = "import '../lib/script'\nexport default function Page() { return 'MARKER_PAGE' }\n";
+
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(root, "app/index.tsx", index);
+    write(root, "lib/script.ts", script);
+    let options = ferrobase_build::NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, first) = DevNative::start(root, options).await.unwrap();
+    let native = match first.build {
+        Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(root, "app/index.tsx", index);
+    write(root, "lib/script.ts", script);
+    let (dev, first) = DevWeb::start(root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
+    // The index route only: other routes of the native fixture import files that the web build refuses.
+    let web = match first.build {
+        Ok(_) => {
+            dev.register_client("c1").await;
+            match dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await {
+                Ok(chunk) => Ok(chunk.code),
+                Err(LazyError::Failed(errors)) => Err(errors),
+                Err(LazyError::Unknown) => panic!("the id of the index route is unknown"),
+            }
+        }
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    let failing: Vec<String> = [(Mode::DevNative, native), (Mode::DevWeb, web)]
+        .into_iter()
+        .filter_map(|(mode, result)| not_built_with(&result, "MARKER_SCRIPT").map(|why| format!("{mode:?}: {why}")))
+        .collect();
+    assert!(failing.is_empty(), "{failing:#?}");
 }

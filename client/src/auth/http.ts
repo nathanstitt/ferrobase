@@ -108,7 +108,7 @@ export interface SessionRow {
     mfa: boolean
 }
 
-// The types of the audit log are in the leaf module `events.ts` (server code reads them from there).
+// The types of the auth event log are in the leaf module `events.ts` (server code reads them from there).
 export type { AuthEventName, EventFilter, EventPage, EventRow } from './events.ts'
 
 /** The second factor of R24: a TOTP code, or one recovery code. */

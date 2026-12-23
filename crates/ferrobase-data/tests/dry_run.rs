@@ -90,7 +90,7 @@ fn drop_row(short: &str) -> Op {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), Some(alice()))
 }
 
 /// Opens the database with the notes `n0` ("zero") and `n9` ("nine"), as commit 1.

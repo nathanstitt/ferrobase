@@ -367,13 +367,7 @@ impl CallerDb {
             let (Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. }) = op;
             self.call.reachable(collection)?;
         }
-        let origin = Origin {
-            request_id: self.call.request_id.clone(),
-            caller: Some(fresh.user.clone()),
-            depth: 0,
-            chain: Vec::new(),
-            mark: fresh.mark.clone(),
-        };
+        let origin = Origin { mark: fresh.mark.clone(), ..Origin::new(self.call.request_id.clone(), Some(fresh.user.clone())) };
         let (db, record, code) = (self.call.cx.db().clone(), self.call.record.clone(), self.call.code.clone());
         let (claim, done) = record.open();
         let written = ferrobase_spawn::spawn_blocking(move || {

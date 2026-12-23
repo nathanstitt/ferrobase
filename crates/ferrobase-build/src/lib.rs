@@ -9,6 +9,7 @@ mod css;
 mod depfix;
 pub mod dev;
 mod diagnostic;
+mod duplicates;
 mod env;
 mod error;
 mod fingerprint;

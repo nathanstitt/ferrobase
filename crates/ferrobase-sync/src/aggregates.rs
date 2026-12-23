@@ -99,6 +99,11 @@ pub(crate) struct LiveAggregate {
 }
 
 impl LiveAggregate {
+    /// The collection that the aggregate reads.
+    pub(crate) fn collection(&self) -> &CollectionName {
+        &self.collection
+    }
+
     /// A live aggregate after its snapshot: the groups that the client got, at `seq`, and not dirty.
     pub(crate) fn new(
         collection: CollectionName,
