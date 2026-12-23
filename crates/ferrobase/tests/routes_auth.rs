@@ -694,3 +694,50 @@ async fn a_transaction_of_an_impersonation_caller_has_its_mark() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(scene.marks(), vec![(notes[0].0, acting.session.clone(), actor.id.clone(), user.id.clone())]);
 }
+
+/// The header names that may carry a client address: a route never sees one of them (ruling 11).
+const ADDRESS_HEADERS: [&str; 5] = ["x-forwarded-for", "forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip"];
+
+/// G19, R1: with no trusted proxy, `ctx.client` of a route is the socket peer, and a spoofed `X-Forwarded-For` has no
+/// effect. The value is frozen.
+#[tokio::test]
+async fn ctx_client_of_a_route_is_the_peer_and_a_spoofed_header_has_no_effect() {
+    let scene = Scene::start().await;
+    let spoofed = scene.request(reqwest::Method::GET, "/client", None).header("x-forwarded-for", "203.0.113.9");
+    let (status, body) = json_of(guard("a GET", spoofed.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({ "client": { "address": "127.0.0.1", "network": "127.0.0.1/32" }, "frozen": true }));
+}
+
+/// G19, R1 and Review Focus 1: behind a trusted proxy, `ctx.client` is the forwarded client with its `/64`; an IPv4 peer
+/// in IPv6 form that is not trusted is the IPv4 address with its `/32`.
+#[tokio::test]
+async fn ctx_client_behind_a_trusted_proxy_is_the_forwarded_client() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    let forwarded = scene.request(reqwest::Method::GET, "/client", None).header("x-forwarded-for", "2001:db8:1:2::5");
+    let (status, body) = json_of(guard("a GET", forwarded.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["client"], json!({ "address": "2001:db8:1:2::5", "network": "2001:db8:1:2::/64" }));
+    let (status, body) =
+        from_peer(&scene.router_with(PlainHttpPeers::loopback_only()), "[::ffff:192.0.2.7]:5000", "/client", None, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["client"], json!({ "address": "192.0.2.7", "network": "192.0.2.7/32" }));
+}
+
+/// G19, R4 (ruling 11): no header that can carry a client address reaches a route; the server gives `ctx.client`.
+#[tokio::test]
+async fn the_forwarded_headers_never_reach_a_route() {
+    let scene = Scene::start().await;
+    let (_, token) = scene.member().await;
+    let mut request = scene.request(reqwest::Method::GET, "/headers", Some(&token)).header("x-test", "one");
+    for name in ADDRESS_HEADERS {
+        request = request.header(name, "203.0.113.9");
+    }
+    let (status, names) = json_of(guard("a GET", request.send()).await.unwrap()).await;
+    assert_eq!(status, 200, "{names}");
+    let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(names.contains(&"x-test"), "the positive control: other headers arrive: {names:?}");
+    for name in ADDRESS_HEADERS {
+        assert!(!names.contains(&name), "{name} reached the route: {names:?}");
+    }
+}

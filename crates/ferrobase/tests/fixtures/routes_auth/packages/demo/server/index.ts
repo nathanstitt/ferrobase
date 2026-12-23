@@ -16,6 +16,13 @@ routes.get('/seen', async (_request, ctx) =>
     })
 )
 
+// The client address of the request, as the server gives it, and whether the route can change it.
+routes.get(
+    '/client',
+    async (_request, ctx) => Response.json({ client: ctx.client, frozen: ctx.client === null || Object.isFrozen(ctx.client) }),
+    { public: true }
+)
+
 routes.get('/url', async (request) => Response.json({ url: request.url }))
 
 routes.get('/headers', async (request) => {

@@ -1,6 +1,6 @@
 // Route calls (plan 3b, Task 12): the `Request` of a route, its `ctx`, and the answer of its `Response`.
 //
-// A route call gets `{ request, params, route, user }` from Rust. The body of the request is the incoming stream that
+// A route call gets `{ request, params, route, user, client }` from Rust. The body of the request is the incoming stream that
 // the input names (a number), or none. The `Response` that the route returns goes to Rust with one `respond` request:
 // the status, the headers, and the body (none, bytes, or a stream that this half then writes with `body.write`).
 
@@ -112,7 +112,9 @@ async function runChannelRule(entry, input) {
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
-    const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin }
+    // The client address that the server computed by its rule; the route cannot change it.
+    const client = input.client === null ? null : ObjectFreeze({ __proto__: null, address: input.client.address, network: input.client.network })
+    const ctx = { user: base.user, params: input.params, route: input.route, db: base.db, admin: base.admin, client }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)
     return { __proto__: null, result: 'null', record: null }

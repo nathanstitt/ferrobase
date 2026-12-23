@@ -341,6 +341,16 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * The client address of a request, as the server computes it. `address` is the address in canonical form (an IPv4
+     * address in IPv6 form is the IPv4 address). `network` is the range of the address for a limit: the address with `/32`
+     * for IPv4, its `/64` for IPv6 (as `2001:db8:1:2::/64`).
+     */
+    export interface ClientAddress {
+        readonly address: string
+        readonly network: string
+    }
+
+    /**
      * The context of a route. `user` is the signed-in user; a route with `{ public: true }` also takes a request with none, so
      * its `user` can be null. `db` reads and writes with the rules of `user`; `admin.db` has full authority. `params` has the
      * decoded value of each `:name` and `*name` of the path (a rest is its segments joined with `/`); `route` is the pattern.
@@ -351,6 +361,12 @@ declare module 'ferrobase:server' {
         readonly admin: { readonly db: Db }
         readonly params: Readonly<Record<string, string>>
         readonly route: string
+        /**
+         * The client address of the request; frozen. The server gives the client address by its rule: the socket peer, or,
+         * behind a trusted proxy, the forwarded client. A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
+         * `True-Client-IP` or `CF-Connecting-IP`. `null` for a request with no socket peer.
+         */
+        readonly client: ClientAddress | null
     }
     /** A route function: it answers with a WinterTC `Response`; any other result is a server error (500). */
     export type RouteFunction<Public extends boolean = false> = (request: Request, ctx: RouteContext<Public>) => Response | Promise<Response>

@@ -32,8 +32,8 @@ use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::{Clock, DbError, PackageName, SessionKindValue};
 use ferrobase_js::{
-    BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
-    RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
+    ADDRESS_HEADERS, BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, ClientAddress, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits,
+    RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed,
 };
 use ferrobase_packages::package_auth::{BearerRefusal, bearer_refusal, parse_bearer};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity};
@@ -218,6 +218,8 @@ fn storage_refusal() -> CallerRefusal {
 
 impl RouteCaller for AuthRouteCaller {
     /// The client of the request: behind a trusted proxy, the right-most entry of `X-Forwarded-For` that is not trusted.
+    /// For the full rule (also the fallback when an entry is not an address, or when each entry is trusted), see
+    /// [`ferrobase_auth::http::address::client_address`].
     fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
         client_address(peer, forwarded_for, &self.trusted_proxies)
     }
@@ -818,13 +820,21 @@ async fn pump(mut frames: BodyStream<Body>, sender: mpsc::Sender<Result<Bytes, B
     }
 }
 
-/// The request headers for the JS, in order: no `authorization` and no `cookie`.
+/// The request headers for the JS, in order: no `authorization`, no `cookie`, and no header that can carry a client
+/// address ([`ADDRESS_HEADERS`]: an untrusted peer can write each; a route reads `ctx.client`).
 fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)
+        .filter(|(name, _)| !ADDRESS_HEADERS.contains(&name.as_str()))
         .map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
         .collect()
+}
+
+/// The client address `ip` with its network for a limit, as a route reads it (`ctx.client`, or the extension of a Rust
+/// package route).
+pub(crate) fn client_of(ip: IpAddr) -> ClientAddress {
+    ClientAddress { address: ip.to_canonical(), network: limit_key(ip) }
 }
 
 /// The client address of a request from `peer`: the one place that reads `X-Forwarded-For`, through the rule of `caller`.
@@ -884,12 +894,16 @@ async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): Con
     if let Some(package) = package
         && let Some(route) = rust.package(&package)
     {
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         let admitted = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
         return match admitted {
             // The package reads its body itself; a refusal leaves it unread, as a refusal of a JavaScript route does.
             Err(refusal) => finish_unread_body(&service, Some(body), *refusal),
-            Ok(_) => RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await,
+            Ok(client) => {
+                // The package reads the client address of the server; it does not compute one of its own.
+                parts.extensions.insert(client_of(client));
+                RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await
+            }
         };
     }
     let (parts, body) = request.into_parts();
@@ -914,9 +928,10 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
     // before this layer either.
     let Some((package, path)) = package_and_path(parts.uri.path()) else { return not_found_json() };
-    if let Err(refusal) = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
-        return *refusal;
-    }
+    let client = match admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
+        Ok(client) => client,
+        Err(refusal) => return *refusal,
+    };
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };
     // A name that is no package of this generation is no package here: the 404 JSON of `/api/{*rest}`.
@@ -959,6 +974,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         url: format!("{}{path_and_query}", service.origin),
         headers: forwarded(&parts.headers),
         caller,
+        client: Some(client_of(client)),
         body: taken.body,
         request_id: service.request_id("route"),
     };
@@ -1302,6 +1318,20 @@ mod tests {
         assert_eq!(parses, ["match parse_bearer(headers) {"]);
         let (_, after) = code.split_once("pub(crate) fn bearer(headers: &HeaderMap)").unwrap();
         assert!(after.split_once("\n}\n").unwrap().0.contains("match parse_bearer(headers) {"), "the parse is not in `bearer`");
+    }
+
+    /// G19, R4 (ruling 11): the headers of a JavaScript route have no bearer, no cookie, and no header that can carry a
+    /// client address.
+    #[test]
+    fn forwarded_drops_the_bearer_the_cookie_and_the_forwarded_chain() {
+        let mut headers = HeaderMap::new();
+        let names =
+            ["authorization", "cookie", "x-forwarded-for", "forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip", "x-test"];
+        for name in names {
+            headers.insert(HeaderName::from_static(name), HeaderValue::from_static("203.0.113.9"));
+        }
+        let names: std::collections::BTreeSet<String> = forwarded(&headers).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, std::collections::BTreeSet::from(["x-test".to_string()]));
     }
 
     /// The default rule reads no header and gives the canonical peer.

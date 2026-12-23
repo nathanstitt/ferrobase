@@ -96,8 +96,8 @@ pub use registries::{
     ValueCheck, ValueFault,
 };
 pub use route_call::{
-    BodyEnd, CallerCheck, CallerGone, READ_ONLY_RETRY_AFTER_SECONDS, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits,
-    RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
+    ADDRESS_HEADERS, BodyEnd, CallerCheck, CallerGone, ClientAddress, READ_ONLY_RETRY_AFTER_SECONDS, Recheck, RouteBody, RouteChannels,
+    RouteIdentity, RouteLimits, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
 };
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
