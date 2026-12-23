@@ -503,12 +503,15 @@ fn a_raw_sql_role_change_is_not_checked() {
     assert!(stored(&fx.db).iter().all(|row| row.1 == "admin"));
 }
 
+/// A mapped stack as a seat rule's throw gives it: a header line with the message, then the frames.
+const THROWN_STACK: &str = "Error: boom a@x.test\n    at seatRule (rules.ts:3:9)\n    at <anonymous>";
+
 #[test]
 fn each_failure_of_the_hook_refuses_the_write() {
     let long = "x".repeat(10_000);
     let cases: Vec<(&str, HookError, &str)> = vec![
         ("rejected", refuse("the plan has 2 seats"), "seat_refused"),
-        ("threw", HookError::Threw { message: "boom a@x.test".into(), stack: "at seat".into() }, "seat_check_failed"),
+        ("threw", HookError::Threw { message: "boom a@x.test".into(), stack: THROWN_STACK.into() }, "seat_check_failed"),
         ("failed", HookError::Failed("boom".into()), "seat_check_failed"),
         ("timeout", HookError::Timeout(ferrobase_data::TimeoutKind::Wall), "seat_check_failed"),
         ("cpu", HookError::Timeout(ferrobase_data::TimeoutKind::Cpu), "seat_check_failed"),
@@ -533,6 +536,11 @@ fn each_failure_of_the_hook_refuses_the_write() {
             assert_eq!(failures.len(), 1, "{name}: one error line: {failures:?}");
             assert_eq!(failures[0].level, tracing::Level::ERROR);
             assert_eq!(failures[0].field("kind"), Some("create"));
+            // A throw keeps its stack frames on the line, so that the line that failed can be found; the message (and a
+            // stack line that is not a frame, which can repeat it) stays out.
+            let stack = if name == "threw" { Some("    at seatRule (rules.ts:3:9)\n    at <anonymous>") } else { None };
+            assert_eq!(failures[0].field("stack"), stack, "{name}: {failures:?}");
+            assert!(!format!("{:?}", failures[0].fields).contains("boom"), "{name}: the thrown message is in the log");
         } else {
             assert!(failures.is_empty(), "{name}: {failures:?}");
         }

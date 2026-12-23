@@ -166,7 +166,7 @@ The spec is section 6b of `docs/specs/2026-12-10-auth-1c-design.md`. An app decl
 - **The kind** of the check (`ctx.kind`): `invite`, `create`, `setup` or `seed` for an insert (a write that names no cause gives `create`); for an update the first that matches of `enable`, `role` and `superuser`.
 - **Fail closed.** `throw reject(code, message)` refuses the seat: the write gets `seat_refused` (HTTP 402) with the app's message, capped at 8,192 bytes. The app's code goes to the log only. Each other throw, a timeout, the memory limit, no free runtime or a failed count refuses the write with `seat_check_failed` (HTTP 503), and the log gets one `error` line with the kind, the user id and the cause (no email). In both cases the transaction rolls back: no `users` row, no credential, no token, no event, no mail.
 - **Race.** The count and the write are in one transaction on the one writer. Two invites at the same time cannot both take the last seat.
-- **Raw SQL is not checked.** A raw write of server code (`db.sql`, the work of `PackageDb::write`) and a migration (also its data step) run no seat rule. Server code and migrations are trusted code (spec 1c, section 5.5).
+- **Raw SQL is not checked.** A raw write of server code (`db.sql`, the work of `PackageDb::write`), the `put` work of a package seed (`Database::seed_put`, which can write `users`), a migration (also its data step) and an app trigger that a migration made (for example one that writes `users.role` when another table changes) run no seat rule. Server code and migrations are trusted code (spec 1c, section 5.5).
 
 The codes:
 

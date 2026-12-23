@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, Op, Options, PackageAccess, PackageName, Peers, Row, Schema, SeatActor, SeatCause,
-    SeatKind, ServerCode, Value, WriteError, test_id,
+    Authority, CollectionName, Database, Durability, Op, Options, Origin, PackageAccess, PackageName, Peers, Row, Schema, SeatActor,
+    SeatCause, SeatKind, ServerCode, TxReply, TxRequest, Value, WriteError, test_id,
 };
 use ferrobase_js::{Bundle, BundleModule, BundlePackage, PackageConfig, Pool, PoolSettings};
 use ferrobase_testlog::Capturing;
@@ -510,6 +510,27 @@ fn the_pool_gives_seat_sessions_only_for_a_bundle_with_a_seat_rule() {
     assert!(ServerCode::session(&*plain, &users_write).unwrap().is_none(), "no seat rule: a users write needs no session");
     server.pool.retire();
     assert!(ServerCode::seat_session(&*server.pool).is_err(), "a retired pool answers Busy");
+}
+
+/// S13. The swap race of `db.transaction`: after a swap, `no_hooks_session` can serve a table with a seat rule. Its table
+/// keeps the seat rules (they are never cleared like the other hooks), so a write that grants a seat calls the session,
+/// which has no runtime, and the write fails closed with `seat_check_failed`; the role stays.
+#[test]
+fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
+    let server = server(vec![insert(user("g1", "guest"))]);
+    server.pool.swap(bundle(false)).unwrap_or_else(|error| panic!("the swap failed: {error}"));
+    let session = server.pool.no_hooks_session();
+    assert!(!session.table().seat.is_empty(), "the session keeps the seat rules");
+    let origin = Origin { request_id: "swap-race".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let tx = server.db.transaction(origin, session).unwrap();
+    let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
+    let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };
+    match tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![grant] }) {
+        TxReply::Failed(error) => assert_eq!(error.code, "seat_check_failed", "{error:?}"),
+        other => panic!("the seat grant was not refused: {other:?}"),
+    }
+    drop(tx);
+    assert_eq!(server.role("g1").as_deref(), Some("guest"));
 }
 
 /// S9. A role change by the `db` of a `before` hook is checked on the hook's session (a seat call nested in the hook):

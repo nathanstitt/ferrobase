@@ -8,8 +8,9 @@
 //!
 //! The check covers each write that goes through `apply`: a system write (also of the auth scope), `Database::write` and
 //! `write_as` with any authority, a client write, a write of a Rust package (`PackageDb::write_for_user`), and a write of
-//! a hook's `db`. Raw SQL (a hook's `sql`, the work of `PackageDb::write`, `Database::with_writer`) is not checked: it is
-//! the reviewed exception of spec 1c 5.5, as for every other check of the record path. A future auth path that writes
+//! a hook's `db`. Raw SQL (a hook's `sql`, the work of `PackageDb::write`, the `put` work of a package seed
+//! (`Database::seed_put`, which can address `users`), `Database::with_writer`, and an app trigger that a migration made)
+//! is not checked: it is the reviewed exception of spec 1c 5.5, as for every other check of the record path. A future auth path that writes
 //! `users` with SQL in the `first` or `also` step of a system write skips the check too: write `users` as an [`Op`].
 //!
 //! A seat hook is pure. Its transaction server refuses each request (no read, no write, no SQL, no KV, no job), its
@@ -282,8 +283,19 @@ fn failed(kind: SeatKind, id: &str, cause: &str) -> WriteError {
     WriteError::SeatCheckFailed
 }
 
+/// As [`failed`], for a seat hook that threw: the one line also has the frames of the mapped stack, so that the line of
+/// the rule that failed can be found. A frame holds a file, a line and a function name, no value. The message is the
+/// app's text and can hold a value of the row (an email address), so it stays out, with each stack line that is not a
+/// frame (a header line can repeat the message).
+fn failed_with_stack(kind: SeatKind, id: &str, stack: &str) -> WriteError {
+    let frames = stack.lines().filter(|line| line.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n");
+    tracing::error!(event = "seat_check_failed", kind = kind.as_str(), user = %id, cause = "the hook threw", stack = %frames, "the seat rule could not be checked; the write is refused");
+    WriteError::SeatCheckFailed
+}
+
 /// The cause of a failed seat hook call, for the log line: the kind of the failure only. The text of a throw is the
-/// app's text and can hold a value of the row (an email address), so it is not logged.
+/// app's text and can hold a value of the row (an email address), so it is not logged (a throw logs its stack frames
+/// with [`failed_with_stack`]).
 fn cause_of(error: &HookError) -> &'static str {
     match error {
         HookError::Rejected { .. } => "rejected",
@@ -383,6 +395,10 @@ pub(crate) fn check_seat(
                 outcome = Err(WriteError::SeatRefused { message: capped(&message, MAX_STORED_MESSAGE).to_string() });
                 break;
             }
+            Ok(Err(HookError::Threw { stack, .. })) => {
+                outcome = Err(failed_with_stack(kind, &id, &stack));
+                break;
+            }
             Ok(Err(error)) => {
                 outcome = Err(failed(kind, &id, cause_of(&error)));
                 break;
@@ -480,9 +496,7 @@ impl SeatScript {
 #[cfg(any(test, feature = "test-support"))]
 impl ServerCode for SeatScript {
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
-        let users =
-            ops.iter().any(|op| matches!(op, Op::Insert { collection, .. } | Op::Update { collection, .. } if is_users(collection)));
-        if !users {
+        if !ops.iter().any(is_seat_op) {
             return Ok(None);
         }
         self.seat_session()
