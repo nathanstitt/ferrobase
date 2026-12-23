@@ -157,7 +157,12 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
             for (const row of ROWS) {
                 // Made only for a failure: the text of a tree is long, and most rows pass.
                 const where = () => `seed ${seed}: ${tree.text} on the row ${row.id}`
-                const server = (leaf: Leaf<Name>) => serverOf.get(leaf)?.get(row.id) ?? null
+                // Null is a value (unknown) here, so a missing entry throws and is not read as one.
+                const server = (leaf: Leaf<Name>): Truth => {
+                    const truth = serverOf.get(leaf)?.get(row.id)
+                    if (truth === undefined) throw new Error(`seed ${seed}: no server value of the leaf ${leaf.text} on the row ${row.id}`)
+                    return truth
+                }
                 const raw = truthOf(tree.raw, row)
                 if (tree.truth(server) !== raw) {
                     failures.push(`${where()}: the generator's three values differ from holds`)
