@@ -46,6 +46,7 @@ use crate::{
     },
     names::PackageName,
     packages::PackageAccess,
+    progress::{Ends, Stop},
     scalar::MAX_INT,
     schema::Schema,
     server_read::MAX_FIND_ROWS,
@@ -327,9 +328,6 @@ fn past_space_and_comments(text: &str) -> &str {
 const REPLACE_OF_A_USER: &str = "raw SQL cannot replace a row of users (REPLACE, INSERT OR REPLACE, UPDATE OR REPLACE): a \
      replace deletes the old row first, and with it the user's credentials and sessions. Change a user with INSERT ... \
      ON CONFLICT (id) DO UPDATE SET ..., or remove one with DELETE";
-
-/// Instructions of SQLite between two calls of the progress handler (the number of the facts of Task 1).
-const PROGRESS_STEP: i32 = 1000;
 
 /// How a raw statement failed: a refusal goes to the caller and the transaction goes on; a fatal error fails the
 /// transaction (the limit ended, or SQLite failed in a way that can have ended the transaction).
@@ -664,13 +662,15 @@ fn raw_limits() -> [(SqlLimit, i32); 4] {
 
 /// The raw layer of the authorizer chain, the progress handler and the limits of `raw_limits` on a connection while it
 /// lives. The drop takes the raw layer off the chain (and no other layer: the layers of the connection, such as the
-/// guard of the auth tables, stay), removes the progress handler and puts each limit back, also when the owner returns
-/// early or panics.
+/// guard of the auth tables, stay), puts back the progress handler of the end below it on the stack of the writer (or
+/// removes the handler when there is none) and puts each limit back, also when the owner returns early or panics.
 struct Fence<'c> {
     conn: &'c Connection,
     seen: Arc<Mutex<Seen>>,
     /// The raw layer on the authorizer chain of this thread; its drop takes the layer off.
     _layer: authorizer::Pushed,
+    /// The end of the statement on the progress handler; its drop puts back the handler of the end below it.
+    _stop: Stop<'c>,
     /// Each limit that the fence changed, with the value that it had before.
     limits: Vec<(SqlLimit, i32)>,
 }
@@ -678,7 +678,9 @@ struct Fence<'c> {
 impl<'c> Fence<'c> {
     /// Pushes the raw layer on the authorizer chain, and installs a progress handler that stops a statement at `end` on
     /// the clock of `timer`, and the limits of `raw_limits`. `auth_triggers`: the triggers of the auth guard of the
-    /// database (none before the guard is set). `peers`: the scope check of the package of the statement.
+    /// database (none before the guard is set). `peers`: the scope check of the package of the statement. `ends`: the
+    /// stack of the ends of the writer (`crate::progress`), on which the end of the statement goes; `None` on a
+    /// connection with no other end (a reader, a migration step, a raw write outside a transaction).
     ///
     /// # Errors
     ///
@@ -687,9 +689,10 @@ impl<'c> Fence<'c> {
     fn install(
         conn: &'c Connection,
         end: Instant,
-        timer: Arc<dyn HookTimer>,
+        timer: &Arc<dyn HookTimer>,
         auth_triggers: &'static [&'static str],
         mut peers: Option<PeerCheck>,
+        ends: Option<&'c Ends>,
     ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
@@ -711,8 +714,8 @@ impl<'c> Fence<'c> {
             })
         }));
         authorizer::clear_last_refusal();
-        conn.progress_handler(PROGRESS_STEP, Some(move || timer.now() >= end));
-        let mut fence = Fence { conn, seen, _layer: layer, limits: Vec::new() };
+        let stop = Stop::push(ends, conn, end, timer);
+        let mut fence = Fence { conn, seen, _layer: layer, _stop: stop, limits: Vec::new() };
         for (limit, value) in raw_limits() {
             let before = conn.set_limit(limit, value).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
             fence.limits.push((limit, before));
@@ -744,8 +747,8 @@ impl<'c> Fence<'c> {
 
 impl Drop for Fence<'_> {
     fn drop(&mut self) {
-        // The raw layer leaves the chain with the field `_layer`, after this body.
-        self.conn.progress_handler(PROGRESS_STEP, None::<fn() -> bool>);
+        // The raw layer leaves the chain with the field `_layer`, and the handler of the end below comes back with the
+        // field `_stop`, after this body.
         for (limit, before) in self.limits.drain(..).rev() {
             // SQLite refuses no value that it gave back for a valid category; a failure leaves nothing to do here.
             let _ = self.conn.set_limit(limit, before);
@@ -803,6 +806,8 @@ pub(crate) fn sqlite_codes(error: &rusqlite::Error) -> String {
 }
 
 /// Prepares `text` under the authorizer and binds `params`. The progress handler stops the statement at `end`.
+/// `stopped`: the stop flag of a read on a reader. `ends`: the stack of the ends of the writer, for a statement on the
+/// writer inside a request of server code (`Fence::install`).
 ///
 /// The text must hold one statement. `Batch` prepares the first statement (it skips empty statements and comments
 /// before it). A second step of `Batch` then prepares at most one more statement of the rest, under the authorizer, and
@@ -823,7 +828,7 @@ pub(crate) fn prepare_raw<'c>(
     params: &[SqlValue],
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
-    stopped: Option<&Arc<AtomicBool>>,
+    (stopped, ends): (Option<&Arc<AtomicBool>>, Option<&'c Ends>),
     auth_triggers: &'static [&'static str],
     scope: Option<(&SqlScope, &TriggerMap)>,
 ) -> Result<Prepared<'c>, RawFailure> {
@@ -845,7 +850,7 @@ pub(crate) fn prepare_raw<'c>(
             RawFailure::Fatal(write_storage(format!("the triggers of the database cannot be read: {error}{}", sqlite_codes(&error))))
         })
     })?;
-    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers, peers)?;
+    let fence = Fence::install(conn, end.at, timer, auth_triggers, peers, ends)?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
     let (actions, denied) = fence.seen();
@@ -1014,7 +1019,7 @@ pub(crate) fn run_raw(
     timer: &Arc<dyn HookTimer>,
     capture: Option<&Capture>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
-    prepare_raw(conn, text, params, end, timer, None, &[], None)?.run(capture)
+    prepare_raw(conn, text, params, end, timer, (None, None), &[], None)?.run(capture)
 }
 
 /// One statement of server code on `conn` under the raw layer of the authorizer (no DDL, no `_` table, no `PRAGMA`),
@@ -1039,7 +1044,9 @@ pub fn run_unstamped(
     scope: Option<(&SqlScope, &TriggerMap)>,
 ) -> Result<Vec<SqlRow>, DbError> {
     let end = Deadline { at, real: at, limit: Limit::DbTransaction, cpu: None };
-    prepare_raw(conn, text, values, end, timer, None, &[], scope).and_then(|prepared| prepared.run(None)).map_err(RawFailure::into_db_error)
+    prepare_raw(conn, text, values, end, timer, (None, None), &[], scope)
+        .and_then(|prepared| prepared.run(None))
+        .map_err(RawFailure::into_db_error)
 }
 
 /// A raw statement on the writer's open transaction, in a savepoint: the changes of a refused or failed statement
@@ -1051,6 +1058,9 @@ pub fn run_unstamped(
 ///
 /// As `prepare_raw` and `Prepared::run`, `invalid_row` of `check_new_rows`, and a fatal `storage` error when the
 /// savepoint fails or SQLite ended the transaction.
+///
+/// `ends`: the stack of the ends of the writer inside a request of server code (`TxScope`); the end of the statement
+/// goes on top, and the end below it is back after the statement. `None` for a raw write outside a transaction.
 pub(crate) fn raw_on_writer(
     conn: &Connection,
     schema: &Schema,
@@ -1058,10 +1068,12 @@ pub(crate) fn raw_on_writer(
     (text, params, scope): (&str, &[SqlValue], Option<&SqlScope>),
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
+    ends: Option<&Ends>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
     let start = feed.capture.recorded();
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-    let result = prepare_raw(conn, text, params, end, timer, None, feed.auth_triggers, scope.map(|scope| (scope, feed.triggers)))
+    let triggers = scope.map(|scope| (scope, feed.triggers));
+    let result = prepare_raw(conn, text, params, end, timer, (None, ends), feed.auth_triggers, triggers)
         .and_then(|prepared| prepared.run(Some(feed.capture)))
         .and_then(|rows| check_new_rows(feed, schema, start).map(|()| rows).map_err(|error| RawFailure::Refused(DbError::from(&error))));
     // A fatal error first: SQLite rolls the whole transaction back when it stops a write, and the cause is the limit.
@@ -1126,7 +1138,7 @@ pub(crate) fn run_sql_command(
     };
     let end = Deadline::after(tools.timer.as_ref(), tools.limits.db_transaction, Limit::DbTransaction);
     let statement = (command.text.as_str(), command.params.as_slice(), command.scope.as_ref());
-    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer).map_err(RawFailure::into_db_error)?;
+    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer, None).map_err(RawFailure::into_db_error)?;
     if !has_net_change(feed) {
         // "No change, no commit", also when the statement left each row as it was: the transaction rolls back when it
         // is dropped.
@@ -1207,10 +1219,12 @@ mod tests {
     fn a_raw_read_with_its_stop_flag_set_keeps_its_own_error() {
         let conn = connection();
         let stopped = Arc::new(AtomicBool::new(true));
-        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), Some(&stopped), &[], None).map(|_| ()).unwrap_err();
+        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), (Some(&stopped), None), &[], None).map(|_| ()).unwrap_err();
         assert!(matches!(&syntax, RawFailure::Refused(DbError { code: "storage", .. })), "{syntax:?}");
-        let step =
-            prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped), &[], None).unwrap().run(None).unwrap_err();
+        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), (Some(&stopped), None), &[], None)
+            .unwrap()
+            .run(None)
+            .unwrap_err();
         assert!(matches!(&step, RawFailure::Fatal(WriteError::Storage(_))), "{step:?}");
     }
 
@@ -1219,10 +1233,11 @@ mod tests {
     #[test]
     fn a_storage_cause_names_the_codes_of_sqlite() {
         let conn = connection();
-        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), None, &[], None).unwrap().run(None).unwrap_err();
+        let step =
+            prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), (None, None), &[], None).unwrap().run(None).unwrap_err();
         let RawFailure::Fatal(WriteError::Storage(cause)) = &step else { panic!("{step:?}") };
         assert!(cause.contains("(SQLite code 1, extended code 1)"), "{cause}");
-        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), None, &[], None).map(|_| ()).unwrap_err();
+        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), (None, None), &[], None).map(|_| ()).unwrap_err();
         let RawFailure::Refused(DbError { message, .. }) = &syntax else { panic!("{syntax:?}") };
         assert!(message.contains("(SQLite code 1, extended code 1)"), "{message}");
     }
@@ -1241,7 +1256,7 @@ mod tests {
         assert!(rows.next().unwrap().is_some());
         let stopped = Arc::new(AtomicBool::new(true));
         conn.get_interrupt_handle().interrupt();
-        let failure = prepare_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), Some(&stopped), &[], Some((&scope, &triggers)))
+        let failure = prepare_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), (Some(&stopped), None), &[], Some((&scope, &triggers)))
             .map(|_| ())
             .unwrap_err();
         assert_eq!(failure, RawFailure::Refused(DbError::from(&QueryError::Stopped)));
@@ -1258,20 +1273,43 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         conn.execute_batch("CREATE TABLE after_success (a)").expect("no authorizer after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, Instant::now(), timer(), &[], None).unwrap();
+            let _fence = Fence::install(&conn, Instant::now(), &timer(), &[], None, None).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());
         conn.execute_batch("CREATE TABLE after_panic (a)").expect("no authorizer after a panic");
         // A deadline that passed: with the handler left on, this statement would be stopped.
         let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
-        drop(Fence::install(&conn, past.at, timer(), &[], None).unwrap());
-        let count: i64 = conn
-            .query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT count(*) FROM c", [], |r| {
-                r.get(0)
-            })
-            .expect("no progress handler after the fence");
-        assert_eq!(count, 100_000);
+        drop(Fence::install(&conn, past.at, &timer(), &[], None, None).unwrap());
+        assert_eq!(count_to_100000(&conn), Ok(100_000), "no progress handler after the fence");
+    }
+
+    /// A statement of many SQLite instructions (many steps of the progress handler): the count of a recursive CTE.
+    fn count_to_100000(conn: &Connection) -> Result<i64, Option<ErrorCode>> {
+        conn.query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT count(*) FROM c", [], |r| {
+            r.get(0)
+        })
+        .map_err(|error| error.sqlite_error_code())
+    }
+
+    /// On the stack of the writer (G93), the drop of a fence puts back the handler of the end below it, not no handler:
+    /// a statement after a raw statement of a request still stops at the end of the request. The end below has passed;
+    /// the end of the fence has not. While the fence lives, its own handler is on, so the statement runs.
+    #[test]
+    fn the_drop_of_a_fence_on_the_stack_puts_back_the_handler_below() {
+        let conn = connection();
+        let ends = Ends::default();
+        let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
+        let request = ends.push(&conn, past.at, &timer());
+        assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the end of the request stops a statement");
+        assert!(request.fired());
+        {
+            let _fence = Fence::install(&conn, far().at, &timer(), &[], None, Some(&ends)).unwrap();
+            assert_eq!(count_to_100000(&conn), Ok(100_000), "the handler of the fence is on top");
+        }
+        assert_eq!(count_to_100000(&conn), Err(Some(ErrorCode::OperationInterrupted)), "the handler of the request is back");
+        drop(request);
+        assert_eq!(count_to_100000(&conn), Ok(100_000), "no handler after the last end");
     }
 
     /// The fence sets each limit of `raw_limits` while it lives, and puts the old value back after a refusal, a
@@ -1282,7 +1320,7 @@ mod tests {
         let before: Vec<i32> = raw_limits().iter().map(|(limit, _)| conn.limit(*limit).unwrap()).collect();
         assert!(before.iter().zip(raw_limits()).all(|(old, (_, value))| *old > value), "each limit is lower than SQLite's default");
         {
-            let _fence = Fence::install(&conn, far().at, timer(), &[], None).unwrap();
+            let _fence = Fence::install(&conn, far().at, &timer(), &[], None, None).unwrap();
             for (limit, value) in raw_limits() {
                 assert_eq!(conn.limit(limit).unwrap(), value, "{limit:?}");
             }
@@ -1295,7 +1333,7 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         assert_eq!(now(&conn), before, "after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, far().at, timer(), &[], None).unwrap();
+            let _fence = Fence::install(&conn, far().at, &timer(), &[], None, None).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());

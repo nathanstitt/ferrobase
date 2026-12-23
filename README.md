@@ -5234,7 +5234,7 @@ The imported `db` and `ctx.db` work in these places:
 
 While a `db.transaction` of the call is open, `db`, `ctx.db` and `ctx.admin.db` throw `unavailable_here`: use `tx`.
 
-A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
+A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back. The limit also stops a statement that runs: a find, an aggregate or a write that is not complete at the end fails with `hook_timeout`, and the transaction rolls back.
 
 ```ts
 import { db } from 'ferrobase:server'
@@ -5439,7 +5439,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
 | CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
-| One `db.transaction` | 1 s | `--transaction-limit-ms` |
+| One `db.transaction`. The limit also stops a statement that runs | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |

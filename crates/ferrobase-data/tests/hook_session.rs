@@ -1157,6 +1157,51 @@ fn a_stored_refusal_keeps_at_most_its_byte_caps_and_gives_the_same_answer_again(
     assert_eq!((again.to_string(), again.reason(), again.field()), (message, first.reason(), first.field()));
 }
 
+/// The wall end of a hook in a client batch stops a find of the hook that runs (G93), not only its next request: the
+/// request fault moves the wall clock of the timer past the wall end after the end check of the find, and the progress
+/// handler stops the find. The stop is the fatal `hook_timeout` with the limit of the hook's wall end, and the batch
+/// leaves nothing.
+#[test]
+fn the_wall_end_of_a_hook_stops_a_find_of_the_hook_that_runs() {
+    let timer = Arc::new(TestTimer::default());
+    let mover = timer.clone();
+    let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
+        if finds_authors(request) {
+            mover.advance_wall(Duration::from_secs(3601));
+        }
+        None
+    });
+    let fx = open_options(Options { hook_timer: timer, request_fault: Some(fault), ..Options::default() });
+    // 500 authors: a read of them all runs many more SQLite instructions than one step of the progress handler (1,000).
+    fx.db.write_as(&Authority::Full, (0..500).map(|index| author(&format!("a{index}"))).collect()).unwrap();
+    let start = state(&fx);
+    let found: Arc<Mutex<Option<TxReply>>> = Arc::default();
+    let slot = found.clone();
+    let hook = script(move |call, tx, session, _| {
+        let find = TxRequest::Find {
+            authority: Authority::Full,
+            collection: name("authors"),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            expand: None,
+        };
+        *slot.lock().unwrap() = Some(tx.serve(find, session));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
+    let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
+    assert_eq!(seen.count(), 1);
+    let found = found.lock().unwrap().take();
+    assert!(
+        matches!(&found, Some(TxReply::Failed(DbError { code: "hook_timeout", reason: Some(reason), .. })) if reason == "hook_wall"),
+        "the find is stopped: {found:?}"
+    );
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "next");
+}
+
 #[test]
 fn an_old_writes_table_is_refused_at_open() {
     let dir = ferrobase_testlog::private_tempdir();

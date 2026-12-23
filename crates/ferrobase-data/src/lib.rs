@@ -28,6 +28,7 @@ pub mod package_lock;
 pub mod package_ops;
 pub mod package_scope;
 pub mod packages;
+mod progress;
 mod raw_sql;
 pub mod read_only;
 pub mod restore_marker;

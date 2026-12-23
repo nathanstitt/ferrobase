@@ -2171,6 +2171,9 @@ pub(crate) struct Writing<'a, 'f> {
     /// The cause of a seated system write (`Database::system_write_seated`): the kind of its inserts of `users`, and its
     /// actor. `None` for each other write.
     pub(crate) seat_cause: Option<crate::seat::SeatCause>,
+    /// The active ends of the progress handler of `conn` (`crate::progress`): one for each request of server code that
+    /// the writer serves now, and one for a raw statement. Shared, so that a request holds its end while it runs.
+    pub(crate) ends: std::rc::Rc<crate::progress::Ends>,
 }
 
 /// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
@@ -2232,6 +2235,7 @@ impl<'t> Tools<'t> {
             next_job: self.next_job,
             seat: crate::seat::SeatSlot::Absent,
             seat_cause: None,
+            ends: std::rc::Rc::default(),
         }
     }
 }
@@ -7200,7 +7204,7 @@ impl Database {
         let read = self
             .with_reader_parts(false, |conn, stopped, triggers| {
                 let scope = scope.as_ref().map(|scope| (scope, triggers));
-                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers, scope)
+                Ok(prepare_raw(conn, text, params, end, &self.timer, (Some(stopped), None), auth_triggers, scope)
                     .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
             })
             .map_err(|error| DbError::from(&error))?;
