@@ -352,9 +352,16 @@ fn a_collection_used_twice_binds_its_values_once() {
     // `members` binds the user id in its row part, `tagged` in its correlated `exists`.
     let (sqls, values, _) = db.fragments_for_tests(&user, &[name("members"), name("members"), name("tagged")]).unwrap();
     assert_eq!(sqls[0], sqls[1]);
-    assert!(sqls[0].contains("?1") || sqls[0].contains("?2"), "{}", sqls[0]);
     assert_eq!(count_text(&values, &user_id(1)), 1, "{values:?}");
-    assert!(sqls[2].contains(&format!("?{}", values.iter().position(|v| *v == SqlValue::Text(user_id(1))).unwrap() + 1)), "{sqls:?}");
+    let id = values.iter().position(|v| *v == SqlValue::Text(user_id(1))).unwrap() + 1;
+    // the read rule of `members` binds only the user id (the admin part folds away)
+    assert_eq!(marks(&sqls[0]), BTreeSet::from([id]), "{}", sqls[0]);
+    assert!(marks(&sqls[2]).contains(&id), "{}", sqls[2]);
+}
+
+/// The numbers of the `?N` marks of a text.
+fn marks(sql: &str) -> BTreeSet<usize> {
+    sql.split('?').skip(1).filter_map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()).collect()
 }
 
 /// The user is a member of `count` companies, and each company has one line.
@@ -377,7 +384,7 @@ fn over_64_grant_values_use_json_each() {
     let user = member(1, "member");
     let (_dir, db) = grant_case(64);
     let (sql, values) = db.fragment_for_tests(&user, &name("lines")).unwrap();
-    assert!(sql.contains("+r.\"company\" IN (?") && !sql.contains("json_each"), "{sql}");
+    assert!(sql.contains("+r.\"company\" COLLATE BINARY IN (?") && !sql.contains("json_each"), "{sql}");
     assert!((0..64).all(|c| count_text(&values, &test_id(&format!("k{c}"))) == 1), "{values:?}");
     assert_eq!(fragment_rows(&db, &user, &name("lines")).len(), 64);
     assert_same_rows(&db, &user, &name("lines"));
@@ -385,7 +392,7 @@ fn over_64_grant_values_use_json_each() {
     let (_dir, db) = grant_case(65);
     let (sql, values) = db.fragment_for_tests(&user, &name("lines")).unwrap();
     let list = values.iter().position(|value| matches!(value, SqlValue::Text(text) if text.starts_with('['))).expect("one JSON list");
-    assert!(sql.contains(&format!("+r.\"company\" IN (SELECT value FROM json_each(?{}))", list + 1)), "{sql}");
+    assert!(sql.contains(&format!("+r.\"company\" COLLATE BINARY IN (SELECT value FROM json_each(?{}))", list + 1)), "{sql}");
     assert!((0..65).all(|c| count_text(&values, &test_id(&format!("k{c}"))) == 0), "{values:?}");
     assert_eq!(fragment_rows(&db, &user, &name("lines")).len(), 65);
     assert_same_rows(&db, &user, &name("lines"));
@@ -485,9 +492,9 @@ fn an_exists_through_a_join_reads_the_grant_once() {
     insert_all(&db, rows);
     let user = member(1, "member");
     let (sqls, _, reads) = db.fragments_for_tests(&user, &[name("entries"), name("entries")]).unwrap();
-    assert!(sqls[0].contains("+r.\"company\" IN (?"), "{}", sqls[0]);
+    assert!(sqls[0].contains("+r.\"company\" COLLATE BINARY IN (?"), "{}", sqls[0]);
     assert_eq!(sqls[0], sqls[1]);
-    assert_eq!(reads, 1, "one grant read with the join step, for both uses");
+    assert_eq!(reads, 1, "one grant read with the join step; the second use is the same fragment from the cache of the read");
     assert_same_rows(&db, &user, &name("entries"));
     assert_eq!(fragment_rows(&db, &user, &name("entries")).len(), 2);
     // `accounts`, `lines` and `companies` have one grant (the companies of the user's rows of `members`): one read.

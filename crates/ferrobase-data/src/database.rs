@@ -6886,13 +6886,12 @@ impl Database {
     pub fn fragments_for_tests(&self, user: &User, collections: &[CollectionName]) -> Result<(Vec<String>, Vec<SqlValue>, usize), DbError> {
         let schema = self.schema();
         self.with_reader(|conn| {
-            let mut params = crate::read_fragment::Params::default();
-            let mut cache = crate::read_fragment::FragmentCache::default();
+            let mut scope = crate::read_fragment::ReadScope::new(user.clone());
             let mut sqls = Vec::with_capacity(collections.len());
             for collection in collections {
-                sqls.push(crate::read_fragment::fragment(conn, &schema, collection, user, &mut params, &mut cache)?.sql);
+                sqls.push(crate::read_fragment::fragment(conn, &schema, collection, &mut scope)?.sql);
             }
-            Ok((sqls, params.values().to_vec(), cache.reads))
+            Ok((sqls, scope.values().to_vec(), scope.reads()))
         })
         .map_err(|error| DbError::from(&error))
     }
@@ -6907,10 +6906,9 @@ impl Database {
     pub fn fragment_rows_for_tests(&self, user: &User, collection: &CollectionName) -> Result<Vec<SqlRow>, DbError> {
         let schema = self.schema();
         self.with_reader(|conn| {
-            let mut params = crate::read_fragment::Params::default();
-            let mut cache = crate::read_fragment::FragmentCache::default();
-            let made = crate::read_fragment::fragment(conn, &schema, collection, user, &mut params, &mut cache)?;
-            crate::read_fragment::rows_for_tests(conn, &format!("SELECT * FROM {}", made.sql), params.values())
+            let mut scope = crate::read_fragment::ReadScope::new(user.clone());
+            let made = crate::read_fragment::fragment(conn, &schema, collection, &mut scope)?;
+            crate::read_fragment::rows_for_tests(conn, &format!("SELECT * FROM {}", made.sql), scope.values())
         })
         .map_err(|error| DbError::from(&error))
     }

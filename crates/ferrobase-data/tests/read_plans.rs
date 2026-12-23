@@ -252,5 +252,5 @@ fn the_rule_keeps_the_plan_of_no_rule() {
     db.with_writer(|conn| conn.execute_batch("ANALYZE")).unwrap().unwrap();
     assert_same_plan(&db, &reader, "after ANALYZE");
     let lines = rule_form(&db, &reader).lines;
-    assert!(lines.contains("(+r.\"company\" IN (?"), "the column form: {lines}");
+    assert!(lines.contains("(+r.\"company\" COLLATE BINARY IN (?"), "the column form: {lines}");
 }

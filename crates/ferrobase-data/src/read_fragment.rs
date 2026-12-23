@@ -15,8 +15,9 @@
 //!   `OR` and `NOT` are simplified by SQLite's three-valued rules only (ruling 23): unknown is never folded to false,
 //!   which `NOT` would turn into true.
 //! - (ii) An `exists` whose pairs hold exactly one row field, against a field of the same storage class (text or
-//!   integer), becomes one filter on that column: the grant is read one time (`SELECT DISTINCT o0."g" …`) and the part
-//!   is `(+r."f" IN (?N, …))`. The unary `+` keeps the term out of the choice of the index.
+//!   integer), becomes one filter on that column: the grant is read one time (`SELECT DISTINCT o0."g" COLLATE BINARY
+//!   …`) and the part is `(+r."f" COLLATE BINARY IN (?N, …))`. The unary `+` keeps the term out of the choice of the
+//!   index; `COLLATE BINARY` compares by bytes, as the pairs of the rule path do.
 //!
 //! The text holds only validated schema names (quoted) and numbered parameters `?N`; every value is bound.
 use std::{
@@ -137,9 +138,42 @@ pub(crate) struct Fragment {
     pub(crate) collections: BTreeSet<CollectionName>,
 }
 
-/// The fragment of `collection` for `user`, with its values numbered in `params`. The parts that read no row and the
-/// grant lists are read on `conn`, in the snapshot of the read, and kept in `cache`; a second use of a collection in
-/// the same read gives the same fragment.
+/// The state of ONE read as a user: the user, the numbered values of its statement, and the cache of its fragments. The
+/// three are kept together, so a cached fragment text is never used with other values or for another user.
+#[derive(Debug)]
+pub(crate) struct ReadScope {
+    user: User,
+    params: Params,
+    cache: FragmentCache,
+}
+
+impl ReadScope {
+    /// The scope of a new read of `user`: no value and an empty cache.
+    pub(crate) fn new(user: User) -> ReadScope {
+        ReadScope { user, params: Params::default(), cache: FragmentCache::default() }
+    }
+
+    /// The number of `value` among the values of the read (see [`Params::number`]): a value of the statement shares the
+    /// number of an equal value of a fragment.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside the unit tests until the assembly of a read"))]
+    pub(crate) fn number(&mut self, value: SqlValue) -> usize {
+        self.params.number(value)
+    }
+
+    /// The values of the read, in the order of their numbers (`?1` first).
+    pub(crate) fn values(&self) -> &[SqlValue] {
+        self.params.values()
+    }
+
+    /// The statements that the fragments of the read ran on the reader (grant reads and folded `exists`).
+    pub(crate) fn reads(&self) -> usize {
+        self.cache.reads
+    }
+}
+
+/// The fragment of `collection` for the user of `scope`, with its values numbered in the values of `scope`. The parts
+/// that read no row and the grant lists are read on `conn`, in the snapshot of the read, and kept in the cache of
+/// `scope`; a second use of a collection in the same read gives the same fragment.
 ///
 /// # Errors
 ///
@@ -149,10 +183,9 @@ pub(crate) fn fragment(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
-    user: &User,
-    params: &mut Params,
-    cache: &mut FragmentCache,
+    scope: &mut ReadScope,
 ) -> Result<Fragment, QueryError> {
+    let ReadScope { user, params, cache } = scope;
     if let Some(found) = cache.by_collection.get(collection) {
         return Ok(found.clone());
     }
@@ -386,13 +419,17 @@ impl Fold<'_, '_> {
         let listed: Vec<Scalar> = values.into_iter().filter(|value| !matches!(value, Scalar::Null)).collect();
         // A validated schema name: safe as a quoted identifier.
         let column = format!("{ROW_ALIAS}.\"{own}\"");
+        // `COLLATE BINARY`, as the pair of the rule path: a column declared with another collation still compares by
+        // bytes.
         let list = match listed.len() {
             0 => None,
-            count if count <= MAX_LISTED_VALUES => Some(Sql::new(format!("+{column} IN ({})", vec!["?"; count].join(", ")), listed)),
+            count if count <= MAX_LISTED_VALUES => {
+                Some(Sql::new(format!("+{column} COLLATE BINARY IN ({})", vec!["?"; count].join(", ")), listed))
+            }
             _ => {
                 let json: Vec<serde_json::Value> = listed.into_iter().map(json_of).collect();
                 let list = Scalar::Text(serde_json::Value::Array(json).to_string());
-                Some(Sql::new(format!("+{column} IN (SELECT value FROM json_each(?))"), vec![list]))
+                Some(Sql::new(format!("+{column} COLLATE BINARY IN (SELECT value FROM json_each(?))"), vec![list]))
             }
         };
         Ok(match (list, has_null) {
@@ -412,8 +449,9 @@ impl Fold<'_, '_> {
     /// `index` (and the join step), read on the reader one time for the read; sorted.
     fn grant(&mut self, exists: &Exists, index: usize, other: &str) -> Result<Vec<Scalar>, QueryError> {
         let parts = exists_parts(exists, &self.context, &mut 0, Some(index));
-        // A validated schema name: safe as a quoted identifier.
-        let mut text = format!("SELECT DISTINCT {}.\"{other}\" FROM {}", parts.alias, parts.from.text);
+        // A validated schema name: safe as a quoted identifier. `COLLATE BINARY`: `DISTINCT` keeps each value that
+        // differs by bytes, as the pairs compare.
+        let mut text = format!("SELECT DISTINCT {}.\"{other}\" COLLATE BINARY FROM {}", parts.alias, parts.from.text);
         if !parts.condition.text.is_empty() {
             let _ = write!(text, " WHERE {}", parts.condition.text);
         }
@@ -754,8 +792,7 @@ mod tests {
                     g.read = Some(eq(Expr::Or(vec![]), value(Scalar::Int(1))));
                 }
             }
-            let mut params = Params::default();
-            let made = fragment(&conn, &schema, &items(), &member, &mut params, &mut FragmentCache::default()).unwrap();
+            let made = fragment(&conn, &schema, &items(), &mut ReadScope::new(member.clone())).unwrap();
             assert!(made.sql.ends_with(r#" WHERE (0))"#), "{}", made.sql);
             assert!(made.sql.contains(r#"NULL AS "g""#), "{}", made.sql);
         }
@@ -766,14 +803,66 @@ mod tests {
         let conn = open(&[true; 5]);
         let mut schema = schema();
         if let Some(own) = schema.collections.get_mut(&items()) {
-            own.rules.read = Some(RowRule::new(exists(vec![("h", Operand::Field("g".into()))])));
+            let me = Operand::User(crate::rule::UserValue::Id);
+            own.rules.read = Some(RowRule::new(exists(vec![("h", Operand::Field("g".into())), ("owner", me)])));
         }
         let member = user("member", SessionKindValue::User, false);
-        let made = fragment(&conn, &schema, &items(), &member, &mut Params::default(), &mut FragmentCache::default()).unwrap();
+        let mut scope = ReadScope::new(member);
+        let made = fragment(&conn, &schema, &items(), &mut scope).unwrap();
+        // a value of the statement equal to a value of the fragment shares its number
+        let id = SqlValue::Text(ME.into());
+        let number = scope.values().iter().position(|value| *value == id).map(|index| index + 1);
+        assert_eq!(Some(scope.number(id)), number);
         assert!(made.sql.starts_with("(SELECT ") && made.sql.ends_with(')'), "{}", made.sql);
         assert!(made.sql.contains(r#" FROM main."t_items" AS r WHERE "#), "{}", made.sql);
         assert!(made.sql.contains(r#"FROM main."t_extras" AS o0"#), "{}", made.sql);
         assert_eq!(made.tables, BTreeSet::from(["t_items".to_string(), "t_extras".to_string()]));
         assert_eq!(made.collections, BTreeSet::from([items(), others()]));
+    }
+
+    /// Test DDL with `COLLATE NOCASE` text columns: the pairs of the rule path compare by bytes (`COLLATE BINARY`), so
+    /// the column form must too, in its list and in its grant read.
+    const NOCASE_DDL: &str = r#"
+        CREATE TABLE "t_items" ("id" TEXT PRIMARY KEY NOT NULL, "f" INTEGER, "g" TEXT COLLATE NOCASE) STRICT;
+        CREATE TABLE "t_extras" ("id" TEXT PRIMARY KEY NOT NULL, "h" INTEGER, "owner" TEXT, "k" TEXT COLLATE NOCASE) STRICT;
+        INSERT INTO "t_items" VALUES ('i0', NULL, 'abc'), ('i1', NULL, 'ABC'), ('i2', NULL, 'Abc'), ('i3', NULL, NULL);
+    "#;
+
+    /// The ids of the rows of `items` that the fragment gives, and those that `to_sql` gives, for grant values `abc`,
+    /// `ABC` and `extra` more distinct values (to reach the `json_each` form).
+    fn nocase_rows(extra: usize) -> (BTreeSet<String>, BTreeSet<String>, String) {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(NOCASE_DDL).unwrap();
+        let mut grants: Vec<String> = vec!["abc".into(), "ABC".into()];
+        grants.extend((0..extra).map(|n| format!("v{n}")));
+        for (n, k) in grants.iter().enumerate() {
+            conn.execute(r#"INSERT INTO "t_extras" VALUES (?1, NULL, ?2, ?3)"#, rusqlite::params![format!("e{n}"), ME, k]).unwrap();
+        }
+        let rule = RowRule::new(exists(vec![("k", Operand::Field("g".into())), ("owner", Operand::User(crate::rule::UserValue::Id))]));
+        let mut schema = schema();
+        if let Some(own) = schema.collections.get_mut(&items()) {
+            own.rules.read = Some(rule.clone());
+        }
+        let member = user("member", SessionKindValue::User, false);
+        let mut scope = ReadScope::new(member.clone());
+        let made = fragment(&conn, &schema, &items(), &mut scope).unwrap();
+        let ids = |sql: &str, values: &[SqlValue]| -> BTreeSet<String> {
+            let mut statement = conn.prepare(sql).unwrap();
+            statement.query_map(params_from_iter(values.iter()), |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let folded = ids(&format!(r#"SELECT "id" FROM {}"#, made.sql), scope.values());
+        let (path, path_values) = rule.to_sql(&schema, &items(), &member);
+        let path_values: Vec<SqlValue> = path_values.into_iter().map(sql_value).collect();
+        let expected = ids(&format!(r#"SELECT r."id" FROM "t_items" AS r WHERE {path}"#), &path_values);
+        (folded, expected, made.sql)
+    }
+
+    #[test]
+    fn the_column_form_compares_by_bytes_on_a_nocase_column() {
+        for extra in [0, MAX_LISTED_VALUES] {
+            let (folded, expected, sql) = nocase_rows(extra);
+            assert_eq!(expected, BTreeSet::from(["i0".to_string(), "i1".to_string()]));
+            assert_eq!(folded, expected, "{extra} more grant values: {sql}");
+        }
     }
 }
