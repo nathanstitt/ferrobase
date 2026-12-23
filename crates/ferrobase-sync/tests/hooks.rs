@@ -318,13 +318,14 @@ async fn a_batch_with_no_hooked_collection_takes_no_runtime() {
 
 /// `start_with_pool` attaches the pool, so the commits store the `after` runs of the pool (plan g88, ruling 4), and the
 /// after runner of the test runs them: a client write runs its `after` hook, and the subscription of the client gets the
-/// row that the hook wrote.
+/// row that the hook wrote. The module has no build, so the fourth argument of `hooks.after` is the hash that the
+/// fingerprint step of the build would give (ruling B of g88): any 64 lowercase hex digits do here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_write_runs_its_after_hook_and_the_hub_gets_the_commit_of_the_hook() {
     let bundle = "import { hooks, db } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
     await db.create('notes/authors', { name: `after:${record.title}` })
-})
+}, '0000000000000000000000000000000000000000000000000000000000000001')
 ";
     // Two write runtimes: a bundle with an `after` hook needs a server session (review 8 of 3a, item 3).
     let (server, pool) = start_with_pool(SCHEMA, bundle, settings(2)).await;

@@ -14,7 +14,7 @@ use std::time::Duration;
 use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageName, Schema, User, Value, test_id};
 use ferrobase_js::rpc::{FunctionScope, RpcAnswer, RpcFailure, RpcRequest};
 use ferrobase_js::{
-    Bundle, CallError, CallerCheck, CallerGone, ClientAddress, LoadError, Pool, PoolSettings, RawRegistration, Recheck, Registrations,
+    CallError, CallerCheck, CallerGone, ClientAddress, LoadError, Pool, PoolSettings, RawRegistration, Recheck, Registrations,
     RouteIdentity, RouteLimits, RouteScopes, RuntimeSettings, RuntimeThread, TokenKey,
 };
 use serde_json::{Value as Json, json};
@@ -475,7 +475,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
-    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    let bundle = support::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
     RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
 }
 

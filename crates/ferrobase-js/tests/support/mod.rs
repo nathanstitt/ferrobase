@@ -116,7 +116,13 @@ impl HookTimer for TestTimer {
 
 /// A bundle of the text `code`.
 pub fn bundle(code: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+    single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
+}
+
+/// `Bundle::single` of `code` after the fingerprint step of the server build (ruling B of g88): each `hooks.after` call
+/// gets the hash of its function, as a built bundle gives it. A test of the code with no hash calls `Bundle::single`.
+pub fn single(package: ferrobase_data::PackageName, code: impl Into<String>, map: Option<String>, build_id: &str) -> Bundle {
+    Bundle::single(package, ferrobase_build::fingerprint_server_code(&code.into()), map, build_id)
 }
 
 /// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names

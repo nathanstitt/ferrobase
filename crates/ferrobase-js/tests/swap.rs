@@ -22,7 +22,7 @@ use support::{
 
 /// A bundle of `POOL_PRELUDE` + `body` with the build id `build_id`.
 fn generation(body: &str, build_id: &str) -> Bundle {
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{POOL_PRELUDE}{body}"), None, build_id)
+    support::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{POOL_PRELUDE}{body}"), None, build_id)
 }
 
 /// A pool of `body` with the build id `b1`, on a held timer.
@@ -340,7 +340,7 @@ impl Server {
             shared_thread_memory_bytes: places * CALL_MEMORY,
             ..PoolSettings::default()
         };
-        let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "b1");
+        let bundle = support::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "b1");
         let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings.clone(), timer.clone()).unwrap();
         let dir = ferrobase_testlog::private_tempdir();
         let clock = TestClock::at(START_MS);
@@ -357,7 +357,7 @@ impl Server {
     }
 
     fn swap(&self, code: &str, build_id: &str) {
-        let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, build_id);
+        let bundle = support::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, build_id);
         self.pool.swap(bundle).unwrap();
     }
 
@@ -498,28 +498,30 @@ jobs.define('boom', () => {})
 hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-b' }) })
 ";
 
-/// Bundle 2 of the fingerprint test: the `after` hook of `after-one` at the same call site (line 2, column 1), with
-/// another body.
-const AFTER_NEW_BODY: &str = "jobs.define('hold', () => {})
-hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-new' }) })
+/// The `after` hook of the fingerprint test: the same function text in the two bundles, so the same fingerprint (ruling B
+/// of g88). The name that it writes comes from `label`, outside the function, which the second bundle changes.
+const AFTER_LABEL: &str = "hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: label() }) })
+";
+
+/// Bundle 2 of the fingerprint test: the hook of `AFTER_LABEL`, and another `label`.
+const AFTER_NEW_LABEL: &str = "jobs.define('hold', () => {})
+const label = () => 'after-new'
 ";
 
 /// S8 under ruling 3 of g88: an `after` row that waits at the swap runs on the current generation, the hook of its
-/// fingerprint (the call site of `hooks.after`), so a body changed at the same site runs the new body. The one place of
-/// the old thread is held by a job, so the row has not run at the swap. Mutation: a row runs on the generation of its
-/// commit → `after-one`.
+/// fingerprint (the source text of its function), so a change outside the function runs with the new code. The one
+/// place of the old thread is held by a job, so the row has not run at the swap. Mutation: a row runs on the generation
+/// of its commit → `after-one`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_after_row_that_waits_at_the_swap_runs_the_hook_of_the_current_generation() {
     let server = Server::with_places(
-        "jobs.define('hold', async () => { await __test.wait('held') })
-hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one' }) })
-",
+        &format!("jobs.define('hold', async () => {{ await __test.wait('held') }})\nconst label = () => 'after-one'\n{AFTER_LABEL}"),
         1,
     );
     server.enqueue("hold");
     seen(&server.pool, "wait:held");
     server.insert_note("n1");
-    server.swap(AFTER_NEW_BODY, "b2");
+    server.swap(&format!("{AFTER_NEW_LABEL}{AFTER_LABEL}"), "b2");
     server.pool.open_for_tests("held");
     server.settled().await;
     server.idle().await;
@@ -529,7 +531,7 @@ hooks.after('notes/notes', 'create', async () => { await db.create('notes/result
 
 /// S8c under ruling 4 of g88: a write that the writer runs at the swap (its `before` hook waits on a write runtime of
 /// the old generation) read the set of `after` hooks before the swap, so its commit stores the run of the old hook
-/// (line 3). The current generation has no hook at that call site: the run ends `done` with `after_hook_gone`, and no
+/// (line 3). The current generation has no hook of its function text: the run ends `done` with `after_hook_gone`, and no
 /// hook of the new table runs for it. The twin: a commit after the swap stores the runs of the new table. Mutation: a row
 /// resolves by its ordinal alone → `after-two-a`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

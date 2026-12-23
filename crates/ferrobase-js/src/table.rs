@@ -214,17 +214,21 @@ pub struct Registration {
     /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
     /// bundle ("server/index.ts:5:1") when the map has the position.
     pub position: String,
+    /// The fingerprint of an `after` hook (ruling B of g88): the hex SHA-256 of the source text of its function, which
+    /// the server build adds to the `hooks.after` call (`ferrobase_build::fingerprint_after_hooks`). `None` for a call
+    /// that the build gave no hash (and for each other kind): no stored run ever runs such a hook.
+    pub fingerprint: Option<String>,
 }
 
-/// The fingerprint of an `after` hook (ruling 2 of g88): the hex SHA-256 of its registration site, the module path and
-/// the position of its `hooks.after` call in the original source (`Registration::position`, mapped through the source
-/// map). The engine gives no source text of a function: a native build runs Hermes bytecode, whose functions show no
-/// source. So a change of the body of a hook that does not move its `hooks.after` call keeps its fingerprint.
+/// The fingerprint of an `after` hook (ruling B of g88): `Registration::fingerprint`.
 #[must_use]
-pub fn after_fingerprint(registration: &Registration) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(registration.position.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+pub fn after_fingerprint(registration: &Registration) -> Option<&str> {
+    registration.fingerprint.as_deref()
+}
+
+/// True when `text` is a fingerprint: 64 lowercase hex digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One schedule of `cron.schedule`, checked.
@@ -327,7 +331,9 @@ impl Registrations {
     ) -> Option<usize> {
         let indexes = self.hooks.after.get(&(collection.clone(), operation))?;
         let own: Vec<usize> = indexes.iter().copied().filter(|&index| self.package_of(index) == Some(package)).collect();
-        let matches = |index: &usize| self.all.get(*index).is_some_and(|registration| after_fingerprint(registration) == fingerprint);
+        // A hook with no fingerprint matches no stored run, also a run whose stored fingerprint is empty.
+        let matches =
+            |index: &usize| self.all.get(*index).and_then(after_fingerprint).is_some_and(|hash| !hash.is_empty() && hash == fingerprint);
         let at = usize::try_from(ordinal).ok().and_then(|ordinal| own.get(ordinal));
         at.filter(|index| matches(index)).or_else(|| own.iter().find(|index| matches(index))).copied()
     }
@@ -346,7 +352,8 @@ impl Registrations {
                 refs.push(ferrobase_data::HookRef {
                     package: registration.package.clone(),
                     ordinal: *ordinal,
-                    fingerprint: after_fingerprint(registration),
+                    // An empty fingerprint matches no hook (`after_of`): the stored run of a hook with no hash ends gone.
+                    fingerprint: after_fingerprint(registration).unwrap_or_default().to_string(),
                 });
                 *ordinal = ordinal.saturating_add(1);
             }
@@ -748,6 +755,7 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         step_down: false,
         index,
         position: raw.position.clone(),
+        fingerprint: None,
     }
 }
 
@@ -801,6 +809,9 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         step_down: false,
         index,
         position,
+        // `hooks.after` carries the hash that the build gave it in the `name` field (`server_module.js`). Rust checks it
+        // again: a text that is no hash is no fingerprint.
+        fingerprint: raw.name.as_deref().filter(|name| raw.kind == RegistrationKind::After && is_fingerprint(name)).map(String::from),
     };
     if let Some(argument) = raw.too_long {
         let (name, limit) = match argument {

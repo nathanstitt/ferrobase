@@ -23,12 +23,17 @@ fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
 }
 
-/// A bundle of the packages `entries` (the bundle order), each with the text of its entry module.
+/// A bundle of the packages `entries` (the bundle order), each with the text of its entry module after the fingerprint
+/// step of the server build (ruling B of g88).
 fn bundle(entries: &[(&str, &str)]) -> Bundle {
     Bundle {
         modules: entries
             .iter()
-            .map(|(package, code)| BundleModule { name: format!("server/{package}.js"), code: (*code).to_string(), map: None })
+            .map(|(package, code)| BundleModule {
+                name: format!("server/{package}.js"),
+                code: ferrobase_build::fingerprint_server_code(code),
+                map: None,
+            })
             .collect(),
         packages: entries
             .iter()

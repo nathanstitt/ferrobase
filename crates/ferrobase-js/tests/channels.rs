@@ -168,7 +168,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
-    let bundle = Bundle::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
+    let bundle = support::single(notes(), format!("{PRELUDE}{code}"), None, "test-build");
     RuntimeThread::start(&bundle, &untimed()).unwrap_or_else(|error| panic!("the load failed: {error}"))
 }
 

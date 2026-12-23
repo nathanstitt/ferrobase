@@ -1,6 +1,7 @@
 //! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod absorbed;
+mod after_hooks;
 mod assets;
 mod client_packages;
 #[cfg(feature = "test-support")]
@@ -43,6 +44,7 @@ mod uniwind;
 pub mod walk;
 mod web;
 
+pub use after_hooks::{after_hook_fingerprint, fingerprint_after_hooks, fingerprint_server_code};
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};

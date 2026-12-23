@@ -411,8 +411,11 @@ function hooksOf(P) {
         beforeSeat(run) {
             register(P, 'seat', 'hooks.beforeSeat', null, null, null, null, run)
         },
-        after(collection, operation, run) {
-            register(P, 'after', 'hooks.after', collection, operation, null, null, run)
+        // `fingerprint`: the hash of the source text of `run` that the build adds to the call (ruling B of g88). It goes in
+        // the `name` field of the record; a value that is no hash is no fingerprint, and Rust checks it again.
+        after(collection, operation, run, fingerprint) {
+            const hash = typeof fingerprint === 'string' && fingerprint.length === 64 ? fingerprint : null
+            register(P, 'after', 'hooks.after', collection, operation, null, null, run, hash)
         },
     })
 }
@@ -1312,8 +1315,7 @@ function sideRequest(op, h, fields) {
 }
 
 // True while the call is a job run (a job with a job id, or an `after` run with a run id): only its writes have keys
-// (plan 2, Task 2B; ruling 7 of g88). `runCall` sets
-// it for each call of the runtime.
+// (plan 2, Task 2B; ruling 7 of g88). `runCall` sets it for each call of the runtime.
 let jobRun = false
 
 // The ids of a job run (spec 11.4). `jobRunId` is the job id, or null outside a job run and after a divergence. An id

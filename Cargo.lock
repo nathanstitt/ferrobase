@@ -2254,6 +2254,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "ed25519-dalek",
+ "ferrobase-build",
  "ferrobase-client-tls",
  "ferrobase-config",
  "ferrobase-data",

@@ -410,7 +410,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
         }
         server.settle().await;
         let failed: Vec<_> =
-            server.events("after_hook_failed").into_iter().filter(|event| event.field("seq") == Some(&seq.to_string())).collect();
+            server.events("after_hook_failed").into_iter().filter(|event| event.field("seq") == Some(seq.to_string().as_str())).collect();
         assert_eq!(failed.len(), 1, "{title}: {failed:?}");
         assert_eq!(failed[0].level, tracing::Level::ERROR);
         assert_eq!((field(&failed[0], "collection"), field(&failed[0], "operation")), ("notes/notes".to_string(), "create".to_string()));

@@ -999,8 +999,13 @@ impl Plugin for ServerModulePlugin {
     /// namespace of the entry or `undefined`, and a type-only import of a package of the map is blanked, which the
     /// option `only_remove_type_imports` would keep as a bare import (ruling 18). The lines stay where they are, so the
     /// map of the module is kept.
+    ///
+    /// Before it, on the same files, the fingerprint step (`after_hooks`, ruling B of g88) gives each
+    /// `hooks.after` call the hash of the source text of its function. It reads the text before TypeScript is removed,
+    /// and it adds no line either.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if args.id.starts_with('\0') || !self.imports.wants_optional_step(args.code) {
+        // The two steps each need a text that a quick search finds: the other modules pay no read of the file system.
+        if args.id.starts_with('\0') || !(self.imports.wants_optional_step(args.code) || args.code.contains("ferrobase:server")) {
             return Ok(None);
         }
         let file = Path::new(split_query(args.id).0);
@@ -1010,20 +1015,22 @@ impl Plugin for ServerModulePlugin {
         if importer_package.is_none() && !self.is_shell_file(&canonical) {
             return Ok(None);
         }
-        let label = self.owners.name(&canonical);
-        let judge = ServerJudge { plugin: self, importer: args.id, importer_package };
         // The syntax of the server's own parse: `.js` with no JSX.
         let Ok(source_type) = SourceType::from_path(file) else { return Ok(None) };
-        match optional::rewrite(source_type, &label, args.code, &judge) {
+        let fingerprinted = crate::after_hooks::fingerprint_after_hooks(source_type, args.code);
+        let code = fingerprinted.as_deref().unwrap_or(args.code);
+        let changed = |text: String| HookTransformOutput { code: Some(text), map: HookTransformOutputMap::Null, ..Default::default() };
+        if !self.imports.wants_optional_step(code) {
+            return Ok(fingerprinted.map(changed));
+        }
+        let label = self.owners.name(&canonical);
+        let judge = ServerJudge { plugin: self, importer: args.id, importer_package };
+        match optional::rewrite(source_type, &label, code, &judge) {
             Ok(Some(rewritten)) => {
                 self.members.transformed(args.id, rewritten.members);
-                Ok((rewritten.code.as_str() != args.code.as_str()).then(|| HookTransformOutput {
-                    code: Some(rewritten.code),
-                    map: HookTransformOutputMap::Null,
-                    ..Default::default()
-                }))
+                Ok((rewritten.code.as_str() != args.code.as_str()).then(|| changed(rewritten.code)))
             }
-            Ok(None) => Ok(None),
+            Ok(None) => Ok(fingerprinted.map(changed)),
             Err(error) => Err(self.refuse_with(&label, "?optional", error)),
         }
     }
