@@ -81,7 +81,7 @@ Superuser-only (not listed): `user.superuser_changed`, `mfa.required_changed` (a
 
 Reason: every event that changes `users.superuser` or deletes a user is written after the users update in its transaction (fact pass). A delete of a superuser sets `superuser` false before `user.deleted` and the `impersonation.stop` rows are written; the trigger of section 9.4 writes `superuser_removed` to `_auth_changes` in the same transaction, and the writer empties that table only after the commit. So these rows still get 1. A row that the change worker has not yet drained can mark a later row 1 too; that hides a row, never shows one (fail closed). The implementer verifies the trigger kind and name in `schema.rs`; if the delete does not write `superuser_removed`, stop and report.
 
-Rows of a demoted superuser written after the demotion (and after the drain) are 0: the user is no longer a superuser, so the manager rule applies to them. Rows from the superuser time stay 1.
+Rows about a user who is promoted to superuser later are hidden at read time: term 2 reads the superuser flag of now (ruling 9). Rows of a demoted superuser written after the demotion (and after the drain) are 0: the user is no longer a superuser, so the manager rule applies to them. Rows from the superuser time stay 1.
 
 **Older tables.** The product is not live; there is no upgrade path. `install` checks with `pragma_table_xinfo` (a static statement) that `_auth_events` has `subject_superuser`; when it does not, `install` fails with `storage` and the message `the table _auth_events has an older shape (no subject_superuser); start with a new data directory`. No `ALTER TABLE`.
 
@@ -117,6 +117,7 @@ R48 takes `user`, `event`, `since`, `until`, `before`, `limit` (each at most one
 6. An older `_auth_events` stops the start (not live; no upgrade path). Cost if wrong: a dev data directory must be made again.
 7. The server call: route and rpc callers only, no API tokens, no full-authority read, class G by user id. Cost if wrong: a later plan opens one more path.
 8. A `user` filter outside the view is an empty page, not `forbidden`.
+9. A user promoted to superuser after events about the user exist: the earlier rows are hidden at read time by the superuser flag of now (term 2), not by a write at the promotion. Reason: one check, no rewrite of old rows, and it holds on each promotion path. Cost if wrong: none for security; a read joins `users`.
 
 ## Global Constraints (each task)
 
@@ -162,11 +163,12 @@ Files: `crates/ferrobase-auth/src/events.rs` (or a new `crates/ferrobase-auth/sr
   - The request fields rule (blank when the actor is not null and not the subject, or the session is an impersonation session).
   - The projection of `detail` in Rust after the read (keep only the listed keys).
 - Tests (red first):
-  - **The matrix** `manager_view_matrix`: for each kind in `EVENTS` (iterate the constant; compare sets) × each subject (the reader itself, a managed member, a superuser, a deleted member, a peer of equal role, a higher role, a demoted ex-superuser's superuser-time row, no subject) × each reader (the user itself through R11's function, another member (`forbidden`), a manager, a superuser), write one row with `events::record` in a system write (with a detail that has each listed key plus a planted key `planted` = `"s3cret-<kind>"`) and assert the row is in or out of each reader's page as the Design says. Each assertion message names kind, subject and reader. Assert also: the superuser sees the planted key; the manager never sees it; the manager sees exactly the listed keys of the kind.
+  - **The matrix** `manager_view_matrix`: for each kind in `EVENTS` (iterate the constant; compare sets) × each subject (the reader itself, a managed member, a superuser, a deleted member, a peer of equal role, a higher role, a demoted ex-superuser's superuser-time row, a member promoted to superuser after its rows were written, no subject) × each reader (the user itself through R11's function, another member (`forbidden`), a manager, a superuser), write one row with `events::record` in a system write (with a detail that has each listed key plus a planted key `planted` = `"s3cret-<kind>"`) and assert the row is in or out of each reader's page as the Design says. Each assertion message names kind, subject and reader. Assert also: the superuser sees the planted key; the manager never sees it; the manager sees exactly the listed keys of the kind.
   - `request_fields_are_blank_for_another_actor`: a row with an actor that is not the subject, and a row of an impersonation session → blank fields for the manager, full for the superuser.
   - `superuser_only_prefixes_are_not_listed`: no `MANAGER_EVENTS` kind starts with `key.`, `secret.`, `secrets.`, `provider.`, `setup.`, `mail.`, and `user.superuser_changed` is not listed; each listed kind is in `EVENTS`.
   - `filters_and_paging`: `user`, `event`, `since`, `until`, `before`, `limit` for both readers; a page of the manager is full when hidden rows are between visible rows; `next` pages to the end.
 - **The payload audit** `manager_payloads_hold_no_secret`: drive the real flows that write each listed kind where the test support makes that cheap (sign-in with password and TOTP, a wrong password, an OTP sign-in, a recovery code, a password reset with its link, an email change and verify, an invite and accept, API token create and revoke, an app password create and revoke and a Basic sign-in, role change, disable with reason, enable, rename, delete, impersonation start and stop, mfa reset). Collect every secret text the test sees (passwords, tokens, links, codes, TOTP secrets, recovery codes, refresh tokens, app password secrets) and assert that none is a substring of the JSON of the manager's page. Kinds that a flow cannot reach cheaply are listed in the test with the reason; the matrix covers their projection.
+- `rows_of_a_promoted_user_become_hidden`: events about a member, read by the manager (visible); promote the member through the real op (R43 or the CLI op); the same rows are now out of the manager's page.
 - Mutation checks (report each): remove each term of the manager view in turn (kind list, subject not null, own-or-managed, role strictly below, superuser now, `subject_superuser`, the request-fields rule, the projection) → a named test fails.
 
 ## Task 3: R48 for managers
@@ -195,4 +197,4 @@ Files: `client/src/auth/http.ts`, `client/src/auth/admin.ts`, `client/src/server
 
 ## Task 6: spec and README
 
-Files: `docs/specs/2026-12-10-auth-1c-design.md` (12.7 R48 row: "manager; superuser for each row", the new query names; 23: the manager view, `MANAGER_EVENTS`, `subject_superuser`, the rulings; 25: the helper), `README.md` (the Auth section: who reads the log; the server code section: `ctx.auth.events`).
+Files: `docs/specs/2026-12-10-auth-1c-design.md` (12.7 R48 row: "manager; superuser for each row"; 23: say that the manager subject rule (own, or a user the manager may act on) is narrower than the owner's bound "non-superuser users" on purpose: it matches the act-on rule of section 6 and TinyCld's G68 request; the new query names; 23: the manager view, `MANAGER_EVENTS`, `subject_superuser`, the rulings; 25: the helper), `README.md` (the Auth section: who reads the log; the server code section: `ctx.auth.events`).
