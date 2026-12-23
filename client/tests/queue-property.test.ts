@@ -53,7 +53,7 @@ const POOL = 6
 // real server: each cut cost 250 ms, and a server restart (0.6 to 1 s under load) cost failed attempts and a wait of up
 // to 2 s after the server was up again. Over the file that was more than 70 s of a run of 170 s under load. The order of
 // the frames and the cases of a run do not depend on the length of a wait.
-const RECONNECT_DELAYS_MS = [20, 40, 80]
+const RUN_RECONNECT_DELAYS_MS = [20, 40, 80]
 const FAILURE_DIR = join(import.meta.dirname, '../.vitest')
 
 /** A small linear congruential generator: one seed gives one list of numbers in [0, 1). */
@@ -427,12 +427,26 @@ function logOf(seed: number, options: RunOptions): { file: string; replay: strin
     return { file: `queue-property-${seed}.txt`, replay: `seed ${seed}; replay: ${command(`seed ${seed}`)}` }
 }
 
-/** The first letter of the ids of a run: one for each kind of run, so that two runs of one seed share no row. */
-function runLetter(options: RunOptions): string {
-    if (options.newKeys === true) return 'k'
-    if (options.design === 'wait') return 'w'
-    if (options.heldMark === true) return 'h'
-    return 'q'
+/** The letters at the start of the ids of a run: one for each option, so that two runs of one seed share no row. */
+function runLetters(options: RunOptions): string {
+    return Object.values(OPTION_LETTERS)
+        .map((letter) => letter(options))
+        .join('')
+}
+
+// One letter for each option, at its own place, with a letter of its own for each value: two runs with other options have
+// other ids. `satisfies` makes a new option of `RunOptions` fail to compile until it has its letter.
+const OPTION_LETTERS = {
+    newKeys: (options: RunOptions) => (options.newKeys === true ? 'k' : 'n'),
+    design: (options: RunOptions) => ((options.design ?? 'queue') === 'wait' ? 'w' : 'q'),
+    heldMark: (options: RunOptions) => (options.heldMark === true ? 'h' : 's'),
+} satisfies Record<keyof Required<RunOptions>, (options: RunOptions) => string>
+
+/** The ids of the runs of every combination of the options are apart: no two combinations give the same letters. */
+function allRunLetters(): string[] {
+    const combinations: RunOptions[] = []
+    for (const newKeys of [false, true]) for (const design of ['queue', 'wait'] as const) for (const heldMark of [false, true]) combinations.push({ newKeys, design, heldMark })
+    return combinations.map(runLetters)
 }
 
 describe('the property of the offline queue against the real server', () => {
@@ -473,7 +487,7 @@ describe('the property of the offline queue against the real server', () => {
         // rows of that run in place, an update can set the title that the row has already: no change, so no add, and a later
         // wait for an add never ends (the time-out of CI at "the stop of alice"). The model also starts with no row while
         // the server has some, so a run with no defect failed check 1 or 2, and the meta-test passed with or without its defect.
-        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${runLetter(options)}${seed}${user[0]}${index}`))
+        const ids = (user: string) => Array.from({ length: POOL }, (_, index) => testId(`${runLetters(options)}${seed}${user[0]}${index}`))
         const allIds = [...ids('alice'), ...ids('bob')]
         let titles = 0
         let violation: string | null = null
@@ -494,7 +508,7 @@ describe('the property of the offline queue against the real server', () => {
             const watch = watchAbove(failing)
             const gateOptions = { pass: () => client.passing, holdWrites: false }
             const gate = new FrameGate(gateOptions)
-            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, reconnectDelaysMs: RECONNECT_DELAYS_MS, queue: watch.storage })
+            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, reconnectDelaysMs: RUN_RECONNECT_DELAYS_MS, queue: watch.storage })
             connections.push(connection)
             let notes: NotesLike
             let view: Changing
@@ -951,6 +965,13 @@ describe('the property of the offline queue against the real server', () => {
 
     // The log of a run with a planted defect names the meta-test that replays it (the seed alone runs with no defect),
     // and has a file of its own (else it writes over the log of the seed's own run).
+    it('each combination of the options gives other id letters, and the ids of a run fit a test id', () => {
+        const letters = allRunLetters()
+        expect(letters).toHaveLength(8)
+        expect(new Set(letters).size).toBe(letters.length)
+        for (const each of letters) expect(() => testId(`${each}7100b5`)).not.toThrow()
+    })
+
     it('the log of a run with a planted defect has a replay line and a file of that run', () => {
         expect(logOf(7005, {})).toEqual({
             file: 'queue-property-7005.txt',
