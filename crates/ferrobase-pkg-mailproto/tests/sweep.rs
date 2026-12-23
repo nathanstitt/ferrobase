@@ -162,9 +162,15 @@ impl Fx {
         self.system().update(MEMBERS, &id, row(&[("role", text(role))]), Some(int_of(&found, "_version"))).expect("the role");
     }
 
-    fn delete_user(&self, user: &str) {
-        let collection = CollectionName::parse("users").expect("the users collection");
-        self.h.database().write_as(&Authority::Full, vec![Op::Delete { collection, id: user.to_string().into() }]).expect("the delete");
+    /// The core delete of `user` (core spec 6a): the row stays in the state "deleted", and `sent_by` keeps its id.
+    async fn delete_user(&self, user: &str) {
+        self.h.delete_user(user).await;
+    }
+
+    /// The removal of the row of `user`, as a seed does it (the delete, then the purge): `sent_by` is set to null, and the
+    /// state rows of the user go with the row.
+    async fn purge_user(&self, user: &str) {
+        self.h.purge_user(user).await;
     }
 }
 
@@ -231,20 +237,40 @@ async fn the_draft_of_an_author_who_became_a_reader_is_deleted() {
     assert_eq!(fx.counters(), (0, 0));
 }
 
-/// A draft with no author (the user was deleted: `sent_by` is set to null, and the state row goes with the user) is
-/// deleted. The twin: before the delete of dan, the run keeps it.
+/// A draft with no author (the row of the user was purged, as a seed does: `sent_by` is set to null, and the state row
+/// goes with the user) is deleted. The twin: before the purge of dan, the run keeps it.
 #[tokio::test]
 async fn a_draft_with_no_author_is_deleted() {
     let fx = fixture().await;
     fx.draft("d-dan", &fx.dan).await;
     fx.run().await;
     assert!(fx.kept("d-dan"), "the twin: dan is a member");
-    fx.delete_user(&fx.dan);
-    let orphan = fx.system().get(MESSAGES, &test_id("d-dan")).expect("the read").expect("the draft stays after the user delete");
-    assert_eq!(orphan.get("sent_by"), Some(&Value::Null), "the delete of the user cleared sent_by");
+    fx.purge_user(&fx.dan).await;
+    let orphan = fx.system().get(MESSAGES, &test_id("d-dan")).expect("the read").expect("the draft stays after the purge");
+    assert_eq!(orphan.get("sent_by"), Some(&Value::Null), "the purge of the user cleared sent_by");
     fx.run().await;
     assert!(fx.system().get(MESSAGES, &test_id("d-dan")).expect("the read").is_none(), "the draft with no author is deleted");
     assert_eq!(fx.counters(), (0, 0));
+}
+
+/// Core spec 6a: a deleted user is not a writer, although the `members` row of the user stays. The run deletes the
+/// draft of the deleted author dan (`sent_by` still names dan) with its state row, and the quota is free at once. The
+/// twin: before the delete of dan, the run keeps the draft; the draft of ann, a live owner, stays.
+#[tokio::test]
+async fn the_draft_of_a_deleted_author_is_deleted() {
+    let fx = fixture().await;
+    let ann_size = fx.draft("d-ann", &fx.ann).await;
+    fx.draft("d-dan", &fx.dan).await;
+    fx.run().await;
+    assert!(fx.kept("d-dan"), "the twin: dan is a member");
+    fx.delete_user(&fx.dan).await;
+    let draft = fx.system().get(MESSAGES, &test_id("d-dan")).expect("the read").expect("the draft stays after the user delete");
+    assert_eq!(draft.get("sent_by"), Some(&text(&fx.dan)), "the delete keeps sent_by");
+    assert!(fx.system().get(MEMBERS, &Fx::member_row("dan")).expect("the read").is_some(), "the member row of dan stays");
+    fx.run().await;
+    assert!(!fx.kept("d-dan"), "the draft of the deleted author is deleted");
+    assert!(fx.kept("d-ann"), "the draft of ann stays");
+    assert_eq!(fx.counters(), (ann_size, 1), "the quota is free at once");
 }
 
 /// FS4 and security T-S5: the sweep deletes only drafts. The draft of a writer stays. A sent copy (`out`) of an author who
@@ -259,7 +285,7 @@ async fn the_sweep_deletes_only_drafts() {
     fx.store("o-dan", Direction::Out, Some(&fx.dan), SpecialFolder::Sent).await;
     fx.store("i-1", Direction::In, None, SpecialFolder::Inbox).await;
     fx.remove_member("bob");
-    fx.delete_user(&fx.dan);
+    fx.delete_user(&fx.dan).await;
     fx.run().await;
 
     let left = fx.messages();

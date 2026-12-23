@@ -1381,11 +1381,11 @@
         {
             "kind": "compiled",
             "function": [
-                27,
+                52,
                 16
             ],
             "name": "NativeViews",
-            "memoSlots": 26
+            "memoSlots": 28
         }
     ],
     "e2e-native/fixture/app/packages.tsx": [
@@ -2166,7 +2166,7 @@
         {
             "kind": "compiled",
             "function": [
-                127,
+                129,
                 8
             ],
             "name": "useDb",

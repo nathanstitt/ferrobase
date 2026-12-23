@@ -30,11 +30,11 @@ use ferrobase_data::{
     Database, HookTimer, PackageName, SystemClock,
     files::Files,
     package_scope::{PackageDb, PackageScope},
-    seed::{SeedClock, SeedSource, seed_user_id},
+    seed::{SeedClock, SeedSource, day_text, seed_user_id},
 };
 use ferrobase_js::{
     CallError, Class, Jobs, Pool, PoolSettings, SeedTimers,
-    seed::{SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
+    seed::{SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed},
 };
 use ferrobase_packages::{
     package_data::PackageFiles,
@@ -149,6 +149,8 @@ pub(crate) struct SeedRun<'a> {
     pub kind: RunKind<'a>,
     pub env: SeedEnv,
     pub start_ms: i64,
+    /// The minutes that the seed's local midnight comes before UTC midnight (`seed.utcOffsetMinutes`).
+    pub utc_offset_minutes: i16,
     pub limit: Duration,
     /// The server-code settings of the operator (memory, call limits, allowed ranges): the seed pool takes them, with only
     /// the seed overrides of [`seed_pool_settings`] on top.
@@ -188,7 +190,8 @@ pub(crate) fn seed_pool_settings(base: PoolSettings, seed: Arc<SeedSource>, seri
 ///
 /// `seed_failed`, `seed_job_failed`, the errors of a start; the report of a failed in-place run is in the error text.
 pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
-    let SeedRun { inputs, kind, env, start_ms, limit, server_code, counts } = run;
+    let SeedRun { inputs, kind, env, start_ms, utc_offset_minutes, limit, server_code, counts } = run;
+    let terms = Terms { env, start_ms, utc_offset_minutes, limit };
     match kind {
         RunKind::Fresh(fresh_run) => {
             let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;
@@ -199,10 +202,18 @@ pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
             }
             let settings = Settings { files, mail, push, server_code, ..Settings::default() };
             let auth_inputs = auth_inputs_of(dir, auth, env_values, secret_keys)?;
-            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, env, start_ms, limit).await
+            fresh(inputs, dir, &auth_inputs, FreshPool { settings, counts: &counts }, terms).await
         }
-        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, env, start_ms, limit).await,
+        RunKind::InPlace(handles) => in_place(inputs, handles, server_code, &counts, terms).await,
     }
+}
+
+/// What a fresh run and an in-place run take from the `SeedRun`: the environment, the seed clock and the call limit.
+struct Terms {
+    env: SeedEnv,
+    start_ms: i64,
+    utc_offset_minutes: i16,
+    limit: Duration,
 }
 
 /// Runs `work`, which blocks (a start of the backend: migrations, a stop that waits, a pool that joins its threads), so that
@@ -234,11 +245,11 @@ async fn fresh(
     dir: &Path,
     auth_inputs: &AuthInputs,
     pool: FreshPool<'_>,
-    env: SeedEnv,
-    start_ms: i64,
-    limit: Duration,
+    terms: Terms,
 ) -> anyhow::Result<SeedReport> {
     let FreshPool { settings, counts } = pool;
+    let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
+    let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let settings = Settings { seed: Some(source.clone()), ..settings };
     let timer = crate::hook_timer(&settings);
@@ -268,6 +279,7 @@ async fn fresh(
         jobs: started.jobs.clone(),
         clock: Some(source.clock()),
         env,
+        anchor,
         limit,
     };
     let report = drive.run().await;
@@ -285,10 +297,10 @@ async fn in_place(
     handles: LiveHandles,
     server_code: ServerCodeSettings,
     counts: &Arc<ferrobase_js::EngineCounts>,
-    env: SeedEnv,
-    start_ms: i64,
-    limit: Duration,
+    terms: Terms,
 ) -> anyhow::Result<SeedReport> {
+    let Terms { env, start_ms, utc_offset_minutes, limit } = terms;
+    let anchor = SeedClockInfo { day: day_text(start_ms), utc_offset_minutes };
     let source = Arc::new(SeedSource::new(start_ms, env.as_str()));
     let base = seed_pool_settings(server_code.pool(&inputs.app), source.clone(), false, limit);
     let mut pool_settings = inputs.app.pool_settings(base, inputs.package_config.clone(), counts)?;
@@ -319,6 +331,7 @@ async fn in_place(
         jobs: handles.jobs.clone(),
         clock: None,
         env,
+        anchor,
         limit,
     };
     let report = drive.run().await;
@@ -343,6 +356,9 @@ struct Drive<'a> {
     /// The seed clock of a fresh run, which the drain moves; `None` in place.
     clock: Option<Arc<SeedClock>>,
     env: SeedEnv,
+    /// The anchor of `ctx.clock`: the UTC day of the start of the seed clock and `seed.utcOffsetMinutes`. It is the same for
+    /// each package of the run.
+    anchor: SeedClockInfo,
     limit: Duration,
 }
 
@@ -375,6 +391,7 @@ impl Drive<'_> {
                     event = "seed_done",
                     env = %report.env,
                     run,
+                    utc_offset_minutes = self.anchor.utc_offset_minutes,
                     deleted = report.deleted,
                     kept = report.kept,
                     released = report.released,
@@ -411,7 +428,7 @@ impl Drive<'_> {
         let with_seed = self.pool.registrations();
         let mut seeded = Vec::new();
         for package in &self.app.packages {
-            let info = SeedRunInfo { env: self.env.clone(), run };
+            let info = SeedRunInfo { env: self.env.clone(), run, clock: self.anchor.clone() };
             if let Some(rust) = package.rust() {
                 if !rust.decl().has_seed {
                     continue;
@@ -609,8 +626,11 @@ impl Drive<'_> {
         let others = owners.iter().any(|(owner, owner_env)| owner != package || owner_env != env);
         let mut fate = if others { UserFate::Released } else { UserFate::Deleted };
         if !others {
+            // A true removal (core spec 6a): the state "deleted" first, then the purge of the row, in a second
+            // transaction, so a rerun can make the user again with the same id.
             let (auth, user) = (self.auth.clone(), id.to_string());
-            match blocking(move || ops::user_delete(&auth, &Actor::System, &user)).await? {
+            let removed = blocking(move || delete_and_purge(&auth, &user));
+            match removed.await? {
                 Ok(()) => {}
                 Err(error) if error.code == "not_found" => fate = UserFate::Gone,
                 Err(error) => {
@@ -774,6 +794,10 @@ async fn create_user_of(
     args: SeedUserArgs,
 ) -> Result<SeedUser, SeedServiceError> {
     let id = args.id.clone().unwrap_or_else(|| seed_user_id(&args.email));
+    let held = id.clone();
+    if auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
+        purge_deleted_before_create(auth, database, &package, &run, &id).await?;
+    }
     let found = match find_by_id(auth, &id).await? {
         Some(view) => Some(view),
         None => find_by_email(auth, &args.email).await?,
@@ -834,6 +858,49 @@ async fn create_user_of(
     Ok(seed_user(view))
 }
 
+/// `ctx.users.create` when a deleted row holds its id `id` (core spec 6a): a seed rerun after an admin delete makes the
+/// user again with the same id, so the row is purged first, and the mark of this pair goes, when this package and
+/// environment is one of the seeds that own it. The marks of the other owners stay: they point to the user that is made
+/// again, and their next create sets it back (all owners share the id, which has no env part). A row that only other
+/// pairs seeded is `seed_user_seeded_by_other`; a row that no seed made is `seed_user_deleted`. Both stay.
+///
+/// The purge comes before the email lookup of the create: when a person took the freed address, the create then fails
+/// with `seed_user_not_seeded`, and the seed's own deleted row and mark are gone, which is intended.
+async fn purge_deleted_before_create(
+    auth: &Arc<Auth>,
+    database: &Arc<Database>,
+    package: &ferrobase_data::PackageName,
+    run: &SeedRunInfo,
+    id: &str,
+) -> Result<(), SeedServiceError> {
+    let (db, owner_id) = (database.clone(), id.to_string());
+    let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    if owners.is_empty() {
+        return Err(SeedServiceError::new("seed_user_deleted", "a deleted user that no seed made holds this id; a seed never purges it"));
+    }
+    let (own_package, own_env) = (package.as_str(), run.env.as_str());
+    if !owners.iter().any(|(owner, env)| owner == own_package && env == own_env) {
+        return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
+    }
+    let to_purge = id.to_string();
+    // A purge that another writer did first is `not_found`: the id is free all the same.
+    auth_blocking(auth, move |auth| match ops::user_purge(auth, &to_purge) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code == "not_found" => Ok(()),
+        Err(error) => Err(refusal(&error)),
+    })
+    .await?;
+    let (db, package_name, env, id) = (database.clone(), own_package.to_string(), own_env.to_string(), id.to_string());
+    ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    Ok(())
+}
+
 async fn users_of(
     auth: &Arc<Auth>,
     database: &Arc<Database>,
@@ -846,7 +913,7 @@ async fn users_of(
     let mut out: Vec<SeedUserListed> = Vec::new();
     loop {
         let at = cursor.clone();
-        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit)).map_err(|error| refusal(&error))).await?;
+        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit), false).map_err(|error| refusal(&error))).await?;
         for user in page.users {
             let id = user.id.clone();
             let database = database.clone();
@@ -880,6 +947,67 @@ async fn users_of(
     }
 }
 
+/// A true removal of the user `id` (core spec 6a): the state "deleted", then the purge of the row in a second
+/// transaction. The delete of a row that an admin deleted already is `not_found` (ruling 5): the purge then takes that
+/// row. A row that is not there is `not_found` from the purge.
+fn delete_and_purge(auth: &Auth, id: &str) -> Result<(), AuthError> {
+    match ops::user_delete(auth, &Actor::System, id) {
+        Ok(()) => {}
+        Err(error) if error.code == "not_found" => {}
+        Err(error) => return Err(error),
+    }
+    ops::user_purge(auth, id)
+}
+
+/// `ctx.users.delete(email)` when no live user has `email` (core spec 6a): an admin delete freed the address of a seeded
+/// user, so the row is found by the id that the seed derives from the address, as `ctx.users.create` makes it. A row of
+/// that id that only this package and environment seeded is purged when it is deleted, and its mark goes: true. Another
+/// owner of a deleted row is `seed_user_seeded_by_other`. No row, a live row (its address changed), whoever marked it,
+/// or a deleted row that no seed made is false, and nothing changes.
+async fn purge_deleted_seed_user(
+    auth: &Arc<Auth>,
+    database: &Arc<Database>,
+    package: &ferrobase_data::PackageName,
+    run: &SeedRunInfo,
+    email: &str,
+) -> Result<bool, SeedServiceError> {
+    let id = seed_user_id(email);
+    let held = id.clone();
+    // Only a deleted row is a seeded user whose address the delete freed: else there is no user of `email` (README).
+    if !auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
+        return Ok(false);
+    }
+    let (db, owner_id) = (database.clone(), id.clone());
+    let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    let (own_package, own_env) = (package.as_str(), run.env.as_str());
+    if owners.is_empty() {
+        return Ok(false);
+    }
+    if owners.iter().any(|(owner, env)| owner != own_package || env != own_env) {
+        return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
+    }
+    let to_purge = id.clone();
+    // `user_purge` takes only a deleted row: a live row is `not_deleted` and stays.
+    let purged = auth_blocking(auth, move |auth| match ops::user_purge(auth, &to_purge) {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == "not_found" || error.code == "not_deleted" => Ok(false),
+        Err(error) => Err(refusal(&error)),
+    })
+    .await?;
+    if !purged {
+        return Ok(false);
+    }
+    let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
+    ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    Ok(true)
+}
+
 /// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
 const POWER_ROLES: [&str; 2] = ["owner", "admin"];
 
@@ -890,7 +1018,9 @@ async fn delete_user_of(
     run: SeedRunInfo,
     email: String,
 ) -> Result<bool, SeedServiceError> {
-    let Some(view) = find_by_email(auth, &email).await? else { return Ok(false) };
+    let Some(view) = find_by_email(auth, &email).await? else {
+        return purge_deleted_seed_user(auth, database, &package, &run, &email).await;
+    };
     let id = view.id.clone();
     let (db, owner_id) = (database.clone(), id.clone());
     let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
@@ -911,7 +1041,8 @@ async fn delete_user_of(
         ));
     }
     let to_delete = id.clone();
-    auth_blocking(auth, move |auth| ops::user_delete(auth, &Actor::System, &to_delete).map_err(|error| refusal(&error))).await?;
+    // A true removal (core spec 6a): the state "deleted", then the purge of the row in a second transaction.
+    auth_blocking(auth, move |auth| delete_and_purge(auth, &to_delete).map_err(|error| refusal(&error))).await?;
     let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
     ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
         .await
@@ -1072,6 +1203,7 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(0))
     });
     let start_ms = crate::seed_settings::seed_start_of(&layers, &registry)?.start_ms(system_now);
+    let utc_offset_minutes = crate::seed_settings::seed_utc_offset_of(&layers, &registry)?;
     // This command is one start: its backend pool and its seed pool share one value.
     let counts = ferrobase_js::EngineCounts::new();
     let report = if in_place {
@@ -1083,7 +1215,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
                 .map_err(backend::StartFailure::into_error)?;
         let handles = started.live_handles();
         let server_code = settings.server_code.clone();
-        let run = SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, limit, server_code, counts };
+        let run =
+            SeedRun { inputs: &inputs, kind: RunKind::InPlace(handles), env, start_ms, utc_offset_minutes, limit, server_code, counts };
         let report = run_seeds(run).await;
         let stopped = started.stop_until(Stop::Final, tokio::time::sleep(STOP_LIMIT)).await;
         let report = report?;
@@ -1100,7 +1233,8 @@ pub async fn seed_for_tests(args: SeedForTests) -> anyhow::Result<String> {
             mail: defaults.mail,
             push: defaults.push,
         }));
-        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, limit, server_code: settings.server_code.clone(), counts }).await?
+        let server_code = settings.server_code.clone();
+        run_seeds(SeedRun { inputs: &inputs, kind, env, start_ms, utc_offset_minutes, limit, server_code, counts }).await?
     };
     Ok(serde_json::to_string(&report)?)
 }

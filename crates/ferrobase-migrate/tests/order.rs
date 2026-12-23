@@ -199,7 +199,7 @@ fn refused_change(change: &str) -> RunError {
     error
 }
 
-/// The core with the table of the audit log, as its migration `0007_audit.sql` makes it (the columns that the tests read).
+/// The core with the table of the audit log, as its migration `0008_audit.sql` makes it (the columns that the tests read).
 fn core_with_audit() -> PackageMigrations {
     let mut core = core_with_private();
     core.files.push(MigrationFile::new(

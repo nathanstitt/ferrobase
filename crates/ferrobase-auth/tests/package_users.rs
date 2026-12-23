@@ -189,6 +189,31 @@ async fn admins_lists_the_managers() {
     assert_eq!(admins(&auth).await, Vec::<String>::new(), "the empty default lists no manager");
 }
 
+/// Spec 6a ("Lists"): a manager deleted through the op is not in `admins`; its row stays in the state "deleted". The twin:
+/// the manager is listed before the delete.
+#[tokio::test]
+async fn admins_leaves_out_a_deleted_manager() {
+    let auth = TestAuth::start(settings()).await;
+    let owner = auth.make_user("owner").await;
+    let admin = auth.make_user("admin").await;
+    let mut both = vec![owner.id.clone(), admin.id.clone()];
+    both.sort();
+    assert_eq!(admins(&auth).await, both, "the positive control: the admin is listed before the delete");
+    let (service, id) = (auth.auth().clone(), admin.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &Actor::System, &id))
+        .await
+        .expect("the delete ends")
+        .expect("the delete passes");
+    auth.user_changes_settled().await;
+    let id = admin.id.clone();
+    let kept: bool = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("the row stays");
+    assert!(kept, "the row is in the state deleted");
+    assert_eq!(admins(&auth).await, vec![owner.id.clone()], "the deleted admin is not listed");
+}
+
 /// U6 `a_reason_is_checked`: a reason is 1 to 200 characters with no control character; a refused reason changes
 /// nothing. The twin: 200 characters pass.
 #[tokio::test]
@@ -231,10 +256,9 @@ fn code_of(reply: &Reply) -> String {
 }
 
 /// The paths of R19 that can take the owner role away from a user: R43 `role`, R44, the socket `user.set_role` and
-/// `user.delete`, raw SQL of server code (`UPDATE users SET role`, `DELETE FROM users`), the seed reset of a user and
-/// the delete of the system (a seed clean).
-const PATHS: [&str; 8] =
-    ["R43 role", "R44 delete", "socket set_role", "socket delete", "raw role", "raw delete", "seed reset", "system delete"];
+/// `user.delete`, raw SQL of server code (`UPDATE users SET role`), the seed reset of a user and the delete of the
+/// system (a seed clean). Raw SQL cannot delete a user at all (spec 6a): `raw_sql_cannot_delete_an_owner`.
+const PATHS: [&str; 7] = ["R43 role", "R44 delete", "socket set_role", "socket delete", "raw role", "seed reset", "system delete"];
 
 /// The path `what` on the user `id` (`token`: a superuser's): `None` when it passed, else the error.
 async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<String> {
@@ -258,7 +282,6 @@ async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<
             answer["error"]["code"].as_str().map(str::to_string)
         }
         "raw role" => raw(auth, "UPDATE users SET role = 'member' WHERE id = ?", id).await,
-        "raw delete" => raw(auth, "DELETE FROM users WHERE id = ?", id).await,
         "seed reset" => {
             let email = auth.auth().user_view(id).expect("the user").email.expect("an email");
             let values = SeedUserValues {
@@ -314,6 +337,19 @@ async fn no_path_removes_the_last_owner() {
     }
 }
 
+/// Spec 6a (plan 2026-12-22, Q3): raw SQL of server code cannot delete a user, so it cannot delete an owner either,
+/// also when another accepted owner stays: `user_delete_refused`, and the owner keeps the role and the row.
+#[tokio::test]
+async fn raw_sql_cannot_delete_an_owner() {
+    let auth = TestAuth::start(settings()).await;
+    let (first, second) = (auth.make_user("owner").await, auth.make_user("owner").await);
+    for owner in [&first, &second] {
+        let refused = raw(&auth, "DELETE FROM users WHERE id = ?", &owner.id).await.expect("a raw delete is refused");
+        assert!(refused.contains("user_delete_refused"), "{refused}");
+        assert_eq!(state(&auth, &owner.id), Some(("owner".to_string(), false)));
+    }
+}
+
 /// U8 `the_rule_needs_an_explicit_owner_role` (R20): with no `auth.firstRole` in the settings the rule is off: the only
 /// member is disabled, its role changes and it is deleted, and the last-superuser guard stays. The twin: with
 /// `auth.firstRole = member`, the only member is `last_owner`.
@@ -359,7 +395,8 @@ async fn a_pending_owner_invite_can_go() {
     let (first, second, third) = (invite().await, invite().await, invite().await);
     let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": first.id}})).await;
     assert_eq!(deleted["ok"], true, "a pending owner invite is deleted: {deleted}");
-    assert_eq!(state(&auth, &first.id), None);
+    // The row stays in the state "deleted" (spec 6a): no role, disabled.
+    assert_eq!(state(&auth, &first.id), Some((String::new(), true)));
     let role = auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": second.id, "role": "member"}})).await;
     assert_eq!(role["ok"], true, "a pending owner invite gets another role: {role}");
     assert_eq!(disable(&auth, &third, REASON).await, Ok(true), "the last pending owner invite is disabled");

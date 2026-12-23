@@ -42,6 +42,7 @@ mod route_calls;
 mod route_table;
 mod rpc;
 mod seed_call;
+mod seed_clock;
 mod seed_put;
 mod seed_runtime;
 mod server_sessions;

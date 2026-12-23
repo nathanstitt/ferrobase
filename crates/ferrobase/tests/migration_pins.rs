@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
-const CORE: [(&str, &str); 7] = [
+const CORE: [(&str, &str); 8] = [
     ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
     ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
@@ -14,8 +14,10 @@ const CORE: [(&str, &str); 7] = [
     ("0005_groups.sql", "ad8cfa49536e8b885c5a5bc0ddea4a2ee69a40ac88d09757b4118a96c9673c95"),
     // dav-1a: the core collection app_passwords.
     ("0006_app_passwords.sql", "ee3b894c3cd02bd24bae4a3ba7806b53c3b0c8f603d65d082e2660532de47f70"),
+    // user-deleted-state: the column users.deleted (spec 1c, section 6a).
+    ("0007_users_deleted.sql", "dd74bf08ca92ef2140873b68588e257eaeaf9d0a8ef97feb42528786f075e14d"),
     // audit-core: the core collection audit.
-    ("0007_audit.sql", "cbc88dc1601e6a6a30e58b6f0fa8fead77c012e070fef5ab4ab7d6b18f28ab9e"),
+    ("0008_audit.sql", "cbc88dc1601e6a6a30e58b6f0fa8fead77c012e070fef5ab4ab7d6b18f28ab9e"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

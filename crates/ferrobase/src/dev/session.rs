@@ -45,11 +45,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, ClientDirs, Layout, app_path, classify, fold};
-use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
+use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, PageWait, is_client_id};
 use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
 use super::lan::Lan;
+use super::missing::{self, CaseRule};
 use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
@@ -1231,7 +1232,8 @@ async fn start_rust(
 }
 
 /// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
-/// its extensions (the peer address of `ConnectInfo`); 503 while no backend runs.
+/// only the extensions that it reads (the peer address of `ConnectInfo`, the TLS mark) and without the parameters of the outer
+/// route `/api/auth/{*rest}` ([`crate::outer_route::without_outer_route`]); 503 while no backend runs.
 fn api_answer(
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
 ) -> impl Fn(Request) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Clone + Send + Sync + 'static {
@@ -1240,7 +1242,7 @@ fn api_answer(
         Box::pin(async move {
             let current = api.read().await.clone();
             match current {
-                Some(router) => match tower::ServiceExt::oneshot(router, request).await {
+                Some(router) => match tower::ServiceExt::oneshot(router, crate::outer_route::without_outer_route(request)).await {
                     Ok(response) => response,
                     Err(never) => match never {},
                 },
@@ -1387,7 +1389,12 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages) -> Vec<ClientDirs> {
             package: package.name.clone(),
             routes: package.routes.clone(),
             help: package.help.clone(),
-            components: package.settings.iter().map(|screen| screen.component.clone()).collect(),
+            components: package
+                .settings
+                .iter()
+                .map(|screen| screen.component.clone())
+                .chain(package.slots.iter().map(|entry| entry.module.clone()))
+                .collect(),
         })
         .collect()
 }
@@ -1550,6 +1557,7 @@ impl DevSession {
                 kind,
                 env,
                 start_ms: on.start_ms,
+                utc_offset_minutes: on.utc_offset_minutes,
                 limit: on.limit,
                 server_code: settings.server_code.clone(),
                 counts: counts.clone(),
@@ -1972,9 +1980,11 @@ impl DevSession {
                 "/__ferrobase/dev/lazy",
                 get({
                     let lazy = shared.lazy.clone();
+                    let clients = shared.clients.clone();
                     move |Query(query): Query<LazyQuery>| {
                         let lazy = lazy.clone();
-                        async move { lazy_chunk(&lazy, query).await }
+                        let clients = clients.clone();
+                        async move { lazy_chunk(&clients, &lazy, query).await }
                     }
                 }),
             )
@@ -2979,27 +2989,28 @@ impl DevSession {
                 full = true;
                 Some(web.full_build().await.map_err(|error| error.diagnostics())?)
             } else {
-                // A `Delete` of a path that is no module of the engine (a directory with no known file below it, a
-                // file that no build read) is nothing for the engine: its build would scan the path as an entry and
-                // fail with "Cannot resolve entry module" (the correction after Task 15). So is a file of a native
-                // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
-                // web build, which the production web build never does (`DevWeb::native_only`).
+                // As Metro's dev server, which builds only the files of its graph, the engine gets a path only when it
+                // is a module of the engine, or a path that a failed import of app code would have read (plan nb-g40,
+                // R1, `missing::pick`). The engine scans each other path as an entry: a file that no module uses would
+                // fail the build ("Cannot resolve entry module", a syntax error of a Markdown file) or join the web
+                // build, which production never does. A file of a native platform is never a web module
+                // (`DevWeb::native_only`, R9). A file of a package that comes from outside the app goes under the id
+                // that the engine has (its path through the link or its real path).
                 let modules = web.module_files();
-                // A file of a package that comes from outside the app is a module under its path through the link or
-                // under its real path: the change goes under the id that the engine has.
+                let missing = web.missing();
                 let links = self.layout.link_map();
-                let changes: Vec<FileChange> = classified
-                    .iter()
-                    .flat_map(|(change, c)| {
-                        links.module_paths(&change.path, &modules).into_iter().map(move |path| (FileChange { path, kind: change.kind }, c))
-                    })
-                    .filter(|(change, c)| {
-                        c.web
-                            && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
-                    })
-                    .map(|(change, _)| change)
-                    .collect();
-                if changes.is_empty() { None } else { Some(web.change(&changes).await) }
+                let candidates: Vec<FileChange> = classified.iter().filter(|(_, c)| c.web).map(|(change, _)| change.clone()).collect();
+                let mut picked = missing::pick(&candidates, &modules, &|_: &Path| false, &missing, &links, CaseRule::default());
+                let (kept, native): (Vec<FileChange>, Vec<FileChange>) =
+                    picked.kept.into_iter().partition(|change| modules.contains(&change.path) || !DevWeb::native_only(&change.path));
+                picked.kept = kept;
+                picked.dropped.extend(native);
+                // A dropped `Create`, `Delete` or `package.json` change can change a resolution: the engine clears its
+                // resolver cache before its next task (R10).
+                if picked.drops_a_resolution() {
+                    web.note_dropped();
+                }
+                if picked.kept.is_empty() { None } else { Some(web.change(&picked.kept).await) }
             }
         };
         let mut css_files_changed = false;
@@ -3445,10 +3456,18 @@ fn ca_certificate(ca_pem: Option<&str>) -> Response {
 /// ever, and the router shows no error of its own.
 const FAILED_ROUTE: &str = "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
 
-/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
-async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
+/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID. A client id with no page waits for its `hello`
+/// ([`Clients::wait_for_page`]), here and not in the loop, so a request that waits holds up no turn and takes no place in
+/// the lazy queue: at most 5 s, at most 8 requests of one id and 64 in all; a refused `hello`, the limit or no place
+/// gives 404, the end of the session 503. Then the loop's answer (the loop checks the page again).
+async fn lazy_chunk(clients: &Clients, lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
     if !is_client_id(&query.client) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    match clients.wait_for_page(&query.client).await {
+        PageWait::Joined => {}
+        PageWait::Refused | PageWait::Limit | PageWait::Full => return StatusCode::NOT_FOUND.into_response(),
+        PageWait::Closed => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let (answer, answered) = oneshot::channel();
     // A full queue makes the request wait for a place; a connection that closes meanwhile drops this future.
@@ -3471,5 +3490,69 @@ async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Respo
         Ok(LazyAnswer::Failed) => module(FAILED_ROUTE.to_string()),
         // The loop ended.
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod client_dirs_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use ferrobase_build::{ClientPackage, ClientSettings, ClientSlotEntry};
+
+    use super::*;
+
+    /// The package `shelf` with the settings screen `settings/general` and the slot entries `slots/one` and `slots/two`.
+    fn shelf() -> ClientPackage {
+        let entry = |module: &str| ClientSlotEntry { slot: "shelf.cards".into(), module: module.into(), order: 0 };
+        ClientPackage {
+            name: "shelf".into(),
+            version: "1.0.0".into(),
+            dir: PathBuf::from("/w/app/packages/shelf"),
+            companion: None,
+            companion_missing: None,
+            routes: None,
+            nav: None,
+            settings: vec![ClientSettings { id: "general".into(), label: "General".into(), component: "settings/general".into() }],
+            help: None,
+            native_modules: Vec::new(),
+            schema: None,
+            required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::from([("cards".to_string(), "slots/types#Card".to_string())]),
+            slots: vec![entry("slots/one"), entry("./slots/two")],
+            help_tokens: BTreeMap::new(),
+            config_bools: Vec::new(),
+        }
+    }
+
+    /// G32, spec 14.5: a slot entry file that comes or goes is a Routes change (a full build resolves the lazy import
+    /// again), as a settings screen is; an edit of it is a web change (Fast Refresh).
+    #[test]
+    fn a_slot_entry_that_comes_or_goes_is_a_routes_change() {
+        let layout = Layout {
+            app: PathBuf::from("/w/app"),
+            client: client_dirs_of(&vec![shelf()]),
+            scan_dirs: [PathBuf::from("/w/app/packages")].into(),
+            ..Layout::default()
+        };
+        let rows: &[(&str, ChangeKind, Classes)] = &[
+            ("slots/one.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/two.web.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/one.tsx", ChangeKind::Delete, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+            ("slots/one.tsx", ChangeKind::Update, Classes { web: true, style: true, ..Classes::default() }),
+            ("slots/other.tsx", ChangeKind::Create, Classes { web: true, style: true, ..Classes::default() }),
+            ("settings/general.tsx", ChangeKind::Create, Classes { routes: true, web: true, style: true, ..Classes::default() }),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter_map(|(file, kind, expected)| {
+                let path = PathBuf::from("/w/app/packages/shelf").join(file);
+                let got = classify(&layout, &FileChange { path, kind: *kind });
+                (got != *expected).then(|| format!("{file} {kind:?}: {got:?}, expected {expected:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

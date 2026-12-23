@@ -218,8 +218,9 @@ async fn the_trigger_is_made_again() {
     assert!(revoked_at(&auth, &id).flatten().is_some_and(|at| at > DISABLE_REVOKED), "the trigger made again revokes");
 }
 
-/// D4 (fact B4): the delete of a user takes the rows of `app_passwords` (the cascade) and the secret rows; the trigger
-/// runs in the cascade (the writer gives its change), and the worker handles that change with no error line.
+/// D4 (fact B4) and spec 6a: the delete of a user keeps the `users` row in the state "deleted", and takes the rows of
+/// `app_passwords` (a captured delete of the op: each has a tombstone) and the secret rows; the trigger runs for each
+/// row (the writer gives its change), and the worker handles that change with no error line.
 #[tokio::test]
 async fn a_user_delete_removes_rows_and_secrets() {
     let lines = test_log("app_password_revoke::a_user_delete_removes_rows_and_secrets");
@@ -228,12 +229,19 @@ async fn a_user_delete_removes_rows_and_secrets() {
     let id = app_password(&auth, &signed).await;
     let service = auth.auth().clone();
     let user = alice.id.clone();
+    // The worker's effect of the delete also deletes the rows: it is held, so the rows that are gone went in the op's
+    // own commit.
+    let (reached, release) = auth.auth().hold_user_change_end();
     ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &CLI, &user))
         .await
         .expect("the delete ends")
         .expect("the delete");
-    auth.user_changes_settled().await;
+    ferrobase_spawn::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
+    assert_eq!(count(&auth, "SELECT count(*) FROM users WHERE id = ?1 AND deleted = 1", &alice.id), 1, "the row stays, deleted");
     assert_eq!(count(&auth, "SELECT count(*) FROM app_passwords WHERE user = ?1", &alice.id), 0, "no row is left");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _tombstones WHERE id = ?1", &id), 1, "the delete of the row is captured");
+    release.send(()).expect("the worker waits");
+    auth.user_changes_settled().await;
     assert_eq!(count(&auth, "SELECT count(*) FROM _api_tokens WHERE user = ?1", &alice.id), 0, "no secret row is left");
     assert_eq!(revoked_at(&auth, &id), None);
     let kinds: Vec<String> = auth.user_changes().into_iter().filter(|change| change.user == alice.id).map(|change| change.kind).collect();

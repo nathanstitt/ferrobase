@@ -9,8 +9,9 @@
 
 FIXTURE_EDITED_FILES=(lib/dev-helper.ts app/dev.tsx packages/notes/schema.ts)
 
-# The route that the flow `route` adds. It is untracked, so a marker names it too.
-FIXTURE_ADDED_FILES=(app/extra.tsx)
+# The files that the flows add: the route of the flow `route`, and the file that no module uses and the repair of a
+# failed import of the flow `unused`. They are untracked, so a marker names them too.
+FIXTURE_ADDED_FILES=(app/extra.tsx native-lab/notes.md lib/fresh-value.ts)
 
 # fixture_markers <fixture dir>: the directory of the markers, in the git directory of the work tree (git status does not
 # show it, and a `kill -9` leaves it).
@@ -44,6 +45,13 @@ fixture_unmark() {
     rm -f "$markers/$(echo "$2" | tr '/' '%')"
 }
 
+# fixture_remove_added <fixture dir> <file>: an added file goes away, and its directory too when the file was its only
+# entry (native-lab/ of the flow `unused`; a directory with other files stays).
+fixture_remove_added() {
+    rm -f "$1/$2"
+    rmdir "$(dirname "$1/$2")" 2> /dev/null || true
+}
+
 # fixture_reset <fixture dir>: each file that a marker names goes back to its text in HEAD (an added route goes away).
 # A file that the runner edits and that differs from HEAD with no marker is the edit of a developer: the function says
 # so and returns 1, and the run must not start.
@@ -67,7 +75,7 @@ fixture_reset() {
             fi
         fi
         if [[ " ${FIXTURE_ADDED_FILES[*]} " == *" $file "* ]]; then
-            rm -f "$dir/$file"
+            fixture_remove_added "$dir" "$file"
         else
             git -C "$dir" checkout -- "$file" || return 1
         fi

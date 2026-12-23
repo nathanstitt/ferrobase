@@ -164,10 +164,10 @@ fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
         let table = if sql.contains("_sessions") { "_sessions" } else { "_credentials" };
         refused(&db, sql, table);
     }
-    // Each listed trigger is still there, and still holds: the last superuser stays. (Nine: the two last-owner triggers
-    // of plan mail-1b, ruling R19, are on `users` too.)
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 9);
-    let error = raw(&db, "DELETE FROM users WHERE id = ?1", &[&id("root")]).expect_err("the last superuser");
+    // Each listed trigger is still there, and still holds: the last superuser stays. (Twelve: the two last-owner
+    // triggers of plan mail-1b, ruling R19, and the three triggers of the state "deleted", spec 6a, are on `users` too.)
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 12);
+    let error = delete_user(&db, "root").expect_err("the last superuser");
     assert!(error.contains("last_superuser"), "{error}");
     // The positive control: the same DDL on a table of the app passes.
     for sql in [
@@ -193,7 +193,7 @@ fn ddl_before_the_guard_passes() {
     raw_batch(&db, "DROP TRIGGER users_auth_columns_insert; CREATE INDEX users_name ON users (name); DROP INDEX users_name")
         .expect("no guard yet");
     install(&db).expect("install");
-    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 9);
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 12);
 }
 
 /// Review item 2 (probes P4, P9): a view cannot take the name of a listed trigger, so its reads never pass as a
@@ -287,21 +287,23 @@ fn state_pragmas_are_refused_outside_the_scope() {
         let error = raw_batch(&db, sql).expect_err(sql);
         assert!(error.contains("auth guard") && error.contains("pragma"), "{sql}: {error}");
     }
-    // The pragma did not change: the replace of an existing user still deletes it as a delete (ruling R-i), and the
-    // replace of the last superuser still aborts.
-    let off = id("off");
-    let replaced = db
-        .with_writer(move |c| c.execute("INSERT OR REPLACE INTO users (id) VALUES (?1)", [off]).map_err(|e| explain_denied(e).to_string()));
-    replaced.expect("writer").expect("replace");
-    assert_eq!(given(&changes), [(id("off"), "deleted".to_string())]);
-    assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 2, "the delete trigger ran");
-    let root = id("root");
-    let error = db
-        .with_writer(move |c| c.execute("INSERT OR REPLACE INTO users (id) VALUES (?1)", [root]).map_err(|e| explain_denied(e).to_string()))
-        .expect("writer")
-        .expect_err("the last superuser");
-    assert!(error.contains("last_superuser"), "{error}");
+    // The pragma did not change: the replace of an existing user still deletes it as a delete (ruling R-i), so the
+    // delete trigger `users_no_raw_delete` refuses it outside the scope (spec 6a), and nothing changes. For the last
+    // superuser either delete trigger may abort first.
+    for (name, refusals) in [("off", &["user_delete_refused"][..]), ("root", &["user_delete_refused", "last_superuser"][..])] {
+        let user = id(name);
+        let error = db
+            .with_writer(move |c| {
+                c.execute("INSERT OR REPLACE INTO users (id) VALUES (?1)", [user]).map_err(|e| explain_denied(e).to_string())
+            })
+            .expect("writer")
+            .expect_err("a replace");
+        assert!(refusals.iter().any(|refusal| error.contains(refusal)), "{name}: {error}");
+    }
+    assert_eq!(given(&changes), []);
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 3, "no delete trigger ran");
     assert_eq!(flags(&db, "root"), (true, false));
+    assert_eq!(flags(&db, "off"), (false, true));
     // A reader cannot leave query-only.
     let error = db.reader_read(|c| c.execute_batch("PRAGMA query_only = OFF")).expect_err("reader");
     assert!(error.to_string().contains("pragma"), "{error}");
@@ -454,6 +456,57 @@ fn raw_sql_cannot_write_the_username_of_a_user() {
     server_sql(&db, "UPDATE users SET name = 'M' WHERE id = ?", &[&id("mallory")]).expect("raw SQL that sets the name");
 }
 
+/// Spec 6a (plan 2026-12-22, Q3): outside the auth scope no statement deletes a `users` row; the trigger
+/// `users_no_raw_delete` aborts with `user_delete_refused`, on the writer (`with_writer`) and through raw SQL of server
+/// code (`db.sql`). The row and its private rows stay, and no change reaches auth. The positive control: a delete in the
+/// auth scope passes.
+#[test]
+fn a_raw_delete_of_a_user_is_refused_outside_the_scope() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    let mallory = id("mallory");
+    let error = raw(&db, "DELETE FROM users WHERE id = ?1", &[&mallory]).expect_err("a delete on the writer");
+    assert!(error.contains("user_delete_refused"), "{error}");
+    let error = server_sql(&db, "DELETE FROM users WHERE id = ?", &[&mallory]).expect_err("a delete of raw SQL");
+    assert!(error.contains("user_delete_refused"), "{error}");
+    assert!(exists(&db, "mallory") && exists(&db, "off") && exists(&db, "root"));
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 3, "the private rows stay");
+    assert_eq!(given(&changes), []);
+    delete_user(&db, "mallory").expect("a delete in the scope");
+    assert!(!exists(&db, "mallory"));
+    assert_eq!(given(&changes), [(mallory, "deleted".to_string())]);
+}
+
+/// Spec 6a: `deleted` is a guarded column (spec 5.5). Outside the scope no `UPDATE` sets it, on the writer and through raw
+/// SQL of server code, and an insert with `deleted` true is `auth_column`. The positive controls: an insert with
+/// `deleted` false passes outside the scope, and an insert with `deleted` true passes in the scope.
+#[test]
+fn raw_sql_cannot_set_deleted() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    refused_with(&db, "UPDATE users SET deleted = 1 WHERE id = ?1", &[&id("mallory")], "users.deleted");
+    let error = server_sql(&db, "UPDATE users SET deleted = 1 WHERE id = ?", &[&id("mallory")]).expect_err("raw SQL");
+    assert!(error.contains("auth guard") && error.contains("users.deleted"), "{error}");
+    let error = raw(&db, "INSERT INTO users (id, deleted) VALUES (?1, 1)", &[&id("eve")]).expect_err("an insert on the writer");
+    assert!(error.contains("auth_column"), "{error}");
+    let error = server_sql(&db, "INSERT INTO users (id, deleted) VALUES (?, 1)", &[&id("eve")]).expect_err("an insert of raw SQL");
+    assert!(error.contains("auth_column"), "{error}");
+    assert!(!exists(&db, "eve"));
+    let mallory = id("mallory");
+    let deleted: bool =
+        db.auth_read(move |c| c.query_row("SELECT deleted FROM users WHERE id = ?1", [mallory], |r| r.get(0))).expect("read");
+    assert!(!deleted);
+    assert_eq!(given(&changes), []);
+    raw(&db, "INSERT INTO users (id, deleted) VALUES (?1, 0)", &[&id("ann")]).expect("deleted false outside the scope");
+    let eve = id("eve");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute("INSERT INTO users (id, deleted) VALUES (?1, 1)", [eve])?;
+        Ok::<(), WriteError>(())
+    })
+    .expect("deleted true in the scope");
+    assert!(exists(&db, "ann") && exists(&db, "eve"));
+}
+
 /// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
 /// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
 /// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive
@@ -484,23 +537,25 @@ fn raw_sql_refuses_a_replace_of_a_user() {
     assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'again')", &[]), Ok(0), "a replace of an app row");
 }
 
-/// Final review of 1c, item 4 (spec 5.5, ruling R-f): raw SQL of server code changes a role and deletes a user. The
-/// statements of the auth triggers (the change rows, the delete of the private rows) pass the raw layer, and each change
-/// reaches auth. A write of a server table by a trigger that is not an auth trigger stays refused, and its refusal names
-/// that trigger, not only a table that the statement does not name.
+/// Final review of 1c, item 4 (spec 5.5, ruling R-f): raw SQL of server code changes a role, and the statement of the
+/// auth trigger (the change row) passes the raw layer and reaches auth. Raw SQL cannot delete a user (spec 6a, Q3): the
+/// trigger `users_no_raw_delete` refuses it, and the row and its private rows stay. A write of a server table by a
+/// trigger that is not an auth trigger stays refused, and its refusal names that trigger, not only a table that the
+/// statement does not name.
 #[test]
-fn raw_sql_changes_a_role_and_deletes_a_user() {
+fn raw_sql_changes_a_role_and_cannot_delete_a_user() {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, changes) = open(dir.path());
     let mallory = id("mallory");
     assert_eq!(server_sql(&db, "UPDATE users SET role = 'admin' WHERE id = ?", &[&mallory]), Ok(0), "a raw role change");
-    assert_eq!(server_sql(&db, "DELETE FROM users WHERE id = ?", &[&mallory]), Ok(0), "a raw delete of a user");
-    assert!(!exists(&db, "mallory"));
+    let refused = server_sql(&db, "DELETE FROM users WHERE id = ?", &[&mallory]).expect_err("a raw delete of a user");
+    assert!(refused.contains("user_delete_refused"), "{refused}");
+    assert!(exists(&db, "mallory"));
     let user = mallory.clone();
     let private: i64 =
         db.auth_read(move |c| c.query_row("SELECT count(*) FROM _credentials WHERE user = ?1", [user], |r| r.get(0))).expect("read");
-    assert_eq!(private, 0, "the delete trigger took the private rows");
-    assert_eq!(given(&changes), [(mallory.clone(), "role".to_string()), (mallory, "deleted".to_string())]);
+    assert_eq!(private, 1, "the private rows stay");
+    assert_eq!(given(&changes), [(mallory, "role".to_string())]);
     raw_batch(
         &db,
         "CREATE TABLE tagged (id TEXT PRIMARY KEY); CREATE TRIGGER tagged_jobs AFTER INSERT ON tagged BEGIN DELETE FROM _jobs; END",
@@ -1069,7 +1124,8 @@ async fn last_superuser_guard_routes() {
     assert_eq!(passed, 1, "{a:?} {b:?}");
     let refused = if a.status == 204 { &b } else { &a };
     // The refused one lost at the trigger (`last_superuser`), or came after the commit: its session ended then, or its
-    // actor row was gone when it was read.
-    assert!(["last_superuser", "session_ended", "forbidden"].contains(&code(refused).as_str()), "{refused:?}");
+    // actor row was not a manager when it was read, or the row, which stays in the state "deleted" (spec 6a), was
+    // disabled when the bearer route read it before the end reached the ended-session set (`user_disabled`).
+    assert!(["last_superuser", "session_ended", "user_disabled", "forbidden"].contains(&code(refused).as_str()), "{refused:?}");
     assert_eq!(enabled_superusers(&auth), 1, "one enabled superuser is left");
 }

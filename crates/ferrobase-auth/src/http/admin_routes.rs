@@ -228,16 +228,25 @@ fn limit(value: Option<&String>, max: u32) -> AuthResult<u32> {
     Ok(limit.and_then(|limit| u32::try_from(limit).ok()).unwrap_or(max))
 }
 
-/// R39: a page of the users, in id order.
+/// R39: a page of the users, in id order. The deleted rows are left out; a superuser gets only them with
+/// `deleted=true` (spec 6a, ruling 9).
 async fn list_users(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
-    admin(&state, &bearer, "R39", false).await?;
-    let query = query_of(query.as_deref(), &["after", "limit"])?;
+    let (_, actor) = admin(&state, &bearer, "R39", false).await?;
+    let query = query_of(query.as_deref(), &["after", "limit", "deleted"])?;
     let after = query.get("after").cloned();
     if after.as_deref().is_some_and(|after| !ferrobase_data::is_ulid(after)) {
         return Err(invalid("after must be a user id (a ULID)"));
     }
     let limit = limit(query.get("limit"), USERS_PAGE)?;
-    let page = state.auth.blocking(move |auth| auth.admin_users(after, limit)).await?;
+    let deleted = match query.get("deleted").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(invalid("deleted must be true or false")),
+    };
+    if deleted && !matches!(actor, Actor::User { superuser: true, .. }) {
+        return Err(AuthError::new("forbidden", 403, "only a superuser can list the deleted users"));
+    }
+    let page = state.auth.blocking(move |auth| auth.admin_users(after, limit, deleted)).await?;
     Ok(Json(page).into_response())
 }
 

@@ -170,6 +170,16 @@ The native dev build is the native build of part 5b with these differences. It i
 - One engine for each platform holds about 0.4 to 0.7 GB after a long session (5d fact U8). Two platforms and the web engine are three engines. Fact N5 measures it.
 - A Config change (5d spec 7) makes each engine new, and each phone gets `reload`.
 
+### Which paths a native engine gets (G40, 2026-12-22)
+
+Rolldown's dev engine scans each changed file that it gets as an entry. So the session gives a native engine a path of a batch only when the path can change the engine's output:
+
+- A Web or a Style path (5d spec 7) is a change of the engine only on the terms of the web engine (5d spec 7, the Web row): the path is a module of the engine, or a path that a failed import of app code would have read (the engine's missing set). Any other path is dropped for that engine. A `Delete` passes only for a module of the engine or a file of a used asset (the next item). A dropped path gives no event for the platform.
+- **Asset scale files.** A scale file of a used asset (`pixel@2x.png`, `pixel@1.5x.png`, also a scale file that is not there yet) is no module id, but the asset module reads it. The engine gives the assets that its entry reaches (`DevNative::asset_files`). A path that is a file of one of them by name (the rule of the asset module: the same name and type, any `@<n>x` scale, with or without the platform; or the real file of a scale file that is a link) passes as a module does, also for a `Delete`. A create, an edit or a delete of such a file makes the asset module again (a new hash and the new scales).
+- **`public/`.** A path under `public/` passes only when it is a module of the engine or in its missing set. A file under `public/` that a failed load asked for gives a build; other files under `public/` are the site's work (5d spec 7, the Public row).
+- **A style input that is no module.** When a batch drops a Style path (`Create`, `Update` or `Delete`) that is in no set, and the path is a stylesheet that the native style module read or is under a base of its class-scan sources, the session asks the engine for the CSS entries whose style module is no longer current (`stale_style_entries`, from the style inputs that `DevNative` gives). It gives the engine an `Update` of each such entry in place of the path. The class scan runs off the worker thread, one time for each batch and platform. A `Delete` counts: a removed class gives a build.
+- **The resolver cache.** A dropped `Create`, `Delete` or `package.json` change can change what a later import resolves to (a new `widget.ts` beside `widget/`). The session tells the engine (`note_dropped`), and the engine clears its resolver cache before its next task, as Rolldown's dev engine does for a changed file that it gets. The web engine does the same, also before a lazy compile.
+
 ## 9. The native shell and the dev socket
 
 ### Two parts, as on web
@@ -242,7 +252,7 @@ On native, the stylesheet is a JavaScript module: uniwind's native style module 
 | iOS phone on USB | None | The LAN path |
 | A phone on the LAN | iOS: `RCT_jsLocation` or `ip.txt`. Android: "Change bundle location" in the dev menu | Stage 4 |
 
-- The port of `ferrobase dev` is `--port` (default 8080), with or without `--native`. A stock binary asks on 8081. The README names the three ways: start with `--port 8081`; build the binary for the port; or, on iOS, let `dev device` write `RCT_jsLocation`. The fixture's debug binaries keep the stock port, and their runner starts `ferrobase dev --port 8081`.
+- The port of `ferrobase dev` is `--port` (default 8080), with or without `--native`. A stock binary asks on 8081. The README names the three ways: start with `--port 8081`; build the binary for the port; or, on iOS, let `dev device` write `RCT_jsLocation`. The fixture's debug binaries keep the stock port. Their runner starts `ferrobase dev --port 0` (a free port from the OS, which the `ready` line gives), so another process on 8081 cannot stop a run. It points the app at that port before each start: on iOS `RCT_jsLocation` `localhost:<port>`, on Android the preference `debug_http_host` `localhost:<port>` and `adb reverse tcp:<port> tcp:<port>`, which it removes at the end of the flow. The device side has the host's port: the guard accepts only a `Host` with the listener's port.
 - No mDNS and no QR code.
 
 ### `ferrobase dev device`
@@ -410,7 +420,7 @@ Decision G1. No test asserts an upper bound of a time, polls with a deadline, or
 |---|---|---|
 | (a) Rust, no device | The three CI targets | The pure functions and the HTTP paths: the stock endpoints, the multipart answer, the JSON error, the guard tables with the new lists and the peer addresses, the secret, the frames, symbolication, the CA and the certificates, the session with a native engine through the channel source |
 | (b) The runtime with no device | The three CI targets | The native shell, the runtime and real patches of the engine in QuickJS, with stand-ins for `WebSocket`, `fetch`, `DevSettings` and LogBox (as `tests/dev_runtime.rs` of 5d). The lowered bundle of the fixture in the `hermes` VM on the host, when fact N2 finds that the build script can make it |
-| (c) Devices | The Mac, local, not CI | `e2e-native/run-dev.sh <ios\|android>` with the debug binaries of the fixture and Maestro: at most 8 flows for each platform. Each flow waits for an event line of the server (`applied`, `bundle`, `native`), not for a time |
+| (c) Devices | The Mac, local, not CI | `e2e-native/run-dev.sh <ios\|android>` with the debug binaries of the fixture and Maestro: at most 9 flows for each platform (8, then `unused` for G40). Each flow waits for an event line of the server (`applied`, `bundle`, `native`), not for a time |
 
 The device flows:
 
@@ -422,8 +432,9 @@ The device flows:
 6. A new route file reloads the app, and a link opens the route.
 7. A new Tailwind class shows (stage 1 with a reload; stage 2 with the state kept). Stage 2 built as `class`: the counter at 2, the class `pt-[37px]`, the `applied` event `refresh`, the line `[fixture] dev-pad 37`, the counter still 2, no start line.
 8. A `server.ts` change: the next note has the new prefix, and the list is still live.
+9. A new file that no module uses (`native-lab/notes.md`) gives no build, and the next edit has no `failed` event and no error on the screen; then an import of a file that is not there fails, and the new file repairs it with no edit of the importer (G40, built as `unused`).
 
-**Device coverage that the eight flows do not have (decisions C2 and C3).** The device flows prove a text change, a hook change, a helper change, an error and its fix, a new route, a new class and a server change, each with one update at a time on one platform. Four cases of the Fast Refresh rules have layer (b) tests only (`crates/ferrobase-build/tests/native_dev_shell.rs`) and no device flow:
+**Device coverage that the first eight flows do not have (decisions C2 and C3).** The device flows prove a text change, a hook change, a helper change, an error and its fix, a new route, a new class and a server change, each with one update at a time on one platform. Four cases of the Fast Refresh rules have layer (b) tests only (`crates/ferrobase-build/tests/native_dev_shell.rs`) and no device flow:
 
 - a module that throws in an update (the app stays, LogBox shows the error, the next good update removes the entry, the pending modules run again);
 - a gap in `seq` (the app reloads one time, and `applied` is sent before the reload);
@@ -530,6 +541,7 @@ Out of part 5e (decision G2). Each item names where it can go.
 - `MAESTRO_DRIVER_STARTUP_TIMEOUT=600000` in the device runners is the named exception to "no upper bound of a time": Maestro's driver start takes long under a loaded host (Task 25). The runners' own reads wait on events and have no limit, so a device whose system died (a new AVD in its first boot, for example) hangs a run until the owner stops it.
 - A style change with a new scanner word reruns the style module (about 62 ms for the app of 300 routes) (Review 12).
 - A debug fingerprint that cannot be computed (no installed One, no link-set file) gives a log warning and no comparison for that platform (Task 36).
+- Open item (G40, 2026-12-22): the engine reads a `package.json` of a failed import (web and native) only when its canonical path is inside the roots, with `O_NOFOLLOW`, a regular-file check and the same (dev, ino) before the open and after it. A parent directory that becomes a link before the first stat and goes back before `canonicalize` is not refused: that needs several swaps by a user who can write the project tree, while the dev server runs. Effect: the dev server can read one `package.json` outside the roots (at most 1 MiB) as resolution data. The full fix is `openat2` with `RESOLVE_BENEATH` from the root directory, which is Linux only; macOS has no equal call, so the fix waits for a portable form.
 
 ## 25. Each setting and flag
 
@@ -587,7 +599,7 @@ Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot
 | R8 | The server serves no native map over HTTP | Ruling |
 | R9 | `/symbolicate` selects the bundle by the peer address | Ruling |
 | R10 | One lock for the machine, in a directory of the user, for each device runner; a held lock is a refusal, not a wait | Ruling |
-| R11 | The fixture's debug binaries keep the stock port 8081, and the runner uses it | Ruling |
+| R11 | The fixture's debug binaries keep the stock port 8081; the runner starts the dev server on a free port and points the app at it (section 12) | Ruling |
 | R12 | The iOS bundle id of `dev device` is a flag or a `package.json` key | Ruling |
 | R13 | `reload` goes to `/message` only when the platform has no dev socket | Ruling |
 | R14 | On Linux, `dev trust` prints the host commands and runs none | Ruling |
@@ -670,3 +682,7 @@ Each change that a task or a review made to this spec, in the order of the work.
 - The merge of `main` (part 5c) changed the start line of the fixture (`at=<ms>` and `label=`); the runners' regexes follow it. The flow `start` of `run-dev.sh` has a check for the fingerprint of the `native` event (8 checks).
 - S10 is `cfg(unix)` and is not built on Windows (section 22).
 - The state of the checklist on real phones: written (`docs/checklists/5e-real-phones.md`), not done.
+
+**G40 (2026-12-22)**
+
+- A Web or Style path went to each native engine as a change, also a file that no module uses (`native-lab/notes.md`). The engine scanned it as an entry, and each platform gave a `failed` event and the red screen. Section 8, "Which paths a native engine gets", has the new rule. The flow `unused` of `run-dev.sh` proves it on a device (14 checks): a file that no module uses gives no `failed` event, and a new file repairs a failed import with no edit of the importer.

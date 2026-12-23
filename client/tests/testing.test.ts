@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
@@ -32,6 +32,12 @@ beforeAll(() => {
     )
     // The example's help uses the token `notes-host`, which only the client part of its own manifest declares.
     rmSync(join(app, 'packages/notes/help'), { recursive: true })
+    // The slot `notes.cards` goes with that client part too, so `drive` gives no entry to it (`slot_unknown`).
+    const drive = join(app, 'packages/drive/manifest.ts')
+    const entry = "        slots: { 'notes.cards': 'slots/card' },\n"
+    const manifest = readFileSync(drive, 'utf8')
+    if (!manifest.includes(entry)) throw new Error(`the manifest of the example's drive changed: ${manifest}`)
+    writeFileSync(drive, manifest.replace(entry, ''))
     execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })
@@ -176,20 +182,29 @@ it('ready_line_listeners_are_read', async () => {
     await quiet.stop()
 })
 
-// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock); a line with no seed (an app with
-// no seed) gives `undefined`, and a seed of another shape is refused.
+// The `seed` of the ready line is `server.seed` (the day and the start of the seed clock, and the offset of the seed's local
+// midnight); a line with no seed (an app with no seed) gives `undefined`, and a seed of another shape is refused.
 it('ready_line_seed_is_read', async () => {
-    const ready = '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":1773576000000}}'
+    const line = (seed: string) => `{"event":"ready","url":"http://127.0.0.1:1","seed":${seed}}`
+    const ready = line('{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-300}')
     const seeded = await startServer({ app, binary: readyStub('seeded-server.sh', ready) })
-    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000 })
+    expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, utcOffsetMinutes: -300 })
     await seeded.stop()
     const plain = await startServer({ app, binary: readyStub('plain-server.sh', '{"event":"ready","url":"http://127.0.0.1:1"}') })
     expect(plain.seed).toBeUndefined()
     await plain.stop()
-    const bad = readyStub('bad-seed-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-03-15","startMs":"1"}}')
-    await expect(startServer({ app, binary: bad })).rejects.toThrow(/seed/)
-    const badDay = readyStub('bad-day-server.sh', '{"event":"ready","url":"http://127.0.0.1:1","seed":{"day":"2026-3-15","startMs":1773576000000}}')
-    await expect(startServer({ app, binary: badDay })).rejects.toThrow(/seed/)
+    const refused: [string, string][] = [
+        ['bad-seed-server.sh', '{"day":"2026-03-15","startMs":"1","utcOffsetMinutes":0}'],
+        ['bad-day-server.sh', '{"day":"2026-3-15","startMs":1773576000000,"utcOffsetMinutes":0}'],
+        ['no-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000}'],
+        ['wide-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":900}'],
+        ['low-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-841}'],
+        ['part-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":1.5}'],
+        ['text-offset-server.sh', '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":"60"}'],
+    ]
+    for (const [name, seed] of refused) {
+        await expect(startServer({ app, binary: readyStub(name, line(seed)) }), name).rejects.toThrow(/seed/)
+    }
 })
 
 // A ready line whose `listeners` is not a map of names to ports is refused: the harness does not guess a port.

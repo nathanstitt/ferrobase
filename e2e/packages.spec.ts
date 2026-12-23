@@ -83,6 +83,16 @@ test('a settings screen opens from the settings list', async ({ open }) => {
     await expect(page.getByTestId('settings-missing')).toBeVisible()
 })
 
+// The slot `notes.cards` (spec 14.5): drive gives one card, a lazy import that the page loads in the browser.
+test('the cards page shows the card of drive', async ({ open }) => {
+    const page = await open('alice')
+    await page.goto('/notes/cards')
+    const card = page.getByTestId('notes-card-drive-0')
+    await expect(card).toContainText('Drive')
+    await expect(card).toContainText('Folders and files, also served over WebDAV')
+    await expect(page.locator('[data-testid^="notes-card-"]')).toHaveCount(1)
+})
+
 test('the help hub shows a topic', async ({ open }) => {
     const page = await open('alice')
     await page.goto('/help')

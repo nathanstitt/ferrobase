@@ -536,6 +536,7 @@ mod tests {
             scales: vec![1.0],
             files: vec![PathBuf::from(format!("/src/{dir}/{name}.{kind}"))],
             shown: vec![format!("{dir}/{name}.{kind}")],
+            source_dir: PathBuf::from(format!("/src/{dir}")),
         }
     }
 

@@ -237,10 +237,10 @@ impl RustRoutes {
     }
 
     /// Sends `request` to `route`: a router gets it with its full path and with no parameter of an outer route
-    /// ([`without_outer_route`]); an inactive package answers 503.
+    /// ([`crate::outer_route::without_outer_route`]); an inactive package answers 503.
     pub async fn answer(route: &RustRoute, package: &str, request: Request) -> Response {
         match route {
-            RustRoute::Active(router) => match router.clone().oneshot(without_outer_route(request)).await {
+            RustRoute::Active(router) => match router.clone().oneshot(crate::outer_route::without_outer_route(request)).await {
                 Ok(response) => response,
                 Err(never) => match never {},
             },
@@ -280,31 +280,6 @@ impl RustRoutes {
             claimers: self.claimers.clone(),
             peers: self.peers.clone(),
         }
-    }
-}
-
-/// `request` with only the extensions that a package router reads: the peer address, the original URI, the TLS mark and
-/// the upgrade of the connection.
-///
-/// An outer route that sends the request to a package (`/api/{*rest}`) left its path parameters and its matched path
-/// in the extensions. A router adds the parameters of its own route to the parameters that are there, so a `Path`
-/// extractor of the package would also get `rest` and refuse the request with 500. axum has no public way to remove
-/// its parameters, so the request gets new extensions.
-fn without_outer_route(request: Request) -> Request {
-    let (mut parts, body) = request.into_parts();
-    let mut kept = axum::http::Extensions::new();
-    keep::<ConnectInfo<SocketAddr>>(&mut parts.extensions, &mut kept);
-    keep::<axum::extract::OriginalUri>(&mut parts.extensions, &mut kept);
-    keep::<ferrobase_auth::http::TlsTransport>(&mut parts.extensions, &mut kept);
-    keep::<hyper::upgrade::OnUpgrade>(&mut parts.extensions, &mut kept);
-    parts.extensions = kept;
-    Request::from_parts(parts, body)
-}
-
-/// Moves the extension of type `T` from `from` to `to`, when `from` has one.
-fn keep<T: Clone + Send + Sync + 'static>(from: &mut axum::http::Extensions, to: &mut axum::http::Extensions) {
-    if let Some(value) = from.remove::<T>() {
-        to.insert(value);
     }
 }
 

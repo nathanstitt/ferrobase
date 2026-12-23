@@ -775,20 +775,37 @@ async fn a_sighup_with_no_change_of_the_data_keeps_the_socket_and_takes_no_backu
     assert_eq!(backup, [vec![String::new()]], "the row names no backup");
 }
 
-/// A database at core migration 0004 (no group tables, no `app_passwords`) that starts with a change of the package
-/// set: the hold opens the database and runs `install` before the core migrations make those tables. The start ends
-/// `done`, the core migrations 0005 and 0006 are in the ledger, both name triggers of `user_groups` exist, and the
-/// revoke trigger of `app_passwords` exists.
+/// A database at core migration 0004 (no group tables, no `app_passwords`, no `users.deleted`, and so none of the auth
+/// triggers that name `deleted`, no `audit`) that starts with a change of the package set: the hold opens the database
+/// and runs `install` before the core migrations make those tables and the column. SQLite makes a trigger that names a
+/// missing column, and fails only a statement that runs it. The start ends `done`, the core migrations 0005 to 0008 are
+/// in the ledger, both name triggers of `user_groups` exist, the revoke trigger of `app_passwords` exists, `users` has
+/// the column `deleted`, `audit` exists, and each auth trigger on `users` has its text.
 #[test]
 fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     let fixture = Fixture::new().started();
-    ferrobase_data::connection::open(fixture.data().join("db/data.sqlite"))
-        .unwrap()
+    // SQLite refuses to drop a column that a trigger names, so the triggers that name `deleted` go first, as in a
+    // database of before 0007.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a database of before 0008 has no audit, and the authorizer of ferrobase_data refuses a drop of audit"
+    )]
+    let plain = rusqlite::Connection::open(fixture.data().join("db/data.sqlite")).unwrap();
+    plain
         .execute_batch(
-            "DROP TABLE app_passwords; DROP TABLE group_members; DROP TABLE user_groups; \
-             DELETE FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql');",
+            "DROP TABLE audit; DROP TABLE app_passwords; DROP TABLE group_members; DROP TABLE user_groups; \
+             DROP TRIGGER users_auth_columns_insert; DROP TRIGGER users_auth_change_deleted; DROP TRIGGER users_deleted_final; \
+             ALTER TABLE users DROP COLUMN deleted; \
+             DELETE FROM _migrations WHERE package = 'ferrobase' \
+             AND name IN ('0005_groups.sql', '0006_app_passwords.sql', '0007_users_deleted.sql', '0008_audit.sql');",
         )
         .unwrap();
+    drop(plain);
+    let has_deleted =
+        |data: &Path| strings(&database(data), "SELECT name FROM pragma_table_info('users') WHERE name = 'deleted'", []).len() == 1;
+    assert!(!has_deleted(fixture.data()), "the database is at core 0004");
+    let audit = |data: &Path| objects(data, "audit");
+    assert!(audit(fixture.data()).is_empty(), "the database is at core 0004");
     let groups = |data: &Path| objects(data, "user_groups");
     let app_passwords = |data: &Path| objects(data, "app_passwords");
     assert!(groups(fixture.data()).is_empty(), "the database is at core 0004");
@@ -800,10 +817,34 @@ fn a_database_before_the_group_tables_starts_with_a_base_set_change() {
     assert_eq!(ops_rows(fixture.data()), [vec!["base_set".to_string(), "done".into(), "start".into()]]);
     let ledger = strings(
         &database(fixture.data()),
-        "SELECT name FROM _migrations WHERE package = 'ferrobase' AND name IN ('0005_groups.sql', '0006_app_passwords.sql') ORDER BY name",
+        "SELECT name FROM _migrations WHERE package = 'ferrobase' \
+         AND name IN ('0005_groups.sql', '0006_app_passwords.sql', '0007_users_deleted.sql', '0008_audit.sql') ORDER BY name",
         [],
     );
-    assert_eq!(ledger, [vec!["0005_groups.sql".to_string()], vec!["0006_app_passwords.sql".to_string()]], "core 0005 and 0006 ran");
+    assert_eq!(
+        ledger,
+        [
+            vec!["0005_groups.sql".to_string()],
+            vec!["0006_app_passwords.sql".to_string()],
+            vec!["0007_users_deleted.sql".to_string()],
+            vec!["0008_audit.sql".to_string()]
+        ],
+        "core 0005 to 0008 ran"
+    );
+    assert!(has_deleted(fixture.data()), "core 0007 adds users.deleted");
+    assert!(audit(fixture.data()).contains(&"audit".to_string()), "core 0008 makes audit");
+    let mut expected: Vec<Vec<String>> = ferrobase_auth::schema::TRIGGERS
+        .iter()
+        .filter(|(name, _)| name.starts_with("users_"))
+        .map(|(name, text)| vec![(*name).to_string(), (*text).to_string()])
+        .collect();
+    expected.sort();
+    let made = strings(
+        &database(fixture.data()),
+        "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users' ORDER BY name",
+        [],
+    );
+    assert_eq!(made, expected, "each auth trigger on users, with its text");
     assert_eq!(
         groups(fixture.data()),
         ["user_groups", "user_groups_name_check_insert", "user_groups_name_check_update"],

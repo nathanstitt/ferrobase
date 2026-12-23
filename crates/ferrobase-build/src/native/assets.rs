@@ -84,6 +84,9 @@ pub(crate) struct NativeAsset {
     pub(crate) files: Vec<PathBuf>,
     /// Each file as the app shows it, for errors.
     pub(crate) shown: Vec<String>,
+    /// The canonical directory of the import, where `asset_module` looks for the scale files (a scale file that is a
+    /// link has its canonical file in `files`, which can be in another directory).
+    pub(crate) source_dir: PathBuf,
 }
 
 impl NativeAsset {
@@ -354,9 +357,31 @@ pub(crate) fn is_one_scale(file_name: &str) -> bool {
 /// Metro's `resolveAsset` when the plain file `target` does not exist: the first scaled file of
 /// `1, 1.5, 2, 3, 4` that does.
 pub(crate) fn scaled_file(target: &Path) -> Option<PathBuf> {
-    let name = target.file_name()?.to_str()?;
-    let (stem, ext) = name.rsplit_once('.')?;
-    RESOLUTIONS.iter().map(|scale| target.with_file_name(format!("{stem}@{scale}x.{ext}"))).find(|path| path.is_file())
+    scale_candidates(target).into_iter().find(|path| path.is_file())
+}
+
+/// The scaled files that Metro's `resolveAsset` tries for the plain file `target`, in its order (`RESOLUTIONS`):
+/// `<stem>@<scale>x.<ext>` beside it. Names only: no file is checked. Empty for a name with no extension.
+pub(crate) fn scale_candidates(target: &Path) -> Vec<PathBuf> {
+    let Some((stem, ext)) = target.file_name().and_then(|name| name.to_str()).and_then(|name| name.rsplit_once('.')) else {
+        return Vec::new();
+    };
+    RESOLUTIONS.iter().map(|scale| target.with_file_name(format!("{stem}@{scale}x.{ext}"))).collect()
+}
+
+/// Whether a create, edit or delete of `path` can change the module of `asset` for `platform` (plan nb-g40, R12): `path`
+/// is the real file of one of its scales (the target of a scale file that is a link), or it is in the directory of the
+/// import and its name is a file of the asset by the rule of `asset_module` (`buildAssetMap`: the same name and type,
+/// any `@<n>x` scale, with or without the platform). Names only: no file is read or checked.
+pub(crate) fn is_file_of(asset: &NativeAsset, path: &Path, platform: Platform) -> bool {
+    let real_file = asset.files.iter().any(|file| file == path);
+    let named_beside_import = path.parent() == Some(asset.source_dir.as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| parse_asset_name(name, platform))
+            .is_some_and(|parsed| parsed.name == asset.name && parsed.kind == asset.kind);
+    real_file || named_beside_import
 }
 
 /// The module of the asset `file` (an import's resolved path) for `platform`, and the asset.
@@ -452,8 +477,15 @@ pub(crate) fn asset_module(app: &Path, file: &Path, platform: Platform) -> Resul
         None
     };
 
-    let asset =
-        NativeAsset { dir: asset_dir(app, &canonical)?, name: requested.name, kind: requested.kind, scales, files, shown: shown_files };
+    let asset = NativeAsset {
+        dir: asset_dir(app, &canonical)?,
+        name: requested.name,
+        kind: requested.kind,
+        scales,
+        files,
+        shown: shown_files,
+        source_dir: dir_path.to_path_buf(),
+    };
     let text = |value: &str| serde_json::Value::String(value.to_string()).to_string();
     let scales_text: Vec<String> = asset.scales.iter().map(|s| js_number(*s)).collect();
     let size_text = size.map_or_else(String::new, |(w, h)| format!(", width: {}, height: {}", js_number(w), js_number(h)));
@@ -645,6 +677,45 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
+    /// Plan nb-g40, Task 2: the scale names of a plain asset path are the names of `RESOLUTIONS`, in its order.
+    #[test]
+    fn the_scale_candidates_of_an_asset_are_the_names_of_each_resolution() {
+        let names: Vec<PathBuf> = ["1", "1.5", "2", "3", "4"].iter().map(|scale| PathBuf::from(format!("/a/fresh@{scale}x.png"))).collect();
+        assert_eq!(scale_candidates(Path::new("/a/fresh.png")), names);
+        assert_eq!(scale_candidates(Path::new("/a/fresh")), Vec::<PathBuf>::new());
+    }
+
+    /// Plan nb-g40, R12: a file of an asset is a file in the directory of the import with the name and type of the
+    /// asset, any scale, with or without the platform; the directory of a linked scale file does not count.
+    #[test]
+    fn a_file_of_an_asset_is_any_scale_beside_the_import() {
+        let asset = NativeAsset {
+            dir: "assets".into(),
+            name: "pixel".into(),
+            kind: "png".into(),
+            scales: vec![0.75, 1.0],
+            files: vec![PathBuf::from("/app/shared/small.png"), PathBuf::from("/app/assets/pixel.png")],
+            shown: Vec::new(),
+            source_dir: PathBuf::from("/app/assets"),
+        };
+        for name in ["pixel.png", "pixel@2x.png", "pixel@0.75x.png", "pixel@2.5x.png", "pixel.ios.png", "pixel@3x.ios.png"] {
+            assert!(is_file_of(&asset, &Path::new("/app/assets").join(name), Platform::Ios), "{name}");
+        }
+        // The real file of a scale that is a link: the watcher names an edit of it by this path.
+        assert!(is_file_of(&asset, Path::new("/app/shared/small.png"), Platform::Ios));
+        let others = [
+            "/app/assets/pixel.jpg",
+            "/app/assets/pixel.android.png",
+            "/app/assets/pixels@2x.png",
+            "/app/assets/pixel@2x.png.txt",
+            "/app/shared/pixel@2x.png",
+            "/app/assets/sub/pixel.png",
+        ];
+        for path in others {
+            assert!(!is_file_of(&asset, Path::new(path), Platform::Ios), "{path}");
+        }
+    }
+
     /// A dev server serves each registered scale at the URL that React Native's `AssetSourceResolver` asks for, on
     /// both platforms: `/assets/<dir>/<name>@<scale>x.<type>`.
     #[test]
@@ -655,6 +726,7 @@ mod tests {
             kind: "png".into(),
             files: scales.iter().map(|s| PathBuf::from(format!("/a/{s}"))).collect(),
             shown: Vec::new(),
+            source_dir: PathBuf::from("/a"),
             scales,
         };
         assert_eq!(

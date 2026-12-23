@@ -84,9 +84,11 @@ fn owned(short: &str, owner: &TestUser) -> Op {
     Op::Insert { collection: CollectionName::parse("demo/owned").expect("an address"), row }
 }
 
-/// AU2: the delete of a user deletes the user's `demo/owned` row by the foreign key. Through the control socket
-/// (`Actor::Cli`, `ferrobase auth delete-user`) the delete row is `cli`; the same op of a superuser (`Actor::User`, the
-/// admin path) is `system`. Neither has an actor.
+/// AU2: a change that the delete of a user makes in a package table, in the same transaction, has the actor kind of the
+/// op. A delete keeps the `users` row (the state "deleted", spec 6a), so no foreign key acts; the trigger of this test
+/// stands for such a change: it deletes the user's `demo/owned` row when the state "deleted" is set. Through the control
+/// socket (`Actor::Cli`, `ferrobase auth delete-user`) the delete row is `cli`; the same op of a superuser
+/// (`Actor::User`, the admin path) is `system`. Neither has an actor.
 #[tokio::test]
 async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_system() {
     let auth = TestAuth::start(patch()).await;
@@ -95,6 +97,20 @@ async fn a_delete_of_the_control_socket_records_cli_and_of_a_superuser_records_s
     let signed = auth.sign_in(&root).await;
     let (database, ops) = (auth.database().clone(), vec![owned("o1", &first), owned("o2", &second)]);
     ferrobase_spawn::spawn_blocking(move || database.system_write(ops, |_| Ok(()))).await.expect("the write ends").expect("the rows");
+    // In the auth scope: the guard refuses a trigger on `users` to each other writer.
+    let database = auth.database().clone();
+    ferrobase_spawn::spawn_blocking(move || {
+        database.system_write(Vec::new(), |tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER test_owned_go AFTER UPDATE OF deleted ON users WHEN NEW.deleted = 1 \
+                 BEGIN DELETE FROM demo_owned WHERE owner = NEW.id; END",
+            )
+            .map_err(Into::into)
+        })
+    })
+    .await
+    .expect("the trigger ends")
+    .expect("the trigger");
 
     let request: ControlRequest =
         serde_json::from_value(json!({"v": control::VERSION, "op": "user.delete", "args": {"user": first.id}})).expect("a request");

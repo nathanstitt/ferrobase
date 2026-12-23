@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
 use ferrobase_build::{
-    BuildOptions, Bytecode, Cancel, ClientNav, ClientPackage, ClientSettings, CompileWatch, DevNative, Diagnostic, HelpTopic,
-    NativeOptions, NativeOutput, Platform, build_native, build_web, help_module_for_tests, packages_module_for_tests, read_help_topics,
+    BuildOptions, Bytecode, Cancel, ClientNav, ClientPackage, ClientSettings, ClientSlotEntry, CompileWatch, DevNative, Diagnostic,
+    HelpTopic, NativeOptions, NativeOutput, Platform, build_native, build_web, help_module_for_tests, packages_module_for_tests,
+    read_help_topics,
 };
 use native_app::{App, options};
 
@@ -75,6 +76,10 @@ fn notes(dir: &Path) -> ClientPackage {
         native_modules: Vec::new(),
         schema: None,
         required_peers: Vec::new(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: BTreeMap::new(),
         config_bools: Vec::new(),
     }
@@ -236,6 +241,11 @@ export const packages = [
     ],
   },
 ]
+export const slots = Object.freeze(Object.assign(Object.create(null), {
+}))
+export function slot(name) {
+  return Object.hasOwn(slots, name) ? slots[name] : []
+}
 export default packages
 "#;
     assert_eq!(packages_module_for_tests(&packages, &topics), expected);
@@ -563,6 +573,142 @@ async fn a_dev_native_full_build_reads_the_module_again() {
     dev.close().await.unwrap();
 }
 
+/// The settings component files of `notes` in `dir` that a failed resolve of `settings/none` records, of `missing`.
+fn none_paths(dir: &Path, missing: &ferrobase_build::MissingSet, names: &[&str]) -> Vec<String> {
+    names.iter().filter(|name| !missing.paths.contains_key(&dir.join(name))).map(|name| (*name).to_string()).collect()
+}
+
+/// Plan nb-g40, fix round of Task 3 (R2): a settings component that a manifest names and that resolves to no file is a
+/// failed import that records the paths that would resolve it, on the native dev engine.
+#[tokio::test]
+async fn a_dev_native_missing_component_records_its_paths() {
+    let fixture = native_app();
+    let dir = fixture.root.join("packages/notes");
+    write_notes(&dir);
+    let mut package = notes(&dir);
+    package.settings[0].component = "settings/none".into();
+    let watch = CompileWatch::default().with_client_packages(vec![package]);
+    let (dev, first) =
+        DevNative::start(&fixture.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+    let Err(errors) = &first.build else { panic!("the start built") };
+    assert_first(errors, "settings_component_missing", &["notes", "general", "settings/none"]);
+    let absent = none_paths(&dir, &dev.missing(), &["settings/none.tsx", "settings/none.ios.tsx", "settings/none.native.tsx"]);
+    assert!(absent.is_empty(), "{absent:?}: {:#?}", dev.missing());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R2): the same on the web dev engine, where the page asks for the component lazily.
+#[tokio::test]
+async fn a_dev_web_missing_component_records_its_paths() {
+    let fixture = web_app();
+    let dir = fixture.root.join("packages/notes");
+    write_notes(&dir);
+    let mut package = notes(&dir);
+    package.settings[0].component = "settings/none".into();
+    let watch = CompileWatch::default().with_client_packages(vec![package]);
+    let (dev, _) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    dev.register_client("c1").await;
+    let mut failed = Vec::new();
+    match dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await {
+        Ok(home) => {
+            for id in lazy_ids_of(&home.code) {
+                if let Err(LazyError::Failed(errors)) = dev.lazy(&id, "c1").await {
+                    failed.extend(errors);
+                }
+            }
+        }
+        Err(LazyError::Failed(errors)) => failed.extend(errors),
+        Err(LazyError::Unknown) => panic!("the home route is unknown"),
+    }
+    assert_first(&failed, "settings_component_missing", &["notes", "general", "settings/none"]);
+    let absent = none_paths(&dir, &dev.missing(), &["settings/none.tsx", "settings/none.web.tsx"]);
+    assert!(absent.is_empty(), "{absent:?}: {:#?}", dev.missing());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round 2 of Task 3 (R2, R3, R5): in a package linked from a directory outside the app, a failed
+/// import of a route file and of a module that it imports records the canonical paths below the package (the form that
+/// the watcher reports), and a `Delete` of the link drops the pairs of each importer below its target.
+#[tokio::test]
+async fn a_dev_native_linked_package_records_canonical_paths_and_its_link_delete_drops_them() {
+    let fixture = native_app();
+    let outside = ferrobase_testlog::private_tempdir();
+    let target = outside.path().canonicalize().unwrap().join("notes");
+    write_notes(&target);
+    write(&target, "package.json", "{ \"name\": \"notes\", \"version\": \"1.0.0\" }\n");
+    write(
+        &target,
+        "routes/index.tsx",
+        "import { freshValue } from './fresh-value'\nexport default function Index() { return freshValue }\n",
+    );
+    write(&target, "lib/helper.ts", "import { fresh } from './fresh'\nexport const helper = () => fresh\n");
+    std::fs::create_dir_all(fixture.root.join("packages")).unwrap();
+    let link = fixture.root.join("packages/notes");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let watch = CompileWatch::default().with_client_packages(vec![notes(&link)]);
+    let (dev, first) =
+        DevNative::start(&fixture.root, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+    let Err(errors) = &first.build else { panic!("the start built") };
+    assert!(errors.iter().any(|d| d.code == "unresolved_import"), "{errors:#?}");
+    let missing = dev.missing();
+    let absent = none_paths(&target, &missing, &["routes/fresh-value.ts", "routes/fresh-value.ios.ts"]);
+    assert!(absent.is_empty(), "{absent:?}: {missing:#?}");
+
+    // The route imports a module of the package whose own import fails.
+    write(&target, "routes/index.tsx", "import { helper } from '../lib/helper'\nexport default function Index() { return helper }\n");
+    let route = ferrobase_build::dev::FileChange { path: link.join("routes/index.tsx"), kind: ferrobase_build::dev::ChangeKind::Update };
+    assert!(dev.change(&[route]).await.build.is_err());
+    let missing = dev.missing();
+    assert!(none_paths(&target, &missing, &["lib/fresh.ts", "lib/fresh.ios.ts"]).is_empty(), "{missing:#?}");
+
+    std::fs::remove_file(&link).unwrap();
+    dev.change(&[ferrobase_build::dev::FileChange { path: link, kind: ferrobase_build::dev::ChangeKind::Delete }]).await;
+    let missing = dev.missing();
+    let below: Vec<&PathBuf> = missing.paths.keys().filter(|path| path.starts_with(&target)).collect();
+    assert!(below.is_empty(), "{missing:#?}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, final fix wave (R2, R5): the same on the web dev engine, where the page asks for the route lazily (the
+/// lazy id is in the link form): a failed import of the route file records the canonical paths below the package, a
+/// new file at one of them is a repair (its importer is recorded), and the route then compiles with the new file.
+#[tokio::test]
+async fn a_dev_web_linked_package_route_records_canonical_paths_and_a_new_file_repairs_it() {
+    let fixture = web_app();
+    let outside = ferrobase_testlog::private_tempdir();
+    let target = outside.path().canonicalize().unwrap().join("notes");
+    write_notes(&target);
+    write(&target, "package.json", "{ \"name\": \"notes\", \"version\": \"1.0.0\" }\n");
+    write(
+        &target,
+        "routes/index.tsx",
+        "import { freshValue } from './fresh-value'\nexport default function Index() { return freshValue }\n",
+    );
+    std::fs::create_dir_all(fixture.root.join("packages")).unwrap();
+    let link = fixture.root.join("packages/notes");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let watch = CompileWatch::default().with_client_packages(vec![notes(&link)]);
+    let (dev, _) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    dev.register_client("c1").await;
+    let id = "packages/notes/routes/index.tsx?rolldown-lazy=1";
+    let Err(LazyError::Failed(errors)) = dev.lazy(id, "c1").await else { panic!("the route compiled with no fresh-value") };
+    assert!(errors.iter().any(|d| d.code == "unresolved_import"), "{errors:#?}");
+    let missing = dev.missing();
+    let absent = none_paths(&target, &missing, &["routes/fresh-value.ts", "routes/fresh-value.web.ts"]);
+    assert!(absent.is_empty(), "{absent:?}: {missing:#?}");
+    let created = target.join("routes/fresh-value.ts");
+    assert!(!missing.importers_of(&created).is_empty(), "{missing:#?}");
+
+    write(&target, "routes/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    dev.change(&[ferrobase_build::dev::FileChange { path: created, kind: ferrobase_build::dev::ChangeKind::Create }]).await;
+    let lazy = dev.lazy(id, "c1").await.unwrap_or_else(|error| panic!("the repaired route does not compile: {error:#?}"));
+    assert!(lazy.code.contains("MARKER_FRESH_VALUE"), "{}", lazy.code);
+    let missing = dev.missing();
+    let below: Vec<&PathBuf> = missing.paths.keys().filter(|path| path.starts_with(&target)).collect();
+    assert!(below.is_empty(), "{missing:#?}");
+    dev.close().await.unwrap();
+}
+
 /// P8: a package that is a link to a directory outside the app serves its parts as P2 says.
 #[tokio::test]
 async fn a_linked_package_serves_its_parts() {
@@ -699,4 +845,185 @@ async fn tokens_and_conditions_stop_the_build() {
     let (_out, _, code) =
         native(&native_fixture.root, Platform::Ios, vec![declared(&native_fixture.root.join("packages/notes"))]).await.unwrap();
     assert!(code.contains("hiddenWhen: \"pkg.notes.hideTips\""));
+}
+
+/// A route that loads each entry of the slot `notes.cards`.
+const SLOT_PROBE: &str = "import { slot } from 'ferrobase:packages'\nexport default function Cards() {\n  return slot('notes.cards').map((entry) => entry.load())\n}\n";
+
+/// `notes` with the slot `cards`; `drive` (optional peer `notes`, no other part) gives it the entry `module`; `extra`.
+fn slot_packages(root: &Path, module: &str) -> Vec<ClientPackage> {
+    let notes = ClientPackage {
+        slot_types: [("cards".to_string(), "lib/slots#Card".to_string())].into_iter().collect(),
+        ..notes(&root.join("packages/notes"))
+    };
+    let drive = ClientPackage {
+        name: "drive".into(),
+        optional_peers: vec!["notes".into()],
+        slots: vec![ClientSlotEntry { slot: "notes.cards".into(), module: module.into(), order: 0 }],
+        ..extra(&root.join("packages/drive"))
+    };
+    vec![notes, drive, extra(&root.join("packages/extra"))]
+}
+
+/// The files of the slot fixture: `notes`, the entry `slots/card` of `drive` and the probe route.
+fn write_slots(root: &Path) {
+    write_notes(&root.join("packages/notes"));
+    write(root, "packages/drive/slots/card.tsx", "export default function Card() { return 'MARKER_SLOT_CARD' }\n");
+    write(root, "app/cards.tsx", SLOT_PROBE);
+}
+
+/// Spec 14.5, lazy: on the web a slot entry is in a chunk of its own, neither the entry chunk nor the chunk of the
+/// list; a native build has it in its bundle.
+#[tokio::test]
+async fn a_slot_entry_is_a_lazy_chunk() {
+    let fixture = web_app();
+    write_slots(&fixture.root);
+    let (out, manifest) = web(&fixture.root, slot_packages(&fixture.root, "slots/card")).await.unwrap();
+    let entry = manifest["entry"].as_str().unwrap().to_string();
+    let files = texts(out.path());
+    let holding = |marker: &str| -> Vec<&String> {
+        files.iter().filter(|(name, text)| name.ends_with(".js") && text.contains(marker)).map(|(name, _)| name).collect()
+    };
+    let card = holding("MARKER_SLOT_CARD");
+    let list = holding("Object.hasOwn(slots, name)");
+    assert_eq!(card.len(), 1, "{card:?}");
+    assert!(!list.is_empty() && *card[0] != entry && !list.contains(&card[0]), "card {card:?}, list {list:?}, entry {entry}");
+
+    let fixture = native_app();
+    write_slots(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, slot_packages(&fixture.root, "slots/card")).await.unwrap();
+    assert!(code.contains("MARKER_SLOT_CARD") && code.contains("\"notes.cards\""));
+}
+
+/// An entry whose module resolves to no file stops the web and the native build with `slot_entry_missing`, which names
+/// the slot, the module and the manifest that gives it. Twin: the file of the entry builds.
+#[tokio::test]
+async fn a_missing_slot_entry_is_an_error() {
+    let fixtures = [web_app(), native_app()];
+    for (index, fixture) in fixtures.iter().enumerate() {
+        write_slots(&fixture.root);
+        let build = async |module: &str| match index {
+            0 => web(&fixture.root, slot_packages(&fixture.root, module)).await.map(|_| ()),
+            _ => native(&fixture.root, Platform::Ios, slot_packages(&fixture.root, module)).await.map(|_| ()),
+        };
+        let errors = build("slots/none").await.unwrap_err();
+        assert_first(&errors, "slot_entry_missing", &["notes.cards", "slots/none", "packages/drive/manifest.ts"]);
+        assert_eq!(errors[0].file.as_deref(), Some("packages/drive/manifest.ts"), "{errors:#?}");
+        build("slots/card").await.unwrap_or_else(|errors| panic!("{index}: {errors:#?}"));
+    }
+}
+
+/// A slot entry is judged as a file of its package, as a settings component is: a link to a file of another package is
+/// `client_cross_package_import`, a hidden file `file_refused`, and the target text is in no error. Twin: the own file
+/// builds.
+#[tokio::test]
+async fn a_slot_entry_link_out_of_its_package_is_refused() {
+    let fixtures = [web_app(), native_app()];
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let root = &fixture.root;
+        write_slots(root);
+        let dir = root.join("packages/drive");
+        write(root, "packages/extra/x.tsx", "export default function X() { return 'MARKER_EXTRA' }\n");
+        write(&dir, "slots/.hidden.tsx", "export default function H() { return 'MARKER_HIDDEN' }\n");
+        let link = dir.join("slots/link.tsx");
+        let build = async || match index {
+            0 => web(root, slot_packages(root, "slots/link")).await.map(|_| ()),
+            _ => native(root, Platform::Ios, slot_packages(root, "slots/link")).await.map(|_| ()),
+        };
+        for (target, code, marker) in [
+            (root.join("packages/extra/x.tsx"), "client_cross_package_import", "MARKER_EXTRA"),
+            (dir.join("slots/.hidden.tsx"), "file_refused", "MARKER_HIDDEN"),
+        ] {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let errors = build().await.unwrap_err();
+            assert_first(&errors, code, &["ferrobase:packages"]);
+            assert!(!format!("{errors:?}").contains(marker), "{errors:#?}");
+            assert!(!format!("{errors:?}").contains(root.to_str().unwrap()), "{errors:#?}");
+        }
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("slots/card.tsx"), &link).unwrap();
+        build().await.unwrap_or_else(|errors| panic!("{index}: {errors:#?}"));
+    }
+}
+
+/// A route that reads a collection of `ferrobase:packages/schemas`.
+const SCHEMAS_PROBE: &str =
+    "import { schemas } from 'ferrobase:packages/schemas'\nexport default function Names() {\n  return schemas.notes.notes.name\n}\n";
+
+/// `notes` with the schema `schema.ts`, and `secret`: a schema and no client part (owner rule S2).
+fn schema_packages(root: &Path) -> Vec<ClientPackage> {
+    let notes = ClientPackage { schema: Some("schema.ts".into()), ..notes(&root.join("packages/notes")) };
+    let secret = ClientPackage { name: "secret".into(), schema: Some("schema.ts".into()), ..extra(&root.join("packages/secret")) };
+    vec![notes, secret]
+}
+
+/// The files of the schemas fixture: `notes`, the two schemas (plain objects of the shape of a `Schema`) and the probe.
+fn write_schemas(root: &Path) {
+    write_notes(&root.join("packages/notes"));
+    let handle = "{ name: 'MARKER_NOTES_COLLECTION' }";
+    write(
+        root,
+        "packages/notes/schema.ts",
+        &format!("const notes = {handle}\nexport default {{ compiled: {{}}, collections: {{ notes }}, notes }}\n"),
+    );
+    write(root, "packages/secret/schema.ts", "export default { compiled: { rule: 'MARKER_SECRET_SCHEMA' }, collections: {} }\n");
+    write(root, "app/schemas.tsx", SCHEMAS_PROBE);
+}
+
+/// Spec 14.5 and owner rule S2: a web build of a route that imports `ferrobase:packages/schemas` has the schema of
+/// `notes`; the schema of `secret`, a package with no client part, is in no file of the output. The native bundle the
+/// same.
+#[tokio::test]
+async fn the_schemas_module_holds_only_the_client_packages() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    let (out, _) = web(&fixture.root, schema_packages(&fixture.root)).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let files = texts(out.path());
+    assert!(files.values().any(|text| text.contains("MARKER_NOTES_COLLECTION")), "no file has the schema of notes");
+    let leaked: Vec<&String> = files.iter().filter(|(_, text)| text.contains("MARKER_SECRET_SCHEMA")).map(|(name, _)| name).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+
+    let fixture = native_app();
+    write_schemas(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, schema_packages(&fixture.root)).await.unwrap();
+    assert!(code.contains("MARKER_NOTES_COLLECTION") && !code.contains("MARKER_SECRET_SCHEMA"));
+}
+
+/// A schema must be a script: a manifest `schema` that names another file is `file_refused`. Twin: `schema.ts` builds.
+#[tokio::test]
+async fn a_schema_that_is_no_script_is_refused() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    write(&fixture.root, "packages/notes/schema.css", ".a { color: red }\n");
+    let mut packages = schema_packages(&fixture.root);
+    packages[0].schema = Some("schema.css".into());
+    let errors = web(&fixture.root, packages).await.map(|_| ()).unwrap_err();
+    assert_first(&errors, "file_refused", &["ferrobase:packages/schemas", "is no script"]);
+    web(&fixture.root, schema_packages(&fixture.root)).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+}
+
+/// A dev page can import `ferrobase:packages/schemas` lazily: its proxy has a virtual id, which the page gets as a token.
+#[tokio::test]
+async fn a_dev_page_imports_the_schemas_lazily() {
+    let fixture = web_app();
+    write_schemas(&fixture.root);
+    write(&fixture.root, "app/index.tsx", "export default function Home() { return import('ferrobase:packages/schemas') }\n");
+    let watch = CompileWatch::default().with_client_packages(schema_packages(&fixture.root));
+    let (dev, first) = DevWeb::start(&fixture.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    first.build.unwrap();
+    dev.register_client("c1").await;
+    let Ok(home) = dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await else { panic!("the home route does not compile") };
+    let ids = lazy_ids_of(&home.code);
+    assert!(ids.iter().all(|id| !id.contains("ferrobase:packages")), "{ids:?}");
+    let mut text = String::new();
+    for id in ids {
+        match dev.lazy(&id, "c1").await {
+            Ok(chunk) => text.push_str(&chunk.code),
+            Err(LazyError::Failed(errors)) => panic!("{id}: {errors:#?}"),
+            Err(LazyError::Unknown) => panic!("{id} is unknown"),
+        }
+    }
+    assert!(text.contains("MARKER_NOTES_COLLECTION") && !text.contains("MARKER_SECRET_SCHEMA"), "{text}");
+    dev.close().await.unwrap();
 }

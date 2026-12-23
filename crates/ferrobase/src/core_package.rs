@@ -17,14 +17,15 @@ use serde_json::Value;
 pub const COMPILED_SCHEMA: &str = include_str!("../core/schema.compiled.json");
 
 /// The core migration files, by file name.
-pub const MIGRATIONS: [(&str, &str); 7] = [
+pub const MIGRATIONS: [(&str, &str); 8] = [
     ("0001_users.sql", include_str!("../core/migrations/0001_users.sql")),
     ("0002_role.sql", include_str!("../core/migrations/0002_role.sql")),
     ("0003_seq.sql", include_str!("../core/migrations/0003_seq.sql")),
     ("0004_users_auth.sql", include_str!("../core/migrations/0004_users_auth.sql")),
     ("0005_groups.sql", include_str!("../core/migrations/0005_groups.sql")),
     ("0006_app_passwords.sql", include_str!("../core/migrations/0006_app_passwords.sql")),
-    ("0007_audit.sql", include_str!("../core/migrations/0007_audit.sql")),
+    ("0007_users_deleted.sql", include_str!("../core/migrations/0007_users_deleted.sql")),
+    ("0008_audit.sql", include_str!("../core/migrations/0008_audit.sql")),
 ];
 
 /// The marker of the manager roles in the compiled core schema (spec 1c, section 5.1). `core/schema.ts` writes

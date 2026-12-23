@@ -1289,6 +1289,10 @@ mod tests {
             native_modules: Vec::new(),
             schema: None,
             required_peers: Vec::new(),
+            optional_peers: Vec::new(),
+            absent_optional_peers: Vec::new(),
+            slot_types: BTreeMap::new(),
+            slots: Vec::new(),
             help_tokens: BTreeMap::new(),
             config_bools: Vec::new(),
         };

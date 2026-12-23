@@ -178,6 +178,11 @@ cleanup() {
     [ -z "${DEVICE:-}" ] || app_stop
     [ -z "${DEVICE:-}" ] || untrust
     stream_server_stop
+    # The reverses of this run, on its own device only (adb_device: -s $DEVICE).
+    if [ "${REVERSED:-0}" = 1 ]; then
+        adb_device reverse --remove "tcp:$PORT" > /dev/null 2>&1 || true
+        adb_device reverse --remove "tcp:$TLS_PORT" > /dev/null 2>&1 || true
+    fi
     stream_close
     log_reader_stop
     [ -z "${DEVICE:-}" ] || device_stop
@@ -243,6 +248,8 @@ else
     HASH=$(openssl x509 -subject_hash_old -noout -in "$CA") || fail_setup "openssl cannot read $CA"
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
     adb_device install -g "$DEBUG_BINARY" > /dev/null
+    # Set before the reverses: a signal between them must not leave one that cleanup does not remove.
+    REVERSED=1
     adb_device reverse "tcp:$PORT" "tcp:$PORT" > /dev/null
     adb_device reverse "tcp:$TLS_PORT" "tcp:$TLS_PORT" > /dev/null
 fi

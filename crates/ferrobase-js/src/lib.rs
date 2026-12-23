@@ -56,6 +56,7 @@ mod routes;
 pub mod rpc;
 mod runtime;
 pub mod seed;
+mod seed_clock;
 mod shared;
 mod side;
 mod stack;
