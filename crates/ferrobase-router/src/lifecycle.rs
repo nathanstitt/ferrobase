@@ -346,6 +346,9 @@ struct FailedBuild {
     code: String,
     /// Its time on the router's timer, in ms.
     at: i64,
+    /// The build key of the org row at the failure. A build by another path (a package operation, the rebuild of a
+    /// restore) names a new key in the row, and that ends the refusal (re-review I1).
+    build_key: Option<String>,
 }
 
 /// One org of the lifecycle.
@@ -1248,7 +1251,7 @@ impl Inner {
         }
         // B4: a build of these inputs that failed in the retry time (also on the stale path, whose stamp the row holds
         // already) refuses the open before the loop, so no shard gets the directory only to give it back.
-        if !rebuilt && let Some(refusal) = self.recent_failure(entry, slug, &stamp) {
+        if !rebuilt && let Some(refusal) = self.recent_failure(entry, &row, &stamp) {
             return Err(refusal);
         }
         self.write_files(&row, &contents).await?;
@@ -1292,7 +1295,12 @@ impl Inner {
                 Tried::Stale => {
                     tracing::error!(org = %slug, "the shard refused the new build of the org (prebuilt_mismatch); it does not open");
                     // B4: the next open in the retry time is refused before the loop, with no build and no shard.
-                    let failed = FailedBuild { stamp: stamp.clone(), code: PREBUILT_MISMATCH.to_string(), at: self.timer.now_ms() };
+                    let failed = FailedBuild {
+                        stamp: stamp.clone(),
+                        code: PREBUILT_MISMATCH.to_string(),
+                        at: self.timer.now_ms(),
+                        build_key: row.build_key.clone(),
+                    };
                     entry.state().failed_build = Some(failed);
                     return Err(Refusal::new(PREBUILT_MISMATCH));
                 }
@@ -1304,12 +1312,18 @@ impl Inner {
     }
 
     /// The refusal of an open of `slug` when the last build of the stamp `stamp` (or the open of its build) failed in
-    /// [`BUILD_RETRY`]: `build_failed:<code>`, with no new build.
-    fn recent_failure(&self, entry: &Entry, slug: &str, stamp: &str) -> Option<Refusal> {
+    /// [`BUILD_RETRY`]: `build_failed:<code>`, with no new build. Only while `row` still names the build key of the
+    /// failure: a build by another path (a package operation, the rebuild of a restore) names a new key and ends the
+    /// refusal. The row is the source, so those paths need no hook into this state (re-review I1).
+    fn recent_failure(&self, entry: &Entry, row: &OrgRow, stamp: &str) -> Option<Refusal> {
+        let slug = row.slug.as_str();
         let now = self.timer.now_ms();
         let retry_ms = i64::try_from(BUILD_RETRY.as_millis()).unwrap_or(i64::MAX);
-        let failed =
-            entry.state().failed_build.clone().filter(|failed| failed.stamp == stamp && now < failed.at.saturating_add(retry_ms))?;
+        let failed = entry
+            .state()
+            .failed_build
+            .clone()
+            .filter(|failed| failed.stamp == stamp && failed.build_key == row.build_key && now < failed.at.saturating_add(retry_ms))?;
         tracing::info!(org = %slug, code = %failed.code, "the last build of these inputs failed; no new build before its retry time");
         Some(Refusal::build_failed(&failed.code))
     }
@@ -1319,7 +1333,7 @@ impl Inner {
     /// the same code. A build that could not start (busy, no slot) is not recorded.
     async fn rebuild(&self, entry: &Entry, row: &OrgRow, app_dir: &Path, stamp: &str) -> Result<OrgRow, Refusal> {
         let slug = row.slug.as_str();
-        if let Some(refusal) = self.recent_failure(entry, slug, stamp) {
+        if let Some(refusal) = self.recent_failure(entry, row, stamp) {
             return Err(refusal);
         }
         let now = self.timer.now_ms();
@@ -1340,7 +1354,8 @@ impl Inner {
                 let code = error.code().to_string();
                 tracing::error!(org = %slug, code = %code, error = %error, "the build of the org at its open failed; it does not open");
                 if matches!(error, BuildError::Failed { .. }) {
-                    entry.state().failed_build = Some(FailedBuild { stamp: stamp.to_string(), code: code.clone(), at: now });
+                    entry.state().failed_build =
+                        Some(FailedBuild { stamp: stamp.to_string(), code: code.clone(), at: now, build_key: row.build_key.clone() });
                 }
                 Err(Refusal::build_failed(&code))
             }

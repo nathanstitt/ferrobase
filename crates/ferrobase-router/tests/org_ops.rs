@@ -2056,6 +2056,26 @@ async fn g21_a_failed_build_gives_unavailable_with_its_code() {
     assert_eq!(builds_run(world.parent.path()), built + 2);
 }
 
+/// G21 (re-review I1): a package operation in the retry time of a failed build at the open builds the org again and
+/// opens it with its new build: the refusal of the failed build holds only while the row names the build of the
+/// failure. The twin: a request before the operation is still refused with no new build.
+#[tokio::test]
+async fn g21_a_package_operation_in_the_retry_time_opens_with_its_new_build() {
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    world.lifecycle.close("acme").await.unwrap();
+    org_env(&world, "acme", "FERROBASE_PUBLIC_STAMP=v2\n");
+    world.gate("fail-build");
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503);
+    std::fs::remove_file(world.gates.join("fail-build")).unwrap();
+    let built = builds_run(world.parent.path());
+    assert_eq!(world.http("acme", "GET", STAMP_ROUTE, None).await.0, 503, "the twin: still refused in the retry time");
+    assert_eq!(builds_run(world.parent.path()), built, "the twin: no new build");
+    let done = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await;
+    assert_eq!(done.map(|answer| answer["operation"]["state"].clone()).map_err(|error| error.code), Ok(json!("done")));
+    assert_eq!(world.hello("acme").await, "extra 1.0.0", "the org opens with its new build");
+}
+
 /// The gives of the org directory of `slug` to a slot among `requests` (the in-process helper's record).
 fn gives_to_a_slot(requests: &[Request], slug: &str) -> usize {
     requests
