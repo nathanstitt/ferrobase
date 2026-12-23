@@ -923,9 +923,9 @@ fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
 /// Item E of the Task 5 review (concern 2): a request that the slot forwards holds the slot until its handler ends, also
 /// when its client goes away. `GET /api/fbtest/hang` cannot end on its own; its client sends it, sees it begin
 /// (the log line `fbtest_hang_begun`) and closes the connection. A reset then waits (`reset_waits`): the old instance is
-/// not closed, so its listener `greet` answers, and that connection is the seam that ends the hang (`fbtest_hang_ended`). Only after that does
-/// the reset close the old instance (`reset_closes`) and answer 200. A forward that let the hang go with its client would
-/// drop it (`fbtest_hang_dropped`) and close the instance under it.
+/// not closed, so its listener `greet` answers, and that connection is the seam that ends the hang
+/// (`fbtest_hang_ended`). Only after that does the reset close the old instance (`reset_closes`) and answer 200. A
+/// forward that let the hang go with its client would drop it (`fbtest_hang_dropped`) and close the instance under it.
 #[test]
 fn a_reset_waits_for_a_request_whose_client_went_away() {
     use std::io::Write as _;

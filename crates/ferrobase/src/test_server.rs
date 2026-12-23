@@ -1407,8 +1407,8 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// answers `{"id", "token"}` (a new user and an access token of its session), `/_test/session` `{"email": e}` answers the same
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
 /// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...], "dropped": [...]}`, `/_test/push` `{}` answers
-/// `{"pushes": [...]}`, `/_test/stats` `{}` answers `{"openSockets": n, "droppedMails": n}`, and `/_test/record` `{"op", "collection", "id"?, "data"?}` reads or
-/// writes one record with full authority. A body of these four that does not read is 400 `bad_request`. A body over 1 MiB
+/// `{"pushes": [...]}`, `/_test/stats` `{}` answers `{"openSockets": n, "droppedMails": n}`, and `/_test/record`
+/// `{"op", "collection", "id"?, "data"?}` reads or writes one record with full authority. A body of these four that does not read is 400 `bad_request`. A body over 1 MiB
 /// is 413. Each route is behind [`control_guard`]. `port` is the port that the server listens on, and `token` the control
 /// token of the process, which each request sends in [`CONTROL_HEADER`].
 pub fn control_router(control: Arc<dyn Control>, port: u16, token: ControlToken) -> Router {

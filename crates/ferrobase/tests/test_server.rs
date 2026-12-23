@@ -11,7 +11,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
-    process::{Child, ChildStdin, ChildStdout, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, OnceLock},
 };
 
@@ -1685,19 +1685,34 @@ fn the_throttle_switch_is_a_key_of_test_server_only() {
     assert!(stderr.contains("invalid_config") && stderr.contains("test.throttles"), "{stderr}");
     assert!(entries_of(tmp.path()).is_empty(), "a refused start leaves no data directory");
 
-    let data = ferrobase_testlog::private_tempdir();
-    let mut serve = common::serve_command(&harness.app, data.path());
-    serve.args(["--prebuilt", harness.web.to_str().unwrap(), "--set", "test.throttles=off"]).stdin(Stdio::null());
-    let output = exit_output(&mut serve);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && stderr.contains("test.throttles"), "serve refuses the key: {stderr}");
+    // `serve` and `dev` refuse the key as each unknown key: the same refusal as for a key that no one has.
+    let serve = |set: &str| {
+        let data = ferrobase_testlog::private_tempdir();
+        let mut serve = common::serve_command(&harness.app, data.path());
+        serve.args(["--prebuilt", harness.web.to_str().unwrap(), "--set", set]).stdin(Stdio::null());
+        refusal_of(&mut serve)
+    };
+    let dev = |set: &str| {
+        let data = ferrobase_testlog::private_tempdir();
+        let mut dev = crate::dev_server::dev_command(&harness.app, data.path());
+        dev.args(["--set", set]).stdin(Stdio::null());
+        refusal_of(&mut dev)
+    };
+    for (what, start) in [("serve", &serve as &dyn Fn(&str) -> String), ("dev", &dev)] {
+        let refusal = start("test.throttles=off");
+        assert!(refusal.contains("names the key test.throttles, which does not exist"), "{what}: {refusal}");
+        assert_eq!(refusal, start("test.nosuchkey=off").replace("test.nosuchkey", "test.throttles"), "{what}: an unknown key");
+    }
+}
 
-    let data = ferrobase_testlog::private_tempdir();
-    let mut dev = crate::dev_server::dev_command(&harness.app, data.path());
-    dev.args(["--set", "test.throttles=off"]).stdin(Stdio::null());
-    let output = exit_output(&mut dev);
+/// The `error:` lines of the stderr of a start that must fail (the log lines hold times and paths).
+fn refusal_of(command: &mut Command) -> String {
+    let output = exit_output(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && stderr.contains("test.throttles"), "dev refuses the key: {stderr}");
+    assert!(!output.status.success(), "{stderr}");
+    let refusal = stderr.lines().filter(|line| line.starts_with("error:")).collect::<Vec<_>>().join("\n");
+    assert!(!refusal.is_empty(), "no error line: {stderr}");
+    refusal
 }
 
 /// `/_test/record` with `body`: the status and the answer.
