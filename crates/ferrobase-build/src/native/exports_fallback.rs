@@ -77,7 +77,8 @@ impl ExportsFallback {
     /// copy must be inside it. When it has none, the error stays if the target is a directory with a `package.json`
     /// (always so for the package root: [`ends_the_lookup`]). Else each farther copy on the lookup path is tried in
     /// order, as Metro does: with its `exports`, then with its own fallback; its file must be inside it, and the same
-    /// stop rule applies to it. A farther copy is resolved from the `node_modules` directory of the lookup path that
+    /// stop rule applies to it. Not as Metro: a farther copy with a nested `package.json` on the subpath is read with
+    /// its root `exports`, where Metro reads the nested file (gap NB-7). A farther copy is resolved from the `node_modules` directory of the lookup path that
     /// holds it, so a copy that is a link to a directory outside every `node_modules` (pnpm `link:`) resolves too.
     ///
     /// The warning is judged as Metro gives it: for the first copy (where its `exports` failed), and for each farther
