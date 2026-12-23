@@ -70,28 +70,29 @@ pub fn request_of(name: String, args: Value, request_id: &str, identity: Identit
 }
 
 /// Runs `call` in a task that holds `place` until the call ends: a client that goes away drops the answer, not the call,
-/// and the place stays taken while the call runs (ruling 21). A call that panics is `500 server_error`.
-pub async fn run(place: InFlight, call: CallFuture) -> Response {
+/// and the place stays taken while the call runs (ruling 21). A call that panics is `500 server_error`. A 500 body has
+/// `requestId`: `request_id`, the id of the request.
+pub async fn run(place: InFlight, call: CallFuture, request_id: &str) -> Response {
     let joined = ferrobase_log::spawn(async move {
         let _held = place;
         call.await
     })
     .await;
     match joined {
-        Ok(answer) => answer_of(answer),
+        Ok(answer) => answer_of(answer, request_id),
         Err(error) => {
-            tracing::error!(target: "ferrobase::data_api", %error, "the task of a call stopped with no answer");
-            ApiError::new(500, "server_error", "the function failed").response()
+            tracing::error!(target: "ferrobase::data_api", %error, request_id, "the task of a call stopped with no answer");
+            ApiError::new(500, "server_error", "the function failed").response_of(request_id)
         }
     }
 }
 
 /// The answer of a call that ended: `{value, seq}` (`seq` is `null` when the call wrote nothing), or the error body with
-/// the status of its code.
-fn answer_of(answer: CallAnswer) -> Response {
+/// the status of its code (a 500 body with `requestId`).
+fn answer_of(answer: CallAnswer, request_id: &str) -> Response {
     match answer.outcome {
         Ok(value) => json_answer(&json!({"value": value, "seq": answer.seq})),
-        Err(body) => of_call(&body).response(),
+        Err(body) => of_call(&body).response_of(request_id),
     }
 }
 

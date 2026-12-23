@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
-use crate::remote_support::{RemoteApp, document, guard_lines_until, raw_write, request, run, signed_in_home, write_request};
+use crate::remote_support::{
+    RemoteApp, document, guard_lines_until, raw_write, request, run, signed_in_home, write_request, write_request_with_id,
+};
 
 /// The `--data` of an item of ann with `title`.
 fn item(title: &str) -> String {
@@ -167,4 +169,26 @@ fn the_form_rules_of_a_write() {
     let (status, answer) = raw_write(app.url(), &token, &two[..1], &insert);
     assert_eq!(status, 200, "one key: {answer}");
     assert_eq!(items_and_seq(&app, &token).0, BTreeSet::from([id]), "the row");
+}
+
+/// M3 of the final review (one id for each request): a write that fails with `500 server_error` (a plain throw of the
+/// commit hook) has in its body the id of its `X-Request-Id`, and writes no row. Twin: the 422 of a `reject` has no
+/// `requestId` in its body (only a 500 has it).
+#[test]
+fn a_failed_write_has_the_id_of_its_header() {
+    let app = RemoteApp::start();
+    let token = app.scoped_token("ann", &["read", "write"]);
+    let owner = RemoteApp::user_id("ann");
+    let insert = |title: &str| json!({"ops": [{"op": "insert", "collection": "rmt/items", "row": {"id": test_id(title), "title": title, "owner": owner}}]});
+
+    let (status, header, answer) = write_request_with_id(app.url(), &token, Some("m3-key-fail-000001"), &insert("commit-fail"));
+    assert_eq!((status, answer["error"]["code"].as_str()), (500, Some("server_error")), "{answer}");
+    assert!(header.is_some(), "the 500 has X-Request-Id");
+    assert_eq!(answer["error"]["requestId"].as_str(), header.as_deref(), "the body and the header have one id: {answer}");
+    assert_eq!(items_and_seq(&app, &token).0, BTreeSet::new(), "no row");
+
+    let (status, header, answer) = write_request_with_id(app.url(), &token, Some("m3-key-reject-0001"), &insert("commit-no"));
+    assert_eq!((status, answer["error"]["code"].as_str()), (422, Some("rejected")), "{answer}");
+    assert!(header.is_some(), "the 422 has X-Request-Id");
+    assert_eq!(answer["error"].get("requestId"), None, "a 422 has no requestId in its body: {answer}");
 }

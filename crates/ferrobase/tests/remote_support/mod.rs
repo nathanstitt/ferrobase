@@ -307,6 +307,12 @@ pub fn request(url: &str, method: &str, path: &str, token: Option<&str>, body: O
 /// The status and the JSON body of `POST records/write` with the bearer `token`, the header `Idempotency-Key: key` when
 /// `key` is given, and the JSON `body`.
 pub fn write_request(url: &str, token: &str, key: Option<&str>, body: &Value) -> (u16, Value) {
+    let (status, _, answer) = write_request_with_id(url, token, key, body);
+    (status, answer)
+}
+
+/// [`write_request`] that also gives the `X-Request-Id` of the answer.
+pub fn write_request_with_id(url: &str, token: &str, key: Option<&str>, body: &Value) -> (u16, Option<String>, Value) {
     let mut request = ureq::request("POST", &format!("{url}/api/ferrobase/v1/records/write"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json");
@@ -318,9 +324,9 @@ pub fn write_request(url: &str, token: &str, key: Option<&str>, body: &Value) ->
         Err(ureq::Error::Status(_, response)) => response,
         Err(error) => panic!("POST records/write: {error}"),
     };
-    let status = response.status();
+    let (status, id) = (response.status(), response.header("x-request-id").map(str::to_owned));
     let text = response.into_string().expect("a body");
-    (status, serde_json::from_str(&text).expect("a JSON body"))
+    (status, id, serde_json::from_str(&text).expect("a JSON body"))
 }
 
 /// The status and the JSON body of `POST records/write` sent as raw HTTP/1.1 bytes, with the bearer `token`, each

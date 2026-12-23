@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::remote_support::{RemoteApp, document, env_remote, run, signed_in_home};
+use crate::remote_support::{RemoteApp, document, env_remote, request_raw, run, signed_in_home};
 
 /// The ids of the items of the user `name`, as a read+write token of that user lists them.
 fn item_ids(app: &RemoteApp, name: &str) -> BTreeSet<String> {
@@ -99,4 +99,28 @@ fn a_write_only_token_calls_nothing() {
     let download = run(&mut env_remote(&app, home.path(), &both, &["file", "download", &id, "--output", target_text, "--json"]));
     assert_eq!(download.status.code(), Some(0), "download with read+write: {}", document(&download));
     assert_eq!(std::fs::read(&target).unwrap(), b"the bytes of ann");
+}
+
+/// M3 of the final review (one id for each request): a call that fails with `500 server_error` (a plain throw) has in
+/// its body the id of its `X-Request-Id`. Twins: the 422 of a call that throws a `reject` and the 404 of an unknown
+/// function have no `requestId` in their bodies (only a 500 has it).
+#[test]
+fn a_failed_call_has_the_id_of_its_header() {
+    let app = RemoteApp::start();
+    let reader = app.scoped_token("ann", &["read"]);
+    let (status, header, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/call/rmt.fail", Some(&reader), b"{}");
+    assert_eq!((status, body["error"]["code"].as_str()), (500, Some("server_error")), "{body}");
+    assert!(header.is_some(), "the 500 has X-Request-Id");
+    assert_eq!(body["error"]["requestId"].as_str(), header.as_deref(), "the body and the header have one id: {body}");
+
+    let refused = br#"{"reject": true}"#;
+    let (status, header, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/call/rmt.fail", Some(&reader), refused);
+    assert_eq!((status, body["error"]["code"].as_str()), (422, Some("rejected")), "{body}");
+    assert!(header.is_some(), "the 422 has X-Request-Id");
+    assert_eq!(body["error"].get("requestId"), None, "a 422 has no requestId in its body: {body}");
+
+    let (status, header, body) = request_raw(app.url(), "POST", "/api/ferrobase/v1/call/rmt.nothing", Some(&reader), b"{}");
+    assert_eq!((status, body["error"]["code"].as_str()), (404, Some("unknown_function")), "{body}");
+    assert!(header.is_some(), "the 404 has X-Request-Id");
+    assert_eq!(body["error"].get("requestId"), None, "a 404 has no requestId in its body: {body}");
 }

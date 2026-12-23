@@ -53,6 +53,22 @@ impl ApiError {
     /// The answer.
     #[must_use]
     pub fn response(&self) -> Response {
+        error_answer(self.status, &self.body(), self.retry_after)
+    }
+
+    /// The answer of the request `request_id`: a 500 body also has `requestId`, the value of the `X-Request-Id` of the
+    /// answer (one id for each request), so that an operator finds the log line of the fault.
+    #[must_use]
+    pub fn response_of(&self, request_id: &str) -> Response {
+        let mut error = self.body();
+        if self.status == 500 {
+            error["requestId"] = json!(request_id);
+        }
+        error_answer(self.status, &error, self.retry_after)
+    }
+
+    /// The `error` object of the body.
+    fn body(&self) -> serde_json::Value {
         let mut error = json!({"code": self.code, "message": self.message});
         if let Some(field) = &self.field {
             error["field"] = json!(field);
@@ -63,7 +79,7 @@ impl ApiError {
         if let Some(seconds) = self.retry_after {
             error["retryAfter"] = json!(seconds);
         }
-        error_answer(self.status, &error, self.retry_after)
+        error
     }
 }
 
@@ -199,6 +215,27 @@ mod tests {
         assert_eq!(of_call(&ErrorBody::new("server_busy", "busy".into())).retry_after, Some(1));
         assert_eq!(of_call(&ErrorBody::new("rate_limited", "slow".into())).retry_after, Some(1));
         assert_eq!(of_call(&ErrorBody::new("timeout", "late".into())).retry_after, None);
+    }
+
+    /// The `error` object of an answer.
+    async fn error_of(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("a body");
+        serde_json::from_slice::<serde_json::Value>(&bytes).expect("a JSON body")["error"].clone()
+    }
+
+    /// M3 of the final review: the 500 body of a storage fault (which a test of the server cannot force: the database
+    /// gives no `QueryError::Storage` on demand, and the work of a route does not panic) and of a failed write has
+    /// `requestId`. Twin: a 503 and a 422 have none.
+    #[tokio::test]
+    async fn a_500_body_has_the_request_id() {
+        let storage = error_of(ApiError::storage().response_of("api-7")).await;
+        assert_eq!((&storage["code"], &storage["requestId"]), (&json!("storage"), &json!("api-7")), "{storage}");
+        let failed = error_of(of_write(&WriteError::ServerError("x".into()), "api-8").response_of("api-8")).await;
+        assert_eq!((&failed["code"], &failed["requestId"]), (&json!("server_error"), &json!("api-8")), "{failed}");
+        for answer in [of_write(&WriteError::Busy, "api-9"), ApiError::new(422, "rejected", "no")] {
+            let error = error_of(answer.response_of("api-9")).await;
+            assert_eq!(error.get("requestId"), None, "{error}");
+        }
     }
 
     /// The status of each code of a refused read.

@@ -1363,28 +1363,29 @@ curl -X POST "$SERVER/api/ferrobase/v1/records/query" -H "Authorization: Bearer 
 - **Dry run.** `dryRun: true` runs the types, the rules, the guards, the `before` hooks and the `beforeCommit` hooks, as a real write does. Then it rolls back in place of the commit. `after` hooks do not run, and a job that a hook enqueued goes with the rollback. The records are read in the open transaction, with the read rules. A dry run with `Idempotency-Key` is `invalid_request`, and a dry run stores nothing under any key. It is not a promise: another write can come between it and the real write.
 - **Calls.** The body is the arguments, as JSON; an empty body is `null`. A call runs at most one time, with the limits of a call on the socket (see "Calls of server functions"). An unknown function is 404 `unknown_function`; a timeout is 504 `timeout`. A failed call keeps the error form with no `seq`, also when the function wrote before it threw: read the data again.
 - **Files.** The v1 paths call the handlers of `/api/files` (see "Files"), with the owner check and the transport rule of those handlers. The v1 download takes a bearer only: it takes no signed URL, and it gives no anonymous read of a file in a `public` field. Use `/api/files/<id>` for those.
-- **Request ids.** Each answer has the header `X-Request-Id`, with one id for each request. When an error body has `requestId` (an error of a file path), it is the same id.
+- **Request ids.** Each answer has the header `X-Request-Id`, with one id for each request. Each error body with status 500 (`storage`, `server_error` of a read, a write, a call or a file path) has `requestId`, the same id. Give it to the operator: the log line of the fault has it.
 - **The limit of each credential.** Each credential (an API token or a session) has 50 requests a second, with a burst of 200, and at most 16 requests in flight. More is 429 `rate_limited` with `Retry-After: 1`. A request keeps its place until both its work and its answer end; a download keeps it until the last byte. The server tracks at most 10,000 credentials and forgets the one with the oldest last use. The limit is in memory, so it starts empty after a restart. It reads a monotonic time, as the socket does, so a step of the system clock does not change it. It applies to each v1 path, the file paths too.
 - **Bodies.** The body of a `records` path or a `call` path has at most 1 MiB; a larger one is 413 `too_large`, and the server closes the connection. Such a body that does not arrive in 60 s is 408 `request_timeout`. The body of `POST files` has the limits of `POST /api/files` (see "Files"): at most `files.maxUploadMb` (default 100 MiB; a larger file is 413 `too_large` with `limit`), and an upload that sends no data for 30 s is 408 `upload_idle`.
 - **The log line.** The server writes one line for each v1 request, at `info`, with the target `ferrobase::data_api` and the event `data_api`. It has `request_id`, `user`, `credential` (`token:<public id>` or `session:<id>`, never the token text), `route` (a fixed name: `records.query`, `records.get`, `records.aggregate`, `records.write`, `call`, `files.upload`, `files.download`, `unknown` for an unknown path, `method` for a method that the path does not take), `collection` (only when the schema has it), `function`, `status`, `code` and `ms`. It has no body, filter, argument or record. For a download, `ms` ends when the head of the answer goes out.
 
-The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "retryAfter"?}}`. `field` and `reason` come with a refused write (`reason` is the app's code of a `rejected`).
+The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "retryAfter"?, "requestId"?}}`. `field` and `reason` come with a refused write (`reason` is the app's code of a `rejected`). `requestId` comes with a 500.
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call) |
-| 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call whose caller ended while it ran) |
-| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer` |
+| 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
+| 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session) |
 | 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
 | 405 | `method_not_allowed`, with `Allow` |
 | 408 | `request_timeout`, `upload_idle` (`POST files`) |
 | 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
-| 413 | `too_large` |
+| 413 | `too_large` (for `POST files` with `limit`, the most bytes) |
 | 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
-| 429 | `rate_limited`, with `Retry-After: 1` |
-| 500 | `storage`, `server_error` (a fixed message; the log has the cause) |
+| 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
+| 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
 | 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1` |
 | 504 | `timeout` (a call) |
+| 507 | `no_space` (`POST files`: the file store has no space left) |
 
 ### Text from the server is data
 

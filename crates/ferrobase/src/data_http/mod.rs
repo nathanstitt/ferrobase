@@ -392,10 +392,10 @@ async fn checked(
     let joined = run_held(place, move || work(&backend, &user)).await;
     match joined {
         Ok(Ok(answer)) => Ok(json_answer(&answer)),
-        Ok(Err(error)) => Ok(error.response()),
+        Ok(Err(error)) => Ok(error.response_of(request_id)),
         Err(error) => {
-            tracing::error!(target: "ferrobase::data_api", %error, "the work of a data API request stopped");
-            Ok(ApiError::storage().response())
+            tracing::error!(target: "ferrobase::data_api", %error, request_id, "the work of a data API request stopped");
+            Ok(ApiError::storage().response_of(request_id))
         }
     }
 }
@@ -423,7 +423,7 @@ async fn called(
         return Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}"))));
     }
     let request = call::request_of(name, args, request_id, identity);
-    Ok(call::run(place, backend.calls.call(request)).await)
+    Ok(call::run(place, backend.calls.call(request), request_id).await)
 }
 
 /// The rest of a file path after the caller check and the limit (ruling 26): the answer of `files_http`, which does its
