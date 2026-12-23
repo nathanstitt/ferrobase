@@ -478,7 +478,7 @@ The server bundle is the app's server code: for each package that has server cod
 | `--json` | Print the result as one JSON object. |
 | `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. With the flag and the key, the state is `off (option)`. Default: React Compiler runs. |
 | `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. A relative path starts at the current directory, not at `--app`. Default: no cache. See "The React Compiler cache" below. |
-| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
+| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`: CPU time from the start of the entry module, with a wall backstop of two times the limit. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
 
 The command reads no environment variable for React Compiler or for its cache.
 
@@ -4671,12 +4671,12 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
-| Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
-| `before` hooks of one record | 100 ms | `--hook-limit-ms` |
-| `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
-| All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
-| Wall time of all hooks of one transaction, and of all guards of one batch | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
-| Guards of one op | 100 ms | `--guard-limit-ms` |
+| Load of the bundle in one runtime: the CPU time of the runtime thread from the start of the entry module of the first package. A load also ends at a wall backstop of two times the limit, from the same point | 5 s | `--runtime-load-limit-ms` |
+| CPU time of the `before` hooks of one record | 100 ms | `--hook-limit-ms` |
+| CPU time of the `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
+| CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
+| Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
+| CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
@@ -4702,7 +4702,7 @@ A call of a function (`rpc.define`, over the sync socket) takes a route place to
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
-When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+When a hook passes its limit, the client write gets `hook_timeout`. The hook limits count CPU time: the CPU time of the runtime thread while the hook runs, and of the writer thread while it serves the database calls of the hook. The time in which a thread waits for the OS scheduler does not count, so a loaded server does not fail a fast hook. The wall limit for hooks (`--hook-wall-limit-ms`) still ends a hook that blocks or waits. The `error` event names the limit in its field `limit` (`record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or `hook_wall`). Server code that catches the error of a database call in a hook gets the same name in `reason`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
 The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
