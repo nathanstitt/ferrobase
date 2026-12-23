@@ -4,6 +4,7 @@
 //! take the user from the request, with no sign-in, for the tests of the data handles.
 
 mod basic;
+mod bearer;
 mod channels;
 mod follow;
 mod itip;
@@ -18,12 +19,13 @@ pub use itip::{ITIP_PROBE_DECL, ItipProbe};
 pub use rpc::Probes;
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -36,8 +38,8 @@ use ferrobase_packages::manifest::ConfigType;
 use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::peer_handles::PackageHandles;
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
-    WrappedTable,
+    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
+    SettingsDecl, WrappedTable,
 };
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, SeedContext};
 use ferrobase_packages::shared_path::SharedPath;
@@ -117,11 +119,14 @@ pub const DECL: PackageDecl = PackageDecl {
         ListenerDecl { name: "secure", port: 7071, tls: ListenerTls::StartTls },
     ],
     top_level_paths: &["/.well-known/fbtest"],
+    exact_paths: &[],
     capabilities: CapabilitiesDecl { fetch: &[], sql: false },
     has_seed: true,
     // The nine test files that install `fbtest` need no companion (ruling 40 of plan 4e): `fbclient` has the client part.
     client: None,
     wrapped_tables: &[SEALED],
+    // The audit log tests change the title of an item (`crates/ferrobase/tests/audit.rs`).
+    audit: &[AuditDecl { collection: "items", fields: &["title"], parent: None }],
 };
 
 /// The wrapped table `_fbtest_sealed` (ruling 17 of plan mail-1b): each value is sealed with the package label `sealed`
@@ -148,10 +153,13 @@ pub const PUT_PROBE_DECL: PackageDecl = PackageDecl {
     required: &[],
     listeners: &[],
     top_level_paths: &[],
+    exact_paths: &[],
     // Said here, not only inherited: each probe that copies this decl with `..` must have no client part (ruling 40).
     client: None,
     // A probe has no private table, so it has no wrapped table.
     wrapped_tables: &[],
+    // A probe has no collection, so it records none.
+    audit: &[],
     ..DECL
 };
 
@@ -366,10 +374,14 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/write", axum::routing::post(data::write))
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
+            .route("/api/fbtest/data/find", get(data::find))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
+            .route("/api/fbtest/param/{name}", get(param))
+            .route("/.well-known/fbtest/param/{name}", get(param))
             .with_state(cx.clone())
             .merge(basic::routes(cx))
+            .merge(bearer::routes(cx))
             .merge(channels::routes(cx))
             .merge(routing::routes(cx))
             .merge(keys::routes(cx))
@@ -493,6 +505,8 @@ async fn blocking(work: impl FnOnce() -> Result<(), PackageError> + Send + 'stat
 /// The seed of `fbtest`: one item through `put` (owned check, write and mark in one transaction) and one token in its private
 /// table, which no user can write and the seed writes again at each run.
 async fn seed_fbtest(cx: SeedContext) -> Result<(), PackageError> {
+    // The anchor of the run, for the test of the accessors (`seed_rust.rs`).
+    tracing::info!("fbtest seed clock: day {}, utcOffsetMinutes {}", cx.clock_day(), cx.utc_offset_minutes());
     blocking(move || {
         let item = keyed(&cx, "item-1")?;
         let title = format!("seeded:{}", cx.env().as_str());
@@ -841,4 +855,11 @@ async fn labels(State(cx): State<Arc<PackageContext>>) -> Response {
 
 async fn well_known() -> &'static str {
     "fbtest"
+}
+
+/// The path parameter `name`, the route that this router matched, and whether the request has its peer address. A test
+/// reads that the core gives the package router no route parameter and no matched path of an outer route.
+async fn param(Path(name): Path<String>, matched: MatchedPath, request: Request) -> Json<Value> {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().is_some();
+    Json(json!({ "name": name, "matched": matched.as_str(), "peer": peer }))
 }

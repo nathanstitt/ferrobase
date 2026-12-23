@@ -146,7 +146,7 @@ impl Secrets {
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());
-        let written = auth.db.system_write(Vec::new(), move |tx| {
+        let written = auth.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
             let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
             superuser_only(&actor).map_err(|error| kept.refuse(error))?;
             let master = service.master();
@@ -243,7 +243,7 @@ impl Secrets {
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());
-        let written = auth.db.system_write(Vec::new(), move |tx| {
+        let written = auth.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
             let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
             superuser_only(&actor).map_err(|error| kept.refuse(error))?;
             // Sealed on the writer with the key of this moment: a rotation cannot commit between the seal and the write.
@@ -297,7 +297,7 @@ impl Secrets {
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());
-        let written = auth.db.system_write(Vec::new(), move |tx| {
+        let written = auth.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
             let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
             superuser_only(&actor).map_err(|error| kept.refuse(error))?;
             if let Some(error) = not_a_key {
@@ -549,7 +549,7 @@ fn clipped(text: &str) -> String {
 /// items are lines.
 fn merge_item(current: Option<&str>, item: &str, item_key: ItemKey) -> Zeroizing<String> {
     let host = line_key(item, item_key);
-    let mut lines: Vec<&str> = current.map(|text| text.split('\n').collect()).unwrap_or_default();
+    let mut lines: Vec<&str> = current.map_or_default(|text| text.split('\n').collect());
     match lines.iter().position(|line| line_key(line, item_key) == host) {
         Some(at) => lines[at] = item,
         None => lines.push(item),

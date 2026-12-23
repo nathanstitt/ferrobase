@@ -8,7 +8,7 @@ use crate::native_app;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
+use ferrobase_build::dev::{ChangeKind, DevOptions, DevWeb, FileChange, LazyError};
 use ferrobase_build::{
     BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, Diagnostic, NativeOptions, Platform, build_native, build_web,
 };
@@ -30,10 +30,56 @@ struct Fixture {
     _keep: Box<dyn std::any::Any>,
 }
 
+/// Writes `text` to `root/relative` (also for [`fake_package`]). Refuses a target whose real path leaves both the
+/// test's own private temporary directory (see [`write_allowed`]) and Cargo's `CARGO_TARGET_TMPDIR`: a write through a
+/// link into a shared fixture, or into the package store that its files are hard links of, fails here and changes
+/// nothing.
 fn write(root: &Path, relative: &str, text: &str) {
     let file = root.join(relative);
+    assert!(write_allowed(&file), "a test write leaves its private temporary directory: {}", file.display());
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
+}
+
+/// Whether [`write`] may write `file`: its real path is inside the private temporary directory of the test that its
+/// path names (the nearest directory on the path that `ferrobase_testlog::private_tempdir` made: a name that starts
+/// with `.tmp`, mode 0700), or inside `CARGO_TARGET_TMPDIR`. A path that names no such directory is refused.
+fn write_allowed(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let own = file.ancestors().find(|dir| {
+        dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp"))
+            && std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o777 == 0o700)
+    });
+    let Some(own) = own.and_then(|dir| dir.canonicalize().ok()) else { return false };
+    let target_tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).canonicalize().unwrap();
+    stays_in(&own, file) || stays_in(&target_tmp, file)
+}
+
+/// Whether the real path of `file` is inside `base` (a real path): the real path of `file` when it exists, else of its
+/// nearest existing ancestor, so that no directory is made before the check.
+fn stays_in(base: &Path, file: &Path) -> bool {
+    let existing = file.ancestors().find(|path| std::fs::symlink_metadata(path).is_ok()).unwrap();
+    existing.canonicalize().is_ok_and(|real| real.starts_with(base))
+}
+
+/// The guard of [`write`]: a path through a link to another test directory leaves the test's own, also when the file
+/// and its directories do not exist yet; a path with no link stays; a path that names no private temporary directory
+/// (the crate's own files) is refused.
+#[test]
+fn a_test_write_through_a_link_out_of_its_directory_is_refused() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let own = dir.path().canonicalize().unwrap();
+    let shared_dir = ferrobase_testlog::private_tempdir();
+    let shared = shared_dir.path().canonicalize().unwrap().join("react-db");
+    std::fs::create_dir_all(own.join("app/node_modules")).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("package.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&shared, own.join("app/node_modules/react-db")).unwrap();
+    assert!(!write_allowed(&own.join("app/node_modules/react-db/package.json")));
+    assert!(!write_allowed(&own.join("app/node_modules/react-db/new/index.js")));
+    assert!(write_allowed(&own.join("app/node_modules/widget/index.js")));
+    assert!(write_allowed(&own.join("app/index.tsx")));
+    assert!(!write_allowed(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/x.js")));
 }
 
 /// An app for `mode`, where `@ferrobase/client/schema` resolves from the app.
@@ -75,6 +121,10 @@ fn package(root: &Path, name: &str, schema: bool, peers: &[&str]) -> ClientPacka
         native_modules: Vec::new(),
         schema: schema.then(|| "schema.ts".into()),
         required_peers: peers.iter().map(|p| (*p).to_string()).collect(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: BTreeMap::new(),
         config_bools: Vec::new(),
     }
@@ -651,16 +701,7 @@ async fn a_linked_package_gets_the_one_copy_packages_of_the_app() {
             write(root, "node_modules/@ferrobase/client/index.js", "export const marker = 'MARKER_APP_CLIENT'\n");
             fake_package(root, "@tanstack/db", "MARKER_APP_DB");
         } else {
-            // The fixture's `@tanstack` is a link to the fixture's own directory: a directory of links here, so that the
-            // stand-in does not go into the fixture.
-            let tanstack = root.join("node_modules/@tanstack");
-            let real = std::fs::canonicalize(&tanstack).unwrap();
-            std::fs::remove_file(&tanstack).unwrap();
-            std::fs::create_dir(&tanstack).unwrap();
-            for entry in std::fs::read_dir(&real).unwrap() {
-                let entry = entry.unwrap();
-                std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
-            }
+            tanstack_links(root, "react-db");
         }
         fake_package(root, "@tanstack/react-db", "MARKER_APP_REACT_DB");
         let outside = ferrobase_testlog::private_tempdir();
@@ -780,4 +821,666 @@ async fn two_copies_of_a_one_copy_package_stop_the_build() {
             assert!(!message.contains(root.to_str().unwrap()), "{mode:?}: {message}");
         }
     }
+}
+
+/// A dual package `name` at `dir`: `main` is CommonJS, `module` and the `import` condition are ESM, for `.` and
+/// `./sub` (which also has an `index.js`). Each file exports its own marker: `MARKER_<tag>_ESM`, `MARKER_<tag>_CJS`,
+/// `MARKER_SUB_ESM`, `MARKER_SUB_CJS` and `MARKER_SUB_INDEX`.
+fn dual_package(dir: &Path, name: &str, tag: &str) {
+    write(
+        dir,
+        "package.json",
+        &format!(
+            "{{\"name\": \"{name}\", \"main\": \"cjs.cjs\", \"module\": \"esm.js\", \"exports\": {{\".\": {{\"import\": \"./esm.js\", \"require\": \"./cjs.cjs\"}}, \
+             \"./sub\": {{\"import\": \"./sub/esm.js\", \"require\": \"./sub/cjs.cjs\"}}}}}}"
+        ),
+    );
+    write(dir, "esm.js", &format!("export const marker = 'MARKER_{tag}_ESM'\n"));
+    write(dir, "cjs.cjs", &format!("module.exports = {{ marker: 'MARKER_{tag}_CJS' }}\n"));
+    write(dir, "sub/esm.js", "export const marker = 'MARKER_SUB_ESM'\n");
+    write(dir, "sub/cjs.cjs", "module.exports = { marker: 'MARKER_SUB_CJS' }\n");
+    write(dir, "sub/index.js", "export const marker = 'MARKER_SUB_INDEX'\n");
+}
+
+/// A stand-in npm package `name` of the app whose module imports `import` bare and exports `marker` with it.
+fn bare_user(root: &Path, name: &str, import: &str, marker: &str) {
+    fake_package(root, name, marker);
+    write(
+        &root.join("node_modules").join(name),
+        "index.js",
+        &format!("import * as dep from '{import}'\nexport const marker = ['{marker}', dep]\n"),
+    );
+}
+
+/// The native fixture's `node_modules/@tanstack` is a link to the fixture's own directory, and the files of its packages
+/// are hard links into the package manager's store: a write through the link changes the store for each app on the
+/// machine. This makes it a directory of links to each package but `stand_in` (which the test writes as a new
+/// directory). The fixture's route `live` needs the real TanStack packages, which a stand-in replaces: it goes too.
+fn tanstack_links(root: &Path, stand_in: &str) {
+    std::fs::remove_file(root.join("app/live.tsx")).unwrap();
+    let tanstack = root.join("node_modules/@tanstack");
+    let real = std::fs::canonicalize(&tanstack).unwrap();
+    std::fs::remove_file(&tanstack).unwrap();
+    std::fs::create_dir(&tanstack).unwrap();
+    for entry in std::fs::read_dir(&real).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != stand_in {
+            std::os::unix::fs::symlink(entry.path(), tanstack.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// An app for `mode` whose tsconfig has the alias `~/*` and the `paths` entry `alias` (none when empty), and whose
+/// `app/index.tsx` imports `import` and the stand-in package `user`. On native the fixture's `@tanstack` becomes a
+/// directory of links, so that no stand-in goes into the fixture.
+fn alias_app(mode: Mode, alias: &str, import: &str, user: &str) -> Fixture {
+    let fixture = app(mode);
+    let root = &fixture.root;
+    if matches!(mode, Mode::Web | Mode::DevWeb) {
+        fake_react(root, "APP");
+    } else {
+        tanstack_links(root, "react-db");
+    }
+    let alias = if alias.is_empty() { String::new() } else { format!(", {alias}") };
+    write(root, "tsconfig.json", &format!("{{\"compilerOptions\": {{\"paths\": {{\"~/*\": [\"./*\"]{alias}}}}}}}"));
+    write(
+        root,
+        "app/index.tsx",
+        &format!(
+            "import * as dep from '{import}'\nimport {{ marker }} from '{user}'\nexport default function Page() {{ return JSON.stringify([dep, marker]) }}\n"
+        ),
+    );
+    fixture
+}
+
+/// The text of a build of `root` for `mode`, or why it failed.
+async fn alias_build(mode: Mode, root: &Path) -> Result<String, String> {
+    run(mode, root, Vec::new(), "").await.map_err(|errors| format!("the build failed: {errors:#?}"))
+}
+
+/// Exactly one of `markers` is in `text`.
+fn one_of(text: &str, markers: &[&str]) -> Result<(), String> {
+    let found: Vec<&&str> = markers.iter().filter(|marker| text.contains(**marker)).collect();
+    if found.len() == 1 { Ok(()) } else { Err(format!("want one of {markers:?}, found {found:?}")) }
+}
+
+/// Case (a) of the G47 test: `@tanstack/db` by the example's alias and from `@tanstack/react-db`.
+async fn tanstack_case(mode: Mode) -> Result<(), String> {
+    let alias = "\"@tanstack/db\": [\"./node_modules/@tanstack/db\"]";
+    let mut texts = Vec::new();
+    for with_alias in [true, false] {
+        let fixture = alias_app(mode, if with_alias { alias } else { "" }, "@tanstack/db", "@tanstack/react-db");
+        let root = &fixture.root;
+        if matches!(mode, Mode::Web | Mode::DevWeb) {
+            dual_package(&root.join("node_modules/@tanstack/db"), "@tanstack/db", "DB");
+        }
+        bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+        texts.push(alias_build(mode, root).await?);
+    }
+    if matches!(mode, Mode::Web | Mode::DevWeb) {
+        return if texts[0].contains("MARKER_DB_ESM") && !texts[0].contains("MARKER_DB_CJS") {
+            Ok(())
+        } else {
+            Err("want MARKER_DB_ESM and no MARKER_DB_CJS".to_string())
+        };
+    }
+    // The call of `InvalidSourceError` ("Invalid source for live query") to its coded message, once in each build of
+    // TanStack DB: a production build drops the message's text.
+    let [with_alias, without] = [&texts[0], &texts[1]].map(|text| text.matches("codedMessage(44,").count());
+    if with_alias == without && without > 0 {
+        Ok(())
+    } else {
+        Err(format!("TanStack DB's InvalidSourceError is {with_alias} times with the alias, {without} times without"))
+    }
+}
+
+/// Case (b): a subpath alias, `fx-dual/sub`, and a bare import of it from a package.
+async fn subpath_case(mode: Mode) -> Result<(), String> {
+    let fixture = alias_app(mode, "\"fx-dual/sub\": [\"./node_modules/fx-dual/sub\"]", "fx-dual/sub", "fx-user");
+    let root = &fixture.root;
+    dual_package(&root.join("node_modules/fx-dual"), "fx-dual", "FX");
+    bare_user(root, "fx-user", "fx-dual/sub", "MARKER_FX_USER");
+    let text = alias_build(mode, root).await?;
+    one_of(&text, &["MARKER_SUB_ESM", "MARKER_SUB_INDEX", "MARKER_SUB_CJS"])?;
+    if text.contains("MARKER_SUB_ESM") { Ok(()) } else { Err("want MARKER_SUB_ESM".to_string()) }
+}
+
+/// Case (c), a guard: a package with no `exports`; the alias and the bare import read the same main fields.
+async fn plain_case(mode: Mode) -> Result<(), String> {
+    let fixture = alias_app(mode, "\"fx-plain\": [\"./node_modules/fx-plain\"]", "fx-plain", "fx-plain-user");
+    let root = &fixture.root;
+    let plain = root.join("node_modules/fx-plain");
+    write(&plain, "package.json", "{\"name\": \"fx-plain\", \"main\": \"main.js\", \"module\": \"module.js\"}");
+    write(&plain, "main.js", "export const marker = 'MARKER_PLAIN_MAIN'\n");
+    write(&plain, "module.js", "export const marker = 'MARKER_PLAIN_MODULE'\n");
+    bare_user(root, "fx-plain-user", "fx-plain", "MARKER_PLAIN_USER");
+    one_of(&alias_build(mode, root).await?, &["MARKER_PLAIN_MAIN", "MARKER_PLAIN_MODULE"])
+}
+
+/// Case (d): a workspace member outside the app, linked as `node_modules/@acme/ui`.
+async fn member_case(mode: Mode) -> Result<(), String> {
+    let fixture = alias_app(mode, "\"@acme/ui\": [\"./node_modules/@acme/ui\"]", "@acme/ui", "ui-user");
+    let root = &fixture.root;
+    let outside = ferrobase_testlog::private_tempdir();
+    let member = outside.path().canonicalize().unwrap().join("ui");
+    dual_package(&member, "@acme/ui", "UI");
+    std::fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+    std::os::unix::fs::symlink(&member, root.join("node_modules/@acme/ui")).unwrap();
+    bare_user(root, "ui-user", "@acme/ui", "MARKER_UI_USER");
+    one_of(&alias_build(mode, root).await?, &["MARKER_UI_ESM", "MARKER_UI_CJS"])
+}
+
+/// G47: a tsconfig alias to a package DIRECTORY (`"@tanstack/db": ["./node_modules/@tanstack/db"]`, as the example had)
+/// gives the file that a bare import of the package gives: the `exports` entry, not the main fields, so a dual package
+/// has one copy in the bundle. Cases: (a) TanStack DB (web: a dual stand-in; native: the fixture's real package, whose
+/// `InvalidSourceError` must be in the bundle as many times as in the same app with no alias), (b) a subpath alias, (c) a package
+/// with no `exports` (a guard), (d) a linked workspace member.
+#[tokio::test]
+async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import() {
+    let mut failing = Vec::new();
+    for mode in WITH_DEV {
+        for case in ['a', 'b', 'c', 'd'] {
+            let result = match case {
+                'a' => tanstack_case(mode).await,
+                'b' => subpath_case(mode).await,
+                'c' => plain_case(mode).await,
+                _ => member_case(mode).await,
+            };
+            if let Err(why) = result {
+                failing.push((mode, case, why));
+            }
+        }
+    }
+    let pairs: Vec<(Mode, char)> = failing.iter().map(|(mode, case, _)| (*mode, *case)).collect();
+    assert!(failing.is_empty(), "the alias gave another file than the bare import (mode, case): {pairs:?}\n{failing:#?}");
+}
+
+/// A stand-in `@tanstack/db` with the layout of the real one: `main` is `dist/cjs/index.cjs`, `module` and the `import`
+/// condition are `dist/esm/index.js`. The `exports` map has `import` before `require`, as the real one has. On the web
+/// the resolver adds `import` for an import and `require` for a `require()`, so a `require()` gets the CommonJS file.
+fn dual_tanstack_db(root: &Path) {
+    let db = root.join("node_modules/@tanstack/db");
+    write(
+        &db,
+        "package.json",
+        "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \"module\": \"dist/esm/index.js\", \
+         \"exports\": {\".\": {\"import\": \"./dist/esm/index.js\", \"require\": \"./dist/cjs/index.cjs\"}}}",
+    );
+    write(&db, "dist/esm/index.js", "export const marker = 'MARKER_DB_ESM'\n");
+    write(&db, "dist/cjs/index.cjs", "module.exports = { marker: 'MARKER_DB_CJS' }\n");
+}
+
+/// G47, R3: the backstop compares the files of each entry of a one-copy package. Two files of `@tanstack/db` stop the
+/// build with `client_package_two_copies`, which names both files and both importers: (a) a tsconfig alias to the
+/// package's CommonJS file next to a bare import (the `import` file), (b) a `require()` and an `import` of the dual
+/// package (on the web, where a `require()` takes the `require` condition). Twin: the
+/// same apps with neither the alias nor the `require()` build.
+#[tokio::test]
+async fn two_files_of_one_copy_package_stop_the_build() {
+    let mut took_two = Vec::new();
+    for mode in WITH_DEV {
+        for shape in ['a', 'b'] {
+            for twin in [false, true] {
+                let alias =
+                    if shape == 'a' && !twin { "\"@tanstack/db\": [\"./node_modules/@tanstack/db/dist/cjs/index.cjs\"]" } else { "" };
+                let user = if shape == 'b' && !twin { "fx-cjs-user" } else { "@tanstack/react-db" };
+                let fixture = alias_app(mode, alias, "@tanstack/db", "@tanstack/react-db");
+                let root = &fixture.root;
+                if matches!(mode, Mode::Web | Mode::DevWeb) {
+                    dual_tanstack_db(root);
+                }
+                bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+                if user == "fx-cjs-user" {
+                    let cjs_user = root.join("node_modules/fx-cjs-user");
+                    write(&cjs_user, "package.json", "{\"name\": \"fx-cjs-user\", \"main\": \"index.cjs\"}");
+                    write(&cjs_user, "index.cjs", "module.exports = require('@tanstack/db')\n");
+                    write(
+                        root,
+                        "app/index.tsx",
+                        "import { marker } from '@tanstack/react-db'\nimport * as cjs from 'fx-cjs-user'\n\
+                         export default function Page() { return JSON.stringify([marker, cjs]) }\n",
+                    );
+                }
+                let result = run(mode, root, Vec::new(), "").await;
+                if twin {
+                    result.unwrap_or_else(|errors| panic!("{mode:?} {shape}: the twin failed: {errors:#?}"));
+                    continue;
+                }
+                let errors = match result {
+                    Ok(text) => {
+                        let markers: Vec<&str> = ["MARKER_DB_ESM", "MARKER_DB_CJS"].into_iter().filter(|m| text.contains(m)).collect();
+                        took_two.push((mode, shape, markers));
+                        continue;
+                    }
+                    Err(errors) => errors,
+                };
+                let importer = if shape == 'a' { "app/index.tsx" } else { "node_modules/fx-cjs-user/index.cjs" };
+                assert_first(
+                    mode,
+                    &errors,
+                    "client_package_two_copies",
+                    &["@tanstack/db", "dist/cjs/index.cjs", "dist/esm/index.js", importer, "node_modules/@tanstack/react-db/index.js"],
+                );
+                let message = &errors[0].message;
+                assert!(!message.contains(root.to_str().unwrap()), "{mode:?} {shape}: {message}");
+            }
+        }
+    }
+    assert!(took_two.is_empty(), "the build took two files of one entry (mode, shape): {took_two:?}");
+}
+
+/// G47, R3: three files of one entry, and the message names all of them, each with its importer, in the order of their
+/// names. `app/index.tsx` takes a file alias (`dist/umd/index.js`), the stand-in `@tanstack/react-db` imports the
+/// package (`dist/esm/index.js`), and `fx-cjs-user` requires it (`dist/cjs/index.cjs`). A dev web session compiles the
+/// route lazily (no `build_end`), and its message is the same as the build's.
+#[tokio::test]
+async fn three_files_of_one_copy_package_give_one_message() {
+    let mut messages = BTreeMap::new();
+    for mode in [Mode::Web, Mode::DevWeb] {
+        let fixture =
+            alias_app(mode, "\"@tanstack/db\": [\"./node_modules/@tanstack/db/dist/umd/index.js\"]", "@tanstack/db", "@tanstack/react-db");
+        let root = &fixture.root;
+        dual_tanstack_db(root);
+        write(&root.join("node_modules/@tanstack/db"), "dist/umd/index.js", "export const marker = 'MARKER_DB_UMD'\n");
+        bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+        let cjs_user = root.join("node_modules/fx-cjs-user");
+        write(&cjs_user, "package.json", "{\"name\": \"fx-cjs-user\", \"main\": \"index.cjs\"}");
+        write(&cjs_user, "index.cjs", "module.exports = require('@tanstack/db')\n");
+        write(
+            root,
+            "app/index.tsx",
+            "import * as db from '@tanstack/db'\nimport { marker } from '@tanstack/react-db'\nimport * as cjs from 'fx-cjs-user'\n\
+             export default function Page() { return JSON.stringify([db, marker, cjs]) }\n",
+        );
+        let Err(errors) = run(mode, root, Vec::new(), "").await else { panic!("{mode:?}: the build took three files of one entry") };
+        let want = "node_modules/@tanstack/db/dist/cjs/index.cjs (imported by node_modules/fx-cjs-user/index.cjs) and \
+                    node_modules/@tanstack/db/dist/esm/index.js (imported by node_modules/@tanstack/react-db/index.js) and \
+                    node_modules/@tanstack/db/dist/umd/index.js (imported by app/index.tsx)";
+        assert_first(mode, &errors, "client_package_two_copies", &["@tanstack/db", want]);
+        messages.insert(format!("{mode:?}"), errors[0].message.clone());
+    }
+    let texts: std::collections::BTreeSet<&String> = messages.values().collect();
+    assert_eq!(texts.len(), 1, "the build and the dev compile gave other messages: {messages:#?}");
+}
+
+/// G47, in a dev session: the package entry of an alias follows a change of the package. A package of the app
+/// (`lib/ui`, not in `node_modules`) renames its `exports` file between two builds; the next build takes the new file,
+/// with no error (a resolver cache kept from the first build would give the old file, which no longer exists).
+#[tokio::test]
+async fn a_dev_build_takes_the_new_exports_file_of_an_aliased_package() {
+    let fixture = alias_app(Mode::DevNative, "\"@acme/ui\": [\"./lib/ui\"]", "@acme/ui", "ui-user");
+    let root = &fixture.root;
+    let ui = root.join("lib/ui");
+    write(&ui, "package.json", "{\"name\": \"@acme/ui\", \"main\": \"main.js\", \"exports\": {\".\": \"./a.js\"}}");
+    write(&ui, "main.js", "export const marker = 'MARKER_UI_MAIN'\n");
+    write(&ui, "a.js", "export const marker = 'MARKER_UI_A'\n");
+    // The stand-in `ui-user` of `alias_app` imports `@acme/ui` bare, which only the alias resolves: the route alone.
+    write(root, "app/index.tsx", "import * as dep from '@acme/ui'\nexport default function Page() { return JSON.stringify([dep]) }\n");
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    assert!(text.contains("MARKER_UI_A") && !text.contains("MARKER_UI_MAIN"), "the first build did not take the exports file");
+    write(&ui, "b.js", "export const marker = 'MARKER_UI_B'\n");
+    write(&ui, "package.json", "{\"name\": \"@acme/ui\", \"main\": \"main.js\", \"exports\": {\".\": \"./b.js\"}}");
+    std::fs::remove_file(ui.join("a.js")).unwrap();
+    write(root, "app/index.tsx", "import * as dep from '@acme/ui'\nexport default function Page() { return JSON.stringify([dep, 2]) }\n");
+    let changes = [
+        FileChange { path: ui.join("b.js"), kind: ChangeKind::Create },
+        FileChange { path: ui.join("package.json"), kind: ChangeKind::Update },
+        FileChange { path: ui.join("a.js"), kind: ChangeKind::Delete },
+        FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+    ];
+    let task = dev.change(&changes).await;
+    let result = task.build.map(|_| ());
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    dev.close().await.unwrap();
+    result.unwrap_or_else(|errors| panic!("the build after the rename failed: {errors:#?}"));
+    assert!(text.contains("MARKER_UI_B"), "the build after the rename did not take the new exports file");
+}
+
+/// G47, in a dev session: the one-copy backstop follows a change of a one-copy package. The dual stand-in `@tanstack/db`
+/// renames its `import` file between two builds; the next build takes the new file with no `client_package_two_copies`
+/// (a file map kept from the first build would hold the old file as a second file of the entry).
+#[tokio::test]
+async fn a_dev_build_takes_the_new_entry_file_of_a_one_copy_package() {
+    let fixture = alias_app(Mode::DevNative, "", "@tanstack/db", "@tanstack/react-db");
+    let root = &fixture.root;
+    // `alias_app` made `node_modules/@tanstack` a directory of links: the stand-in replaces the link, not the fixture.
+    std::fs::remove_file(root.join("node_modules/@tanstack/db")).unwrap();
+    dual_tanstack_db(root);
+    bare_user(root, "@tanstack/react-db", "@tanstack/db", "MARKER_APP_REACT_DB");
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    assert!(text.contains("MARKER_DB_ESM"), "the first build did not take the import file");
+    let db = root.join("node_modules/@tanstack/db");
+    write(&db, "dist/esm/next.js", "export const marker = 'MARKER_DB_NEXT'\n");
+    write(
+        &db,
+        "package.json",
+        "{\"name\": \"@tanstack/db\", \"main\": \"dist/cjs/index.cjs\", \
+         \"exports\": {\".\": {\"import\": \"./dist/esm/next.js\", \"require\": \"./dist/cjs/index.cjs\"}}}",
+    );
+    std::fs::remove_file(db.join("dist/esm/index.js")).unwrap();
+    write(
+        root,
+        "app/index.tsx",
+        "import * as dep from '@tanstack/db'\nimport { marker } from '@tanstack/react-db'\n\
+         export default function Page() { return JSON.stringify([dep, marker, 2]) }\n",
+    );
+    let changes = [
+        FileChange { path: db.join("dist/esm/next.js"), kind: ChangeKind::Create },
+        FileChange { path: db.join("package.json"), kind: ChangeKind::Update },
+        FileChange { path: db.join("dist/esm/index.js"), kind: ChangeKind::Delete },
+        FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+    ];
+    let task = dev.change(&changes).await;
+    let result = task.build.map(|_| ());
+    let text = dev.bundle().await.unwrap().build_text.to_string();
+    dev.close().await.unwrap();
+    result.unwrap_or_else(|errors| panic!("the build after the rename failed: {errors:#?}"));
+    assert!(text.contains("MARKER_DB_NEXT"), "the build after the rename did not take the new import file");
+}
+
+/// G47, in a dev session: an edit that brings in an npm package with its own copy of `@tanstack/db` stops the task.
+/// The scan after the edit resolves only the changed and new modules: the app's copy was resolved by an unchanged
+/// route (`app/db-user.tsx`), so the backstop must keep the roots of the session over a partial scan.
+#[tokio::test]
+async fn a_dev_edit_that_brings_in_a_nested_copy_stops_the_task() {
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(
+        root,
+        "app/db-user.tsx",
+        "import * as db from '@tanstack/db'\nexport default function DbUser() { return String(Object.keys(db).length) }\n",
+    );
+    write(root, "app/index.tsx", "export default function Page() { return 'MARKER_HOME' }\n");
+    fake_package(root, "widget", "MARKER_WIDGET");
+    let widget = root.join("node_modules/widget");
+    write(&widget, "index.js", "import * as db from '@tanstack/db'\nexport const marker = ['MARKER_WIDGET', db]\n");
+    fake_package(&widget, "@tanstack/db", "MARKER_OWN_COPY");
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    write(root, "app/index.tsx", "import { marker } from 'widget'\nexport default function Page() { return String(marker) }\n");
+    let task = dev.change(&[FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update }]).await;
+    dev.close().await.unwrap();
+    let errors = task.build.err().unwrap_or_else(|| panic!("the task took two copies"));
+    assert_first(Mode::DevNative, &errors, "client_package_two_copies", &["@tanstack/db", "node_modules/widget/node_modules/@tanstack/db"]);
+}
+
+/// G47, dev web: the roots of the one-copy backstop live as long as the session's engine. A route compiled lazily
+/// resolves the app's `@tanstack/db`; a change task and the compile itself queue partial scans; a later route brings in
+/// an npm package with its own copy, and its compile stops with `client_package_two_copies`. A partial scan resolves
+/// only the changed and new modules, so roots that it emptied would miss the first copy.
+#[tokio::test]
+async fn a_dev_route_that_brings_in_a_nested_copy_after_other_scans_stops() {
+    let fixture = app(Mode::DevWeb);
+    let root = &fixture.root;
+    fake_react(root, "APP");
+    fake_package(root, "@tanstack/db", "MARKER_APP_DB");
+    fake_package(root, "widget", "MARKER_WIDGET");
+    let widget = root.join("node_modules/widget");
+    write(&widget, "index.js", "import * as db from '@tanstack/db'\nexport const marker = ['MARKER_WIDGET', db]\n");
+    fake_package(&widget, "@tanstack/db", "MARKER_OWN_COPY");
+    write(root, "app/a.tsx", "import * as db from '@tanstack/db'\nexport default function A() { return String(Object.keys(db).length) }\n");
+    write(root, "app/b.tsx", "import { marker } from 'widget'\nexport default function B() { return String(marker) }\n");
+    let (dev, first) = DevWeb::start(root, DevOptions::default()).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("the first build failed: {errors:#?}"));
+    dev.register_client("c1").await;
+    let a = dev.lazy("app/a.tsx?rolldown-lazy=1", "c1").await;
+    write(root, "app/index.tsx", "export default function Page() { return 'MARKER_SHELL_HOME_2' }\n");
+    let task = dev.change(&[FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update }]).await;
+    let b = dev.lazy("app/b.tsx?rolldown-lazy=1", "c1").await;
+    dev.close().await.unwrap();
+    assert!(a.is_ok(), "the route a failed");
+    task.build.unwrap_or_else(|errors| panic!("the change failed: {errors:#?}"));
+    let Err(LazyError::Failed(errors)) = b else { panic!("the route b took a second copy") };
+    assert_first(Mode::DevWeb, &errors, "client_package_two_copies", &["@tanstack/db", "node_modules/widget/node_modules/@tanstack/db"]);
+}
+
+/// NB-2: a value import and a `const` of its name.
+const DUP_IMPORT: &str = "import { a } from './x'\nconst a = 1\nexport const marker = ['MARKER_DUP', a]\n";
+/// NB-2: two functions of one name in a module.
+const DUP_FUNCTION: &str =
+    "export const marker = 'MARKER_TWICE'\nfunction g() { return 1 }\nfunction g() { return 2 }\nexport const v = g()\n";
+
+/// NB-2: an app for `mode` whose route shows `marker` of `lib/dup`, with a `lib/x.ts` that exports `a`, and then `files`.
+fn dup_app(mode: Mode, files: &[(&str, &str)]) -> Fixture {
+    let fixture = app(mode);
+    write(
+        &fixture.root,
+        "app/index.tsx",
+        "import { marker } from '../lib/dup'\nexport default function Page() { return String(marker) }\n",
+    );
+    write(&fixture.root, "lib/x.ts", "export const a = 2\n");
+    for (path, text) in files {
+        write(&fixture.root, path, text);
+    }
+    fixture
+}
+
+/// NB-2: why `result` does not stop with `duplicate_declaration` at `file:line:column` as its first diagnostic, with
+/// each of `says` in its message; `None` when it does.
+fn not_duplicate(result: &Result<String, Vec<Diagnostic>>, file: &str, line: usize, column: usize, says: &[&str]) -> Option<String> {
+    let Err(errors) = result else { return Some("build passed".to_string()) };
+    let Some(first) = errors.first() else { return Some("no diagnostic".to_string()) };
+    let place = (first.code.as_str(), first.file.as_deref(), first.line, first.column);
+    if place != ("duplicate_declaration", Some(file), Some(line), Some(column)) || !says.iter().all(|text| first.message.contains(text)) {
+        return Some(format!("{errors:#?}"));
+    }
+    None
+}
+
+/// NB-2: why `result` is not a build whose text holds `marker`; `None` when it is.
+fn not_built_with(result: &Result<String, Vec<Diagnostic>>, marker: &str) -> Option<String> {
+    match result {
+        Ok(text) if text.contains(marker) => None,
+        Ok(_) => Some(format!("the build has no {marker}")),
+        Err(errors) => Some(format!("{errors:#?}")),
+    }
+}
+
+/// NB-2, Metro's rule: a TypeScript module that declares a name twice where Babel refuses it stops the build, web and
+/// native, production and dev, with the file, line and column of the second declaration and the place of the first.
+#[tokio::test]
+async fn a_module_that_declares_an_import_name_again_stops_the_build() {
+    let cases = [("import", DUP_IMPORT, 2, 7, "line 1, column 10"), ("function", DUP_FUNCTION, 3, 10, "line 2, column 10")];
+    let mut failing = Vec::new();
+    for mode in WITH_DEV {
+        for (case, text, line, column, first) in cases {
+            let fixture = dup_app(mode, &[("lib/dup.ts", text)]);
+            let result = run(mode, &fixture.root, Vec::new(), "").await;
+            if let Some(why) = not_duplicate(&result, "lib/dup.ts", line, column, &[first]) {
+                failing.push(format!("{mode:?} {case}: {why}"));
+            }
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// NB-2, R1: React Compiler prints a compiled module again, so the check reads the module as written: the place is the
+/// line and column of the file. The twin builds prove that the compiler compiles this page.
+#[tokio::test]
+async fn a_compiled_component_with_a_duplicate_names_its_place_in_the_source() {
+    let page = "\nexport default function Page({ n }: { n: number }) {\n    const [v] = [n * 2]\n    return <>{v}</>\n}\n\n";
+    let no_memo = page.replace("{\n    const [v]", "{\n    'use no memo'\n    const [v]");
+    let mut compiled = Vec::new();
+    for text in [page.to_string(), no_memo] {
+        let fixture = app(Mode::Native);
+        write(&fixture.root, "app/index.tsx", &text);
+        let out = ferrobase_testlog::private_tempdir();
+        let output = build_native(&fixture.root, &out.path().join("native"), &native_options(CompileWatch::default())).await.unwrap();
+        compiled.push(output.react_compiler.compiled_files);
+    }
+    assert_eq!(compiled[0], compiled[1] + 1, "React Compiler does not compile the page: {compiled:?}");
+
+    let source = format!("import {{ a }} from '../lib/x'\n{page}const a = 1\nexport const b = a\n");
+    let mut failing = Vec::new();
+    for mode in [Mode::Native, Mode::DevNative] {
+        let fixture = dup_app(mode, &[("app/index.tsx", &source)]);
+        let result = run(mode, &fixture.root, Vec::new(), "").await;
+        if let Some(why) = not_duplicate(&result, "app/index.tsx", 8, 7, &["line 1, column 10"]) {
+            failing.push(format!("{mode:?}: {why}"));
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// NB-2, R1: the worklets step strips TypeScript (and elides an import) before Rolldown parses the module, so the check
+/// reads the module as written: the duplicate that the strip hides stops the build, and the enum that the strip makes a
+/// `var` still builds, as in Babel.
+#[tokio::test]
+async fn a_worklets_module_is_judged_as_written() {
+    let refused = "import { a } from './x'\nconst a = 1\nexport function f() { 'worklet'; return a }\nexport const marker = 'MARKER_WK'\n";
+    let accepted =
+        "import { a } from './x'\nenum a { A }\nexport function f() { 'worklet'; return 1 }\nexport const marker = ['MARKER_WK_OK', a]\n";
+    let mut failing = Vec::new();
+    for mode in [Mode::Native, Mode::DevNative] {
+        let fixture = dup_app(mode, &[("lib/dup.ts", refused)]);
+        let result = run(mode, &fixture.root, Vec::new(), "").await;
+        if let Some(why) = not_duplicate(&result, "lib/dup.ts", 2, 7, &["line 1, column 10"]) {
+            failing.push(format!("{mode:?} refused: {why}"));
+        }
+        let fixture = dup_app(mode, &[("lib/dup.ts", accepted)]);
+        if let Some(why) = not_built_with(&run(mode, &fixture.root, Vec::new(), "").await, "MARKER_WK_OK") {
+            failing.push(format!("{mode:?} accepted: {why}"));
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// NB-2, R2: a JavaScript module is left to Oxc, which refuses the same duplicate as a syntax error.
+#[tokio::test]
+async fn a_javascript_module_with_the_same_duplicate_is_still_a_syntax_error() {
+    let index = "import { marker } from '../lib/dup.js'\nexport default function Page() { return String(marker) }\n";
+    for mode in WITH_DEV {
+        let fixture = dup_app(mode, &[("app/index.tsx", index), ("lib/dup.js", DUP_IMPORT)]);
+        let Err(errors) = run(mode, &fixture.root, Vec::new(), "").await else { panic!("{mode:?}: the build passed") };
+        let first = &errors[0];
+        // Oxc's place is the first declaration (the import), where this check names the second.
+        assert_eq!(
+            (first.code.as_str(), first.file.as_deref(), first.line),
+            ("syntax_error", Some("lib/dup.js"), Some(1)),
+            "{mode:?}: {errors:#?}"
+        );
+        assert!(errors.iter().all(|e| e.code != "duplicate_declaration"), "{mode:?}: {errors:#?}");
+    }
+}
+
+/// NB-2: what Babel accepts still builds: an import and a type of one name, a type-only import and a `const`, an overload.
+#[tokio::test]
+async fn what_babel_accepts_still_builds() {
+    let dup = "import { a, type t } from './x'\ntype a = number\nconst t = 1\nfunction f(): void\nfunction f() {}\n\
+               export const marker = ['MARKER_OK', t, f]\n";
+    let mut failing = Vec::new();
+    for mode in WITH_DEV {
+        let fixture = dup_app(mode, &[("lib/dup.ts", dup), ("lib/x.ts", "export const a = 2\nexport type t = string\n")]);
+        if let Some(why) = not_built_with(&run(mode, &fixture.root, Vec::new(), "").await, "MARKER_OK") {
+            failing.push(format!("{mode:?}: {why}"));
+        }
+    }
+    assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// The text of each lazy route of a dev web session, as [`run`] reads them, or the diagnostics of the first that fails.
+async fn lazy_text(dev: &DevWeb) -> Result<String, Vec<Diagnostic>> {
+    let mut text = String::new();
+    for id in dev.lazy_ids() {
+        match dev.lazy(&id, "c1").await {
+            Ok(chunk) => text.push_str(&chunk.code),
+            Err(LazyError::Failed(errors)) => return Err(errors),
+            Err(LazyError::Unknown) => panic!("{id}: the id of a route is unknown"),
+        }
+    }
+    Ok(text)
+}
+
+/// NB-2, in a dev session: the module that stopped the build with `duplicate_declaration` builds after the edit that
+/// fixes it (the check judges each transform of the module again).
+#[tokio::test]
+async fn a_dev_edit_that_fixes_a_duplicate_builds() {
+    let fixed = "import { a } from './x'\nexport const marker = ['MARKER_DUP', a]\n";
+
+    let fixture = dup_app(Mode::DevNative, &[("lib/dup.ts", DUP_IMPORT)]);
+    let root = &fixture.root;
+    let (dev, first) = DevNative::start(root, options(Platform::Ios)).await.unwrap();
+    let before = first.build.map(|_| String::new());
+    write(root, "lib/dup.ts", fixed);
+    let task = dev.change(&[FileChange { path: root.join("lib/dup.ts"), kind: ChangeKind::Update }]).await;
+    let after = match task.build {
+        Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+    let native = (before, after);
+
+    let fixture = dup_app(Mode::DevWeb, &[("lib/dup.ts", DUP_IMPORT)]);
+    let root = &fixture.root;
+    let (dev, first) = DevWeb::start(root, DevOptions::default()).await.unwrap();
+    first.build.unwrap_or_else(|errors| panic!("DevWeb: the first build failed: {errors:#?}"));
+    dev.register_client("c1").await;
+    let before = lazy_text(&dev).await;
+    write(root, "lib/dup.ts", fixed);
+    let task = dev.change(&[FileChange { path: root.join("lib/dup.ts"), kind: ChangeKind::Update }]).await;
+    let after = match task.build {
+        Ok(_) => lazy_text(&dev).await,
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    for (mode, (before, after)) in [(Mode::DevNative, native), (Mode::DevWeb, (before, after))] {
+        if let Some(why) = not_duplicate(&before, "lib/dup.ts", 2, 7, &["line 1, column 10"]) {
+            panic!("{mode:?}, before the edit: {why}");
+        }
+        if let Some(why) = not_built_with(&after, "MARKER_DUP") {
+            panic!("{mode:?}, after the edit: {why}");
+        }
+    }
+}
+
+/// NB-2, R1 in a dev session with Fast Refresh: the dev footer (`import.meta.hot…`) makes no file a module. A file with
+/// no module syntax and two functions of one name (a script for Metro, which allows the pair) still builds, because the
+/// check reads the loaded text, not Rolldown's AST of the text with the footer. The native fixture has a refresh runtime,
+/// so the footer runs on web and on native.
+#[tokio::test]
+async fn the_dev_footer_makes_no_script_a_module() {
+    let script = "function g() { return 1 }\nfunction g() { return 2 }\n(globalThis as any).MARKER_SCRIPT = g()\n";
+    let index = "import '../lib/script'\nexport default function Page() { return 'MARKER_PAGE' }\n";
+
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(root, "app/index.tsx", index);
+    write(root, "lib/script.ts", script);
+    let options = ferrobase_build::NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, first) = DevNative::start(root, options).await.unwrap();
+    let native = match first.build {
+        Ok(_) => Ok(dev.bundle().await.unwrap().build_text.to_string()),
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    let fixture = app(Mode::DevNative);
+    let root = &fixture.root;
+    write(root, "app/index.tsx", index);
+    write(root, "lib/script.ts", script);
+    let (dev, first) = DevWeb::start(root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
+    // The index route only: other routes of the native fixture import files that the web build refuses.
+    let web = match first.build {
+        Ok(_) => {
+            dev.register_client("c1").await;
+            match dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await {
+                Ok(chunk) => Ok(chunk.code),
+                Err(LazyError::Failed(errors)) => Err(errors),
+                Err(LazyError::Unknown) => panic!("the id of the index route is unknown"),
+            }
+        }
+        Err(errors) => Err(errors),
+    };
+    dev.close().await.unwrap();
+
+    let failing: Vec<String> = [(Mode::DevNative, native), (Mode::DevWeb, web)]
+        .into_iter()
+        .filter_map(|(mode, result)| not_built_with(&result, "MARKER_SCRIPT").map(|why| format!("{mode:?}: {why}")))
+        .collect();
+    assert!(failing.is_empty(), "{failing:#?}");
 }

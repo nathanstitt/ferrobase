@@ -10,15 +10,15 @@ use crate::timer;
 
 use std::{
     sync::{Arc, Barrier, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookError, HookKind, HookLimits, HookReply,
-    HookSession, HookTable, Op, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxHandle, TxReply, TxRequest, TxServer,
-    User, Value, WriteError, test_id,
+    Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookKind, HookLimits,
+    HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxHandle, TxReply,
+    TxRequest, TxServer, User, Value, WriteError, test_id,
 };
-use scripted::{Script, Scripted, keeps, never_ends, record_of};
+use scripted::{Script, Scripted, keeps, never_ends, record_of, spends};
 use timer::TestTimer;
 
 /// A wait for an event that does not come within this time is a hang: the test fails. It is not a time limit
@@ -115,7 +115,7 @@ struct Fx {
 /// Limits for a test that is not about a limit: `db.transaction` has one hour, longer than the hang guard, so a
 /// test never passes because the limit ended a transaction in its place.
 fn long_limits() -> HookLimits {
-    HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() }
+    HookLimits { wall: Duration::from_secs(4 * 3600), db_transaction: Duration::from_secs(3600), ..HookLimits::default() }
 }
 
 fn open_with(limits: HookLimits) -> Fx {
@@ -157,7 +157,7 @@ fn open() -> Fx {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), None)
 }
 
 /// A session with no hooks.
@@ -266,7 +266,7 @@ fn open_timed(limits: HookLimits) -> (Fx, Arc<TestTimer>) {
 }
 
 fn script(
-    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, Instant) -> Result<HookReply, HookError> + Send + Sync + 'static,
+    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, HookDeadline) -> Result<HookReply, HookError> + Send + Sync + 'static,
 ) -> Script {
     Arc::new(f)
 }
@@ -477,6 +477,7 @@ fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
     let (fx, timer) = open_timed(HookLimits {
         record: Duration::from_secs(7200),
         transaction: Duration::from_secs(7200),
+        wall: Duration::from_secs(7200),
         db_transaction: Duration::from_secs(3600),
         ..HookLimits::default()
     });
@@ -491,7 +492,8 @@ fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
     let (_, deadline, called) = seen.calls()[0].clone();
     // The session waits on the real clock: it gets the real end of db.transaction (1 hour from "begun"), not a hook
     // limit (2 hours).
-    assert!(deadline.saturating_duration_since(called) <= Duration::from_secs(3600), "the deadline is the end of db.transaction");
+    assert!(deadline.wall.saturating_duration_since(called) <= Duration::from_secs(3600), "the deadline is the end of db.transaction");
+    assert_eq!(deadline.cpu, Some(Duration::from_secs(7200)), "the CPU budget is the earliest CPU limit");
     // A time-out is fatal: the transaction cannot commit.
     let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(closed.code, "transaction_closed");
@@ -650,6 +652,25 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
     assert_eq!(*seen.lock().unwrap(), vec![1, 3]);
 }
 
+/// A guard inside a transaction shares the record limit of its op (ruling 13): its CPU time is less CPU time for the
+/// `before` hook of the op, which ends with the limit `record` when it uses the rest.
+#[test]
+fn a_guard_in_a_transaction_shares_the_cpu_budget_of_its_op() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(HookLimits { record: ms(100), ..long_limits() });
+    let before = state(&fx);
+    let scripts = vec![spends(&timer, ms(60), ms(60)), spends(&timer, ms(50), ms(50))];
+    let (session, seen) = Scripted::timed(notes_table(&[0], &[1]), scripts, timer.clone());
+    let tx = fx.db.transaction(origin("guard-cpu"), session).unwrap();
+    let error = failed(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("record")));
+    let budgets: Vec<(HookKind, Option<Duration>)> = seen.calls().iter().map(|(call, deadline, _)| (call.kind, deadline.cpu)).collect();
+    assert_eq!(budgets, vec![(HookKind::Guard, Some(ms(100))), (HookKind::Before, Some(ms(40)))]);
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
+    assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
+    assert_eq!(state(&fx), before);
+}
+
 #[test]
 fn a_guard_runs_before_its_op_inside_a_transaction_for_a_user_write() {
     let fx = open();
@@ -793,7 +814,7 @@ fn a_guard_in_a_transaction_cannot_write() {
 fn a_fatal_error_ends_the_transaction_and_it_cannot_commit() {
     let fx = open();
     let before = state(&fx);
-    let deep = Origin { request_id: "deep".into(), caller: None, depth: HookLimits::default().depth + 1, chain: Vec::new(), mark: None };
+    let deep = Origin { depth: HookLimits::default().depth + 1, ..Origin::new("deep".into(), None) };
     let tx = fx.db.transaction(deep, no_hooks()).unwrap();
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "server_error");

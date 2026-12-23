@@ -14,7 +14,7 @@ let member: Auth
 let memberId: string
 
 beforeAll(async () => {
-    server = await startAuthServer()
+    server = await startAuthServer({ set: ['auth.roles=admin,member', 'auth.managerRoles=admin'] })
     const rootId = await server.createUser('root')
     const set = await server.cli(['set-superuser', '--user', rootId, '--on'])
     if (!set.ok) throw new Error(`set-superuser: ${set.error.code}`)
@@ -90,12 +90,16 @@ describe('auth.admin', () => {
         expect(await codeOf(member.admin.update(id, { name: 'Nope' }))).toBe('forbidden')
     })
 
-    it('remove: the user goes', async () => {
+    it('remove: the user goes; a superuser lists it with deleted', async () => {
         const id = await target('dora')
         expect(await codeOf(member.admin.remove(id))).toBe('forbidden')
         await root.admin.remove(id)
         const page = await root.admin.users({ limit: 100 })
         expect(page.users.map((user) => user.id)).not.toContain(id)
+        const deleted = await root.admin.users({ limit: 100, deleted: true })
+        expect(deleted.users.every((user) => user.state === 'deleted')).toBe(true)
+        expect(deleted.users.find((user) => user.id === id)?.state).toBe('deleted')
+        expect(deleted.users.map((user) => user.id)).not.toContain(memberId)
     })
 
     it('passwordResetLink: a reset token', async () => {
@@ -129,6 +133,22 @@ describe('auth.admin', () => {
         expect(page.events.length).toBeGreaterThan(0)
         expect(page.events.every((event) => event.event === 'sign_in')).toBe(true)
         expect(await codeOf(member.admin.events())).toBe('forbidden')
+    })
+
+    it('events: a manager reads a managed member from a time on', async () => {
+        await server.createUser('mavis', 'admin')
+        const manager = await signedIn('mavis')
+        const id = await target('nell')
+        await (await signedIn('nell')).signOut()
+        await server.advanceClock(1000)
+        const since = await server.advanceClock(0)
+        await signedIn('nell')
+        const all = await manager.admin.events({ user: id })
+        expect(all.events.some((event) => event.at < since)).toBe(true)
+        const page = await manager.admin.events({ user: id, since })
+        expect(page.events.map((event) => event.event)).toContain('sign_in')
+        expect(page.events.every((event) => event.user === id && event.at >= since)).toBe(true)
+        expect(await codeOf(member.admin.events({ user: id, since }))).toBe('forbidden')
     })
 
     it('settings and updateSettings: requireMfa', async () => {

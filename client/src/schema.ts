@@ -125,6 +125,8 @@ export interface CompiledSchema {
 const otherOwners = new WeakMap<object, object>()
 // The collection definition that each `exists` node names; `defineSchema` resolves it to a name.
 const existsTargets = new WeakMap<object, object>()
+// The join collection definition of each `exists` node with a join step; `defineSchema` resolves it to a name.
+const throughTargets = new WeakMap<object, object>()
 // The fields of each collection definition that `collection` made.
 const definitionFields = new WeakMap<object, FieldMap>()
 // The address `<peer>/<collection>` of each definition that `peerCollection` made; `defineSchema` resolves it to that name.
@@ -160,23 +162,74 @@ function containsExists(expr: RuleExpr): boolean {
     return 'not' in expr && containsExists(expr.not)
 }
 
-/** The pairs of the condition of one `exists`, each with the field of the other collection first. */
-function existsPairs(condition: unknown, owner: object): [RuleTree, RuleTree][] {
+/** The `eq` items of the condition of one `exists` or of its join step. `what` names it in a message. */
+function conditionItems(condition: unknown, what: string): { eq: [RuleTree, RuleTree] }[] {
     const fail = (problem: string) => new Error(`${inRule('exists')}${problem}`)
     if (!isMadeExpression(condition)) {
-        throw fail(`the condition must be an expression made by eq or and; got ${describeValue(condition)}`)
+        throw fail(`${what} must be an expression made by eq or and; got ${describeValue(condition)}`)
     }
     if (containsExists(condition)) {
-        throw fail('the condition has an exists inside it; exists inside exists is not allowed')
+        throw fail(
+            what === 'the condition'
+                ? 'the condition has an exists inside it; exists inside exists is not allowed'
+                : 'the join step has an exists inside it; exists inside a join step is not allowed'
+        )
     }
     const items = 'and' in condition ? condition.and : [condition]
     if (items.length === 0) {
-        throw fail('the condition is an empty and; it needs at least one eq')
+        throw fail(`${what} is an empty and; it needs at least one eq`)
     }
-    return items.map((item): [RuleTree, RuleTree] => {
+    return items.map((item) => {
         if (!('eq' in item)) {
-            throw fail(`the condition must be one eq or an and of eq; found "${Object.keys(item)[0]}"`)
+            throw fail(`${what} must be one eq or an and of eq; found "${Object.keys(item)[0]}"`)
         }
+        return item
+    })
+}
+
+/**
+ * The pairs of the condition of a join step, each with the field of the join collection first. A field of the join
+ * collection has the owner `join`, and a field of the other collection the owner `other`; at least one pair has one.
+ */
+function throughPairs(condition: unknown, join: object, other: object): [RuleTree, RuleTree][] {
+    const fail = (problem: string) => new Error(`${inRule('exists')}${problem}`)
+    const ownerOf = (side: RuleTree) => {
+        if (!('other' in side)) {
+            return 'value'
+        }
+        const owner = otherOwners.get(side)
+        if (owner === join) {
+            return 'join'
+        }
+        if (owner === other) {
+            return 'other'
+        }
+        throw fail('a pair uses a field of the other collection of another exists')
+    }
+    let named = false
+    const pairs = conditionItems(condition, 'the condition of the join step').map((item): [RuleTree, RuleTree] => {
+        const [a, b] = item.eq
+        const [aOwner, bOwner] = [ownerOf(a), ownerOf(b)]
+        if (aOwner === 'join' && bOwner === 'join') {
+            throw fail('a pair of the join step compares two fields of the join collection; one side must be a field of the other collection, a field of the row, a user value or a literal')
+        }
+        if (aOwner !== 'join' && bOwner !== 'join') {
+            throw fail('a pair of the join step compares no field of the join collection; one side must be a field of the join collection')
+        }
+        const [field, value] = aOwner === 'join' ? [a, b] : [b, a]
+        named ||= aOwner === 'other' || bOwner === 'other'
+        return [field, value]
+    })
+    if (!named) {
+        throw fail('the join step has no pair that names a field of the other collection; a join step needs one, so that it is not a cross product')
+    }
+    return pairs
+}
+
+/** The pairs of the condition of one `exists`, each with the field of the other collection first. */
+function existsPairs(condition: unknown, owner: object): [RuleTree, RuleTree][] {
+    const fail = (problem: string) => new Error(`${inRule('exists')}${problem}`)
+    return conditionItems(condition, 'the condition').map((item): [RuleTree, RuleTree] => {
         const [a, b] = item.eq
         const aOther = 'other' in a
         const bOther = 'other' in b
@@ -227,26 +280,73 @@ type OtherProxy<F extends FieldMap> = { readonly id: OtherRef<'ordered'> } & { r
  * At least one row of the other collection satisfies the condition: one `eq`, or an `and` of `eq`s, each of which
  * compares a field of the other collection (the callback's argument) with a field of the row, a user value or a literal.
  * `other` is a collection definition (the value that `collection` returns), of this schema or of `ferrobaseTables`.
+ *
+ * `through` adds one join step (ruling 49 of plan mail-2): the row of the other collection must also have a row of the
+ * join collection for which the second condition holds. That condition is one `eq` or an `and` of `eq`s; each compares a
+ * field of the join collection (its first argument) with a field of the other collection (its second argument), a field
+ * of the row, a user value or a literal, and at least one compares a field of the other collection. The pairs are
+ * null-safe, as the pairs of `exists`. The join collection is not the rule's own collection, and the step has no
+ * `exists` inside it. An `exists` with `through` counts 2 against the limit of 8 in one rule.
  */
-export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): Filter {
+export function exists<F extends FieldMap, J extends FieldMap>(
+    other: CollectionDefinition<F>,
+    condition: (row: OtherProxy<F>) => RuleExpr,
+    options?: { through: [CollectionDefinition<J>, (join: OtherProxy<J>, other: OtherProxy<F>) => RuleExpr] }
+): Filter {
     const fields = typeof other === 'object' && other !== null ? definitionFields.get(other) : undefined
     if (fields === undefined) {
         throw new Error(`${inRule('exists')}the first argument must be a collection definition (the value that collection() returns); got ${describeValue(other)}`)
     }
     const owner = {}
+    const proxy = otherProxy(fields, owner, 'the condition', 'the other collection')
+    const where = existsPairs(condition(proxy as OtherProxy<F>), owner)
+    if (options === undefined) {
+        const node = made({ exists: { collection: '', where } })
+        existsTargets.set(node, other)
+        return node
+    }
+    // A caller without the types can give anything: the step is checked before it is used.
+    const through: unknown = typeof options === 'object' && options !== null ? options.through : undefined
+    const [join, step]: unknown[] = Array.isArray(through) ? through : []
+    const joinFields = typeof join === 'object' && join !== null ? definitionFields.get(join) : undefined
+    if (typeof join !== 'object' || join === null || joinFields === undefined || typeof step !== 'function') {
+        throw new Error(
+            `${inRule('exists')}the join step must be { through: [collection definition, (join, other) => condition] } with a collection definition (the value that collection() returns); got ${describeValue(join)}`
+        )
+    }
+    const [joinOwner, stepOwner] = [{}, {}]
+    const joinProxy = otherProxy(joinFields, joinOwner, 'the condition of the join step', 'the join collection')
+    const stepProxy = otherProxy(fields, stepOwner, 'the condition of the join step', 'the other collection')
+    const stepCondition = step as (join: OtherProxy<J>, other: OtherProxy<F>) => unknown
+    const throughWhere = throughPairs(stepCondition(joinProxy as OtherProxy<J>, stepProxy as OtherProxy<F>), joinOwner, stepOwner)
+    const node = made({ exists: { collection: '', where, through: { collection: '', where: throughWhere } } })
+    existsTargets.set(node, other)
+    throughTargets.set(node, join)
+    return node
+}
+
+/**
+ * The read rule of the built-in collection `audit` (`{"_auditTarget": {}}`): a superuser reads each row, and another user
+ * reads the rows of a record that the user reads now, under the read rule of its collection; for a deleted record with a
+ * registered parent, the parent row under the read rule of the parent's collection. The server compiles it from the
+ * registrations of the audit log, and refuses it in any other rule.
+ */
+export function auditTarget(): Filter {
+    return made({ auditTarget: {} })
+}
+
+/** A proxy over the fields of `fields` whose references have the owner `owner`; an unknown name throws. */
+function otherProxy(fields: FieldMap, owner: object, condition: string, collection: string): object {
     const names = new Set(['id', ...Object.keys(fields)])
-    const proxy = rowProxy(
+    return rowProxy(
         names,
-        (property) => `${inRule('exists')}the condition reads the field "${property}", which the other collection does not have (fields: ${[...names].join(', ')})`,
+        (property) => `${inRule('exists')}${condition} reads the field "${property}", which ${collection} does not have (fields: ${[...names].join(', ')})`,
         (name) => {
             const reference = madeOperand({ other: name })
             otherOwners.set(reference, owner)
             return reference
         }
     )
-    const node = made({ exists: { collection: '', where: existsPairs(condition(proxy as OtherProxy<F>), owner) } })
-    existsTargets.set(node, other)
-    return node
 }
 
 // ---- Field builders ----
@@ -498,8 +598,14 @@ export interface CollectionHandle<F extends FieldMap = FieldMap, H extends Prope
 
 const ORDERINGS: readonly string[] = ['lt', 'lte', 'gt', 'gte']
 
-/** The most `exists` nodes that one rule can have. */
-const EXISTS_LIMIT = 4
+/**
+ * The most `exists` nodes that one rule can have; an `exists` with `through` counts 2 (`MAX_EXISTS` of the server,
+ * ruling 49 of plan mail-2). The limit bounds the tables that one rule reads for each row.
+ */
+const EXISTS_LIMIT = 8
+
+/** True when the field cannot hold null: `id`, or a required field. */
+const cannotBeNull = (fields: FieldMap, name: string) => name === 'id' || fields[name]?.compiled.required === true
 
 /** The collection whose rules are compiled, and what a rule of it can name. */
 interface RuleScope {
@@ -583,39 +689,77 @@ function finishRule(walk: RuleWalk, expr: RuleTree): RuleTree {
         }
         return { in: [finishRule(walk, field), each(list)] }
     }
+    if ('auditTarget' in expr) {
+        if (walk.fieldRule) {
+            fail('uses auditTarget; a field rule cannot use auditTarget')
+        }
+        return { auditTarget: {} }
+    }
     if ('exists' in expr) {
         if (walk.fieldRule) {
             fail('uses exists; a field rule cannot use exists')
         }
-        walk.exists += 1
+        const through = expr.exists.through
+        if (through !== undefined && (typeof through !== 'object' || through === null)) {
+            return fail('has a part that is not an expression')
+        }
+        walk.exists += through === undefined ? 1 : 2
         const definition = existsTargets.get(expr)
         const name = definition === undefined ? undefined : walk.resolve(definition)
         const otherFields = definition === undefined ? undefined : definitionFields.get(definition)
         if (name === undefined || otherFields === undefined) {
             return fail('uses exists on a collection that is not in this schema and is not a core collection')
         }
-        const where = Array.from(expr.exists.where, (pair): [RuleTree, RuleTree] => {
-            if (!Array.isArray(pair)) {
-                return fail('has a part that is not an expression')
-            }
-            const [other, value] = Array.from(pair)
-            if (typeof other !== 'object' || other === null || value === undefined) {
-                return fail('has a part that is not an expression')
-            }
-            const otherName = 'other' in other ? other.other : ''
-            if (otherFields[otherName]?.compiled.type === 'json') {
-                fail(`compares the json field "${otherName}" of the other collection with "eq" in exists; a json field cannot be compared`)
-            }
-            if ('value' in value && value.value === null) {
-                fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')
-            }
-            if ('session' in value) {
-                fail('uses exists: a pair cannot hold a session value')
-            }
-            checkField(value, 'eq')
-            return [{ other: otherName }, finishRule(walk, value)]
-        })
-        return { exists: { collection: name, where } }
+        // The fields of the first part of each pair, the collection that a message names, and, for a join step, the fields
+        // of the other collection that the second part can name.
+        const pairs = (list: readonly [RuleTree, RuleTree][], fields: FieldMap, collection: string, others?: FieldMap) =>
+            Array.from(list, (pair): [RuleTree, RuleTree] => {
+                if (!Array.isArray(pair)) {
+                    return fail('has a part that is not an expression')
+                }
+                const [first, value] = Array.from(pair)
+                if (typeof first !== 'object' || first === null || typeof value !== 'object' || value === null) {
+                    return fail('has a part that is not an expression')
+                }
+                const fieldName = 'other' in first ? first.other : ''
+                if (fields[fieldName]?.compiled.type === 'json') {
+                    fail(`compares the json field "${fieldName}" of the ${collection} with "eq" in exists; a json field cannot be compared`)
+                }
+                if (others !== undefined && 'other' in value) {
+                    if (others[value.other]?.compiled.type === 'json') {
+                        fail(`compares the json field "${value.other}" of the other collection with "eq" in exists; a json field cannot be compared`)
+                    }
+                    // The pairs are null-safe: with two optional fields, a row with null on each side would match.
+                    if (!cannotBeNull(fields, fieldName) && !cannotBeNull(others, value.other)) {
+                        fail(
+                            `uses exists with a join step that compares "${fieldName}" of the join collection with "${value.other}" of the other collection, and neither is required; one side must be required, so that null never matches null`
+                        )
+                    }
+                    return [{ other: fieldName }, { other: value.other }]
+                }
+                if ('value' in value && value.value === null) {
+                    fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')
+                }
+                if ('session' in value) {
+                    fail('uses exists: a pair cannot hold a session value')
+                }
+                checkField(value, 'eq')
+                return [{ other: fieldName }, finishRule(walk, value)]
+            })
+        const where = pairs(expr.exists.where, otherFields, 'other collection')
+        if (through === undefined) {
+            return { exists: { collection: name, where } }
+        }
+        const joinDefinition = throughTargets.get(expr)
+        const joinName = joinDefinition === undefined ? undefined : walk.resolve(joinDefinition)
+        const joinFields = joinDefinition === undefined ? undefined : definitionFields.get(joinDefinition)
+        if (joinName === undefined || joinFields === undefined) {
+            return fail('uses exists with a join step on a collection that is not in this schema and is not a core collection')
+        }
+        if (joinName === walk.collection) {
+            return fail("uses exists with a join step on its own collection; the join collection cannot be the rule's own collection")
+        }
+        return { exists: { collection: name, where, through: { collection: joinName, where: pairs(through.where, joinFields, 'join collection', otherFields) } } }
     }
     if ('isNull' in expr) {
         const operand = expr.isNull
@@ -661,7 +805,9 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
     const walk: RuleWalk = { ...scope, rule, fieldRule, exists: 0 }
     const compiled = finishRule(walk, result)
     if (walk.exists > EXISTS_LIMIT) {
-        throw new Error(`collection "${scope.collection}": the ${rule} rule has ${walk.exists} exists; at most ${EXISTS_LIMIT} are allowed`)
+        throw new Error(
+            `collection "${scope.collection}": the ${rule} rule has ${walk.exists} exists (an exists with through counts 2); at most ${EXISTS_LIMIT} are allowed`
+        )
     }
     return compiled
 }
@@ -712,7 +858,10 @@ function ruleFields(expr: RuleTree): string[] {
         return ruleFields(expr.isNull)
     }
     if ('exists' in expr) {
-        return expr.exists.where.flatMap(([, value]) => ruleFields(value))
+        return [...expr.exists.where, ...(expr.exists.through?.where ?? [])].flatMap(([, value]) => ruleFields(value))
+    }
+    if ('auditTarget' in expr) {
+        return []
     }
     const [, operands] = Object.entries(expr)[0] as [string, RuleTree[]]
     return operands.flatMap(ruleFields)
@@ -1078,6 +1227,9 @@ function filterCondition(handle: CollectionHandle, expr: RuleTree, negated = fal
     if ('exists' in expr) {
         throw unsupportedInFilter('exists')
     }
+    if ('auditTarget' in expr) {
+        throw unsupportedInFilter('auditTarget')
+    }
     if ('and' in expr) {
         return { and: Array.from(expr.and, (item) => filterCondition(handle, item, negated)) }
     }
@@ -1258,9 +1410,13 @@ function managersOnly(): RuleExpr {
  * The core collections, which every app has: the tables of the built-in schema `ferrobase`. `ferrobaseTables.users`
  * is the collection definition of `users`, for `exists` in an app's rule; in an app's compiled schema it is named
  * `ferrobase/users`. They are not named `core`: that is a package name that an app can use. Each signed-in user
- * reads each row's `id` and `name`. The other fields are private: the user of the row and a manager read them. No
- * client can create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the
- * admin routes).
+ * reads each row's `id`, `name` and `deleted`. The other fields are private: the user of the row and a manager read
+ * them. No client can create, update or delete a user: a missing rule denies. The server writes `users` (sign-up,
+ * invites, the admin routes).
+ *
+ * `deleted` is true for a deleted user. A delete keeps the row, so other rows that name the user keep a name to show
+ * ("Alice (deleted)"); a member picker leaves such a row out. A deleted user is also disabled and has no credential,
+ * and the state is final.
  *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
@@ -1274,6 +1430,13 @@ function managersOnly(): RuleExpr {
  * owner reads and deletes the rows; a delete revokes the app password at once. No client creates or updates a
  * row: the server's create call makes the row and gives the password text one time, and the server writes
  * `last_used`. The secret is never in this collection.
+ *
+ * `audit` is the record audit log: one row for each change of a record of a collection that a package registers, with
+ * the time of the commit (`at`), the operation, the collection address, the record id, the value of the registered
+ * parent field, the actor (`actor_kind`, and the user id for `user`) and the old and the new value of each registered
+ * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. Its read rule is `auditTarget()`:
+ * a user reads the rows of each record that the user reads, and a superuser reads each row. A `sub` or an aggregate on it
+ * needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
  */
 export const ferrobaseTables: {
     readonly users: CollectionDefinition<
@@ -1285,6 +1448,7 @@ export const ferrobaseTables: {
             email_verified: FieldSpec<boolean, true, true, 'equality'>
             disabled: FieldSpec<boolean, true, true, 'equality'>
             superuser: FieldSpec<boolean, true, true, 'equality'>
+            deleted: FieldSpec<boolean, true, true, 'equality'>
         },
         'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser',
         never,
@@ -1312,6 +1476,21 @@ export const ferrobaseTables: {
         never,
         never
     >
+    readonly audit: CollectionDefinition<
+        {
+            at: FieldSpec<number, true, false, 'ordered'>
+            op: FieldSpec<'create' | 'update' | 'delete', true, false, 'equality'>
+            collection: TextSpec<true, false>
+            record: TextSpec<true, false>
+            parent: TextSpec<false, false>
+            actor_kind: FieldSpec<'user' | 'system' | 'cli' | 'job', true, false, 'equality'>
+            actor: TextSpec<false, false>
+            changes: FieldSpec<Record<string, [unknown, unknown]>, true, false, 'json'>
+        },
+        never,
+        never,
+        never
+    >
 } = Object.freeze({
     users: collection({
         fields: {
@@ -1322,6 +1501,7 @@ export const ferrobaseTables: {
             email_verified: bool({ required: true, default: false }),
             disabled: bool({ required: true, default: false }),
             superuser: bool({ required: true, default: false }),
+            deleted: bool({ required: true, default: false }),
         },
         rules: {
             // Each signed-in user: an `and` of no parts is true.
@@ -1373,6 +1553,23 @@ export const ferrobaseTables: {
         rules: { read: (row) => eq(row.user, user.id), delete: (row) => eq(row.user, user.id) },
         // Each read rule, the cap count and the list of one user filter on `user`.
         indexes: [{ fields: ['user'] }],
+    }),
+    audit: collection({
+        fields: {
+            at: date({ required: true }),
+            op: enumOf(['create', 'update', 'delete'], { required: true }),
+            collection: text({ required: true }),
+            record: text({ required: true }),
+            parent: text(),
+            actor_kind: enumOf(['user', 'system', 'cli', 'job'], { required: true }),
+            actor: text(),
+            changes: json<Record<string, [unknown, unknown]>>({ required: true }),
+        },
+        // A user reads the rows of each record that the user reads (a superuser: each row). No client writes a row: the
+        // server does.
+        rules: { read: () => auditTarget() },
+        // The history of one record, the history under one parent, and the trim by age.
+        indexes: [{ fields: ['collection', 'record', 'at'] }, { fields: ['collection', 'parent', 'at'] }, { fields: ['at'] }],
     }),
 })
 

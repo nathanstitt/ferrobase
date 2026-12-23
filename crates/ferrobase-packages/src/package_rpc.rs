@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::{CollectionName, Op, Origin, QueryError, Row, RowId, ServerCode, User, WriteClaim, WriteError, condition_from_str};
 use ferrobase_js::rpc::{CallSeq, FunctionScope, function_name_ok};
-use ferrobase_js::{CallerGone, RouteIdentity, RouteScopes, ScopeNeed};
+use ferrobase_js::{CallerGone, ClientAddress, RouteIdentity, RouteScopes, ScopeNeed};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -181,6 +181,8 @@ impl CallRecord {
 
 struct CallInner {
     identity: RouteIdentity,
+    /// The client address of the call, which the server computed by its rule; `None` for a call with no socket peer.
+    client: Option<ClientAddress>,
     call_id: String,
     request_id: String,
     args: Value,
@@ -234,18 +236,27 @@ pub struct RustCall {
 }
 
 impl RustCall {
-    /// A call of the caller `identity` (with its recheck), with the arguments `args`. `record` is the record that the
-    /// service reads after the call; `code` is the server code whose guards and hooks the writes of the caller run.
+    /// A call of the caller `identity` (with its recheck) from the client address `client`, with the arguments `args`.
+    /// `record` is the record that the service reads after the call; `code` is the server code whose guards and hooks the
+    /// writes of the caller run.
     #[must_use]
     pub fn new(
         identity: RouteIdentity,
+        client: Option<ClientAddress>,
         call_id: String,
         request_id: String,
         args: Value,
         cx: Arc<PackageContext>,
         (record, code): (Arc<CallRecord>, Arc<dyn ServerCode>),
     ) -> RustCall {
-        RustCall { inner: Arc::new(CallInner { identity, call_id, request_id, args, cx, record, code }) }
+        RustCall { inner: Arc::new(CallInner { identity, client, call_id, request_id, args, cx, record, code }) }
+    }
+
+    /// The client address of the call (`ctx.client` of a JS function), which the server computed with its trusted proxies;
+    /// `None` for a socket or a request with no peer address (mostly a test).
+    #[must_use]
+    pub fn client(&self) -> Option<&ClientAddress> {
+        self.inner.client.as_ref()
     }
 
     /// The caller, with its session values.
@@ -367,13 +378,7 @@ impl CallerDb {
             let (Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. }) = op;
             self.call.reachable(collection)?;
         }
-        let origin = Origin {
-            request_id: self.call.request_id.clone(),
-            caller: Some(fresh.user.clone()),
-            depth: 0,
-            chain: Vec::new(),
-            mark: fresh.mark.clone(),
-        };
+        let origin = Origin { mark: fresh.mark.clone(), ..Origin::new(self.call.request_id.clone(), Some(fresh.user.clone())) };
         let (db, record, code) = (self.call.cx.db().clone(), self.call.record.clone(), self.call.code.clone());
         let (claim, done) = record.open();
         let written = ferrobase_spawn::spawn_blocking(move || {

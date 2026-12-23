@@ -439,7 +439,7 @@ impl Request<'_> {
         if matches!(row.get(&entry.folder), Some(Value::Bool(true))) {
             self.check_cycle(entry, &id, place).await?;
         }
-        let mut ops = removal.map(|removal| removal.ops.clone()).unwrap_or_default();
+        let mut ops = removal.map_or_default(|removal| removal.ops.clone());
         let mut set = Request::move_set(entry, place);
         set.extend(hooked);
         ops.push(DataOp::Update { collection: entry.items.clone(), id, set, version: version_of(row) });
@@ -478,7 +478,7 @@ impl Request<'_> {
         new.extend(hooked);
         let removal = self.walk_first(entry, removal).await?;
         let removal = removal.as_ref();
-        let mut ops = removal.map(|removal| removal.ops.clone()).unwrap_or_default();
+        let mut ops = removal.map_or_default(|removal| removal.ops.clone());
         ops.push(DataOp::Insert { collection: entry.items.clone(), row: new });
         let (data, also, now) = (user_data(state, user)?, removal.cloned(), state.clock.now_ms());
         let (user_id, from, to) = (user.id.as_str().to_string(), props_key(entry, &id_of(row)?), props_key(entry, &id));

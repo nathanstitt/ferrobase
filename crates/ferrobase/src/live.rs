@@ -247,7 +247,7 @@ impl Live {
     /// the live value weakly, as the other sources of the routes do; a server that stops answers no value.
     pub(crate) fn help_source(self: &Arc<Self>) -> HelpSource {
         let live = Arc::downgrade(self);
-        Arc::new(move || live.upgrade().map(|live| live.current().help_values.clone()).unwrap_or_default())
+        Arc::new(move || live.upgrade().map_or_default(|live| live.current().help_values.clone()))
     }
 
     /// Keeps a pool that an operation retired, for the test route (feature `test-support`).
@@ -336,6 +336,14 @@ impl ServerCode for LiveCode {
         let current = self.0.upgrade()?.current();
         let pool: Arc<dyn ServerCode> = current.pool.clone();
         Some((pool, current.write_stamp))
+    }
+
+    /// The seat session of the pool of the current generation. A server that stops is busy: the write is refused.
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(live) => live.current().pool.seat_session(),
+            None => Err(Busy),
+        }
     }
 }
 

@@ -121,11 +121,9 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
         assert_eq!(result[key], manifest[key], "{key}");
     }
     assert_eq!(result["formatVersion"], 4);
-    // One entry module for each package with server code.
+    // One entry module for each package with server code, in the load order: `drive` needs `notes`.
     let entries: Vec<&str> = result["server"]["packages"].as_array().unwrap().iter().map(|p| p["entry"].as_str().unwrap()).collect();
-    let set: std::collections::BTreeSet<&str> = entries.iter().copied().collect();
-    let expected: std::collections::BTreeSet<&str> = ["server/calendar.js", "server/drive.js", "server/notes.js"].into();
-    assert_eq!(set, expected, "{entries:?}");
+    assert_eq!(entries, ["server/calendar.js", "server/notes.js", "server/drive.js"]);
     for entry in entries {
         assert!(target.join(entry).is_file() && target.join(format!("{entry}.map")).is_file(), "{entry}");
     }
@@ -757,7 +755,7 @@ fn a_limit_ends_the_process_promptly() {
     }
     assert!(
         // The text log of part 3a quotes each field: the close of a span is `message="close"`. The first schema of the
-        // example in name order is the one of `calendar`.
+        // example in the load order is the one of `calendar`, the first package after the Rust package `dav`.
         seen.iter().any(|line| line.contains("schema_bundle{package=\"calendar\" ") && line.contains("message=\"close\"")),
         "the bundle of the schema ended before the hold:\n{}",
         seen.join("\n")

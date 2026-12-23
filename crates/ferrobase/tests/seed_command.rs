@@ -62,13 +62,13 @@ fn without_n2(app: &Path) {
     std::fs::write(app.join(DEMO_SEED), changed).unwrap();
 }
 
-/// The fixture seed of `demo` with the note `n4` after `n1`.
+/// The fixture seed of `demo` with the note `n4` after `n1` (before `n2`).
 fn with_n4(app: &Path) {
     let seed = std::fs::read_to_string(app.join(DEMO_SEED)).unwrap();
-    let n1 = "    await ctx.put('demo/notes', { id: ctx.id('n1'), title: 'first', owner: ann.id })\n";
+    let n2 = "    await ctx.put('demo/notes', { id: ctx.id('n2'), title: titles, owner: ann.id })\n";
     let n4 = "    await ctx.put('demo/notes', { id: ctx.id('n4'), title: 'fourth', owner: ann.id })\n";
-    assert!(seed.contains(n1));
-    std::fs::write(app.join(DEMO_SEED), seed.replace(n1, &format!("{n1}{n4}"))).unwrap();
+    assert!(seed.contains(n2));
+    std::fs::write(app.join(DEMO_SEED), seed.replace(n2, &format!("{n4}{n2}"))).unwrap();
 }
 
 /// The access token of the user `user` (an id or an email), from `ferrobase auth token`.
@@ -371,18 +371,49 @@ fn one_run_at_a_time() {
     assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
 }
 
-/// P7: a pending migration is refused before any open: the database file is as it was. The twin is P1.
+/// A second migration of `demo` that the database has not applied.
+fn add_pending_migration(app: &Path) {
+    let migration =
+        "-- ferrobase migration, format 1\n-- up\nUPDATE demo_notes SET title = title;\n-- down\nUPDATE demo_notes SET title = title;\n";
+    std::fs::write(app.join("packages/demo/migrations/0002_more.sql"), migration).unwrap();
+}
+
+/// P7: a pending migration is refused before any open: the database file is as it was. The twin is P1. The refusal of a
+/// dev-marked database names the start of `dev` with the paths of the command (ruling 10 of the plan dev-fixes).
 #[test]
 fn pending_migrations_are_refused() {
     let (app, data) = seeded();
-    let migration =
-        "-- ferrobase migration, format 1\n-- up\nUPDATE demo_notes SET title = title;\n-- down\nUPDATE demo_notes SET title = title;\n";
-    std::fs::write(app.path().join("packages/demo/migrations/0002_more.sql"), migration).unwrap();
+    add_pending_migration(app.path());
     let db = db_of(data.path());
     let before = std::fs::read(&db).unwrap();
     let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
-    assert!(stderr_of(&refused).contains("seed_migrations_pending"), "{}", stderr_of(&refused));
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("seed_migrations_pending"), "{stderr}");
+    let command = format!("ferrobase dev --app {} --data {}", app.path().display(), data.path().display());
+    assert!(stderr.contains(&command), "{stderr}");
+    assert!(!stderr.contains("ferrobase serve"), "{stderr}");
+    assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
+}
+
+/// The twin of P7 on a database with no dev mark (with `--production-seed`): the refusal names the start of `serve`, which
+/// makes the pre-migration backup.
+#[test]
+fn pending_migrations_of_a_production_database_name_serve() {
+    let app = fixture_app();
+    let data = ferrobase_testlog::private_tempdir();
+    drop(start_command(&mut serve_command(app.path(), data.path())));
+    add_pending_migration(app.path());
+    let db = db_of(data.path());
+    assert!(meta(&db, "dev").is_none(), "a start of serve writes no dev mark");
+    let before = std::fs::read(&db).unwrap();
+    let refused = run(&mut seed_cli(app.path(), data.path(), "test", &["--production-seed"]));
+    assert!(!refused.status.success());
+    let stderr = stderr_of(&refused);
+    assert!(stderr.contains("seed_migrations_pending"), "{stderr}");
+    let command = format!("ferrobase serve --app {} --data {}", app.path().display(), data.path().display());
+    assert!(stderr.contains(&command), "{stderr}");
+    assert!(!stderr.contains("ferrobase dev"), "{stderr}");
     assert_eq!(std::fs::read(&db).unwrap(), before, "a refusal changes no byte");
 }
 
@@ -565,4 +596,115 @@ fn a_reload_during_a_run_waits_for_the_run() {
     let refused = run(&mut seed_cli(app.path(), data.path(), "test", &[]));
     assert!(!refused.status.success());
     assert!(stderr_of(&refused).contains("seed_reload_pending"), "{}", stderr_of(&refused));
+}
+
+/// Each input of `seed.clock` of `ferrobase seed` (it has no `--set`): the process env, `<data>/.env`, `<data>/ferrobase.toml`
+/// and `ferrobase.seed.clock` of the app's `package.json`. A day starts the seed clock at its UTC noon.
+mod clock_inputs {
+    use super::*;
+    use common::seed::{CLOCK_DAY, CLOCK_DAY_NOON_MS, assert_notes_start_at, set_package_clock, write_private};
+
+    /// `ferrobase seed` on a new data directory, with more variables in its environment; the run must succeed.
+    fn seed_with(app: &Path, data: &Path, env: &[(&str, &str)]) {
+        let mut command = seed_cli(app, data, "test", &[]);
+        command.envs(env.iter().copied());
+        report_of(&run(&mut command));
+    }
+
+    #[test]
+    fn the_env() {
+        let (app, data) = (fixture_app(), ferrobase_testlog::private_tempdir());
+        seed_with(app.path(), data.path(), &[("FERROBASE_SEED_CLOCK", CLOCK_DAY)]);
+        assert_notes_start_at(data.path(), CLOCK_DAY_NOON_MS);
+    }
+
+    #[test]
+    fn the_env_file() {
+        let (app, data) = (fixture_app(), ferrobase_testlog::private_tempdir());
+        write_private(&data.path().join(".env"), &format!("FERROBASE_SEED_CLOCK={CLOCK_DAY}\n"));
+        seed_with(app.path(), data.path(), &[]);
+        assert_notes_start_at(data.path(), CLOCK_DAY_NOON_MS);
+    }
+
+    #[test]
+    fn the_config_file() {
+        let (app, data) = (fixture_app(), ferrobase_testlog::private_tempdir());
+        write_private(&data.path().join("ferrobase.toml"), &format!("[seed]\nclock = \"{CLOCK_DAY}\"\n"));
+        seed_with(app.path(), data.path(), &[]);
+        assert_notes_start_at(data.path(), CLOCK_DAY_NOON_MS);
+    }
+
+    #[test]
+    fn the_package_json() {
+        let (app, data) = (fixture_app(), ferrobase_testlog::private_tempdir());
+        set_package_clock(app.path(), CLOCK_DAY);
+        seed_with(app.path(), data.path(), &[]);
+        assert_notes_start_at(data.path(), CLOCK_DAY_NOON_MS);
+    }
+
+    /// The order of the README: the env wins over `.env`, `.env` over the configuration file, and the file over
+    /// `package.json`. Each step drops the input that won the step before it.
+    #[test]
+    fn the_order() {
+        let day = |n: i64| format!("2026-03-{n}");
+        let noon = |n: i64| CLOCK_DAY_NOON_MS + (n - 15) * 86_400_000;
+        let app = fixture_app();
+        set_package_clock(app.path(), &day(18));
+        let files = |data: &Path, with_env_file: bool| {
+            if with_env_file {
+                write_private(&data.join(".env"), &format!("FERROBASE_SEED_CLOCK={}\n", day(16)));
+            }
+            write_private(&data.join("ferrobase.toml"), &format!("[seed]\nclock = \"{}\"\n", day(17)));
+        };
+        let data = ferrobase_testlog::private_tempdir();
+        files(data.path(), true);
+        seed_with(app.path(), data.path(), &[("FERROBASE_SEED_CLOCK", &day(15))]);
+        assert_notes_start_at(data.path(), noon(15));
+        let data = ferrobase_testlog::private_tempdir();
+        files(data.path(), true);
+        seed_with(app.path(), data.path(), &[]);
+        assert_notes_start_at(data.path(), noon(16));
+        let data = ferrobase_testlog::private_tempdir();
+        files(data.path(), false);
+        seed_with(app.path(), data.path(), &[]);
+        assert_notes_start_at(data.path(), noon(17));
+        let data = ferrobase_testlog::private_tempdir();
+        seed_with(app.path(), data.path(), &[]);
+        assert_notes_start_at(data.path(), noon(18));
+    }
+}
+
+/// The seed dates of `n1` (plan seed dates, Task 4) through `ferrobase seed`.
+mod dates {
+    use super::*;
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_APRIL_2_PLUS_60, DUE_MARCH_15_PLUS_60, dates_of, with_seed_clock};
+
+    /// The direct path, fresh and then in place, takes the clock and the offset of its own environment (ruling 15). Then,
+    /// while a server holds the directory, the command goes through the op `seed.run`, which takes the clock and the offset
+    /// of the server's start, not of the command's environment (ruling 19).
+    #[test]
+    fn the_op_takes_the_clock_of_the_server() {
+        let app = fixture_app();
+        let data = ferrobase_testlog::private_tempdir();
+        let db = db_of(data.path());
+        report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
+        let (due, start, anchor, first) = dates_of(&db);
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"));
+
+        // The direct run in place, on the seeded directory, with the later day of its own environment.
+        let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-04-02", "60")));
+        assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(2), Some("done")), "{report}");
+        let (due, start, anchor, in_place) = dates_of(&db);
+        // Three months before April 2026 is January 2026, day 1.
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_PLUS_60, "2026-01-01", "2026-04-02"), "the direct run in place");
+        assert!(in_place > first, "a new version: {first} then {in_place}");
+
+        let _server = start_command(with_seed_clock(&mut serve_command(app.path(), data.path()), "2026-04-02", "-300"));
+        let report = report_of(&run(with_seed_clock(&mut seed_cli(app.path(), data.path(), "test", &[]), "2026-03-15", "60")));
+        assert_eq!((report["run"].as_i64(), report["state"].as_str()), (Some(3), Some("done")), "{report}");
+        let (due, start, anchor, second) = dates_of(&db);
+        // Three months before April 2026 is January 2026, day 1.
+        assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"), "the clock of the server");
+        assert!(second > in_place, "a new version: {in_place} then {second}");
+    }
 }

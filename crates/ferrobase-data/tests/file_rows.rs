@@ -29,7 +29,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "t".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("t".into(), None)
 }
 
 fn hash() -> String {

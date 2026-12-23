@@ -23,7 +23,7 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 | Topic | Decision |
 |---|---|
 | License | MIT |
-| Language | Rust only, 1.97 or later (the floor comes from Rolldown). No Node, Deno, or Bun at build time or at run time. JavaScript that a build needs runs in QuickJS. Node is permitted only as a test tool of the app project (Playwright) |
+| Language | Rust only, 1.98 or later (the floor comes from `mail-parser`; Rolldown needs 1.97). No Node, Deno, or Bun at build time or at run time. JavaScript that a build needs runs in QuickJS. Node is permitted only as a test tool of the app project (Playwright) |
 | Deployment | One binary, self-hosted, SQLite, one instance for each org |
 | Targets | Linux x64 and arm64, macOS arm64. No Windows |
 | Client framework | One (onestack.dev), SPA only. No server-side rendering |
@@ -207,6 +207,8 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search (part 1d), `ready.time` (part 2c), and the token of `hello`, `ready.user`, `ready.auth`, the `token` frame and the close codes 4002 to 4004 (part 1c). No release spoke 6 before these parts, so they share the one number (ruling R-a of part 1c). The compiled schema's `formatVersion` is 5 for the same reason: `search` (1d), and `_in` with a user value first and `{"_session": …}` (1c).
 - Full-text search is built (part 1d): a `sub` can have `search` (a text, and optional `prefix`, `fields` and `snippets`) beside its `where`, `orderBy` and `limit`; the answer has the matching rows that the user may read, live, with no rank and no count.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
+- Owner note (2026-12-01): a client can request related rows, as `expand` does in PocketBase and pbtsdb. The adapter copies each expanded row into its own TanStack DB collection, as pbtsdb does. The server applies the access rules to the expanded rows too. (Part 2b-2 built this: see the related-rows item above.)
+- Owner note (2026-12-01): support counts and aggregates if possible. Find what TanStack DB supports. (Part 2b-1 built the live aggregate query above.)
 
 ### Subscriptions
 
@@ -247,6 +249,7 @@ A rule can read other tables (for example, "the user is a member of this project
 - There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
 - Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
 - The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot. A subscription with `expand` and a key subscription also resume with a delta (keys spec, section 12).
+- Owner note (2026-12-01): Ferrobase can also send the change events that a client missed during a disconnect. Examine this during planning and propose strategies. (Part 2a sends the missed changes as a delta of the current state. A replay of the events themselves is not built.)
 - The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
@@ -260,6 +263,7 @@ A rule can read other tables (for example, "the user is a member of this project
 ### Perhaps Later
 
 - An offline write queue in the client adapter is planned as part 2c, through `@tanstack/offline-transactions`, with local persistence. Part 2a already makes writes idempotent (the write key), and the queue sends its own idempotency key as that key.
+- Owner note (2026-12-01): examine the offline write queue during planning. If it is easy to do, build it. (Part 2c built it: PR #21.)
 
 ## 6. JS runtime
 
@@ -275,6 +279,7 @@ A rule can read other tables (for example, "the user is a member of this project
 ### Package server code
 
 - The build pipeline bundles each package's server code into one ES module. A package can use npm modules that are pure JavaScript (sub-project 3 confirmed this).
+- Owner note (2026-12-01): a package should be able to load npm modules. If this is too difficult, a package can have no dependencies. (Sub-project 3 made pure JavaScript npm modules work.)
 - `ferrobase build` writes the server bundle into the build output, under the same build id as the web build, and `serve --prebuilt` loads it from there (part 3a; part 5a wrote and loaded the web output only).
 - Globals: a subset of the WinterTC minimum common API (the owner accepted the subset on 2026-12-12): `fetch`, `Request`, `Response`, `Headers`, `ReadableStream`, `Blob`, `URL`, `URLSearchParams`, `AbortController`, `AbortSignal`, `Event`, `EventTarget`, `DOMException`, `TextEncoder`/`TextDecoder`, timers, `structuredClone`, `atob`, `btoa`, `crypto.getRandomValues` and `crypto.subtle` (digests, HMAC, AES-GCM and Ed25519 only). Not built, and each one an addition later: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator`, `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. No Node APIs. The globals are built in part 3b (the list and its details: `docs/specs/2026-12-06-js-runtime-3-design.md`, section 22, rulings 15 and 16). `fetch` and the timers always throw while a transaction is open.
 - A server dependency that needs Node built-ins or native addons does not work: the build gives a clear error. A dependency that has an install script and no native addon gets a build warning; the build runs no install script. There are no Node polyfills.
@@ -291,6 +296,7 @@ A rule can read other tables (for example, "the user is a member of this project
 - **RPC functions and channels:** see section 5.
 - **Jobs and cron:** registered by calls while the server entry loads, as hooks and routes are; not declared in the manifest. Persistent, with retries.
 - **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package. Part 3c builds the mechanism: the binary gives the catalogue, with the registries of each Rust package of the server. Each named registry comes with its core consumer.
+  - **Audit** (`docs/specs/2026-12-22-audit-core-design.md`): the first product registry. A package registers a collection of its own and the fields to record: JS with `registries.provide('ferrobase.audit', …)`, Rust with `PackageDecl.audit`. Each change of a record of that collection writes one row of the core collection `audit` in the same transaction: the time, the operation, the record, the actor and the old and new values of the registered fields. A user reads the rows of a record while that user can read the record; a superuser reads all rows. Clients read the rows through sync and aggregates. A core timer trims old rows.
 - **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits the bytes into frames. JS handles each frame. Part 3c-2 builds the plain listeners on loopback (`docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sections 8 and 18); the TLS listeners (3c-3) are not built.
   - Rust splits the bytes into frames of three forms: a line, a count of bytes, or the lines up to a terminator line.
   - Each frame is one call on a shared thread. The state of a connection is JSON that Rust keeps and gives to each call (part 3c).
@@ -355,7 +361,7 @@ Run the down steps of each migration after the target version, in reverse order.
 1. Refuse if an installed package depends on this one.
 2. Back up the database.
 3. In one transaction, drop each object that the package owns (tables, indexes, FTS tables, triggers), from the server's record of the package schema.
-4. In the same transaction, remove core rows that point to the package's rows (audit log, search index, files, jobs, Yjs documents).
+4. In the same transaction, remove core rows that point to the package's rows (audit log, search index, files, jobs, Yjs documents). The rows of the audit log go by the address range of the package, so the rows of a collection that an earlier version dropped go too. A package migration that drops or renames a collection also removes the audit rows of that collection, in its own transaction.
 5. Rebuild the bundles and the JS runtime pool.
 
 Uninstall does not replay the down steps, because a drop of the owned objects is more reliable.
@@ -550,6 +556,7 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Web e2e
 
 - `ferrobase test e2e` starts the test server and runs Playwright with the URL in env. Node is a test tool of the app project; the Ferrobase binary does not contain or need it.
+- Owner note (2026-12-01): the e2e tool is Flashwright (https://flashwright.dev), not Playwright, unless Flashwright is too flaky. (Owner decision, 2026-12-22: adopt Flashwright unless a large obstacle comes up.)
 - A `@ferrobase/playwright` fixture starts one server instance for each Playwright worker, each with its own copy of the snapshot. All workers share the built bundle.
 
 ### Native e2e
@@ -590,7 +597,7 @@ Each sub-project gets its own spec, plan, and build.
 | 6 | Heavy primitives (MIME, images, omnidoc port), and the Tantivy engine if necessary | 3 |
 | 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
-| 9 | Shards: many orgs in one process. An org object holds all state of one org (data directory, database pool, settings, JS packages, runtime pools, caches, sync state, job queues, backup locks); a supervisor outside the core (the router, 9-2) chooses the org of each connection and names it with a trusted header or preamble. Org isolation is a security boundary, and tests prove it: no JS runtime serves two orgs, and no cache, static or lock is shared between orgs. No Rust code for each org. Server JS of each org's own (its own server code, not only its own package set) is a goal if the design makes it feasible; it can come in a later part. 9-0 (no process-wide org state; the scan; the two-app test) built: plan `docs/plans/2026-12-18-shards-9-0-isolation.md`. 9-1 (shard mode: the `ferrobase shard` command, its three sockets, open, close, read-only, snapshot and events) built: plan `docs/plans/2026-12-18-shards-9-1-shard-mode.md`. The parts 9-2 and 9-3 are planned | 1, 3, 4 |
+| 9 | Shards: many orgs in one process. An org object holds all state of one org (data directory, database pool, settings, JS packages, runtime pools, caches, sync state, job queues, backup locks); a supervisor outside the core (the router, 9-2) chooses the org of each connection and names it with a trusted header or preamble. Org isolation is a security boundary, and tests prove it: no JS runtime serves two orgs, and no cache, static or lock is shared between orgs. No Rust code for each org. Server JS of each org's own (its own server code, not only its own package set) is a goal if the design makes it feasible; it can come in a later part. 9-0 (no process-wide org state; the scan; the two-app test) built: plan `docs/plans/2026-12-18-shards-9-0-isolation.md`. 9-1 (shard mode: the `ferrobase shard` command, its three sockets, open, close, read-only, snapshot and events) built: plan `docs/plans/2026-12-18-shards-9-1-shard-mode.md`. 9-2 (the router `ferrobase-router`: the org list, placement, open, park, crash, host routing, builds, package operations, per-shard uids and the root helper) built: plan `docs/plans/2026-12-18-shards-9-2-router.md`. The part 9-3 is planned | 1, 3, 4 |
 
 Until sub-project 9 is built, new code adds no process-wide state (a `static`, a global cache, a process-wide lock): state belongs to the app object, so that it can move to the org object. Decided by the owner on 2026-12-15.
 

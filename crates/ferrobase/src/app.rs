@@ -707,7 +707,9 @@ pub fn npm_pins(app: &Path) -> anyhow::Result<Vec<AppPin>> {
 
 /// The client parts of `packages` of the app in `dir`, in name order (see [`App::client_packages`]).
 pub(crate) fn client_packages_of(dir: &Path, packages: &[Package]) -> ferrobase_build::ClientPackages {
-    let mut found: Vec<_> = packages.iter().filter_map(|package| client_package_of(dir, package)).collect();
+    // Each installed package, also one with no client part: an entry to its slot is never left out (spec 14.5).
+    let installed: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
+    let mut found: Vec<_> = packages.iter().filter_map(|package| client_package_of(dir, package, &installed)).collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
 }
@@ -752,8 +754,8 @@ fn client_dir_of(app: &Path, package: &Package) -> Option<ClientDir> {
     Some(ClientDir { dir, companion: Some(npm.to_string()), missing })
 }
 
-/// The client parts of one package; `None` for a Rust package with no client part.
-fn client_package_of(app: &Path, package: &Package) -> Option<ferrobase_build::ClientPackage> {
+/// The client parts of one package of the set `installed`; `None` for a Rust package with no client part.
+fn client_package_of(app: &Path, package: &Package, installed: &BTreeSet<&str>) -> Option<ferrobase_build::ClientPackage> {
     let ClientDir { dir, companion, missing: companion_missing } = client_dir_of(app, package)?;
     let manifest = &package.manifest;
     let name = package.name.as_str();
@@ -784,6 +786,29 @@ fn client_package_of(app: &Path, package: &Package) -> Option<ferrobase_build::C
         native_modules: manifest.native_modules.clone(),
         schema: manifest.schema.clone(),
         required_peers: manifest.required_peers().into_iter().map(str::to_string).collect(),
+        optional_peers: {
+            let mut peers = manifest.optional_peers.clone();
+            peers.sort();
+            peers
+        },
+        absent_optional_peers: {
+            let mut peers: Vec<String> =
+                manifest.optional_peers.iter().filter(|peer| !installed.contains(peer.as_str())).cloned().collect();
+            peers.sort();
+            peers
+        },
+        slot_types: client.slot_types.clone(),
+        slots: client
+            .slots
+            .iter()
+            .flat_map(|(slot, entries)| {
+                entries.iter().map(|entry| ferrobase_build::ClientSlotEntry {
+                    slot: slot.clone(),
+                    module: entry.module.clone(),
+                    order: entry.order,
+                })
+            })
+            .collect(),
         help_tokens: client.help_tokens.iter().map(|(token, source)| (token.clone(), full_key(&source.setting))).collect(),
         config_bools: manifest.config.iter().filter(|(_, key)| key.key_type == ConfigType::Bool).map(|(key, _)| full_key(key)).collect(),
     })
@@ -846,14 +871,15 @@ impl App {
         client_packages_of(&self.dir, &self.packages)
     }
 
-    /// The registries of the installed Rust packages, in dependency order (ruling 20). The core declares none, and an
-    /// inactive package keeps its registries.
+    /// The registries of the core (`ferrobase.audit`), then of the installed Rust packages, in dependency order (ruling
+    /// 20). An inactive package keeps its registries.
     ///
     /// # Errors
-    /// Two registries with one name: each decl is checked alone, so this is a bug of the binary.
+    /// Two registries with one name: each decl is checked alone, and a Rust package declares only names that start with
+    /// its own name, never `ferrobase`, so this is a bug of the binary.
     pub fn catalogue(&self) -> Result<Catalogue, CatalogueError> {
-        let decls: Vec<_> =
-            self.packages.iter().filter_map(Package::rust).flat_map(|package| package.decl().registries.iter().copied()).collect();
+        let rust = self.packages.iter().filter_map(Package::rust).flat_map(|package| package.decl().registries.iter().copied());
+        let decls: Vec<_> = std::iter::once(ferrobase_js::audit::AUDIT_DECL).chain(rust).collect();
         Catalogue::new(&decls)
     }
 
@@ -917,7 +943,7 @@ impl App {
         counts: &Arc<ferrobase_js::EngineCounts>,
     ) -> anyhow::Result<PoolSettings> {
         Ok(PoolSettings {
-            registries: self.catalogue().context("the registries of the Rust packages are not valid")?,
+            registries: self.catalogue().context("the registries of the core and of the Rust packages are not valid")?,
             package_config: config,
             counts: counts.clone(),
             ..base

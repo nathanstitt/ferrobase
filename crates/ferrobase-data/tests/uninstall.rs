@@ -20,7 +20,8 @@ const NOW: i64 = 1_796_860_800_000;
 const ALLOW: &str = r#""rules": { "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 const FILE: &str = r#"{ "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] }"#;
 
-/// The private tables of the fixture, in the form of the auth crate's `_secrets`.
+/// The private tables of the fixture, in the form of the auth crate's `_secrets`, and the columns of the core collection
+/// `audit` that the uninstall reads (its delete of audit rows is tested in `audit_uninstall.rs`).
 const PRIVATE_DDL: &str = r#"
     CREATE TABLE "_secrets" (
         "key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT NOT NULL
@@ -28,6 +29,7 @@ const PRIVATE_DDL: &str = r#"
     CREATE TABLE "_changes" ("n" INTEGER PRIMARY KEY AUTOINCREMENT, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
     CREATE TABLE "_marks" ("seq" INTEGER PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "actor" TEXT NOT NULL,
         "user" TEXT NOT NULL, "at" INTEGER NOT NULL) STRICT;
+    CREATE TABLE "audit" ("id" TEXT PRIMARY KEY NOT NULL, "collection" TEXT NOT NULL) STRICT;
 "#;
 
 const GUARD: AuthGuard = AuthGuard {
@@ -140,6 +142,7 @@ fn fill(conn: &Connection) -> rusqlite::Result<()> {
     }
     for package in ["extra", "extras", "demo"] {
         conn.execute("INSERT INTO _kv (package, key, value, updated_at) VALUES (?1, 'k', 'v', 0)", params![package])?;
+        conn.execute("INSERT INTO _kv_limits (package, key, count, window_end) VALUES (?1, 'k', 1, 0)", params![package])?;
         conn.execute(
             "INSERT INTO _cron (package, name, spec, job, payload, next_at, updated_at) VALUES (?1, 'c', '* * * * *', 'j', '{}', 0, 0)",
             params![package],
@@ -289,7 +292,7 @@ fn owned_lists_each_object_and_count() {
     let mut expected = names.triggers.to_vec();
     expected.sort();
     assert_eq!(triggers, expected, "the FTS triggers");
-    for table in ["_kv", "_cron", "_route_codes", "_jobs", "_tombstones", "_seeded", "_secrets", "_packages", "_file_refs"] {
+    for table in ["_kv", "_kv_limits", "_cron", "_route_codes", "_jobs", "_tombstones", "_seeded", "_secrets", "_packages", "_file_refs"] {
         assert!(owned.core_rows.get(table).is_some_and(|rows| *rows > 0), "{table}: {:?}", owned.core_rows);
     }
     assert_eq!(owned.core_rows["_jobs"], 4, "a job in each state");
@@ -322,6 +325,7 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
         .with_writer(move |conn| {
             for sql in [
                 "SELECT count(*) FROM _kv WHERE package = 'extra'",
+                "SELECT count(*) FROM _kv_limits WHERE package = 'extra'",
                 "SELECT count(*) FROM _cron WHERE package = 'extra'",
                 "SELECT count(*) FROM _route_codes WHERE package = 'extra'",
                 "SELECT count(*) FROM _jobs WHERE package = 'extra'",
@@ -336,6 +340,7 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
             assert_eq!(count_where(conn, "SELECT count(*) FROM _files WHERE id = ?1", F1), 0, "the file of `extra`");
             assert_eq!(count(conn, "SELECT count(*) FROM _secrets WHERE key = 'pkg.extras.key'"), 1, "a longer name is another package");
             assert_eq!(count(conn, "SELECT count(*) FROM _kv WHERE package = 'extras'"), 1);
+            assert_eq!(count(conn, "SELECT count(*) FROM _kv_limits WHERE package = 'extras'"), 1);
             let trashed: i64 = conn.query_row("SELECT count(*) FROM _file_trash WHERE hash = ?1", [hash('1')], |row| row.get(0)).unwrap();
             assert_eq!(trashed, 1, "the hash of the freed file");
             assert_eq!(schema_rows(conn), schema_before, "no DDL");

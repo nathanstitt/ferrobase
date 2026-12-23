@@ -17,6 +17,7 @@ use ferrobase::dev::events::{BackendState, BuildState, Event};
 use ferrobase::dev::frames::ClientPlatform;
 use ferrobase::dev::rules::Action;
 use ferrobase::dev::session::Turn;
+use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
 const GLOBAL_CSS: &str = "@import 'tailwindcss';\n\n.dev-rule {\n    margin: 7px;\n}\n";
@@ -634,8 +635,54 @@ async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404
     assert_eq!(status, 200);
     assert!(code.contains("registerFactory("));
     assert_eq!(h.lazy("/etc/passwd?rolldown-lazy=1", &socket.client).await.0, 404);
-    assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", &h.new_client()).await.0, 404, "a client that is no page");
+    // A client that is no page: its request waits for a `hello` that does not come, and gets 404 at the limit.
+    let unknown = h.new_client();
+    let answer = h.lazy("app/index.tsx?rolldown-lazy=1", &unknown);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    h.clients.fire_lazy_hold_limit();
+    assert_eq!(answer.await.0, 404, "a client that is no page");
     assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
+}
+
+/// NB-3: a reloaded page asks for its first route before its socket says `hello`. The request waits for the `hello`
+/// and gets the chunk.
+#[tokio::test]
+async fn a_lazy_request_before_the_hello_gets_the_chunk() {
+    let h = start().await;
+    let client = h.new_client();
+    let answer = h.lazy("app/index.tsx?rolldown-lazy=1", &client);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    let (_page, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let (status, code) = tokio::time::timeout(HANG_GUARD, answer).await.expect("no answer within the hang guard");
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("registerFactory("), "{code}");
+}
+
+/// NB-3: a request of a client id whose `hello` never comes gets 404 at the limit (the test fires the limit).
+#[tokio::test]
+async fn a_lazy_request_of_a_page_that_never_says_hello_is_404_at_the_limit() {
+    let h = start().await;
+    let client = h.new_client();
+    let answer = h.lazy("app/index.tsx?rolldown-lazy=1", &client);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    h.clients.fire_lazy_hold_limit();
+    let (status, code) = tokio::time::timeout(HANG_GUARD, answer).await.expect("no answer within the hang guard");
+    assert_eq!(status, 404, "{code}");
+}
+
+/// NB-3: the guard runs before the hold. A cross-site request of a client id with no page is 403 at once, and does not
+/// wait for a `hello` (no limit is fired).
+#[tokio::test]
+async fn a_lazy_request_before_a_cross_site_check_is_403_and_not_held() {
+    let h = start().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    let path = format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client());
+    let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}\r\nSec-Fetch-Site: cross-site")).await;
+    assert_eq!(status, 403, "{headers:?}");
 }
 
 /// The name of the lazy chunk `code`: the file that its delivery statement names.
@@ -805,13 +852,21 @@ async fn each_answer_has_corp_and_nosniff() {
     let h = start().await;
     let (socket, _) = h.socket().await;
     let host = format!("Host: 127.0.0.1:{}", h.port);
-    let mut paths: Vec<String> = each_path(&socket.client).into_iter().map(|(path, _)| path).collect();
-    paths.push(format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client()));
-    for path in paths {
+    for (path, _) in each_path(&socket.client) {
         // A GET of `/ws` or of the dev socket with no upgrade is refused by the handler.
         let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}")).await;
         assert!(protected(&headers), "{path} ({status}): {headers:?}");
     }
+    // A lazy request of a client id with no page waits for its `hello`, and gets 404 at the limit.
+    let path = format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client());
+    let head = format!("GET {path} HTTP/1.1\r\n{host}");
+    let answer = h.raw(&head);
+    tokio::pin!(answer);
+    dev::held_first(&h.clients, 1, answer.as_mut()).await;
+    h.clients.fire_lazy_hold_limit();
+    let (status, headers) = answer.await;
+    assert_eq!(status, 404, "{headers:?}");
+    assert!(protected(&headers), "{path}: {headers:?}");
 }
 
 #[tokio::test]
@@ -1338,11 +1393,12 @@ async fn dev_refuses_an_old_data_directory_and_changes_nothing() {
 }
 
 /// The packages `demo` and `extra` of the seed fixture, added to the copy of the dev fixture.
-const SEEDED: [(&str, &str); 8] = [
+const SEEDED: [(&str, &str); 9] = [
     ("packages/demo/manifest.ts", include_str!("fixtures/seed/packages/demo/manifest.ts")),
     ("packages/demo/schema.ts", include_str!("fixtures/seed/packages/demo/schema.ts")),
     ("packages/demo/seed.ts", include_str!("fixtures/seed/packages/demo/seed.ts")),
     ("packages/demo/migrations/0001_init.sql", include_str!("fixtures/seed/packages/demo/migrations/0001_init.sql")),
+    ("packages/demo/migrations/0002_dates.sql", include_str!("fixtures/seed/packages/demo/migrations/0002_dates.sql")),
     ("packages/demo/server/index.ts", include_str!("fixtures/seed/packages/demo/server/index.ts")),
     ("packages/demo/seed-assets/seed-titles.txt", include_str!("fixtures/seed/packages/demo/seed-assets/seed-titles.txt")),
     ("packages/extra/manifest.ts", include_str!("fixtures/seed/packages/extra/manifest.ts")),
@@ -1384,6 +1440,33 @@ async fn dev_seed_at_the_start() {
     assert_eq!(capture.named("seed_snapshot_made").len(), 1, "the second start made no snapshot");
     let emails = column(&table(&db, "users"), "email");
     assert!(emails.contains(&"zed@example.test".to_string()) && emails.contains(&"ann@example.test".to_string()), "{emails:?}");
+}
+
+/// Ruling 15: the in-place run of `dev --seed` takes the clock and the offset of its own start. The first start restores a
+/// snapshot made at 2026-03-15 with offset 60; the second start, on the same directory, has a later day and another offset,
+/// and its in-place run rewrites the dated rows of `n1`.
+#[tokio::test]
+async fn dev_seed_in_place_takes_the_clock_of_the_start() {
+    use common::seed::{DUE_APRIL_2_MINUS_300, DUE_MARCH_15_PLUS_60, dates_of, db_of};
+
+    let (dir, app, data) = dev::copy_app(&fixture(), &SEEDED);
+    let clocked = |day: &'static str, offset: &'static str| {
+        move |options: &mut ferrobase::dev::session::SessionOptions| {
+            options.seed = Some(Some("test".to_string()));
+            options.settings.auth.set.push(("seed.clock".to_string(), day.to_string()));
+            options.settings.auth.set.push(("seed.utcOffsetMinutes".to_string(), offset.to_string()));
+        }
+    };
+    let dirs = Harness::start_on(&app, &data, vec![dir], clocked("2026-03-15", "60")).await.stop().await;
+    let db = db_of(&data);
+    let (due, start, anchor, first) = dates_of(&db);
+    assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_MARCH_15_PLUS_60, "2025-12-01", "2026-03-15"), "the snapshot");
+
+    let _dirs = Harness::start_on(&app, &data, dirs, clocked("2026-04-02", "-300")).await.stop().await;
+    let (due, start, anchor, second) = dates_of(&db);
+    // Three months before April 2026 is January 2026, day 1.
+    assert_eq!((due, start.as_str(), anchor.as_str()), (DUE_APRIL_2_MINUS_300, "2026-01-01", "2026-04-02"), "the in-place run");
+    assert!(second > first, "a new version: {first} then {second}");
 }
 
 /// Fix round 1, item 9: a seed that fails in the in-place run of `dev --seed` fails the start, and the backend stops: the
@@ -1553,6 +1636,75 @@ async fn a_help_edit_rebuilds_the_module() {
     let asset = text.split('"').find(|part| part.contains("/assets/pixel")).unwrap_or_else(|| panic!("no asset URL in {text}"));
     let (status, _) = h.get(asset).await;
     assert_eq!(status, 200, "{asset}");
+    h.stop().await;
+}
+
+// Client slots in dev (plan 2026-12-22 client-slots, G32, Task 6).
+
+/// `shelf` declares the slot `shelf.cards` and gives it the entries `{entries}` (a JS value).
+fn slots_manifest(entries: &str) -> String {
+    format!(
+        "export default {{ name: 'shelf', version: '1.0.0', description: 'Test package shelf', peerVersions: {{ ferrobase: '*' }}, client: {{ routes: 'routes', slotTypes: {{ cards: 'slots/types#Card' }}, slots: {{ 'shelf.cards': {entries} }} }} }}\n"
+    )
+}
+
+/// A slot entry whose text is `marker`.
+fn slot_entry(marker: &str) -> String {
+    format!("export default function Card() {{\n    return <p>{marker}</p>\n}}\n")
+}
+
+/// A shell page that reads the slot `shelf.cards` and loads each entry.
+const SLOTS_PAGE: &str = "import { slot } from 'ferrobase:packages'\nexport default function Slots() {\n    return slot('shelf.cards').map((e) => e.load())\n}\n";
+
+/// A session with Fast Refresh on the fixture of [`client_added`], where `shelf` gives the entry `slots/one` to its slot
+/// `shelf.cards`, has the file `slots/two` that no slot names, and `app/packages.tsx` reads the slot.
+async fn start_with_slots() -> Harness {
+    let manifest = slots_manifest("'slots/one'");
+    let (one, two) = (slot_entry("SLOT_ONE"), slot_entry("SLOT_TWO"));
+    let mut added: Vec<(&str, &str)> =
+        client_added().into_iter().filter(|(path, _)| !matches!(*path, "packages/shelf/manifest.ts" | "app/packages.tsx")).collect();
+    added.extend([
+        ("packages/shelf/manifest.ts", manifest.as_str()),
+        ("packages/shelf/slots/types.ts", "export type Card = () => unknown\n"),
+        ("packages/shelf/slots/one.tsx", one.as_str()),
+        ("packages/shelf/slots/two.tsx", two.as_str()),
+        ("app/packages.tsx", SLOTS_PAGE),
+    ]);
+    web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await)
+}
+
+/// Spec 14.5: an edit of a slot entry file is a Fast Refresh (no full build), and a new page reads the new text.
+#[tokio::test]
+async fn a_slot_entry_edit_is_a_fast_refresh() {
+    let mut h = start_with_slots().await;
+    let before = packages_text(&mut h).await;
+    assert!(before.contains("SLOT_ONE") && !before.contains("SLOT_TWO"), "{before}");
+    h.send_one(h.write("packages/shelf/slots/one.tsx", &slot_entry("SLOT_ONE_CHANGED")));
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["packages/shelf/slots/one.tsx".to_string()][..], Action::Refresh));
+    let after = packages_text(&mut h).await;
+    assert!(after.contains("SLOT_ONE_CHANGED"), "{after}");
+    h.stop().await;
+}
+
+/// Spec 14.5: a manifest change of `client.slots` is a full build, and the slot has the new list. A manifest that names an
+/// entry file before it exists fails with `slot_entry_missing`; the file that comes then is a full build that resolves it.
+#[tokio::test]
+async fn a_slots_change_rebuilds_and_a_new_entry_file_resolves() {
+    let mut h = start_with_slots().await;
+    h.send_one(h.write("packages/shelf/manifest.ts", &slots_manifest("['slots/one', 'slots/two']")));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let text = packages_text(&mut h).await;
+    assert!(text.contains("SLOT_ONE") && text.contains("SLOT_TWO"), "{text}");
+
+    h.send_one(h.write("packages/shelf/manifest.ts", &slots_manifest("['slots/one', 'slots/three']")));
+    let codes: std::collections::BTreeSet<String> =
+        failed(h.event().await).iter().map(|error| error["code"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(codes, std::collections::BTreeSet::from(["slot_entry_missing".to_string()]));
+    h.send_one(h.write("packages/shelf/slots/three.tsx", &slot_entry("SLOT_THREE")));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    let text = packages_text(&mut h).await;
+    assert!(text.contains("SLOT_ONE") && text.contains("SLOT_THREE") && !text.contains("SLOT_TWO"), "{text}");
     h.stop().await;
 }
 
@@ -1796,5 +1948,154 @@ async fn dev_has_no_test_session_route() {
     let head = format!("POST /_test/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 0", h.port);
     let (status, headers) = h.raw(&head).await;
     assert!(matches!(status, 404 | 405), "{status} {headers:?}");
+    h.stop().await;
+}
+
+/// `Counter.tsx` of the fixture with the import `import { <name> } from '<specifier>'` and an export that uses it.
+fn counter_importing(h: &Harness, name: &str, specifier: &str) -> String {
+    let text = counter(h, "count:");
+    format!("import {{ {name} }} from '{specifier}'\n{text}export const usesImport = () => {name}\n")
+}
+
+/// The next `update` frame of `socket` (the frames before it are skipped) and the text of its `js` part.
+async fn next_patch(h: &Harness, socket: &mut DevSocket, engine: u64) -> (Value, String) {
+    let (frame, _) = socket.next_of("update").await;
+    let (url, _) = patch_url(&frame, engine);
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    (frame, code)
+}
+
+/// Plan nb-g40, Task 5 (R1): a file that no module uses and no failed import asks for is no work of the web engine: the
+/// batch is `built` with no action and no frame. A failed import is still repaired by the new file that it names (that
+/// half is a guard of R1 against a filter of the modules only).
+#[tokio::test]
+async fn a_file_that_no_module_uses_gives_no_build_and_a_new_file_for_a_failed_import_builds() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("native-lab/notes.md", "# note\n\nplain text\n"));
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["native-lab/notes.md".to_string()][..], Action::None));
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AFTER_NOTES:")));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Refresh);
+    let frame = socket.next().await;
+    assert_eq!(frame["js"]["changedIds"], json!(["app/Counter.tsx"]), "the notes batch sent a frame: {frame}");
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "freshValue", "../lib/fresh-value")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n"));
+    built(h.event().await);
+    // A batch with no work is `built` too: the repair must reach the page.
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_FRESH_VALUE"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R4): a directory moved in is one `Create` of the directory. The session gives the engine the
+/// file below it that the failed import would read, not the directory, and the repair reaches the page.
+#[tokio::test]
+async fn a_new_directory_repairs_a_failed_import_below_it() {
+    use ferrobase::dev::change::{ChangeKind, FileChange};
+
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "freshValue", "../lib/fresh-value")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    std::fs::create_dir_all(h.path("lib/fresh-value")).unwrap();
+    std::fs::write(h.path("lib/fresh-value/index.ts"), "export const freshValue = 'MARKER_FRESH_DIR'\n").unwrap();
+    h.send_one(FileChange { path: h.path("lib/fresh-value"), kind: ChangeKind::Create });
+    built(h.event().await);
+    let (frame, code) = next_patch(&h, &mut socket, 1).await;
+    let ids = frame["js"]["changedIds"].as_array().unwrap_or_else(|| panic!("{frame}"));
+    assert!(ids.iter().any(|id| id == "app/Counter.tsx" || id == "lib/fresh-value/index.ts"), "{frame}");
+    assert!(code.contains("MARKER_FRESH_DIR"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, final fix wave (R1): a new module with a syntax error enters the graph in a failed task; the fix of
+/// that file is a change of a module of the engine, so the session does not drop it, and the repair reaches the page.
+/// A guard against a Rolldown upgrade that records a module only after its parse.
+#[tokio::test]
+async fn a_new_module_with_a_syntax_error_then_its_fix_builds() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let broken = h.write("lib/broken.ts", "export const broken = (\n");
+    let importer = h.write("app/Counter.tsx", &counter_importing(&h, "broken", "../lib/broken"));
+    h.send(vec![vec![broken, importer]]);
+    let errors = failed(h.event().await);
+    assert!(!errors.is_empty(), "the syntax error gave no error");
+    h.send_one(h.write("lib/broken.ts", "export const broken = 'MARKER_BROKEN_FIXED'\n"));
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_BROKEN_FIXED"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R10 at the session level): the session drops a `Create` of `lib/widget.ts` (no module uses it,
+/// no failed import asks for it), and the next edit of an importer of `lib/widget/` takes the file, as production does.
+#[tokio::test]
+async fn a_dropped_create_of_a_shadowing_file_then_an_importer_edit_takes_the_file() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let widget = h.write("lib/widget/index.ts", "export const w = 'MARKER_DIR'\n");
+    let importer = h.write("app/Counter.tsx", &counter_importing(&h, "w", "../lib/widget"));
+    h.send(vec![vec![widget, importer]]);
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_DIR"), "{code}");
+    h.send_one(h.write("lib/widget.ts", "export const w = 'MARKER_FILE'\n"));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::None);
+    let edited = counter_importing(&h, "w", "../lib/widget").replace("count:", "SESSION_WIDGET_EDITED:");
+    h.send_one(h.write("app/Counter.tsx", &edited));
+    built(h.event().await);
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_FILE"), "the importer edit kept the cached directory: {code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R2 roots): a failed import of a bare subpath of a package that is no install (a directory of
+/// the app, linked as `node_modules/@x/linked`) is repaired by a new file below the package root.
+#[tokio::test]
+async fn a_new_file_in_a_linked_package_repairs_a_bare_subpath_import() {
+    let (dir, app, data) = dev::copy_app(&fixture(), &ADDED);
+    std::fs::create_dir_all(app.join("linked-x/sub")).unwrap();
+    std::fs::write(app.join("linked-x/package.json"), "{ \"name\": \"@x/linked\", \"version\": \"0.0.0\" }\n").unwrap();
+    std::fs::write(app.join("linked-x/sub/old.ts"), "export const old = 1\n").unwrap();
+    std::fs::create_dir_all(app.join("node_modules/@x")).unwrap();
+    std::os::unix::fs::symlink(app.join("linked-x"), app.join("node_modules/@x/linked")).unwrap();
+    let mut h = web_only(Harness::start_on(&app, &data, vec![dir], |options| options.fast_refresh = true).await);
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "fresh", "@x/linked/sub/new")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("linked-x/sub/new.ts", "export const fresh = 'MARKER_LINKED_NEW'\n"));
+    built(h.event().await);
+    // A batch with no work is `built` too: the repair must reach the page.
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_LINKED_NEW"), "{code}");
+    h.stop().await;
+}
+
+/// Plan nb-g40, Task 5 (R2 roots): a failed `#imports` import is repaired by the new file that the `imports` entry of
+/// the app's `package.json` names.
+#[tokio::test]
+async fn a_new_file_repairs_a_hash_import() {
+    let manifest =
+        r##"{ "name": "fixture-dev", "private": true, "version": "0.0.0", "type": "module", "imports": { "#x/*": "./lib/x/*.ts" } }"##;
+    let mut added = ADDED.to_vec();
+    added.push(("package.json", manifest));
+    let mut h = web_only(Harness::start(&fixture(), &added, |options| options.fast_refresh = true).await);
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter_importing(&h, "fresh", "#x/fresh")));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("lib/x/fresh.ts", "export const fresh = 'MARKER_HASH_NEW'\n"));
+    built(h.event().await);
+    // A batch with no work is `built` too: the repair must reach the page.
+    let (_, code) = next_patch(&h, &mut socket, 1).await;
+    assert!(code.contains("MARKER_HASH_NEW"), "{code}");
     h.stop().await;
 }

@@ -56,5 +56,23 @@ routes.get('/whoami', async (_request, ctx) => Response.json({ id: ctx.user.id, 
 
 routes.get('/ping', async () => Response.json({ pong: true }), { public: true })
 
+// The client address of the request, as the server computes it (`fetchFrom` of the harness sets it through the trusted
+// loopback proxy).
+routes.get('/client', async (_request, ctx) => Response.json(ctx.client), { public: true })
+
+// A private route: the caller and its client address.
+routes.get('/client-me', async (_request, ctx) => Response.json({ id: ctx.user.id, client: ctx.client }))
+
+// A form post with a limit of 5 for each client network in a window of 60 s.
+routes.post(
+    '/submit',
+    async (_request, ctx) => {
+        const hit = await ctx.limit({ key: `forms:${ctx.client.network}`, max: 5, windowMs: 60_000 })
+        if (!hit.allowed) return Response.json(hit, { status: 429 })
+        return Response.json(hit)
+    },
+    { public: true }
+)
+
 // The time that server code reads: in `test-server` it is the clock that `clock.advance` moves.
 routes.get('/now', async () => Response.json({ now: Date.now(), date: new Date().getTime(), text: Date().length > 0 }), { public: true })

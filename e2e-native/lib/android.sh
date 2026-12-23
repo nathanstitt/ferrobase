@@ -6,10 +6,11 @@
 # else the AVD FERROBASE_E2E_AVD (default Medium_Phone) on port FERROBASE_E2E_EMULATOR_PORT (default 5554), started
 # with no window and stopped at the end.
 
+# The values below that only the runners read (run.sh, run-dev.sh, trust-check.sh) are exported: they are the
+# interface of this file, and a check of this file alone (shellcheck) sees that they are used outside it.
 BINARY="$HERE/bin/fixture-release.apk"
-RECORD="$BINARY.record"
 # The debug binary (build-binaries.sh android debug): no embedded bundle; it loads its bundle from the dev server.
-DEBUG_BINARY="$HERE/bin/fixture-debug.apk"
+export DEBUG_BINARY="$HERE/bin/fixture-debug.apk"
 ANDROID_AVD="${FERROBASE_E2E_AVD:-Medium_Phone}"
 # The end of the app's process in a step's window (the ActivityManager line, or a Java crash). An ActivityManager
 # line is in the system buffer and can come after the end marker (main buffer), so the runner also asks the device
@@ -18,10 +19,10 @@ APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPT
 # A fatal error of the app. The log has all processes (a crash of Google Play services on the emulator was seen in a
 # run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
 # Native's own fatal lines by their tag.
-APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
+export APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
 # The host's loopback as the app reaches it (the sync and update servers of run.sh): the emulator's alias of the
 # host's 127.0.0.1.
-HOST_LOOPBACK=10.0.2.2
+export HOST_LOOPBACK=10.0.2.2
 
 platform_tools() {
     [ -n "${ANDROID_HOME:-}" ] || fail_setup "set ANDROID_HOME to the Android SDK"
@@ -104,6 +105,8 @@ device_start() {
     # No emulator runs, so the console port is chosen here and the serial is emulator-<port>.
     local port="${FERROBASE_E2E_EMULATOR_PORT:-5554}"
     echo "start emulator $ANDROID_AVD on port $port, no window"
+    # The file exists before the wait below opens it (the redirect of a background job runs in the child).
+    : > "$RUN/emulator.log"
     "$ANDROID_HOME/emulator/emulator" -avd "$ANDROID_AVD" -port "$port" -no-window -no-audio -no-boot-anim \
         -no-snapshot-save > "$RUN/emulator.log" 2>&1 &
     EMULATOR_PID=$!
@@ -113,7 +116,8 @@ device_start() {
     # `Boot completed in <n> ms`: that line is the completion event (read as a file event; the wait fails when the
     # emulator ends first). Then adb must reach the device and the property must be 1.
     python3 -I "$HERE/lib/assert-log.py" wait "$RUN/emulator.log" 0 '\| Boot completed in ' "$EMULATOR_PID" > /dev/null \
-        || fail_setup "the emulator ended before its boot completed (see $RUN/emulator.log)"
+        2> "$RUN/emulator.wait-err" \
+        || fail_setup "the wait for the boot of the emulator failed: $(tail -1 "$RUN/emulator.wait-err") (see $RUN/emulator.log)"
     adb_device wait-for-device
     [ "$(adb_device shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
         || fail_setup "the emulator logged the end of its boot, but sys.boot_completed is not 1"
@@ -136,10 +140,16 @@ install_clean() {
 # host for the whole run keeps them: it starts before the runner's begin marker and replays the buffers from their
 # start, so it cannot miss a line by a late connect. console.error is the logcat tag ReactNativeJS; React Native's
 # own errors are ReactNative, a crash is AndroidRuntime, and the end of the app's process is an ActivityManager line.
+# The lines of Maestro's driver (its instrumentation: AndroidJUnitRunner, TestRunner; the driver: Maestro) are kept
+# too: in the first diagnosis run of G39 the instrumentation ended at once after `start instr` and Maestro waited for
+# the driver until its timeout, and the log had nothing that said why.
 LOG_READER_PID=
 log_reader_start() {
     LOG_FILE="$RUN/logcat.txt"
-    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
+    # The file exists before a wait opens it (the redirect of a background job runs in the child).
+    : > "$LOG_FILE"
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I AndroidJUnitRunner:V \
+        TestRunner:V Maestro:V '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
 }
 # The wait takes the end of the reader here, so that bash does not print its job notice ("Terminated") later into
@@ -165,6 +175,8 @@ log_dump() {
 LOG_WAIT_PID=
 LOG_WAIT_AFTER=0
 log_wait_start() {
+    # The file exists before log_wait_attached opens it (the redirect of a background job runs in the child).
+    : > "$1"
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
     LOG_WAIT_PID=$!
     log_wait_attached "$1"
@@ -172,7 +184,7 @@ log_wait_start() {
 
 # log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
 # (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
-# hang guard ended the wait.
+# hang guard ended the wait, 5 when the log file is missing.
 log_wait_line() {
     python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
         > /dev/null 2> "$1.wait-err"

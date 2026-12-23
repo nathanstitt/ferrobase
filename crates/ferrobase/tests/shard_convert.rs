@@ -110,7 +110,12 @@ struct Scene {
 impl Scene {
     /// A shard whose convert service has `workers` places and no wait.
     fn start(workers: usize) -> Scene {
-        let settings = ShardSettings { convert: convert_settings(workers), ..ShardSettings::default() };
+        Scene::start_with(convert_settings(workers))
+    }
+
+    /// A shard whose convert service has the settings `convert`.
+    fn start_with(convert: ConvertSettings) -> Scene {
+        let settings = ShardSettings { convert, ..ShardSettings::default() };
         let shard = Arc::new(Shard::new(settings, process_log_routes().clone(), convert_worker()));
         let dir = ferrobase_testlog::private_tempdir();
         let http = dir.path().join("http.sock");
@@ -145,6 +150,17 @@ impl Scene {
         let scene = Arc::clone(self);
         let gate = ferrobase_log::spawn(async move { scene.call(org, "POST", "/_test/convert/gate", None).await });
         self.call(org, "GET", &format!("/_test/convert/running/above/{before}"), None).await;
+        gate
+    }
+
+    /// Starts one `test.gate` call in the background pool with the org gate of `org`, and returns when its worker runs,
+    /// as [`Scene::hold_place`] does.
+    async fn hold_background(self: &Arc<Self>, org: &'static str) -> tokio::task::JoinHandle<Value> {
+        let before = self.running(org).await;
+        let scene = Arc::clone(self);
+        let gate = ferrobase_log::spawn(async move { scene.call(org, "POST", "/_test/convert/background-gate", None).await });
+        // A call that is refused starts no worker, so the guard fails the test in the place of a wait for ever.
+        guarded("the worker of the hold", self.call(org, "GET", &format!("/_test/convert/running/above/{before}"), None)).await;
         gate
     }
 
@@ -183,6 +199,34 @@ fn two_orgs_share_the_places_of_the_shard() {
         // The close of org a drops only its clone: the service of the shard stays for org b.
         guarded("the close of a", scene.shard.close(&OrgName::parse(a.name).unwrap(), Duration::from_secs(10))).await.unwrap();
         assert_eq!(scene.convert(b.name, "pdf").await, "convert_failed", "org b converts after the close of org a");
+        scene.stop().await;
+    });
+}
+
+// CV8 (ruling 24): each org of a shard has its own org gate. Org a and org b each hold their gate at the same time; a
+// second background call of org a is `server_busy` at once, though a third background place (and each foreground
+// place) is free: only the gate of org a refuses it. The twin: when the gate of the service opens, both calls answer,
+// and org a holds its gate again.
+#[test]
+fn two_orgs_each_have_a_gate() {
+    let (a, b) = (Org::new("gatea"), Org::new("gateb"));
+    run(async {
+        let settings = ConvertSettings { background_workers: 3, ..convert_settings(3) };
+        let scene = Arc::new(Scene::start_with(settings));
+        scene.open(&a).await;
+        scene.open(&b).await;
+        let held_a = scene.hold_background(a.name).await;
+        let held_b = scene.hold_background(b.name).await;
+        assert_eq!(scene.running(a.name).await, 2, "the background calls of both orgs run");
+        // A call that waited would answer only when the gate opens, so the guard fails the test in its place.
+        let again = guarded("a second call of org a", scene.call(a.name, "POST", "/_test/convert/background-gate", None)).await;
+        assert_eq!(again, json!({ "code": "server_busy" }), "a second background call of org a");
+        scene.call(a.name, "POST", "/_test/convert/open-gate", None).await;
+        assert_eq!(guarded("the gate of a", held_a).await.unwrap(), json!({ "ok": true }));
+        assert_eq!(guarded("the gate of b", held_b).await.unwrap(), json!({ "ok": true }));
+        // The gate of the service stays open now, so a new call answers at once.
+        let after = scene.call(a.name, "POST", "/_test/convert/background-gate", None).await;
+        assert_eq!(after, json!({ "ok": true }), "org a after its call");
         scene.stop().await;
     });
 }

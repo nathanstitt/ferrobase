@@ -17,13 +17,17 @@ fn texts(n: usize) -> Vec<serde_json::Value> {
 }
 
 /// `items`: `f` is readable when `status` is one of 40 texts (a rule that reads the row); `g0` to
-/// `g<wide-1>` are readable when `status` is one of 100 texts.
+/// `g<wide-1>` are readable when `level` is one of the 100 numbers 0 to 99. An `in` of numbers binds about
+/// 6 values for each literal (the kind guard of `eq` and the integer-or-real form of an integer); an `in`
+/// of texts binds one value for each literal.
 fn schema(wide: usize) -> Schema {
     let mut fields = serde_json::Map::new();
     fields.insert("status".into(), json!({ "type": "text", "required": true }));
+    fields.insert("level".into(), json!({ "type": "int", "required": false }));
     fields.insert("f".into(), json!({ "type": "int", "required": false, "read": { "status": { "_in": texts(40) } } }));
+    let numbers: Vec<serde_json::Value> = (0..100).map(|number| json!(number)).collect();
     for i in 0..wide {
-        fields.insert(format!("g{i}"), json!({ "type": "int", "required": false, "read": { "status": { "_in": texts(100) } } }));
+        fields.insert(format!("g{i}"), json!({ "type": "int", "required": false, "read": { "level": { "_in": numbers } } }));
     }
     let all = json!({});
     let compiled = json!({
@@ -131,8 +135,8 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
     assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&null)).unwrap().rows), [test_id("i2"), test_id("i4")]);
 }
 
-/// Each of 70 fields has a rule of 100 literals (about 300 bound values), so a filter that names all of
-/// them would bind about 21 000 values: over the budget, refused before it runs. 60 of them pass.
+/// Each of 70 fields has a rule of 100 numbers (about 600 bound values), so a filter that names all of
+/// them would bind about 42 000 values: over the budget, refused before it runs. 30 of them pass.
 #[test]
 fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
     let dir = ferrobase_testlog::private_tempdir();
@@ -146,10 +150,10 @@ fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
     assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(70)), &all_ids()).unwrap_err(), refused);
     // the g fields are null in every row
     assert_eq!(
-        ids_of(&db.query(&alice(), &items(), Some(&filter(60))).unwrap().rows),
+        ids_of(&db.query(&alice(), &items(), Some(&filter(30))).unwrap().rows),
         [test_id("i1"), test_id("i2"), test_id("i3"), test_id("i4")]
     );
-    assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(60)), &all_ids()).unwrap().rows.len(), 4);
+    assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(30)), &all_ids()).unwrap().rows.len(), 4);
 }
 
 /// The derived table is flattened: the `id IN (...)` of `query_ids` still searches the primary key, and

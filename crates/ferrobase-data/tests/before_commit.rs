@@ -8,15 +8,15 @@ use crate::timer;
 
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ferrobase_data::{
-    Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, Limit, OldRow, Op, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId, Schema, SqlValue,
-    TxReply, TxRequest, TxServer, User, Value, WriteError, WriteKey, Written, test_id,
+    Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookError, HookInput, HookKind, HookLimits, HookReply,
+    HookSession, HookTable, Limit, OldRow, Op, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId, Schema,
+    SqlValue, TimeoutKind, TxReply, TxRequest, TxServer, User, Value, WriteError, WriteKey, Written, test_id,
 };
-use scripted::{Script, Scripted, Seen, keeps, never_ends};
+use scripted::{Script, Scripted, Seen, keeps, never_ends, spends};
 use timer::TestTimer;
 
 /// `lines` belong to an entry and go with it (`cascade`); `tags` lose their entry (`setNull`). All rules are open. The
@@ -114,6 +114,7 @@ fn long_limits() -> HookLimits {
         record: Duration::from_secs(3600),
         commit: Duration::from_secs(3600),
         transaction: Duration::from_secs(4 * 3600),
+        wall: Duration::from_secs(4 * 3600),
         db_transaction: Duration::from_secs(3600),
         ..HookLimits::default()
     }
@@ -146,7 +147,7 @@ fn open_timed(limits: HookLimits) -> (Fx, Arc<TestTimer>) {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), Some(alice()))
 }
 
 /// A client write of alice with a session.
@@ -155,7 +156,7 @@ fn write(fx: &Fx, request_id: &str, ops: Vec<Op>, session: Box<dyn HookSession>)
 }
 
 fn script(
-    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, Instant) -> Result<HookReply, HookError> + Send + Sync + 'static,
+    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, HookDeadline) -> Result<HookReply, HookError> + Send + Sync + 'static,
 ) -> Script {
     Arc::new(f)
 }
@@ -447,7 +448,7 @@ fn outcomes() -> Vec<(&'static str, Script, &'static str)> {
         ("forbidden", after_write(|| Err(HookError::Denied)), "rule_denied"),
         ("error", after_write(|| Err(HookError::Failed("TypeError at server/index.ts:3".into()))), "server_error"),
         ("memory", after_write(|| Err(HookError::OutOfMemory)), "server_error"),
-        ("time-out", after_write(|| Err(HookError::Timeout)), "hook_timeout"),
+        ("time-out", after_write(|| Err(HookError::Timeout(TimeoutKind::Cpu))), "hook_timeout"),
         ("session gone", after_write(|| Err(HookError::Failed("the runtime's channel is closed".into()))), "server_error"),
         ("panic", after_write(|| panic!("a session defect")), "server_error"),
         ("a record", after_write(|| Ok(HookReply::Record(Row::new()))), "server_error"),
@@ -673,11 +674,11 @@ fn sets_total_and_pass_the_error() -> Script {
     })
 }
 
-/// A hook that moves the timer by `by` and ends.
+/// A hook that uses `by` of CPU time (and of wall time) on the timer and ends.
 fn takes(timer: &Arc<TestTimer>, by: Duration) -> Script {
     let timer = timer.clone();
     script(move |_, _, _, _| {
-        timer.advance(by);
+        timer.advance_writer(by);
         Ok(HookReply::Done)
     })
 }
@@ -687,17 +688,34 @@ fn the_hooks_of_one_collection_share_the_commit_limit_and_each_collection_has_it
     let limits = HookLimits { commit: Duration::from_millis(100), ..long_limits() };
     let (fx, timer) = open_timed(limits);
     let start = state(&fx);
-    let (session, seen) =
-        Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "lines")]), vec![takes(&timer, Duration::from_millis(100)), done()]);
+    let (session, seen) = Scripted::timed(
+        commit_hooks(&[(0, "lines"), (1, "lines")]),
+        vec![takes(&timer, Duration::from_millis(100)), done()],
+        timer.clone(),
+    );
     let error = write(&fx, "shared", vec![line("l1", "e1", 1)], session).unwrap_err();
     assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
     assert_eq!(seen.count(), 1, "the second hook of the collection is not called: the limit is used up");
     assert_eq!(state(&fx), start);
 
     let table = commit_hooks(&[(0, "lines"), (1, "entries")]);
-    let (session, seen) = Scripted::boxed(table, vec![takes(&timer, Duration::from_millis(90)), takes(&timer, Duration::from_millis(90))]);
+    let (session, seen) =
+        Scripted::timed(table, vec![takes(&timer, Duration::from_millis(90)), takes(&timer, Duration::from_millis(90))], timer.clone());
     write(&fx, "each", vec![entry("e2", "two"), line("l1", "e2", 1)], session).unwrap();
     assert_eq!(seen.count(), 2);
+}
+
+/// The commit limit counts CPU time: a `beforeCommit` hook that waits off the CPU past the commit limit does not use it
+/// up, and the next hook of the collection gets the rest of the commit limit.
+#[test]
+fn the_commit_limit_counts_cpu_time() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(HookLimits { commit: ms(100), ..long_limits() });
+    let table = commit_hooks(&[(0, "lines"), (1, "lines")]);
+    let (session, seen) = Scripted::timed(table, vec![spends(&timer, ms(10), ms(150)), done()], timer.clone());
+    write(&fx, "commit-cpu", vec![line("l1", "e1", 1)], session).unwrap();
+    let budgets: Vec<Option<Duration>> = seen.calls().iter().map(|(_, deadline, _)| deadline.cpu).collect();
+    assert_eq!(budgets, vec![Some(ms(100)), Some(ms(90))], "the second hook gets the commit limit less the CPU time of the first");
 }
 
 #[test]
@@ -710,12 +728,12 @@ fn the_time_of_before_commit_hooks_counts_in_the_transaction_limit_for_hooks() {
     let slow_before = {
         let timer = timer.clone();
         script(move |call, _, _, _| {
-            timer.advance(Duration::from_millis(150));
+            timer.advance_writer(Duration::from_millis(150));
             let HookInput::Before { record, .. } = &call.input else { panic!("a before call") };
             Ok(HookReply::Record(record.clone()))
         })
     };
-    let (session, seen) = Scripted::boxed(table, vec![slow_before, done()]);
+    let (session, seen) = Scripted::timed(table, vec![slow_before, done()], timer.clone());
     let error = write(&fx, "used-up", vec![line("l1", "e1", 1)], session).unwrap_err();
     assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
     assert_eq!(seen.count(), 1, "the beforeCommit hook is not called: the transaction limit for hooks is used up");
@@ -723,7 +741,7 @@ fn the_time_of_before_commit_hooks_counts_in_the_transaction_limit_for_hooks() {
 
     // The other way: the beforeCommit hooks of two collections use up the limit together.
     let table = commit_hooks(&[(0, "lines"), (1, "entries")]);
-    let (session, seen) = Scripted::boxed(table, vec![takes(&timer, Duration::from_millis(150)), done()]);
+    let (session, seen) = Scripted::timed(table, vec![takes(&timer, Duration::from_millis(150)), done()], timer.clone());
     let error = write(&fx, "used-up-2", vec![entry("e2", "two"), line("l1", "e2", 1)], session).unwrap_err();
     assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
     assert_eq!(seen.count(), 1);
@@ -734,7 +752,7 @@ fn the_time_of_before_commit_hooks_counts_in_the_transaction_limit_for_hooks() {
 fn hooks_slow_is_logged_after_the_before_commit_hooks_and_counts_their_time() {
     let limits = HookLimits { commit: Duration::from_secs(2), ..HookLimits::default() };
     let (fx, timer) = open_timed(limits);
-    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![takes(&timer, Duration::from_millis(1100))]);
+    let (session, seen) = Scripted::timed(commit_hooks(&[(0, "lines")]), vec![takes(&timer, Duration::from_millis(1100))], timer.clone());
     write(&fx, "slow-commit", vec![line("l1", "e1", 1)], session).unwrap();
     assert_eq!(seen.count(), 1);
     let logged = events_named("slow-commit", "hooks_slow");
@@ -768,6 +786,7 @@ fn the_end_of_db_transaction_limits_a_before_commit_hook() {
         record: Duration::from_secs(7200),
         commit: Duration::from_secs(7200),
         transaction: Duration::from_secs(7200),
+        wall: Duration::from_secs(7200),
         db_transaction: Duration::from_secs(3600),
         ..HookLimits::default()
     };
@@ -954,8 +973,8 @@ fn a_commit_carries_its_origin() {
     let commits = fx.commits.lock().unwrap().clone();
     assert_eq!(commits.len(), 3);
     assert_eq!(commits[1].origin, origin("origin-1"));
-    assert_eq!(commits[2].origin, Origin { request_id: String::new(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None });
-    assert_eq!(commits[0].origin, Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None });
+    assert_eq!(commits[2].origin, Origin::new(String::new(), Some(alice())));
+    assert_eq!(commits[0].origin, Origin::new(String::new(), None));
     assert!(commits.iter().flat_map(|commit| &commit.changes).all(|change| change.by_record));
 }
 

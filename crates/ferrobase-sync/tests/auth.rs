@@ -7,7 +7,6 @@ use ferrobase_data::UserId;
 use ferrobase_sync::{
     auth::{AuthRefusal, CLOSE_SESSION_ENDED, SessionKind, Sockets},
     limits::{HubConfig, Limits},
-    server::CloseCheck,
     test_support::{Client, TestAuthenticator, TestServer, start, start_with_config, test_id},
 };
 use serde_json::{Value, json};
@@ -202,10 +201,10 @@ async fn a_turn_after_a_revoke_keeps_an_auth_refusal_of_a_frame() {
     let alice = test_id("alice");
     let token = TestAuthenticator::token(&alice);
     let (mut client, _) = Client::connect_with_token(server.port, &token).await;
-    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    let gate = server.hub.hold_turn_sends().await;
     authenticator(&server).refuse(&token, AuthRefusal::InvalidToken);
     client.send(json!({"t": "token", "id": "t1"})).await;
-    server.hub.until("the token turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    server.hub.until("the token turn at the close check", |hub| hub.turns_at_send() == 1).await;
     Sockets::end_user(server.hub.as_ref(), &UserId::from(alice));
     drop(gate);
     let refused = client.next().await;
@@ -224,9 +223,9 @@ async fn a_turn_after_a_revoke_drops_an_error_that_is_not_an_auth_refusal() {
     let server = serve().await;
     let alice = test_id("alice");
     let (mut client, _) = Client::connect_with_token(server.port, &TestAuthenticator::token(&alice)).await;
-    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    let gate = server.hub.hold_turn_sends().await;
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/nothing", "where": null})).await;
-    server.hub.until("the sub turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    server.hub.until("the sub turn at the close check", |hub| hub.turns_at_send() == 1).await;
     Sockets::end_user(server.hub.as_ref(), &UserId::from(alice));
     drop(gate);
     let first = client.next_or_close().await;

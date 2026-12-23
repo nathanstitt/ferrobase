@@ -158,7 +158,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
     let call = TopCall {
         target: TopTarget::Job { package, name },
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
-        origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+        origin: Origin::new("call-load".to_string(), None),
         limit: Duration::from_secs(60),
         job: Some("load".to_string()),
         route: None,
@@ -220,8 +220,9 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         parent: None,
         target: CallTarget::Job { index },
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
-        origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+        origin: Origin::new("call-load".to_string(), None),
         deadline: Instant::now() + Duration::from_secs(3600),
+        cpu: None,
         events: events.into(),
         trace: ferrobase_js::TraceContext::capture(),
         clock: None,
@@ -262,7 +263,7 @@ fn timings(code: &str, kind: RuntimeKind, index: usize, count: usize, next_id: &
                     eprintln!("a call ended with {end:?}");
                     std::process::exit(1);
                 }
-                CallEvent::Started | CallEvent::Request { .. } => {}
+                CallEvent::Started | CallEvent::Request { .. } | CallEvent::Used { .. } => {}
             }
         }
         times.push(started.elapsed().as_micros());
@@ -279,7 +280,7 @@ fn wait_calls(thread: &RuntimeThread, index: usize, count: usize, next_id: &mut 
         let events = begin(thread, id, index);
         let request = loop {
             match next(&events) {
-                CallEvent::Started => {}
+                CallEvent::Started | CallEvent::Used { .. } => {}
                 CallEvent::Request { request, .. } => break request,
                 CallEvent::Ended(end) => {
                     eprintln!("a waiting call ended with {end:?}");

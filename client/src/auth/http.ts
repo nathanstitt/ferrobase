@@ -108,26 +108,8 @@ export interface SessionRow {
     mfa: boolean
 }
 
-/** One event of R11. */
-export interface EventRow {
-    id: number
-    at: number
-    event: string
-    /** The user that the event is about. */
-    user: string | null
-    actor: string | null
-    session: string | null
-    apiToken: string | null
-    ip: string
-    userAgent: string
-    detail: unknown
-}
-
-/** A page of R11 and R48: `next` is the `before` of the next page, null at the end. */
-export interface EventPage {
-    events: EventRow[]
-    next: number | null
-}
+// The types of the auth event log are in the leaf module `events.ts` (server code reads them from there).
+export type { AuthEventName, EventFilter, EventPage, EventRow } from './events.ts'
 
 /** The second factor of R24: a TOTP code, or one recovery code. */
 export type SecondFactor = { code: string } | { recoveryCode: string }
@@ -189,7 +171,7 @@ export interface AdminUserRow {
     superuser: boolean
     disabled: boolean
     emailVerified: boolean
-    state: 'invited' | 'active' | 'disabled'
+    state: 'invited' | 'active' | 'disabled' | 'deleted'
     mfaEnrolled: boolean
     lastSignInAt: number | null
 }
@@ -230,14 +212,6 @@ export type IssuedReset = IssuedInvite
 export interface Invited {
     user: UserView
     invite: IssuedInvite
-}
-
-/** The filters of R48. */
-export interface EventFilter {
-    user?: string
-    event?: string
-    before?: number
-    limit?: number
 }
 
 /** The org settings of R49 and R50. */

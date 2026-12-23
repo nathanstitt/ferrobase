@@ -45,11 +45,13 @@ pub fn supervisor_dir(text: &str) -> tempfile::TempDir {
     dir
 }
 
-/// The status, the `Retry-After` header and the JSON body of an answer.
+/// The status, the `Retry-After` header, the `Ferrobase-Shard-Answer` header and the JSON body of an answer.
 #[derive(Debug)]
 pub struct Answer {
     pub status: u16,
     pub retry_after: Option<String>,
+    /// The values of the header that marks an answer of the shard itself (plan 9-2, ruling R-7-1).
+    pub shard_answer: Vec<String>,
     pub body: Value,
     pub text: String,
 }
@@ -92,10 +94,16 @@ impl HttpConn {
         let response = guarded("the answer", self.sender.send_request(request)).await.unwrap();
         let status = response.status().as_u16();
         let retry_after = response.headers().get("retry-after").map(|value| value.to_str().unwrap().to_string());
+        let shard_answer = response
+            .headers()
+            .get_all(ferrobase::shard::protocol::SHARD_ANSWER_HEADER)
+            .iter()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .collect();
         let bytes = guarded("the body", response.into_body().collect()).await.unwrap().to_bytes();
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "text": text }));
-        Answer { status, retry_after, body, text }
+        Answer { status, retry_after, shard_answer, body, text }
     }
 }
 

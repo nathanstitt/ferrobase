@@ -195,6 +195,8 @@ fn server_with(pool_settings: PoolSettings, hook_limits: HookLimits) -> Server {
             transaction: Duration::from_secs(3600),
             db_transaction: Duration::from_secs(3600),
             guard: Duration::from_secs(3600),
+            // The moves of the clock end calls of jobs (10 s and more) while client hooks wait: no hook limit ends them.
+            wall: Duration::from_secs(3600),
             ..hook_limits
         },
         clock: Arc::new(clock.clone()),
@@ -223,7 +225,7 @@ fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Res
         let old = vec![None; ops.len()];
         pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
     }
-    let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new(request_id.to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -236,7 +238,7 @@ impl Server {
     }
 
     fn enqueue(&self, name: &str, spec: serde_json::Value) -> String {
-        let origin = Origin { request_id: "pool-model".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("pool-model".to_string(), None);
         let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: spec.to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }

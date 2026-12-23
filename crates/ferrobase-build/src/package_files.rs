@@ -58,7 +58,8 @@ pub(crate) fn bundler_options(app: &Path, out: &Path, name: &str, entry: &str) -
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
         resolve: Some(ResolveOptions {
             extensions: Some(EXTENSIONS.map(String::from).to_vec()),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
+            // The resolver adds `import` for an import and `require` for a `require()`.
+            condition_names: Some(["default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             ..Default::default()
         }),
@@ -87,7 +88,8 @@ pub(crate) fn within(root: &Path, file: &Path) -> String {
 
 /// The one resolver of an import of a file of a package (or of the builder's directory) whose root is `root`
 /// (canonical). Only a relative import is allowed, and the file that it names must lie in `root` after its links are
-/// followed; a path that does not resolve is left to Rolldown, which reports it as an unresolved import.
+/// followed; a path that does not resolve is left to Rolldown, which reports it as an unresolved import. `reads` gets
+/// the paths that would resolve it, inside `app` (canonical) or `root`.
 ///
 /// # Errors
 /// The outer error is the resolver's own failure; the inner one is the refusal.
@@ -95,6 +97,7 @@ pub(crate) async fn resolve_in_root(
     ctx: &PluginContext,
     args: &HookResolveIdArgs<'_>,
     importer: &str,
+    app: &Path,
     root: &Path,
     reads: &Reads,
 ) -> anyhow::Result<Result<Option<HookResolveIdOutput>, Refusal>> {
@@ -105,7 +108,7 @@ pub(crate) async fn resolve_in_root(
     let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
     let Ok(resolved) = ctx.resolve(args.specifier, Some(importer), Some(options)).await? else {
         let resolver = ctx.resolver().clone_default_resolver();
-        reads.missing_import(Some(importer), args.specifier, resolver.options());
+        reads.missing_import(Some(importer), args.specifier, &[app.to_path_buf(), root.to_path_buf()], resolver.options());
         return Ok(Ok(None));
     };
     if Path::new(resolved.id.as_str()).starts_with(root) {
@@ -113,7 +116,7 @@ pub(crate) async fn resolve_in_root(
     }
     // The resolver follows links. When the path as written is in the package, the file that it names is a link out;
     // else the import leaves the package by its own path.
-    let written: PathBuf = Path::new(importer).parent().map(|dir| crate::sources::normalize(&dir.join(args.specifier))).unwrap_or_default();
+    let written: PathBuf = Path::new(importer).parent().map_or_default(|dir| crate::sources::normalize(&dir.join(args.specifier)));
     if written.starts_with(root) {
         return Ok(Err(Refusal::Outside { file: within(root, &written) }));
     }

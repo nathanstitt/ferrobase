@@ -1,7 +1,7 @@
 //! Who manages users (spec 6) and the admin routes R39, R43, R44, R47 and R48 (spec 12.7; plan Task 20). The tests use
 //! TinyCld's settings: `roles: owner, admin, member, guest`, `managerRoles: owner, admin`. No test waits on real time:
 //! the server's clock is a `TestClock`, and a socket test waits on a frame or a close.
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use ferrobase_auth::{
     Actor,
@@ -83,6 +83,11 @@ fn exists(auth: &TestAuth, id: &str) -> bool {
         .expect("a read")
 }
 
+fn is_deleted(auth: &TestAuth, id: &str) -> bool {
+    let id = id.to_string();
+    auth.database().auth_read(move |conn| conn.query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0))).expect("a row")
+}
+
 fn role_of(auth: &TestAuth, id: &str) -> String {
     let id = id.to_string();
     auth.database().auth_read(move |conn| conn.query_row("SELECT role FROM users WHERE id = ?1", [id], |row| row.get(0))).expect("a role")
@@ -123,7 +128,9 @@ async fn manager_strictly_below() {
                 let what = format!("{actor_role} {route} on {target_role}");
                 if expected(actor_role, target_role) {
                     assert_eq!(reply.status, passed(route), "{what}: {reply:?}");
-                    assert_eq!(exists(&auth, &subject), **route != *"R44", "{what}: the row");
+                    // R44 keeps the row in the state "deleted" (spec 6a).
+                    assert!(exists(&auth, &subject), "{what}: the row");
+                    assert_eq!(is_deleted(&auth, &subject), **route == *"R44", "{what}: the state");
                 } else {
                     assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{what}: {reply:?}");
                     assert_eq!(exists(&auth, &subject), **route != *"R40", "{what}: no change of the rows");
@@ -283,7 +290,7 @@ async fn superuser_over_superuser() {
     assert_eq!(reply.status, 204, "{reply:?}");
     auth.user_changes_settled().await;
     assert_eq!(deleted_socket.client.close_before_pong().await, Some(4003));
-    assert!(!exists(&auth, &deleted.id));
+    assert!(exists(&auth, &deleted.id) && is_deleted(&auth, &deleted.id), "the row stays in the state deleted (spec 6a)");
     assert_eq!(event_of(&auth, "user.deleted", &deleted.id).actor.as_deref(), Some(actor.id.as_str()));
 }
 
@@ -359,7 +366,7 @@ async fn admin_list() {
 }
 
 /// Spec 12.7 R48 `admin_events`: a superuser reads each user's events, with the filters `user` and `event`, newest
-/// first, in pages; a manager who is no superuser gets `forbidden`.
+/// first, in pages; a member gets `forbidden`.
 #[tokio::test]
 async fn admin_events() {
     let auth = TestAuth::start(tinycld()).await;
@@ -395,13 +402,115 @@ async fn admin_events() {
     let next = first["next"].as_i64().expect("a next page");
     let second = events(format!("/api/auth/admin/events?user={}&limit=1&before={next}", a.id)).await;
     assert_eq!(second["events"][0]["event"], "sign_in", "{second}");
-    // A manager who is no superuser, and a member.
-    let owner = auth.make_user("owner").await;
-    for user in [owner, a] {
-        let token = auth.sign_in(&user).await.access_token;
-        let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
-        assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
-    }
+    // A member is no manager.
+    let reply = auth.http().with_bearer(&a_token).get("/api/auth/admin/events").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+}
+
+fn names_and_users(page: &Value) -> Vec<(String, String)> {
+    page["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| (event["event"].as_str().unwrap_or("").to_string(), event["user"].as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// R48 for a manager (the manager view): an admin reads the `user.role_changed` row of a member that a real R43 of the
+/// admin made, and not the superuser's `sign_in`. A `user` filter on the superuser is an empty page. A member is
+/// `forbidden`.
+#[tokio::test]
+async fn manager_reads_events() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    auth.sign_in(&root).await;
+    let admin = auth.make_user("admin").await;
+    let admin_token = auth.sign_in(&admin).await.access_token;
+    let member = auth.make_user("member").await;
+    let member_token = auth.sign_in(&member).await.access_token;
+    let changed = patch(&auth, &admin_token, &member.id, &json!({"role": "guest"})).await;
+    assert_eq!(changed.status, 200, "{changed:?}");
+    let reply = auth.http().with_bearer(&admin_token).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let page = reply.json();
+    let rows = names_and_users(&page);
+    assert!(rows.contains(&("user.role_changed".to_string(), member.id.clone())), "{page}");
+    let changed_row = page["events"].as_array().expect("events").iter().find(|event| event["event"] == "user.role_changed");
+    let changed_row = changed_row.expect("the role change row");
+    assert_eq!(changed_row["actor"], admin.id.as_str(), "{page}");
+    assert_eq!(changed_row["detail"], json!({"old": "member", "new": "guest"}), "{page}");
+    assert!(!rows.contains(&("sign_in".to_string(), root.id.clone())), "the superuser's sign_in: {page}");
+    assert!(rows.iter().all(|(_, user)| *user != root.id.as_str()), "{page}");
+    let of_root = auth.http().with_bearer(&admin_token).get(&format!("/api/auth/admin/events?user={}", root.id)).await;
+    assert_eq!(of_root.status, 200, "{of_root:?}");
+    assert_eq!(of_root.json(), json!({"events": [], "next": null}));
+    let reply = auth.http().with_bearer(&member_token).get("/api/auth/admin/events").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+}
+
+/// R48 with the `read` `admin` API token of a superuser that was demoted and is now a manager: the token is `forbidden`
+/// (the scope `admin` works only while the user is a superuser, spec 22; an API token never reads as a manager). The
+/// twin: a session of the same user reads the manager view.
+#[tokio::test]
+async fn demoted_superuser_token_reads_no_events() {
+    let auth = TestAuth::start(tinycld()).await;
+    // The last superuser cannot lose the flag: this one stays.
+    auth.make_superuser().await;
+    let user = auth.make_superuser().await;
+    let token = auth.api_token(&user, &["read", "admin"]).await;
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "the token reads while its user is a superuser: {reply:?}");
+    let service = auth.auth().clone();
+    let id = user.id.clone();
+    ferrobase_spawn::spawn_blocking(move || {
+        ferrobase_auth::ops::user_set_superuser(&service, &CLI, &id, false)?;
+        ferrobase_auth::ops::user_set_role(&service, &CLI, &id, "admin")
+    })
+    .await
+    .expect("the ops end")
+    .expect("the demote and the role");
+    auth.user_changes_settled().await;
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    let session = auth.sign_in(&user).await.access_token;
+    let reply = auth.http().with_bearer(&session).get("/api/auth/admin/events").await;
+    assert_eq!(reply.status, 200, "the session of the manager reads: {reply:?}");
+}
+
+/// R48 `since` and `until`: `since` keeps the rows with `at >= since`, `until` the rows with `at < until`.
+#[tokio::test]
+async fn admin_events_since_until() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let a = auth.make_user("member").await;
+    let a_token = auth.sign_in(&a).await.access_token;
+    auth.clock().advance(Duration::from_secs(60));
+    let renamed =
+        auth.http().with_bearer(&a_token).send("PATCH", "/api/auth/me", Some("application/json"), body(&json!({"name": "A"}))).await;
+    assert_eq!(renamed.status, 200, "{renamed:?}");
+    let events = |query: String| {
+        let http = auth.http().with_bearer(&token);
+        let path = format!("/api/auth/admin/events?user={}{query}", a.id);
+        async move {
+            let reply = http.get(&path).await;
+            assert_eq!(reply.status, 200, "{query}: {reply:?}");
+            let page = reply.json();
+            let names: Vec<String> =
+                page["events"].as_array().expect("events").iter().filter_map(|event| event["event"].as_str().map(str::to_string)).collect();
+            (page, names)
+        }
+    };
+    let (all, names) = events(String::new()).await;
+    assert_eq!(names, ["user.renamed", "sign_in"], "{all}");
+    let renamed_at = all["events"][0]["at"].as_i64().expect("at");
+    let signed_at = all["events"][1]["at"].as_i64().expect("at");
+    assert!(signed_at < renamed_at, "{all}");
+    assert_eq!(events(format!("&since={renamed_at}")).await.1, ["user.renamed"]);
+    assert_eq!(events(format!("&since={signed_at}")).await.1, ["user.renamed", "sign_in"]);
+    assert_eq!(events(format!("&until={renamed_at}")).await.1, ["sign_in"]);
+    assert_eq!(events(format!("&since={signed_at}&until={renamed_at}")).await.1, ["sign_in"]);
+    assert_eq!(events(format!("&since={}", renamed_at + 1)).await.1, Vec::<String>::new());
 }
 
 /// Spec 19.3: R44 and R43 with `superuser` need a proof of the last 10 minutes. After 11 minutes each is
@@ -435,9 +544,67 @@ async fn step_up_on_delete() {
     assert_eq!(reply.status, 204, "{reply:?}");
 }
 
-/// What a deleted user leaves (Review Focus 5): after R44, and after a `DELETE FROM users` of raw SQL on the writer, the
-/// refresh token is `invalid_refresh`, the access token is `session_ended` on HTTP, and the socket closed with 4003.
-/// The positive control: another user's tokens work.
+/// The rows of a user that a delete takes (spec 6a, the security checklist "no leftovers"): each counts the rows of the
+/// user `?1`.
+const LEFTOVERS: [&str; 11] = [
+    "SELECT count(*) FROM _credentials WHERE user = ?1",
+    "SELECT count(*) FROM _auth_tokens WHERE user = ?1",
+    "SELECT count(*) FROM _pending WHERE user = ?1",
+    "SELECT count(*) FROM _otp WHERE user = ?1",
+    "SELECT count(*) FROM _totp WHERE user = ?1",
+    "SELECT count(*) FROM _recovery_codes WHERE user = ?1",
+    "SELECT count(*) FROM _api_tokens WHERE user = ?1",
+    "SELECT count(*) FROM _oauth_identities WHERE user = ?1",
+    "SELECT count(*) FROM _push_devices WHERE user = ?1",
+    "SELECT count(*) FROM group_members WHERE user = ?1",
+    "SELECT count(*) FROM app_passwords WHERE user = ?1",
+];
+
+fn count_of(auth: &TestAuth, sql: &'static str, value: &str) -> i64 {
+    let value = value.to_string();
+    auth.database().auth_read(move |conn| conn.query_row(sql, [value], |row| row.get(0))).expect("a count")
+}
+
+/// The fields of the `users` row `id` that a delete sets or keeps: name, deleted, disabled, superuser, role, email,
+/// username, email_verified.
+type StateRow = (String, bool, bool, bool, String, Option<String>, Option<String>, bool);
+
+fn state_of(auth: &TestAuth, id: &str) -> StateRow {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row(
+                "SELECT name, deleted, disabled, superuser, role, email, username, email_verified FROM users WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
+            )
+        })
+        .expect("the row stays")
+}
+
+/// A group membership of `user` (`m<n>` in the group `g<n>`), as server code writes it: the ids of the membership.
+fn membership_of(auth: &TestAuth, user: &str, n: usize) -> String {
+    let (group, member) = (ferrobase_data::test_id(&format!("g{n}")), ferrobase_data::test_id(&format!("m{n}")));
+    let text = |value: &str| ferrobase_data::Value::Text(value.to_string());
+    let group_row: ferrobase_data::Row = [("id".to_string(), text(&group)), ("name".to_string(), text(&format!("group {n}")))].into();
+    let member_row: ferrobase_data::Row =
+        [("id".to_string(), text(&member)), ("group_id".to_string(), text(&group)), ("user".to_string(), text(user))].into();
+    let collection = |name: &str| ferrobase_data::CollectionName::parse(name).expect("a name");
+    let ops = vec![
+        ferrobase_data::Op::Insert { collection: collection("user_groups"), row: group_row },
+        ferrobase_data::Op::Insert { collection: collection("group_members"), row: member_row },
+    ];
+    auth.database().system_write(ops, |_| Ok::<(), WriteError>(())).expect("the membership");
+    member
+}
+
+/// What a deleted user leaves (Review Focus 5; spec 6a): after R44, the socket op `user.delete` and the op of the CLI,
+/// the row stays with its name, `deleted` and `disabled` true, `superuser` false, the empty role and no address; no
+/// private row, membership or app password of the user is left, and the deletes of the membership and of the app
+/// password are captured (each has a tombstone); the event `user.deleted` has the old address. The refresh token is
+/// `invalid_refresh`, the access token is `session_ended` on HTTP, and the socket closed with 4003. No mail token gives
+/// the user a credential (Q2). The address can be invited again with a new id; R40 with the old id is `conflict`. The
+/// positive control: another user's tokens work.
 #[tokio::test]
 async fn deleted_user_leftovers() {
     let auth = TestAuth::start(tinycld()).await;
@@ -445,30 +612,55 @@ async fn deleted_user_leftovers() {
     let token = auth.sign_in(&root).await.access_token;
     let other = auth.make_user("member").await;
     let other_signed = auth.sign_in(&other).await;
-    for (n, by_route) in [true, false].into_iter().enumerate() {
-        let user = auth.make_user("member").await;
+    for (n, path) in ["R44", "socket", "CLI"].into_iter().enumerate() {
+        // A username, and on one path the flag `superuser` (root stays a superuser), so the state shows that each goes.
+        let new = NewTestUser { username: Some(format!("gone{n}")), superuser: path == "CLI", ..NewTestUser::default() };
+        let user = auth.make_user_with(new).await;
         let mut held = hold(&auth, auth.sign_in(&user).await).await;
         let mail_tokens = mail_tokens_of(&auth, &user, &held.signed.access_token, n).await;
+        // The verification (R16) before the delete, so the state shows that `email_verified` goes; its token is then
+        // used, and the loop below finds it refused as the others.
+        let (verify_path, verify_body) = &mail_tokens[1];
+        assert_eq!(auth.http().post(verify_path, verify_body).await.status, 204, "{path}: the verification");
+        assert!(state_of(&auth, &user.id).7, "{path}: verified");
         // An API token of the user and its open socket (plan Task 28), made before the TOTP enrolment (R30 needs a
         // proof with the second factor after it).
         let api_token = api_token_of(&auth, &held.signed.access_token).await;
         let (mut token_client, ready) = auth.socket(&api_token).await;
         assert_eq!(ready["t"], "ready", "{ready}");
+        let app_password = held_app_password(&auth, &held.signed.access_token).await;
+        let membership = membership_of(&auth, &user.id, n);
         // A pending step of the user (plan Task 25), from a sign-in after a TOTP enrolment.
         let secret = auth.enrol_totp(&user.id).await;
         let pending = pending_step(&auth, &user).await;
-        if by_route {
-            let reply = delete(&auth, &token, &user.id).await;
-            assert_eq!(reply.status, 204, "{reply:?}");
-        } else {
-            let id = user.id.clone();
-            auth.database()
-                .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
-                .expect("the writer")
-                .expect("a raw delete");
+        let name = state_of(&auth, &user.id).0;
+        match path {
+            "R44" => {
+                let reply = delete(&auth, &token, &user.id).await;
+                assert_eq!(reply.status, 204, "{reply:?}");
+            }
+            "socket" => {
+                let answer = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": user.id}})).await;
+                assert_eq!(answer["ok"], true, "{answer}");
+            }
+            _ => {
+                let (service, id) = (auth.auth().clone(), user.id.clone());
+                ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &CLI, &id))
+                    .await
+                    .expect("the delete ends")
+                    .expect("the delete");
+            }
         }
         auth.user_changes_settled().await;
-        let what = if by_route { "R44" } else { "raw SQL" };
+        let what = path;
+        assert_eq!(state_of(&auth, &user.id), (name, true, true, false, String::new(), None, None, false), "{what}: the row");
+        for sql in LEFTOVERS {
+            assert_eq!(count_of(&auth, sql, &user.id), 0, "{what}: {sql}");
+        }
+        for id in [&membership, &app_password] {
+            assert_eq!(count_of(&auth, "SELECT count(*) FROM _tombstones WHERE id = ?1", id), 1, "{what}: the delete of {id} is captured");
+        }
+        assert_eq!(event_of(&auth, "user.deleted", &user.id).detail["email"], user.email.as_str(), "{what}: the event");
         assert_eq!(held.client.close_before_pong().await, Some(4003), "{what}");
         assert_eq!(token_client.close_before_pong().await, Some(4003), "{what}: the API token's socket");
         let by_token = auth.http().with_bearer(&api_token).get("/api/auth/me").await;
@@ -477,14 +669,23 @@ async fn deleted_user_leftovers() {
         assert_eq!((refresh.status, code(&refresh).as_str()), (401, "invalid_refresh"), "{what}: {refresh:?}");
         let me = auth.http().with_bearer(&held.signed.access_token).get("/api/auth/me").await;
         assert_eq!((me.status, code(&me).as_str()), (401, "session_ended"), "{what}: {me:?}");
-        // The mail tokens of the user (plan Task 22): the normal answer of an unknown token.
+        // The mail tokens of the user (plan Task 22): the normal answer of an unknown token. The reset and the email
+        // change give the user no credential (Q2).
         for (path, body) in &mail_tokens {
             let reply = auth.http().post(path, body).await;
             assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{what} {path}: {reply:?}");
+            assert_eq!(count_of(&auth, LEFTOVERS[0], &user.id), 0, "{what} {path}: no credential");
         }
         let verify =
             auth.http().post("/api/auth/mfa/verify", &json!({"pending": pending, "code": totp_now(&auth, secret.as_slice())})).await;
         assert_eq!((verify.status, code(&verify).as_str()), (401, "pending_expired"), "{what}: {verify:?}");
+        // The address is free at once: an invite of it with a new id passes; the old id stays taken (rulings 4 and 6).
+        let again = json!({"id": ferrobase_data::test_id(&format!("again{n}")), "email": user.email, "role": "member"});
+        let invited = auth.http().with_bearer(&token).post("/api/auth/admin/users", &again).await;
+        assert_eq!(invited.status, 200, "{what}: the address again: {invited:?}");
+        let same_id = json!({"id": user.id, "email": format!("other{n}@example.test"), "role": "member"});
+        let refused = auth.http().with_bearer(&token).post("/api/auth/admin/users", &same_id).await;
+        assert_eq!((refused.status, code(&refused).as_str()), (409, "conflict"), "{what}: the old id: {refused:?}");
     }
     // The positive control of the pending step: a live user's step gives a session.
     let live = auth.make_user("member").await;
@@ -509,6 +710,28 @@ async fn deleted_user_leftovers() {
     assert_eq!(auth.http().with_bearer(&other_token).get("/api/auth/me").await.status, 200);
 }
 
+/// Spec 6a, `user.purge` (the seeds' removal): a row that is not deleted is `not_deleted` and stays; an unknown id is
+/// `not_found`; a deleted row goes, and its membership row with it (the foreign key, here of a row that a raw write in
+/// the scope added after the delete). The twin: another user's row and membership stay.
+#[tokio::test]
+async fn purge_takes_only_a_deleted_row() {
+    let auth = TestAuth::start(tinycld()).await;
+    let (user, other) = (target(&auth, "member").await, target(&auth, "member").await);
+    let purge = |id: &str| ferrobase_auth::ops::user_purge(auth.auth(), id).map_err(|error| error.code);
+    assert_eq!(purge(&user.id), Err("not_deleted"));
+    assert!(exists(&auth, &user.id) && !is_deleted(&auth, &user.id));
+    assert_eq!(purge(&ferrobase_data::test_id("nobody")), Err("not_found"));
+    ferrobase_auth::ops::user_delete(auth.auth(), &CLI, &user.id).expect("the delete");
+    let membership = membership_of(&auth, &user.id, 1);
+    let kept = membership_of(&auth, &other.id, 2);
+    assert_eq!(purge(&user.id), Ok(()));
+    assert!(!exists(&auth, &user.id), "the row is gone");
+    assert_eq!(count_of(&auth, "SELECT count(*) FROM group_members WHERE id = ?1", &membership), 0, "the foreign key took it");
+    assert_eq!(count_of(&auth, "SELECT count(*) FROM _tombstones WHERE id = ?1", &membership), 1, "the cascade is captured");
+    assert!(exists(&auth, &other.id));
+    assert_eq!(count_of(&auth, "SELECT count(*) FROM group_members WHERE id = ?1", &kept), 1);
+}
+
 /// A new API token with the scope `read`, made by R30 with `access` (a session of the last minutes).
 async fn api_token_of(auth: &TestAuth, access: &str) -> String {
     let reply = auth
@@ -518,6 +741,13 @@ async fn api_token_of(auth: &TestAuth, access: &str) -> String {
         .await;
     assert_eq!(reply.status, 200, "{reply:?}");
     reply.json()["token"].as_str().expect("a token").to_string()
+}
+
+/// The id of a new app password of the session `access` (R54).
+async fn held_app_password(auth: &TestAuth, access: &str) -> String {
+    let reply = auth.http().with_bearer(access).post("/api/auth/app-passwords", &json!({"name": "a phone"})).await;
+    assert_eq!(reply.status, 200, "R54 answers 200 (status {})", reply.status);
+    reply.json()["id"].as_str().unwrap_or_else(|| panic!("the answer of 200 has no id")).to_string()
 }
 
 /// The pending token of a sign-in of `user`, who has a TOTP enrolment.
@@ -706,4 +936,144 @@ async fn disable_has_the_rule_of_change() {
     let owner = target(&auth, "owner").await;
     let reply = patch(&auth, &signed.access_token, &owner.id, &json!({"disabled": true})).await;
     assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "an admin does not disable an owner: {reply:?}");
+}
+
+/// Spec 6a, "Lists" (ruling 9): R39 leaves out a deleted row; a superuser gets the deleted rows, and only them, with
+/// `?deleted=true`, each with `state: "deleted"` and the fields of each row; `?deleted=false` is the default. A manager
+/// who is not a superuser gets `forbidden` for `?deleted=true`; a value other than `true` and `false` is
+/// `invalid_request`.
+#[tokio::test]
+async fn admin_list_of_deleted_users() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let owner = auth.make_user("owner").await;
+    let owner_token = auth.sign_in(&owner).await.access_token;
+    let (gone, live) = (target(&auth, "member").await, target(&auth, "member").await);
+    assert_eq!(delete(&auth, &token, &gone.id).await.status, 204);
+    let ids = |page: &Value| -> BTreeSet<String> {
+        page["users"].as_array().expect("users").iter().filter_map(|user| user["id"].as_str().map(ToString::to_string)).collect()
+    };
+    let expected: BTreeSet<String> = [&root.id, &owner.id, &live.id].into_iter().cloned().collect();
+    for (who, bearer) in [("superuser", &token), ("manager", &owner_token)] {
+        for path in ["/api/auth/admin/users", "/api/auth/admin/users?deleted=false"] {
+            let reply = auth.http().with_bearer(bearer).get(path).await;
+            assert_eq!(reply.status, 200, "{who} {path}: {reply:?}");
+            assert_eq!(ids(&reply.json()), expected, "{who} {path}: no deleted row");
+        }
+    }
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/users?deleted=true").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let page = reply.json();
+    assert_eq!(ids(&page), BTreeSet::from([gone.id.clone()]), "only the deleted rows: {page}");
+    let row = &page["users"][0];
+    let keys: BTreeSet<&str> = row.as_object().expect("an object").keys().map(String::as_str).collect();
+    assert_eq!(keys, FIELDS.into_iter().collect(), "{row}");
+    assert_eq!((row["state"].as_str(), row["disabled"].as_bool(), row["email"].is_null()), (Some("deleted"), Some(true), true), "{row}");
+    let reply = auth.http().with_bearer(&owner_token).get("/api/auth/admin/users?deleted=true").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    let reply = auth.http().with_bearer(&token).get("/api/auth/admin/users?deleted=yes").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_request"), "{reply:?}");
+}
+
+/// The count of the events of `user`.
+fn events_of(auth: &TestAuth, user: &str) -> i64 {
+    count_of(auth, "SELECT count(*) FROM _auth_events WHERE user = ?1", user)
+}
+
+/// Spec 6a, "Deleted is final" (ruling 5): each admin op on a deleted user answers `not_found` on each path: the routes
+/// R41 to R47 (R43 with each field), impersonation (R33), each `user.*` op, `session.token` and the `app_password.*`
+/// ops of the control socket (by the id and by the old address), and the users handle of a Rust package. None of
+/// them writes an event or changes the row. The twin: the same superuser ends the sessions of a live user (R47) and a
+/// socket op disables it.
+#[tokio::test]
+async fn admin_ops_on_a_deleted_user_are_not_found() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let (gone, live) = (auth.make_user("member").await, auth.make_user("member").await);
+    assert_eq!(delete(&auth, &token, &gone.id).await.status, 204);
+    auth.user_changes_settled().await;
+    let (row, events) = (state_of(&auth, &gone.id), events_of(&auth, &gone.id));
+    // Each path, with its status (404 for a socket op and the package handle, which have none) and its code ("none"
+    // for an answer with none).
+    let code = |reply: &Reply| {
+        let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        body["error"]["code"].as_str().unwrap_or("none").to_string()
+    };
+    let mut answers = BTreeSet::new();
+    for route in ["R41", "R42", "R43", "R44", "R45", "R46", "R47"] {
+        let reply = call(&auth, &token, route, &gone.id, "member").await;
+        answers.insert((route.to_string(), reply.status, code(&reply)));
+    }
+    let fields = [
+        ("disabled true", json!({"disabled": true})),
+        ("disabled false", json!({"disabled": false})),
+        ("role", json!({"role": "admin"})),
+        ("superuser", json!({"superuser": true})),
+    ];
+    for (field, value) in fields {
+        let reply = patch(&auth, &token, &gone.id, &value).await;
+        answers.insert((format!("R43 {field}"), reply.status, code(&reply)));
+    }
+    let reply = auth.http().with_bearer(&token).post("/api/auth/impersonate", &json!({"user": gone.id})).await;
+    answers.insert(("R33".to_string(), reply.status, code(&reply)));
+    let ops = [
+        ("user.set_password", json!({"password": "a new long password of the user"})),
+        ("user.set_role", json!({"role": "admin"})),
+        ("user.set_superuser", json!({"on": true})),
+        ("user.disable", json!({})),
+        ("user.enable", json!({})),
+        ("user.delete", json!({})),
+        ("user.end_sessions", json!({})),
+        ("user.reset_mfa", json!({})),
+        ("session.token", json!({})),
+        ("app_password.list", json!({})),
+        ("app_password.revoke", json!({})),
+    ];
+    for (kind, user) in [("id", gone.id.as_str()), ("address", gone.email.as_str())] {
+        for (op, args) in &ops {
+            let mut args = args.clone();
+            args["user"] = json!(user);
+            let answer = auth.control(&json!({"v": 1, "op": op, "args": args})).await;
+            let code = answer["error"]["code"].as_str().unwrap_or("none").to_string();
+            answers.insert((format!("{op} by {kind}"), 404, code));
+        }
+    }
+    let package = Actor::Package { name: "fbtest".to_string() };
+    let by_package = auth.auth().disable_with_reason(&package, &gone.id, "five hard bounces").await;
+    answers.insert(("package disable".to_string(), 404, by_package.map_or_else(|error| error.code.to_string(), |_| "none".into())));
+    let expected: BTreeSet<(String, u16, String)> =
+        answers.iter().map(|(path, _, _)| (path.clone(), 404, "not_found".to_string())).collect();
+    assert_eq!(answers, expected, "each path is not_found");
+    assert_eq!(answers.len(), 7 + 4 + 1 + 2 * ops.len() + 1, "each path ran");
+    assert_eq!((state_of(&auth, &gone.id), events_of(&auth, &gone.id)), (row, events), "no change and no event");
+    // The twin: a live user.
+    assert_eq!(call(&auth, &token, "R47", &live.id, "member").await.status, 204);
+    let answer = auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": live.id}})).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+/// Spec 6a, ruling 5, inside the write (review 20, item 1): a target that a CLI delete puts in the state "deleted" while
+/// the op of a manager waits between its reads and its write is `not_found`, and the op writes no event: the one new
+/// event of the user is `user.deleted`.
+#[tokio::test]
+async fn a_target_deleted_inside_the_write_is_not_found() {
+    let auth = TestAuth::start(tinycld()).await;
+    let disable: AdminOp = |auth, actor, id| ferrobase_auth::ops::user_set_disabled(auth, actor, id, true).map(|_| ());
+    let remove: AdminOp = |auth, actor, id| ferrobase_auth::ops::user_delete(auth, actor, id);
+    let end: AdminOp = |auth, actor, id| ferrobase_auth::ops::user_end_sessions(auth, actor, id).map(|_| ());
+    let delete_target: Change = |auth, target, _| ferrobase_auth::ops::user_delete(auth, &CLI, target);
+    let mut codes = BTreeSet::new();
+    for (what, op) in [("disable", disable), ("delete", remove), ("end sessions", end)] {
+        let (_, _, actor) = admin_actor(&auth).await;
+        let member = target(&auth, "member").await;
+        let before = events_of(&auth, &member.id);
+        let result = race(&auth, &actor, &member.id, op, delete_target).await;
+        codes.insert((what, result.map_or_else(|error| error.code.to_string(), |()| "passed".into())));
+        assert_eq!(events_of(&auth, &member.id), before + 1, "{what}: only the event of the delete");
+        assert!(is_deleted(&auth, &member.id), "{what}");
+    }
+    let expected: BTreeSet<_> = codes.iter().map(|(what, _)| (*what, "not_found".to_string())).collect();
+    assert_eq!(codes, expected);
 }

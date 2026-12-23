@@ -73,7 +73,7 @@ impl Auth {
     /// # Errors
     ///
     /// `not_allowed` (not a session of kind `user`), `forbidden` (not a superuser), `reauth_required`, `session_ended`,
-    /// `invalid_target`, `storage`.
+    /// `invalid_target`, `not_found` (a deleted target, spec 6a), `storage`.
     pub fn impersonate(&self, caller: &Caller, target: &str, request: &Request<'_>) -> AuthResult<ImpersonationAnswer> {
         if caller.kind != SessionKind::User {
             return Err(AuthError::new("not_allowed", 403, "only a signed-in session of a user can impersonate"));
@@ -115,13 +115,16 @@ impl Auth {
                     Some((false, false)) => return Ok(Outcome::Refused(forbidden(), Vec::new())),
                     Some((true, false)) => {}
                 }
-                let target_now: Option<(bool, bool)> = tx
-                    .query_row("SELECT superuser, disabled FROM users WHERE id = ?1", [prepared.user()], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
+                let target_now: Option<(bool, bool, bool)> = tx
+                    .query_row("SELECT superuser, disabled, deleted FROM users WHERE id = ?1", [prepared.user()], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })
                     .optional()?;
-                if target_now != Some((false, false)) {
-                    return Ok(Outcome::Refused(invalid_target(), Vec::new()));
+                match target_now {
+                    Some((false, false, false)) => {}
+                    // An admin op on a deleted user is `not_found` (spec 6a, ruling 5).
+                    Some((_, _, true)) => return Ok(Outcome::Refused(crate::ops::not_found(), Vec::new())),
+                    _ => return Ok(Outcome::Refused(invalid_target(), Vec::new())),
                 }
                 // An actor session has at most one live impersonation session (spec 21).
                 let ended = auth.ended_in(tx, Which::StartedBy(&actor_session), "replaced", now)?;

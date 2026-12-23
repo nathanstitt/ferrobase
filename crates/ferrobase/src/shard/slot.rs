@@ -349,6 +349,21 @@ impl OrgApp {
         self.flight.borrow().closing
     }
 
+    /// Runs one control op of the org as `actor` (plan 9-2, ruling 42), on the dispatch of the control socket of the org
+    /// (`ferrobase_auth::control::dispatch`: the ops of auth, then the extra ops of the server, such as the backup ops),
+    /// in the `org` span of the org. The op counts in flight as an HTTP request does, so the drain of a close waits for it.
+    /// `None` after the close of the org started: no op runs.
+    pub(super) async fn control(
+        &self,
+        actor: &ferrobase_auth::Actor,
+        request: ferrobase_auth::control::ControlRequest,
+    ) -> Option<serde_json::Value> {
+        use tracing::Instrument as _;
+        let _in_flight = self.begin_request()?;
+        let auth = self.instance.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(Instance::auth)?;
+        Some(ferrobase_auth::control::dispatch(&auth, actor, request).instrument(self.span()).await)
+    }
+
     /// The HTTP requests of the org in flight.
     #[must_use]
     pub fn in_flight(&self) -> usize {

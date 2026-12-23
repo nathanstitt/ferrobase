@@ -132,7 +132,7 @@ fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Res
         let old = vec![None; ops.len()];
         pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
     }
-    let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new(request_id.to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -148,7 +148,7 @@ impl Server {
     }
 
     fn enqueue(&self, request_id: &str, name: &str) -> String {
-        let origin = Origin { request_id: request_id.to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new(request_id.to_string(), None);
         let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
@@ -250,7 +250,8 @@ jobs.define('fine', () => { log.info('g1', 'job') })
     assert_eq!(field(before, "outcome"), "error");
     let before_commit = only(&logs, "ferrobase.before_commit", "request_id", "g1-loop");
     assert_common(before_commit, "before_commit", tracing::Level::DEBUG);
-    assert_eq!((field(before_commit, "outcome"), field(before_commit, "reason")), ("timeout", "call"));
+    // The loop runs on the CPU: the commit limit is a CPU budget, so the reason is `cpu` (spec 12.2).
+    assert_eq!((field(before_commit, "outcome"), field(before_commit, "reason")), ("timeout", "cpu"));
     let after = only(&logs, "ferrobase.after", "request_id", "g1-fill");
     assert_common(after, "after", tracing::Level::DEBUG);
     assert_eq!(

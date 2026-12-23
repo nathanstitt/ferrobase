@@ -9,7 +9,8 @@ import { c as _c } from "react/compiler-runtime";
 //  - the notes of the dev server (package notes), and a button that adds one;
 //  - the button `dev-throw`: the stack of an error is symbolicated by the dev server (`dev-stack <file>:<line>`);
 //  - the button `dev-tls` (e2e-native/trust-check.sh): a fetch of `/status` over TLS from the host of the bundle
-//    origin on the TLS port of the run (`dev-tls <status>` or `dev-tls-failed`).
+//    origin on the TLS port of the run, which the dev server gives (`dev-tls <status>`, `dev-tls-failed`, or
+//    `dev-tls-port-failed` when the port cannot be read).
 import { devServerUrl, newId } from '@ferrobase/client';
 import { useSitemap } from 'one';
 import { useEffect, useState } from 'react';
@@ -143,16 +144,31 @@ function ThrowButton() {
   return t4;
 }
 
-// The TLS port of the run (a public env value, inlined) on the host of the bundle origin: the device trusts the server
-// certificate only when the development CA is in its trust store.
-function tlsStatusUrl(): string {
-  const origin = devServerUrl()?.http ?? 'http://localhost';
-  const host = origin.replace(/^https?:\/\//, '').replace(/:\d+$/, '');
-  return `https://${host}:${String(process.env.FERROBASE_PUBLIC_E2E_TLS_PORT)}/status`;
-}
-async function tlsResult(): Promise<string> {
+// The TLS port of the run, from the dev server that the bundle came from (`GET /__ferrobase/dev/tls-port`, over the
+// plain HTTP origin that the app already uses), or null. The runner starts the server with `--tls-port 0`, so the port
+// is known only at run time.
+async function tlsPort(origin: string): Promise<number | null> {
   try {
-    const response = await fetch(tlsStatusUrl());
+    const response = await fetch(`${origin}/__ferrobase/dev/tls-port`);
+    const body: {
+      port?: unknown;
+    } = await response.json();
+    return response.ok && typeof body.port === 'number' ? body.port : null;
+  } catch {
+    return null;
+  }
+}
+
+// A fetch of `/status` over TLS from the host of the bundle origin on the TLS port of the run: the device trusts the
+// server certificate only when the development CA is in its trust store. A port that cannot be read is its own line,
+// so that the check of the step `before` (the fetch fails) cannot pass on it.
+async function tlsResult(): Promise<string> {
+  const origin = devServerUrl()?.http;
+  const port = origin === undefined ? null : await tlsPort(origin);
+  if (origin === undefined || port === null) return 'dev-tls-port-failed';
+  const host = origin.replace(/^https?:\/\//, '').replace(/:\d+$/, '');
+  try {
+    const response = await fetch(`https://${host}:${port}/status`);
     return `dev-tls ${response.status}`;
   } catch {
     return 'dev-tls-failed';

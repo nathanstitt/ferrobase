@@ -258,12 +258,14 @@ fn names_of_the_binary() {
         )
         .unwrap();
     };
-    manifest("fbtest");
-    let (code, value) = check_failures(app.path());
-    assert_eq!(code, Some(1), "{value}");
-    assert_eq!(codes(&value), ["package_name_reserved_by_binary"], "{value}");
-    assert_eq!(value["failures"][0]["package"], "fbtest");
-    std::fs::remove_dir_all(app.path().join("packages/fbtest")).unwrap();
+    for reserved in ["fbtest", "mailproto"] {
+        manifest(reserved);
+        let (code, value) = check_failures(app.path());
+        assert_eq!(code, Some(1), "{value}");
+        assert_eq!(codes(&value), ["package_name_reserved_by_binary"], "{value}");
+        assert_eq!(value["failures"][0]["package"], reserved);
+        std::fs::remove_dir_all(app.path().join("packages").join(reserved)).unwrap();
+    }
 
     name_packages(app.path(), &["nosuch"]);
     let (code, value) = check_failures(app.path());
@@ -278,6 +280,27 @@ fn names_of_the_binary() {
     let (code, value) = check_failures(app.path());
     assert_eq!(code, Some(0), "{value}");
     assert_eq!(value["order"], json!(["fbtest"]));
+}
+
+/// D6 (ruling 60, security T2): an app that names the Rust package `mailproto` and has its own JS package `mail` passes
+/// `package check`: the two names do not meet. The twin is `names_of_the_binary`: a directory `mailproto` is refused.
+#[test]
+fn an_app_package_mail_beside_mailproto() {
+    let app = ferrobase_testlog::private_tempdir();
+    let dir = app.path().join("packages/mail");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.ts"),
+        "export default { name: 'mail', version: '1.0.0', description: 'The mail screens of the app', peerVersions: { ferrobase: '*' } }\n",
+    )
+    .unwrap();
+    name_packages(app.path(), &["mailproto"]);
+    let (code, value) = check_failures(app.path());
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["status"], "ok", "{value}");
+    assert!(value.get("failures").is_none(), "{value}");
+    let order: Vec<&str> = value["order"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(order.contains(&"mail") && order.contains(&"mailproto"), "{value}");
 }
 
 const PEER_ROUTE: &str = "import { registries, routes } from 'ferrobase:server'

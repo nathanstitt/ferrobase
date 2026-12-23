@@ -293,9 +293,7 @@ fn secret_text(command: &SecretCommand, result: &Value) -> String {
         }
         SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
         SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
-        SecretCommand::List { .. } => {
-            result["secrets"].as_array().map(|secrets| secrets.iter().map(secret_line).collect()).unwrap_or_default()
-        }
+        SecretCommand::List { .. } => result["secrets"].as_array().map_or_default(|secrets| secrets.iter().map(secret_line).collect()),
     }
 }
 
@@ -584,6 +582,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "convert.cpuMs" => plain(json!(serve.convert.cpu_ms)),
         "convert.timeoutMs" => plain(millis(serve.convert.timeout)),
         "convert.requireLandlock" => plain(json!(serve.convert.require_landlock)),
+        "convert.backgroundWorkers" => plain(json!(serve.convert.background_workers)),
         "shard.maxOrgs" => plain(json!(crate::shard_settings::DEFAULT_MAX_ORGS)),
         "shard.maxKeptRuntimes" => plain(json!(crate::shard_settings::DEFAULT_MAX_KEPT_RUNTIMES)),
         "shard.memoryMb" => plain(json!(crate::shard_settings::DEFAULT_MEMORY_MB)),
@@ -608,6 +607,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.hookLimitMs" => plain(millis(code.hook_limit)),
         "serverCode.beforeCommitLimitMs" => plain(millis(code.before_commit_limit)),
         "serverCode.transactionHookLimitMs" => plain(millis(code.transaction_hook_limit)),
+        // It follows `serverCode.transactionHookLimitMs` (ruling 5 of lane hook-limit-cpu).
+        "serverCode.hookWallLimitMs" => derived(millis(code.hook_wall_limit)),
         "serverCode.guardLimitMs" => plain(millis(code.guard_limit)),
         "serverCode.callLimitMs" => plain(millis(code.call_limit)),
         "serverCode.transactionLimitMs" => plain(millis(code.transaction_limit)),
@@ -667,6 +668,8 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "push.apns.teamId" | "push.apns.keyId" | "push.apns.topic" => plain(Value::Null),
         "log.sqliteLevel" => plain(json!(level_name(log.sqlite_level))),
         "log.keepDays" => plain(json!(log.keep_days)),
+        "audit.keepDays" => plain(json!(crate::audit_settings::DEFAULT_KEEP_DAYS)),
+        "audit.maxPerRecord" => plain(json!(crate::audit_settings::DEFAULT_MAX_PER_RECORD)),
         "log.sentry.environment" => plain(json!(log.sentry_environment)),
         "log.sentry.sampleRate" => plain(json!(log.sentry_sample_rate)),
         "backup.schedule" => plain(json!(backup.schedule)),

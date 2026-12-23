@@ -1,19 +1,21 @@
-//! The settings of a seed run (plan 4d, rulings 13, 18 and 46): `seed.clock`, `seed.env` and `seed.limitMs`. Each is a
-//! start-time key: the env `FERROBASE_SEED_CLOCK`, the file section `[seed]`, and `ferrobase.seed.*` in `package.json`. A
-//! refusal names the key and its source and holds no value of a secret (these keys hold none).
+//! The settings of a seed run (plan 4d, rulings 13, 18 and 46): `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and
+//! `seed.limitMs`. Each is a start-time key: the env `FERROBASE_SEED_CLOCK`, the file section `[seed]`, and
+//! `ferrobase.seed.*` in `package.json`. A refusal names the key and its source and holds no value of a secret (these
+//! keys hold none).
 use std::time::Duration;
 
 use anyhow::anyhow;
 use ferrobase_config::{KeySpec, Layers, Level, Place, Raw, Registry, Source};
-use ferrobase_data::seed::SeedStart;
+use ferrobase_data::seed::{SeedStart, day_of_text};
 use ferrobase_js::seed::SeedEnv;
 
 use crate::serve_settings::scalar;
 
-/// The keys `seed.clock`, `seed.env` and `seed.limitMs` (rulings 13, 18, 46). `serve_settings::registry()` and
-/// `dev_registry()` add them. Each is a key of the org.
+/// The keys `seed.clock`, `seed.utcOffsetMinutes`, `seed.env` and `seed.limitMs` (rulings 13, 18, 46).
+/// `serve_settings::registry()` and `dev_registry()` add them. Each is a key of the org.
 pub const KEYS: &[KeySpec] = &[
     KeySpec { key: "seed.clock", place: Place::Start, repeat: false, level: Level::Org },
+    KeySpec { key: "seed.utcOffsetMinutes", place: Place::Start, repeat: false, level: Level::Org },
     KeySpec { key: "seed.env", place: Place::Start, repeat: false, level: Level::Org },
     KeySpec { key: "seed.limitMs", place: Place::Start, repeat: false, level: Level::Org },
 ];
@@ -24,16 +26,43 @@ pub const DEFAULT_LIMIT_MS: u64 = 600_000;
 /// The most that `seed.limitMs` takes: one day.
 pub const MAX_LIMIT_MS: u64 = 86_400_000;
 
-/// `seed.clock`: `fixed` (the default) or `today` (ruling 18).
+/// `seed.clock`: `fixed` (the default), `today` or a day `YYYY-MM-DD` (ruling 18).
 ///
 /// # Errors
-/// `invalid_config` for another value; the message names the key and its source.
+/// `invalid_config` for another value, including a day that the calendar does not have; the message names the key and its
+/// source, not the value.
 pub fn seed_start_of(layers: &Layers, registry: &Registry) -> anyhow::Result<SeedStart> {
     let Some((text, source)) = text_of(layers, registry, "seed.clock")? else { return Ok(SeedStart::Fixed) };
     match text.as_str() {
         "fixed" => Ok(SeedStart::Fixed),
         "today" => Ok(SeedStart::Today),
-        _ => Err(crate::invalid_config(format!("the setting seed.clock ({}): must be fixed or today", source.describe("seed.clock")))),
+        day => day_of_text(day).map(SeedStart::Day).ok_or_else(|| {
+            crate::invalid_config(format!(
+                "the setting seed.clock ({}): must be fixed, today or a day YYYY-MM-DD from 1970-01-01 to 9999-12-31",
+                source.describe("seed.clock")
+            ))
+        }),
+    }
+}
+
+/// The most minutes that `seed.utcOffsetMinutes` takes either side of UTC: 14 hours, the widest offset in use.
+pub const MAX_UTC_OFFSET_MINUTES: i16 = 840;
+
+/// `seed.utcOffsetMinutes`: the minutes that the seed's local midnight comes before UTC midnight. An optional `+` or `-`,
+/// then digits, from -840 to 840; 0 when no layer has the key.
+///
+/// # Errors
+/// `invalid_config` for another value; the message names the key and its source, not the value.
+pub fn seed_utc_offset_of(layers: &Layers, registry: &Registry) -> anyhow::Result<i16> {
+    let key = "seed.utcOffsetMinutes";
+    let Some((text, source)) = text_of(layers, registry, key)? else { return Ok(0) };
+    // `i16::from_str` takes an optional sign and then ASCII digits only: no space, no point, no exponent.
+    match text.parse::<i16>() {
+        Ok(minutes) if (-MAX_UTC_OFFSET_MINUTES..=MAX_UTC_OFFSET_MINUTES).contains(&minutes) => Ok(minutes),
+        _ => Err(crate::invalid_config(format!(
+            "the setting {key} ({}): must be a whole number of minutes from -{MAX_UTC_OFFSET_MINUTES} to {MAX_UTC_OFFSET_MINUTES}",
+            source.describe(key)
+        ))),
     }
 }
 

@@ -173,8 +173,25 @@ impl DavApp {
     /// As [`DavApp::start_edited`] with no setting, and the log of the server in JSON, which the second value gives.
     pub fn start_logged(edit: impl FnOnce(&Path)) -> (DavApp, ServerLog) {
         let (app, data, seed_log) = DavApp::seeded_copy(edit);
+        let (server, log) = DavApp::serve_logged(&app, &data, &[]);
+        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, log)
+    }
+
+    /// As [`DavApp::restart`], with the log of the new server in JSON, which the second value gives.
+    pub fn restart_logged(self, env: &[(&str, &str)]) -> (DavApp, ServerLog) {
+        let DavApp { app, data, server, seeded, seed_log } = self;
+        drop(server);
+        let (server, log) = DavApp::serve_logged(&app, &data, env);
+        (DavApp { app, data, server, seeded, seed_log }, log)
+    }
+
+    /// A running `serve` on `app` and `data` with the environment `env` and its log in JSON (level `info`).
+    fn serve_logged(app: &tempfile::TempDir, data: &tempfile::TempDir, env: &[(&str, &str)]) -> (Server, ServerLog) {
         let mut serve = serve_command(app.path(), data.path());
         serve.args(["--log-format", "json"]).env("RUST_LOG", "info");
+        for (name, value) in env {
+            serve.env(name, value);
+        }
         let mut child = serve.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         // The reader starts before the wait for the ready line: a full pipe would stop the server before it is ready.
         let stderr = child.stderr.take().expect("the stderr of the server is a pipe");
@@ -190,8 +207,7 @@ impl DavApp {
         std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
         let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
         assert_eq!(ready["event"], "ready", "{ready}");
-        let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
-        (DavApp { app, data, server, seeded: Seeded::ids(), seed_log }, ServerLog { lines })
+        (Server { child, url: ready["url"].as_str().unwrap().to_string() }, ServerLog { lines })
     }
 
     /// A DAV client of the server that signs in as `user` with `password`. The password goes into no message.
@@ -414,6 +430,18 @@ pub struct ServerLog {
 }
 
 impl ServerLog {
+    /// The first line from now on whose `fields.event` is one of `events`. A line that never comes fails at the hang
+    /// guard; a log that ends before it fails at once.
+    pub fn first_of(&self, events: &[&str]) -> Value {
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) if events.iter().any(|event| line["fields"]["event"] == *event) => return line,
+                Ok(_) => {}
+                Err(error) => panic!("no line of {events:?} in the log: {error}"),
+            }
+        }
+    }
+
     /// Stops `app` in order and gives each line of its log. A log that does not end fails at the hang guard.
     pub fn stop(self, app: DavApp) -> Vec<Value> {
         drop(app);

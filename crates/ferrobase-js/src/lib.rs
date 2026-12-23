@@ -18,19 +18,21 @@
 //!
 //! A known open class: the engine does not poll the interrupt handler in some of its native loops (`join`, `sort`, a
 //! spread and others on a sparse array or an array-like with a length of 2^32 or more; `tests/native_loops.rs` lists
-//! them). A load that reaches one ends with `LoadError::Timeout` after its limit plus `THREAD_GRACE`, and its thread is
-//! abandoned. A bounded native call that runs longer than that is abandoned though it would end; such a thread ends
-//! later by itself and frees its runtime. A call in an endless native loop holds one core and its memory until the
-//! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
+//! them). A load that reaches one ends with `LoadError::Timeout` after the wall backstop of its limit (two times the
+//! limit) plus `THREAD_GRACE`, and its thread is abandoned. A bounded native call that runs longer than that is
+//! abandoned though it would end; such a thread ends later by itself and frees its runtime. A call in an endless
+//! native loop holds one core and its memory until the process ends. Only a patch of the engine or a runtime in a
+//! separate process closes the class; the owner decides.
 
 mod after;
+pub mod audit;
+pub mod auth_events;
 mod bundle;
 mod bytes;
 mod call;
 pub mod channels;
 pub mod convert;
 mod cron;
-mod cron_spec;
 mod egress;
 mod engine;
 mod error;
@@ -55,6 +57,7 @@ mod routes;
 pub mod rpc;
 mod runtime;
 pub mod seed;
+mod seed_clock;
 mod shared;
 mod side;
 mod stack;
@@ -70,9 +73,10 @@ pub use bundle::{Bundle, BundleModule, BundlePackage, instance_of, module_of};
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use cron::Cron;
-pub use cron_spec::{CronError, CronSpec};
 pub use egress::{EgressGuard, EgressLookupError, EgressRefused, EgressSettings};
 pub use error::{LoadError, RegistryRefusal};
+// The schedule is in `ferrobase-config`, so that the router of plan 9-2 has it with no JS engine (prep R-6).
+pub use ferrobase_config::{CronError, CronSpec};
 pub use jobs::{JobSettings, Jobs, JobsPoolSource};
 pub use lease::Lease;
 pub use listener_call::{
@@ -94,8 +98,8 @@ pub use registries::{
     ValueCheck, ValueFault,
 };
 pub use route_call::{
-    BodyEnd, CallerCheck, CallerGone, READ_ONLY_RETRY_AFTER_SECONDS, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits,
-    RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
+    ADDRESS_HEADERS, BodyEnd, CallerCheck, CallerGone, ClientAddress, READ_ONLY_RETRY_AFTER_SECONDS, Recheck, RouteBody, RouteChannels,
+    RouteIdentity, RouteLimits, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
 };
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};

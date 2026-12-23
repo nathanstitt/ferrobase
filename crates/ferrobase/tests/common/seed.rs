@@ -49,6 +49,67 @@ pub fn db_of(dir: &Path) -> std::path::PathBuf {
     dir.join("db/data.sqlite")
 }
 
+/// `seed.clock = 2026-03-15`, the day of the tests of the seed clock, and its start: `2026-03-15T12:00:00.000Z`.
+pub const CLOCK_DAY: &str = "2026-03-15";
+pub const CLOCK_DAY_NOON_MS: i64 = 1_773_576_000_000;
+
+/// Asserts that each seeded note of the data directory `data` has a stamp (`Date.now()` of the seed) in its first second
+/// after `start_ms`: the seed clock started there.
+pub fn assert_notes_start_at(data: &Path, start_ms: i64) {
+    let notes = table(&db_of(data), "demo_notes");
+    assert!(!notes.is_empty(), "the seed wrote no note");
+    for note in &notes {
+        let stamp = note["stamp"].as_i64().unwrap_or_else(|| panic!("no stamp: {note:?}"));
+        assert!((start_ms..=start_ms + 1000).contains(&stamp), "the stamp {stamp} is not in the first second after {start_ms}: {note:?}");
+    }
+}
+
+/// Writes `text` to `path` with mode 0600 (a `.env` file and a configuration file must not be open to others).
+pub fn write_private(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Sets `ferrobase.seed.clock` in the `package.json` of `app` to `clock` (the file is made when the app has none).
+pub fn set_package_clock(app: &Path, clock: &str) {
+    let path = app.join("package.json");
+    let mut package: Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(_) => json!({}),
+    };
+    package["ferrobase"]["seed"]["clock"] = json!(clock);
+    std::fs::write(&path, package.to_string()).unwrap();
+}
+
+/// Sets `seed.clock = day` and `seed.utcOffsetMinutes = offset` in the environment of `command`.
+pub fn with_seed_clock<'a>(command: &'a mut Command, day: &str, offset: &str) -> &'a mut Command {
+    command.env("FERROBASE_SEED_CLOCK", day).env("FERROBASE_SEED_UTC_OFFSET_MINUTES", offset)
+}
+
+// The dates of the note `n1` of the fixture seed (plan seed dates, Task 4): `due: ctx.clock.at('+1d10m')`,
+// `start: ctx.clock.dayAt({ months: -3, day: 1 })` and `anchor: ctx.clock.day`. '+1d10m' is 86_400_000 + 600_000 =
+// 87_000_000 ms after the local midnight, and the local midnight is UTC midnight minus the offset × 60_000.
+//
+// 2026-01-01T00:00Z is SEED_EPOCH_MS = 1_767_225_600_000. 2026-03-15 is 31 + 28 + 14 = 73 days later:
+// 1_767_225_600_000 + 73 × 86_400_000 = 1_773_532_800_000. Offset 60: 1_773_532_800_000 − 3_600_000 + 87_000_000.
+pub const DUE_MARCH_15_PLUS_60: i64 = 1_773_616_200_000;
+// 2026-04-02 is 31 + 28 + 31 + 1 = 91 days after 2026-01-01: 1_767_225_600_000 + 91 × 86_400_000 = 1_775_088_000_000.
+// Offset 60: 1_775_088_000_000 − 3_600_000 + 87_000_000.
+pub const DUE_APRIL_2_PLUS_60: i64 = 1_775_171_400_000;
+// Offset −300: 1_775_088_000_000 + 18_000_000 + 87_000_000, 6 h (21_600_000) after offset 60.
+pub const DUE_APRIL_2_MINUS_300: i64 = 1_775_193_000_000;
+
+/// `(due, start, anchor, _version)` of the note `n1` of the environment `test` of the database `db`.
+pub fn dates_of(db: &Path) -> (i64, String, String, i64) {
+    let n1 = ferrobase_data::seed::seed_row_id("demo", "test", "n1").unwrap();
+    let notes = table(db, "demo_notes");
+    let note = notes.iter().find(|note| note["id"] == n1.as_str()).unwrap_or_else(|| panic!("no n1: {notes:?}"));
+    let text = |field: &str| note[field].as_str().unwrap_or_else(|| panic!("no text in {field}: {note:?}")).to_string();
+    let due = note["due"].as_i64().unwrap_or_else(|| panic!("no due: {note:?}"));
+    (due, text("start"), text("anchor"), note["_version"].as_i64().unwrap_or_else(|| panic!("no _version: {note:?}")))
+}
+
 fn value_json(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
@@ -87,6 +148,8 @@ pub fn table(db: &Path, table: &str) -> Vec<Map<String, Value>> {
         "demo_notes" => "SELECT * FROM demo_notes ORDER BY id",
         "demo_logs" => "SELECT * FROM demo_logs ORDER BY id",
         "notes_notes" => "SELECT * FROM notes_notes ORDER BY id",
+        "zone_dates" => "SELECT * FROM zone_dates ORDER BY id",
+        "_cron" => "SELECT * FROM _cron ORDER BY package, name",
         "_files" => "SELECT * FROM _files ORDER BY id",
         "_jobs" => "SELECT * FROM _jobs ORDER BY id",
         "_seeded" => "SELECT * FROM _seeded ORDER BY id, package, env",

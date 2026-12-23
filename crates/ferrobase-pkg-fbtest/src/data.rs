@@ -34,6 +34,9 @@ fn kind(error: &DataError) -> &'static str {
         DataError::Address { .. } => "address",
         DataError::Storage(_) => "storage",
         DataError::ReadOnly => "read_only",
+        DataError::UnknownActor => "unknown_actor",
+        DataError::AuditReadOnly => "audit_read_only",
+        DataError::Scope => "scope",
     }
 }
 
@@ -42,9 +45,11 @@ fn kind(error: &DataError) -> &'static str {
 fn refused(error: &DataError) -> Response {
     let status = match error {
         DataError::NotFound => StatusCode::NOT_FOUND,
-        DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } => StatusCode::FORBIDDEN,
+        DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } | DataError::Scope | DataError::AuditReadOnly => {
+            StatusCode::FORBIDDEN
+        }
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
-        DataError::Validation { .. } => StatusCode::BAD_REQUEST,
+        DataError::Validation { .. } | DataError::UnknownActor => StatusCode::BAD_REQUEST,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         DataError::HookFailed { .. } | DataError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -127,13 +132,17 @@ async fn answer<T: Send + 'static>(work: impl FnOnce() -> Result<T, DataError> +
     }
 }
 
-/// `POST /api/fbtest/data/write`: `{"user": id | null, "role", "op", "version"?}`. Answers `{"rows": [...]}`, the stored row
-/// of an insert or an update.
+/// `POST /api/fbtest/data/write`: `{"user": id | null, "role", "op", "version"?, "actor"?}`. With `actor`, the handle is
+/// `with_actor(actor)`. Answers `{"rows": [...]}`, the stored row of an insert or an update.
 pub(crate) async fn write(State(cx): State<Arc<PackageContext>>, Json(body): Json<Value>) -> Response {
     let (user, role) = body_user(&body);
     let data = match handle(&cx, user, role) {
         Ok(data) => data,
         Err(refusal) => return refusal.answer(),
+    };
+    let data = match body["actor"].as_str() {
+        Some(actor) => data.with_actor(actor),
+        None => data,
     };
     let op = match data_op(&body) {
         Ok(op) => op,
@@ -184,4 +193,17 @@ pub(crate) async fn get(State(cx): State<Arc<PackageContext>>, Query(query): Que
         return bad_request("the query needs collection and id");
     };
     answer(move || data.get(&collection, &id), |row| json!({ "row": row })).await
+}
+
+/// `GET /api/fbtest/data/find?user=&role=&collection=`: each row of `collection` that the handle may read, with no filter
+/// and no order; no `user` is the system. Answers `{"rows": [...]}`.
+pub(crate) async fn find(State(cx): State<Arc<PackageContext>>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let data = match handle(&cx, query.get("user").map(String::as_str), query.get("role").map(String::as_str)) {
+        Ok(data) => data,
+        Err(refusal) => return refusal.answer(),
+    };
+    let Some(collection) = query.get("collection").cloned() else {
+        return bad_request("the query needs collection");
+    };
+    answer(move || data.find(&collection, None, &[], None), |rows| json!({ "rows": rows })).await
 }

@@ -38,6 +38,7 @@ use crate::{
     live::{CommitCell, Generation, Live},
     mail_service::MailService,
     push_service::PushService,
+    rust_runtime::DeclaredPath,
     rust_runtime::{Activity, PackageState, RustRunning},
     server_ops::{HOLDER_OPERATION, OneRun, OneRunGuard},
     static_files::Site,
@@ -1696,18 +1697,24 @@ fn next_generation(
     let schema_version = crate::schema_version::schema_version(&app.compiled, &ledger);
     let access = backend::access_of(&app).map_err(|error| format!("{error:#}"))?;
     let templates = backend::load_templates(&app).map_err(|error| format!("{error:#}"))?;
-    let (base_set, setting_keys, schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
+    let (base_set, setting_keys, mut schema) = (crate::reload::base_set_of(&app), crate::reload::setting_keys_of(&app), app.schema.clone());
+    // The writer installs the audit entries of the new pool with the schema, before the swap: no batch of the new set runs
+    // with the entries of the old pool (plan risk R3 has no window here). The stamp is the number of the new generation, so
+    // the writer ignores an install of a follower that read the old pool and runs after the hold.
+    let provided = ferrobase_js::audit::provided(pool).map_err(|error| error.to_string())?;
+    let audit = schema.audit_with(&provided, old.number + 1).map_err(|error| error.to_string())?;
+    schema.set_audit(audit);
     // The help values of the new set (plan 4e, ruling 28): the tokens and the conditions of the packages that it has.
     let help_values = Arc::new(crate::help_values::help_values_now(&app, &package_config));
     let inputs = backend::BackendInputs::of_build(app, server, templates, package_config).map_err(|error| format!("{error:#}"))?;
     // A Rust package installed on the running server is inactive until the next start (ruling 7).
     let removed: Vec<String> = uninstalled.iter().map(ToString::to_string).collect();
-    let installed: Vec<(String, Vec<String>)> = new_rows
+    let installed: Vec<(String, Vec<DeclaredPath>)> = new_rows
         .iter()
         .filter(|row| row.kind == "rust" && old.rust_routes.package(&row.name).is_none())
         .map(|row| {
-            let paths = rust_packages.find(&row.name).map(|package| package.decl().top_level_paths).unwrap_or_default();
-            (row.name.clone(), paths.iter().map(|path| (*path).to_string()).collect())
+            let paths = rust_packages.find(&row.name).map_or_default(|package| DeclaredPath::of(&row.name, package.decl()));
+            (row.name.clone(), paths)
         })
         .collect();
     let mut states: Vec<PackageState> = old.states.iter().filter(|state| !removed.contains(&state.package)).cloned().collect();

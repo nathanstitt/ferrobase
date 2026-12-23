@@ -2,7 +2,11 @@
 "compilerOptions": {
     "moduleSuffixes": [".web", ".native", ""],
   "paths": {
-    "~/*": ["./*"]
+    "~/*": ["./*"],
+    // G47: an alias to the package directory, the shape that gave a second copy of @tanstack/db on native (its `main`
+    // file next to the `exports` file of @tanstack/react-db's bare import). Kept on purpose: the flow `live` and the
+    // one-copy check of the fixture bundle prove that the build gives one copy with it.
+    "@tanstack/db": ["./node_modules/@tanstack/db"]
   },
   "strict": true,
   // @ferrobase/client (a link to client/) is TypeScript source with `.ts` import paths and ES2022 code.

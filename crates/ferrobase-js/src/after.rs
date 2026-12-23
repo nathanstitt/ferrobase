@@ -212,12 +212,13 @@ pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit:
         chain.push(change.collection.clone());
         // The run's writes carry the impersonation mark of the commit (ruling 3 of the merge of 3a into 1c): an
         // impersonation write leaves a record of its actor on each commit that it causes.
+        // No caller, the kind `system` and no named actor: an `after` run acts for no user (its code may name one with
+        // `db.withActor`).
         let run_origin = Origin {
-            request_id: origin.request_id.clone(),
-            caller: None,
             depth: origin.depth.saturating_add(1),
             chain,
             mark: origin.mark.clone(),
+            ..Origin::new(origin.request_id.clone(), None)
         };
         for &index in indexes {
             runs.push(AfterRun {
@@ -369,7 +370,7 @@ async fn dispatch_generation(shared: Arc<Shared>, number: u64) {
 /// drop of the runtime of the dispatcher drops a task that never ran). `false` when the pool ended.
 #[cfg(feature = "test-support")]
 pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: CollectionName) -> bool {
-    let origin = Origin { request_id: "unpolled".to_string(), caller: None, depth: 1, chain: Vec::new(), mark: None };
+    let origin = Origin { depth: 1, ..Origin::new("unpolled".to_string(), None) };
     let Some(place) = shared::place(shared, Class::After).await else { return false };
     let run = AfterRun {
         index: 0,

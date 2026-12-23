@@ -5,13 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "The spawn helpers: each task and thread that our code starts keeps the log span of the app that starts it; the guard of a file lock that a spawned child cannot keep."
+description = "The spawn helpers: each task and thread that our code starts keeps the log span of the app that starts it; the guard of a file lock that a spawned child cannot keep; the close of the inherited descriptors at the start of a process."
 
 # A crate below every other crate of the workspace, so that each crate can use the helpers (`ferrobase-log` depends on
 # `ferrobase-data`, so `ferrobase-data` cannot use the helpers of `ferrobase-log`). `ferrobase-log` exports them again.
 [dependencies]
 tracing.workspace = true
 tokio.workspace = true
+# `close_inherited_fds`: the close of a descriptor with no `unsafe`.
+nix = { version = "=0.30.1", default-features = false }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

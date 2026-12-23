@@ -171,6 +171,21 @@ impl Server {
         self.timer.advance(by);
         self.pool.wake_limits_for_tests();
     }
+
+    /// As `advance`, for the wall clock only: time in which the calls and the hooks wait off the CPU.
+    fn advance_wall(&self, by: Duration) {
+        self.timer.advance_wall(by);
+        self.pool.wake_limits_for_tests();
+    }
+}
+
+/// The server of a test in which the hook of a client write holds the writer, off the CPU, while the clock moves past
+/// the call limit of a job: a call limit shorter than the wall limit for hooks, so that the move (`advance_wall`) ends
+/// the job's call and no limit of the held hook. Gives the server and its call limit.
+fn held_writer_server(body: &str) -> (Server, Duration) {
+    let call_limit = Duration::from_secs(1);
+    assert!(call_limit < HookLimits::default().wall);
+    (server_with(body, PoolSettings { call_limit, ..settings() }, options()), call_limit)
 }
 
 impl Server {
@@ -251,7 +266,7 @@ fn write_of(pool: &Arc<Pool>, db: &Database, user: &User, ops: Vec<Op>) -> Resul
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
         pool.guard(session.as_mut(), user, "primitives-test", &ops, &old)?;
     }
-    let origin = Origin { request_id: "primitives-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = Origin::new("primitives-test".to_string(), Some(user.clone()));
     db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
 }
 
@@ -1155,7 +1170,7 @@ jobs.define('j', async ({ payload }) => {
 
 #[test]
 fn a_transaction_that_waits_for_the_writer_ends_with_its_call() {
-    let server = server(
+    let (server, call_limit) = held_writer_server(
         "hooks.before('notes/notes', 'create', async ({ record }) => { if (record.title === 'held') await __test.wait('w') })
 jobs.define('t', () => db.transaction(async () => 1))
 ",
@@ -1168,7 +1183,7 @@ jobs.define('t', () => db.transaction(async () => 1))
     let job = server.job(&runtime, "t", "null");
     // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends.
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance(settings().call_limit);
+    server.advance_wall(call_limit);
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
@@ -1245,7 +1260,7 @@ jobs.define('out', async ({ payload }) => {
 #[test]
 fn the_write_of_a_call_that_ended_while_it_waited_is_not_stored() {
     let (n9, owner) = (test_id("n9"), test_id("alice"));
-    let server = server(&format!(
+    let (server, call_limit) = held_writer_server(&format!(
         "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
 jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
 "
@@ -1257,7 +1272,7 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     let job = server.job(&runtime, "j", "null");
     // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
     wait_for(&server.pool, |counts| counts.server_sessions == 1);
-    server.advance(settings().call_limit);
+    server.advance_wall(call_limit);
     assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();

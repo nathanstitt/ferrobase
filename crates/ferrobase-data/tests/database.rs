@@ -6,8 +6,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Op, Options, PackageName, QueryError, Row, Rules,
-    Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
+    AggregateFn, AggregateQuery, Authority, Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Measure, Op,
+    Options, PackageName, QueryError, Row, Rules, Scalar, Schema, Snapshot, TimeoutKind, User, Value, WriteError, test_id,
 };
 
 use crate::before;
@@ -543,7 +543,7 @@ fn an_empty_batch_returns_the_current_sequence_number_and_makes_no_commit() {
 fn a_hook_timeout_is_hook_timeout() {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open_recording(dir.path());
-    let slow = |_| Err(HookError::Timeout);
+    let slow = |_| Err(HookError::Timeout(TimeoutKind::Cpu));
     assert_eq!(hooked(&db, vec![insert(&test_id("n1"), "x", false, &test_id("alice"))], slow).unwrap_err().code(), "hook_timeout");
 }
 
@@ -671,6 +671,33 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
         let row = note(&test_id("n1"), "B", true, &test_id("alice"));
         assert_eq!(filter.eval(&row, &alice()), expected == 1, "eval of {filter:?}");
     }
+}
+
+/// An aggregate groups a NOCASE text column by bytes, as a filter compares it: "A" and "a" are two groups, in byte
+/// order (a group by the column's collation would join them into one group of 3 under either key).
+#[test]
+fn an_aggregate_on_a_nocase_column_groups_by_bytes() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
+    let owner = test_id("alice");
+    let ops = vec![
+        insert(&test_id("n1"), "a", false, &owner),
+        insert(&test_id("n2"), "A", false, &owner),
+        insert(&test_id("n3"), "a", false, &owner),
+    ];
+    db.write(&alice(), ops).unwrap();
+    let count = Measure { function: AggregateFn::Count, field: None, name: "count".into() };
+    let query = AggregateQuery { group_by: vec!["title".into()], measures: vec![count] };
+    let groups: Vec<(Vec<Scalar>, Option<Scalar>)> = db
+        .aggregate_records(&Authority::Full, &notes(), None, &query)
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|group| (group.key, group.values.get("count").cloned()))
+        .collect();
+    let text = |value: &str| Scalar::Text(value.into());
+    // By bytes "A" < "a".
+    assert_eq!(groups, [(vec![text("A")], Some(Scalar::Int(1))), (vec![text("a")], Some(Scalar::Int(2)))]);
 }
 
 #[test]
@@ -910,7 +937,7 @@ fn an_int_must_be_an_integer_inside_the_javascript_safe_range() {
         let mut row = item(&test_id("i1"));
         row.insert("count".into(), bad.clone());
         let result = db.write(&alice(), vec![insert_item(row)]);
-        let message = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        let message = result.as_ref().err().map_or_default(ToString::to_string);
         assert!(message.contains("9007199254740991"), "the message names the limit: {message}");
         assert_invalid(result, "count");
     }
@@ -1211,7 +1238,7 @@ fn a_json_number_that_a_javascript_number_cannot_hold_exactly_is_an_invalid_row(
         let mut row = item(&test_id(&format!("b{index}")));
         row.insert("data".into(), Value::Json(serde_json::from_str(bad).unwrap()));
         let result = db.write(&alice(), vec![insert_item(row)]);
-        let message = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        let message = result.as_ref().err().map_or_default(ToString::to_string);
         assert!(message.contains("numbers"), "{bad}: {message}");
         assert_invalid(result, "data");
     }

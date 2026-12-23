@@ -870,6 +870,23 @@ impl Drop for Harness {
     }
 }
 
+/// Polls `answer` (a lazy request, or a wait of `Clients::wait_for_page`) until `count` lazy requests wait for a
+/// `hello`; panics when `answer` ends first: the request was answered with no hold.
+pub async fn held_first<F>(clients: &Clients, count: usize, answer: std::pin::Pin<&mut F>)
+where
+    F: std::future::Future,
+    F::Output: std::fmt::Debug,
+{
+    let race = async {
+        tokio::select! {
+            biased;
+            answer = answer => panic!("answered before the hold: {answer:?}"),
+            () = clients.until_lazy_held(count) => {}
+        }
+    };
+    tokio::time::timeout(HANG_GUARD, race).await.expect("no hold and no answer within the hang guard");
+}
+
 /// The dev socket of a page.
 pub struct DevSocket {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,

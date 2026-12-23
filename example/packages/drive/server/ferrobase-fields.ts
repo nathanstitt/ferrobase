@@ -4,9 +4,12 @@ import type { Address, Fields } from 'ferrobase:server'
 
 export const fields = {
     app_passwords: fieldRefs('app_passwords', ['id', 'user', 'name', 'scopes', 'created', 'last_used']),
+    audit: fieldRefs('audit', ['id', 'at', 'op', 'collection', 'record', 'parent', 'actor_kind', 'actor']),
     'drive/items': fieldRefs('drive/items', ['id', 'parent', 'name', 'is_folder', 'file', 'owner', 'trashed_at', 'updated']),
     'drive/shares': fieldRefs('drive/shares', ['id', 'item', 'user', 'role']),
     group_members: fieldRefs('group_members', ['id', 'group_id', 'user']),
+    'notes/authors': fieldRefs('notes/authors', ['id', 'name', 'user', 'note_count']),
+    'notes/notes': fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author']),
     user_groups: fieldRefs('user_groups', ['id', 'name', 'description']),
-    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser', 'deleted']),
 } as unknown as { readonly [A in Address]: Fields<A> }

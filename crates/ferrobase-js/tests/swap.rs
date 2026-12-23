@@ -16,8 +16,8 @@ use ferrobase_data::{
 };
 use ferrobase_js::{Bundle, JobSettings, Jobs, Lease, Pool, PoolSettings};
 use support::{
-    CALL_MEMORY, MemoryTx, POOL_PRELUDE, TestTimer, before_create, call_on_thread, far, job_result, note, on_thread, pool_schema,
-    pool_settings, seen, shared_settings, spawn_job, tokio_runtime, wait_for, within_guard,
+    CALL_MEMORY, CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, before_create, call_on_thread, far, job_result, note, on_thread,
+    pool_schema, pool_settings, seen, shared_settings, spawn_job, tokio_runtime, wait_for, within_guard,
 };
 
 /// A bundle of `POOL_PRELUDE` + `body` with the build id `build_id`.
@@ -59,7 +59,7 @@ fn title_of(result: Result<HookReply, ferrobase_data::HookError>) -> Option<Valu
 }
 
 fn title(lease: &mut Lease) -> Option<Value> {
-    title_of(ferrobase_data::HookSession::call(lease, before_create(note("n", "x")), &mut MemoryTx::default(), far()))
+    title_of(lease.call_until(before_create(note("n", "x")), &mut MemoryTx::default(), far()))
 }
 
 fn text(value: &str) -> Option<Value> {
@@ -366,7 +366,7 @@ impl Server {
     }
 
     fn enqueue(&self, name: &str) {
-        let origin = Origin { request_id: "swap-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("swap-test".to_string(), None);
         let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap();
     }
@@ -380,7 +380,7 @@ impl Server {
         ]
         .into();
         let op = ferrobase_data::Op::Insert { collection: CollectionName::parse("notes/notes").unwrap(), row };
-        let origin = Origin { request_id: "swap-write".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("swap-write".to_string(), None);
         self.db.write_keyed_with(&Authority::Full, origin, None, vec![op], None).unwrap();
     }
 

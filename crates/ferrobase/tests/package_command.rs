@@ -160,13 +160,14 @@ fn check_prints_the_order() {
     ok.assert_code(0);
     assert_eq!(
         ok.json(),
-        // The packages `calendar` and `drive` of the example need the Rust package `dav`, so the order has `dav` first.
-        json!({"status": "ok", "order": ["dav", "calendar", "drive", "notes", "crm"], "packages": [
+        // The packages `calendar` and `drive` of the example need the Rust package `dav`, and `drive` needs the package
+        // `notes`, so the order has `dav` first and `drive` after `notes`.
+        json!({"status": "ok", "order": ["dav", "calendar", "notes", "crm", "drive"], "packages": [
             {"name": "dav", "kind": "rust", "source": {"builtin": "ferrobase-pkg-dav"}},
             {"name": "calendar", "kind": "js", "source": {"local": "packages/calendar"}},
-            {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
             {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},
             {"name": "crm", "kind": "js", "source": {"local": "packages/crm"}},
+            {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
         ]})
     );
     // A Rust package of the binary has the kind `rust` and its crate as the source.
@@ -186,7 +187,7 @@ fn check_prints_the_order() {
     plain.assert_code(0);
     assert_eq!(
         plain.stdout,
-        "order: dav, calendar, drive, notes, crm\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ncalendar  js  {\"local\":\"packages/calendar\"}\ndrive  js  {\"local\":\"packages/drive\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\n"
+        "order: dav, calendar, notes, crm, drive\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ncalendar  js  {\"local\":\"packages/calendar\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\ndrive  js  {\"local\":\"packages/drive\"}\n"
     );
 
     write_manifest(app.path(), "crm", &[("mail", "^1")]);

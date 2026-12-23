@@ -144,7 +144,7 @@ fn write_prop(out: &mut String, name: &PropName, value: &PropValue) {
             }
         }
         PropValue::Dead(value) => {
-            let lang = value.lang.as_deref().map(|lang| format!(" xml:lang=\"{}\"", esc(lang))).unwrap_or_default();
+            let lang = value.lang.as_deref().map_or_default(|lang| format!(" xml:lang=\"{}\"", esc(lang)));
             if value.xml.is_empty() {
                 let _ = write!(out, "<{name_tag}{declaration}{lang}/>");
                 return;

@@ -9,10 +9,12 @@ license.workspace = true
 autotests = false
 
 [features]
-# `mail` adds `pkg-mail` here (plan 4b, ruling 6). A product build holds `dav`; an app installs it by naming it.
-default = ["pkg-dav"]
+# A product build holds `pkg-dav` and `pkg-mailproto` (plan 4b, ruling 6); an app installs each by naming it.
+default = ["pkg-dav", "pkg-mailproto"]
 # The DAV package.
 pkg-dav = ["dep:ferrobase-pkg-dav"]
+# The mail package `mailproto` (plan mail-2, ruling 60).
+pkg-mailproto = ["dep:ferrobase-pkg-mailproto"]
 # The test package `fbtest`. Only `test-support` turns it on: a product build never has it.
 pkg-fbtest = ["dep:ferrobase-pkg-fbtest"]
 # The binary `ferrobase-test` of the client tests (plan Task 16, fact B24): the test helpers of auth, and the clock route
@@ -28,6 +30,7 @@ test-support = [
     "ferrobase-config/test-support",
     "ferrobase-packages/test-support",
     "ferrobase-pkg-dav?/test-support",
+    "ferrobase-pkg-mailproto?/test-support",
     # The test operations of the hidden `convert-worker` command.
     "ferrobase-convert/test-support",
     "pkg-fbtest",
@@ -86,6 +89,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-packages = { path = "../ferrobase-packages" }
 # The DAV package; `rust_packages.rs` is the one file that names it.
 ferrobase-pkg-dav = { path = "../ferrobase-pkg-dav", optional = true }
+# The mail package; `rust_packages.rs` is the one file that names it.
+ferrobase-pkg-mailproto = { path = "../ferrobase-pkg-mailproto", optional = true }
 # The test package; `rust_packages.rs` is the one file that names it.
 ferrobase-pkg-fbtest = { path = "../ferrobase-pkg-fbtest", optional = true }
 ferrobase-auth = { path = "../ferrobase-auth" }
@@ -107,10 +112,16 @@ ferrobase-s3 = { path = "../ferrobase-s3" }
 ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# The wire types of the shard's sockets, exported again as `shard::protocol` (plan 9-2, ruling 24).
+ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 # The hidden `convert-worker` command (`main` runs it as its first step).
 ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.
 ferrobase-log = { path = "../ferrobase-log" }
+# `ferrobase remote`: the client of an app server over the network. The binary gives it the arguments after `remote`.
+ferrobase-remote = { path = "../ferrobase-remote" }
+# `shard` closes its inherited descriptors before its runtime (plan 9-2, ruling R-6-D1b).
+ferrobase-spawn = { path = "../ferrobase-spawn" }
 rusqlite.workspace = true
 # `--fetch-allow-cidr`: the type of the ranges of the flag.
 ipnet.workspace = true
@@ -145,9 +156,10 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only. `fs` and `user`: the umask and the owner of the data
-# directory (review 11, item 2); `user` is also the owner of the directory of the development CA.
+# directory (review 11, item 2); `user` is also the owner of the directory of the development CA. `process`: the
+# safe `prctl(PR_SET_NAME)` of `utc_zone`, which names the process after its binary again after the exec.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user"] }
+nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user", "process"] }
 
 [dev-dependencies]
 rquickjs.workspace = true
@@ -218,9 +230,9 @@ proptest.workspace = true
 calcard.workspace = true
 chrono-tz.workspace = true
 
-# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
+# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`); a listener test reads `IPV6_V6ONLY` (`net`).
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["signal"] }
+nix = { version = "=0.30.1", default-features = false, features = ["signal", "net"] }
 
 [lints]
 workspace = true

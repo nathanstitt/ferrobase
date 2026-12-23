@@ -74,6 +74,11 @@ export const docsNav: DocSection[] = [
                 description: 'The core collections for groups of users.',
             },
             {
+                slug: 'the-audit-log',
+                label: 'The audit log',
+                description: 'Record who changed a record, what changed, and when.',
+            },
+            {
                 slug: 'seed-data',
                 label: 'Seed data',
                 description: 'Fill a database with data for development, tests and demos.',
@@ -144,6 +149,11 @@ export const docsNav: DocSection[] = [
                 description: 'Upload, attach and download files, on disk or in S3.',
             },
             {
+                slug: 'remote-command-line',
+                label: 'Remote command line',
+                description: 'Use the data of a running server from a script or an agent, and the v1 HTTP API.',
+            },
+            {
                 slug: 'email',
                 label: 'Email',
                 description: 'Send email from the server, with templates.',
@@ -162,6 +172,11 @@ export const docsNav: DocSection[] = [
                 slug: 'dav',
                 label: 'DAV',
                 description: 'Serve files of the app over WebDAV.',
+            },
+            {
+                slug: 'the-mail-protocols-package-mailproto',
+                label: 'Mail protocols',
+                description: 'Store mail in mailboxes, with members, addresses and search.',
             },
         ],
     },
@@ -247,6 +262,11 @@ export const docsNav: DocSection[] = [
                 slug: 'shard-mode',
                 label: 'Shard mode',
                 description: 'Run more than one org in one process.',
+            },
+            {
+                slug: 'the-router',
+                label: 'The router',
+                description: 'Run many orgs in shards behind one router.',
             },
             {
                 slug: 'restore-a-data-directory-ferrobase-data-new-id',

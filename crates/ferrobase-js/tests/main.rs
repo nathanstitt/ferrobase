@@ -1,6 +1,9 @@
 //! The integration tests of `ferrobase-js`, in one test binary: each former file of `tests/` is a module, and the
 //! helper modules are declared once here.
 mod after;
+mod audit_actor;
+mod audit_registry;
+mod auth_events;
 mod capabilities;
 mod channels;
 mod convert;
@@ -10,6 +13,7 @@ mod engine_kept;
 mod facts_3b;
 mod fetch;
 mod files;
+mod hook_cpu;
 mod job_keys;
 mod jobs;
 mod js_bytes;
@@ -39,7 +43,9 @@ mod registries_load;
 mod route_calls;
 mod route_table;
 mod rpc;
+mod seat;
 mod seed_call;
+mod seed_clock;
 mod seed_put;
 mod seed_runtime;
 mod server_sessions;
@@ -51,6 +57,7 @@ mod side_requests;
 mod stored_step;
 mod subtle;
 mod swap;
+mod test_timer;
 mod timers;
 mod tokens;
 mod web_bodies;

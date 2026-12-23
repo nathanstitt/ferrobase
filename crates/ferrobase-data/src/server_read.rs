@@ -196,6 +196,30 @@ pub(crate) fn get_on(
     Ok(rows.into_iter().next())
 }
 
+/// The condition of `find_on` after its checks of `filter`, `order` and `limit` (see `find_on`).
+fn find_condition<'a>(
+    schema: &Schema,
+    definition: &'a Collection,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    order: &[OrderTerm],
+    limit: Option<usize>,
+) -> Result<Condition<'a>, QueryError> {
+    if let Some(filter) = filter {
+        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
+    }
+    let order = if order.is_empty() {
+        CheckedOrder::ID
+    } else {
+        definition.checked_order(order, &Extent::All, authority).map_err(QueryError::InvalidOrder)?
+    };
+    if limit.is_some_and(|limit| limit == 0 || limit > MAX_FIND_ROWS) {
+        return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
+    }
+    condition_in(schema, definition, authority, collection, filter, order)
+}
+
 /// The rows of `collection` that `authority` may read and that match `filter`, in the order of `order`, then
 /// `id` (the order of `id` when `order` is empty), at most `limit` of them (decision D5: a plain `LIMIT`, no
 /// ties past it). The checks are those of a `sub`: `check_filter` (with full authority no field is refused as
@@ -217,7 +241,8 @@ pub(crate) fn find_on(
     order: &[OrderTerm],
     limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
-    let (definition, condition) = find_condition(schema, authority, collection, filter, order, limit)?;
+    let definition = definition(schema, collection)?;
+    let condition = find_condition(schema, definition, authority, collection, filter, order, limit)?;
     // With no limit, one row more than the most tells a full result from one that is too large.
     let rows = select_rows(conn, collection, &condition, Some(limit.unwrap_or(MAX_FIND_ROWS + 1)))?;
     if limit.is_none() && rows.len() > MAX_FIND_ROWS {
@@ -225,32 +250,6 @@ pub(crate) fn find_on(
         return Err(QueryError::TooManyRows { limit: MAX_FIND_ROWS });
     }
     Ok(projected(definition, authority, rows))
-}
-
-/// The checks of `find_on` and its condition: the filter (`check_filter_for`), the order (1 to 3 terms, `checked_order`)
-/// and the range of `limit`, then the condition with the read rule of `authority`.
-fn find_condition<'a>(
-    schema: &'a Schema,
-    authority: &Authority,
-    collection: &CollectionName,
-    filter: Option<&Expr>,
-    order: &[OrderTerm],
-    limit: Option<usize>,
-) -> Result<(&'a Collection, Condition<'a>), QueryError> {
-    let definition = definition(schema, collection)?;
-    if let Some(filter) = filter {
-        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
-    }
-    let order = if order.is_empty() {
-        CheckedOrder::ID
-    } else {
-        definition.checked_order(order, &Extent::All, authority).map_err(QueryError::InvalidOrder)?
-    };
-    if limit.is_some_and(|limit| limit == 0 || limit > MAX_FIND_ROWS) {
-        return Err(QueryError::InvalidOrder(OrderError::LimitOutOfRange { max: MAX_FIND_ROWS }));
-    }
-    let condition = condition_in(schema, definition, authority, collection, filter, order)?;
-    Ok((definition, condition))
 }
 
 /// `find_on` with a byte bound: the rows in order while the sum of their stored bytes is at most `max_bytes`, at most
@@ -270,7 +269,8 @@ pub(crate) fn find_on_within(
     order: &[OrderTerm],
     (limit, max_bytes): (usize, NonZeroU64),
 ) -> Result<RowsWithin, QueryError> {
-    let (definition, condition) = find_condition(schema, authority, collection, filter, order, Some(limit))?;
+    let definition = definition(schema, collection)?;
+    let condition = find_condition(schema, definition, authority, collection, filter, order, Some(limit))?;
     let RowsWithin { rows, stop } = select_rows_within(conn, collection, &condition, limit, max_bytes)?;
     Ok(RowsWithin { rows: projected(definition, authority, rows), stop })
 }
@@ -348,7 +348,7 @@ impl Database {
     }
 
     /// The groups of an aggregate of `collection` for `authority`: with a user, the read rule and the field read rules apply
-    /// as for an `agg` frame; with full authority, none.
+    /// as for an `agg` frame; with full authority, none. A text group field groups by bytes: "Foo" and "foo" are two groups.
     ///
     /// # Errors
     ///

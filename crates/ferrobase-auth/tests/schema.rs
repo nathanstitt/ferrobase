@@ -26,8 +26,8 @@ fn users() -> ferrobase_data::CollectionName {
 
 type Changes = Arc<Mutex<Vec<UserChange>>>;
 
-/// The database in `dir` with the core tables (`users`, the two group tables, `app_passwords`) as the generator makes
-/// them; `install` is not run.
+/// The database in `dir` with the core tables (`users`, the two group tables, `app_passwords`, `audit`) as the
+/// generator makes them; `install` is not run.
 fn open_bare(dir: &Path) -> (Database, Changes) {
     let changes = Changes::default();
     let seen = changes.clone();
@@ -38,8 +38,8 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     };
     let schema = schema();
     let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
-    let tables =
-        ["users", "user_groups", "group_members", "app_passwords"].map(|table| (table, create_statements(&schema, table).expect("ddl")));
+    let tables = ["users", "user_groups", "group_members", "app_passwords", "audit"]
+        .map(|table| (table, create_statements(&schema, table).expect("ddl")));
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         for (table, statements) in tables {
             let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1)", [table], |r| r.get(0))?;
@@ -216,6 +216,53 @@ fn install_repairs_its_objects() {
     assert_eq!(texts(&db), wanted);
 }
 
+/// The plan of the read by managers, Task 1: an `_auth_events` of the older shape (no `subject_superuser`) stops
+/// `install` with `storage`; no `ALTER TABLE` adds the column. The positive control: a new database installs.
+#[test]
+fn an_older_events_table_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_auth_events\" (\"id\" INTEGER PRIMARY KEY, \"at\" INTEGER NOT NULL, \"event\" TEXT NOT NULL, \
+         \"user\" TEXT, \"actor\" TEXT, \"session\" TEXT, \"api_token\" TEXT, \"ip\" TEXT NOT NULL, \
+         \"user_agent\" TEXT NOT NULL, \"detail\" TEXT NOT NULL) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _auth_events stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _auth_events has an older shape (no subject_superuser); start with a new data directory"),
+        "{error:?}"
+    );
+    let columns = columns(&db, "_auth_events");
+    assert!(!columns.iter().any(|(name, _, _)| name == "subject_superuser"), "no column is added: {columns:?}");
+    // The fix round of Task 2: a table with `subject_superuser` but no `impersonation` stops too, with its own message.
+    let marked = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(marked.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_auth_events\" (\"id\" INTEGER PRIMARY KEY, \"at\" INTEGER NOT NULL, \"event\" TEXT NOT NULL, \
+         \"user\" TEXT, \"actor\" TEXT, \"session\" TEXT, \"api_token\" TEXT, \"ip\" TEXT NOT NULL, \
+         \"user_agent\" TEXT NOT NULL, \"detail\" TEXT NOT NULL, \
+         \"subject_superuser\" INTEGER NOT NULL CHECK (\"subject_superuser\" IN (0, 1))) STRICT"
+            .into(),
+    )
+    .expect("the table with no impersonation");
+    let error = install(&db).expect_err("an _auth_events with no impersonation stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _auth_events has an older shape (no impersonation); start with a new data directory"),
+        "{error:?}"
+    );
+    let shape = crate::schema::columns(&db, "_auth_events");
+    assert!(!shape.iter().any(|(name, _, _)| name == "impersonation"), "no column is added: {shape:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
+}
+
 /// Review 8, item 5: a trigger on a private table that `install` does not list (a migration made it before the guard,
 /// probe T2 of the review) is dropped at the next `install`: it would run with the rights of each auth write. A
 /// trigger on an app table stays (the positive control).
@@ -276,16 +323,24 @@ fn auth_changes_on_each_path() {
     system(&db, vec![update("bob", "superuser", Value::Bool(false))]).expect("superuser");
     assert_eq!(seen(), [change("bob", "superuser_removed")]);
     kept(&db, 4);
-    // A delete by raw SQL: the change, and the private rows of the user go too.
-    raw_for(&db, "DELETE FROM users WHERE id = ?1", "carol").expect("raw delete");
+    // Raw SQL cannot delete a user (plan 2026-12-22, Q3), and cannot set `deleted`: nothing changes.
+    let error = raw_for(&db, "DELETE FROM users WHERE id = ?1", "carol").expect_err("raw delete");
+    assert!(error.contains("user_delete_refused"), "{error}");
+    let error = raw_for(&db, "UPDATE users SET deleted = 1 WHERE id = ?1", "carol").expect_err("raw deleted");
+    assert!(error.contains("users.deleted"), "{error}");
+    // `INSERT OR REPLACE` of an existing id deletes the old row (ruling R-i), so it is refused too.
+    let error = raw_for(&db, "INSERT OR REPLACE INTO users (id) VALUES (?1)", "alice").expect_err("replace");
+    assert!(error.contains("user_delete_refused"), "{error}");
+    assert_eq!(seen(), []);
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 1);
+    kept(&db, 4);
+    // The state "deleted" in the scope: the change, and the private rows of the user go too.
+    system(&db, vec![update("carol", "deleted", Value::Bool(true))]).expect("the state deleted");
     assert_eq!(seen(), [change("carol", "deleted")]);
     assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 0);
-    // `INSERT OR REPLACE` of an existing id deletes the old row (ruling R-i).
-    raw_for(&db, "INSERT OR REPLACE INTO users (id) VALUES (?1)", "alice").expect("replace");
-    assert_eq!(seen(), [change("alice", "deleted")]);
     system(&db, vec![delete("alice")]).expect("system delete");
     assert_eq!(seen(), [change("alice", "deleted")]);
-    kept(&db, 7);
+    kept(&db, 6);
     // Raw SQL cannot write the table itself.
     for sql in ["INSERT INTO _auth_changes (user, kind) VALUES ('x', 'role')", "DELETE FROM _auth_changes"] {
         let error = raw(&db, sql.into()).expect_err(sql);
@@ -325,17 +380,14 @@ fn last_superuser_trigger() {
     last_superuser(system(&db, vec![update("root", "superuser", Value::Bool(false))]));
     last_superuser(system(&db, vec![update("root", "disabled", Value::Bool(true))]));
     last_superuser(system(&db, vec![delete("root")]));
-    let refused = |sql: &'static str| {
-        let error = raw_for(&db, sql, "root").expect_err(sql);
-        assert!(error.contains("last_superuser"), "{sql}: {error}");
-    };
-    refused("DELETE FROM users WHERE id = ?1");
-    refused("INSERT OR REPLACE INTO users (id) VALUES (?1)");
-    // Raw SQL cannot set the two columns at all: the guard refuses it first.
+    // Raw SQL cannot set the two columns at all: the guard refuses it first. It cannot delete a user either (plan
+    // 2026-12-22, Q3).
     let error = raw_for(&db, "UPDATE users SET superuser = 0 WHERE id = ?1", "root").expect_err("guard");
     assert!(error.contains("users.superuser"), "{error}");
+    let error = raw_for(&db, "DELETE FROM users WHERE id = ?1", "alice").expect_err("a raw delete");
+    assert!(error.contains("user_delete_refused"), "{error}");
     // A delete of a user who is not a superuser passes.
-    raw_for(&db, "DELETE FROM users WHERE id = ?1", "alice").expect("not a superuser");
+    system(&db, vec![delete("alice")]).expect("not a superuser");
     // With a second enabled superuser each passes.
     system(&db, vec![update("bob", "disabled", Value::Bool(false))]).expect("enable bob");
     system(&db, vec![update("root", "superuser", Value::Bool(false))]).expect("demote");
@@ -420,8 +472,18 @@ fn the_shape_check_skips_the_listed_objects() {
     check(&db, PRIVATE_OBJECTS).expect("the second start");
 }
 
-/// The private tables whose rows of a user go with the user: the "cascade" of spec 5.2. The trigger
-/// `users_auth_change_delete` deletes them, because the private tables have no foreign key (see `schema.rs`).
+/// The two ways a user goes (spec 6a): the removal of the row (trigger `users_auth_change_delete`, a purge in the auth
+/// scope) and the state "deleted" (trigger `users_auth_change_deleted`). Each must clean the same private rows.
+const GOING: [&str; 2] = ["users_auth_change_delete", "users_auth_change_deleted"];
+
+/// `name` goes by the way of the trigger `trigger` (one of [`GOING`]), in the auth scope.
+fn go(db: &Database, trigger: &str, name: &str) {
+    let op = if trigger == "users_auth_change_deleted" { update(name, "deleted", Value::Bool(true)) } else { delete(name) };
+    system(db, vec![op]).unwrap_or_else(|error| panic!("{trigger}: {error}"));
+}
+
+/// The private tables whose rows of a user go with the user: the "cascade" of spec 5.2. The triggers of [`GOING`]
+/// delete them, because the private tables have no foreign key (see `schema.rs`).
 const USER_ROWS_DELETED: &[&str] =
     &["_credentials", "_auth_tokens", "_pending", "_otp", "_totp", "_recovery_codes", "_api_tokens", "_oauth_identities", "_push_devices"];
 
@@ -457,7 +519,7 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     ),
     user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
-    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12"),
 ];
 
 /// The columns of a table: (name, declared type, not null).
@@ -475,6 +537,14 @@ fn columns(db: &Database, table: &'static str) -> Columns {
 
 #[test]
 fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
+    for trigger in GOING {
+        covers_each_private_table_with_a_user_column(trigger);
+    }
+}
+
+/// The user `gone` goes by the way of `trigger`: one change row of kind `deleted`, each of its private rows goes, the
+/// rows that spec 5.2 keeps stay, and the rows of another user stay.
+fn covers_each_private_table_with_a_user_column(trigger: &str) {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let with_user: Vec<&'static str> =
@@ -483,7 +553,7 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
     for table in &with_user {
         assert!(
             USER_ROWS_DELETED.contains(table) || USER_ROWS_KEPT.contains(table),
-            "{table} has a user column: add it to users_auth_change_delete, or to the kept list with the reason of spec 5.2"
+            "{table} has a user column: add it to {GOING:?}, or to the kept list with the reason of spec 5.2"
         );
     }
     for table in USER_ROWS_DELETED.iter().chain(USER_ROWS_KEPT) {
@@ -492,7 +562,7 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
     // One row of each table for each of two users. Each value is a fixed text, number or blob; the table name and the
     // column names come from the database's own list of the private tables.
     system(&db, vec![user("gone", false, false), user("stays", false, false)]).expect("users");
-    // `_auth_changes` is the log of the changes, which the auth service empties with their effects: not counted here.
+    // `_auth_changes` is the log of the changes, which the auth service empties with their effects: counted below.
     let tables: Vec<&'static str> = with_user.iter().copied().filter(|table| *table != "_auth_changes").collect();
     let listed: BTreeSet<&str> = USER_TABLES.iter().map(|(table, _, _)| *table).collect();
     assert_eq!(listed, tables.iter().copied().collect::<BTreeSet<_>>(), "a static statement for each table with a user column");
@@ -519,8 +589,17 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
         Ok::<(), WriteError>(())
     })
     .expect("a row of each table");
-    // Server code deletes the user by raw SQL.
-    raw_for(&db, "DELETE FROM users WHERE id = ?1", "gone").expect("raw delete");
+    let changes = |who: &str| -> i64 {
+        let who = id(who);
+        db.auth_read(move |conn| {
+            conn.query_row("SELECT count(*) FROM _auth_changes WHERE user = ?1 AND kind = 'deleted'", [who], |r| r.get(0))
+        })
+        .expect("count")
+    };
+    assert_eq!(changes("gone"), 0);
+    go(&db, trigger, "gone");
+    assert_eq!(changes("gone"), 1, "{trigger}: the change row of kind deleted");
+    assert_eq!(changes("stays"), 0, "{trigger}: no change of another user");
     for table in tables {
         let rows = |who: &str| -> i64 {
             let (_, _, sql) = USER_TABLES.iter().find(|(name, _, _)| *name == table).expect("a statement");
@@ -528,11 +607,11 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
             let who = id(who);
             db.auth_read(move |conn| conn.query_row(sql, [who], |r| r.get(0))).expect("count")
         };
-        assert_eq!(rows("stays"), 1, "{table}: the rows of another user stay");
+        assert_eq!(rows("stays"), 1, "{trigger}: {table}: the rows of another user stay");
         if USER_ROWS_DELETED.contains(&table) {
-            assert_eq!(rows("gone"), 0, "{table}: users_auth_change_delete does not delete the rows of the user");
+            assert_eq!(rows("gone"), 0, "{trigger}: {table}: the trigger does not delete the rows of the user");
         } else {
-            assert!(rows("gone") >= 1, "{table}: the rows of the user stay");
+            assert!(rows("gone") >= 1, "{trigger}: {table}: the rows of the user stay");
         }
     }
 }
@@ -545,11 +624,17 @@ const SESSION_ROWS_DELETED: &[&str] = &[];
 /// The private tables with a `session` column whose rows stay after the user goes: history.
 const SESSION_ROWS_KEPT: &[&str] = &["_auth_events", "_impersonation_commits"];
 
-/// Review 10, item 1: a delete of a user, also by raw SQL, erases the family key, the refresh hashes and the sealed
-/// grace pair of each session of the user, so that no token of the user refreshes. The session rows stay (spec 29a:
-/// "the rows stay as ended"); auth ends them with its clock, so that the ended-session set has them.
+/// Review 10, item 1: a delete of a user, by each way of [`GOING`], erases the family key, the refresh hashes and the
+/// sealed grace pair of each session of the user, so that no token of the user refreshes. The session rows stay (spec
+/// 29a: "the rows stay as ended"); auth ends them with its clock, so that the ended-session set has them.
 #[test]
 fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
+    for trigger in GOING {
+        covers_each_table_that_points_at_a_session(trigger);
+    }
+}
+
+fn covers_each_table_that_points_at_a_session(trigger: &str) {
     let dir = ferrobase_testlog::private_tempdir();
     let (db, _) = open(dir.path());
     let with_session: Vec<&'static str> =
@@ -558,7 +643,7 @@ fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
     for table in &with_session {
         assert!(
             SESSION_ROWS_DELETED.contains(table) || SESSION_ROWS_KEPT.contains(table),
-            "{table} has a session column: add it to users_auth_change_delete, or to the kept list with the reason"
+            "{table} has a session column: add it to {GOING:?}, or to the kept list with the reason"
         );
     }
     for table in SESSION_ROWS_DELETED.iter().chain(SESSION_ROWS_KEPT) {
@@ -578,15 +663,15 @@ fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
         Ok::<(), WriteError>(())
     })
     .expect("the sessions");
-    raw_for(&db, "DELETE FROM users WHERE id = ?1", "gone").expect("raw delete");
+    go(&db, trigger, "gone");
     let family = |session: &'static str| -> i64 {
         db.auth_read(move |conn| {
             conn.query_row("SELECT count(*) FROM _sessions WHERE id = ?1 AND family_key IS NOT NULL", [session], |r| r.get(0))
         })
         .expect("count")
     };
-    assert_eq!(family("session-gone"), 0, "the family key of a session of the gone user");
-    assert_eq!(family("session-stays"), 1, "the family key of another user stays");
+    assert_eq!(family("session-gone"), 0, "{trigger}: the family key of a session of the gone user");
+    assert_eq!(family("session-stays"), 1, "{trigger}: the family key of another user stays");
     let secrets = |session: &'static str| -> (bool, i64) {
         db.auth_read(move |conn| {
             conn.query_row(
@@ -598,8 +683,133 @@ fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
         })
         .expect("read")
     };
-    assert_eq!(secrets("session-gone"), (true, 1), "the row stays, with no refresh hash and no grace pair");
-    assert_eq!(secrets("session-stays"), (false, 1), "another user's session is not touched");
+    assert_eq!(secrets("session-gone"), (true, 1), "{trigger}: the row stays, with no refresh hash and no grace pair");
+    assert_eq!(secrets("session-stays"), (false, 1), "{trigger}: another user's session is not touched");
+}
+
+/// The columns of the row of `gone` that a test of [`deleted_is_final_on_each_path`] reads: `deleted`, `disabled`,
+/// `superuser`, `role`, `email`, `username`, `name`, `email_verified`.
+type GoneRow = (bool, bool, bool, String, Option<String>, Option<String>, String, bool);
+
+fn gone_row(db: &Database) -> GoneRow {
+    let gone = id("gone");
+    db.auth_read(move |conn| {
+        conn.query_row(
+            "SELECT deleted, disabled, superuser, role, email, username, name, email_verified FROM users WHERE id = ?1",
+            [gone],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
+    })
+    .expect("read")
+}
+
+/// `sql` in the auth scope, with the id of `gone` bound as `?1`.
+fn in_scope(db: &Database, sql: &'static str) -> Result<u64, WriteError> {
+    let gone = id("gone");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute(sql, [&gone])?;
+        Ok::<(), WriteError>(())
+    })
+    .map(|(seq, ())| seq)
+}
+
+/// Spec 6a: the trigger `users_auth_change_deleted` gives one change of kind `deleted`, only when `deleted` goes from
+/// false to true: a write of false over false, and of true over true, gives none.
+#[test]
+fn the_deleted_change_comes_once() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    let seen = || std::mem::take(&mut *changes.lock().expect("lock")).into_iter().map(|c| (c.user, c.kind)).collect::<Vec<_>>();
+    system(&db, vec![user("gone", false, false)]).expect("a user");
+    in_scope(&db, "UPDATE users SET deleted = 0 WHERE id = ?1").expect("false over false");
+    assert_eq!(seen(), []);
+    system(&db, vec![update("gone", "deleted", Value::Bool(true))]).expect("the state deleted");
+    assert_eq!(seen(), [(id("gone"), "deleted".to_string())]);
+    in_scope(&db, "UPDATE users SET deleted = 1 WHERE id = ?1").expect("true over true");
+    assert_eq!(seen(), []);
+}
+
+/// Spec 6a, "Deleted is final": the trigger `users_deleted_final` refuses each change of `deleted`, `disabled`,
+/// `superuser`, `role`, `email`, `username` and `email_verified` of a deleted row, in the auth scope and outside it
+/// (where the guard refuses the guarded columns first; `email_verified` is not a guarded column, so the trigger refuses
+/// it). `name` still changes. The change of the delete op (each of these columns at once,
+/// from a row that is not deleted) passes.
+#[test]
+fn deleted_is_final_on_each_path() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, changes) = open(dir.path());
+    system(&db, vec![user("root", true, false), user("gone", false, false)]).expect("users");
+    in_scope(&db, "UPDATE users SET email = 'gone@x.test', username = 'gone', role = 'admin' WHERE id = ?1").expect("an address");
+    in_scope(
+        &db,
+        "UPDATE users SET deleted = 1, disabled = 1, superuser = 0, role = '', email = NULL, username = NULL, email_verified = 0 \
+         WHERE id = ?1",
+    )
+    .expect("the change of the delete op");
+    changes.lock().expect("lock").clear();
+    let before = gone_row(&db);
+    assert_eq!(before, (true, true, false, String::new(), None, None, String::new(), false));
+    for (what, sql) in [
+        ("deleted", "UPDATE users SET deleted = 0 WHERE id = ?1"),
+        ("disabled", "UPDATE users SET disabled = 0 WHERE id = ?1"),
+        ("superuser", "UPDATE users SET superuser = 1 WHERE id = ?1"),
+        ("role", "UPDATE users SET role = 'member' WHERE id = ?1"),
+        ("email", "UPDATE users SET email = 'back@x.test' WHERE id = ?1"),
+        ("username", "UPDATE users SET username = 'back' WHERE id = ?1"),
+        ("email_verified", "UPDATE users SET email_verified = 1 WHERE id = ?1"),
+        ("email and name", "UPDATE users SET email = 'back@x.test', name = 'Back' WHERE id = ?1"),
+    ] {
+        let error = in_scope(&db, sql).expect_err(what);
+        assert!(error.to_string().contains("user_deleted"), "in the scope, {what}: {error}");
+        assert_eq!(gone_row(&db), before, "in the scope, {what}: nothing changed");
+    }
+    // The same through the ops of a system write.
+    for (field, value) in [
+        ("deleted", Value::Bool(false)),
+        ("disabled", Value::Bool(false)),
+        ("superuser", Value::Bool(true)),
+        ("role", Value::Text("member".into())),
+        ("email", Value::Text("back@x.test".into())),
+        ("username", Value::Text("back".into())),
+        ("email_verified", Value::Bool(true)),
+    ] {
+        let error = system(&db, vec![update("gone", field, value)]).expect_err(field);
+        assert!(error.to_string().contains("user_deleted"), "a system write of {field}: {error}");
+        assert_eq!(gone_row(&db), before, "a system write of {field}: nothing changed");
+    }
+    // Outside the scope: the guard refuses the guarded columns, and the trigger refuses `role`.
+    for (refusal, sql) in [
+        ("users.deleted", "UPDATE users SET deleted = 0 WHERE id = ?1"),
+        ("users.disabled", "UPDATE users SET disabled = 0 WHERE id = ?1"),
+        ("users.superuser", "UPDATE users SET superuser = 1 WHERE id = ?1"),
+        ("users.email", "UPDATE users SET email = 'back@x.test' WHERE id = ?1"),
+        ("users.username", "UPDATE users SET username = 'back' WHERE id = ?1"),
+        ("user_deleted", "UPDATE users SET role = 'member' WHERE id = ?1"),
+        ("user_deleted", "UPDATE users SET email_verified = 1 WHERE id = ?1"),
+    ] {
+        let error = raw_for(&db, sql, "gone").expect_err(sql);
+        assert!(error.contains(refusal), "outside the scope, {sql}: {error}");
+        assert_eq!(gone_row(&db), before, "outside the scope, {sql}: nothing changed");
+    }
+    assert_eq!(*changes.lock().expect("lock"), []);
+    // `name` changes on each path.
+    raw_for(&db, "UPDATE users SET name = 'Gone' WHERE id = ?1", "gone").expect("a raw name");
+    assert_eq!(gone_row(&db).6, "Gone");
+    system(&db, vec![update("gone", "name", Value::Text("Gone again".into()))]).expect("a system name");
+    assert_eq!(gone_row(&db).6, "Gone again");
+    // The twin: a row that is not deleted takes each change.
+    system(&db, vec![user("live", false, false)]).expect("live");
+    for (field, value) in [
+        ("role", Value::Text("admin".into())),
+        ("email", Value::Text("live@x.test".into())),
+        ("username", Value::Text("live".into())),
+        ("superuser", Value::Bool(true)),
+        ("superuser", Value::Bool(false)),
+        ("disabled", Value::Bool(true)),
+        ("disabled", Value::Bool(false)),
+    ] {
+        system(&db, vec![update("live", field, value)]).unwrap_or_else(|error| panic!("{field} of a live row: {error}"));
+    }
 }
 
 #[test]

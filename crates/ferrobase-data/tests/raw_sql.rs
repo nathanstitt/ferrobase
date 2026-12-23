@@ -16,9 +16,9 @@ use std::{
 };
 
 use ferrobase_data::{
-    Authority, CollectionName, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable,
-    HookTimer, OldRow, Op, Operation, Options, Origin, PackageName, Row, RowId, Schema, SqlRow, SqlValue, TxReply, TxRequest, TxServer,
-    User, Value, test_id,
+    Authority, CollectionName, Commit, Database, DbError, HookCall, HookDeadline, HookInput, HookKind, HookLimits, HookReply, HookSession,
+    HookTable, HookTimer, OldRow, Op, Operation, Options, Origin, PackageName, Row, RowId, Schema, SqlRow, SqlValue, TxReply, TxRequest,
+    TxServer, User, Value, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends};
 
@@ -87,6 +87,12 @@ impl HookTimer for SteppingTimer {
     fn now(&self) -> Instant {
         self.base + Self::STEP * self.ticks.fetch_add(1, Ordering::SeqCst)
     }
+
+    /// Moves with the wall clock: the last time that `now` gave, never a later one, so the CPU clock does not pass the
+    /// wall clock. A read is no step.
+    fn thread_cpu(&self) -> Option<Duration> {
+        Some(Self::STEP * self.ticks.load(Ordering::SeqCst).saturating_sub(1))
+    }
 }
 
 fn schema() -> Schema {
@@ -106,7 +112,7 @@ fn id(short: &str) -> RowId {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("raw".into(), None)
 }
 
 fn alice() -> User {
@@ -192,6 +198,7 @@ fn long_limits() -> HookLimits {
         record: Duration::from_secs(3600),
         commit: Duration::from_secs(3600),
         transaction: Duration::from_secs(4 * 3600),
+        wall: Duration::from_secs(4 * 3600),
         db_transaction: Duration::from_secs(3600),
         ..HookLimits::default()
     }
@@ -475,7 +482,7 @@ fn hooked(commit: Script) -> (Box<dyn HookSession>, Seen) {
 }
 
 fn done() -> Script {
-    Arc::new(|_: &HookCall, _: &mut dyn TxServer, _: &mut dyn HookSession, _: Instant| Ok(HookReply::Done))
+    Arc::new(|_: &HookCall, _: &mut dyn TxServer, _: &mut dyn HookSession, _: HookDeadline| Ok(HookReply::Done))
 }
 
 /// A raw write makes one commit: its change is not a record change, the row has the commit's `_seq`, and its
@@ -642,16 +649,22 @@ fn a_statement_that_never_ends_is_stopped_at_the_limit_and_the_writer_serves_the
     );
 }
 
-/// A raw statement of a `before` hook is stopped at the hook's deadline (the record limit): the hook's write fails
-/// with `hook_timeout`, and nothing of it is stored.
+/// A raw statement of a `before` hook is stopped at the wall end of the hook's deadline (the wall limit for hooks), not
+/// at its CPU budget (the record limit, which is shorter here): the CPU of the statement is charged when its serve
+/// answers. The hook's write fails with `hook_timeout`, and nothing of it is stored.
 #[test]
 fn a_raw_statement_of_a_hook_is_stopped_at_the_deadline_of_the_hook() {
-    let fx = open_stepping(HookLimits { record: Duration::from_secs(3600), transaction: Duration::from_secs(5 * 3600), ..long_limits() });
+    let fx = open_stepping(HookLimits {
+        record: Duration::from_secs(3600),
+        transaction: Duration::from_secs(5 * 3600),
+        wall: Duration::from_secs(2 * 3600),
+        ..long_limits()
+    });
     let seen = Arc::new(Mutex::new(None));
     let sink = seen.clone();
     let mut table = HookTable::default();
     table.before.insert((name("notes"), Operation::Update), vec![0]);
-    let script: Script = Arc::new(move |call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, deadline: Instant| {
+    let script: Script = Arc::new(move |call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, deadline: HookDeadline| {
         *sink.lock().unwrap() = Some(
             tx.serve(sql("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c", Vec::new()), session),
         );
@@ -664,7 +677,7 @@ fn a_raw_statement_of_a_hook_is_stopped_at_the_deadline_of_the_hook() {
     let result = answer_of(move || db.write_keyed_with(&Authority::Full, origin(), None, ops, Some(session)));
     assert_eq!(result.unwrap_err().code(), "hook_timeout");
     let Some(TxReply::Failed(error)) = seen.lock().unwrap().clone() else { panic!("the hook's statement was not stopped") };
-    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("record")));
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("hook_wall")));
     assert_eq!(fx.stored("notes", "n1").unwrap().get("title"), Some(&text("one")));
 }
 
@@ -1034,7 +1047,7 @@ fn a_guard_cannot_run_raw_sql() {
     let sink = seen.clone();
     let mut table = HookTable::default();
     table.guard.insert((name("notes"), Operation::Create), vec![0]);
-    let script: Script = Arc::new(move |_: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _: Instant| {
+    let script: Script = Arc::new(move |_: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _: HookDeadline| {
         *sink.lock().unwrap() = Some(tx.serve(sql("SELECT 1 AS one", Vec::new()), session));
         Ok(HookReply::Done)
     });

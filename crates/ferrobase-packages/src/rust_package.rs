@@ -19,7 +19,7 @@ use ferrobase_listen::{Accept, ConnThrottle, Handler, ListenError, ListenLimits,
 use crate::supervisor::{NoSupervisor, Supervisor};
 
 use crate::manifest::ManifestError;
-use crate::package_auth::PackageAuth;
+use crate::package_auth::{BearerCaller, PackageAuth};
 use crate::package_channels::{PackageChannels, RustChannel};
 use crate::package_convert::PackageConvert;
 use crate::package_data::{DataParts, EntryCache, PackageChanges, PackageData, PackageFiles};
@@ -396,6 +396,8 @@ pub struct SeedContext {
     run: SeedRunInfo,
     seed: Arc<SeedSource>,
     services: Arc<dyn SeedServices>,
+    /// The files service of the run (plan mail-2, ruling 32): `None` until the run gives it with [`SeedContext::with_files`].
+    files: Option<PackageFiles>,
     /// Set by the run when the seed ends.
     ended: Arc<AtomicBool>,
     /// One sender for each clone: the run's [`SeedEnd::stopped`] ends when the last clone drops. It never sends.
@@ -434,8 +436,21 @@ impl SeedContext {
     ) -> (SeedContext, SeedEnd) {
         let ended = Arc::new(AtomicBool::new(false));
         let (live, receiver) = mpsc::channel();
-        let cx = SeedContext { package, db, database, run, seed, services, ended: ended.clone(), _live: live };
+        let cx = SeedContext { package, db, database, run, seed, services, files: None, ended: ended.clone(), _live: live };
         (cx, SeedEnd { ended, live: receiver })
+    }
+
+    /// The context with the files service of the run (plan mail-2, ruling 32).
+    #[must_use]
+    pub fn with_files(self, files: PackageFiles) -> SeedContext {
+        SeedContext { files: Some(files), ..self }
+    }
+
+    /// The files service of the run; `None` when the run gave none. A seed that stores files treats `None` as a failure,
+    /// not as a skip.
+    #[must_use]
+    pub fn files(&self) -> Option<&PackageFiles> {
+        self.files.as_ref()
     }
 
     /// True after the seed ended: a blocking work stops and drops its clone.
@@ -461,6 +476,19 @@ impl SeedContext {
     #[must_use]
     pub fn env(&self) -> &SeedEnv {
         &self.run.env
+    }
+
+    /// The anchor day of the seed clock of the run, `YYYY-MM-DD`: `ctx.clock.day` of a JS seed (plan seed dates, ruling 10).
+    #[must_use]
+    pub fn clock_day(&self) -> &str {
+        &self.run.clock.day
+    }
+
+    /// `seed.utcOffsetMinutes` of the run: `ctx.clock.utcOffsetMinutes` of a JS seed. Midnight of the anchor day is UTC
+    /// midnight minus this number of minutes.
+    #[must_use]
+    pub fn utc_offset_minutes(&self) -> i16 {
+        self.run.clock.utc_offset_minutes
     }
 
     /// `ctx.id(key)` of the package (ruling 31): the same id at each run of this package and environment. `None` for a key that
@@ -761,10 +789,23 @@ impl PackageContext {
     }
 
     /// A handle that reads and writes as `user`: the rules, the field rules, the guards and the hooks apply (ruling 2).
+    /// A route that serves a signed-in caller uses [`PackageContext::as_caller`], not this handle, so that the scopes of
+    /// the caller's token and the impersonation mark hold.
     #[must_use]
     pub fn as_user(&self, user: User) -> Option<PackageData> {
         let parts = self.data.clone()?;
         Some(PackageData::new(self.package.clone(), parts, self.entries.clone(), ferrobase_data::Authority::User(user), self.db.clone()))
+    }
+
+    /// A handle that reads and writes as the checked caller of a route ([`crate::package_auth::PackageAuth::verify_bearer`]):
+    /// as [`PackageContext::as_user`] with the caller's user, and each write carries the caller's impersonation mark, so
+    /// that the core writes its row of `_impersonation_commits` (spec 21). The handle of an API token with no `write`
+    /// scope refuses each write with [`crate::package_data::DataError::Scope`] (`insufficient_scope`), as `ctx.db` of a
+    /// JS route does. `None` when the context has no data parts, or when the mark does not fit the user (fail closed).
+    #[must_use]
+    pub fn as_caller(&self, caller: &BearerCaller) -> Option<PackageData> {
+        let may_write = caller.scopes().is_none_or(|scopes| scopes.write);
+        self.as_user(caller.user().clone())?.for_caller(caller.mark().cloned(), may_write)
     }
 
     /// A handle with full authority: no rule and no guard runs; the hooks run (rulings 2, 4 and 10). Use it only where the

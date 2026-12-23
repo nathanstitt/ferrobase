@@ -29,7 +29,6 @@ use ferrobase_sync::{
     channels::{ChannelDef, ChannelRule, RowCan, RuleUse},
     limits::{HubConfig, Limits},
     protocol::ErrorBody,
-    server::CloseCheck,
     test_support::{
         Client, FakeCalls, FakeChannels, FakeDecision, FakePanic, HANG_GUARD, TestAuthenticator, TestClock, TestServer, fresh_key,
         start_with_channels, start_with_clock, start_with_config, test_id,
@@ -564,9 +563,9 @@ fn revoke(server: &TestServer, user: &str) {
 async fn a_revoked_client_gets_no_channel_message() {
     let server = serve_at(&channels(), &TestClock::at(AT)).await;
     let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
-    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    let gate = server.hub.hold_turn_sends().await;
     server.hub.publish("notes.feed", None, json!("before the end"), None, None);
-    server.hub.until("the channel turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    server.hub.until("the channel turn at the close check", |hub| hub.turns_at_send() == 1).await;
     revoke(&server, "alice");
     server.hub.publish("notes.feed", None, json!("after the end"), None, None);
     drop(gate);
@@ -588,9 +587,9 @@ async fn a_call_turn_after_a_revoke_sends_no_result_and_no_channel_message() {
     call_gate.wait_reached(1).await;
     // The turn of the `call` frame is over: the `ping` after it gets its `pong`.
     client.expect_nothing_before_pong().await;
-    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    let gate = server.hub.hold_turn_sends().await;
     call_gate.open();
-    server.hub.until("the call turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    server.hub.until("the call turn at the close check", |hub| hub.turns_at_send() == 1).await;
     server.hub.publish("notes.feed", None, json!("after the drain"), None, None);
     revoke(&server, "alice");
     drop(gate);
@@ -605,9 +604,9 @@ async fn a_commit_turn_after_a_revoke_sends_no_commit_frame() {
     let mut client = subscriber(&server, "alice", "h1", "notes.feed").await;
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(client.next().await["t"], "snapshot");
-    let gate = server.hub.hold_close_checks(CloseCheck::Turn).await;
+    let gate = server.hub.hold_turn_sends().await;
     server.write_as(&test_user(test_id("alice"), "member"), insert("n1", "alice")).expect("the write");
-    server.hub.until("the commit turn at the close check", |hub| hub.waits_at_close_check(CloseCheck::Turn) == 1).await;
+    server.hub.until("the commit turn at the close check", |hub| hub.turns_at_send() == 1).await;
     revoke(&server, "alice");
     drop(gate);
     assert_eq!(client.close_code().await, Some(CLOSE_SESSION_ENDED));
@@ -626,9 +625,9 @@ async fn a_queued_frame_is_not_handled_after_a_revoke() {
     client.send(json!({"t": "write", "id": "w1", "key": fresh_key(), "ops": insert("n1", "alice")})).await;
     // A busy connection answers a `ping` at once: the `write` is in its queue.
     client.expect_nothing_before_pong().await;
-    let gate = server.hub.hold_close_checks(CloseCheck::Queued).await;
+    let gate = server.hub.hold_frame_handles().await;
     drop(permits);
-    server.hub.until("the queued frame at the close check", |hub| hub.waits_at_close_check(CloseCheck::Queued) == 1).await;
+    server.hub.until("the queued frame at the gate", |hub| hub.frames_at_handle() == 1).await;
     revoke(&server, "alice");
     drop(gate);
     assert_eq!(client.next().await["t"], "snapshot");
@@ -777,6 +776,26 @@ async fn a_publish_function_rule_keeps_order() {
     assert_eq!(bob.next().await, chmsg("h1", json!(4), Some(&alice_id), AT));
     let decision = FakeDecision { channel: "notes.ask".into(), key: None, rule: RuleUse::Publish, user: alice_id.clone() };
     assert_eq!(channels.decisions(), vec![decision]);
+}
+
+/// A revoke that returns while the decision of a `publish` function rule waits to be handled: the `chpub` that waited for
+/// the decision is discarded (no `chmsg` reaches another subscriber), and the connection closes with the hub's 4003. The
+/// twin is `a_publish_function_rule_keeps_order`.
+#[tokio::test]
+async fn a_revoke_discards_the_publishes_that_wait_for_a_rule() {
+    let channels = channels();
+    channels.define(talk("notes.ask", Some(function_rule())));
+    channels.answer("notes.ask", Ok(true));
+    let server = serve_at(&channels, &TestClock::at(AT)).await;
+    let mut alice = subscriber(&server, "alice", "h1", "notes.ask").await;
+    let mut bob = subscriber(&server, "bob", "h1", "notes.ask").await;
+    let decisions = server.hub.hold_rule_decisions().await;
+    alice.send(chpub("h1", json!(1))).await;
+    server.hub.until("the decision at the gate", |hub| hub.rule_decisions_at_handle() == 1).await;
+    Sockets::end_user(server.hub.as_ref(), &UserId::from(test_id("alice")));
+    drop(decisions);
+    assert_eq!(alice.read_close().await.map(|(code, _)| code), Some(CLOSE_SESSION_ENDED), "the close of alice");
+    no_chmsg_before_probe(&server, &mut bob, "p1").await;
 }
 
 /// The wait list of a `publish` function rule holds at most two times the publish rate, also when the bucket fills again
@@ -1211,9 +1230,9 @@ impl ferrobase_data::HookSession for EmptySession {
         &mut self,
         _call: ferrobase_data::HookCall,
         _tx: &mut dyn ferrobase_data::TxServer,
-        _deadline: std::time::Instant,
-    ) -> Result<ferrobase_data::HookReply, ferrobase_data::HookError> {
-        Ok(ferrobase_data::HookReply::Done)
+        _deadline: ferrobase_data::HookDeadline,
+    ) -> ferrobase_data::HookOutcome {
+        ferrobase_data::HookOutcome { reply: Ok(ferrobase_data::HookReply::Done), cpu: std::time::Duration::ZERO }
     }
 }
 

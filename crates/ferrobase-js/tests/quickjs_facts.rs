@@ -316,6 +316,10 @@ fn an_es_module_loads_in_a_second_context_with_its_own_module_state() {
 /// The JS half of the product: the module `ferrobase:runtime`.
 const SERVER_MODULE: &str = include_str!("../src/server_module.js");
 
+/// The text of `ferrobase:seed-clock`, which `ferrobase:runtime` imports. The engine declares it before the runtime module
+/// (`Engine::start_runtime`), and so do the tests.
+const SEED_CLOCK_MODULE: &str = include_str!("../../../client/src/seed-clock.js");
+
 /// The fixed text of each instance of `ferrobase:server`.
 const INSTANCE_MODULE: &str = include_str!("../src/instance.js");
 
@@ -365,6 +369,7 @@ async fn load_server_module(context: &AsyncContext, table: &Rc<RefCell<Vec<Strin
     context
         .with(|ctx| {
             let package = set_server_natives(&ctx, table);
+            Module::declare(ctx.clone(), "ferrobase:seed-clock", SEED_CLOCK_MODULE).unwrap();
             let (declared, module) = Module::declare(ctx.clone(), "ferrobase:runtime", SERVER_MODULE).and_then(Module::eval).unwrap();
             if module.finish::<()>().is_err() {
                 let (name, message, _) = caught(&ctx);
@@ -1468,4 +1473,23 @@ fn a_resolver_sees_each_import() {
         assert!(refused.contains("import_refused: forbidden"), "{refused}");
         assert!(forbidden_static);
     });
+}
+
+/// Lane js-utc: a test runs QuickJS in its own process, with no exec to `TZ=UTC`. `.cargo/config.toml` sets `TZ=UTC`
+/// (with `force`) for each process that cargo starts, so local time in JS is UTC here whatever the zone of the machine or
+/// of the shell. Without it, a `TZ` of the shell reaches QuickJS: under Auckland the first value is
+/// `2027-09-25T11:00:00.000Z` (`set_date_fields` reads the offset at the wrong instant).
+#[test]
+fn in_process_local_time_is_utc() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let values: String = context
+        .with(|ctx| {
+            ctx.eval(
+                "JSON.stringify([new Date(2027, 8, 26, 0, 0).toISOString(), new Date('2027-09-26T00:00:00').toISOString(), \
+                 new Date(2027, 0, 15).getTimezoneOffset()])",
+            )
+        })
+        .unwrap();
+    assert_eq!(values, r#"["2027-09-26T00:00:00.000Z","2027-09-26T00:00:00.000Z",0]"#);
 }

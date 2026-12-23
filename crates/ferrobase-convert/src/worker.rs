@@ -613,6 +613,8 @@ mod test_ops {
             Op::TestAnswer { header, data } => raw_answer(&header, data.as_deref()),
             Op::TestRead { path } => read(&path),
             Op::TestCrash => std::process::abort(),
+            Op::TestKill { pid } => kill(pid),
+            Op::TestPgid => pgid(),
             _ => Err(failed("not a test operation")),
         }
     }
@@ -629,8 +631,26 @@ mod test_ops {
         serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
     }
 
-    /// The highest resident set size of this process, in bytes (`ru_maxrss`: bytes on macOS, KiB elsewhere).
-    #[cfg(unix)]
+    /// The highest resident set size of this process since its exec, in bytes: `VmHWM` of `/proc/self/status` (the
+    /// read limit lets test-support read it). Not `ru_maxrss`: on Linux it keeps the peak of the parent's memory across
+    /// the spawn, so a large test process looks like a large worker.
+    #[cfg(target_os = "linux")]
+    fn peak_resident_bytes() -> Result<u64, WorkerError> {
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|error| failed(&error.to_string()))?;
+        high_water_bytes(&status).ok_or_else(|| failed("/proc/self/status has no VmHWM line"))
+    }
+
+    /// The `VmHWM` line of a `/proc/<pid>/status` text (`VmHWM:\t  1234 kB`), in bytes.
+    #[cfg(any(test, target_os = "linux"))]
+    fn high_water_bytes(status: &str) -> Option<u64> {
+        let value = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+        let kib = value.trim().strip_suffix("kB")?.trim_end().parse::<u64>().ok()?;
+        kib.checked_mul(1024)
+    }
+
+    /// The highest resident set size of this process, in bytes (`ru_maxrss`: bytes on macOS, KiB on the other systems).
+    /// No test reads it as a bound here: these systems do not enforce the memory limit.
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn peak_resident_bytes() -> Result<u64, WorkerError> {
         use nix::sys::resource::{UsageWho, getrusage};
         let usage = getrusage(UsageWho::RUSAGE_SELF).map_err(|error| failed(&error.to_string()))?;
@@ -787,6 +807,52 @@ mod test_ops {
     #[cfg(not(unix))]
     fn limits() -> Result<Vec<u8>, WorkerError> {
         Err(failed("no limits on this system"))
+    }
+
+    /// `kill(pid, 0)`: the kernel checks the signal and sends none. The answer is the errno, 0 when the call passed. With
+    /// the filter on Linux, another pid gives `EPERM` (ruling 22).
+    #[cfg(unix)]
+    fn kill(pid: Option<i32>) -> Result<Vec<u8>, WorkerError> {
+        use nix::sys::signal::kill;
+        use nix::unistd::{Pid, getpid};
+        let target = pid.map_or_else(getpid, Pid::from_raw);
+        let errno = match kill(target, None) {
+            Ok(()) => 0,
+            Err(errno) => errno as i32,
+        };
+        serde_json::to_vec(&serde_json::json!({ "errno": errno })).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn kill(_pid: Option<i32>) -> Result<Vec<u8>, WorkerError> {
+        Err(failed("no signals on this system"))
+    }
+
+    /// The pid and the process group of this process.
+    #[cfg(unix)]
+    fn pgid() -> Result<Vec<u8>, WorkerError> {
+        use nix::unistd::{getpgrp, getpid};
+        let report = serde_json::json!({ "pid": getpid().as_raw(), "pgid": getpgrp().as_raw() });
+        serde_json::to_vec(&report).map_err(|error| failed(&error.to_string()))
+    }
+
+    #[cfg(not(unix))]
+    fn pgid() -> Result<Vec<u8>, WorkerError> {
+        Err(failed("no process groups on this system"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::high_water_bytes;
+
+        #[test]
+        fn the_peak_is_the_vm_hwm_line() {
+            let status = "Name:\tferrobase\nVmPeak:\t  900000 kB\nVmHWM:\t   28672 kB\nVmRSS:\t   20000 kB\n";
+            assert_eq!(high_water_bytes(status), Some(28_672 * 1024));
+            // The twins: no line, or a line with no unit, is no peak.
+            assert_eq!(high_water_bytes("VmRSS:\t 1 kB\n"), None);
+            assert_eq!(high_water_bytes("VmHWM:\t 1\n"), None);
+        }
     }
 }
 

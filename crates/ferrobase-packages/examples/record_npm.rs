@@ -92,8 +92,7 @@ fn drop_prereleases(served: &[u8], listed: &[String]) -> Result<Vec<u8>, String>
     let dropped: Vec<String> = root
         .get("versions")
         .and_then(Value::as_object)
-        .map(|versions| versions.keys().filter(|key| key.contains('-') && !listed.contains(key)).cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|versions| versions.keys().filter(|key| key.contains('-') && !listed.contains(key)).cloned().collect());
     if let Some(versions) = root.get_mut("versions").and_then(Value::as_object_mut) {
         versions.retain(|key, _| !dropped.contains(key));
     }

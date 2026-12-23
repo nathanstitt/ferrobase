@@ -1,4 +1,5 @@
-//! Who manages users (spec 6), and the reads of the admin routes R39 and R48 (spec 12.7). [`allow`] is the one check of
+//! Who manages users (spec 6), and the read of the admin route R39 (spec 12.7; R48 reads through
+//! [`events_read`](crate::events_read)). [`allow`] is the one check of
 //! an actor on a target; each op of [`ops`](crate::ops) calls it when the actor is a user, and the admin routes call it
 //! for the actor alone before they read a target.
 use std::sync::{Arc, Mutex, PoisonError};
@@ -6,11 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ferrobase_data::WriteError;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::{
     AuthError, AuthResult,
-    account::{EventView, EventsPage},
     service::{Actor, Auth},
     sessions::storage,
     settings::AuthSettings,
@@ -101,7 +100,7 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
     }
     let own = target.is_some_and(|target| target.id == id.as_str());
     let rank = settings.role_rank(role);
-    let manager = rank < settings.roles.len() && settings.manager_roles.iter().any(|each| each == role);
+    let manager = is_manager(settings, role);
     let below = |other: &str| settings.role_rank(other) > rank;
     let target_below = target.is_none_or(|target| !target.superuser && below(&target.role));
     let passes = match act {
@@ -115,6 +114,11 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
         }
     };
     if passes { Ok(()) } else { Err(forbidden()) }
+}
+
+/// The `manager` term of [`allow`] (spec 3, 6): `role` is in `auth.managerRoles` and in `auth.roles`.
+pub(crate) fn is_manager(settings: &AuthSettings, role: &str) -> bool {
+    settings.role_rank(role) < settings.roles.len() && settings.manager_roles.iter().any(|each| each == role)
 }
 
 /// The refusal of a check inside a write transaction: the check gives the writer an error, so that the batch rolls
@@ -175,13 +179,13 @@ pub(crate) fn actor_in(tx: &Connection, actor: &Actor, now: i64) -> AuthResult<A
     }
 }
 
-/// The target `id` as it is in `tx`.
+/// The target `id` as it is in `tx`. A deleted row is no target (spec 6a, ruling 5): each admin op on it is `not_found`.
 ///
 /// # Errors
 ///
 /// `not_found`, `storage`.
 pub(crate) fn target_in(tx: &Connection, id: &str) -> AuthResult<UserRow> {
-    tx.query_row("SELECT id, role, superuser FROM users WHERE id = ?1", [id], |row| {
+    tx.query_row("SELECT id, role, superuser FROM users WHERE id = ?1 AND deleted = 0", [id], |row| {
         Ok(UserRow { id: row.get(0)?, role: row.get(1)?, superuser: row.get(2)? })
     })
     .optional()
@@ -249,8 +253,8 @@ pub struct AdminUserView {
     pub disabled: bool,
     /// True when the email is verified.
     pub email_verified: bool,
-    /// `disabled`; `invited` (no password, no provider identity and no mark of a forced provider remove: the user did
-    /// not accept the invite, spec 16.1); else `active`.
+    /// `deleted` (spec 6a); `disabled`; `invited` (no password, no provider identity and no mark of a forced provider
+    /// remove: the user did not accept the invite, spec 16.1); else `active`.
     pub state: &'static str,
     /// True when the user has a confirmed TOTP enrolment.
     pub mfa_enrolled: bool,
@@ -268,23 +272,14 @@ pub struct UsersPage {
 }
 
 impl Auth {
-    /// The target of an act: the row of `id`.
+    /// The target of an act: the row of `id`, read as [`target_in`] reads it (a deleted row is `not_found`).
     ///
     /// # Errors
     ///
     /// `not_found`, `storage`.
     pub(crate) fn target_row(&self, id: &str) -> AuthResult<UserRow> {
         let id = id.to_string();
-        let found = self
-            .db
-            .auth_read(move |conn| {
-                conn.query_row("SELECT id, role, superuser FROM users WHERE id = ?1", [id], |row| {
-                    Ok(UserRow { id: row.get(0)?, role: row.get(1)?, superuser: row.get(2)? })
-                })
-                .optional()
-            })
-            .map_err(storage)?;
-        found.ok_or_else(|| AuthError::new("not_found", 404, "no such user"))
+        self.db.auth_read(move |conn| Ok(target_in(conn, &id))).map_err(storage)?
     }
 
     /// [`allow`] for `actor` on the user `id`. A package actor passes [`Act::Disable`] only, with no read; the CLI and
@@ -315,12 +310,14 @@ impl Auth {
         self.permit(actor, id, act)
     }
 
-    /// R39: a page of the users in id order, after the id `after`.
+    /// R39: a page of the users in id order, after the id `after`. With `deleted` false the page leaves out the deleted
+    /// rows; with `deleted` true it has only them (spec 6a, ruling 9). The caller checks that only a superuser asks for
+    /// the deleted rows.
     ///
     /// # Errors
     ///
     /// `storage`.
-    pub fn admin_users(&self, after: Option<String>, limit: u32) -> AuthResult<UsersPage> {
+    pub fn admin_users(&self, after: Option<String>, limit: u32, deleted: bool) -> AuthResult<UsersPage> {
         let limit = i64::from(limit.clamp(1, USERS_PAGE));
         let mut users: Vec<AdminUserView> = self
             .db
@@ -330,13 +327,18 @@ impl Auth {
                      coalesce((SELECT password IS NOT NULL OR lost_method_at IS NOT NULL FROM _credentials WHERE user = u.id), 0) \
                        OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id), \
                      EXISTS (SELECT 1 FROM _totp WHERE user = u.id AND confirmed_at IS NOT NULL), \
-                     (SELECT max(created_at) FROM _sessions WHERE user = u.id AND kind = 'user' AND method <> 'cli') \
-                     FROM users u WHERE ?1 IS NULL OR u.id > ?1 ORDER BY u.id LIMIT ?2",
+                     (SELECT max(created_at) FROM _sessions WHERE user = u.id AND kind = 'user' AND method <> 'cli'), \
+                     u.deleted \
+                     FROM users u WHERE (?1 IS NULL OR u.id > ?1) AND u.deleted = ?3 ORDER BY u.id LIMIT ?2",
                 )?
-                .query_map(params![after, limit + 1], |row| {
+                .query_map(params![after, limit + 1, deleted], |row| {
                     let disabled: bool = row.get(6)?;
                     let can_sign_in: bool = row.get(8)?;
-                    let state = if disabled {
+                    let row_deleted: bool = row.get(11)?;
+                    // A deleted row is disabled too: its state comes first (ruling 1).
+                    let state = if row_deleted {
+                        "deleted"
+                    } else if disabled {
                         "disabled"
                     } else if can_sign_in {
                         "active"
@@ -364,45 +366,5 @@ impl Auth {
         users.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         let next = if more { users.last().map(|user| user.id.clone()) } else { None };
         Ok(UsersPage { users, next })
-    }
-
-    /// R48: a page of the events of each user, newest first, before the event id `before`, with the filters `user` and
-    /// `event`.
-    ///
-    /// # Errors
-    ///
-    /// `storage`.
-    pub fn admin_events(&self, user: Option<String>, event: Option<String>, before: Option<i64>, limit: u32) -> AuthResult<EventsPage> {
-        let before = before.unwrap_or(i64::MAX);
-        let limit = i64::from(limit.clamp(1, crate::account::EVENTS_PAGE));
-        let mut events: Vec<EventView> = self
-            .db
-            .auth_read(move |conn| {
-                conn.prepare(
-                    "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail, user FROM _auth_events \
-                     WHERE (?1 IS NULL OR user = ?1) AND (?2 IS NULL OR event = ?2) AND id < ?3 ORDER BY id DESC LIMIT ?4",
-                )?
-                .query_map(params![user, event, before, limit + 1], |row| {
-                    let detail: String = row.get(8)?;
-                    Ok(EventView {
-                        id: row.get(0)?,
-                        at: row.get(1)?,
-                        event: row.get(2)?,
-                        user: row.get(9)?,
-                        actor: row.get(3)?,
-                        session: row.get(4)?,
-                        api_token: row.get(5)?,
-                        ip: row.get(6)?,
-                        user_agent: row.get(7)?,
-                        detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
-                    })
-                })?
-                .collect()
-            })
-            .map_err(storage)?;
-        let more = i64::try_from(events.len()).unwrap_or(i64::MAX) > limit;
-        events.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        let next = if more { events.last().map(|event| event.id) } else { None };
-        Ok(EventsPage { events, next })
     }
 }

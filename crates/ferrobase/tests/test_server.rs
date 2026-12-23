@@ -77,6 +77,7 @@ fn harness() -> &'static Harness {
             "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n",
         )
         .unwrap();
+        common::remove_drive_slot_entry(&app);
         let app_arg = app.to_str().unwrap();
         run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
         run_ok(&["types", "--app", app_arg]);
@@ -419,6 +420,30 @@ fn test_server_has_no_data_option() {
     );
 }
 
+/// `--trusted-proxy` is a flag of the key `http.trustedProxy`: a value that is no range is refused with that key. The twin:
+/// a range starts the server.
+#[test]
+fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
+    let harness = harness();
+    let output = exit_output(&mut ferrobase(&[
+        "test-server",
+        "--app",
+        harness.app.to_str().unwrap(),
+        "--prebuilt",
+        harness.web.to_str().unwrap(),
+        "--trusted-proxy",
+        "not-a-range",
+    ]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("http.trustedProxy"), "{stderr}");
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut server =
+        start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &["--trusted-proxy", "127.0.0.1/32"], Stdio::inherit());
+    assert_eq!(server.ready["event"], "ready");
+    assert!(server.end_stdin().success());
+}
+
 struct Stub;
 
 impl Control for Stub {
@@ -755,11 +780,67 @@ fn the_session_route_takes_an_email_only() {
     server.end_stdin();
 }
 
+/// T5: the ready line of a start that seeds has `seed.day`, `seed.startMs` and `seed.utcOffsetMinutes`: the day of
+/// `seed.clock`, its noon in UTC and the offset of the env. With no `seed.clock` it is the fixed start, `2026-01-01` at
+/// midnight, and with no offset it is 0.
+#[test]
+fn the_ready_line_has_the_day_of_the_seed() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    let stderr = Stdio::from(std::fs::File::create(logs.path().join("day.log")).unwrap());
+    let env = [("FERROBASE_SEED_CLOCK", "2026-03-15"), ("FERROBASE_SEED_UTC_OFFSET_MINUTES", "-300")];
+    let mut day = start_test_server_with(app.path(), seeded_web(), tmp.path(), &env, &[], stderr);
+    let want = json!({ "day": "2026-03-15", "startMs": 1_773_576_000_000_i64, "utcOffsetMinutes": -300 });
+    assert_eq!(day.ready["seed"], want, "{}", day.ready);
+    day.end_stdin();
+    let mut fixed = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("fixed.log"));
+    let want = json!({ "day": "2026-01-01", "startMs": 1_767_225_600_000_i64, "utcOffsetMinutes": 0 });
+    assert_eq!(fixed.ready["seed"], want, "{}", fixed.ready);
+    fixed.end_stdin();
+}
+
+/// T5b: the other input of `seed.clock` of `test-server` (it has no `--set`, no configuration file and no `.env`, as its data
+/// directory is new): `ferrobase.seed.clock` of the app's `package.json`.
+#[test]
+fn the_package_json_gives_the_day_of_the_seed() {
+    let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
+    common::seed::set_package_clock(app.path(), common::seed::CLOCK_DAY);
+    let mut server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("package.log"));
+    let want = json!({ "day": common::seed::CLOCK_DAY, "startMs": common::seed::CLOCK_DAY_NOON_MS, "utcOffsetMinutes": 0 });
+    assert_eq!(server.ready["seed"], want, "{}", server.ready);
+    server.end_stdin();
+}
+
+/// T6: a `seed.clock` that is no day stops the start: the exit status is not 0 and stderr names the key.
+#[test]
+fn a_bad_day_stops_the_start() {
+    let (app, tmp) = (fixture_app(), ferrobase_testlog::private_tempdir());
+    let mut command = ferrobase(&["test-server", "--app", app.path().to_str().unwrap(), "--prebuilt", seeded_web().to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).env("FERROBASE_SEED_CLOCK", "2026-02-30").stdin(Stdio::null());
+    let output = exit_output(&mut command);
+    assert!(!output.status.success(), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("seed.clock") && stderr.contains("invalid_config"), "{stderr}");
+}
+
+/// A `seed.utcOffsetMinutes` out of its range stops the start: the exit status is not 0 and stderr names the key.
+#[test]
+fn a_bad_utc_offset_stops_the_start() {
+    let (app, tmp) = (fixture_app(), ferrobase_testlog::private_tempdir());
+    let mut command = ferrobase(&["test-server", "--app", app.path().to_str().unwrap(), "--prebuilt", seeded_web().to_str().unwrap()]);
+    command.env("TMPDIR", tmp.path()).env("FERROBASE_SEED_UTC_OFFSET_MINUTES", "841").stdin(Stdio::null());
+    let output = exit_output(&mut command);
+    assert!(!output.status.success(), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("seed.utcOffsetMinutes") && stderr.contains("invalid_config"), "{stderr}");
+}
+
 /// T4: an app with no seed writes no cache, and `/_test/session` of an email that no user has answers 404 `not_found`.
+/// Its ready line has no `seed`.
 #[test]
 fn no_seed_no_cache() {
     let tmp = ferrobase_testlog::private_tempdir();
     let server = start_test_server(tmp.path());
+    assert!(server.ready.get("seed").is_none(), "{}", server.ready);
     let (status, answer) = session_of(&server, "nobody@example.test");
     assert_eq!(status, 404, "{answer}");
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");

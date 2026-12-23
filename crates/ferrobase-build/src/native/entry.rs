@@ -30,6 +30,8 @@ pub(crate) struct NativeEntry {
     pub(crate) owners: ClientOwners,
     /// The source of `ferrobase:packages` (`crate::packages_module`).
     pub(crate) packages_code: String,
+    /// The source of `ferrobase:packages/schemas`.
+    pub(crate) schemas_code: String,
     /// The source of each help module, by `<package>/<topic>`.
     pub(crate) help_modules: BTreeMap<String, String>,
     /// What the plugin resolves and checks the ids of `ferrobase:packages` with.
@@ -45,9 +47,10 @@ impl NativeEntry {
     ///
     /// The errors of [`RouteMounts::of`] and of the help topics of the packages ([`PackagesModules::of`]).
     pub(crate) fn of(app: &Path, scan: &RouteScan, mode: NativeMode, client: &[ClientPackage]) -> Result<Self, BuildError> {
-        let PackagesModules { code, help, warnings, ids } = PackagesModules::of(app, client)?;
+        let PackagesModules { code, schemas, help, warnings, ids } = PackagesModules::of(app, client)?;
         Ok(Self {
             packages_code: code,
+            schemas_code: schemas,
             help_modules: help,
             package_ids: ids,
             help_warnings: warnings,

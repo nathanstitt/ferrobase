@@ -93,6 +93,7 @@ const updates = createUpdates(deps)
 
 export const connectUpdates = updates.connectUpdates
 export const checkUpdates = updates.checkUpdates
+export const checkAfterStale = updates.checkAfterStale
 export const applyUpdate = updates.applyUpdate
 export const disconnectUpdates = updates.disconnectUpdates
 export const startGate = updates.startGate

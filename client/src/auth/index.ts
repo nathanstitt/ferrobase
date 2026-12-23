@@ -41,6 +41,7 @@ export type {
     AdminUserRow,
     ApiTokenRow,
     AuthConfig,
+    AuthEventName,
     CreatedApiToken,
     EventFilter,
     EventPage,
@@ -74,6 +75,7 @@ export type {
 } from './http.ts'
 export { tokenFromLocation } from './account.ts'
 export type { AdminHelpers } from './admin.ts'
+export { isSeatRefused, SEAT_CODES } from './admin.ts'
 export type { MfaHelpers } from './mfa.ts'
 export type { NewPushDevice, PushDevice, PushHelpers } from './push.ts'
 export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
@@ -820,14 +822,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 const impersonating = acting.token()
                 if (impersonating !== null) return impersonating
             }
-            // After a refused `hello` the token in memory is no good: a refresh makes a new one.
-            if (reason === 'refused') {
-                // As `renew`: a token of another session than the one of this call is not given.
-                const began = generation
-                return refresh().then((token) => (began === generation ? token : null))
-            }
-            // A live token in memory comes at once, so that the socket opens at once.
-            return liveToken() ?? accessToken()
+            // A live token in memory comes at once, so that the socket opens at once. After a refused `hello` the token
+            // in memory is no good: a refresh makes a new one.
+            const live = reason === 'refused' ? null : liveToken()
+            if (live !== null) return live
+            // A `hello` is of the session at the time it is sent, not of the one at the start of the request (as a call
+            // is): when a sign-in ended while the refresh ran, the refresh gives null (it is of the session before), and
+            // the token of the new session goes in its place.
+            const began = generation
+            const renewed = reason === 'refused' ? refresh() : accessToken()
+            return renewed.then((token) => {
+                if (began === generation) return token
+                return givesNoToken(store.fields.state) ? null : liveToken()
+            })
         },
         sessionEnded: ended,
         onIdentityChange: (listener) => acting.onIdentityChange(listener),

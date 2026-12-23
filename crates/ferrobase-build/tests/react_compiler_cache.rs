@@ -454,6 +454,17 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (21, "f2c667b72453a083d0e192d6a84be0603a69f155b75f87ea221e71525584dc5e"),
     // 22: the worklets gate of the native build reads the tables of worklet_sites.rs (G43).
     (22, "23054568ad27d1b11271c93e848ae5d6eb3ba92c8a10a969d6aa75b465904edb"),
+    // 23: one `map(..).unwrap_or_default()` became `map_or_default(..)` for the Rust 1.98 lints (merge of main into
+    // mail-2); the step is the same.
+    (23, "68ea78d8aae1e087344edd4db0083fead0cb2c3db2067bae13a50efab9948340"),
+    // 24: the web build writes the worklet directives before the compiler too (G52): its key text has
+    // `worklet-directives=on`.
+    (24, "e379c7fb3497065bc08a20d8bc365d43ba7ce16ee7d8bfe83bcbcee0ac590449"),
+    // 25: `ClientPackage` has slot types, slot entries and optional peers (G32): a test literal of react_compiler.rs
+    // changed; the step is the same.
+    (25, "5c8ecb19e874d9550981aa5b3c4d266ba381aca272e239dae8632b1925cb893c"),
+    // 26: one tag writer (`write_tag`) for every cache directory, with a generic tag text (G83); the step is the same.
+    (26, "b5712c11b13c8a568b92295219d0afa2d0afe3281b5f8e2588c87ad825b466e1"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

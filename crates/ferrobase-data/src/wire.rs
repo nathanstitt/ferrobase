@@ -20,7 +20,7 @@ use serde::{
 use crate::{
     expr::{Expr, MAX_LITERALS, SessionField, USER_KEYS},
     names::{CollectionName, short_name_ok},
-    rule::{Exists, MAX_PAIRS, NULL_PAIR, Operand, Resolve, RuleTree, UserValue},
+    rule::{Exists, MAX_PAIRS, NO_OTHER_PAIR, NULL_PAIR, Operand, Resolve, RuleTree, Through, ThroughOperand, UserValue},
     scalar::Scalar,
 };
 
@@ -238,6 +238,12 @@ fn read_entry(key: &str, value: &Json, resolve: Resolve<'_>) -> Result<RuleTree,
             Some(resolve) => read_exists(value, resolve).map(RuleTree::Exists),
             None => Err(r#"a filter or a field rule cannot use "_exists""#.into()),
         },
+        // The body is `{}`: the node takes no argument. Where it may stand is checked with the schema (`check_collection`).
+        "_auditTarget" => match (resolve, value) {
+            (Some(_), Json::Object(entries)) if entries.is_empty() => Ok(RuleTree::AuditTarget),
+            (Some(_), _) => Err(r#""_auditTarget" takes {}"#.into()),
+            (None, _) => Err(r#"a filter or a field rule cannot use "_auditTarget""#.into()),
+        },
         _ if NOT_SUPPORTED.contains(&key) => Err(format!("{} is not supported", shown_key(key))),
         _ if key.starts_with('_') => Err(format!("{} is not a key of a condition", shown_key(key))),
         _ if !short_name_ok(key) => Err(format!("{} is not a field name", shown_key(key))),
@@ -353,11 +359,12 @@ fn read_operand(value: &Json) -> Result<Expr, String> {
     }
 }
 
-/// `{"_collection": c, "_on": {"<other field>": operand, ..}}`; the pairs in the order of the keys as text.
+/// `{"_collection": c, "_on": {"<other field>": operand, ..}}`, and the optional join step `"_through": {"_collection": j,
+/// "_on": {"<join field>": {"_other": "<field of c>"} | operand, ..}}`; the pairs in the order of the keys as text.
 fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, String>) -> Result<Exists, String> {
     let Json::Object(entries) = value else { return Err(r#""_exists" takes an object with "_collection" and "_on""#.into()) };
     sorted(entries)?;
-    if let Some((key, _)) = entries.iter().find(|(key, _)| key != "_collection" && key != "_on") {
+    if let Some((key, _)) = entries.iter().find(|(key, _)| !["_collection", "_on", "_through"].contains(&key.as_str())) {
         return Err(format!("{} is not a key of \"_exists\"", shown_key(key)));
     }
     let find = |name: &str| entries.iter().find(|(key, _)| key == name).map(|(_, value)| value);
@@ -365,26 +372,68 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
         return Err(r#""_exists" needs "_collection" and "_on""#.into());
     };
     let Json::Literal(Scalar::Text(collection)) = collection else { return Err(r#""_collection" takes a collection name"#.into()) };
-    let Json::Object(on) = on else { return Err(r#""_on" takes an object of pairs"#.into()) };
-    if on.is_empty() || on.len() > MAX_PAIRS {
-        return Err(format!("\"_on\" takes 1 to {MAX_PAIRS} pairs"));
-    }
     let mut pairs = Vec::new();
-    for (key, operand) in sorted(on)? {
-        if !short_name_ok(key) {
-            return Err(format!("{} is not a field name", shown_key(key)));
-        }
-        let operand = match read_operand(operand)? {
-            Expr::Field(name) => Operand::Field(name),
-            Expr::User(name) if name == "id" => Operand::User(UserValue::Id),
-            Expr::User(_) => Operand::User(UserValue::Role),
-            Expr::Value(Scalar::Null) => return Err(NULL_PAIR.into()),
-            Expr::Value(literal) => Operand::Value(literal),
-            _ => return Err(OPERAND.into()),
+    for (key, operand) in pair_entries(on, "\"_on\"")? {
+        pairs.push((key.clone(), read_pair_operand(operand)?));
+    }
+    let through = find("_through").map(|through| read_through(through, resolve)).transpose()?;
+    Ok(Exists { collection: resolve(collection)?, pairs, through })
+}
+
+/// The entries of an `_on` object, sorted, each key a field name: 1 to `MAX_PAIRS` of them. `name` is how a message
+/// names the object.
+fn pair_entries<'a>(on: &'a Json, name: &str) -> Result<Vec<&'a (String, Json)>, String> {
+    let Json::Object(on) = on else { return Err(format!("{name} takes an object of pairs")) };
+    if on.is_empty() || on.len() > MAX_PAIRS {
+        return Err(format!("{name} takes 1 to {MAX_PAIRS} pairs"));
+    }
+    let entries = sorted(on)?;
+    if let Some((key, _)) = entries.iter().find(|(key, _)| !short_name_ok(key)) {
+        return Err(format!("{} is not a field name", shown_key(key)));
+    }
+    Ok(entries)
+}
+
+/// The value of a pair of `_on`: a field of the row, a user value or a literal that is not null.
+fn read_pair_operand(value: &Json) -> Result<Operand, String> {
+    match read_operand(value)? {
+        Expr::Field(name) => Ok(Operand::Field(name)),
+        Expr::User(name) if name == "id" => Ok(Operand::User(UserValue::Id)),
+        Expr::User(_) => Ok(Operand::User(UserValue::Role)),
+        Expr::Value(Scalar::Null) => Err(NULL_PAIR.into()),
+        Expr::Value(literal) => Ok(Operand::Value(literal)),
+        _ => Err(OPERAND.into()),
+    }
+}
+
+/// `{"_collection": j, "_on": {..}}` of a join step. A value of `_on` is `{"_other": name}` (a field of the `exists`
+/// collection) or an operand of a pair of `_on`; at least one value is `{"_other": name}`.
+fn read_through(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, String>) -> Result<Through, String> {
+    let Json::Object(entries) = value else { return Err(r#""_through" takes an object with "_collection" and "_on""#.into()) };
+    sorted(entries)?;
+    if let Some((key, _)) = entries.iter().find(|(key, _)| key != "_collection" && key != "_on") {
+        return Err(format!("{} is not a key of \"_through\"", shown_key(key)));
+    }
+    let find = |name: &str| entries.iter().find(|(key, _)| key == name).map(|(_, value)| value);
+    let (Some(collection), Some(on)) = (find("_collection"), find("_on")) else {
+        return Err(r#""_through" needs "_collection" and "_on""#.into());
+    };
+    let Json::Literal(Scalar::Text(collection)) = collection else { return Err(r#""_collection" takes a collection name"#.into()) };
+    let mut pairs = Vec::new();
+    for (key, operand) in pair_entries(on, "\"_on\" of \"_through\"")? {
+        let operand = match operand {
+            Json::Object(other) if other.len() == 1 && other[0].0 == "_other" => match &other[0].1 {
+                Json::Literal(Scalar::Text(name)) if short_name_ok(name) => ThroughOperand::Other(name.clone()),
+                _ => return Err(r#"the value of "_other" is not a field name"#.into()),
+            },
+            _ => ThroughOperand::Operand(read_pair_operand(operand)?),
         };
         pairs.push((key.clone(), operand));
     }
-    Ok(Exists { collection: resolve(collection)?, pairs })
+    if !pairs.iter().any(|(_, operand)| matches!(operand, ThroughOperand::Other(_))) {
+        return Err(NO_OTHER_PAIR.into());
+    }
+    Ok(Through { collection: resolve(collection)?, pairs })
 }
 
 /// Writes the canonical form. An error for a tree that has no JSON form.
@@ -580,7 +629,11 @@ mod tests {
     #[test]
     fn exists_is_read() {
         let exists = |pairs: Vec<(&str, Operand)>| {
-            RuleTree::Exists(Exists { collection: members(), pairs: pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect() })
+            RuleTree::Exists(Exists {
+                collection: members(),
+                pairs: pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+                through: None,
+            })
         };
         let text = r#"{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"},"project":{"_field":"project"}}}}"#;
         let expected = exists(vec![("project", Operand::Field("project".into())), ("user", Operand::User(UserValue::Id))]);
@@ -618,6 +671,39 @@ mod tests {
         refused(r#"{"_exists":{"_collection":"members","_on":{"a":1,"a":2}}}"#, r#"the key "a" appears twice"#);
         refused(r#"{"_exists":{"_collection":"members","_on":{"a":1},"_on":{"b":1}}}"#, r#"the key "_on" appears twice"#);
         refused(r#"{"_exists":{"_collection":"members","_on":{"a":{"_field":"b","_field":"c"}}}}"#, r#"the key "_field" appears twice"#);
+    }
+
+    /// `_through` reads into a join step; `{"_other": name}` is a value only inside `_through._on`.
+    #[test]
+    fn a_join_step_is_read() {
+        let text = r#"{"_exists":{"_collection":"members","_on":{"project":{"_field":"project"}},
+            "_through":{"_collection":"members","_on":{"user":{"_user":"id"},"group":{"_other":"group"},"role":"owner"}}}}"#;
+        let through = Through {
+            collection: members(),
+            pairs: vec![
+                ("group".into(), ThroughOperand::Other("group".into())),
+                ("role".into(), ThroughOperand::Operand(Operand::Value(Scalar::Text("owner".into())))),
+                ("user".into(), ThroughOperand::Operand(Operand::User(UserValue::Id))),
+            ],
+        };
+        let expected =
+            Exists { collection: members(), pairs: vec![("project".into(), Operand::Field("project".into()))], through: Some(through) };
+        assert_eq!(rule(text), Ok(RuleTree::Exists(expected)));
+        let refused = |text: &str, message: &str| {
+            let error = rule(text).unwrap_err();
+            assert!(error.contains(message), "{text}: {error}");
+        };
+        let step = |body: &str| format!(r#"{{"_exists":{{"_collection":"members","_on":{{"a":1}},"_through":{body}}}}}"#);
+        refused(&step(r#"{"_collection":"members","_on":{"a":1}}"#), NO_OTHER_PAIR);
+        refused(&step(r#"{"_collection":"members"}"#), r#""_through" needs "_collection" and "_on""#);
+        refused(&step(r#"{"_collection":"members","_on":{"a":{"_other":"b"}},"_where":1}"#), r#""_where" is not a key of "_through""#);
+        refused(&step("[]"), r#""_through" takes an object with "_collection" and "_on""#);
+        refused(&step(r#"{"_collection":"members","_on":{}}"#), r#""_on" of "_through" takes 1 to 8 pairs"#);
+        refused(&step(r#"{"_collection":"members","_on":{"a":{"_other":1}}}"#), r#"the value of "_other" is not a field name"#);
+        refused(&step(r#"{"_collection":"members","_on":{"a":{"_other":"b"},"c":null}}"#), NULL_PAIR);
+        refused(&step(r#"{"_collection":"nope","_on":{"a":{"_other":"b"}}}"#), r#"no collection "nope""#);
+        refused(r#"{"_exists":{"_collection":"members","_on":{"a":{"_other":"b"}}}}"#, OPERAND);
+        refused(r#"{"a":{"_eq":{"_other":"b"}}}"#, OPERAND);
     }
 
     #[test]

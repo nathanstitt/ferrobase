@@ -57,7 +57,7 @@ pub(crate) mod native_resolve;
 mod npm_form;
 mod visited_json;
 
-pub(crate) use native::{NativeStyles, StyleMode};
+pub(crate) use native::{NativeStyles, StyleCheck, StyleMode};
 use npm_form::NpmFormError;
 pub(crate) use npm_form::parse_css_npm_form;
 use visited_json::VisitedJson;
@@ -549,7 +549,8 @@ async fn bundle(app: &Path, package: &Path, entry_script: &'static str) -> Resul
         format: Some(rolldown::OutputFormat::Iife),
         resolve: Some(rolldown::ResolveOptions {
             alias: Some(vec![("@".to_string(), vec![Some(package.join("src").display().to_string())])]),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
+            // The resolver adds `import` for an import and `require` for a `require()`.
+            condition_names: Some(["default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
             ..Default::default()
@@ -881,7 +882,7 @@ fn rebuild<'i>(entries: Vec<serde_json::Value>, parsed: &CssRuleList<'i>) -> Res
                 let label = npm_form::rule_label(&entry);
                 let rule = serde::Deserialize::deserialize(VisitedJson(entry)).map_err(|e| {
                     // Lightning CSS's own deserializer refuses the rule; its npm package does the same in Vite.
-                    let rule = label.map(|label| format!(" (the rule {label})")).unwrap_or_default();
+                    let rule = label.map_or_default(|label| format!(" (the rule {label})"));
                     format!(
                         "a rule from uniwind's visitor{rule}: {e}; Vite with uniwind fails on the same CSS (Lightning CSS cannot \
                          read the rule back), so change or remove the class"

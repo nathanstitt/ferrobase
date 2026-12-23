@@ -42,6 +42,7 @@ mod packages_module;
 mod proof;
 mod react_compiler;
 mod react_compiler_cache;
+mod require_condition;
 mod resolve;
 mod routes;
 mod schema;
@@ -53,6 +54,7 @@ mod step_modules;
 mod tailwind;
 mod uniwind_native;
 mod updates_only;
+mod web_worklets;
 
 #[path = "support/generate_app.rs"]
 mod generate_app;

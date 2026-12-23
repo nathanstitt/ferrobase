@@ -29,6 +29,7 @@ const DISABLED: UpdateState = { status: 'disabled' }
 
 export const connectUpdates = (_options: ConnectOptions): Promise<UpdateState> => Promise.resolve(DISABLED)
 export const checkUpdates = (): Promise<UpdateState> => Promise.resolve(DISABLED)
+export const checkAfterStale = (): Promise<UpdateState> => Promise.resolve(DISABLED)
 export const startGate = (): Promise<UpdateState> => Promise.resolve(DISABLED)
 export const applyUpdate = (): Promise<void> => Promise.resolve()
 export const disconnectUpdates = (): Promise<void> => Promise.resolve()

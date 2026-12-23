@@ -149,7 +149,52 @@ pub struct Clients {
     /// Set by a test: the task of each socket takes no frame from its queue while it is `true`.
     #[cfg(feature = "test-support")]
     frames_held: watch::Sender<bool>,
+    /// The lazy requests that wait for the `hello` of their client id ([`Clients::wait_for_page`]), by client id.
+    held: watch::Sender<BTreeMap<String, Held>>,
+    /// Raised by a test: each lazy request that waits ends as at [`LAZY_HOLD_LIMIT`].
+    #[cfg(feature = "test-support")]
+    lazy_hold_fired: watch::Sender<u64>,
 }
+
+/// The lazy requests of one client id that wait for its `hello`.
+#[derive(Debug, Default)]
+struct Held {
+    /// The number of requests that wait.
+    count: usize,
+    /// A `hello` of the id was refused: the page reloads with another id, so each wait ends.
+    refused: bool,
+}
+
+/// What the wait of a lazy request for the `hello` of its client id gives ([`Clients::wait_for_page`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageWait {
+    /// The page of the id said `hello` and joined: its `Joined` is in the queue of the loop.
+    Joined,
+    /// A `hello` of the id was refused (another session or build, or a refused native or LAN `hello`): 404.
+    Refused,
+    /// No `hello` came within [`LAZY_HOLD_LIMIT`]: 404.
+    Limit,
+    /// No place to wait ([`MAX_HELD_LAZY`], [`MAX_HELD_LAZY_PER_PAGE`]): 404 at once.
+    Full,
+    /// The session ended ([`Clients::close_all`]): 503.
+    Closed,
+}
+
+/// The longest time that a lazy request waits for the `hello` of its client id. A reloaded page imports its first route
+/// before its socket says `hello`; a page whose `hello` does not come in this time gets 404.
+pub const LAZY_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The most lazy requests that wait for a `hello`, of all ids: the size of the lazy queue of the loop. Each one keeps a
+/// connection open; a request over the limit gets 404 at once.
+///
+/// Any client that passes the guard (same origin, or a listed peer) can keep all places full with random ids. A real
+/// reloaded page then gets 404 at once, as before the hold. Accepted for the dev server (controller ruling,
+/// 2026-12-22).
+pub const MAX_HELD_LAZY: usize = 64;
+
+/// The most lazy requests of one client id that wait for its `hello`. A page asks for its layouts and its route before
+/// its `hello`: a few. A request over the limit gets 404 at once.
+pub const MAX_HELD_LAZY_PER_PAGE: usize = 8;
 
 /// The most events of the sockets that wait for the loop.
 pub const CLIENT_EVENTS: usize = 1024;
@@ -187,6 +232,43 @@ impl Drop for Slot {
     }
 }
 
+/// One place of a lazy request that waits for a `hello` ([`Clients::wait_for_page`]), given back when the wait ends or
+/// its future is dropped (a connection that closed).
+struct Hold<'a> {
+    clients: &'a Clients,
+    client: &'a str,
+}
+
+impl<'a> Hold<'a> {
+    /// A place for one more request of `client`; `None` over [`MAX_HELD_LAZY`] or [`MAX_HELD_LAZY_PER_PAGE`].
+    fn take(clients: &'a Clients, client: &'a str) -> Option<Hold<'a>> {
+        let taken = clients.held.send_if_modified(|held| {
+            let all: usize = held.values().map(|page| page.count).sum();
+            let mine = held.get(client).map_or(0, |page| page.count);
+            let free = all < MAX_HELD_LAZY && mine < MAX_HELD_LAZY_PER_PAGE;
+            if free {
+                held.entry(client.to_string()).or_default().count += 1;
+            }
+            free
+        });
+        // Lazy: a guard made for a refused place would give back a place of another request when it drops.
+        taken.then(|| Hold { clients, client })
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.clients.held.send_modify(|held| {
+            if let Some(page) = held.get_mut(self.client) {
+                page.count = page.count.saturating_sub(1);
+                if page.count == 0 {
+                    held.remove(self.client);
+                }
+            }
+        });
+    }
+}
+
 impl Clients {
     /// The sockets of the session `session` with the secret `secret`, with web build 1 and no error (and no native
     /// engine until [`Clients::set_state`] gives one), and the receiver of their events. The sockets of all listeners
@@ -208,6 +290,9 @@ impl Clients {
             hello_fired: watch::Sender::new(0),
             #[cfg(feature = "test-support")]
             frames_held: watch::Sender::new(false),
+            held: watch::Sender::new(BTreeMap::new()),
+            #[cfg(feature = "test-support")]
+            lazy_hold_fired: watch::Sender::new(0),
         };
         (Arc::new(clients), receiver)
     }
@@ -316,16 +401,13 @@ impl Clients {
         0
     }
 
-    /// The end of the wait for `hello` of a socket whose upgrade had the mark `mark`.
+    /// The end of the wait for `hello` of a socket whose upgrade had the mark `mark`. In a test build only
+    /// [`Clients::fire_hello_limit`] ends it, so no test depends on how fast the machine is (review M4 of NB-3).
     async fn hello_limit(&self, mark: u64) {
         #[cfg(feature = "test-support")]
         {
-            let mut fired = self.hello_fired.subscribe();
-            tokio::select! {
-                () = tokio::time::sleep(HELLO_LIMIT) => {}
-                // The sender lives as long as `self`.
-                _ = fired.wait_for(|fired| *fired > mark) => {}
-            }
+            // The sender lives as long as `self`.
+            let _ = self.hello_fired.subscribe().wait_for(|fired| *fired > mark).await;
         }
         #[cfg(not(feature = "test-support"))]
         {
@@ -339,6 +421,93 @@ impl Clients {
     pub async fn until_sockets(&self, count: usize) {
         // The sender lives as long as `self`, so the wait ends only by its condition.
         let _ = self.sockets.subscribe().wait_for(|open| *open == count).await;
+    }
+
+    /// What a lazy request of the client id `client` may do. A reloaded page imports its first route before its socket
+    /// says `hello`, so a request of an id with no page waits for the `hello` of that id (NB-3):
+    /// - [`PageWait::Joined`]: the page of the id joined, at once or during the wait. Its `Joined` is then in the queue
+    ///   of the loop, and each select of the loop takes the events of the sockets before the lazy requests: the loop
+    ///   knows the page when it judges the request.
+    /// - [`PageWait::Refused`]: a `hello` of the id was refused during the wait; the page reloads with another id. A
+    ///   `hello` refused before the request came does not end its wait (ruling R3 is of a wait that exists): the
+    ///   request waits for its limit, then gets 404. The exception: when another request of the id still waits, the
+    ///   id keeps its refusal, and the new request ends `Refused` at once. Both give 404.
+    /// - [`PageWait::Limit`]: no `hello` within [`LAZY_HOLD_LIMIT`] (in a test build: until
+    ///   [`Clients::fire_lazy_hold_limit`]).
+    /// - [`PageWait::Full`]: [`MAX_HELD_LAZY_PER_PAGE`] requests of the id, or [`MAX_HELD_LAZY`] in all, wait already.
+    /// - [`PageWait::Closed`]: the session ended.
+    pub async fn wait_for_page(&self, client: &str) -> PageWait {
+        if self.lock_pages().contains_key(client) {
+            return PageWait::Joined;
+        }
+        // The mark comes before the place: a fire after the count of the place is visible (`until_lazy_held`) is
+        // after the mark, so it ends this wait.
+        let mark = self.lazy_hold_mark();
+        let Some(_hold) = Hold::take(self, client) else {
+            return PageWait::Full;
+        };
+        // The place is taken before the first check: `serve` changes `held` after it inserts the page or refuses the
+        // `hello`, and `wait_for` checks the current value first, so no `hello` is missed. The check takes the lock of
+        // `pages` under the read lock of `held`; `serve` never changes `held` under the lock of `pages`.
+        let mut held = self.held.subscribe();
+        let page_open = || self.lock_pages().contains_key(client);
+        tokio::select! {
+            biased;
+            () = self.closed() => PageWait::Closed,
+            ended = held.wait_for(|held| page_open() || held.get(client).is_some_and(|page| page.refused)) => {
+                // The sender lives as long as `self`.
+                let refused = ended.is_ok_and(|held| held.get(client).is_some_and(|page| page.refused));
+                if refused && !page_open() { PageWait::Refused } else { PageWait::Joined }
+            }
+            () = self.lazy_hold_limit(mark) => PageWait::Limit,
+        }
+    }
+
+    /// Ends each wait of a lazy request of `client` ([`Clients::wait_for_page`]): a `hello` of the id was refused.
+    fn refuse_held(&self, client: &str) {
+        self.held.send_if_modified(|held| {
+            let Some(page) = held.get_mut(client) else { return false };
+            page.refused = true;
+            true
+        });
+    }
+
+    /// The mark of the time of the start of a wait, for [`Clients::lazy_hold_limit`].
+    fn lazy_hold_mark(&self) -> u64 {
+        #[cfg(feature = "test-support")]
+        return *self.lazy_hold_fired.borrow();
+        #[cfg(not(feature = "test-support"))]
+        0
+    }
+
+    /// The end of the wait of a lazy request that began with the mark `mark`. In a test build only
+    /// [`Clients::fire_lazy_hold_limit`] ends it, so no test depends on how fast the machine is (review I1 of NB-3).
+    async fn lazy_hold_limit(&self, mark: u64) {
+        #[cfg(feature = "test-support")]
+        {
+            // The sender lives as long as `self`.
+            let _ = self.lazy_hold_fired.subscribe().wait_for(|fired| *fired > mark).await;
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = mark;
+            tokio::time::sleep(LAZY_HOLD_LIMIT).await;
+        }
+    }
+
+    /// Ends the wait of each lazy request that waits for a `hello` and began before this call, as the end of
+    /// [`LAZY_HOLD_LIMIT`] does. A test hook.
+    #[cfg(feature = "test-support")]
+    pub fn fire_lazy_hold_limit(&self) {
+        self.lazy_hold_fired.send_modify(|fired| *fired += 1);
+    }
+
+    /// Waits until `count` lazy requests wait for a `hello`. A test hook: the event of a request that began or ended
+    /// its wait.
+    #[cfg(feature = "test-support")]
+    pub async fn until_lazy_held(&self, count: usize) {
+        // The sender lives as long as `self`, so the wait ends only by its condition.
+        let _ = self.held.subscribe().wait_for(|held| held.values().map(|page| page.count).sum::<usize>() == count).await;
     }
 
     /// The handler of `GET /__ferrobase/dev/ws`: 403 for a request that `guard::check` refuses (with the `lists` of the
@@ -384,11 +553,14 @@ impl Clients {
         // (in the same time for each wrong value); else the socket closes with 4003 and no frame, and nothing is
         // registered. A platform with no engine cannot come from a bundle of this session either.
         let native = platform != ClientPlatform::Web;
+        // Each refused `hello` ends the waits of the lazy requests of its id (NB-3): no page of that id comes.
         if phones_only && !native {
+            self.refuse_held(&client);
             close_with(socket, CLOSE_SECRET, "the LAN listener serves phones only").await;
             return;
         }
         if native && !secret.is_some_and(|secret| self.secret.matches(secret.expose())) {
+            self.refuse_held(&client);
             close_with(socket, CLOSE_SECRET, "no session secret").await;
             return;
         }
@@ -396,6 +568,7 @@ impl Clients {
             Ok(state) => state,
             Err(HelloRefused::Reload(current)) => PageState { build: current, error: None, route_errors: BTreeMap::new() },
             Err(HelloRefused::NoEngine) => {
+                self.refuse_held(&client);
                 close_with(socket, CLOSE_SECRET, "no engine of the platform").await;
                 return;
             }
@@ -410,6 +583,7 @@ impl Clients {
             None
         };
         if let Some(reason) = refused {
+            self.refuse_held(&client);
             if let Some(reason) = reason {
                 let _ = send(&mut socket, &ServerFrame::Reload { build: state.build, reason: reason.to_string() }).await;
             }
@@ -434,6 +608,11 @@ impl Clients {
                 true
             }
         };
+        // After the lock of `pages` is dropped: the lazy requests of the id that wait see the page
+        // ([`Clients::wait_for_page`]). A second socket of an open id adds nothing, and its waits saw the page already.
+        if added {
+            self.held.send_if_modified(|held| held.contains_key(&client));
+        }
         if !added {
             close(socket).await;
             return;
@@ -545,10 +724,17 @@ fn admit(logs: &mut LogLimit, platform: ClientPlatform, client: &str) -> bool {
 
 /// One line on stderr for a `log` frame (spec 9). The line is escaped already ([`terminal_line`]).
 fn write_line(line: &str) {
-    use std::io::Write;
+    // In a test build the line goes through `eprintln!`, which the test harness captures: a test's lines are shown only
+    // with its failure, not among the results of each run.
+    #[cfg(feature = "test-support")]
+    eprintln!("{line}");
+    #[cfg(not(feature = "test-support"))]
+    {
+        use std::io::Write;
 
-    // A stderr that cannot be written has no one to tell.
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+        // A stderr that cannot be written has no one to tell.
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
 }
 
 /// How the socket of a page that joined ended.
@@ -614,6 +800,7 @@ async fn close_with(mut socket: WebSocket, code: u16, reason: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrobase_sync::test_support::HANG_GUARD;
 
     fn state(build: u64) -> PageState {
         PageState { build, error: None, route_errors: BTreeMap::new() }
@@ -633,6 +820,35 @@ mod tests {
         assert_eq!(answer(ClientPlatform::Web, 3), Err(HelloRefused::Reload(5)));
         // No engine of the platform: no bundle of this session can name it.
         assert_eq!(answer(ClientPlatform::Android, 3), Err(HelloRefused::NoEngine));
+    }
+
+    /// The limits of the product: the tests end each wait with a fire, so this is the one check of the values.
+    #[test]
+    fn the_limits_of_the_product_are_5_s_for_a_lazy_request_and_10_s_for_a_hello() {
+        assert_eq!(LAZY_HOLD_LIMIT, std::time::Duration::from_secs(5));
+        assert_eq!(HELLO_LIMIT, std::time::Duration::from_secs(10));
+    }
+
+    fn clients() -> Arc<Clients> {
+        Clients::new("s".into(), Arc::new(SessionSecret::new().unwrap())).0
+    }
+
+    /// Review I1 of NB-3: in a test build only the fire ends a lazy hold, so no test depends on how fast the machine is.
+    /// The paused clock of this runtime goes to the next timer when the runtime has nothing to do: a timer of the hold
+    /// would end it before the hang guard.
+    #[tokio::test(start_paused = true)]
+    async fn in_a_test_build_no_timer_ends_a_lazy_hold() {
+        let clients = clients();
+        let wait = tokio::time::timeout(HANG_GUARD, clients.wait_for_page("0b7f3c4e-2d1a-4c55-9a7e-1f2b3c4d5e6f")).await;
+        assert!(wait.is_err(), "a timer ended the hold: {wait:?}");
+    }
+
+    /// Review M4 of NB-3: in a test build only the fire ends the wait for `hello`.
+    #[tokio::test(start_paused = true)]
+    async fn in_a_test_build_no_timer_ends_the_wait_for_hello() {
+        let clients = clients();
+        let mark = clients.hello_mark();
+        assert!(tokio::time::timeout(HANG_GUARD, clients.hello_limit(mark)).await.is_err(), "a timer ended the wait");
     }
 
     #[test]
