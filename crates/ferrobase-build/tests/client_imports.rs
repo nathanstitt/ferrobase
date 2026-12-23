@@ -999,7 +999,7 @@ async fn a_tsconfig_alias_to_a_package_directory_gives_the_file_of_a_bare_import
 /// condition are `dist/esm/index.js`. With `require_first`, the `exports` map has `require` before `import`: the web
 /// conditions have `import` for each kind of import (`resolve::WEB_CONDITIONS`), so only that order gives a
 /// `require()` on the web the CommonJS file. Since NB-1 the native conditions turn on one of `import` and `require` by
-/// the kind of import, so on native too only that order splits an `import` from a `require()` of this stand-in.
+/// the kind of import, so on native both orders split an `import` from a `require()`.
 fn dual_tanstack_db(root: &Path, require_first: bool) {
     let db = root.join("node_modules/@tanstack/db");
     let conditions = if require_first {
@@ -1024,8 +1024,7 @@ fn dual_tanstack_db(root: &Path, require_first: bool) {
 /// package's CommonJS file next to a bare import (the `import` file), (b) a `require()` and an `import` of the dual
 /// package (on the web with `require` before `import` in its `exports`, the only order that splits there; on native with
 /// the fixture's real package, which lists `import` first, so the `import` and the `require()` each take their own
-/// file). Twin: the
-/// same apps with neither the alias nor the `require()` build.
+/// file). Twin: the same apps with neither the alias nor the `require()` build.
 #[tokio::test]
 async fn two_files_of_one_copy_package_stop_the_build() {
     let mut took_two = Vec::new();
