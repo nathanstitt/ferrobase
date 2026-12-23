@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    ops::Bound,
     path::{Path, PathBuf},
     pin::Pin,
 };
@@ -34,12 +35,18 @@ pub trait ChangeSource: Send {
 /// named; the path itself keeps its `Delete` only when it is known, or when nothing is below it.
 #[must_use]
 pub fn merge(waiting: Waiting, known: &BTreeSet<PathBuf>) -> Vec<FileChange> {
+    merge_counted(waiting, known, &mut 0)
+}
+
+/// `merge`, which adds to `visits` each path that a "below a directory" lookup reads (a test counts the work with it).
+fn merge_counted(waiting: Waiting, known: &BTreeSet<PathBuf>, visits: &mut usize) -> Vec<FileChange> {
     // `None`: the changes of the path cancel each other (a create, then a delete); a later change starts again.
     let mut state: BTreeMap<PathBuf, Option<ChangeKind>> = BTreeMap::new();
     for change in waiting.into_iter().flatten() {
         if change.kind == ChangeKind::Delete {
-            let mut below: BTreeSet<PathBuf> = paths_below(known.iter(), &change.path);
-            below.extend(paths_below(state.keys(), &change.path));
+            let after = (Bound::Excluded(change.path.as_path()), Bound::Unbounded);
+            let mut below: BTreeSet<PathBuf> = paths_below(known.range::<Path, _>(after), &change.path, visits);
+            below.extend(paths_below(state.range::<Path, _>(after).map(|(path, _)| path), &change.path, visits));
             if !below.is_empty() {
                 for path in below {
                     fold(&mut state, path, ChangeKind::Delete);
@@ -54,9 +61,11 @@ pub fn merge(waiting: Waiting, known: &BTreeSet<PathBuf>) -> Vec<FileChange> {
     state.into_iter().filter_map(|(path, kind)| kind.map(|kind| FileChange { path, kind })).collect()
 }
 
-/// The paths of `paths` (sorted) that are below the directory `dir`, `dir` not included.
-fn paths_below<'a>(paths: impl Iterator<Item = &'a PathBuf>, dir: &Path) -> BTreeSet<PathBuf> {
-    paths.filter(|path| path.as_path() != dir && path.starts_with(dir)).cloned().collect()
+/// The paths below the directory `dir`, from `paths`: the sorted paths that come after `dir`. `Path` sorts by component,
+/// so the paths below `dir` come directly after it, and the first path that is not below it ends them. Each path that
+/// the lookup reads adds one to `visits`.
+fn paths_below<'a>(paths: impl Iterator<Item = &'a PathBuf>, dir: &Path, visits: &mut usize) -> BTreeSet<PathBuf> {
+    paths.inspect(|_| *visits += 1).take_while(|path| path.starts_with(dir)).cloned().collect()
 }
 
 /// Puts the change `next` of `path` after the changes of `path` in `state` (spec 7's table; a row that the table does
@@ -173,6 +182,34 @@ mod tests {
         // A known file keeps its own `Delete`; a path with nothing known below it stays as it is.
         assert_eq!(merge(vec![vec![change("/app/main.ts", Delete)]], &known), [change("/app/main.ts", Delete)]);
         assert_eq!(merge(vec![vec![change("/app/gen", Delete)]], &known), [change("/app/gen", Delete)]);
+    }
+
+    /// A native build deletes and writes tens of thousands of files in one batch (G40). The merge reads each path below a
+    /// deleted directory a small number of times, not each known path for each delete.
+    #[test]
+    fn a_large_batch_of_deletes_is_near_linear() {
+        const FILES: usize = 25_000;
+        let build: Vec<PathBuf> = (0..FILES).map(|i| PathBuf::from(format!("/app/ios/build/d{}/f{i}.o", i / 100))).collect();
+        let src: Vec<PathBuf> = (0..FILES).map(|i| PathBuf::from(format!("/app/src/d{}/m{i}.ts", i / 100))).collect();
+        let known: BTreeSet<PathBuf> = build.iter().chain(&src).cloned().collect();
+        let mut batch: Vec<FileChange> = build.iter().map(|p| FileChange { path: p.clone(), kind: Delete }).collect();
+        batch.extend(build.iter().map(|p| FileChange { path: p.clone(), kind: Create }));
+        batch.push(change("/app/ios/build", Delete));
+        let updated = ["/app/src/d0/m0.ts", "/app/src/d7/m777.ts", "/app/src/d249/m24999.ts"];
+        batch.extend(updated.iter().map(|p| change(p, Update)));
+        let events = batch.len();
+
+        let mut visits = 0;
+        let out = merge_counted(vec![batch], &known, &mut visits);
+
+        let got: BTreeSet<(PathBuf, ChangeKind)> = out.into_iter().map(|c| (c.path, c.kind)).collect();
+        let mut want: BTreeSet<(PathBuf, ChangeKind)> = build.iter().map(|p| (p.clone(), Delete)).collect();
+        want.extend(updated.iter().map(|p| (PathBuf::from(p), Update)));
+        assert_eq!(got, want);
+        assert!(got.contains(&(PathBuf::from("/app/ios/build/d0/f0.o"), Delete)));
+        assert!(got.contains(&(PathBuf::from("/app/ios/build/d249/f24999.o"), Delete)));
+        assert!(!got.iter().any(|(p, _)| p == Path::new("/app/ios/build")));
+        assert!(visits <= 4 * (events + FILES), "visits {visits} for {events} events and {FILES} paths deleted");
     }
 
     #[tokio::test]
