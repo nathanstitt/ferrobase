@@ -12,8 +12,10 @@ use ferrobase_sync::time::{SystemTimer, Timer};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 
+use ferrobase_tls::acme_http::Roots;
+
 use crate::{
-    admin::{self, ADMIN_SOCKET, Admin},
+    admin::{self, ADMIN_SOCKET, Admin, AdminHooks},
     builds::{BuildError, Builds},
     child::KILL_AFTER,
     front::{Drained, Front},
@@ -27,6 +29,7 @@ use crate::{
     settings::{HostSystem, RouterSettings, SettingsError},
     store::{Store, StoreError},
     supervise::{STOP_GRACE, Shards, SuperviseError},
+    tls::{RouterTls, RouterTlsError, TlsHooks, serve_http01},
 };
 
 /// A start error of the router.
@@ -56,6 +59,9 @@ pub enum ServeError {
     /// The admin socket or a signal handler.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// The TLS of the front (9-3 ruling 3): the files, the ACME client or the TLS store.
+    #[error(transparent)]
+    Tls(#[from] RouterTlsError),
     /// The log database `<root>/control/db/logs.sqlite` (ruling 23).
     #[error("the log database: {0}")]
     Log(#[from] LogError),
@@ -201,23 +207,42 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     let idle = Idle::new(lifecycle.clone(), placement.clone(), shards.clone(), store.clone(), Arc::clone(&settings), Arc::clone(&timer));
     let sweep = idle.start().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     let front = Front::new(lifecycle.clone(), Arc::clone(&settings), Arc::clone(&timer));
+    // The public sockets are bound before the TLS service starts, so a validation of its first order finds a port that
+    // listens (9-3 ruling 4); the accept starts after the start steps below.
+    let http = tokio::net::TcpListener::bind(settings.http_bind).await?;
+    let http_address = http.local_addr()?;
+    let http01 = match settings.tls.http_bind {
+        Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+        None => None,
+    };
+    let tls = RouterTls::start(&settings, &store, Arc::new(ferrobase_data::SystemClock), &Roots::System).await?.map(Arc::new);
     // The close of suspend and delete, the rebuild of `org plan --now`, the create, the package operations and the
     // purge run under the org lock (rulings 20, 21 and 51).
     let ops = OrgOps::new(lifecycle, store.clone(), builds, Arc::clone(&privileged), Arc::clone(&settings), Arc::clone(&timer));
-    let admin = Admin::start(store, &settings, Arc::new(ops.clone()), Arc::clone(&timer)).await?;
+    let hooks: Arc<dyn AdminHooks> = match &tls {
+        Some(tls) => Arc::new(TlsHooks::new(Arc::new(ops.clone()), Arc::clone(tls))),
+        None => Arc::new(ops.clone()),
+    };
+    let admin = Admin::start(store, &settings, hooks, Arc::clone(&timer)).await?;
     for slug in admin.resume_purges() {
         tracing::warn!(slug = %slug, "the purge of this org was cut by a restart; it goes on");
     }
     // Before the admin socket and the public port: an operation that a stop cut is restored, and a cut purge ends.
     ops.resume(admin.resume_purges()).await;
+    // A purge that a stop cut releases the TLS name of its org too (9-3 ruling 4).
+    if let Some(tls) = &tls {
+        for slug in admin.resume_purges() {
+            if let Err(error) = tls.release(&tls.org_name(slug)).await {
+                tracing::error!(org = %slug, code = error.code(), "the TLS name of a purged org cannot be released");
+            }
+        }
+    }
     // B2: a restore that fails later (for example while the root helper is lost) is tried again with no restart.
     let admin = Arc::new(admin);
     let restores = admin.start_restore_retry().map_err(|error| ServeError::Io(std::io::Error::other(error)))?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = admin::bind(&root)?;
-    let http = tokio::net::TcpListener::bind(settings.http_bind).await?;
-    let http_address = http.local_addr()?;
     let socket = root.path().join(ADMIN_SOCKET);
     let ready = json!({
         "event": "ready",
@@ -229,9 +254,24 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     writeln!(stdout, "{ready}")?;
     stdout.flush()?;
     drop(stdout);
+    // `router.http.tls`: the front ends TLS (9-3 rulings 7 and 8), else plain HTTP behind a proxy.
+    let web = async {
+        match &tls {
+            Some(tls) if settings.http_tls => front.serve_tls(tls.listener(http, &settings)).await,
+            _ => front.serve(http).await,
+        }
+    };
+    // `router.tls.httpBind`: only HTTP-01 answers and redirects to `https` (9-3 ruling 3).
+    let http01 = async {
+        match (http01, &tls) {
+            (Some(listener), Some(tls)) => serve_http01(listener, tls.challenges(), Arc::clone(&settings)).await,
+            _ => std::future::pending().await,
+        }
+    };
     tokio::select! {
         () = admin::serve(listener, Arc::clone(&admin)) => {}
-        () = front.serve(http) => {}
+        () = web => {}
+        () = http01 => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
@@ -240,6 +280,10 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     drop(sweep);
     drop(restores);
     stop(&front, &shards, &placement, &*timer).await;
+    if let Some(tls) = &tls {
+        // No write of the TLS store comes after this: the log writer and the lock of the root end after it.
+        tls.end().await;
+    }
     // B7: a failed remove does not stop the end of the log writer and the unlock of the root.
     if let Err(error) = std::fs::remove_file(&socket) {
         tracing::error!(path = %socket.display(), error = %error, "the admin socket cannot be removed at the stop");

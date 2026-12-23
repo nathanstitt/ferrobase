@@ -694,6 +694,34 @@ impl Store {
         .map_err(|_| StoreError::Closed)?
     }
 
+    /// Runs `work` on the writer thread, as [`Store::write`] does, and waits for its result on the thread of the caller
+    /// (9-3 ruling 6). Only for a caller on a blocking thread: the TLS store, whose methods the TLS service calls in
+    /// `spawn_blocking`. A thread of the async runtime never calls it.
+    pub(crate) fn write_blocking<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let (answer, result) = mpsc::channel();
+        let job: WriteJob = Box::new(move |conn| {
+            // A caller that went away no longer waits for the result; the write is done all the same.
+            let _ = answer.send(work(conn));
+        });
+        self.writer.send(job).map_err(|_| StoreError::Closed)?;
+        result.recv().map_err(|_| StoreError::Closed)?
+    }
+
+    /// Runs `work` with the read-only connection on the thread of the caller (9-3 ruling 6). Only for a caller on a
+    /// blocking thread, as [`Store::write_blocking`].
+    pub(crate) fn read_blocking<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StoreError>,
+    {
+        // A panic of an earlier read leaves no half state in a read-only connection.
+        let conn = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        work(&conn)
+    }
+
     /// Makes the org `new` with the status `provisioning` at `at` (milliseconds since the Unix epoch).
     ///
     /// # Errors

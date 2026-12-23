@@ -37,4 +37,6 @@ pub mod store;
 pub mod supervise;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod tls;
+pub mod tls_store;
 pub mod uids;

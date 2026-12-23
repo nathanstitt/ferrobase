@@ -1,0 +1,476 @@
+//! The TLS of the web front of the router (plan 9-3, rulings 3 to 8): [`RouterTls`] starts the TLS service of the core
+//! (`ferrobase_tls::service::Tls`) over the router's [`RouterCertStore`], gives the server config of the front, keeps
+//! the names of ruling 4, and serves `router.tls.httpBind`.
+//!
+//! - `files`: one pair of files that the operator renews, a `*.<base>` wildcard and the apex. The service has the
+//!   static names `<base>` and `x.<base>`, so its start check refuses a pair that does not cover both (`NotNamed`). The
+//!   resolver of the core serves exact names only, so [`FrontResolver`] maps the server name of a hello: `<base>` and
+//!   `www.<base>` get the certificate of `<base>`, a name of one label below `<base>` gets the one of `x.<base>`, and no
+//!   other name gets one. The files are read with the rules of the core ([`file_source`]) and again each 5 minutes.
+//! - `acme`: one certificate for each name (no wildcard, no DNS-01). `<base>` and `www.<base>` are static names (the
+//!   first is the certificate of a hello with no server name); the router asks for `<slug>.<base>` of each org that is
+//!   `active` or `suspended` and not hidden, and for `router.mail.mxHostname`, with the one owner [`OWNER`]. The service
+//!   orders only for names that it was asked for: a hello for another name starts no order (checklist 13).
+//!
+//! The names change at the start ([`RouterTls::start`]), at the move of an org to `active` and at its purge
+//! ([`TlsHooks`]).
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    response::Response,
+};
+use ferrobase_config::{FileRule, MAX_CONFIG_BYTES, read_checked_file};
+use ferrobase_data::Clock;
+use ferrobase_tls::{
+    TlsError,
+    acme::{AcmeConfig, Challenges},
+    acme_http::{OwnedClient, Roots},
+    conn_cap::{CappedListener, ConnCap, MAX_PER_PEER, PORT_80_MAX_OPEN},
+    linger::Linger,
+    listener::{ListenerLimits, TlsListener},
+    public_serve::Limits,
+    resolver::{ACME_TLS_ALPN, CertResolver},
+    service::{FileSource, Mode, Tls, TlsConfig, TlsGuard},
+    store::CertStore,
+};
+use hyper::{
+    Method, StatusCode,
+    header::{CONTENT_TYPE, HeaderValue},
+};
+use rustls::{
+    ServerConfig,
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+};
+use tokio::net::TcpListener;
+
+use crate::{
+    admin::{AdminHooks, HookError, HookFuture, OpFuture, PackageOp},
+    front::{
+        HostRoute,
+        host::{request_host, route},
+        pages,
+    },
+    settings::{RouterSettings, TlsMode},
+    store::{OperationRow, OrgRow, OrgStatus, Store, StoreError},
+    tls_store::RouterCertStore,
+};
+
+/// The one owner of each name that the router asks the TLS service for (9-3 ruling 4).
+pub const OWNER: &str = "router";
+
+/// The `Strict-Transport-Security` value of each TLS answer that has none: the value of the core
+/// (`crates/ferrobase/src/tls_http.rs`, `HSTS`), copied because the router does not depend on the crate `ferrobase`.
+pub const HSTS: &str = "max-age=31536000";
+
+/// The longest TLS handshake of the web front (9-3 ruling 8).
+pub const WEB_HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// The label of the static name whose certificate a name of one label below the base domain gets in files mode.
+const WILDCARD_LABEL: &str = "x";
+
+/// The path below which a validator asks for the answer of an HTTP-01 challenge (RFC 8555 section 8.3).
+const CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
+
+/// The most bytes of a token (the base64url tokens of the services are far shorter).
+const MAX_TOKEN_BYTES: usize = 128;
+
+/// The limits of a connection of `router.tls.httpBind`: those of the front.
+const HTTP01_LIMITS: Limits =
+    Limits { head: ferrobase_sync::head_timeout::HEAD_TIMEOUT, progress: Duration::from_secs(30), linger: Linger::DEFAULT };
+
+/// A start error of the TLS of the router.
+#[derive(Debug, thiserror::Error)]
+pub enum RouterTlsError {
+    /// The service: the files (the path and the rule, never content), the ACME client, the store.
+    #[error("router.tls: {0}")]
+    Tls(#[from] TlsError),
+    /// The control store.
+    #[error("router.tls: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// The TLS of the router: the service of the core, the server config of the front, and the names of ruling 4.
+pub struct RouterTls {
+    /// The TLS service.
+    pub tls: Arc<Tls>,
+    guard: Mutex<Option<TlsGuard>>,
+    config: Arc<ServerConfig>,
+    store: Arc<RouterCertStore>,
+    base: String,
+    acme: bool,
+}
+
+impl std::fmt::Debug for RouterTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouterTls").field("base", &self.base).field("acme", &self.acme).finish_non_exhaustive()
+    }
+}
+
+/// True when the org `org` has a TLS name (9-3 ruling 4): `active` or `suspended`, not hidden and not purged.
+fn has_name(org: &OrgRow) -> bool {
+    !org.purged && !org.hidden && matches!(org.status, OrgStatus::Active | OrgStatus::Suspended)
+}
+
+impl RouterTls {
+    /// Starts the TLS service of `settings` over `store`, on `clock`; the ACME client trusts `roots`. `None` when
+    /// `router.tls.mode` is `none`. ACME mode then asks for the names of ruling 4 and releases each stored name of an org
+    /// that is purged or gone (a purge that a stop cut). Bind the TCP socket of the front before: a validation of the
+    /// first order then finds a port that listens.
+    ///
+    /// # Errors
+    /// Files: the checks of the files (`NotNamed` for a pair that does not cover `<base>` and `x.<base>`). Both modes: the
+    /// store; ACME: the client.
+    pub async fn start(
+        settings: &RouterSettings,
+        store: &Store,
+        clock: Arc<dyn Clock>,
+        roots: &Roots,
+    ) -> Result<Option<RouterTls>, RouterTlsError> {
+        let base = settings.base_domain.clone();
+        let cert_store = Arc::new(RouterCertStore::new(store.clone()));
+        let shared: Arc<dyn CertStore> = cert_store.clone();
+        let (mode, domains, acme) = match &settings.tls.mode {
+            TlsMode::None => return Ok(None),
+            TlsMode::Files { cert, key } => {
+                let mode = Mode::Files { source: file_source(cert.clone(), key.clone()), store: shared };
+                (mode, vec![base.clone(), format!("{WILDCARD_LABEL}.{base}")], false)
+            }
+            TlsMode::Acme { directory, email, challenge } => {
+                let client = Arc::new(OwnedClient::new(roots, Arc::clone(&clock))?);
+                let config = AcmeConfig { directory: directory.clone(), email: email.clone(), challenge: *challenge };
+                (Mode::Acme { config, client, store: shared }, vec![base.clone(), format!("www.{base}")], true)
+            }
+        };
+        let config = TlsConfig { domains, mode, clock, packages: vec![OWNER.to_owned()], max_names: settings.tls.max_names };
+        let (tls, guard) = Tls::start(config).await?;
+        let resolver: Arc<dyn ResolvesServerCert> =
+            if acme { Arc::new(tls.resolver()) } else { Arc::new(FrontResolver::new(tls.resolver(), &base)) };
+        let config = web_server_config(resolver)?;
+        let started = RouterTls { tls, guard: Mutex::new(Some(guard)), config, store: cert_store, base, acme };
+        if acme {
+            started.start_names(settings, store).await?;
+        }
+        Ok(Some(started))
+    }
+
+    /// The names of ruling 4 at the start (ACME mode).
+    async fn start_names(&self, settings: &RouterSettings, store: &Store) -> Result<(), RouterTlsError> {
+        let orgs = store.orgs().await?;
+        for org in orgs.iter().filter(|org| has_name(org)) {
+            self.request_logged(&self.org_name(&org.slug)).await;
+        }
+        if let Some(mx) = &settings.mail.mx_hostname {
+            self.request_logged(mx).await;
+        }
+        let rows = Arc::clone(&self.store);
+        let stored = ferrobase_spawn::spawn_blocking(move || rows.names()).await.map_err(|_| TlsError::Store)??;
+        for row in stored.iter().filter(|row| row.package == OWNER) {
+            let Some(slug) = self.slug_of(&row.name) else { continue };
+            let live = orgs.iter().any(|org| org.slug == slug && !org.purged);
+            if !live && let Err(error) = self.release(&row.name).await {
+                tracing::error!(name = row.name.as_str(), code = error.code(), "the TLS name of a purged org cannot be released");
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks for `name` and writes one `error` line when the service refuses it (a start goes on with the other names).
+    async fn request_logged(&self, name: &str) {
+        if let Err(error) = self.request(name).await {
+            tracing::error!(name, code = error.code(), "the TLS service does not take a name of the router");
+        }
+    }
+
+    /// The TLS name of the org `slug`: `<slug>.<base>`.
+    #[must_use]
+    pub fn org_name(&self, slug: &str) -> String {
+        format!("{slug}.{}", self.base)
+    }
+
+    /// The slug of a name `<slug>.<base>` of one label; `None` for another name.
+    fn slug_of<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let label = name.strip_suffix(self.base.as_str())?.strip_suffix('.')?;
+        (!label.is_empty() && !label.contains('.')).then_some(label)
+    }
+
+    /// Asks the service for `name` with the owner [`OWNER`]: ACME mode stores it and starts its order; a name that is
+    /// served already changes nothing. It does not wait for the certificate.
+    ///
+    /// # Errors
+    /// The error of the service: `NamesFixed` in files mode, `TooManyNames` past `router.tls.maxNames`, `BadName`,
+    /// `Store`, `Stopped`.
+    pub async fn request(&self, name: &str) -> Result<(), TlsError> {
+        self.tls.request_name(name, OWNER).await.map(|_| ())
+    }
+
+    /// Releases `name`: its order, its certificate and its row. A name that the router does not hold is no error.
+    ///
+    /// # Errors
+    /// `BadName`, `Store`.
+    pub async fn release(&self, name: &str) -> Result<(), TlsError> {
+        match self.tls.release_name(name, OWNER).await {
+            Err(TlsError::NotOwned) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// The move of `org` to `active` (ruling 4): ACME mode asks for its name. Files mode serves the wildcard.
+    ///
+    /// # Errors
+    /// As [`RouterTls::request`].
+    pub async fn activate(&self, org: &OrgRow) -> Result<(), TlsError> {
+        if !self.acme || !has_name(org) {
+            return Ok(());
+        }
+        self.request(&self.org_name(&org.slug)).await
+    }
+
+    /// The purge of `org` (ruling 4): ACME mode releases its name.
+    ///
+    /// # Errors
+    /// As [`RouterTls::release`].
+    pub async fn purge(&self, org: &OrgRow) -> Result<(), TlsError> {
+        if !self.acme {
+            return Ok(());
+        }
+        self.release(&self.org_name(&org.slug)).await
+    }
+
+    /// The server config of the web front: TLS 1.2 and 1.3 of the provider of the core, no client certificate, ALPN
+    /// `http/1.1` and `acme-tls/1` (ruling 8).
+    #[must_use]
+    pub fn server_config(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.config)
+    }
+
+    /// The HTTP-01 answers.
+    #[must_use]
+    pub fn challenges(&self) -> Challenges {
+        self.tls.challenges()
+    }
+
+    /// The TLS listener of the front on `tcp` (ruling 8): the handshake has [`WEB_HANDSHAKE`], and the caps
+    /// `router.http.maxConnections` and `maxConnectionsPerAddress` count each connection at its accept, before the
+    /// handshake.
+    #[must_use]
+    pub fn listener(&self, tcp: TcpListener, settings: &RouterSettings) -> TlsListener {
+        let limits = ListenerLimits {
+            handshake: WEB_HANDSHAKE,
+            max_open: settings.http_max_connections,
+            max_per_peer: settings.http_max_per_address,
+            ..ListenerLimits::serve()
+        };
+        TlsListener::new(vec![tcp], self.server_config(), limits)
+    }
+
+    /// Ends the service: its tasks stop, and no write of the store comes after this returns. A second call does nothing.
+    pub async fn end(&self) {
+        let guard = self.guard.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(guard) = guard {
+            guard.end().await;
+        }
+    }
+}
+
+/// The server config of the web front with `resolver`.
+fn web_server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<Arc<ServerConfig>, TlsError> {
+    let mut config = ServerConfig::builder_with_provider(ferrobase_tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .map_err(|_| TlsError::Config)?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// The two files of the files mode, read with the rules of the core (ruling 3): the certificate file must not be
+/// writable by the group or others, the key file must have no access for the group or others, each file is at most
+/// [`MAX_CONFIG_BYTES`] (1 MiB), a link is followed one time, and a FIFO, a directory or a file of another owner is
+/// refused. A refusal is the text of the check, with the path and the rule, never file content.
+pub fn file_source(cert: PathBuf, key: PathBuf) -> FileSource {
+    Box::new(move || {
+        let chain = read_checked_file(&cert, "TLS certificate file", FileRule { max_bytes: MAX_CONFIG_BYTES, private: false })
+            .map_err(|error| TlsError::File(error.message))?;
+        let key = read_checked_file(&key, "TLS key file", FileRule { max_bytes: MAX_CONFIG_BYTES, private: true })
+            .map_err(|error| TlsError::File(error.message))?;
+        Ok((chain, key))
+    })
+}
+
+/// The resolver of the files mode (ruling 3): `<base>` and `www.<base>` (and a hello with no server name) get the
+/// certificate of `<base>`; a name of one label below `<base>` gets the certificate of `x.<base>`; no other name, and no
+/// TLS-ALPN-01 validation, gets one.
+pub struct FrontResolver {
+    inner: CertResolver,
+    base: String,
+    www: String,
+    wildcard: String,
+    suffix: String,
+}
+
+impl FrontResolver {
+    /// The resolver over `inner` (the resolver of the service) for the base domain `base`.
+    #[must_use]
+    pub fn new(inner: CertResolver, base: &str) -> FrontResolver {
+        FrontResolver {
+            inner,
+            base: base.to_owned(),
+            www: format!("www.{base}"),
+            wildcard: format!("{WILDCARD_LABEL}.{base}"),
+            suffix: format!(".{base}"),
+        }
+    }
+
+    /// The static name whose certificate `name` gets; `None` for a name that gets none.
+    fn served_as(&self, name: &str) -> Option<&str> {
+        if name == self.base || name == self.www {
+            return Some(&self.base);
+        }
+        let label = name.strip_suffix(self.suffix.as_str())?;
+        (!label.is_empty() && !label.contains('.')).then_some(self.wildcard.as_str())
+    }
+}
+
+impl ResolvesServerCert for FrontResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let alpn: Vec<&[u8]> = client_hello.alpn().map_or_default(Iterator::collect);
+        // The files mode has no validation: a hello that offers only `acme-tls/1` gets nothing.
+        if alpn == [ACME_TLS_ALPN] {
+            return None;
+        }
+        let name = client_hello
+            .server_name()
+            .map_or_else(|| self.base.clone(), |name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase());
+        Some(self.inner.current(self.served_as(&name)?)?.key)
+    }
+}
+
+impl std::fmt::Debug for FrontResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrontResolver").field("base", &self.base).finish_non_exhaustive()
+    }
+}
+
+/// What the router of `router.tls.httpBind` needs.
+struct Http01 {
+    challenges: Challenges,
+    settings: Arc<RouterSettings>,
+}
+
+/// The router of `router.tls.httpBind` (ruling 3): `GET /.well-known/acme-challenge/<token>` answers from `challenges`;
+/// each other request of a host of the base domain gets 308 to `https://<host>[:<publicPort>]<path>`, a foreign host the
+/// 421 of the front. It never serves an org.
+pub fn http01_router(challenges: Challenges, settings: Arc<RouterSettings>) -> axum::Router {
+    axum::Router::new().fallback(http01).with_state(Arc::new(Http01 { challenges, settings }))
+}
+
+async fn http01(State(state): State<Arc<Http01>>, request: Request) -> Response {
+    if request.method() == Method::GET
+        && let Some(token) = request.uri().path().strip_prefix(CHALLENGE_PREFIX)
+    {
+        return challenge_answer(&state.challenges, token);
+    }
+    let Ok(host) = request_host(request.headers(), request.uri()) else { return pages::bad_request() };
+    if route(&host, &state.settings.base_domain) == HostRoute::Foreign {
+        return pages::unknown_host();
+    }
+    let port = state.settings.public_port.map_or_default(|port| format!(":{port}"));
+    let path = request.uri().path_and_query().map_or("/", |path| path.as_str());
+    let path = if path.starts_with('/') { path } else { "/" };
+    pages::redirect(StatusCode::PERMANENT_REDIRECT, &format!("https://{host}{port}{path}")).unwrap_or_else(pages::bad_request)
+}
+
+/// `200` with the key authorization of a live challenge, else the one 404.
+fn challenge_answer(challenges: &Challenges, token: &str) -> Response {
+    let valid = !token.is_empty()
+        && token.len() <= MAX_TOKEN_BYTES
+        && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    let Some(answer) = valid.then(|| challenges.answer(token)).flatten() else { return pages::not_found() };
+    let mut response = Response::new(Body::from(answer));
+    response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    response
+}
+
+/// Serves `listener` (`router.tls.httpBind`) with [`http01_router`] until the task is dropped; at most
+/// [`PORT_80_MAX_OPEN`] connections, [`MAX_PER_PEER`] of one address.
+pub async fn serve_http01(listener: TcpListener, challenges: Challenges, settings: Arc<RouterSettings>) {
+    let capped = CappedListener::new(listener, ConnCap::new(PORT_80_MAX_OPEN, MAX_PER_PEER));
+    // `serve_public` gives no error: it accepts for ever.
+    let _ = ferrobase_tls::public_serve::serve_public(capped, http01_router(challenges, settings), HTTP01_LIMITS).await;
+}
+
+/// The admin hooks of `inner` with the TLS names of ruling 4: the move to `active` asks for the name of the org, the
+/// purge releases it before the purge of `inner` (a release that fails leaves the org `purging`, and a second `org
+/// purge` tries again). Each other hook is the one of `inner`.
+pub struct TlsHooks {
+    inner: Arc<dyn AdminHooks>,
+    tls: Arc<RouterTls>,
+}
+
+impl TlsHooks {
+    /// The hooks of `inner` with the names of `tls`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn AdminHooks>, tls: Arc<RouterTls>) -> TlsHooks {
+        TlsHooks { inner, tls }
+    }
+}
+
+impl std::fmt::Debug for TlsHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsHooks").field("tls", &self.tls).finish_non_exhaustive()
+    }
+}
+
+impl AdminHooks for TlsHooks {
+    fn on_suspend<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.inner.on_suspend(org)
+    }
+
+    fn on_delete<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.inner.on_delete(org)
+    }
+
+    fn on_purge<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(async move {
+            self.tls
+                .purge(org)
+                .await
+                .map_err(|error| HookError(format!("the TLS name of the org cannot be released: {}", error.code())))?;
+            self.inner.on_purge(org).await
+        })
+    }
+
+    fn on_plan_now<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        self.inner.on_plan_now(org)
+    }
+
+    fn on_create<'a>(&'a self, org: &'a OrgRow, owner_email: &'a str) -> OpFuture<'a> {
+        self.inner.on_create(org, owner_email)
+    }
+
+    fn on_activate<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        Box::pin(async move {
+            self.inner.on_activate(org).await?;
+            self.tls.activate(org).await.map_err(|error| HookError(format!("the TLS name of the org is not taken: {}", error.code())))
+        })
+    }
+
+    fn on_package<'a>(&'a self, org: &'a OrgRow, op: &'a PackageOp) -> OpFuture<'a> {
+        self.inner.on_package(org, op)
+    }
+
+    fn on_shard_list(&self) -> OpFuture<'_> {
+        self.inner.on_shard_list()
+    }
+
+    fn on_retry_restore<'a>(&'a self, org: &'a OrgRow, operation: &'a OperationRow) -> HookFuture<'a> {
+        self.inner.on_retry_restore(org, operation)
+    }
+}

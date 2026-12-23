@@ -1487,6 +1487,7 @@ mod tests {
             mode: Mode::Files { source, store },
             clock: Arc::new(ferrobase_data::SystemClock),
             packages: Vec::new(),
+            max_names: ferrobase_tls::service::MAX_DYNAMIC_NAMES,
         };
         Tls::start(config).await.unwrap()
     }

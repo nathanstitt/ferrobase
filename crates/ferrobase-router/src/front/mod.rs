@@ -1,10 +1,13 @@
 //! The HTTP front of the router (plan 9-2, Task 7; rulings 12, 13, 14; checklist 10-14, 19-21, 26, 28, 29).
 //!
-//! The front serves plain HTTP/1.1 on `router.http.bind`, behind a TLS proxy. For each connection, in order:
+//! The front serves HTTP/1.1 on `router.http.bind`: plain behind a TLS proxy, or TLS that the router ends
+//! ([`Front::serve_tls`], plan 9-3 rulings 7 and 8). For each connection, in order:
 //!
-//! 1. The caps of checklist 26 ([`caps`]): over a cap, the connection is closed at its accept.
-//! 2. A peer that is not loopback and not in `router.http.trustedProxy` gets 403 `insecure_transport` for each request,
-//!    before any other step (ruling 13).
+//! 1. The caps of checklist 26 ([`caps`]): over a cap, the connection is closed at its accept. On TLS the listener
+//!    counts them, before the handshake ([`crate::tls::RouterTls::listener`]).
+//! 2. A plain peer that is not loopback and not in `router.http.trustedProxy` gets 403 `insecure_transport` for each
+//!    request, before any other step (ruling 13). On TLS the transport is the truth: the client is the TCP peer, the
+//!    scheme is `https`, and each answer with no `Strict-Transport-Security` gets [`crate::tls::HSTS`].
 //! 3. Each request head is read a second time below hyper ([`scan`]): `Content-Length` with `Transfer-Encoding` is 400.
 //!    `CONNECT` is 405: the front never tunnels.
 //! 4. The org comes only from `Host` ([`host`]): a bad, double or missing host is 400; a host outside the base domain is
@@ -27,7 +30,7 @@ use ferrobase_tls::{linger::Linger, public_serve::Limits};
 use hyper::{
     StatusCode, Uri, Version,
     body::{Body as _, Incoming},
-    header::ACCEPT,
+    header::{ACCEPT, HeaderValue, STRICT_TRANSPORT_SECURITY},
     upgrade::OnUpgrade,
 };
 use hyper_util::rt::TokioIo;
@@ -54,7 +57,8 @@ pub use pages::NOT_FOUND_PAGE;
 
 use body::{Held, Inbound, Shared};
 use caps::{Caps, Counted};
-use headers::{Forwarding, answer_headers, canonical, client_address, request_headers, shard_answer, trusted, wants_upgrade};
+pub use headers::Transport;
+use headers::{Forwarding, answer_headers, canonical, client_of, proto_of, request_headers, shard_answer, trusted, wants_upgrade};
 use host::{request_host, route};
 use pool::{Pool, PoolKey, Pooled};
 use scan::{Scan, ScanIo, Verdict};
@@ -138,12 +142,14 @@ impl std::fmt::Debug for Front {
 struct Conn {
     front: Front,
     peer: std::net::IpAddr,
-    /// Loopback or a trusted proxy (ruling 13).
+    transport: Transport,
+    /// TLS, loopback or a trusted proxy (ruling 13).
     allowed: bool,
     /// A trusted proxy: its requests count for the client address that it gives.
     proxy: bool,
     scan: Scan,
-    counted: Arc<Counted>,
+    /// The place of the connection in the caps of the front; `None` on TLS, where the listener holds it in the socket.
+    counted: Option<Arc<Counted>>,
 }
 
 impl Front {
@@ -207,20 +213,55 @@ impl Front {
         Drained { waited, cut }
     }
 
-    /// Serves one connection of `peer` until it ends. Over a cap of checklist 26 it ends at once, with no byte read.
+    /// Accepts the TLS connections of `listener` until [`Front::stop`], and serves each one on its own task (9-3 rulings
+    /// 7 and 8). The listener ends each handshake in its time and counts the caps before it.
+    pub async fn serve_tls(&self, mut listener: ferrobase_tls::listener::TlsListener) {
+        let mut stop = self.inner.stop.subscribe();
+        loop {
+            tokio::select! {
+                (io, peer) = axum::serve::Listener::accept(&mut listener) => {
+                    ferrobase_spawn::spawn(self.clone().serve_on(io, peer, Transport::Tls));
+                }
+                () = stopped(&mut stop) => return,
+            }
+        }
+    }
+
+    /// Serves one plain connection of `peer` until it ends. Over a cap of checklist 26 it ends at once, with no byte read.
     pub async fn connection<I>(self, io: I, peer: SocketAddr)
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_on(io, peer, Transport::Plain).await;
+    }
+
+    /// Serves one connection of `peer` on `transport` until it ends.
+    async fn serve_on<I>(self, io: I, peer: SocketAddr, transport: Transport)
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let ip = canonical(peer.ip());
-        let proxy = trusted(ip, &self.inner.settings.trusted_proxy);
-        let Some(counted) = self.inner.caps.connection(ip, !proxy) else { return };
+        let (allowed, proxy, counted) = match transport {
+            // The TLS listener counted the connection before its handshake, and its place lives in `io`.
+            Transport::Tls => (true, false, None),
+            Transport::Plain => {
+                let proxy = trusted(ip, &self.inner.settings.trusted_proxy);
+                let Some(counted) = self.inner.caps.connection(ip, !proxy) else { return };
+                (ip.is_loopback() || proxy, proxy, Some(Arc::new(counted)))
+            }
+        };
         let scan = Scan::default();
         let io = ScanIo::new(io, scan.clone());
-        let conn = Arc::new(Conn { front: self, peer: ip, allowed: ip.is_loopback() || proxy, proxy, scan, counted: Arc::new(counted) });
+        let conn = Arc::new(Conn { front: self, peer: ip, transport, allowed, proxy, scan, counted });
         let router = axum::Router::new().fallback(move |request: Request| {
             let conn = Arc::clone(&conn);
-            async move { conn.handle(request).await }
+            async move {
+                let mut response = conn.handle(request).await;
+                if transport == Transport::Tls && !response.headers().contains_key(STRICT_TRANSPORT_SECURITY) {
+                    response.headers_mut().insert(STRICT_TRANSPORT_SECURITY, HeaderValue::from_static(crate::tls::HSTS));
+                }
+                response
+            }
         });
         ferrobase_tls::public_serve::serve_connection(io, peer, router, LIMITS).await;
     }
@@ -313,7 +354,7 @@ impl Conn {
     /// Sends `request` to the shard of the org `slug` and gives its answer (ruling 14).
     async fn proxy(self: Arc<Self>, slug: &str, host: &str, request: Request) -> Response {
         let inner = &self.front.inner;
-        let client = client_address(self.peer, request.headers(), &inner.settings.trusted_proxy);
+        let client = client_of(self.transport, self.peer, request.headers(), &inner.settings.trusted_proxy);
         // The count of the drain lives with the answer: each path that passes an answer on passes `held` with it.
         let mut held: Vec<Held> = vec![Box::new(InFlight::new(&inner.in_flight))];
         if self.proxy {
@@ -324,7 +365,8 @@ impl Conn {
         let wait = if browser { BROWSER_WAIT } else { API_WAIT };
         let (mut parts, body) = request.into_parts();
         let upgrade = wants_upgrade(&parts.headers).then(|| parts.extensions.remove::<OnUpgrade>()).flatten();
-        let forwarding = Forwarding { org: slug, client, proto: scheme_text(inner.settings.public_scheme), host };
+        let proto = proto_of(self.transport, scheme_text(inner.settings.public_scheme));
+        let forwarding = Forwarding { org: slug, client, proto, host };
         let headers = request_headers(std::mem::take(&mut parts.headers), &forwarding);
         let mut shared = Shared::new(body);
         let mut retried = false;
@@ -393,7 +435,9 @@ impl Conn {
                 self.scan.stop();
                 let (answer, _) = response.into_parts();
                 held.push(Box::new(org));
-                held.push(Box::new(Arc::clone(&self.counted)));
+                if let Some(counted) = &self.counted {
+                    held.push(Box::new(Arc::clone(counted)));
+                }
                 ferrobase_spawn::spawn(join(client_side, shard_side, pooled, held, inner.stop.subscribe()));
                 let mut switched = Response::new(Body::empty());
                 *switched.status_mut() = StatusCode::SWITCHING_PROTOCOLS;

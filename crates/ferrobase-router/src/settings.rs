@@ -610,6 +610,15 @@ impl RouterSettings {
                 reason: "it needs router.tls.mode \"files\" or \"acme\"".to_string(),
             });
         }
+        // A TLS-ALPN-01 validation connects to the TLS port of `router.http.bind`: with no TLS there, no order passes.
+        if !http_tls && matches!(tls.mode, TlsMode::Acme { challenge: ferrobase_tls::acme::ChallengeKind::TlsAlpn01, .. }) {
+            return Err(SettingsError::BadValue {
+                key: "router.http.tls".to_string(),
+                reason: "false with router.tls.challenge \"tls-alpn-01\" lets no ACME order pass: set router.http.tls = true, \
+                         or router.tls.challenge = \"http-01\" with router.tls.httpBind"
+                    .to_string(),
+            });
+        }
         let mail = mail_settings(router.mail, &tls)?;
         check_binds(router.http.bind, &tls, &mail)?;
         Ok(RouterSettings {
@@ -1133,11 +1142,16 @@ fn tls_settings(file: FileTls) -> Result<TlsSettings, SettingsError> {
         }
         FileTlsMode::Acme => {
             let directory = file.directory.unwrap_or_else(|| LETSENCRYPT_DIRECTORY.to_owned());
-            let https = directory.starts_with("https://") && !directory.chars().any(|c| c.is_whitespace() || c.is_control());
+            // The text must parse as a URL with the scheme `https` and a host: a prefix check passes `https://` alone or
+            // `https:///directory`, which no order can use.
+            let clean = !directory.chars().any(|c| c.is_whitespace() || c.is_control());
+            let https = clean
+                && url::Url::parse(&directory)
+                    .is_ok_and(|parsed| parsed.scheme() == "https" && parsed.host_str().is_some_and(|host| !host.is_empty()));
             if !https {
                 return Err(SettingsError::BadValue {
                     key: "router.tls.directory".to_string(),
-                    reason: "it must be an https:// URL".to_string(),
+                    reason: "it must be an https:// URL with a host".to_string(),
                 });
             }
             if let Some(email) = &file.email {

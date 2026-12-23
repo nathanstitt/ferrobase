@@ -533,11 +533,26 @@ fn z10_tls_and_mail() {
     }
     assert!(error_text("[router.tls]\nmode = \"plain\"\n").contains("plain"));
     assert!(error_text("[router.tls]\nmode = \"acme\"\nchallenge = \"dns-01\"\n").contains("dns-01"));
-    // `router.http.tls`: true with no TLS is a start error; false with TLS loads (TLS for mail only).
+    // `router.http.tls`: true with no TLS is a start error. False with `acme` and `tls-alpn-01` is a start error too (no
+    // validation can reach a TLS port, so no order passes); the twins load: false with `http-01` and `httpBind`, or with
+    // `files` (TLS for mail only).
     let error = with_http("tls = true", "").unwrap_err().to_string();
     assert!(error.contains("router.http.tls"), "{error}");
-    assert!(!with_http("tls = false", ACME).unwrap().http_tls);
+    for acme in [ACME.to_owned(), format!("{ACME}challenge = \"tls-alpn-01\"\n")] {
+        let error = with_http("tls = false", &acme).unwrap_err().to_string();
+        assert!(error.contains("router.http.tls") && error.contains("tls-alpn-01"), "{error}");
+    }
+    let http01 = "[router.tls]\nmode = \"acme\"\nchallenge = \"http-01\"\nhttpBind = \"127.0.0.1:8080\"\n";
+    assert!(!with_http("tls = false", http01).unwrap().http_tls);
+    let files_only = "[router.tls]\nmode = \"files\"\ncertFile = \"/c.pem\"\nkeyFile = \"/k.pem\"\n";
+    assert!(!with_http("tls = false", files_only).unwrap().http_tls);
     assert!(with_http("tls = true", ACME).unwrap().http_tls);
+    // `router.tls.directory` parses as an `https` URL with a host; the twin with a host loads.
+    for bad in ["https://", "https://:443/directory", "ftp://acme.test/directory", "acme.test/directory"] {
+        let error = error_text(&format!("{ACME}directory = \"{bad}\"\n"));
+        assert!(error.contains("router.tls.directory"), "{bad}: {error}");
+    }
+    assert!(parse(&format!("{ACME}directory = \"https://acme.test:14000/dir\"\n")).is_ok());
 
     // An unknown key in each table of 9-3 is a start error that does not show its value (checklist 32).
     let implicit = port("127.0.0.1:993", "implicit", "mail.imaps");

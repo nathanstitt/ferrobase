@@ -521,6 +521,12 @@ async fn http_answer(mut request: Request<Incoming>, shared: Arc<Shared>) -> Res
             });
             Ok(http_response(200, body))
         }
+        // An app that sends its own `Strict-Transport-Security` (9-3 ruling 7: the front keeps it).
+        "/hsts" => {
+            let mut response = http_response(200, full_body(Bytes::new()));
+            response.headers_mut().insert(hyper::header::STRICT_TRANSPORT_SECURITY, hyper::header::HeaderValue::from_static("max-age=0"));
+            Ok(response)
+        }
         _ => {
             let headers = header_pairs(request.headers());
             let collected = request.into_body().collect().await.map_err(std::io::Error::other)?;

@@ -326,6 +326,13 @@ pub trait AdminHooks: Send + Sync {
         let _ = (org, owner_email);
         Box::pin(std::future::ready(Err(AdminError::not_ready("org create"))))
     }
+    /// After `org create` moved the org `org` to `active` (plan 9-3, ruling 4): the TLS service asks for the name of the
+    /// org. A failure does not undo the create: the op writes one `error` line and keeps its answer (the one-time link of
+    /// the owner). By default nothing.
+    fn on_activate<'a>(&'a self, org: &'a OrgRow) -> HookFuture<'a> {
+        let _ = org;
+        Box::pin(std::future::ready(Ok(())))
+    }
     /// `org package` of the `active` org `org` (ruling 20). By default `not_ready`.
     fn on_package<'a>(&'a self, org: &'a OrgRow, op: &'a PackageOp) -> OpFuture<'a> {
         let _ = (org, op);
@@ -608,7 +615,12 @@ impl Admin {
             };
             let owner = hooks.on_create(&org, &owner_email).await?;
             store.change_org(&slug, OrgChange::Status(OrgStatus::Active), "created", timer.now_ms(), None).await?;
-            Ok::<Value, AdminError>(json!({ "org": org_view(&org_of(&store, &slug).await?), "owner": owner }))
+            let active = org_of(&store, &slug).await?;
+            // The owner link is given one time only: a failed hook must not take the answer away.
+            if let Err(error) = hooks.on_activate(&active).await {
+                tracing::error!(org = %slug, error = %error, "the hook of the move to active failed; the org is active");
+            }
+            Ok::<Value, AdminError>(json!({ "org": org_view(&active), "owner": owner }))
         });
         task.await.map_err(|error| op_stopped(&error))?
     }
