@@ -16,7 +16,11 @@
             "_neq": "locked"
           }
         },
-        "update": null,
+        "update": {
+          "title": {
+            "_neq": "locked"
+          }
+        },
         "delete": null
       }
     },

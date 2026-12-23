@@ -1056,6 +1056,7 @@ mod tests {
         exact_paths: &[],
         has_seed: false,
         wrapped_tables: &[],
+        audit: &[],
         ..ferrobase_pkg_fbtest::DECL
     };
 

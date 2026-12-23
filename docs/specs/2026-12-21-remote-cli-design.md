@@ -578,7 +578,7 @@ Branches were read by their diff against 9d72e487. Their state can be newer now.
 8. **Does Ferrobase release a small second program, also for Windows?** Recommend yes for the small program (step 5). Recommend Windows only when an app needs it, because CI has no Windows machine today.
 9. **Do operator commands wait for the admin API?** Recommend yes. A second set of admin routes only for the command line would be work to remove later.
 10. **Is a keychain crate accepted as a dependency?** Recommend yes, in the client crate only. The alternative is a file with mode 0600 only, and no Windows.
-11. **Does the server keep a record of each command that changes data?** Recommend yes, for 7 days, because a safe repeat needs it. It is not an audit log: a package that needs one writes its own.
+11. **Does the server keep a record of each command that changes data?** Recommend yes, for 7 days, because a safe repeat needs it. It is not an audit log: a package that needs one registers its collections with the record audit log (`audit`).
 12. **Can each signed-in user read the description of all collections and commands?** Recommend yes for names, fields and commands, and no for rules, settings and registries. An app with guests could want a setting for it.
 
 ## 7. First failing tests

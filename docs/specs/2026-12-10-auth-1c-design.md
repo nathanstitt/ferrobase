@@ -953,6 +953,8 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 
 ## 23. The audit log (D29)
 
+This section is the auth event log (`_auth_events`). The record audit log of packages (the core collection `audit`) is a different log: `docs/specs/2026-12-22-audit-core-design.md`.
+
 - Each event is a row of `_auth_events`, written in the same transaction as the change that it records.
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name. The exception: a wrong R23 code of the `_otp` row of an address of no user is a `sign_in.failed` row with no user, and its detail `name` is a keyed hash of the row's class A name (the log label), never the address (the ruling after Task 28: R23 does the same write for each address). Its bound is the bound below, counted by that hash.
 - A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot fill the log. The bound counts the rows in the database from the start of the window; a success or a restart does not clear it. Past the bound, one `sign_in.failed_suppressed` row of the window holds the count of the further failures, so no failure goes unrecorded.

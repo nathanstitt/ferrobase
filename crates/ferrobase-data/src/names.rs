@@ -120,7 +120,8 @@ pub const APP_PACKAGE: &str = "app";
 pub const MAX_PACKAGE_NAME_BYTES: usize = 32;
 
 /// The names that no package can have (spec 6.1, ruling 4 of plan 4a-1), sorted: the built-in name [`BUILTIN_PACKAGE`], the
-/// first segment of each core path below `/api/`, the first word of each core table whose name starts with `_`, and `sqlite`
+/// first segment of each core path below `/api/`, the first word of each core table whose name starts with `_`, `audit` (the
+/// core collection of the audit log), and `sqlite`
 /// (the first word of the tables that SQLite keeps, `sqlite_master` and `sqlite_sequence`). A test of
 /// the binary (`tests/reserved_names.rs`) fails when a core table or a core path has a word that is not here.
 pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
@@ -129,6 +130,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "api",
     "app",
     "assets",
+    "audit",
     "auth",
     "changes",
     "credentials",

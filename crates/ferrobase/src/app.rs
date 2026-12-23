@@ -871,14 +871,15 @@ impl App {
         client_packages_of(&self.dir, &self.packages)
     }
 
-    /// The registries of the installed Rust packages, in dependency order (ruling 20). The core declares none, and an
-    /// inactive package keeps its registries.
+    /// The registries of the core (`ferrobase.audit`), then of the installed Rust packages, in dependency order (ruling
+    /// 20). An inactive package keeps its registries.
     ///
     /// # Errors
-    /// Two registries with one name: each decl is checked alone, so this is a bug of the binary.
+    /// Two registries with one name: each decl is checked alone, and a Rust package declares only names that start with
+    /// its own name, never `ferrobase`, so this is a bug of the binary.
     pub fn catalogue(&self) -> Result<Catalogue, CatalogueError> {
-        let decls: Vec<_> =
-            self.packages.iter().filter_map(Package::rust).flat_map(|package| package.decl().registries.iter().copied()).collect();
+        let rust = self.packages.iter().filter_map(Package::rust).flat_map(|package| package.decl().registries.iter().copied());
+        let decls: Vec<_> = std::iter::once(ferrobase_js::audit::AUDIT_DECL).chain(rust).collect();
         Catalogue::new(&decls)
     }
 
@@ -942,7 +943,7 @@ impl App {
         counts: &Arc<ferrobase_js::EngineCounts>,
     ) -> anyhow::Result<PoolSettings> {
         Ok(PoolSettings {
-            registries: self.catalogue().context("the registries of the Rust packages are not valid")?,
+            registries: self.catalogue().context("the registries of the core and of the Rust packages are not valid")?,
             package_config: config,
             counts: counts.clone(),
             ..base

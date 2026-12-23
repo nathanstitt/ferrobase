@@ -1017,7 +1017,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
         new: Some(row(id, "New", 2)),
         by_record: true,
     };
-    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = || ferrobase_data::Origin::new(String::new(), None);
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
     // Above the number of the snapshot: the raw SQL of the start moved it with no commit.
