@@ -1463,6 +1463,7 @@ fn client_dirs_of(client: &ferrobase_build::ClientPackages, imports: &ferrobase_
         .map(|package| ClientDirs {
             package: package.name.clone(),
             routes: package.routes.clone(),
+            public_routes: package.public_routes.clone(),
             help: package.help.clone(),
             components: package
                 .settings

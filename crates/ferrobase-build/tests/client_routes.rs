@@ -2,10 +2,10 @@
 //! with `routes` is mounted at `/<package>/`, and a route file that is server code or outside its directory is refused.
 use crate::native_app;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::dev::{DevOptions, DevWeb};
+use ferrobase_build::dev::{DevOptions, DevWeb, LazyError};
 use ferrobase_build::{
     BuildError, BuildOptions, Bytecode, Cancel, ClientPackage, CompileWatch, DevNative, NativeOptions, Platform, build_native, build_web,
 };
@@ -506,4 +506,209 @@ async fn the_dev_native_entry_has_the_mount() {
     let text = dev.bundle().await.unwrap().build_text.clone();
     assert!(text.contains("MARKER_OTHER_INDEX"), "the new route is not in the bundle");
     dev.close().await.unwrap();
+}
+
+// The mounts of `ferrobase.packageRoutes` (plan package-mounts, rulings 3, 5 and 8): one route table for web, native, dev
+// web and dev native.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Web,
+    Native,
+    DevWeb,
+    DevNative,
+}
+
+const WITH_DEV: [Mode; 4] = [Mode::Web, Mode::Native, Mode::DevWeb, Mode::DevNative];
+
+/// The app of a mount test: its canonical root, and what keeps its directory.
+struct Mounted {
+    root: PathBuf,
+    _keep: Box<dyn std::any::Any>,
+}
+
+/// The layouts of the shell that the mount tests write, with the marker of each. The native fixture keeps its own root
+/// layout (its other pages need it); the web app gets one with `MARKER_ROOT_LAYOUT`.
+const MOUNT_LAYOUTS: [(&str, &str); 3] =
+    [("app/a/_layout.tsx", "MARKER_A_LAYOUT"), ("app/a/(app)/_layout.tsx", "MARKER_APP_LAYOUT"), ("app/p/_layout.tsx", "MARKER_P_LAYOUT")];
+
+/// An app for `mode` with `{"packageRoutes": {"dir": "a/(app)", "publicDir": "p"}}`, the layouts of [`MOUNT_LAYOUTS`]
+/// (with no `app/p/_layout.tsx` when not `public_layout`), the shell page `app/a/(app)/home.tsx`, and the package `notes`
+/// with the route `x.tsx` and the public route `share/[id].tsx`.
+fn mounted_app(mode: Mode, public_layout: bool) -> Mounted {
+    let (root, keep): (PathBuf, Box<dyn std::any::Any>) = if matches!(mode, Mode::Native | Mode::DevNative) {
+        let app = App::new();
+        // The native fixture has a package `notes` of its own.
+        std::fs::remove_dir_all(app.root.join("packages/notes")).unwrap();
+        (app.root.clone(), Box::new(app))
+    } else {
+        let (dir, root) = web_app();
+        write(&root, "app/_layout.tsx", "export default function Root() { return 'MARKER_ROOT_LAYOUT' }\n");
+        (root, Box::new(dir))
+    };
+    let file = root.join("package.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    json["ferrobase"]["packageRoutes"] = serde_json::json!({ "dir": "a/(app)", "publicDir": "p" });
+    std::fs::write(&file, json.to_string()).unwrap();
+    for (layout, marker) in MOUNT_LAYOUTS {
+        if public_layout || layout != "app/p/_layout.tsx" {
+            write(&root, layout, &format!("export default function L() {{ return '{marker}' }}\n"));
+        }
+    }
+    write(&root, "app/a/(app)/home.tsx", "export default function Home() { return 'MARKER_APP_HOME' }\n");
+    write(&root, "packages/notes/routes/x.tsx", "export default function X() { return 'MARKER_X' }\n");
+    write(&root, "packages/notes/public-routes/share/[id].tsx", "export default function Share() { return 'MARKER_SHARE' }\n");
+    Mounted { root, _keep: keep }
+}
+
+/// `notes` with `routes/` and `public-routes/`.
+fn mounted_notes(app: &Path) -> ClientPackage {
+    ClientPackage { public_routes: Some("public-routes".into()), ..notes(app, "routes") }
+}
+
+/// A build of a mount test: the text of its route table (the entry, or the native bundle), and the text of the module of
+/// each layout of [`MOUNT_LAYOUTS`] that the build has, by its key (the whole bundle of a native build).
+struct MountBuild {
+    table: String,
+    layouts: BTreeMap<String, String>,
+}
+
+async fn mount_build(mode: Mode, app: &Path, packages: Vec<ClientPackage>) -> MountBuild {
+    let watch = CompileWatch::default().with_client_packages(packages.clone());
+    let every_layout = |text: &str| MOUNT_LAYOUTS.iter().map(|(key, _)| ((*key).to_string(), text.to_string())).collect();
+    match mode {
+        Mode::Web => {
+            let out = ferrobase_testlog::private_tempdir();
+            let options = BuildOptions { minify: false, watch, ..Default::default() };
+            build_web(app, out.path(), &options).await.unwrap_or_else(|error| panic!("web: {error:#}"));
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(out.path().join("build.json")).unwrap()).unwrap();
+            let table = std::fs::read_to_string(out.path().join(manifest["entry"].as_str().unwrap())).unwrap();
+            let routes: BTreeMap<String, String> = serde_json::from_value(manifest["routes"].clone()).unwrap();
+            // A route of `build.json` is One's name of the route: its key with no `app` and no extension.
+            let layouts = MOUNT_LAYOUTS
+                .iter()
+                .filter_map(|(key, _)| {
+                    let name = key.strip_prefix("app").and_then(|rest| rest.strip_suffix(".tsx")).unwrap();
+                    let chunk = routes.get(name)?;
+                    Some(((*key).to_string(), std::fs::read_to_string(out.path().join(chunk)).unwrap()))
+                })
+                .collect();
+            MountBuild { table, layouts }
+        }
+        Mode::Native => {
+            let bundle = native_bundle(app, packages).await.unwrap_or_else(|error| panic!("native: {error:#}"));
+            MountBuild { layouts: every_layout(&bundle), table: bundle }
+        }
+        Mode::DevWeb => {
+            let (dev, first) = DevWeb::start(app, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+            let output = first.build.unwrap_or_else(|errors| panic!("dev web: {errors:#?}"));
+            let table = String::from_utf8_lossy(&output.files[&output.entry]).into_owned();
+            dev.register_client("c1").await;
+            let mut layouts = BTreeMap::new();
+            for (key, _) in MOUNT_LAYOUTS {
+                match dev.lazy(&format!("{key}?rolldown-lazy=1"), "c1").await {
+                    Ok(chunk) => {
+                        layouts.insert(key.to_string(), chunk.code.clone());
+                    }
+                    Err(LazyError::Unknown) => {}
+                    Err(LazyError::Failed(errors)) => panic!("dev web: {key}: {errors:#?}"),
+                }
+            }
+            dev.close().await.unwrap();
+            MountBuild { table, layouts }
+        }
+        Mode::DevNative => {
+            let (dev, first) = DevNative::start(app, ferrobase_build::NativeDevOptions { watch, ..options(Platform::Ios) }).await.unwrap();
+            let table = first.build.as_ref().unwrap_or_else(|errors| panic!("dev native: {errors:#?}")).chunk.to_string();
+            let text = dev.bundle().await.unwrap().build_text.to_string();
+            dev.close().await.unwrap();
+            MountBuild { table, layouts: every_layout(&text) }
+        }
+    }
+}
+
+/// The keys of the route table in `text` (each string `"/app/…"`), without the first `/`.
+fn table_keys(text: &str) -> BTreeSet<String> {
+    text.match_indices("\"/app/").map(|(at, _)| text[at + 2..].chars().take_while(|c| *c != '"').collect()).collect()
+}
+
+/// The layouts that wrap the page `page` in One's router: the layout key of each directory that holds the key, outermost
+/// first.
+fn chain(keys: &BTreeSet<String>, page: &str) -> Vec<String> {
+    let mut found: Vec<String> = keys
+        .iter()
+        .filter(|key| key.strip_suffix("_layout.tsx").is_some_and(|dir| dir.ends_with('/') && page.starts_with(dir)))
+        .cloned()
+        .collect();
+    found.sort_by_key(String::len);
+    found
+}
+
+/// Ruling 5 of plan package-mounts: with `dir` and `publicDir`, the key of a package route is below each directory of the
+/// shell, on each platform and in dev.
+#[tokio::test]
+async fn a_package_mounts_below_the_app_dir() {
+    for mode in WITH_DEV {
+        let app = mounted_app(mode, true);
+        let built = mount_build(mode, &app.root, vec![mounted_notes(&app.root)]).await;
+        let keys = table_keys(&built.table);
+        for key in ["app/a/(app)/notes/x.tsx", "app/p/notes/share/[id].tsx"] {
+            assert!(keys.contains(key), "{mode:?}: no key {key} in {keys:?}");
+        }
+        assert!(!keys.iter().any(|key| key.starts_with("app/notes/")), "{mode:?}: the old mount is in {keys:?}");
+    }
+}
+
+/// Ruling 5 and Review Focus 6: the layouts of `app/a/(app)/` wrap a package page as they wrap a page of the shell there;
+/// a public page has the layouts of `app/p/` only (no session layout). The module of each layout is in the build.
+#[tokio::test]
+async fn the_app_layouts_wrap_a_package_page() {
+    let app_chain = ["app/_layout.tsx", "app/a/_layout.tsx", "app/a/(app)/_layout.tsx"].map(String::from);
+    for mode in WITH_DEV {
+        let app = mounted_app(mode, true);
+        let built = mount_build(mode, &app.root, vec![mounted_notes(&app.root)]).await;
+        let keys = table_keys(&built.table);
+        for page in ["app/a/(app)/notes/x.tsx", "app/a/(app)/home.tsx", "app/p/notes/share/[id].tsx"] {
+            assert!(keys.contains(page), "{mode:?}: no page {page} in {keys:?}");
+        }
+        assert_eq!(chain(&keys, "app/a/(app)/notes/x.tsx"), app_chain, "{mode:?}: {keys:?}");
+        assert_eq!(chain(&keys, "app/a/(app)/home.tsx"), app_chain, "{mode:?}: {keys:?}");
+        assert_eq!(chain(&keys, "app/p/notes/share/[id].tsx"), ["app/_layout.tsx", "app/p/_layout.tsx"], "{mode:?}: {keys:?}");
+        for (layout, marker) in MOUNT_LAYOUTS {
+            let text = built.layouts.get(layout).unwrap_or_else(|| panic!("{mode:?}: no module of {layout}"));
+            assert!(text.contains(marker), "{mode:?}: the module of {layout} has no {marker}");
+        }
+
+        // With no `app/p/_layout.tsx`, the root layout alone wraps the public page.
+        let app = mounted_app(mode, false);
+        let built = mount_build(mode, &app.root, vec![mounted_notes(&app.root)]).await;
+        let keys = table_keys(&built.table);
+        assert!(keys.contains("app/p/notes/share/[id].tsx"), "{mode:?}: no public page in {keys:?}");
+        assert_eq!(chain(&keys, "app/p/notes/share/[id].tsx"), ["app/_layout.tsx"], "{mode:?}: {keys:?}");
+    }
+}
+
+/// Ruling 8: a public route file is checked against its own directory. A link from `public-routes/` to a file of
+/// `routes/` that comes after the first dev build is refused by the lazy proxy as a file outside the public routes
+/// directory. In a build the scan refuses the link first (a route file cannot be a link).
+#[tokio::test]
+async fn a_public_route_file_outside_its_directory_is_refused() {
+    let app = mounted_app(Mode::DevWeb, true);
+    let watch = CompileWatch::default().with_client_packages(vec![mounted_notes(&app.root)]);
+    let (dev, first) = DevWeb::start(&app.root, DevOptions { watch, ..DevOptions::default() }).await.unwrap();
+    assert!(first.build.is_ok(), "{:#?}", first.build.as_ref().err());
+    let public = app.root.join("packages/notes/public-routes/share/[id].tsx");
+    std::fs::remove_file(&public).unwrap();
+    std::os::unix::fs::symlink(app.root.join("packages/notes/routes/x.tsx"), &public).unwrap();
+    dev.register_client("c1").await;
+    let Err(error) = dev.lazy("packages/notes/public-routes/share/[id].tsx?rolldown-lazy=1", "c1").await else {
+        panic!("the lazy compile gave a file of routes/ as a public route")
+    };
+    let text = format!("{error:?}");
+    assert!(text.contains("file_refused") && text.contains("package notes"), "{text}");
+    assert!(!text.contains("MARKER_X"), "{text}");
+    dev.close().await.unwrap();
+
+    let error = web_refused(&app.root, vec![mounted_notes(&app.root)], "MARKER_X").await;
+    assert_eq!(error.code(), "invalid_route_file", "{error}");
 }

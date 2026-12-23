@@ -96,7 +96,8 @@ pub struct Route {
     /// package, ruling 49 of plan 4e), which holds no path of the machine.
     pub file: PathBuf,
     /// One's key of the route in the table, without the first `/`: `app/notes/[id].tsx` (spec 14.1). For a route of
-    /// the shell it equals `file`; for a route of a package it is `app/<package>/<path under its routes directory>`.
+    /// the shell it equals `file`; for a route of a package it is `app/<package>/<path under its routes directory>`, or
+    /// with `ferrobase.packageRoutes` `app/<dir>/<package>/…` and, for a public route, `app/<publicDir>/<package>/…`.
     pub key: String,
     /// Page, layout or not-found.
     pub kind: RouteKind,
@@ -120,6 +121,9 @@ pub struct RouteScan {
     /// The directory (a link path) of each package whose directory is not below the app (an operator package, ruling 49
     /// of plan 4e): the files of its routes are `ferrobase:packages/file/<package>/<path>`, never an absolute path.
     pub(crate) outside: BTreeMap<String, PathBuf>,
+    /// Where the routes of the packages mount (`ferrobase.packageRoutes`), read once by the scan: the route keys, the
+    /// mounts of `ferrobase:packages` and the entry's check of each route file all follow this one read.
+    pub(crate) mounts: PackageMounts,
 }
 
 impl RouteScan {
@@ -419,7 +423,8 @@ struct Mount {
     package: String,
     /// The canonical directory of the package.
     package_dir: PathBuf,
-    /// The canonical routes directory of the package.
+    /// The canonical route directory of the mount: the package's `routes` or its `publicRoutes` (ruling 8 of plan
+    /// package-mounts).
     routes_dir: PathBuf,
 }
 
@@ -437,19 +442,22 @@ impl RouteMounts {
     ///
     /// # Errors
     ///
-    /// `BuildError::Io` when the directory of a package with routes cannot be made canonical.
-    pub(crate) fn of(app: &Path, routes: &[Route], packages: &[ClientPackage]) -> Result<Self, BuildError> {
+    /// `BuildError::Io` when the directory of a package with routes cannot be made canonical; `BuildError::InvalidRouteFile`
+    /// for a file that is in two mounts by its real path; `BuildError::RoutePublicDirMissing` for public routes with no
+    /// `publicDir` in `mounts`.
+    pub(crate) fn of(app: &Path, routes: &[Route], packages: &[ClientPackage], mounts: &PackageMounts) -> Result<Self, BuildError> {
         let mut files = BTreeMap::new();
         let mut outside = BTreeMap::new();
-        for package in packages {
-            let Some(routes_dir) = &package.routes else { continue };
+        // One `Mount` for each route directory of a package (ruling 8 of plan package-mounts): a file is checked against
+        // the directory of its own mount, so a public route cannot be a file of `routes`, nor the reverse.
+        for PackageDir { package, dir: routes_dir, key_prefix, .. } in package_dirs(packages, mounts)? {
             let package_label = package_label(app, package);
             let routes_label = format!("{package_label}/{}", routes_dir.trim_end_matches('/'));
             let label = format!("{routes_label}/");
             if label.starts_with(FILE_PREFIX) {
                 outside.insert(package.name.clone(), package.dir.clone());
             }
-            let key_prefix = format!("app/{}/", package.name);
+            let key_prefix = format!("{key_prefix}/");
             let mounted: Vec<String> = routes
                 .iter()
                 .filter(|route| route.key.starts_with(&key_prefix))
@@ -468,6 +476,21 @@ impl RouteMounts {
                     file,
                     Mount { package: package.name.clone(), package_dir: package_dir.clone(), routes_dir: routes_dir.clone() },
                 );
+            }
+        }
+        // Fail closed (M2 of the review of Task 1 of plan package-mounts): a file that is in two mounts by its real path (a
+        // directory that is a link to the other, or one directory by two names on a file system that folds case) would be
+        // checked against only one of them. A file that cannot be made canonical now is refused by `check` at its import.
+        let mut real: BTreeMap<PathBuf, &str> = BTreeMap::new();
+        for file in files.keys() {
+            let Ok(canonical) = route_source(app, &outside, Path::new(file)).canonicalize() else { continue };
+            if let Some(first) = real.insert(canonical, file) {
+                return Err(BuildError::InvalidRouteFile {
+                    file: file.clone(),
+                    reason: format!(
+                        "is the file {first} too: a route file is in one route directory of its package (routes or publicRoutes), or a page could open at two mounts"
+                    ),
+                });
             }
         }
         Ok(Self { files, outside })
@@ -513,6 +536,60 @@ impl RouteMounts {
     }
 }
 
+/// What a route directory of a package holds: its `routes` (pages under the shell's `dir`) or its `publicRoutes` (pages
+/// under the shell's `publicDir`, with no session layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirKind {
+    Routes,
+    Public,
+}
+
+impl DirKind {
+    /// The name of the kind in a message.
+    fn text(self) -> &'static str {
+        match self {
+            DirKind::Routes => "routes",
+            DirKind::Public => "public routes",
+        }
+    }
+}
+
+/// One route directory of a package and where it mounts (rulings 5 and 8 of plan package-mounts): each is its own mount,
+/// with its own key prefix and its own directory.
+struct PackageDir<'a> {
+    package: &'a ClientPackage,
+    /// The directory, relative to the package (`client.routes` or `client.publicRoutes`).
+    dir: &'a str,
+    kind: DirKind,
+    /// The key prefix of its files in the route table, with no last `/`: `app/a/(app)/notes`.
+    key_prefix: String,
+    /// Its URL path: `/a/notes`.
+    mount: String,
+}
+
+/// The route directories of `packages`, in package order, the routes before the public routes of a package.
+///
+/// # Errors
+///
+/// [`BuildError::RoutePublicDirMissing`] for a package with `publicRoutes` in an app with no `publicDir` (ruling 3): a
+/// public page must not get the session layouts by accident.
+fn package_dirs<'a>(packages: &'a [ClientPackage], mounts: &PackageMounts) -> Result<Vec<PackageDir<'a>>, BuildError> {
+    let mut dirs = Vec::new();
+    for package in packages {
+        let name = package.name.as_str();
+        if let Some(dir) = &package.routes {
+            dirs.push(PackageDir { package, dir, kind: DirKind::Routes, key_prefix: mounts.key_prefix(name), mount: mounts.mount(name) });
+        }
+        if let Some(dir) = &package.public_routes {
+            let (Some(key_prefix), Some(mount)) = (mounts.public_key_prefix(name), mounts.public_mount(name)) else {
+                return Err(BuildError::RoutePublicDirMissing { package: package.name.clone() });
+            };
+            dirs.push(PackageDir { package, dir, kind: DirKind::Public, key_prefix, mount });
+        }
+    }
+    Ok(dirs)
+}
+
 /// The routes directory of a package, relative to the app through the package's link path: `packages/notes/routes`
 /// (see [`crate::client_packages::dir_under_app`]). The companion of a Rust package may be in a `node_modules` above the
 /// app, where Node's lookup finds it: `../node_modules/<npm>/routes` (see [`crate::client_packages::dir_label`]).
@@ -532,14 +609,15 @@ fn package_label(app: &Path, package: &ClientPackage) -> String {
     }
 }
 
-/// The route files of one package, as `(key, source file)`: the key is `app/<package>/<path under the routes
-/// directory>`, the source is relative to the app through the package's link path (ruling 38). The walk starts at the
-/// canonical form of the directory, so a package that is a link (or a companion in a store) is read, and a link inside
-/// it is refused (fact C1).
+/// The route files of one route directory `routes` of a package, as `(key, source file)`: the key is `<key_prefix>/<path
+/// under the directory>` (`app/a/(app)/notes/x.tsx`, ruling 5 of plan package-mounts), the source is relative to the app
+/// through the package's link path (ruling 38). The walk starts at the canonical form of the directory, so a package that
+/// is a link (or a companion in a store) is read, and a link inside it is refused (fact C1).
 fn package_route_files(
     app: &Path,
     package: &ClientPackage,
     routes: &str,
+    key_prefix: &str,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, String)>, BuildError> {
     let label = routes_label(app, package, routes);
@@ -559,7 +637,7 @@ fn package_route_files(
     }
     Ok(walk_route_files(&root, &label, Some(warnings))?
         .into_iter()
-        .map(|rel| (format!("app/{}/{rel}", package.name), format!("{label}/{rel}")))
+        .map(|rel| (format!("{key_prefix}/{rel}"), format!("{label}/{rel}")))
         .collect())
 }
 
@@ -622,6 +700,20 @@ impl PackageMounts {
     #[must_use]
     pub fn public_mount(&self, package: &str) -> Option<String> {
         self.public_dir.as_deref().map(|dir| format!("{}/{package}", url_of(dir)))
+    }
+
+    /// The key prefix of the routes of `package` in the route table: `app/<dir>/<package>`, or `app/<package>` with no
+    /// `dir` (ruling 5 of plan package-mounts).
+    pub(crate) fn key_prefix(&self, package: &str) -> String {
+        match self.dir.as_deref() {
+            Some(dir) => format!("app/{dir}/{package}"),
+            None => format!("app/{package}"),
+        }
+    }
+
+    /// The key prefix of the public routes of `package`: `app/<publicDir>/<package>`, or `None` with no `publicDir`.
+    pub(crate) fn public_key_prefix(&self, package: &str) -> Option<String> {
+        self.public_dir.as_deref().map(|dir| format!("app/{dir}/{package}"))
     }
 
     /// The URL path (groups removed) of each directory that has one, with its field: the paths that the load compares
@@ -740,16 +832,46 @@ pub fn package_mounts(app: &Path) -> Result<PackageMounts, BuildError> {
 const MOUNT_TARGETS: [ClientTarget; 3] =
     [ClientTarget::Web, ClientTarget::Native(crate::native::Platform::Ios), ClientTarget::Native(crate::native::Platform::Android)];
 
-/// The mounts of `packages` against the files of the shell (rulings 6 and 58): the first conflict, by key order.
-fn check_mounts(shell: &[Candidate], packages: &[(&ClientPackage, String)]) -> Result<(), BuildError> {
-    for (package, label) in packages {
-        if RESERVED_MOUNTS.contains(&package.name.as_str()) {
+/// The segments of a URL path: `/a/notes` → `["a", "notes"]`.
+fn url_segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|segment| !segment.is_empty()).collect()
+}
+
+/// Whether one of two URL paths is the other or below it, by whole segments.
+fn mounts_overlap(a: &[&str], b: &[&str]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The mounts of the route directories `dirs` (each with its label) against the files of the shell and against each other
+/// (rulings 6 and 58 of plan 4e, ruling 5 of plan package-mounts): the first conflict, by key order. The check compares
+/// URL paths, groups left out: a shell route at the mount path or below it is a conflict.
+fn check_mounts(shell: &[Candidate], dirs: &[(PackageDir, String)]) -> Result<(), BuildError> {
+    for (dir, label) in dirs {
+        let first = url_segments(&dir.mount).first().copied().unwrap_or_default();
+        if RESERVED_MOUNTS.contains(&first) {
+            let (name, kind) = (&dir.package.name, dir.kind.text());
             return Err(BuildError::RouteConflictPackage {
-                package: package.name.clone(),
+                package: name.clone(),
                 file: label.clone(),
                 reason: format!(
-                    "is the routes directory of the package {0}, but /{0} is a path of the core; rename the package or remove its routes",
-                    package.name
+                    "is the {kind} directory of the package {name}, but /{first} is a path of the core; rename the package or remove its {kind}"
+                ),
+            });
+        }
+    }
+    // A mount of routes over a mount of public routes (M1 of the review of Task 1): with no `dir` a package `p` mounts at
+    // `/p`, which holds the public pages `/p/<package>` of every package.
+    for (routes, label) in dirs.iter().filter(|(dir, _)| dir.kind == DirKind::Routes) {
+        let at = url_segments(&routes.mount);
+        if let Some((public, _)) =
+            dirs.iter().find(|(dir, _)| dir.kind == DirKind::Public && mounts_overlap(&at, &url_segments(&dir.mount)))
+        {
+            return Err(BuildError::RouteConflictPackage {
+                package: routes.package.name.clone(),
+                file: label.clone(),
+                reason: format!(
+                    "is the routes directory of the package {}, at {}, and the public routes of the package {} are at {}: one mount cannot hold another; rename the package or take another publicDir",
+                    routes.package.name, routes.mount, public.package.name, public.mount
                 ),
             });
         }
@@ -757,12 +879,13 @@ fn check_mounts(shell: &[Candidate], packages: &[(&ClientPackage, String)]) -> R
     let mut shell: Vec<&Candidate> = shell.iter().collect();
     shell.sort_by(|a, b| a.key.cmp(&b.key));
     for found in shell {
-        let first = found.route.split('/').find(|s| !is_group(s)).unwrap_or_default();
-        if packages.iter().any(|(package, _)| package.name == first) {
+        let path: Vec<&str> = found.route.split('/').filter(|segment| !is_group(segment)).collect();
+        if let Some((dir, _)) = dirs.iter().find(|(dir, _)| path.starts_with(&url_segments(&dir.mount))) {
+            let (name, kind) = (&dir.package.name, dir.kind.text());
             return Err(BuildError::RouteConflictPackage {
-                package: first.to_string(),
+                package: name.clone(),
                 file: found.file.clone(),
-                reason: format!("is a route of the shell at /{first}, where the package {first} mounts its routes; move the file"),
+                reason: format!("is a route of the shell at {}, where the package {name} mounts its {kind}; move the file", dir.mount),
             });
         }
     }
@@ -804,7 +927,8 @@ pub(crate) fn scan_routes_for(app: &Path, target: ClientTarget) -> Result<RouteS
     scan_routes_with(app, target, &[])
 }
 
-/// The routes of the shell's `app/` and of each package of `packages` that has `routes`, for `target` (ruling 5).
+/// The routes of the shell's `app/` and of each package of `packages` that has `routes` or `publicRoutes`, for `target`
+/// (ruling 5 of plan 4e), at the mounts of `ferrobase.packageRoutes` (rulings 3 and 5 of plan package-mounts).
 pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[ClientPackage]) -> Result<RouteScan, BuildError> {
     let mut warnings = Vec::new();
     let mut shell = Vec::new();
@@ -821,21 +945,29 @@ pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[Cli
             }
         }
     }
-    let mut mounts = Vec::new();
-    for package in packages {
-        if let Some(routes) = &package.routes {
-            mounts.push((package, routes.as_str(), routes_label(app, package, routes)));
-        }
-    }
-    check_mounts(&every_target, &mounts.iter().map(|(package, _, label)| (*package, label.clone())).collect::<Vec<_>>())?;
-    let outside: BTreeMap<String, PathBuf> = mounts
+    // The one read of `ferrobase.packageRoutes` in this build (C1 of plan package-mounts). With no package that mounts
+    // routes there is nothing to place, so an app with no packages does not read its `package.json` here.
+    let app_mounts = if packages.iter().any(|package| package.routes.is_some() || package.public_routes.is_some()) {
+        package_mounts(app)?
+    } else {
+        PackageMounts::default()
+    };
+    let dirs: Vec<(PackageDir, String)> = package_dirs(packages, &app_mounts)?
+        .into_iter()
+        .map(|dir| {
+            let label = routes_label(app, dir.package, dir.dir);
+            (dir, label)
+        })
+        .collect();
+    check_mounts(&every_target, &dirs)?;
+    let outside: BTreeMap<String, PathBuf> = dirs
         .iter()
-        .filter(|(_, _, label)| label.starts_with(FILE_PREFIX))
-        .map(|(package, _, _)| (package.name.clone(), package.dir.clone()))
+        .filter(|(_, label)| label.starts_with(FILE_PREFIX))
+        .map(|(dir, _)| (dir.package.name.clone(), dir.package.dir.clone()))
         .collect();
     let mut found_all = shell;
-    for (package, routes, _) in &mounts {
-        for (key, file) in package_route_files(app, package, routes, &mut warnings)? {
+    for (dir, _) in &dirs {
+        for (key, file) in package_route_files(app, dir.package, dir.dir, &dir.key_prefix, &mut warnings)? {
             if let Some(found) = candidate(target, key, file, &mut warnings)? {
                 found_all.push(found);
             }
@@ -920,7 +1052,7 @@ pub(crate) fn scan_routes_with(app: &Path, target: ClientTarget, packages: &[Cli
     routes.sort_by(|a, b| (a.pattern.as_bytes(), a.kind, &a.file).cmp(&(b.pattern.as_bytes(), b.kind, &b.file)));
     check_screens(&routes)?;
     warnings.extend(shared_url_warnings(&routes));
-    Ok(RouteScan { routes, warnings, outside })
+    Ok(RouteScan { routes, warnings, outside, mounts: app_mounts })
 }
 
 /// The name of a route's screen in its navigator, as One gives it: a page's route key without a
@@ -1463,7 +1595,7 @@ mod tests {
         assert_eq!(scan.source_of(app.path(), Path::new("app/index.tsx")), app.path().join("app/index.tsx"));
         assert_eq!(route_import(virtual_file), virtual_file);
         assert_eq!(route_import("app/index.tsx"), "./app/index.tsx");
-        let mounts = RouteMounts::of(app.path(), &scan.routes, &[foreign]).unwrap();
+        let mounts = RouteMounts::of(app.path(), &scan.routes, &[foreign], &scan.mounts).unwrap();
         let checked = mounts.check(app.path(), virtual_file, |_| false).unwrap();
         assert_eq!(Path::new(&checked), elsewhere.path().join("routes/index.tsx"));
     }
@@ -1493,10 +1625,10 @@ mod tests {
         let packages = [package(app.path(), "notes", Some("routes"))];
         let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
         std::fs::remove_dir_all(app.path().join("packages/notes/routes")).unwrap();
-        let error = RouteMounts::of(app.path(), &scan.routes, &packages).unwrap_err();
+        let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
         assert!(matches!(&error, BuildError::Io { path, .. } if path == Path::new("packages/notes/routes")), "{error:?}");
         std::fs::remove_dir_all(app.path().join("packages/notes")).unwrap();
-        let error = RouteMounts::of(app.path(), &scan.routes, &packages).unwrap_err();
+        let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
         assert!(matches!(&error, BuildError::Io { path, .. } if path == Path::new("packages/notes")), "{error:?}");
     }
 
@@ -1516,10 +1648,153 @@ mod tests {
         }
     }
 
+    /// Writes `{"ferrobase": {"packageRoutes": <routes>}}` as the `package.json` of `app`.
+    fn with_package_routes(app: &Path, routes: &serde_json::Value) {
+        let json = serde_json::json!({ "ferrobase": { "packageRoutes": routes } });
+        std::fs::write(app.join("package.json"), json.to_string()).unwrap();
+    }
+
+    /// The package `notes` with `routes/` and `public-routes/`.
+    fn notes_with_public(app: &Path) -> ClientPackage {
+        ClientPackage { public_routes: Some("public-routes".into()), ..package(app, "notes", Some("routes")) }
+    }
+
+    /// Review Focus 1 and ruling 5 of plan package-mounts: the mount check compares URL paths with the groups left out,
+    /// for the routes and for the public routes. A shell route at the old mount `/notes` is no conflict once `dir` is set.
+    #[test]
+    fn a_shell_route_at_a_mount_is_a_conflict() {
+        let mounts = serde_json::json!({ "dir": "a/(app)", "publicDir": "p" });
+        let package_files = ["packages/notes/routes/x.tsx", "packages/notes/public-routes/share/[id].tsx"];
+        for (shell, mount, kind) in [
+            ("app/a/(other)/notes.tsx", "/a/notes", "routes"),
+            ("app/a/(app)/notes/y.tsx", "/a/notes", "routes"),
+            ("app/a/notes/_layout.tsx", "/a/notes", "routes"),
+            ("app/p/notes/y.tsx", "/p/notes", "public routes"),
+            ("app/(g)/p/notes.tsx", "/p/notes", "public routes"),
+        ] {
+            let app = app_with(&[&[shell][..], &package_files[..]].concat());
+            with_package_routes(app.path(), &mounts);
+            let error = scan_routes_with(app.path(), ClientTarget::Web, &[notes_with_public(app.path())]).unwrap_err();
+            assert!(
+                matches!(&error, BuildError::RouteConflictPackage { package, file, .. } if package == "notes" && file == shell),
+                "{shell}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "route_conflict_package: {shell} is a route of the shell at {mount}, where the package notes mounts its {kind}; move the file"
+                )
+            );
+        }
+        let app = app_with(
+            &[
+                &["app/notes.tsx", "app/a/notesx.tsx", "app/a/_layout.tsx", "app/a/(app)/_layout.tsx", "app/a/(app)/home.tsx"][..],
+                &["app/p/index.tsx", "app/p/_layout.tsx"][..],
+                &package_files[..],
+            ]
+            .concat(),
+        );
+        with_package_routes(app.path(), &mounts);
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &[notes_with_public(app.path())]).unwrap();
+        let keys: std::collections::BTreeSet<&str> = scan.routes.iter().map(|route| route.key.as_str()).collect();
+        assert!(keys.contains("app/notes.tsx") && keys.contains("app/a/(app)/notes/x.tsx"), "{keys:?}");
+        assert!(keys.contains("app/p/notes/share/[id].tsx"), "{keys:?}");
+        assert_eq!(scan.mounts, PackageMounts { dir: Some("a/(app)".into()), public_dir: Some("p".into()) });
+    }
+
+    /// M1 of the review of Task 1: with no `dir` (or a `dir` of groups only) a package mounts at `/<name>`; a name that
+    /// is the first segment of `publicDir` would hold the public pages of every package below its own mount.
+    #[test]
+    fn a_mount_above_the_public_mounts_is_a_conflict() {
+        for dir in [None, Some("(app)")] {
+            let app = app_with(&["packages/p/routes/x.tsx", "packages/notes/public-routes/y.tsx"]);
+            let mounts = match dir {
+                None => serde_json::json!({ "publicDir": "p" }),
+                Some(dir) => serde_json::json!({ "dir": dir, "publicDir": "p" }),
+            };
+            with_package_routes(app.path(), &mounts);
+            let public = ClientPackage { public_routes: Some("public-routes".into()), ..package(app.path(), "notes", None) };
+            let packages = [package(app.path(), "p", Some("routes")), public.clone()];
+            let error = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap_err();
+            assert!(
+                matches!(&error, BuildError::RouteConflictPackage { package, file, reason }
+                    if package == "p" && file == "packages/p/routes" && reason.contains("/p/notes")),
+                "{dir:?}: {error:?}"
+            );
+            // Twin: another name mounts beside the public pages.
+            let app = app_with(&["packages/q/routes/x.tsx", "packages/notes/public-routes/y.tsx"]);
+            with_package_routes(app.path(), &mounts);
+            let public = ClientPackage { dir: app.path().join("packages/notes"), ..public };
+            assert!(scan_routes_with(app.path(), ClientTarget::Web, &[package(app.path(), "q", Some("routes")), public]).is_ok());
+        }
+    }
+
+    /// Ruling 3: public routes in an app with no `publicDir` stop the build; they never mount with the session layouts.
+    #[test]
+    fn public_routes_need_a_public_dir() {
+        for mounts in [None, Some(serde_json::json!({ "dir": "a/(app)" }))] {
+            let app = app_with(&["packages/notes/routes/x.tsx", "packages/notes/public-routes/y.tsx"]);
+            if let Some(mounts) = &mounts {
+                with_package_routes(app.path(), mounts);
+            }
+            let error = scan_routes_with(app.path(), ClientTarget::Web, &[notes_with_public(app.path())]).unwrap_err();
+            assert_eq!(error.code(), "route_public_dir_missing", "{mounts:?}: {error}");
+            let text = error.to_string();
+            assert!(text.contains("notes") && text.contains("ferrobase.packageRoutes.publicDir"), "{text}");
+            // Twin: with a `publicDir` the same package scans.
+            with_package_routes(app.path(), &serde_json::json!({ "publicDir": "p" }));
+            let scan = scan_routes_with(app.path(), ClientTarget::Web, &[notes_with_public(app.path())]).unwrap();
+            let keys: std::collections::BTreeSet<&str> = scan.routes.iter().map(|route| route.key.as_str()).collect();
+            let expected: std::collections::BTreeSet<&str> = ["app/notes/x.tsx", "app/p/notes/y.tsx"].into();
+            assert_eq!(keys, expected, "{mounts:?}");
+        }
+    }
+
+    /// Ruling 8: each route directory of a package is its own mount. A public route file that became a link to a file of
+    /// `routes/` is outside the directory of its mount; the file of `routes/` itself is not.
+    #[test]
+    fn a_public_route_file_is_checked_against_its_own_directory() {
+        let app = app_with(&["packages/notes/routes/x.tsx", "packages/notes/public-routes/y.tsx"]);
+        with_package_routes(app.path(), &serde_json::json!({ "publicDir": "p" }));
+        let packages = [notes_with_public(app.path())];
+        let mounts = mounts_of(app.path(), &packages);
+        mounts.check(app.path(), "packages/notes/public-routes/y.tsx", not_server).unwrap();
+        mounts.check(app.path(), "packages/notes/routes/x.tsx", not_server).unwrap();
+        let public = app.path().join("packages/notes/public-routes/y.tsx");
+        std::fs::remove_file(&public).unwrap();
+        std::os::unix::fs::symlink(app.path().join("packages/notes/routes/x.tsx"), &public).unwrap();
+        let text = refusal_text(mounts.check(app.path(), "packages/notes/public-routes/y.tsx", not_server));
+        assert!(text.contains("package notes"), "{text}");
+    }
+
+    /// M2 of the review of Task 1: a file in two mounts (`public` a link to `routes`, or one directory by two names on a
+    /// file system that folds case) is refused, by its real path: else the last mount wins, and a page could open as a
+    /// public page with no session layout.
+    #[test]
+    fn a_file_in_two_mounts_is_refused() {
+        let app = app_with(&["packages/notes/routes/x.tsx"]);
+        std::os::unix::fs::symlink(app.path().join("packages/notes/routes"), app.path().join("packages/notes/public")).unwrap();
+        with_package_routes(app.path(), &serde_json::json!({ "dir": "a/(app)", "publicDir": "p" }));
+        let packages = [ClientPackage { public_routes: Some("public".into()), ..package(app.path(), "notes", Some("routes")) }];
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
+        let error = RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::InvalidRouteFile { file, reason }
+                if file == "packages/notes/routes/x.tsx" && reason.contains("packages/notes/public/x.tsx")),
+            "{error:?}"
+        );
+        // Twin: two directories apart.
+        let app = app_with(&["packages/notes/routes/x.tsx", "packages/notes/public-routes/x.tsx"]);
+        with_package_routes(app.path(), &serde_json::json!({ "dir": "a/(app)", "publicDir": "p" }));
+        let packages = [notes_with_public(app.path())];
+        let scan = scan_routes_with(app.path(), ClientTarget::Web, &packages).unwrap();
+        RouteMounts::of(app.path(), &scan.routes, &packages, &scan.mounts).unwrap();
+    }
+
     /// The mounts of the routes of `app` for the packages `packages`.
     fn mounts_of(app: &Path, packages: &[ClientPackage]) -> RouteMounts {
         let scan = scan_routes_with(app, ClientTarget::Web, packages).unwrap();
-        RouteMounts::of(app, &scan.routes, packages).unwrap()
+        RouteMounts::of(app, &scan.routes, packages, &scan.mounts).unwrap()
     }
 
     fn not_server(_: &str) -> bool {
@@ -1586,7 +1861,7 @@ mod tests {
         let packages = [package(&linked, "notes", Some("routes"))];
         let scan = scan_routes_with(&canonical, ClientTarget::Web, &packages).unwrap();
         assert_eq!(files_of(&scan).into_iter().filter(|(key, _)| key.starts_with("app/notes/")).count(), 1, "{:?}", scan.routes);
-        let mounts = RouteMounts::of(&canonical, &scan.routes, &packages).unwrap();
+        let mounts = RouteMounts::of(&canonical, &scan.routes, &packages, &scan.mounts).unwrap();
         assert!(mounts.check(&canonical, "packages/notes/routes/index.tsx", not_server).is_ok());
         // The twin: a directory that is not below the app gets the virtual name of a package outside the app (ruling 49
         // of plan 4e), not a name relative to the app.
@@ -1619,7 +1894,7 @@ mod tests {
         let elsewhere = app_with(&["packages/notes/routes/index.tsx", "packages/notes/secret.tsx", "packages/ghost/routes/index.tsx"]);
         let foreign = package(elsewhere.path(), "notes", Some("routes"));
         let scan = scan_routes_with(app.path(), ClientTarget::Web, std::slice::from_ref(&foreign)).unwrap();
-        let mounts = RouteMounts::of(app.path(), &scan.routes, &[foreign]).unwrap();
+        let mounts = RouteMounts::of(app.path(), &scan.routes, &[foreign], &scan.mounts).unwrap();
         assert!(mounts.check(app.path(), "ferrobase:packages/file/notes/routes/index.tsx", not_server).is_ok());
         for name in [
             "ferrobase:packages/file/ghost/routes/index.tsx",

@@ -183,6 +183,15 @@ pub enum BuildError {
         /// What is wrong with the file: the text after the file name in the message.
         reason: String,
     },
+    /// A package has `client.publicRoutes`, and the app's `package.json` has no `ferrobase.packageRoutes.publicDir` to
+    /// mount them below (ruling 3 of plan package-mounts): a public page must not get the session layouts by accident.
+    #[error(
+        "route_public_dir_missing: the package {package} has client.publicRoutes, but the app's package.json has no ferrobase.packageRoutes.publicDir; add one (\"p\") or remove the public routes"
+    )]
+    RoutePublicDirMissing {
+        /// The package.
+        package: String,
+    },
     /// A native module that a package needs (spec 14.3, ruling 13) is not in the app's `package.json` or is not
     /// installed.
     #[error("native_module_missing: the package {package} needs the native module {module}, which {}", reason.text())]
@@ -1031,6 +1040,7 @@ impl BuildError {
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::RouteConflictPackage { .. } => "route_conflict_package",
+            BuildError::RoutePublicDirMissing { .. } => "route_public_dir_missing",
             BuildError::NativeModuleMissing { .. } => "native_module_missing",
             BuildError::AppPackageJson { .. } => "package_json_invalid",
             BuildError::AppPackageRoutes { .. } => "app_package_routes",
@@ -1172,7 +1182,8 @@ impl BuildError {
             BuildError::RustClientMissing { .. }
             | BuildError::RustClientMoved { .. }
             | BuildError::AppPackageJson { .. }
-            | BuildError::AppPackageRoutes { .. } => {
+            | BuildError::AppPackageRoutes { .. }
+            | BuildError::RoutePublicDirMissing { .. } => {
                 vec![whole(Some("package.json"))]
             }
             BuildError::ServerNodeBuiltin { chain, .. }
@@ -1375,6 +1386,7 @@ mod tests {
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::RouteConflictPackage { package: text(), file: text(), reason: text() },
+            BuildError::RoutePublicDirMissing { package: text() },
             BuildError::NativeModuleMissing { package: text(), module: text(), reason: NativeModuleReason::NotListed },
             BuildError::AppPackageJson { reason: text() },
             BuildError::AppPackageRoutes { field: text(), reason: text() },
@@ -1472,6 +1484,7 @@ mod tests {
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::RouteConflictPackage { .. }
+                | BuildError::RoutePublicDirMissing { .. }
                 | BuildError::NativeModuleMissing { .. }
                 | BuildError::AppPackageJson { .. }
                 | BuildError::AppPackageRoutes { .. }

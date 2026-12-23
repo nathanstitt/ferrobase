@@ -19,6 +19,8 @@ pub struct ClientDirs {
     pub package: String,
     /// `client.routes`, relative to the package directory.
     pub routes: Option<String>,
+    /// `client.publicRoutes`, relative to the package directory: a route file there is a route as one of `routes` is.
+    pub public_routes: Option<String>,
     /// `client.help`, relative to the package directory.
     pub help: Option<String>,
     /// Each settings `component` and each slot entry `module` (a module path in the package, no extension): a lazy import
@@ -238,7 +240,7 @@ fn client_effect(layout: &Layout, package: &str, rest: &[&str], kind: ChangeKind
     };
     let name = folded.last().map_or("", String::as_str);
     let is_route_file = name.ends_with(".ts") || name.ends_with(".tsx");
-    let in_routes = below(&dirs.routes);
+    let in_routes = below(&dirs.routes) || below(&dirs.public_routes);
     let in_help = below(&dirs.help);
     let path = folded.join("/");
     let component = comes_or_goes && dirs.components.iter().any(|component| component_matches(&path, component));
@@ -466,6 +468,7 @@ mod tests {
             client: vec![ClientDirs {
                 package: "notes".into(),
                 routes: Some("routes".into()),
+                public_routes: Some("public-routes".into()),
                 help: Some("help".into()),
                 components: vec!["settings/general".into()],
                 exports: vec![],
@@ -591,6 +594,10 @@ mod tests {
             ("packages/notes/routes/x.tsx", Create, "routes web style"),
             ("packages/notes/routes/x.tsx", Update, "web style"),
             ("packages/notes/routes/x.tsx", Delete, "routes web style"),
+            // A public route file that comes or goes is a new route table, as one of `routes` is.
+            ("packages/notes/public-routes/z.tsx", Create, "routes web style"),
+            ("packages/notes/public-routes/z.tsx", Update, "web style"),
+            ("packages/notes/public-routes/z.tsx", Delete, "routes web style"),
             ("packages/notes/help/a.md", Update, "routes web"),
             ("packages/notes/help/images/a.png", Create, "routes web"),
             ("packages/notes/settings/general.native.tsx", Create, "routes web style"),

@@ -56,13 +56,17 @@ pub use fingerprint::{
 pub use help::{HelpRead, HelpTopic, read_help_topics};
 pub use packages_module::PACKAGES_MODULE;
 
-/// The source of `ferrobase:packages` for `packages` and the help topics `topics` (by package), for the tests of the
-/// crate.
+/// The source of `ferrobase:packages` for `packages`, the help topics `topics` (by package) and the mounts of the app
+/// `mounts`, for the tests of the crate.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[must_use]
-pub fn packages_module_for_tests(packages: &[ClientPackage], topics: &std::collections::BTreeMap<String, Vec<HelpTopic>>) -> String {
-    packages_module::packages_module(packages, topics)
+pub fn packages_module_for_tests(
+    packages: &[ClientPackage],
+    topics: &std::collections::BTreeMap<String, Vec<HelpTopic>>,
+    mounts: &PackageMounts,
+) -> String {
+    packages_module::packages_module(packages, topics, mounts)
 }
 
 /// The source of the help module of `topic` of the package `package` (help directory `help`, image files `image_files`
