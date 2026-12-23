@@ -416,6 +416,7 @@ mod fake {
     use std::sync::{Mutex, PoisonError};
 
     use serde_json::Value;
+    use tokio::sync::watch;
 
     use super::{
         Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, all_or_refused, answer_name, capped, is_lookup_name, normal_name,
@@ -440,10 +441,13 @@ mod fake {
     /// with no entry is `NxDomain`; a name of the table with no entry of the kind, and an empty list, are `NoRecords`. A
     /// `fail` entry is the answer of each kind of the name: `timeout`, `nxdomain`, `no_records`, `failed`
     /// (`Failed("fake")`), `dnssec_bogus` (`Failed("dns_dnssec_bogus")`) or `nsec` (`Failed("dns_nsec")`).
+    ///
+    /// An A lookup of a name of [`FakeDns::hold_a`] waits until the test sends its answer.
     #[derive(Debug)]
     pub struct FakeDns {
         answers: BTreeMap<(&'static str, String), Answer>,
         fails: BTreeMap<String, DnsError>,
+        held: BTreeMap<String, watch::Receiver<Option<Vec<Ipv4Addr>>>>,
         queries: Mutex<Vec<(String, String)>>,
     }
 
@@ -478,7 +482,16 @@ mod fake {
                     answers.insert((kind, key), answer_of(kind, value).map_err(at)?);
                 }
             }
-            Ok(FakeDns { answers, fails, queries: Mutex::new(Vec::new()) })
+            Ok(FakeDns { answers, fails, held: BTreeMap::new(), queries: Mutex::new(Vec::new()) })
+        }
+
+        /// Holds the A lookup of `name`: the lookup waits until the test sends `Some(addresses)` on the returned sender.
+        /// A sender that the test keeps and never uses gives a lookup that never ends. A dropped sender with no answer
+        /// gives `Failed("fake")`; an empty list gives `NoRecords`.
+        pub fn hold_a(&mut self, name: &str) -> watch::Sender<Option<Vec<Ipv4Addr>>> {
+            let (answer, held) = watch::channel(None);
+            self.held.insert(normal_name(name), held);
+            answer
         }
 
         /// Each query so far, in order: the kind (`mx`) and the name in the normal form (an IP address for `ptr`).
@@ -591,7 +604,18 @@ mod fake {
         }
 
         fn a(&self, name: &str) -> DnsFuture<'_, Vec<Ipv4Addr>> {
-            let answer = self.lookup("a", normal_name(name), |answer| if let Answer::A(found) = answer { Some(found) } else { None });
+            let name = normal_name(name);
+            if let Some(held) = self.held.get(&name) {
+                self.queries.lock().unwrap_or_else(PoisonError::into_inner).push(("a".to_string(), name));
+                let mut held = held.clone();
+                return Box::pin(async move {
+                    match held.wait_for(Option::is_some).await {
+                        Ok(answer) => capped(answer.clone().into_iter().flatten()),
+                        Err(_) => Err(DnsError::Failed("fake".to_string())),
+                    }
+                });
+            }
+            let answer = self.lookup("a", name, |answer| if let Answer::A(found) = answer { Some(found) } else { None });
             Box::pin(std::future::ready(answer))
         }
 

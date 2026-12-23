@@ -5,6 +5,7 @@
 
 pub mod auth_results;
 pub mod dns;
+pub mod dnsbl;
 pub mod extract;
 pub mod folders;
 pub mod follower;

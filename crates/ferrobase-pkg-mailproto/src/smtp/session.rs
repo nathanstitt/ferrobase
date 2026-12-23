@@ -14,9 +14,13 @@
 //! CRLF-strict: only a line `.\r\n` after a line that ends in `\r\n` ends the data, so `.\n` and `\n.\r\n` do not (SMTP
 //! smuggling; ruling 5).
 //!
-//! `RCPT` checks each recipient in the order of ruling 10 ([`RcptRefusal`]): the recipient limit, the DNSBL listing
-//! (Task 5 fills it), the routing, and the quota of the mailboxes that the recipient reaches. In this part of the plan,
-//! `DATA` and `BDAT` read and drop their bytes and answer `554 5.3.0` (Task 6 replaces both).
+//! `RCPT` checks each recipient in the order of ruling 10 ([`RcptRefusal`]): the recipient limit, the DNSBL listing,
+//! the routing, and the quota of the mailboxes that the recipient reaches. In this part of the plan, `DATA` and `BDAT`
+//! read and drop their bytes and answer `554 5.3.0` (Task 6 replaces both).
+//!
+//! The DNSBL lookups of the client address start at the first accepted `MAIL FROM` of the connection, and the first
+//! `RCPT` waits for them (ruling 11, [`crate::dnsbl`]). Their answer holds for each later transaction of the connection,
+//! also after `STARTTLS`: the client address does not change.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -36,9 +40,11 @@ use crate::ids::{ClockIds, RowIds};
 use crate::instance::MailInstance;
 use ferrobase_packages::package_data::DataError;
 
+use crate::dnsbl::{DnsblLookup, DnsblResult};
 use crate::model::Verdict;
 use crate::quota::{QuotaRoom, room};
-use crate::route::{Recipient, RouteError, resolve, targets};
+use crate::route::{Recipient, RouteError, is_role_address, resolve, targets};
+use crate::settings::DnsblAction;
 
 /// The reply to `STARTTLS` before the handshake (RFC 3207).
 const TLS_GO: &[u8] = b"220 2.0.0 Ready to start TLS\r\n";
@@ -135,6 +141,19 @@ pub struct SmtpSession {
     id: String,
     /// The replies that are not written yet.
     out: Vec<u8>,
+    /// The DNSBL lookups of the client address.
+    dnsbl: DnsblState,
+}
+
+/// The DNSBL lookups of a session (ruling 11).
+#[derive(Debug)]
+enum DnsblState {
+    /// Before the first accepted `MAIL FROM`.
+    NotStarted,
+    /// The lookups run.
+    Running(DnsblLookup),
+    /// The answer.
+    Done(DnsblResult),
 }
 
 impl std::fmt::Debug for SmtpSession {
@@ -172,7 +191,7 @@ impl SmtpSession {
     pub fn new(inst: Arc<MailInstance>, conn: Conn, mode: SessionMode) -> SmtpSession {
         let limits = SessionLimits::of(&inst.settings);
         let id = ClockIds::new(inst.cx.clock()).new_id().unwrap_or_else(|_| "unknown".to_string());
-        SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new() }
+        SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new(), dnsbl: DnsblState::NotStarted }
     }
 
     /// Runs to QUIT, the idle limit, a protocol close or the stop.
@@ -408,24 +427,57 @@ impl SmtpSession {
             client: self.conn.peer().ip(),
             tls: self.conn.tls().cloned(),
             size_hint: (size > 0).then_some(size),
+            dnsbl: DnsblResult::default(),
         };
         let eight_bit = from.flags & MAIL_BODY_8BITMIME != 0;
         let smtp_utf8 = from.flags & MAIL_SMTPUTF8 != 0;
         self.transaction = Some(Transaction { envelope, eight_bit, smtp_utf8 });
+        self.start_dnsbl();
         self.answer(&codec::SENDER_OK)
+    }
+
+    /// Starts the DNSBL lookups of the client address at the first accepted `MAIL FROM` (ruling 11). With no zone there
+    /// is no lookup.
+    fn start_dnsbl(&mut self) {
+        if !matches!(self.dnsbl, DnsblState::NotStarted) {
+            return;
+        }
+        self.dnsbl = if self.inst.dnsbl.has_zones() {
+            DnsblState::Running(self.inst.dnsbl.start(self.conn.peer().ip(), self.inst.dnsbl_wait()))
+        } else {
+            DnsblState::Done(DnsblResult::default())
+        };
+    }
+
+    /// The answer of the DNSBL lookups: the first call after the start waits for them, in their bound.
+    async fn dnsbl_result(&mut self) -> DnsblResult {
+        let state = std::mem::replace(&mut self.dnsbl, DnsblState::NotStarted);
+        let result = match state {
+            DnsblState::Running(lookup) => lookup.finish().await,
+            DnsblState::Done(result) => result,
+            DnsblState::NotStarted => DnsblResult::default(),
+        };
+        self.dnsbl = DnsblState::Done(result.clone());
+        result
     }
 
     /// `RCPT TO`: inside a transaction, with no parameter (`offered`). The checks of ruling 10 run in order
     /// ([`SmtpSession::check_recipient`]); an accepted recipient is added to the envelope, so the envelope never holds
     /// more than `maxRecipients` recipients.
     async fn rcpt(&mut self, path: RcptPath, offered: bool) -> Then {
-        let Some(transaction) = self.transaction.as_ref() else { return self.answer(&codec::BAD_SEQUENCE) };
+        if self.transaction.is_none() {
+            return self.answer(&codec::BAD_SEQUENCE);
+        }
         if !offered {
             return self.answer(&codec::UNKNOWN_PARAMETER);
         }
+        let dnsbl = self.dnsbl_result().await;
+        let Some(transaction) = self.transaction.as_mut() else { return self.answer(&codec::BAD_SEQUENCE) };
         let count = transaction.envelope.rcpts.len();
         let add = transaction.envelope.size_hint.unwrap_or(0);
-        match self.check_recipient(&path, count, add).await {
+        let listed = dnsbl.listed.first().cloned();
+        transaction.envelope.dnsbl = dnsbl;
+        match self.check_recipient(&path, count, add, listed).await {
             Ok(recipient) => {
                 if let Some(transaction) = self.transaction.as_mut() {
                     transaction.envelope.rcpts.push((path.text().to_string(), recipient));
@@ -437,12 +489,13 @@ impl SmtpSession {
     }
 
     /// The checks of ruling 10 for one recipient of a transaction that has `count` recipients, for a message of `add`
-    /// bytes (the `SIZE` of `MAIL FROM`, 0 with none): the limit, the DNSBL listing, the routing, then the quota.
-    async fn check_recipient(&self, path: &RcptPath, count: usize, add: u64) -> Result<Recipient, RcptRefusal> {
+    /// bytes (the `SIZE` of `MAIL FROM`, 0 with none), from a client that the DNSBL zone `listed` lists (the first
+    /// zone of the settings that lists it): the limit, the DNSBL listing, the routing, then the quota.
+    async fn check_recipient(&self, path: &RcptPath, count: usize, add: u64, listed: Option<String>) -> Result<Recipient, RcptRefusal> {
         if count >= self.limits.max_recipients {
             return Err(RcptRefusal::TooMany);
         }
-        if let Some(refusal) = self.listing(path) {
+        if let Some(refusal) = self.listing(path, listed) {
             return Err(refusal);
         }
         let recipient = self.route(path).await?;
@@ -451,9 +504,20 @@ impl SmtpSession {
         Ok(recipient)
     }
 
-    /// The DNSBL step of ruling 10 (2). Task 5 fills it; until then no client is listed.
-    fn listing(&self, _path: &RcptPath) -> Option<RcptRefusal> {
-        None
+    /// The DNSBL step of ruling 10 (2): with `dnsbl.action = reject`, a client that the zone `listed` lists is refused,
+    /// except for `postmaster@` and `abuse@` (and a sub-address of one, as `route::resolve` reads it) and the bare
+    /// `<Postmaster>` (spec 12.3). The exemption does not check the domain: the routing step after it refuses a
+    /// domain that is not ours as relay.
+    fn listing(&self, path: &RcptPath, listed: Option<String>) -> Option<RcptRefusal> {
+        if self.inst.settings.dnsbl_action != DnsblAction::Reject {
+            return None;
+        }
+        let zone = listed?;
+        let exempt = match path {
+            RcptPath::Bare(local) => local.eq_ignore_ascii_case("postmaster"),
+            RcptPath::Address(address) => is_role_address(address, &self.inst.settings),
+        };
+        if exempt { None } else { Some(RcptRefusal::Listed { zone }) }
     }
 
     /// The routing of `path` (ruling 10 (3)). A bare `<Postmaster>` in any case (RFC 5321 4.5.1) is `Admins`; another
@@ -643,11 +707,11 @@ impl SmtpSession {
             log_end(&self.inst, &self.id, reason);
             return Err(());
         }
-        let SmtpSession { inst, conn, mode, limits, id, .. } = self;
+        let SmtpSession { inst, conn, mode, limits, id, dnsbl, .. } = self;
         match tokio::time::timeout(limits.idle, conn.start_tls(TLS_GO)).await {
             // A new reply buffer: no reply of the plain part reaches the TLS part, also when a later change does not
-            // flush first (RFC 3207 4.2).
-            Ok(Ok(conn)) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new() }),
+            // flush first (RFC 3207 4.2). The DNSBL lookups are of the client address, which TLS does not change.
+            Ok(Ok(conn)) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out: Vec::new(), dnsbl }),
             Ok(Err(error)) => {
                 tracing::debug!(event = "mail_smtp_tls_failed", id = id.as_str(), error = %error, "a STARTTLS handshake failed");
                 log_end(&inst, &id, "tls_failed");

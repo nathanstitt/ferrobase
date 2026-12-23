@@ -21,13 +21,14 @@ use std::sync::Arc;
 
 use ferrobase_data::{Row, Value, test_id};
 use ferrobase_listen::{ConnThrottle, ListenLimits, Listener, TlsMode};
-use ferrobase_pkg_mailproto::MailInstance;
+use ferrobase_pkg_mailproto::dns::Dns;
 use ferrobase_pkg_mailproto::model::{SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::route::targets;
 use ferrobase_pkg_mailproto::smtp::session::RcptRefusal;
 use ferrobase_pkg_mailproto::smtp::{Envelope, InboundHandler};
 use ferrobase_pkg_mailproto::store::deliver::{CopyTarget, StateTarget};
 use ferrobase_pkg_mailproto::test_support::{MANAGER_ROLES, MailHarness, SmtpClient};
+use ferrobase_pkg_mailproto::{MailInstance, MailSettings};
 use tokio::sync::watch;
 
 const DOMAINS: &str = "mailproto/domains";
@@ -52,11 +53,11 @@ fn row(fields: &[(&str, Value)]) -> Row {
 }
 
 /// The harness, the instance, the listener and the ids of the fixture.
-struct Fx {
-    h: MailHarness,
-    inst: Arc<MailInstance>,
+pub(crate) struct Fx {
+    pub(crate) h: MailHarness,
+    pub(crate) inst: Arc<MailInstance>,
     _listener: Listener,
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
     /// The stop watch of the owner: it never turns true.
     _stop: watch::Sender<bool>,
     ann: String,
@@ -68,6 +69,16 @@ struct Fx {
 /// The fixture of the module text with `settings` and the manager roles `managers`. With `ann_box` false, ann (the one
 /// admin) has no personal mailbox and no address.
 async fn fixture_with(settings: &[(&str, &str)], managers: &[&str], ann_box: bool) -> Fx {
+    fixture_on(settings, managers, ann_box, None).await
+}
+
+/// The fixture of the module text with `settings`, the default manager roles and the resolver `dns` (tests/dnsbl.rs).
+pub(crate) async fn fixture_dns(settings: &[(&str, &str)], dns: Arc<dyn Dns>) -> Fx {
+    fixture_on(settings, MANAGER_ROLES, true, Some(dns)).await
+}
+
+/// The fixture of [`fixture_with`]; with `dns`, the instance uses that resolver in place of the one of the settings.
+async fn fixture_on(settings: &[(&str, &str)], managers: &[&str], ann_box: bool, dns: Option<Arc<dyn Dns>>) -> Fx {
     let h = MailHarness::start_with_managers(settings, managers).await;
     let system = h.system();
     let insert = |collection: &str, fields: &[(&str, Value)]| {
@@ -124,7 +135,10 @@ async fn fixture_with(settings: &[(&str, &str)], managers: &[&str], ann_box: boo
         ADDRESSES,
         &[("id", text(&test_id("a-lonely"))), ("local_part", text("lonely")), ("domain", text(&a)), ("group_id", text(&test_id("lonely")))],
     );
-    let inst = MailInstance::of_context(h.cx()).expect("an instance");
+    let inst = match dns {
+        Some(dns) => MailInstance::new(Arc::clone(h.cx()), MailSettings::from_context(h.cx()).expect("the settings"), dns),
+        None => MailInstance::of_context(h.cx()).expect("an instance"),
+    };
     let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = socket.local_addr().expect("the address");
     let (stop, stopping) = watch::channel(false);
@@ -147,7 +161,7 @@ async fn fixture(settings: &[(&str, &str)]) -> Fx {
 
 impl Fx {
     /// A client after `EHLO c.test` and `MAIL FROM:<x@b.test>` with `params` after the address.
-    async fn in_transaction(&self, params: &str) -> SmtpClient {
+    pub(crate) async fn in_transaction(&self, params: &str) -> SmtpClient {
         let mut client = SmtpClient::connect(self.addr).await;
         assert_eq!(client.reply().await.0, 220, "the greeting");
         assert_eq!(ask(&mut client, "EHLO c.test\r\n").await.0, 250, "EHLO");
@@ -164,7 +178,7 @@ impl Fx {
     }
 
     /// The envelopes of the transactions whose data ended.
-    fn envelopes(&self) -> Vec<Envelope> {
+    pub(crate) fn envelopes(&self) -> Vec<Envelope> {
         self.inst.smtp_envelopes().borrow().clone()
     }
 
@@ -181,23 +195,23 @@ impl Fx {
 }
 
 /// Sends `line` and gives the reply.
-async fn ask(client: &mut SmtpClient, line: &str) -> (u16, String) {
+pub(crate) async fn ask(client: &mut SmtpClient, line: &str) -> (u16, String) {
     client.send(line.as_bytes()).await;
     client.reply().await
 }
 
 /// The code and the enhanced status code of a reply (its text up to the first space).
-fn codes(reply: &(u16, String)) -> (u16, &str) {
+pub(crate) fn codes(reply: &(u16, String)) -> (u16, &str) {
     (reply.0, reply.1.split(' ').next().unwrap_or_default())
 }
 
 /// The reply to `RCPT TO:<address>`.
-async fn rcpt(client: &mut SmtpClient, address: &str) -> (u16, String) {
+pub(crate) async fn rcpt(client: &mut SmtpClient, address: &str) -> (u16, String) {
     ask(client, &format!("RCPT TO:<{address}>\r\n")).await
 }
 
 /// Ends the transaction of `client` with `DATA` and a short message (`554 5.3.0` in this part of the plan).
-async fn end_data(client: &mut SmtpClient) {
+pub(crate) async fn end_data(client: &mut SmtpClient) {
     assert_eq!(ask(client, "DATA\r\n").await.0, 354, "DATA");
     assert_eq!(codes(&ask(client, "Subject: x\r\n\r\nbody\r\n.\r\n").await), (554, "5.3.0"), "the end of the data");
 }

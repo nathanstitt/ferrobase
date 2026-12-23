@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::dns::{Dns, dns_of};
+use crate::dnsbl::Dnsbl;
 use crate::extract::job::ExtractCounts;
 use crate::follower::{EVENTS, FollowCounts, FollowEvent, FollowTask, run_follower, run_task};
 use crate::reconcile::{ReconcileGate, ReconcileReason, reconcile};
@@ -32,6 +33,12 @@ pub struct MailInstance {
     pub settings: Arc<MailSettings>,
     /// The DNS resolver (spec 12.6).
     pub dns: Arc<dyn Dns>,
+    /// The DNSBL client of `dnsbl.zones` on [`MailInstance::dns`] (spec 12.3).
+    pub dnsbl: Dnsbl,
+    /// A test seam (feature `test-support`): the bound of the DNSBL wait of the sessions, in place of
+    /// [`crate::dnsbl::WAIT`].
+    #[cfg(feature = "test-support")]
+    dnsbl_wait: Mutex<Option<Duration>>,
     /// The ids of new messages whose attachment text is to be extracted (ruling 6). Each `store_copy` caller sends the id.
     pub extract_queue: mpsc::Sender<String>,
     /// The receiver of [`MailInstance::extract_queue`], until the extraction task takes it (Task 12).
@@ -138,10 +145,14 @@ impl MailInstance {
         let (extract_queue, extract_jobs) = mpsc::channel(EXTRACT_QUEUE);
         let (stop, _) = watch::channel(false);
         let (passes, _) = watch::channel(0);
+        let dnsbl = Dnsbl::new(Arc::clone(&dns), settings.dnsbl_zones.clone());
         Arc::new(MailInstance {
             cx,
             settings: Arc::new(settings),
             dns,
+            dnsbl,
+            #[cfg(feature = "test-support")]
+            dnsbl_wait: Mutex::default(),
             extract_queue,
             extract_jobs: Mutex::new(Some(extract_jobs)),
             stop,
@@ -370,6 +381,23 @@ impl MailInstance {
     #[cfg(feature = "test-support")]
     pub fn set_quota_fault(&self, fault: QuotaFault) {
         *self.quota_fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+    }
+
+    /// Sets the test seam of the DNSBL wait (feature `test-support`): the sessions that start their lookups after this
+    /// call wait at most `wait` for all the zones together.
+    #[cfg(feature = "test-support")]
+    pub fn set_dnsbl_wait(&self, wait: Duration) {
+        *self.dnsbl_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(wait);
+    }
+
+    /// The bound of the DNSBL wait of a session: [`crate::dnsbl::WAIT`], or the value of the test seam (feature
+    /// `test-support`).
+    pub(crate) fn dnsbl_wait(&self) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(wait) = *self.dnsbl_wait.lock().unwrap_or_else(PoisonError::into_inner) {
+            return wait;
+        }
+        crate::dnsbl::WAIT
     }
 
     /// Whether the test seam makes the quota read of `mailbox` fail (feature `test-support`; else `false`).

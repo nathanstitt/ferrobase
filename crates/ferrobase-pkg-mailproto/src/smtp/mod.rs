@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use ferrobase_listen::TlsInfo;
 
+use crate::dnsbl::DnsblResult;
 use crate::route::Recipient;
 use crate::settings::MailSettings;
 
@@ -83,6 +84,9 @@ pub struct Envelope {
     pub tls: Option<TlsInfo>,
     /// The `SIZE` parameter of `MAIL FROM`; `None` when the client sent none (or `SIZE=0`).
     pub size_hint: Option<u64>,
+    /// The DNSBL zones that list [`Envelope::client`] (ruling 11), set at the first `RCPT`. With `dnsbl.action = score`
+    /// the filter adds `dnsbl.score` for a listing (ruling 14).
+    pub dnsbl: DnsblResult,
 }
 
 impl Envelope {

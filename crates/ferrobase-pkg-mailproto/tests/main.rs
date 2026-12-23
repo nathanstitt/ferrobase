@@ -5,6 +5,7 @@ mod auth_spike;
 mod decl;
 mod deliver;
 mod dns;
+mod dnsbl;
 mod extract;
 mod follow;
 mod http;
