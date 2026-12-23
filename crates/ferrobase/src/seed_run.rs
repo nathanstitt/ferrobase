@@ -819,7 +819,8 @@ async fn create_user_of(
                 password_hash: None,
                 invite: None,
             };
-            ops::user_create(auth, &Actor::System, create).await.map_err(|error| refusal(&error))?.user
+            // The seat check of the app sees the kind `seed`; a refusal keeps its code (`seat_refused`, `seat_check_failed`).
+            ops::user_create_as(auth, &Actor::System, create, ferrobase_data::SeatKind::Seed).await.map_err(|error| refusal(&error))?.user
         }
         Some(found) => {
             let owner_id = found.id.clone();
