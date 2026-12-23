@@ -12,6 +12,7 @@ pub mod ids;
 pub mod instance;
 pub mod members;
 pub mod model;
+mod offboard;
 pub mod quota;
 pub mod reconcile;
 pub mod registries;
@@ -30,8 +31,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
+use ferrobase_data::{OffboardCounts, OffboardError};
 use ferrobase_listen::{Conn, Handler, ListenLimits, Listener};
 use ferrobase_packages::manifest::ConfigType;
+use ferrobase_packages::offboard::OffboardContext;
+use ferrobase_packages::package_data::DataError;
 use ferrobase_packages::rust::{AuditDecl, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext,
@@ -41,6 +45,7 @@ use tokio::io::AsyncWriteExt as _;
 use extract::adapter::ExtractAdapter;
 use extract::job::start_extract_task;
 pub use instance::MailInstance;
+pub use offboard::{TARGET_GUEST, TARGET_NO_MAILBOX};
 pub use registries::{BEFORE_SEND, DELIVERED, EXTRACT, FILTERS};
 pub use settings::{MailSettings, SettingError};
 
@@ -365,5 +370,24 @@ impl RustPackage for Mail {
 
     fn registry_types(&self) -> Option<&'static str> {
         Some(include_str!("../mailproto-registries.d.ts"))
+    }
+
+    /// Hands over or closes the leaver's addresses and sole-owned shared mailboxes (plan offboard, D6). The ids of new
+    /// rows come from the clock of the instance that the start made: a package that did not start has no step.
+    fn offboard(&self, cx: &mut OffboardContext<'_, '_>) -> Result<OffboardCounts, OffboardError> {
+        offboard::run(cx, &InstanceIds(self))
+    }
+}
+
+/// The ids of the new rows of the offboard step: of the clock of the instance that the start made. Each id reads the
+/// instance, so a step that makes no row needs none.
+struct InstanceIds<'a>(&'a Mail);
+
+impl ids::RowIds for InstanceIds<'_> {
+    fn new_id(&self) -> Result<String, DataError> {
+        let Some(instance) = self.0.made.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+            return Err(DataError::Storage("the package has no instance for the ids of new rows".to_string()));
+        };
+        ids::ClockIds::new(instance.context().clock()).new_id()
     }
 }
