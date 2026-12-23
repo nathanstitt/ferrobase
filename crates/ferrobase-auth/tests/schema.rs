@@ -216,6 +216,33 @@ fn install_repairs_its_objects() {
     assert_eq!(texts(&db), wanted);
 }
 
+/// The plan of the read by managers, Task 1: an `_auth_events` of the older shape (no `subject_superuser`) stops
+/// `install` with `storage`; no `ALTER TABLE` adds the column. The positive control: a new database installs.
+#[test]
+fn an_older_events_table_stops_install() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(dir.path());
+    raw(
+        &db,
+        "CREATE TABLE \"_auth_events\" (\"id\" INTEGER PRIMARY KEY, \"at\" INTEGER NOT NULL, \"event\" TEXT NOT NULL, \
+         \"user\" TEXT, \"actor\" TEXT, \"session\" TEXT, \"api_token\" TEXT, \"ip\" TEXT NOT NULL, \
+         \"user_agent\" TEXT NOT NULL, \"detail\" TEXT NOT NULL) STRICT"
+            .into(),
+    )
+    .expect("the older table");
+    let error = install(&db).expect_err("an older _auth_events stops install");
+    assert_eq!(error.code, "storage", "{error:?}");
+    assert!(
+        error.message.contains("the table _auth_events has an older shape (no subject_superuser); start with a new data directory"),
+        "{error:?}"
+    );
+    let columns = columns(&db, "_auth_events");
+    assert!(!columns.iter().any(|(name, _, _)| name == "subject_superuser"), "no column is added: {columns:?}");
+    let fresh = ferrobase_testlog::private_tempdir();
+    let (db, _) = open_bare(fresh.path());
+    install(&db).expect("a new database installs");
+}
+
 /// Review 8, item 5: a trigger on a private table that `install` does not list (a migration made it before the guard,
 /// probe T2 of the review) is dropped at the next `install`: it would run with the rights of each auth write. A
 /// trigger on an app table stays (the positive control).
@@ -472,7 +499,7 @@ const USER_TABLES: &[(&str, &str, &str)] = &[
     ),
     user_table!("_oauth_flows", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13"),
     user_table!("_impersonation_commits", "?1, ?2, ?3, ?4, ?5"),
-    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10"),
+    user_table!("_auth_events", "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11"),
 ];
 
 /// The columns of a table: (name, declared type, not null).

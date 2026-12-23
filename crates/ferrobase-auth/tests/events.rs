@@ -4,9 +4,11 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    events::EVENTS,
+    Actor,
+    events::{EVENTS, EventFields, Source, record},
     test_support::{Reply, SettingsPatch, TestAuth, TestEvent},
 };
+use ferrobase_data::WriteError;
 use serde_json::{Value, json};
 
 use crate::log_lines::test_log;
@@ -257,4 +259,91 @@ async fn the_unknown_name_log_line_has_its_own_label() {
     let logged = lines.text();
     assert!(logged.contains("an unknown name"), "{logged}");
     assert!(!lines.all_text().contains(&throttle), "the log line holds the hash of the throttle maps");
+}
+
+const CLI: Actor = Actor::Cli { uid: 0 };
+
+/// The `subject_superuser` values of the rows of `event` about `user`, the oldest first.
+fn marks(auth: &TestAuth, event: &str, user: Option<&str>) -> Vec<i64> {
+    let (event, user) = (event.to_string(), user.map(str::to_string));
+    auth.database()
+        .auth_read(move |conn| {
+            conn.prepare("SELECT subject_superuser FROM _auth_events WHERE event = ?1 AND user IS ?2 ORDER BY id")?
+                .query_map(rusqlite::params![event, user], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+        })
+        .expect("the marks")
+}
+
+/// One row of `event` about `user`, written with `record` in its own write.
+async fn record_about(auth: &TestAuth, event: &'static str, user: Option<&str>) {
+    let (db, user) = (auth.database().clone(), user.map(str::to_string));
+    ferrobase_spawn::spawn_blocking(move || {
+        db.system_write(Vec::new(), move |tx| {
+            let fields = EventFields {
+                at: 1,
+                user: user.as_deref(),
+                actor: None,
+                session: None,
+                api_token: None,
+                source: &Source::default(),
+                detail: json!({}),
+            };
+            record(tx, event, fields).map_err(|error| WriteError::Storage(error.message))
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the write");
+}
+
+/// The plan of the read by managers, Task 1: a row about a superuser has `subject_superuser` 1; a row about a member,
+/// and a row with no subject, have 0.
+#[tokio::test]
+async fn a_row_about_a_superuser_is_marked() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let member = auth.make_user("member").await;
+    record_about(&auth, "user.renamed", Some(&root.id)).await;
+    record_about(&auth, "user.renamed", Some(&member.id)).await;
+    record_about(&auth, "mfa.required_changed", None).await;
+    assert_eq!(marks(&auth, "user.renamed", Some(&root.id)), [1], "about a superuser");
+    assert_eq!(marks(&auth, "user.renamed", Some(&member.id)), [0], "about a member");
+    assert_eq!(marks(&auth, "mfa.required_changed", None), [0], "no subject");
+}
+
+/// The delete of a superuser sets `superuser` false before its `user.deleted` row is written; the row has 1 all the
+/// same (the change row `superuser_removed` of the same transaction).
+#[tokio::test]
+async fn the_rows_of_a_superuser_delete_are_marked() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let _root = auth.make_superuser().await;
+    let gone = auth.make_superuser().await;
+    let (service, id) = (auth.auth().clone(), gone.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &CLI, &id))
+        .await
+        .expect("the delete ends")
+        .expect("the delete");
+    assert_eq!(marks(&auth, "user.deleted", Some(&gone.id)), [1]);
+}
+
+/// A demotion writes `user.superuser_changed` after the update of `users`: the row has 1. After the change worker has
+/// drained `_auth_changes`, a row about the demoted user has 0.
+#[tokio::test]
+async fn a_demotion_marks_its_own_transaction() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let _root = auth.make_superuser().await;
+    let demoted = auth.make_superuser().await;
+    let (service, id) = (auth.auth().clone(), demoted.id.clone());
+    ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_set_superuser(&service, &CLI, &id, false))
+        .await
+        .expect("the demotion ends")
+        .expect("the demotion");
+    assert_eq!(marks(&auth, "user.superuser_changed", Some(&demoted.id)), [1], "the row of the demotion");
+    auth.user_changes_settled().await;
+    let left: i64 =
+        auth.database().auth_read(|conn| conn.query_row("SELECT count(*) FROM _auth_changes", [], |row| row.get(0))).expect("a count");
+    assert_eq!(left, 0, "the change worker drained _auth_changes");
+    record_about(&auth, "user.renamed", Some(&demoted.id)).await;
+    assert_eq!(marks(&auth, "user.renamed", Some(&demoted.id)), [0], "a row after the demotion and the drain");
 }
