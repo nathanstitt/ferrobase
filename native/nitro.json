@@ -12,7 +12,18 @@
         ],
         "androidCxxLibName": "FerrobaseNative"
     },
-    "autolinking": {},
+    "autolinking": {
+        "FerrobaseDownload": {
+            "ios": {
+                "language": "swift",
+                "implementationClassName": "HybridFerrobaseDownload"
+            },
+            "android": {
+                "language": "kotlin",
+                "implementationClassName": "HybridFerrobaseDownload"
+            }
+        }
+    },
     "ignorePaths": [
         "**/node_modules"
     ]

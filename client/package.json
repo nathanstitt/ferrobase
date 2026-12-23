@@ -30,7 +30,11 @@
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"
         },
-        "./vite": "./src/vite.ts"
+        "./vite": "./src/vite.ts",
+        "./ferrobase-download": {
+            "react-native": "./src/ferrobase-download.native.ts",
+            "default": "./src/ferrobase-download.ts"
+        }
     },
     "imports": {
         "#dev-server": {

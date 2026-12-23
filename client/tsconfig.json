@@ -18,5 +18,5 @@
     // The server code of the harness fixture and of the rpc fixture imports `ferrobase:server`, which only an app with
     // generated types has. The fixture of the vite plugin imports `@t/cal/api?optional`, which only the test's copy of
     // the app resolves.
-    "exclude": ["tests/fixtures/server", "tests/fixtures/harness", "tests/fixtures/rpc", "tests/fixtures/vite-optional", "src/updates.native.ts"]
+    "exclude": ["tests/fixtures/server", "tests/fixtures/harness", "tests/fixtures/rpc", "tests/fixtures/vite-optional", "src/updates.native.ts", "src/ferrobase-download.native.ts"]
 }

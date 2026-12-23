@@ -2,7 +2,11 @@
 
 The native modules of Ferrobase for Android and iOS. Each module is a Nitro hybrid object (Nitro 0.37.1, the version that One 2.24.0 bundles). An app adds this package next to `@ferrobase/client`. The JS API is in `@ferrobase/client`.
 
-The package has no modules yet.
+The modules:
+
+| Module | What it does |
+|---|---|
+| `FerrobaseDownload` | A foreground download (GET) to a file below the cache or the documents directory of the app (Android: `cacheDir` and `filesDir`). Our code follows the redirects; no cookies |
 
 ## Layout
 
@@ -65,6 +69,12 @@ cd native/codegen && pnpm install --frozen-lockfile
 
 ```sh
 node --test native/scripts/
+```
+
+The pure rules of the Kotlin modules (`android/src/main/java/**/*Rules.kt`, with no Android or OkHttp import) have JVM unit tests in `android/rules-test/`. They need JDK 17 and Gradle, not the Android SDK:
+
+```sh
+gradle -p native/android/rules-test test
 ```
 
 ## Licence

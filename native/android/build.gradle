@@ -66,7 +66,8 @@ repositories {
 }
 
 dependencies {
-    // The React Native Gradle plugin of the app sets the version.
+    // The React Native Gradle plugin of the app sets the version. react-android gives OkHttp (4.9.2 in React Native
+    // 0.88) as an `api` dependency, as One uses it: no second OkHttp declaration, so the app has one OkHttp version.
     implementation 'com.facebook.react:react-android'
     // The project name that autolinking gives to the Nitro copy that One bundles.
     implementation project(':react-native-nitro-modules')

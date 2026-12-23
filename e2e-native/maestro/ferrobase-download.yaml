@@ -1,0 +1,22 @@
+# FerrobaseDownload (the lab page app/ferrobase-download.tsx): a deep link opens the page, with the update server of the run (${QUERY},
+# as maestro/open.yaml). The example is a start with an empty file name: Android rejects with InvalidName, and the iOS
+# stub rejects with Unsupported until Task 4. Task 8 gives the real steps.
+appId: ${APP_ID}
+---
+- clearState
+- stopApp
+- openLink: "ferrobasefixture:///ferrobase-download${QUERY}"
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly.
+- extendedWaitUntil:
+    visible: "Open|ok:ferrobase-download"
+    timeout: 15000
+- runFlow:
+    when:
+        visible: "Open"
+    commands:
+        - tapOn: "Open"
+- tapOn:
+    id: "ferrobase-download-example"
+# The native error text can have a prefix (the class of the exception), so the match is a regex.
+- assertVisible: ".*(InvalidName: the file name is not 1-255 bytes of UTF-8|Unsupported: FerrobaseDownload\\.start is not implemented).*"
+- runFlow: mark.yaml

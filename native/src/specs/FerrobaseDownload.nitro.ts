@@ -1,0 +1,52 @@
+import type { HybridObject } from 'react-native-nitro-modules'
+
+// The Nitro spec of FerrobaseDownload. nitrogen makes the C++, Kotlin and Swift specs from it (nitrogen/generated).
+// Add a value to apiVersion when the API changes, in the spec, in the Kotlin and Swift code and in src/index.ts.
+//
+// A download writes one file below the cache or the documents directory of the app. JS gives a file name and a
+// directory kind, never a path. A failed start rejects with the message `<Code>: <text>`. The codes are InvalidName,
+// Exists, TooLarge, NoSpace, HttpStatus (the text starts with the status), TooManyRedirects, InsecureRedirect,
+// Aborted, Network and Unsupported.
+
+// The directory of the file: the cache or the documents directory of the app.
+export type DownloadDir = 'cache' | 'documents'
+
+// A request header. A redirect to a different origin drops all of them.
+export interface Header {
+    name: string
+    value: string
+}
+
+export interface DownloadRequest {
+    // An http or https URL. The method is GET.
+    url: string
+    headers: Header[]
+    dir: DownloadDir
+    // 1-255 bytes of UTF-8, not `.` or `..`, with no `/`, `\`, NUL or control character.
+    fileName: string
+    // When false, an existing file gives Exists.
+    overwrite: boolean
+    // The maximum size of the body in bytes. An absent value means no limit.
+    maxBytes?: number
+}
+
+export interface DownloadResult {
+    // The absolute path of the file.
+    path: string
+    size: number
+    mimeType?: string
+    // The URL of the last request, after the redirects.
+    finalUrl: string
+}
+
+export interface FerrobaseDownload extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {
+    readonly apiVersion: number
+    // Starts a download. The id is the caller's; cancel uses it. total is -1 when the server gives no length.
+    start(
+        id: number,
+        request: DownloadRequest,
+        onProgress: (received: number, total: number) => void
+    ): Promise<DownloadResult>
+    // Stops the download with this id. Its promise rejects with Aborted. An unknown id does nothing.
+    cancel(id: number): void
+}
