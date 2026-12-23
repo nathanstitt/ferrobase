@@ -3,7 +3,7 @@
 //! transaction server over a map of rows (`MemoryTx`).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
@@ -17,6 +17,33 @@ use ferrobase_js::{
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
 pub const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The wait of a helper of this module that runs now, and its call site, for the line of the watchdog of a child
+/// (`in_child`): that watchdog starts first, so with the same guard it fires before the guard of the wait, and without
+/// this label its line does not say which wait hung. A static, not a value passed to each helper: the helpers record it
+/// with no new parameter at their many call sites, and a child runs one test (`--test-threads 1`), so the label is the
+/// wait of that test. In the parent the tests of the binary share it, and nothing reads it there.
+static WAITING: Mutex<Option<String>> = Mutex::new(None);
+
+/// The record of a wait in [`WAITING`]; its drop puts back the wait around it.
+#[must_use]
+pub struct Waiting {
+    around: Option<String>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        *WAITING.lock().unwrap_or_else(PoisonError::into_inner) = self.around.take();
+    }
+}
+
+/// Records the wait `what` at the call site of the helper, until the drop of the value.
+#[track_caller]
+pub fn waiting(what: &str) -> Waiting {
+    let at = std::panic::Location::caller();
+    let label = format!("{what} at {}:{}", at.file(), at.line());
+    Waiting { around: WAITING.lock().unwrap_or_else(PoisonError::into_inner).replace(label) }
+}
 
 /// The name of each runtime thread (`ferrobase_log::thread` in `runtime.rs`): `TestTimer::advance` moves its CPU clock.
 pub const RUNTIME_THREAD: &str = "ferrobase-js";
@@ -212,7 +239,9 @@ impl Driver {
     }
 
     /// The next event of the call `id`; `None` when its channel disconnected. A wait past `HANG_GUARD` fails the test.
+    #[track_caller]
     pub fn next(&mut self, id: u64) -> Option<CallEvent> {
+        let _waiting = waiting(&format!("Driver::next of call {id}"));
         let receiver = self.receivers.get(&id).unwrap_or_else(|| panic!("no call {id}"));
         let seen = match receiver.recv_timeout(HANG_GUARD) {
             Ok(event) => Some(event),
@@ -358,7 +387,9 @@ pub fn in_child_of(variable: &str, name: &str) -> bool {
     std::mem::forget(keep);
     ferrobase_log::spawn_thread(move || {
         if never.recv_timeout(HANG_GUARD).is_err() {
-            println!("WATCHDOG: a step of the child did not return");
+            let wait = WAITING.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let wait = wait.unwrap_or_else(|| "no wait of the support module".to_string());
+            println!("WATCHDOG: a step of the child did not return; the wait in progress: {wait}");
             std::process::exit(3);
         }
     });
@@ -513,6 +544,7 @@ impl TxServer for MemoryTx {
             }
             TxRequest::Sql { text, .. } if self.gate.as_ref().is_some_and(|(name, _)| *name == text) => {
                 if let Some((_, gate)) = self.gate.take() {
+                    let _waiting = waiting(&format!("the gate of {text} of a MemoryTx"));
                     assert!(gate.recv_timeout(HANG_GUARD).is_ok(), "the gate of {text} was not opened in {HANG_GUARD:?}");
                 }
                 TxReply::Done
@@ -675,7 +707,9 @@ pub trait CallUntil {
 }
 
 impl<S: HookSession + ?Sized> CallUntil for S {
+    #[track_caller]
     fn call_until(&mut self, call: HookCall, tx: &mut dyn TxServer, wall: Instant) -> Result<HookReply, HookError> {
+        let _waiting = waiting("call_until");
         self.call(call, tx, HookDeadline { cpu: None, wall }).reply
     }
 }
@@ -704,7 +738,9 @@ pub fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -
 }
 
 /// The value of `receiver`; a wait past `HANG_GUARD` fails the test with `what`.
+#[track_caller]
 pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
+    let _waiting = waiting(&format!("within_guard: {what}"));
     match receiver.recv_timeout(HANG_GUARD) {
         Ok(value) => value,
         Err(error) => panic!("{what} did not happen in {HANG_GUARD:?}: {error}"),
@@ -712,17 +748,29 @@ pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
 }
 
 /// Blocks until `done` is true for the counts of `pool`; a wait past `HANG_GUARD` fails the test with the counts.
+#[track_caller]
 pub fn wait_for(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let _waiting = waiting("wait_for (the counts of the pool)");
     let waiter = pool.clone();
     let reached = on_thread(move || waiter.wait_for_counts(done));
     if reached.recv_timeout(HANG_GUARD).is_err() {
-        panic!("the counts of the pool did not come in {HANG_GUARD:?}; now {:?}", pool.counts());
+        panic!("wait_for: the counts of the pool did not come in {HANG_GUARD:?}; now {:?}", pool.counts());
     }
+}
+
+/// Blocks until the thread of the write slot `slot` of `pool` started `count` reloads of its runtime; a wait past
+/// `WAIT_GUARD` fails the test.
+#[track_caller]
+pub fn wait_for_write_reloads(pool: &Pool, slot: usize, count: u64) {
+    let _waiting = waiting(&format!("wait_for_write_reloads (slot {slot}, {count} reloads)"));
+    pool.wait_for_write_reloads_for_tests(slot, count);
 }
 
 /// Blocks until `done` is true for the test counts of the shared threads of `pool` (restarts and held calls); a wait
 /// past `HANG_GUARD` fails the test with the counts.
+#[track_caller]
 pub fn wait_for_shared(pool: &Arc<Pool>, done: impl Fn(&SharedTestCounts) -> bool + Send + 'static) {
+    let _waiting = waiting("wait_for_shared (the test counts of the shared threads)");
     let waiter = pool.clone();
     let reached = on_thread(move || waiter.wait_for_shared_counts_for_tests(done));
     if reached.recv_timeout(HANG_GUARD).is_err() {
@@ -731,7 +779,9 @@ pub fn wait_for_shared(pool: &Arc<Pool>, done: impl Fn(&SharedTestCounts) -> boo
 }
 
 /// Blocks until a shared call of `pool` made the request `text`; a wait past `HANG_GUARD` fails the test.
+#[track_caller]
 pub fn seen(pool: &Arc<Pool>, text: &str) {
+    let _waiting = waiting(&format!("seen (the request {text})"));
     let (waiter, wanted) = (pool.clone(), text.to_string());
     let reached = on_thread(move || waiter.wait_for_request_for_tests(&wanted));
     if reached.recv_timeout(HANG_GUARD).is_err() {
@@ -813,6 +863,7 @@ pub fn spawn_call(
 }
 
 /// The result of a job of `spawn_job`; a wait past `HANG_GUARD`, or no place, fails the test.
+#[track_caller]
 pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: &str) -> Result<String, CallError> {
     within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
 }
@@ -852,6 +903,7 @@ impl RecordingEvents {
 
     /// Waits until `count` calls have reached the service (an event, not a time).
     pub async fn arrived(&self, count: usize) {
+        let _waiting = waiting(&format!("RecordingEvents::arrived ({count} calls)"));
         let mut arrivals = self.arrivals.subscribe();
         if tokio::time::timeout(HANG_GUARD, arrivals.wait_for(|arrived| *arrived >= count)).await.is_err() {
             panic!("{count} calls did not reach the service in {HANG_GUARD:?}");
