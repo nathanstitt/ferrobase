@@ -275,7 +275,8 @@ private final class DownloadCore: NSObject, URLSessionDataDelegate, @unchecked S
             try DownloadRules.checkStatus(http.statusCode)
             // URLSession decodes gzip and deflate itself (and br, which our rule refuses, as Android does). The
             // response keeps the Content-Encoding header. expectedContentLength is -1 (NSURLResponseUnknownLength)
-            // when the server gives no length.
+            // when the server gives no length. value(forHTTPHeaderField:) joins several lines with ", ", as the
+            // Kotlin rule does.
             let coding = try DownloadRules.contentCodingOf(http.value(forHTTPHeaderField: "Content-Encoding"))
             let total = DownloadRules.expectedTotal(response.expectedContentLength, coding: coding)
             try DownloadRules.checkContentLength(total, maxBytes: job.maxBytes, freeSpace: { try Self.freeSpace(job.dir) })

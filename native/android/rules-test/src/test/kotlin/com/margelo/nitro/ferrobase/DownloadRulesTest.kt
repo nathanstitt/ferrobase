@@ -275,10 +275,33 @@ class DownloadRulesTest {
         assertEquals(DownloadRules.ContentCoding.Gzip, DownloadRules.contentCodingOf("gzip"))
         assertEquals(DownloadRules.ContentCoding.Gzip, DownloadRules.contentCodingOf("GZip"))
         assertEquals(DownloadRules.ContentCoding.Deflate, DownloadRules.contentCodingOf("deflate"))
-        for (value in listOf("br", "x-gzip", "gzip, deflate", "compress", "zstd")) {
+        assertEquals(DownloadRules.ContentCoding.Gzip, DownloadRules.contentCodingOf("\tgzip\t"))
+        for (value in listOf("br", "x-gzip", "gzip, deflate", "compress", "zstd", "gzip, identity", "gzip ,deflate", "gz\tip")) {
             val error = failsWith(DownloadErrorCode.Network) { DownloadRules.contentCodingOf(value) }
             assertEquals("Network: unsupported content encoding $value", error.message)
         }
+    }
+
+    // OkHttp's response.header() gives only the last of several header lines; iOS joins them with ", ". The rule
+    // joins the lines in the same way, so two lines are a list of codings, and a list fails.
+    @Test
+    fun severalContentEncodingLinesAreAListOfCodings() {
+        assertEquals(DownloadRules.ContentCoding.Identity, DownloadRules.contentCodingOf(emptyList()))
+        assertEquals(DownloadRules.ContentCoding.Gzip, DownloadRules.contentCodingOf(listOf("gzip")))
+        for ((lines, joined) in listOf(listOf("gzip", "identity") to "gzip, identity", listOf("gzip", "gzip") to "gzip, gzip")) {
+            val error = failsWith(DownloadErrorCode.Network) { DownloadRules.contentCodingOf(lines) }
+            assertEquals("Network: unsupported content encoding $joined", error.message)
+        }
+    }
+
+    // The value from the server in the error text is at most 64 characters, so the JS error and the logs stay small.
+    @Test
+    fun theContentEncodingInTheErrorIsCutAt64Characters() {
+        val error = failsWith(DownloadErrorCode.Network) { DownloadRules.contentCodingOf("x".repeat(100)) }
+        assertEquals("Network: unsupported content encoding ${"x".repeat(64)}", error.message)
+        // The cut is at a code point, not in a surrogate pair.
+        val wide = failsWith(DownloadErrorCode.Network) { DownloadRules.contentCodingOf("😀".repeat(70)) }
+        assertEquals("Network: unsupported content encoding ${"😀".repeat(64)}", wide.message)
     }
 
     // With a content coding, Content-Length is the coded size: the checks before the first byte are skipped and the

@@ -211,7 +211,7 @@ class HybridFerrobaseDownload : HybridFerrobaseDownloadSpec() {
                     DownloadRules.checkStatus(response.code)
                     val body = response.body
                         ?: throw DownloadException(DownloadErrorCode.Network, "the answer has no body")
-                    val coding = DownloadRules.contentCodingOf(response.header("Content-Encoding"))
+                    val coding = DownloadRules.contentCodingOf(response.headers("Content-Encoding"))
                     val total = DownloadRules.expectedTotal(body.contentLength(), coding)
                     DownloadRules.checkContentLength(total, maxBytes, part.file.parentFile!!.usableSpace)
                     val size = copy(job, decoded(body.source(), coding).inputStream(), part, total, maxBytes, onProgress)

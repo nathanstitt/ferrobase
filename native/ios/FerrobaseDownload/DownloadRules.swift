@@ -56,7 +56,7 @@ enum DownloadRules {
         case "deflate":
             return .deflate
         default:
-            throw DownloadError(.network, "unsupported content encoding \(value)")
+            throw DownloadError(.network, "unsupported content encoding \(clip(value))")
         }
     }
 
@@ -81,6 +81,14 @@ enum DownloadRules {
 
     static let maxRedirects = 10
     static let maxNameBytes = 255
+    static let maxErrorValue = 64
+
+    // A value from the server, cut to at most maxErrorValue code points for an error text, as Kotlin.
+    private static func clip(_ value: String) -> String {
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: value.unicodeScalars.prefix(maxErrorValue))
+        return String(kept)
+    }
     static let progressBytes: Int64 = 256 * 1024
     static let partTokenBytes = 16
     private static let partSuffix = ".ferrobase-part"

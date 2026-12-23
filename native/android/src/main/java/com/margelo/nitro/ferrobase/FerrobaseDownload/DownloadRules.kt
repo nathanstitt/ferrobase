@@ -41,6 +41,7 @@ object DownloadRules {
 
     const val MAX_REDIRECTS = 10
     const val MAX_NAME_BYTES = 255
+    const val MAX_ERROR_VALUE = 64
     const val PROGRESS_BYTES = 256L * 1024
     const val COPY_BLOCK_BYTES = 64 * 1024
     const val PART_TOKEN_BYTES = 16
@@ -127,9 +128,21 @@ object DownloadRules {
             "", "identity" -> ContentCoding.Identity
             "gzip" -> ContentCoding.Gzip
             "deflate" -> ContentCoding.Deflate
-            else -> throw DownloadException(DownloadErrorCode.Network, "unsupported content encoding $value")
+            else -> throw DownloadException(DownloadErrorCode.Network, "unsupported content encoding ${clip(value)}")
         }
     }
+
+    // All Content-Encoding lines of an answer (OkHttp's response.headers(name)). They are joined with ", ", as iOS
+    // does, so two lines are a list of codings and fail. response.header(name) would give only the last line.
+    fun contentCodingOf(lines: List<String>): ContentCoding = contentCodingOf(lines.joinToString(", "))
+
+    // A value from the server, cut to at most MAX_ERROR_VALUE code points for an error text.
+    private fun clip(value: String): String =
+        if (value.codePointCount(0, value.length) <= MAX_ERROR_VALUE) {
+            value
+        } else {
+            value.substring(0, value.offsetByCodePoints(0, MAX_ERROR_VALUE))
+        }
 
     // The total for the checks before the first byte and for the progress. With a content coding, Content-Length is
     // the coded size, so the total is not known (-1).

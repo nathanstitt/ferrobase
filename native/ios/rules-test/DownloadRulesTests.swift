@@ -359,10 +359,22 @@ private let cases: [(String, () -> Void)] = [
         equal(passes { try DownloadRules.contentCodingOf("gzip") }, .gzip)
         equal(passes { try DownloadRules.contentCodingOf("GZip") }, .gzip)
         equal(passes { try DownloadRules.contentCodingOf("deflate") }, .deflate)
-        for text in ["br", "x-gzip", "gzip, deflate", "compress", "zstd"] {
-            let error = failsWith(.network, text) { try DownloadRules.contentCodingOf(text) }
+        equal(passes { try DownloadRules.contentCodingOf("\tgzip\t") }, .gzip)
+        // value(forHTTPHeaderField:) joins several header lines with ", ", so two lines are a list and fail.
+        let bad = ["br", "x-gzip", "gzip, deflate", "compress", "zstd", "gzip, identity", "gzip, gzip", "gzip ,deflate", "gz\tip"]
+        for text in bad {
+            let error = failsWith(.network, text.debugDescription) { try DownloadRules.contentCodingOf(text) }
             equal(error?.message, "Network: unsupported content encoding \(text)")
         }
+    }),
+
+    // The value from the server in the error text is at most 64 characters (code points), so the JS error and the
+    // logs stay small.
+    ("theContentEncodingInTheErrorIsCutAt64Characters", {
+        let long = failsWith(.network) { try DownloadRules.contentCodingOf(String(repeating: "x", count: 100)) }
+        equal(long?.message, "Network: unsupported content encoding \(String(repeating: "x", count: 64))")
+        let wide = failsWith(.network) { try DownloadRules.contentCodingOf(String(repeating: "😀", count: 70)) }
+        equal(wide?.message, "Network: unsupported content encoding \(String(repeating: "😀", count: 64))")
     }),
 
     // With a content coding, Content-Length is the coded size: the checks before the first byte are skipped and
