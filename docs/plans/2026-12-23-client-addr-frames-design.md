@@ -17,8 +17,9 @@ Lane: client-addr-frames. Two PRs: PR 1 = G19 (client address, `kv.limit`, testi
   `fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr` (default: the canonical peer, no
   header read) and `admit` takes the computed address instead of peer + header. `AuthRouteCaller` uses its
   `trusted_proxies`; `DevCallers` delegates (no backend: the canonical peer).
-- **R3. No network peer.** A call that has no socket peer gets `ctx.client === null`: a call from server code (a job,
-  cron, a hook, `rpc` from a route through server code), a direct pool call in a Rust test. Every HTTP route request
+- **R3. No network peer.** A request or a socket with no peer address gets `ctx.client === null`: mostly a direct pool
+  call in a Rust test. A route and an RPC function start only from HTTP or the sync socket (`TopTarget::Route`,
+  `TopTarget::Rpc`). The `ctx` of a job, a hook or a cron task has no `client` key. Every HTTP route request
   has a peer (all production serves give `ConnectInfo`). Shard mode: the socket is a Unix socket with the fixed peer
   `127.0.0.1:0`, which the shard trusts as its proxy, and the router front writes exactly one `X-Forwarded-For` with
   the real client: so a shard route gets the real client. Without a trusted proxy, a server behind a proxy sees the

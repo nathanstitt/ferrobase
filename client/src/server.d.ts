@@ -446,7 +446,7 @@ declare module 'ferrobase:server' {
         /**
          * The client address of the request; frozen. The server gives the client address by its rule: the socket peer, or,
          * behind a trusted proxy, the forwarded client. A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
-         * `True-Client-IP` or `CF-Connecting-IP`. `null` for a request with no socket peer.
+         * `True-Client-IP` or `CF-Connecting-IP`. `null` for a request with no peer address (mostly in a test).
          */
         readonly client: ClientAddress | null
         /** `kv.limit` of the package (the same function): for example, a limit for each `client.network`. */
@@ -494,7 +494,8 @@ declare module 'ferrobase:server' {
         /**
          * The client address of the call; frozen. The server computes it one time by its rule (the socket peer, or, behind a
          * trusted proxy, the forwarded client): at the upgrade of the sync socket, or for the request of the data API. No
-         * later message changes it. `null` for a call with no socket peer.
+         * later message changes it. `null` for a socket or a request with no peer address (mostly in a test). The `ctx` of
+         * a job, a hook or a cron task has no `client`.
          */
         readonly client: ClientAddress | null
         /** `kv.limit` of the package (the same function). */

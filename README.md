@@ -2150,6 +2150,7 @@ fn functions(&self) -> Vec<RustFunction> {
 }
 ```
 
+- **`RustCall::client()`** gives the client address of the call as `Option<&ClientAddress>` (`ctx.client` of a JS function). It is `None` for a request or a socket with no peer address.
 - **`RustCall`** gives `user()`, `call_id()`, `args()`, `setting(key)`, `secret(key)` and `over()` (it resolves when the call is over, so work that the handler detached can stop). It gives no handle of the whole `PackageContext`.
 - **`RustCall::db()`** reads and writes as the caller. `get`, `find` and `write(ops)` follow the rules of the user and the scopes of the token. A write runs the guards and the `before` and `beforeCommit` hooks of server code, as a client write does.
 - **`RustCall::admin()`** has full authority in the scope of the package (`write` and `read` with a closure on the connection). It has no rule of the caller and no scope rule, as `ctx.admin.db` of a JS function.
@@ -5006,7 +5007,7 @@ export async function addNote(owner: string): Promise<void> {
 - `address` is the address in canonical form. An IPv4 address in IPv6 form (`::ffff:192.0.2.7`) is the IPv4 address (`192.0.2.7`).
 - `network` is the range of the address for a limit: the address with `/32` for IPv4 (`192.0.2.7/32`), its `/64` for IPv6 (`2001:db8:1:2::/64`). Use it as the key of a limit, because one IPv6 client can have each address of its `/64`.
 - The server computes the address with the rule of "Behind a reverse proxy": the socket peer, or, behind a trusted proxy (`--trusted-proxy`, `http.trustedProxy`, `FERROBASE_HTTP_TRUSTED_PROXY`), the forwarded client. The class-R limit of the request uses the same value.
-- It is `null` when the call has no socket peer: a call that server code makes (from a job, cron or a hook), and a direct call of the pool in a Rust test. Each HTTP request and each sync socket has a peer.
+- It is `null` for a request or a socket with no peer address. Mostly, this is a direct call of the pool in a Rust test. A route and a function start only from an HTTP request or the sync socket. The `ctx` of a job, a hook or a cron task has no `client`.
 - A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. Do not try to find the client from a header.
 - A route of a Rust package reads the same address from the request extension `ferrobase_js::ClientAddress`. It must never read one of these headers itself (see "Rust packages", "The client address").
 
@@ -5470,7 +5471,7 @@ Flags of `serve`:
 
 SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
-The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+The auth API, the class-R limit of routes and `kv.limit` limit by the client address (see "Behind a reverse proxy"). Put each other limit for each client address in the reverse proxy in front of the server.
 
 The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 

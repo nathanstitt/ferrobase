@@ -253,7 +253,7 @@ impl RustCall {
     }
 
     /// The client address of the call (`ctx.client` of a JS function), which the server computed with its trusted proxies;
-    /// `None` for a call with no socket peer (a call from server code).
+    /// `None` for a socket or a request with no peer address (mostly a test).
     #[must_use]
     pub fn client(&self) -> Option<&ClientAddress> {
         self.inner.client.as_ref()
