@@ -2201,7 +2201,7 @@ const cards = await Promise.all(slot('notes.cards').map(async (entry) => (await 
 
 **Types.** `ferrobase types` writes `ferrobase-slots.ts` files: see "Types of the server code". With them, `slot('notes.cards')` gives entries of the type `NoteCard`, and `tsc` checks the default export of each entry against the type of its slot. A slot that no file declares gives entries of the type `unknown`.
 
-**Server code.** Slots are client code only. Server code that imports `slots` or `slot` from `ferrobase:packages` fails the server bundle. The server counterpart of a slot is a registry. A slot name and a registry name have the same rule, but they are separate: a slot and a registry can have the same name.
+**Server code.** Slots are client code only. Server code that imports `ferrobase:packages` (and so `slots` and `slot`) fails the server bundle. The server counterpart of a slot is a registry. A slot name and a registry name have the same rule, but they are separate: a slot and a registry can have the same name.
 
 ### Collections by name: `ferrobase:packages/schemas`
 
