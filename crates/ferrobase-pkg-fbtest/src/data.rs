@@ -37,6 +37,7 @@ fn kind(error: &DataError) -> &'static str {
         DataError::UnknownActor => "unknown_actor",
         DataError::AuditReadOnly => "audit_read_only",
         DataError::Scope => "scope",
+        DataError::Audit { .. } => "audit",
     }
 }
 
@@ -45,9 +46,12 @@ fn kind(error: &DataError) -> &'static str {
 fn refused(error: &DataError) -> Response {
     let status = match error {
         DataError::NotFound => StatusCode::NOT_FOUND,
-        DataError::Rule | DataError::Hook { .. } | DataError::Address { .. } | DataError::Scope | DataError::AuditReadOnly => {
-            StatusCode::FORBIDDEN
-        }
+        DataError::Rule
+        | DataError::Hook { .. }
+        | DataError::Address { .. }
+        | DataError::Scope
+        | DataError::AuditReadOnly
+        | DataError::Audit { .. } => StatusCode::FORBIDDEN,
         DataError::Conflict | DataError::Stale => StatusCode::CONFLICT,
         DataError::Validation { .. } | DataError::UnknownActor => StatusCode::BAD_REQUEST,
         DataError::Busy | DataError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,

@@ -11,10 +11,13 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderValue};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
-use ferrobase_data::{NoServerCode, PackageAccess, PackageName, Peers, Row, ServerCode, Value, WriteError, test_id};
+use ferrobase_data::{
+    AuditQuery, AuditReaders, AuditRegistration, NoServerCode, PackageAccess, PackageName, Peers, Row, ServerCode, User, Value, WriteError,
+    test_id,
+};
 use ferrobase_js::{PackageSecretError, PackageSecrets, ScopeNeed};
 use ferrobase_packages::package_auth::{BearerCaller, BearerRefusal, PackageAuth};
-use ferrobase_packages::package_data::{DataError, DataOp, DataParts};
+use ferrobase_packages::package_data::{DataError, DataOp, DataParts, PackageData};
 use ferrobase_packages::rust_package::PackageContext;
 use zeroize::Zeroizing;
 
@@ -181,4 +184,42 @@ async fn an_expired_token_is_401_token_expired() {
     auth.clock().advance(Duration::from_secs(24 * 60 * 60));
     let refusal = caller(&cx, &token, ScopeNeed::Read).await.expect_err("an expired token");
     assert_eq!((refusal.status(), refusal.code()), (401, "token_expired"));
+}
+
+/// The records of the rows of a page of `data.audit_log`, or the code of its refusal.
+async fn audit_records(data: PackageData) -> Result<Vec<String>, String> {
+    let page = ferrobase_spawn::spawn_blocking(move || data.audit_log(&AuditQuery::default())).await.expect("the read ends");
+    page.map(|page| page.rows.iter().filter_map(|row| row.record.clone()).collect()).map_err(|error| error.code().to_string())
+}
+
+/// F5: `PackageData::audit_log` on a real auth service (`demo/notes` registered with `readers: 'managers'`): the handle of
+/// full authority reads each row; a user handle reads as the users row of its user (a manager reads, a member is
+/// `forbidden`, the role that the code gives `as_user` does not count); a route caller with a session reads as its user,
+/// and a route caller with an API token is `forbidden`, also when its user is a manager.
+#[tokio::test]
+async fn the_audit_log_of_a_handle() {
+    let notes = AuditRegistration {
+        package: PackageName::parse("demo").expect("a name"),
+        collection: "notes".to_string(),
+        fields: vec!["title".to_string()],
+        parent: None,
+        readers: AuditReaders::Managers,
+    };
+    let patch =
+        SettingsPatch::default().set("auth.roles", "owner,admin,member").set("auth.managerRoles", "admin").audit_registered(vec![notes]);
+    let auth = TestAuth::start(patch).await;
+    let cx = context(&auth);
+    let (admin, member) = (auth.make_user("admin").await, auth.make_user("member").await);
+    let session = caller(&cx, &auth.sign_in(&admin).await.access_token, ScopeNeed::Read).await.expect("a caller of a sign-in");
+    write_note(&cx, &session, "n1").await;
+    let written = vec![test_id("n1")];
+
+    assert_eq!(audit_records(cx.system().expect("the system handle")).await, Ok(written.clone()));
+    let as_user = |id: &str, role: &str| cx.as_user(User::server(id.into(), role.to_string())).expect("a user handle");
+    assert_eq!(audit_records(as_user(&admin.id, "member")).await, Ok(written.clone()), "a manager");
+    assert_eq!(audit_records(as_user(&member.id, "admin")).await, Err("forbidden".to_string()), "a member");
+    assert_eq!(audit_records(cx.as_caller(&session).expect("a handle")).await, Ok(written), "a caller of a sign-in");
+    let token = auth.api_token(&admin, &["read"]).await;
+    let token = caller(&cx, &token, ScopeNeed::Read).await.expect("a token caller");
+    assert_eq!(audit_records(cx.as_caller(&token).expect("a handle")).await, Err("forbidden".to_string()), "an API token");
 }

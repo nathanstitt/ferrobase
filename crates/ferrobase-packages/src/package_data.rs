@@ -16,8 +16,8 @@ use ferrobase_data::departures::{ScopeChanges, Watch, WatchError};
 use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, PutFile};
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
-    QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    AuditLogError, AuditPage, AuditQuery, AuditReader, Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op,
+    OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -163,6 +163,14 @@ pub enum DataError {
     /// answer is 403.
     #[error("the token of this caller may not write")]
     Scope,
+    /// A read of the audit log was refused ([`PackageData::audit_log`]): `audit_query`, `audit_cursor` or `forbidden`.
+    #[error("{message}")]
+    Audit {
+        /// The code.
+        code: &'static str,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl DataError {
@@ -185,7 +193,16 @@ impl DataError {
             DataError::UnknownActor => "unknown_actor",
             DataError::AuditReadOnly => "audit_read_only",
             DataError::Scope => "insufficient_scope",
+            DataError::Audit { code, .. } => code,
         }
+    }
+}
+
+/// The map of a refused or failed read of the audit log: a read error as [`query_error`], each other refusal `Audit`.
+fn audit_error(error: AuditLogError) -> DataError {
+    match error {
+        AuditLogError::Read(read) => query_error(read),
+        other => DataError::Audit { code: other.code(), message: other.to_string() },
     }
 }
 
@@ -438,6 +455,32 @@ impl PackageData {
             return None;
         }
         Some(PackageData { mark, may_write, ..self })
+    }
+
+    /// A page of the audit log (design `docs/specs/2026-12-22-audit-core-design.md`, section 12), newest first. A handle
+    /// of full authority reads each row. A user handle reads as the reader of the users row of its user, read in the read
+    /// transaction of the page: a superuser reads each row, a manager the manager view, each other user is `forbidden`.
+    /// The handle of a route caller with an API token is `forbidden`, as `ctx.db.auditLog` of a JS route is. A handle of
+    /// [`crate::rust_package::PackageContext::as_user`] names a user and no session (the kind `server`): only the users
+    /// row counts.
+    ///
+    /// # Errors
+    /// `Audit` (`audit_query`, `audit_cursor`, `forbidden`), `Validation` (a collection that the schema does not have),
+    /// `Busy` (a stopped read), `Storage`.
+    pub fn audit_log(&self, query: &AuditQuery) -> Result<AuditPage, DataError> {
+        let page = match &self.authority {
+            Authority::Full => self.database().audit_log(AuditReader::All, query),
+            Authority::User(user) => {
+                // The handle of a route caller with an API token has the user of the token, of the kind `api_token`.
+                let session =
+                    matches!(user.session.kind, SessionKindValue::User | SessionKindValue::Impersonation | SessionKindValue::Server);
+                if !session {
+                    return Err(audit_error(AuditLogError::Forbidden));
+                }
+                self.database().audit_log_as(user.id.as_str(), query)
+            }
+        };
+        page.map_err(audit_error)
     }
 
     /// [`PackageData::batch`] and the statements `also` of the package on its own tables, in one transaction (fix round 2
@@ -881,5 +924,20 @@ mod tests {
         assert!(acting().for_caller(None, true).is_none(), "an impersonation with no mark");
         assert!(acting().for_caller(Some(mark("ann")), true).is_some(), "the twin: the mark of the user");
         assert!(signed_in().for_caller(None, true).is_some(), "the twin: a sign-in with no mark");
+    }
+
+    /// A user handle of the kind `api_token` (the handle of a route caller with an API token) is `forbidden` before any
+    /// read of the audit log, also when the check of the reader gives all. The database has no `audit` table, so a read
+    /// that starts fails as storage: the twin, a user of a sign-in, gets that error, not `forbidden`.
+    #[test]
+    fn an_api_token_handle_does_not_read_the_audit_log() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
+        database.attach_audit_reader(Arc::new(|_, _| Ok(Some(AuditReader::All))));
+        let query = AuditQuery::default();
+        let token = handle(&database, user("ann", SessionKindValue::ApiToken));
+        assert_eq!(token.audit_log(&query).expect_err("a token kind").code(), "forbidden");
+        let twin = handle(&database, user("ann", SessionKindValue::User)).audit_log(&query).expect_err("no audit table");
+        assert_ne!(twin.code(), "forbidden", "{twin:?}");
     }
 }
