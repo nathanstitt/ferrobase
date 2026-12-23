@@ -13,7 +13,7 @@ use crate::support;
 use std::time::Duration;
 
 use ferrobase_js::{Class, PoolSettings};
-use support::{CALL_MEMORY, in_child, job_call, job_result, pool_with, run_child, spawn_job, tokio_runtime, wait_for};
+use support::{CALL_MEMORY, HOUR, RoutePool, in_child, job_call, job_result, pool_with, run_child, spawn_job, tokio_runtime, wait_for};
 
 const NAME: &str = "a_call_that_waits_on_a_shared_thread_holds_no_os_thread";
 
@@ -98,4 +98,44 @@ jobs.define('ok', () => 'ok')
     let waiting = printed_number(&child.stdout, "threads with 512 waiting calls");
     assert_eq!(waiting, base, "512 waiting calls changed the OS threads of the process: {report}");
     assert!(child.printed("ended ok 512"), "{report}");
+}
+
+/// Ruling 16 of user-sql-read (Option A): a route call of 48 MiB takes 3 of the 4 places of 16 MiB of its thread; a
+/// job (16 MiB) takes the 4th; a second call of 48 MiB waits until the first one ends, and then runs.
+#[test]
+fn a_raised_route_call_takes_its_weight_in_places() {
+    let weighted = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY))], 4, "");
+    let pool = &weighted.pool;
+    let first = weighted.spawn_route("notes", "/big/one");
+    wait_for(pool, |counts| counts.shared_calls == 1);
+    let job = spawn_job(&weighted.runtime, pool, "hold", HOUR);
+    wait_for(pool, |counts| counts.shared_calls == 2);
+    let second = weighted.spawn_route("notes", "/big/two");
+    wait_for(pool, |counts| counts.waiting_calls == 1 || counts.shared_calls == 3);
+    assert_eq!((pool.counts().shared_calls, pool.counts().waiting_calls), (2, 1), "the second raised call must wait");
+    pool.open_for_tests("one");
+    assert_eq!(weighted.status(first), 200);
+    wait_for(pool, |counts| counts.shared_calls == 2 && counts.waiting_calls == 0);
+    pool.open_for_tests("two");
+    assert_eq!(weighted.status(second), 200);
+    pool.open_for_tests("job");
+    assert_eq!(job_result(&job, "the job"), Ok("\"held\"".to_string()));
+}
+
+/// The route `/alloc` holds 30 MiB in one buffer.
+const ALLOC: &str = "routes.get('/alloc', () => { const held = new Uint8Array(30 * 1024 * 1024); held[held.length - 1] = 1; \
+                     return new Response(String(held.length)) }, { public: true })";
+
+/// A raised route call has the heap limit of its route memory: 30 MiB fit in a route of 48 MiB, and not in a route of
+/// a package with no `routeMemoryMb` (16 MiB), which runs out of memory.
+#[test]
+fn a_raised_call_has_its_heap_limit() {
+    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 4, ALLOC);
+    let raised = routes.spawn_route("notes", "/alloc");
+    assert_eq!(routes.status(raised), 200, "30 MiB in a route of 48 MiB");
+    let normal = routes.spawn_route("crm", "/alloc");
+    match routes.answer(normal) {
+        ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (500, "server_error")),
+        ferrobase_js::RouteResponse::Head { status, .. } => panic!("30 MiB in a route of 16 MiB must run out of memory; it gave {status}"),
+    }
 }

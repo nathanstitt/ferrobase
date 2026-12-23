@@ -370,6 +370,7 @@ impl Lease {
             clock: None,
             permits: None,
             turn_limit: None,
+            memory_bytes: None,
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {

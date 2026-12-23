@@ -243,6 +243,7 @@ impl Driver {
             clock: None,
             permits: None,
             turn_limit: None,
+            memory_bytes: None,
         }
     }
 
@@ -257,6 +258,14 @@ impl Driver {
         let deadline = self.far();
         let mut call = self.call(id, None, target, NO_INPUT, deadline);
         call.permits = Some(permits);
+        assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
+    }
+
+    /// Begins the top-level call `id` of `target` with the memory limit `memory` (`CallStart::memory_bytes`).
+    pub fn begin_with_memory(&mut self, thread: &RuntimeThread, id: u64, target: CallTarget, memory: Option<usize>) {
+        let deadline = self.far();
+        let mut call = self.call(id, None, target, NO_INPUT, deadline);
+        call.memory_bytes = memory;
         assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
     }
 
@@ -844,6 +853,95 @@ pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
 /// The tokio runtime of a test of the shared threads: the calls run on it, and the test thread waits on their results.
 pub fn tokio_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// One hour: no limit of the calls of a `RoutePool` comes.
+pub const HOUR: Duration = Duration::from_secs(3600);
+
+/// A pool for the tests of the memory of a call (ruling 16 of user-sql-read): one shared thread of `places` places of
+/// 16 MiB, a held timer and no idle runtime. Each package has the route memory that the test gives (its
+/// `routeMemoryMb`), the route `GET /big/:gate`, which waits at its gate, and the job `hold`, which waits at the gate
+/// `job`; a body of the test follows in the entry of each package.
+pub struct RoutePool {
+    pub pool: Arc<Pool>,
+    pub runtime: tokio::runtime::Runtime,
+}
+
+impl RoutePool {
+    /// The pool of the packages `packages` (a name and its route memory in bytes), with `places` places and `body` in
+    /// each entry.
+    pub fn start(packages: &[(&str, Option<usize>)], places: usize, body: &str) -> RoutePool {
+        RoutePool::start_with(packages, PoolSettings { idle_runtimes: 0, ..shared_settings(1, places) }, body)
+    }
+
+    /// As `start`, with the settings `settings`.
+    pub fn start_with(packages: &[(&str, Option<usize>)], settings: PoolSettings, body: &str) -> RoutePool {
+        let code = format!(
+            "import {{ routes, jobs }} from 'ferrobase:server'
+routes.get('/big/:gate', async (request, ctx) => {{ await __test.wait(ctx.params.gate); return new Response('big') }}, {{ public: true }})
+jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
+{body}"
+        );
+        let names: Vec<PackageName> = packages.iter().map(|(name, _)| PackageName::parse(name).unwrap()).collect();
+        let bundle = Bundle {
+            modules: names
+                .iter()
+                .map(|name| ferrobase_js::BundleModule { name: ferrobase_js::module_of(name), code: code.clone(), map: None })
+                .collect(),
+            packages: names
+                .iter()
+                .map(|name| ferrobase_js::BundlePackage { package: name.clone(), entry: ferrobase_js::module_of(name) })
+                .collect(),
+            access: ferrobase_data::PackageAccess::new(names.iter().map(|name| (name.clone(), Default::default())).collect()),
+            grants: ferrobase_data::PackageGrants::app_code(names.clone()),
+            build_id: "route-memory".to_string(),
+            step_modules: Default::default(),
+            route_memory: names
+                .iter()
+                .zip(packages)
+                .filter_map(|(name, (_, memory))| memory.map(|memory| (name.clone(), memory)))
+                .collect(),
+        };
+        let pool = Pool::start_with_timer(bundle, Arc::new(pool_schema()), settings, TestTimer::held())
+            .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        RoutePool { pool, runtime: tokio_runtime() }
+    }
+
+    /// The route call `GET path` of the package `package` as a task. It waits for its place with no bound (a held
+    /// timer), and no limit of the call comes.
+    pub fn spawn_route(&self, package: &str, path: &str) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
+        let matched = match self.pool.find_route(package, "GET", path) {
+            ferrobase_js::RouteLookup::Found(found) => found,
+            other => panic!("GET {path} of {package} finds no route: {other:?}"),
+        };
+        let request = ferrobase_js::RouteRequest {
+            matched,
+            method: "GET".to_string(),
+            url: format!("https://app.test{path}"),
+            headers: Vec::new(),
+            caller: None,
+            client: None,
+            body: None,
+            request_id: format!("request-{package}-{path}"),
+        };
+        let limits = ferrobase_js::RouteLimits { call: HOUR, stream_call: HOUR, wait: HOUR };
+        let pool = self.pool.clone();
+        ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
+    }
+
+    /// The answer of a route task.
+    pub fn answer(&self, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse>) -> ferrobase_js::RouteResponse {
+        self.runtime
+            .block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer in HANG_GUARD").expect("the task ended") })
+    }
+
+    /// The status of the answer of a route task; an error answer fails the test.
+    pub fn status(&self, call: tokio::task::JoinHandle<ferrobase_js::RouteResponse>) -> u16 {
+        match self.answer(call) {
+            ferrobase_js::RouteResponse::Head { status, .. } => status,
+            ferrobase_js::RouteResponse::Error { status, code, message, .. } => panic!("an error answer: {status} {code}: {message}"),
+        }
+    }
 }
 
 /// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:

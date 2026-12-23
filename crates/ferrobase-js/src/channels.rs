@@ -324,7 +324,8 @@ impl Pool {
         if self.is_retired() {
             return Err(thrown("pool_retired", "this generation of the server code has ended; send the request again"));
         }
-        let Some(place) = self.route_place(limits.wait, generation, false).await else {
+        // `routeMemoryMb` is of the routes of a package only: a channel function has the memory of a place.
+        let Some(place) = self.route_place(limits.wait, generation, false, None).await else {
             return Err(thrown("server_busy", "the server is busy; send the request again"));
         };
         // The place keeps the thread of the generation from here on.

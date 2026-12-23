@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::pool::Pool;
-use crate::shared::{CallError, Class, Place, TopCall, TopTarget};
+use crate::shared::{CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
 use crate::trace::{Outcome, record_end, route_span};
 use crate::{RouteMatch, TraceContext};
@@ -573,8 +573,22 @@ pub(crate) fn report(error: &CallError, kind: Reported) {
 impl Pool {
     /// Waits for a place of the class `Route` (`StreamRoute` for a route with `stream`): at most `wait`. A held timer holds
     /// the wait (a test).
-    pub(crate) async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
-        let place = self.place_in(if stream { Class::StreamRoute } else { Class::Route }, generation);
+    /// `memory` is the memory limit of the runtime of the call (`None`: the one of a place): the place holds the places
+    /// of that memory.
+    pub(crate) async fn route_place(
+        self: &Arc<Self>,
+        wait: Duration,
+        generation: u64,
+        stream: bool,
+        memory: Option<usize>,
+    ) -> Option<Place> {
+        let class = if stream { Class::StreamRoute } else { Class::Route };
+        let place = async move {
+            match self.place_wait_with_memory(class, generation, memory).await {
+                PlaceWait::Place(place) => Some(place),
+                PlaceWait::Closed | PlaceWait::Gone => None,
+            }
+        };
         if wait.is_zero() {
             return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
         }
@@ -607,8 +621,10 @@ impl Pool {
         if self.is_retired() {
             return busy("pool_retired", "this generation of the server code has ended; send the request again");
         }
-        // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1).
-        let Some(place) = self.route_place(limits.wait, generation, entry.stream).await else {
+        // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1). Its runtime has
+        // the route memory of its package in that generation (`routeMemoryMb`, ruling 16 of user-sql-read).
+        let memory = self.route_memory_of(generation, entry.index);
+        let Some(place) = self.route_place(limits.wait, generation, entry.stream, memory).await else {
             return busy("server_busy", "the server is busy; send the request again");
         };
         // The place keeps the thread of the generation from here on.

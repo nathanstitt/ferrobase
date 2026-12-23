@@ -1111,6 +1111,14 @@ impl Pool {
         self.shared.threads.calls()
     }
 
+    /// The most memory that the runtimes of each shared thread held at one time, by their memory limits: its calls, its
+    /// idle runtimes and its kept runtimes.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn memory_peaks_of_shared_for_tests(&self) -> Vec<usize> {
+        self.shared.threads.memory_peaks()
+    }
+
     /// Opens the gate `name` of the test server of the shared calls: each request `wait:<name>` gets its answer, now
     /// and later.
     #[cfg(feature = "test-support")]
@@ -1692,19 +1700,30 @@ impl Pool {
         self.settings.registry_wait
     }
 
-    /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool
-    /// ends or no thread of that generation is left (ruling 31: the call never runs on another table).
-    pub(crate) async fn place_in(self: &Arc<Self>, class: Class, generation: u64) -> Option<Place> {
-        match self.place_wait_in(class, generation).await {
-            shared::PlaceWait::Place(place) => Some(place),
-            shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
-        }
-    }
-
-    /// `place_in`, with the reason that there is no place: the pool ended (`Closed`) or no thread of the generation is
-    /// left (`Gone`).
+    /// Waits for a place of `class` on a thread of the generation `generation`, old or current (ruling 31: the call never
+    /// runs on another table); else the reason that there is no place: the pool ended (`Closed`) or no thread of the
+    /// generation is left (`Gone`).
     pub(crate) async fn place_wait_in(self: &Arc<Self>, class: Class, generation: u64) -> shared::PlaceWait {
         shared::place_of(&self.shared, class, generation).await
+    }
+
+    /// `place_wait_in`, for a call whose runtime has the memory limit `memory` (`None`: the one of a place).
+    pub(crate) async fn place_wait_with_memory(
+        self: &Arc<Self>,
+        class: Class,
+        generation: u64,
+        memory: Option<usize>,
+    ) -> shared::PlaceWait {
+        shared::place_of_memory(&self.shared, class, generation, memory).await
+    }
+
+    /// The memory limit of a route call of the registration `index` in the generation `generation`: the route memory of
+    /// its package (`Bundle::route_memory`, which the pool cut), or `None` for a package with none (the memory of a
+    /// place). A generation that is gone has no thread either: the wait for the place then ends with no place.
+    pub(crate) fn route_memory_of(&self, generation: u64, index: usize) -> Option<usize> {
+        let generation = self.shared.generation_of(generation)?;
+        let package = generation.registrations.package_of(index)?;
+        generation.bundle.route_memory.get(package).copied()
     }
 
     /// The route calls at one time (`PoolSettings::route_calls`): the HTTP side caps the bytes that wait for a place by it.
