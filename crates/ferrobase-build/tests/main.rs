@@ -39,6 +39,7 @@ mod native_swc;
 mod ota_update;
 mod output;
 mod packages_module;
+mod precheck_corpus;
 mod proof;
 mod react_compiler;
 mod react_compiler_cache;
