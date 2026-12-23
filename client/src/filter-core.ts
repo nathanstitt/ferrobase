@@ -118,9 +118,8 @@ declare const sessionMark: unique symbol
 export type RuleExpr = RuleTree & { readonly [sessionMark]?: never }
 /**
  * The result of a builder function that reads a session value (`session.mfa`, `session.kind`, `session.package`,
- * `session.reason`; spec 1c, section 22a). A
- * rule can hold it; a filter cannot (the server refuses it), so it has no filter mark, and it is not a `FilterExpr`. The
- * mark is a type only: the JSON is the same.
+ * `session.reason`; spec 1c, section 22a). A rule can hold it; a filter cannot (the server refuses it), so it has no
+ * filter mark, and it is not a `FilterExpr`. The mark is a type only: the JSON is the same.
  */
 export type SessionExpr = RuleTree & { readonly [sessionMark]: true }
 /** What a rule takes: an expression with or without a session value. */
@@ -282,20 +281,20 @@ function sides(helper: string, a: Operand | OrderedOperand | SessionRef, b: Oper
 // gives a `Filter` (of `string`), which a `where` of server code does not take.
 
 // A session value (`session.mfa`, `session.kind`, `session.package`, `session.reason`, spec 1c section 22a) is for a
-// rule only: `eq`, `ne`, `inList` and
-// `isNull` take it and give a `SessionExpr`, which a rule takes and a filter does not. The form of a rule stays last, so
-// `ReturnType<typeof eq>` is `Filter`.
+// rule only: `eq`, `ne`, `inList` and `isNull` take it and give a `SessionExpr`, which a rule takes and a filter does
+// not. A null literal is a type error, as it is for a field: `isNull` tests for null. The form of a rule stays last,
+// so `ReturnType<typeof eq>` is `Filter`.
 
 export function eq<V, A extends string>(a: FieldRef<'ordered' | 'equality', V, A>, b: NoInfer<NonNullable<V>> | FieldRef<'ordered' | 'equality', NoInfer<V>, NoInfer<A>>): Filter<A>
-export function eq<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
-export function eq<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
+export function eq<V>(a: SessionRef<V>, b: NoInfer<NonNullable<V>> | SessionPeer): SessionExpr
+export function eq<V>(a: NoInfer<NonNullable<V>> | SessionPeer, b: SessionRef<V>): SessionExpr
 export function eq(a: Operand, b: Operand): Filter
 export function eq(a: Operand | SessionRef, b: Operand | SessionRef): RuleTree {
     return made({ eq: sides('eq', a, b) })
 }
 export function ne<V, A extends string>(a: FieldRef<'ordered' | 'equality', V, A>, b: NoInfer<NonNullable<V>> | FieldRef<'ordered' | 'equality', NoInfer<V>, NoInfer<A>>): Filter<A>
-export function ne<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
-export function ne<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
+export function ne<V>(a: SessionRef<V>, b: NoInfer<NonNullable<V>> | SessionPeer): SessionExpr
+export function ne<V>(a: NoInfer<NonNullable<V>> | SessionPeer, b: SessionRef<V>): SessionExpr
 export function ne(a: Operand, b: Operand): Filter
 export function ne(a: Operand | SessionRef, b: Operand | SessionRef): RuleTree {
     return made({ ne: sides('ne', a, b) })

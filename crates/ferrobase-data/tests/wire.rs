@@ -618,6 +618,14 @@ fn session_package_and_reason_parse_and_print() {
     for json in [r#"{"_session":{"package":{"_eq":"demo"}}}"#, r#"{"_session":{"reason":{"_is_null":true}}}"#] {
         assert_eq!(condition_from_str(json).unwrap().check(&fields, true), Ok(()), "{json}: the positive control");
     }
+    // In a filter (`allow_user` false), as for `kind` and `mfa`: the check refuses both spellings.
+    for json in [
+        r#"{"_session":{"package":{"_eq":"demo"}}}"#,
+        r#"{"a":{"_eq":{"_session":"package"}}}"#,
+        r#"{"_session":{"reason":{"_is_null":true}}}"#,
+    ] {
+        assert_eq!(condition_from_str(json).unwrap().check(&fields, false), Err(ExprError::SessionNotAllowed), "{json}");
+    }
 }
 
 #[test]

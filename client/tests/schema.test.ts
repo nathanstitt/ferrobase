@@ -1320,6 +1320,24 @@ describe('session values in rules (spec 1c, section 22a)', () => {
         expect(String(thrown)).toMatch(/session\.kind/)
         expect(compileFilter(handle, (row) => eq(row.kind, 'x'))).toEqual({ eq: [{ field: 'kind' }, { value: 'x' }] })
     })
+
+    it('refuses session.package and session.reason in a filter with unsupported_expression', () => {
+        const handle = defineSchema({ docs: collection({ fields: { kind: text() } }) }).docs
+        const wheres = [
+            (row: { kind: FieldRef<'ordered'> }) => eq(row.kind, session.package),
+            () => isNull(session.reason),
+        ]
+        for (const where of wheres) {
+            let thrown: unknown
+            try {
+                compileFilter(handle, where as never)
+            } catch (error) {
+                thrown = error
+            }
+            expect(thrown instanceof FerrobaseError && thrown.code === 'unsupported_expression').toBe(true)
+            expect(String(thrown)).toMatch(/session\.(package|reason)/)
+        }
+    })
 })
 
 describe('extendUsers', () => {

@@ -513,6 +513,10 @@ describe('session values (spec 1c, section 22a)', () => {
             void lt(session.reason, 'z')
             // @ts-expect-error session.package is a text, not a number
             void eq(session.package, 1)
+            // @ts-expect-error eq(session.package, null): isNull tests for null
+            void eq(session.package, null)
+            // @ts-expect-error ne(null, session.reason): isNull tests for null
+            void ne(null, session.reason)
             // The positive controls: a text, and `package` as a kind.
             void eq(session.package, 'demo')
             void ne(session.reason, 'support')

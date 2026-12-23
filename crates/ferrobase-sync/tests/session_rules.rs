@@ -247,7 +247,6 @@ async fn session_kind_package_matches() {
     let (mut package, _) = connect_package(&server, "demo", "support", "g1").await;
     assert_eq!(rows(&mut package, "p", "packaged").await.len(), 1, "the package session passes");
     let others = [SessionKind::User, SessionKind::ApiToken, SessionKind::Impersonation];
-    assert!(!others.is_empty());
     for (n, kind) in others.into_iter().enumerate() {
         let (mut client, _) = connect(&server, kind, false, &format!("k{n}")).await;
         assert!(rows(&mut client, "p", "packaged").await.is_empty(), "{kind:?} is not a package session");
