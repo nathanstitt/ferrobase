@@ -615,3 +615,125 @@ fn a_read_of_the_audit_collection_follows_its_rule() {
     assert_audit_rows(&db, "carol", &["s1", "c1", "o1", "s1"]);
     assert_audit_rows(&db, "dave", &["s1", "c1", "o1", "s1"]);
 }
+
+/// `docs` has a read rule of the correlated form (an `exists` with two row pairs stays `EXISTS`), `cards` one of the
+/// column form (one row pair); `grants` and `extras` have no rule.
+const HIDDEN_SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "cards": {
+            "fields": { "owner": { "type": "text", "required": false }, "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": { "_exists": { "_collection": "grants",
+                "_on": { "owner": { "_field": "owner" }, "member": { "_user": "id" } } } } }
+        },
+        "docs": {
+            "fields": { "owner": { "type": "text", "required": false }, "team": { "type": "text", "required": false },
+                "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": { "_exists": { "_collection": "grants",
+                "_on": { "owner": { "_field": "owner" }, "team": { "_field": "team" }, "member": { "_user": "id" } } } } }
+        },
+        "grants": {
+            "fields": { "owner": { "type": "text", "required": false }, "team": { "type": "text", "required": false },
+                "member": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {}
+        },
+        "extras": { "fields": { "x": { "type": "int", "required": false } }, "indexes": [], "rules": {} }
+    }
+}"#;
+
+/// A database of `HIDDEN_SCHEMA`: one granted doc and card ("alpha"), one row of `extras`, and, when `hidden` is set,
+/// one doc and one card that the user cannot read ("secret").
+fn hidden_rows_db(dir: &Path, hidden: bool) -> Database {
+    let schema = Schema::from_compiled(&PackageName::parse("books").unwrap(), HIDDEN_SCHEMA).unwrap();
+    let db = Database::open(&dir.join("data"), schema.clone(), Options::default()).unwrap();
+    let ddl = support::ddl(&schema);
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let doc = |i: usize, owner: &str, title: &str| Insert {
+        collection: "docs",
+        cells: vec![
+            ("id", Value::Text(test_id(&format!("d{i}")))),
+            ("owner", Value::Text(owner.into())),
+            ("team", Value::Text("t".into())),
+            ("title", Value::Text(title.into())),
+        ],
+    };
+    let grant = Insert {
+        collection: "grants",
+        cells: vec![
+            ("id", Value::Text(test_id("g0"))),
+            ("owner", Value::Text("o1".into())),
+            ("team", Value::Text("t".into())),
+            ("member", Value::Text(user_id(1))),
+        ],
+    };
+    let other = Insert { collection: "extras", cells: vec![("id", Value::Text(test_id("x0"))), ("x", Value::Int(1))] };
+    let card = |i: usize, owner: &str, title: &str| Insert {
+        collection: "cards",
+        cells: vec![
+            ("id", Value::Text(test_id(&format!("c{i}")))),
+            ("owner", Value::Text(owner.into())),
+            ("title", Value::Text(title.into())),
+        ],
+    };
+    let mut rows = vec![grant, other, doc(0, "o1", "alpha"), card(0, "o1", "alpha")];
+    if hidden {
+        rows.extend([doc(1, "o2", "secret"), card(1, "o2", "secret")]);
+    }
+    insert_all(&db, rows);
+    db
+}
+
+/// The rows of a read as user 1 of `pieces`, as JSON texts, or the error.
+fn hidden_read(db: &Database, pieces: &[Piece]) -> Result<BTreeSet<String>, String> {
+    let books = PackageName::parse("books").unwrap();
+    let scope = SqlScope { package: books.clone(), access: Arc::new(PackageAccess::single(books)) };
+    db.read_once_for_tests(&member(1, "member"), &scope, pieces, &[])
+        .map(|rows| rows.iter().map(|row| serde_json::to_string(row).unwrap()).collect())
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// A term that raises an error (`integer overflow`) only on the title of the hidden doc.
+const RAISE: &str = "iif(t.title GLOB 'se*', abs(-9223372036854775808), 1)";
+
+/// The reads of the hidden-row test over `collection`: an outer `WHERE`, a `JOIN … ON`, and an outer `WHERE` with an
+/// `ORDER BY`.
+fn hidden_reads(collection: &str) -> Vec<Vec<Piece>> {
+    let text = |part: String| Piece::Text(part);
+    let table = || Piece::Table(name(collection));
+    vec![
+        vec![text("SELECT count(*) AS n FROM ".into()), table(), text(format!(" AS t WHERE {RAISE}"))],
+        vec![
+            text("SELECT count(*) AS n FROM ".into()),
+            table(),
+            text(" AS t JOIN ".into()),
+            Piece::Table(name("extras")),
+            text(format!(" AS o ON {RAISE}")),
+        ],
+        vec![text("SELECT t.title FROM ".into()), table(), text(format!(" AS t WHERE {RAISE} ORDER BY t.title"))],
+    ]
+}
+
+/// A hidden row never reaches an outer expression: a term that raises an error only on the value of a hidden row gives
+/// the answer of the same read with no hidden row, in the `WHERE` of the outer query and in a `JOIN … ON`. The
+/// correlated form (`docs`) has the barrier; the column form (`cards`) has none, and needs none.
+#[test]
+fn a_hidden_row_never_reaches_an_outer_expression() {
+    for collection in ["docs", "cards"] {
+        for pieces in hidden_reads(collection) {
+            let shown = ferrobase_testlog::private_tempdir();
+            let expected = hidden_read(&hidden_rows_db(shown.path(), false), &pieces);
+            assert!(expected.is_ok(), "{pieces:?} with no hidden row: {expected:?}");
+            let hidden = ferrobase_testlog::private_tempdir();
+            assert_eq!(hidden_read(&hidden_rows_db(hidden.path(), true), &pieces), expected, "{pieces:?}");
+        }
+    }
+    let dir = ferrobase_testlog::private_tempdir();
+    let db = hidden_rows_db(dir.path(), true);
+    let (docs, _) = db.fragment_for_tests(&member(1, "member"), &name("docs")).unwrap();
+    assert!(docs.contains("(EXISTS (") && docs.ends_with(" LIMIT -1)"), "{docs}");
+    let (cards, _) = db.fragment_for_tests(&member(1, "member"), &name("cards")).unwrap();
+    assert!(cards.contains(" IN (?") && !cards.contains("LIMIT"), "{cards}");
+}

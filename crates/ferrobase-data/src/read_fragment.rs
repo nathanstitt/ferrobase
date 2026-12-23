@@ -9,6 +9,10 @@
 //!
 //! The columns of a fragment are `id` and the fields of the collection; it has no `_version` and no `_seq` column.
 //!
+//! A fragment whose rule keeps a correlated subquery (an `exists` of the correlated form, `_auditTarget`) ends with
+//! `LIMIT -1` ([`BARRIER`]): SQLite then neither flattens it nor pushes an outer term into it, so an outer expression
+//! never runs on a row that the rule hides (an error of it would tell that the row exists).
+//!
 //! The rule parts are the SQL of the rule compiler (`rule_sql.rs`, `Expr::condition_sql`), with two changes, both
 //! answered on the connection of the read (one snapshot) and kept in the [`FragmentCache`] of that read only:
 //!
@@ -39,6 +43,15 @@ use crate::{
     scalar::{Scalar, User},
     schema::Schema,
 };
+
+/// The end of a fragment whose rule holds a correlated subquery. SQLite codes a term with a correlated subquery after
+/// the other terms of its loop, so in a flattened fragment (or one with the outer terms pushed down) an outer term runs
+/// on a row before the rule hides it, and an error of that term tells that the hidden row exists. A subquery with a
+/// `LIMIT` is never flattened into an outer query with a `WHERE`, a join, an aggregate, `DISTINCT` or a `LIMIT`, and
+/// no outer term is pushed into it, so each outer term sees only the rows that the rule passes. `LIMIT -1` has no row
+/// limit. The column form and the `json_each` form have no correlated subquery and keep the push-down (their index
+/// plans, `read_plans`).
+const BARRIER: &str = " LIMIT -1";
 
 /// The most grant values that the column form lists as parameters; above it, one JSON value read with `json_each`.
 pub(crate) const MAX_LISTED_VALUES: usize = 64;
@@ -204,7 +217,7 @@ pub(crate) fn fragment(
     let columns = Columns::Alias(ROW_ALIAS);
     let context = Context { schema, own, own_name: collection, user, columns: &columns, exclude: None, prefix: "main." };
     let table = collection.table();
-    let mut fold = Fold { conn, context, cache, tables: BTreeSet::from([table.clone()]), next: 0 };
+    let mut fold = Fold { conn, context, cache, tables: BTreeSet::from([table.clone()]), next: 0, correlated: false };
     let mut select = Vec::with_capacity(own.fields.len());
     for (name, field) in &own.fields {
         let rule = field.read.as_ref().filter(|_| name != "id");
@@ -212,7 +225,8 @@ pub(crate) fn fragment(
         select.push(format!("{} AS \"{name}\"", fold.field(name, rule, params)?));
     }
     let condition = numbered(fold.row_rule(own.rules.read.as_ref())?.into_sql(), params)?;
-    let sql = format!("(SELECT {} FROM main.\"{table}\" AS {ROW_ALIAS} WHERE {condition})", select.join(", "));
+    let barrier = if fold.correlated { BARRIER } else { "" };
+    let sql = format!("(SELECT {} FROM main.\"{table}\" AS {ROW_ALIAS} WHERE {condition}{barrier})", select.join(", "));
     let mut collections = BTreeSet::from([collection.clone()]);
     collections.extend(schema.read_dependencies(collection));
     let made = Fragment { sql, tables: fold.tables, collections };
@@ -320,6 +334,9 @@ struct Fold<'a, 'c> {
     tables: BTreeSet<String>,
     /// The number of the next alias of a correlated `exists`.
     next: usize,
+    /// The rules hold a correlated subquery (an `exists` of the correlated form, `_auditTarget`): the fragment then
+    /// gets the barrier [`BARRIER`].
+    correlated: bool,
 }
 
 impl Fold<'_, '_> {
@@ -381,6 +398,7 @@ impl Fold<'_, '_> {
     fn audit_target(&mut self) -> Part {
         let schema = self.context.schema;
         self.tables.extend(schema.read_dependencies(self.context.own_name).iter().map(CollectionName::table));
+        self.correlated = true;
         Part::Sql(audit_target_sql(&self.context, &mut self.next))
     }
 
@@ -402,6 +420,7 @@ impl Fold<'_, '_> {
             }
         }
         let sql = exists_sql(exists, &self.context, &mut self.next);
+        self.correlated = true;
         self.tables.insert(exists.collection.table());
         if let Some(through) = &exists.through {
             self.tables.insert(through.collection.table());
@@ -719,7 +738,7 @@ mod tests {
     ) -> Fold<'a, 'a> {
         let own = &schema.collections[name];
         let context = Context { schema, own, own_name: name, user, columns, exclude: None, prefix: "main." };
-        Fold { conn, context, cache, tables: BTreeSet::new(), next: 0 }
+        Fold { conn, context, cache, tables: BTreeSet::new(), next: 0, correlated: false }
     }
 
     /// The folded condition of `rule` and the condition of the rule path, each for every row.
