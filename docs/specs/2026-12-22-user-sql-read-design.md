@@ -58,6 +58,29 @@ const rows = await ctx.db.read(async (read) => {
 - New SQL functions on every connection (also `db.sql`, sync filters do not use them): `fold(text)`, the full Unicode
   case folding; `natural(text)`, a key that sorts `A-2` before `A-10` (section 8).
 
+### 2a. Changes after the TinyCld check (controller, 2026-12-22) — these replace any other text of this file
+
+- **`natural` (replaces section 8's definition).** A plain text key with no tie-break: `fold(text)`, then each run of
+  ASCII digits is written without its leading zeros as a two-digit length and then the digits (a run of more than 99
+  digits keeps its first 99); every other character stays. A run of only zeros is `0` (`010`; to confirm against the
+  Go code of TinyCld). `A-2` < `A-10`; `A-02` and `a-2` give one key, `a-012`. NULL gives NULL; `''` gives `''`.
+- **`fold`**: full Unicode case folding (statuses C and F), no locale. The client package exports `fold` and `natural`
+  for JS too (a table made from the same Unicode data as `caseless`). One vector file of cases (JSON) is run by the Rust
+  SQL tests and by the JS tests, so the two give the same bytes.
+- **Scan errors** are `invalid_request`; the message names the word, the piece index and the byte position. Comment
+  content is skipped; string content is compared only as a whole token. The README says: bind literal values.
+- **Time.** `timeoutMs` counts the work of a statement only (prepare and `sqlite3_step`), not the time that the consumer
+  waits between batches. `db.read(fn, { holdMs })`: the longest time that the read holds its snapshot, default
+  120,000 ms, at most the operator setting `--read-hold-max-ms` (default 600,000); past it the read ends and the next
+  request gets `read_expired`. A WAL-ceiling stop round ends a read at once, running or idle; the next request gets
+  `server_busy`.
+- **Values.** `json_each(?)` and `json_tree(?)` over one bound JSON text are allowed, so a long list is one value
+  (test: 100,000 elements).
+- **Writes** are refused with `forbidden_sql`, reason `read_only`.
+- **Where.** `db.as(user).read` works in a job (outside a transaction). There is no view with no user: the package
+  passes a user.
+- **Physical names.** Core tables stay bare (`users`, `user_groups`, `group_members`, `app_passwords`); no prefix.
+
 ## 3. How a statement is made
 
 The JS half sends pieces, not text: `[ "text", {p: i}, {t: "pkg/name"}, {f: ["pkg/name", "field"]}, {a: "l"} ]` and
