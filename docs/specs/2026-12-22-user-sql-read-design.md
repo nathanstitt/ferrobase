@@ -191,7 +191,7 @@ stop round.
   the same bound. The memory limit of a call becomes a setting: the manifest field `routeMemoryMb` (a whole number of
   MiB, at least 1) raises it for each call of the routes and the `rpc.define` functions of the package, up to the operator maximum `--call-memory-max-mb`
   (`serverCode.callMemoryMaxMb`, default 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of
-  the whole places of a thread, `floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). The default of a call stays 16 MiB, and jobs, `after` hooks, registry functions,
+  the whole places of a thread, `floor(--shared-thread-memory-mb / --shared-call-memory-mb) * --shared-call-memory-mb`). A value below the memory of a call is raised to it. The default of a call stays 16 MiB, and jobs, `after` hooks, registry functions,
   listeners and function rules of channels keep it. A raised call takes `ceil(routeMemoryMb / call memory)` places of its shared thread. A package
   operation above the maximum is refused (`route_memory_above_maximum`); at the start a stored value above it is cut,
   with one `error` line (`route_memory_cut`). The full rules are in section 6.5a of

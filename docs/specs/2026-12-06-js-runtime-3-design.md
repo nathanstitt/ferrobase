@@ -354,7 +354,8 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
 - The manifest field `routeMemoryMb` (a whole number of MiB, at least 1) is the memory limit of the runtime of each
   call of the routes and the `rpc.define` functions of the package (a function reads with `ctx.db.read` as a route
   does). Jobs, `after` hooks, registry functions, listeners and function rules of channels keep the memory of a call
-  (`--shared-call-memory-mb`).
+  (`--shared-call-memory-mb`). A value below the memory of a call is raised to it, so these calls never have less
+  memory than another call.
 - The operator sets the maximum with `--call-memory-max-mb` (`serverCode.callMemoryMaxMb`, a shard setting). The default
   is 256 MiB, clamped to the range from `--shared-call-memory-mb` to the memory of the whole places of a thread,
   `floor(thread memory / call memory) * call memory` (96 MiB for a thread of 100 MiB and a call of 16 MiB). A given
