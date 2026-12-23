@@ -251,8 +251,35 @@ check "a lock directory that cannot be made is a setup error, not a held lock" $
 # wrapper sees its status 130, and the lock is free after it.
 CTRLC_OUT=$(python3 -I "$HERE/ctrlc-test.py" "$LOCK_SH" "$WORK" 2>&1)
 echo "ctrl-c: $(tr '\n' ';' <<< "$CTRLC_OUT")"
-[ "$CTRLC_OUT" = $'runner got INT\nwrapper status 130\nlock free' ]
-check "^C on a terminal reaches a locked runner and frees the lock" $?
+if [ "$CTRLC_OUT" = $'runner got INT\nwrapper status 130\nlock free' ]; then status=0; else status=1; fi
+check "^C on a terminal reaches a locked runner and frees the lock" "$status"
+
+# 10. A guard that cannot wait for the runner (lib/wait-pid.py fails) names the error, then stops the runner's group at
+# once (fail closed). A copy of lib/lock.sh with a wait-pid.py that exits 3; the runner would wait for ever on `never`.
+mkdir -p "$WORK/badlib"
+cp "$LOCK_SH" "$HERE/device-lock.py" "$WORK/badlib/"
+printf 'import sys\nsys.exit(3)\n' > "$WORK/badlib/wait-pid.py"
+cat > "$WORK/stuck.sh" << 'SH'
+#!/bin/bash
+set -euo pipefail
+source "$WORK/badlib/lock.sh"
+device_lock "$@"
+read -r _ < "$NEVER"
+SH
+chmod +x "$WORK/stuck.sh"
+STUCK_CODE=0
+"$WORK/stuck.sh" > "$WORK/stuck.out" 2> "$WORK/stuck.err" || STUCK_CODE=$?
+# The first line: the wrapper shell adds its own `Killed: 9` line after it.
+STUCK_ERR=$(head -1 "$WORK/stuck.err")
+echo "stuck guard: exit $STUCK_CODE, stdout '$(cat "$WORK/stuck.out")', stderr '$(tr '\n' ';' < "$WORK/stuck.err")'"
+if [ "$STUCK_CODE" = 137 ] \
+    && [ "$STUCK_ERR" = "error: the device lock guard cannot wait for the end of the runner (lib/wait-pid.py exited 3); it stops the runner's process group now" ]; then
+    status=0
+else
+    status=1
+fi
+check "a guard whose wait-pid.py fails names the error and stops the runner" "$status"
+wait_free
 
 if [ "$FAILED" != 0 ]; then
     echo "lock-test: $PASSED checks ok, $FAILED failed"

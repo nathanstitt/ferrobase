@@ -82,18 +82,22 @@ device_lock() {
     exit "$status"
 }
 
-# The guard: out of the lock (descriptor 8 closed) and with no open output of the runner, it waits for the end of the
-# runner (a kernel event, lib/wait-pid.py) and then stops the runner's process group, itself included. In the
-# subshell, $$ is the pid of the runner.
+# The guard: out of the lock (descriptor 8 closed) and with no open output of the runner but descriptor 9, a copy of
+# the runner's stderr for its one error line, it waits for the end of the runner (a kernel event, lib/wait-pid.py) and
+# then stops the runner's process group, itself included. Descriptor 9 keeps no pipe open after the run: the guard ends
+# in the same kill as the group. When wait-pid.py fails, the guard names the error and stops the group at once (fail
+# closed). In the subshell, $$ is the pid of the runner.
 device_lock_guard() {
     [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] \
         || { echo "error: the device runner is not the leader of its process group" >&2; exit 1; }
     (
-        exec 8>&- < /dev/null > /dev/null 2>&1
+        exec 9>&2 8>&- < /dev/null > /dev/null 2>&1
         # A signal to the whole group (^C forwarded, a TERM or HUP) is for the runner, whose own traps clean up; the guard
         # stops the group only after the runner ended. Only SIGKILL ends the guard, and no process can trap it.
         trap '' INT TERM HUP
-        python3 -I "$DEVICE_LOCK_LIB/wait-pid.py" "$$"
+        # In a `||` list: the runner's `set -e`, which this subshell inherits, must not end the guard before its kill.
+        python3 -I "$DEVICE_LOCK_LIB/wait-pid.py" "$$" \
+            || echo "error: the device lock guard cannot wait for the end of the runner (lib/wait-pid.py exited $?); it stops the runner's process group now" >&9
         kill -9 -- "-$$"
     ) &
     export FERROBASE_DEVICE_LOCK_GUARD=$!
