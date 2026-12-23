@@ -74,6 +74,9 @@ pub struct MailInstance {
     /// The end reason of each SMTP session of this instance that ended, in order (feature `test-support`).
     #[cfg(feature = "test-support")]
     smtp_ends: watch::Sender<Vec<&'static str>>,
+    /// The envelope of each SMTP transaction of this instance whose data ended, in order (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    smtp_envelopes: watch::Sender<Vec<crate::smtp::Envelope>>,
 }
 
 /// The test seam of the batches of the follow: it gets the task and the batch.
@@ -152,7 +155,25 @@ impl MailInstance {
             smtp_write_peak: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             smtp_ends: watch::Sender::new(Vec::new()),
+            #[cfg(feature = "test-support")]
+            smtp_envelopes: watch::Sender::new(Vec::new()),
         })
+    }
+
+    /// Tells the probe the envelope of an SMTP transaction whose data ended (feature `test-support`; else nothing).
+    pub(crate) fn note_smtp_envelope(&self, envelope: &crate::smtp::Envelope) {
+        #[cfg(feature = "test-support")]
+        self.smtp_envelopes.send_modify(|envelopes| envelopes.push(envelope.clone()));
+        #[cfg(not(feature = "test-support"))]
+        let _ = envelope;
+    }
+
+    /// The envelope of each SMTP transaction of this instance whose data ended, in order (feature `test-support`): a test
+    /// waits on it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn smtp_envelopes(&self) -> watch::Receiver<Vec<crate::smtp::Envelope>> {
+        self.smtp_envelopes.subscribe()
     }
 
     /// Tells the probe the end reason of an SMTP session (feature `test-support`; else nothing).

@@ -2490,6 +2490,7 @@ dependencies = [
  "idna",
  "mail-auth",
  "mail-parser",
+ "rcgen",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

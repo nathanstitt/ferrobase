@@ -263,14 +263,11 @@ impl SmtpSession {
             Request::Quit => self.close_with(&codec::BYE, "quit").await.into(),
             Request::Vrfy { .. } => self.answer(&codec::CANNOT_VERIFY),
             Request::Help { .. } => self.answer(&codec::HELP),
-            Request::StartTls if self.offers_starttls() => Then::StartTls,
+            Request::StartTls => self.starttls(),
             // Port 25 has no AUTH (spec 12.1); submission gets it in mail-6.
-            Request::StartTls
-            | Request::Auth { .. }
-            | Request::Expn { .. }
-            | Request::Etrn { .. }
-            | Request::Atrn { .. }
-            | Request::Burl { .. } => self.answer(&codec::NOT_SERVED),
+            Request::Auth { .. } | Request::Expn { .. } | Request::Etrn { .. } | Request::Atrn { .. } | Request::Burl { .. } => {
+                self.answer(&codec::NOT_SERVED)
+            }
             Request::Lhlo { .. } => self.answer(&codec::UNKNOWN),
         }
     }
@@ -279,6 +276,18 @@ impl SmtpSession {
     fn answer(&mut self, reply: &Reply) -> Then {
         reply.write_to(&mut self.out);
         Then::Go
+    }
+
+    /// `STARTTLS` (RFC 3207 4): on a TLS connection `503 5.5.1`; where the session does not offer it `502 5.5.1`; else
+    /// the session starts TLS. `codec::parse` refuses an argument with `501 5.5.4` before this call.
+    fn starttls(&mut self) -> Then {
+        if self.conn.tls().is_some() {
+            return self.answer(&codec::BAD_SEQUENCE);
+        }
+        if !self.offers_starttls() {
+            return self.answer(&codec::NOT_SERVED);
+        }
+        Then::StartTls
     }
 
     /// `EHLO` or `HELO` (ruling 9): a valid name starts a new state with no transaction.
@@ -389,7 +398,9 @@ impl SmtpSession {
         if let Err(reason) = self.drop_data().await {
             return Then::Close(reason);
         }
-        self.transaction = None;
+        if let Some(transaction) = self.transaction.take() {
+            self.inst.note_smtp_envelope(&transaction.envelope);
+        }
         self.answer(&codec::DATA_NOT_YET)
     }
 
@@ -452,7 +463,12 @@ impl SmtpSession {
 
     /// `STARTTLS` (RFC 3207): the replies that wait are written, the listen layer drops each byte that the client sent
     /// after the command, writes the go reply and runs the handshake. The session then starts again with no name and no
-    /// transaction.
+    /// transaction (RFC 3207 4.2).
+    ///
+    /// The write of the go reply, the wait for a handshake place and the handshake have one limit, the idle limit, as
+    /// each other write of the session: the listen layer writes the go reply with no limit of its own, so a client that
+    /// does not read could else hold the session. The handshake also has the shorter handshake limit of the listener.
+    ///
     /// On an error the session ended, and this call wrote its end line.
     async fn start_tls(mut self) -> Result<SmtpSession, ()> {
         if let Err(reason) = self.flush().await {
@@ -460,11 +476,20 @@ impl SmtpSession {
             return Err(());
         }
         let SmtpSession { inst, conn, mode, limits, id, out, .. } = self;
-        match conn.start_tls(TLS_GO).await {
-            Ok(conn) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out }),
-            Err(error) => {
+        match tokio::time::timeout(limits.idle, conn.start_tls(TLS_GO)).await {
+            Ok(Ok(conn)) => Ok(SmtpSession { inst, conn, mode, limits, helo: None, transaction: None, id, out }),
+            Ok(Err(error)) => {
                 tracing::debug!(event = "mail_smtp_tls_failed", id = id.as_str(), error = %error, "a STARTTLS handshake failed");
                 log_end(&inst, &id, "tls_failed");
+                Err(())
+            }
+            Err(_) => {
+                tracing::debug!(
+                    event = "mail_smtp_starttls_idle",
+                    id = id.as_str(),
+                    "the go reply or the handshake of STARTTLS took longer than the idle limit"
+                );
+                log_end(&inst, &id, "starttls_idle");
                 Err(())
             }
         }

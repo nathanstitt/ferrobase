@@ -85,6 +85,15 @@ pub struct Envelope {
     pub size_hint: Option<u64>,
 }
 
+impl Envelope {
+    /// The protocol word of the `Received` line (ruling 12, RFC 3848): `ESMTPS` when the transaction started on a TLS
+    /// connection (after `STARTTLS`, or TLS that a front ended), else `ESMTP`.
+    #[must_use]
+    pub fn protocol(&self) -> &'static str {
+        if self.tls.is_some() { "ESMTPS" } else { "ESMTP" }
+    }
+}
+
 /// One transaction: from an accepted `MAIL FROM` to the end of its data, a `RSET` or a new `EHLO`.
 #[derive(Debug, Clone)]
 pub struct Transaction {

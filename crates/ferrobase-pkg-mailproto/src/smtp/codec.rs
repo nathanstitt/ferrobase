@@ -113,9 +113,11 @@ pub fn write_ehlo(out: &mut Vec<u8>, hostname: &str, max_bytes: u64, starttls: b
 ///
 /// # Errors
 /// `500 5.5.2` for an unknown command, `501 5.5.4` for a bad argument, `555 5.5.4` for a parameter that the server does
-/// not know.
+/// not know. `STARTTLS` with an argument is `501 5.5.4` (RFC 3207 4: the command has no parameters); `smtp-proto` skips
+/// the rest of that line.
 pub fn parse(line: &[u8]) -> Result<Request<String>, Reply> {
     match Request::parse(&mut line.iter()) {
+        Ok(Request::StartTls) if line.trim_ascii().len() > b"STARTTLS".len() => Err(BAD_ARGUMENT),
         Ok(request) => Ok(request.into_owned()),
         Err(Error::UnknownCommand) => Err(UNKNOWN),
         Err(Error::UnsupportedParameter { .. }) => Err(UNKNOWN_PARAMETER),
@@ -202,6 +204,8 @@ mod tests {
         assert_eq!(parse(b"MAIL FROM:<x@b.test> SIZE=abc\r\n"), Err(BAD_ARGUMENT));
         assert_eq!(parse(b"MAIL FROM:<x@b.test> FOO=1\r\n"), Err(UNKNOWN_PARAMETER));
         assert_eq!(parse(b"NOOP\r\n"), Ok(Request::Noop { value: String::new() }));
+        assert_eq!(parse(b"STARTTLS now\r\n"), Err(BAD_ARGUMENT));
+        assert_eq!(parse(b"starttls \r\n"), Ok(Request::StartTls), "white space is not an argument");
     }
 
     #[test]

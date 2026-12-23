@@ -504,7 +504,8 @@ const CLIENT_HANG_GUARD: Duration = Duration::from_secs(60);
 /// The stream of an [`SmtpClient`].
 enum ClientStream {
     Plain(tokio::net::TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    /// A TLS stream after `STARTTLS`, over a TCP stream or a pipe.
+    Tls(Box<tokio_rustls::client::TlsStream<Box<dyn ClientIo>>>),
     /// One end of an in-memory pipe whose other end a test gives to a listener (`ChannelAccept`).
     Pipe(tokio::io::DuplexStream),
 }
@@ -627,17 +628,30 @@ impl SmtpClient {
         std::mem::take(&mut self.buffer)
     }
 
-    /// Sends `STARTTLS`, reads the `220` reply, and runs the handshake for `name`, with the root `ca` (a DER
-    /// certificate).
+    /// Sends `STARTTLS`, then runs [`SmtpClient::upgrade`].
     ///
     /// # Panics
-    /// When the reply is not `220`, the server sent more than its reply, or the handshake fails: this is a test helper.
+    /// As [`SmtpClient::upgrade`]: this is a test helper.
     pub async fn starttls(mut self, ca: &[u8], name: &str) -> SmtpClient {
         self.send(b"STARTTLS\r\n").await;
+        self.upgrade(ca, name).await
+    }
+
+    /// Reads the `220` reply to a `STARTTLS` that the client sent, and runs the handshake for `name`, with the root `ca`
+    /// (a DER certificate).
+    ///
+    /// # Panics
+    /// When the reply is not `220`, the server sent more than its reply, the client is TLS already, or the handshake
+    /// fails: this is a test helper.
+    pub async fn upgrade(mut self, ca: &[u8], name: &str) -> SmtpClient {
         let (code, text) = self.reply().await;
         assert_eq!(code, 220, "the STARTTLS reply: {text}");
         assert!(self.buffer.is_empty(), "the server sent bytes after the STARTTLS reply");
-        let ClientStream::Plain(tcp) = self.stream else { panic!("the client is TLS already") };
+        let plain: Box<dyn ClientIo> = match self.stream {
+            ClientStream::Plain(tcp) => Box::new(tcp),
+            ClientStream::Pipe(pipe) => Box::new(pipe),
+            ClientStream::Tls(_) => panic!("the client is TLS already"),
+        };
         let mut roots = rustls::RootCertStore::empty();
         roots.add(rustls_pki_types::CertificateDer::from(ca.to_vec())).expect("the root certificate");
         let config = rustls::ClientConfig::builder_with_provider(ferrobase_tls::provider())
@@ -646,7 +660,7 @@ impl SmtpClient {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let server = rustls_pki_types::ServerName::try_from(name.to_string()).expect("a server name");
-        let connect = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, tcp);
+        let connect = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(server, plain);
         let tls =
             tokio::time::timeout(CLIENT_HANG_GUARD, connect).await.expect("the handshake ends in the hang guard").expect("the handshake");
         SmtpClient { stream: ClientStream::Tls(Box::new(tls)), buffer: Vec::new() }

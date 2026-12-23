@@ -113,6 +113,11 @@ http-body.workspace = true
 # The DER form of an RSA key of the DKIM fixtures, for the signer of `mail-auth` (tests/auth_spike.rs). In Cargo.lock already,
 # through `mail-auth` and `rustls`.
 rustls-pki-types.workspace = true
+# The test CA and the leaf of `mx.a.test` of the STARTTLS tests (tests/smtp_tls.rs). In Cargo.lock already, through
+# ferrobase-listen.
+rcgen.workspace = true
+# The certificate of that leaf for `MailTls` (`parse_chain_and_key`, `CertResolver`).
+ferrobase-tls = { path = "../ferrobase-tls" }
 
 [[test]]
 name = "integration"
