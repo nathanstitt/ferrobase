@@ -295,9 +295,32 @@ const TAIL_LINES: usize = 40;
 /// The most bytes of stderr of a failed job that its log line holds.
 const TAIL_BYTES: usize = 8 * 1024;
 
-/// The shortest value of the org files that [`redact`] replaces: a shorter value (`5`, `UTC`, `true`) holds no secret,
-/// and its replacement would cut the text up.
+/// The shortest value of the `set` of an org that [`redact`] replaces: a shorter value (`5`, `UTC`, `true`) holds no
+/// secret, because ruling 7 keeps each secret key out of `set`, and its replacement would cut the text up. An env value
+/// (a secret goes there) has no floor (A2).
 const MIN_REDACTED: usize = 6;
+
+/// The values of the org files of an org that [`redact`] replaces.
+#[derive(Default)]
+struct Secrets {
+    /// The values of the `set`: each one of at least [`MIN_REDACTED`] characters.
+    set: Vec<String>,
+    /// The values of the env sources as the core reads them (one pair of quotes removed, A1): each one that is not
+    /// empty.
+    env: Vec<String>,
+}
+
+impl Secrets {
+    /// The values to replace, the longer ones first.
+    fn values(&self) -> Vec<&str> {
+        let set = self.set.iter().map(String::as_str).filter(|value| value.chars().count() >= MIN_REDACTED);
+        let env = self.env.iter().map(String::as_str).filter(|value| !value.is_empty());
+        let mut values: Vec<&str> = set.chain(env).collect();
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values.dedup();
+        values
+    }
+}
 
 /// The last stderr lines of a job: at most [`TAIL_LINES`] lines and [`TAIL_BYTES`] bytes; an older line goes first.
 #[derive(Debug, Default)]
@@ -332,15 +355,22 @@ impl StderrTail {
     }
 }
 
-/// `text` with each value of `secrets` of at least [`MIN_REDACTED`] characters replaced by `[redacted]`, and each `fb_`
-/// token form (`fb_` and the letters, digits, `_` and `-` after it) by `fb_[redacted]`. The longer values go first, so
-/// that a value inside another does not leave a part of the longer one.
-fn redact(text: &str, secrets: &[String]) -> String {
-    let mut values: Vec<&str> = secrets.iter().map(String::as_str).filter(|value| value.chars().count() >= MIN_REDACTED).collect();
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    let mut out = text.to_string();
-    for value in values {
-        out = out.replace(value, "[redacted]");
+/// `text` with each value of `secrets` ([`Secrets::values`]) replaced by `[redacted]`, and each `fb_` token form (`fb_`
+/// and the letters, digits, `_` and `-` after it) by `fb_[redacted]`. One pass from the start: at each place the
+/// longest value that starts there goes, so that a value inside another does not leave a part of the longer one, and a
+/// short value never matches inside a `[redacted]` that the pass wrote.
+fn redact(text: &str, secrets: &Secrets) -> String {
+    let values = secrets.values();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        if let Some(value) = values.iter().find(|value| rest.starts_with(**value)) {
+            out.push_str("[redacted]");
+            rest = &rest[value.len()..];
+        } else {
+            out.push(next);
+            rest = &rest[next.len_utf8()..];
+        }
     }
     let mut redacted = String::with_capacity(out.len());
     let mut rest = out.as_str();
@@ -701,8 +731,8 @@ impl Builds {
 
     /// Logs the tail of the stderr of a failed job, and its last stdout line (its JSON result, at most [`TAIL_BYTES`]),
     /// at `error`, so that the failure has its cause in the log. The output can echo a value of the org's env file or
-    /// `set`, or a token: each value of them with at least [`MIN_REDACTED`] characters and each `fb_` token form is
-    /// replaced first. When the values cannot be read, the text is not logged.
+    /// `set`, or a token: each env value that is not empty, each `set` value with at least [`MIN_REDACTED`] characters
+    /// and each `fb_` token form is replaced first. When the values cannot be read, the text is not logged.
     async fn log_stderr_tail(&self, slug: &str, kind: &str, code: &str, exit_code: Option<i32>, tail: StderrTail, result: &StderrTail) {
         let lines = tail.lines.len();
         let secrets = match self.org_values(slug).await {
@@ -718,7 +748,7 @@ impl Builds {
     }
 
     /// The values of the org files of `slug` (the `set` and the lines of `operator.env`), for [`redact`].
-    async fn org_values(&self, slug: &str) -> Result<Vec<String>, String> {
+    async fn org_values(&self, slug: &str) -> Result<Secrets, String> {
         let row = self
             .inner
             .store
@@ -733,8 +763,14 @@ impl Builds {
         })
         .await
         .map_err(|error| error.to_string())??;
-        let env = read.env.lines().filter_map(|line| line.split_once('=').map(|(_, value)| value.to_string()));
-        Ok(read.set.into_values().chain(env).collect())
+        // A1: the core reads a value with one pair of quotes removed, so the job can echo it with no quotes.
+        let env = read
+            .env
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(_, value)| ferrobase_config::unquoted_env_value(value.trim()).to_string())
+            .collect();
+        Ok(Secrets { set: read.set.into_values().collect(), env })
     }
 
     /// Deletes each build that no org names, that no open org uses, and that has been unnamed for `builds.keepDays` at

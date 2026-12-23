@@ -568,6 +568,30 @@ async fn g16_a_failed_command_logs_its_stderr_tail_with_no_secret() {
     }
 }
 
+/// G16 (A1, A2): a value of an env source in double or single quotes is redacted as the core reads it (with no
+/// quotes), and an env value of 4 characters is redacted too (no length floor for env values). The twins: an empty env
+/// value redacts nothing (the marker line stays whole), and the text around the values stays.
+#[tokio::test]
+async fn g16_quoted_and_short_env_values_are_redacted() {
+    let capture = ferrobase_testlog::Capturing::start();
+    let world = World::start(Mode::Direct).await;
+    world.create("acme", "basic").await;
+    org_env(&world, "acme", "FERROBASE_X_ONE=\"secret-val\"\nFERROBASE_X_TWO='other-val'\nFERROBASE_X_SHORT=qzxw\nFERROBASE_X_EMPTY=\n");
+    let echo = world.parent.path().join("echo.txt");
+    std::fs::write(&echo, "echo: [secret-val] [other-val] [qzxw] end\n").unwrap();
+    private_file(&world.gates.join("loud-package"), &echo.display().to_string());
+    let error = world.run(package_op("acme", PackageCommand::Install, &[&world.spec("extra-1.0.0")])).await.unwrap_err();
+    assert!(error.message.contains("command"), "{error}");
+    let texts = log_texts(&capture);
+    assert!(texts.iter().any(|text| text.contains("marker: the package failed")), "the marker line stays whole: {texts:#?}");
+    assert!(texts.iter().any(|text| text.contains("echo: [[redacted]] [[redacted]] [[redacted]] end")), "{texts:#?}");
+    for text in &texts {
+        for value in ["secret-val", "other-val", "qzxw"] {
+            assert!(!text.contains(value), "the value {value} is in the log: {text}");
+        }
+    }
+}
+
 /// G16, the code (fix round 3): `ferrobase package … --json` gives a failure as `{"status":"error","code":…}` or as
 /// `{"status":"error","failures":[{"code":…},…]}` (crates/ferrobase/src/package_command.rs, `refusal_outcome` and
 /// `failed`), not as the `{"error":{"code":…}}` of a build. The answer of the operation names that code.
