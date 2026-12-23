@@ -67,7 +67,7 @@ A refused JS registration refuses the bundle at load, before a swap (as `registr
 
 ### 4.1 The collection
 
-A built-in collection `audit` (migration `0007_audit.sql` of the built-in package, written by the migration generator from `client/src/schema.ts` `ferrobaseTables`, not by hand; it must not start with `_`, because `_` tables are not captured and not synced):
+A built-in collection `audit` (migration `0008_audit.sql` of the built-in package; `0007_users_deleted.sql` of lane user-deleted-state came first, written by the migration generator from `client/src/schema.ts` `ferrobaseTables`, not by hand; it must not start with `_`, because `_` tables are not captured and not synced):
 
 | Field | Type | Contents |
 |---|---|---|
@@ -99,11 +99,11 @@ Indexes: `(collection, record, at)`, `(collection, parent, at)`, `(at)`.
 - Authority and actor are separate on `Origin`. A package often does a user's action with system authority, because it must write derived rows (counters, a thread summary) in the same transaction (mail `delete_message` for an expunge). Server package code names the actor of such a write:
   - Rust: `PackageData::with_actor(user: &str) -> PackageData` gives a handle whose writes keep the handle's authority (system or user) and record `actor_kind = user`, `actor = user`.
   - JS: `db.withActor(userId)` on the full-authority `Db` of server code (hooks, jobs, routes, RPC, registry calls), with the same effect.
-  - The id must be the id of a `users` row that is not disabled at the time of the write, checked in the write transaction; else the write fails with `unknown_actor`. Lane user-deleted-state adds `users.deleted`: a row with `deleted = true` is refused too. Whichever of the two lanes merges second adds that check and its test. No client message, frame or field can set it: it exists only on the server handles.
+  - The id must be the id of a `users` row that is not disabled and not deleted (`users.deleted`, from lane user-deleted-state) at the time of the write, checked in the write transaction; else the write fails with `unknown_actor`. No client message, frame or field can set it: it exists only on the server handles.
   - The rule checks of such a write are those of the handle's authority, never of the named user.
   - After hooks and seeds stay `system` by default; they may call `withActor` to name a user.
 - An impersonated write records the target user, as all other users see it (1c spec: impersonation writes look like the target's). The real actor stays in `_impersonation_commits`, which has the same commit sequence number.
-- A deleted user: the row keeps only the id; clients resolve the actor through `users`. A user delete becomes a 'deleted' state in a separate part (owner, 2026-12-22): the `users` row stays with its name, so a client shows "Alice (deleted)". A client that finds no `users` row shows "Deleted user", never "System" (`actor_kind` tells the two apart).
+- A deleted user: the row keeps only the id; clients resolve the actor through `users`. A user delete sets `users.deleted` (lane user-deleted-state, merged): the `users` row stays with its name, so a client shows "Alice (deleted)". A client that finds no `users` row shows "Deleted user", never "System" (`actor_kind` tells the two apart).
 
 ### 4.4 Guards
 
@@ -147,7 +147,9 @@ The parent branch gives all rows of the deleted record, with their values, to ea
 
 ## 7. Package removal
 
-`uninstall_on` (`crates/ferrobase-data/src/uninstall.rs:216`) deletes the `audit` rows of each collection of the package (`collection = <address>`, as it does for `_tombstones` at `uninstall.rs:256`), in the uninstall transaction. `owned_on` (`uninstall.rs:137`) counts them in `Owned::core_rows`. The uninstall runs with the capture off, so the deletes reach no subscriber as changes.
+- Uninstall: `uninstall_on` (`crates/ferrobase-data/src/uninstall.rs`) deletes the `audit` rows of the package by its address range (`collection` from `<package>/` up to `<package>0`), in the uninstall transaction. So the rows of a collection that an earlier version of the package dropped go too. `owned_on` counts them in `Owned::core_rows`. The uninstall runs with the capture off, so the deletes reach no subscriber as changes. When the delete removes a row, the uninstall raises (`raise_unstamped`): the sequence number and each horizon move up, so a cursor from before the uninstall gets a full read and drops the rows.
+- A dropped collection (ruling 15): a package migration that drops the table of a collection deletes the `audit` rows of that collection in the migration transaction (`uninstall::delete_audit_rows_on`), and the transaction raises when it removed a row. This applies to an up step, a down step and an operation. Without it, a later version that adds a collection with the same name would show the old rows under its new read rule. A rebuild that keeps the name (a table copy) keeps the rows.
+- A renamed collection (ruling 16): the migration runner cannot tell a rename from a drop and an add, so a rename deletes the rows of the old name, as a drop does (fail closed). The renamed collection starts with no history. Section 9 has the later item.
 
 ## 8. Cost
 
@@ -214,7 +216,7 @@ So:
 - A registration now adds approximately 0.15 ms to each update of a registered collection (before: approximately 0.19 ms): approximately 45 % of the time of a write of one row.
 - The p99 increases by 0.24 to 0.36 ms (before: 0.33 to 0.41 ms). The p99 is noisy at these loads, so this result is not certain.
 - One trim step holds the writer for approximately 18 ms (24 ms at most). The trim deletes 1000 rows in each step, so it does not hold the writer for a long time.
-- An update of a collection with no registration costs nothing more when another collection of the database has a registration (the next table).
+- An update of a collection with no registration costs no measurable time more when another collection of the database has a registration (the next table).
 
 A third mode of the example updates `bench/items` while only `bench/peers`, a second collection with the same 12 fields, has the registration of 7 fields. The results of three runs on commit 469726511 (the load average of brokkr was 13.2, 13.9 and 15.3 at the start of the runs; each run does the three modes one after the other):
 
@@ -236,6 +238,7 @@ The differences go in the two directions and are in the noise of this load. So a
 
 - Mail drafts: the owner ruled (2026-12-22) that drafts are shared, as in TinyCld: each writer of the mailbox reads and edits a draft, and each reader sees it. So the history of a deleted draft, readable through the parent (the mailbox), is not a leak. A separate mail lane changes the draft rules.
 - Mail-6 (IMAP STORE, MOVE, COPY, EXPUNGE): each write that the user of an IMAP connection causes passes that user as the actor (`delete_message` requires one). Before it calls `delete_message`, mail-6 checks the user's right to delete in that mailbox, because `delete_message` writes with system authority.
+- Later: keep the audit history across a collection rename. Today a rename deletes the rows of the old name (ruling 16, fail closed). To move the rows to the new name, the migration generator must record the rename in the migration (for example a file step, as for the rename of a `file` field), so that the runner knows the old and the new name. Then the runner can update `collection` in the same transaction.
 
 ## 10. Security rules
 
@@ -244,3 +247,11 @@ The differences go in the two directions and are in the noise of this load. So a
 - The read rule fails closed: an unknown collection, a deleted record with no parent, and a collection that is no longer registered give no access except to a superuser.
 - Access is decided by the current rule, not by the rule at the time of the change. A user who joins a mailbox reads the history from before the join; a user who leaves reads none of it.
 - Members of a shared mailbox read each other's read times. This is the feature.
+- The rows of a removed package or of a dropped collection go with it (section 7), so a later collection of the same name never shows them.
+
+## 11. Decisions after the plan
+
+Rulings 1 to 14 are in the plan. The build added these (cost if wrong in brackets):
+
+- Ruling 15: a package migration that drops a collection deletes its audit rows in the same transaction. Else a later collection of the same name shows the old rows under its new read rule. (The history of a dropped collection is lost. Only a superuser could read those rows, and nobody could connect them to a live record.)
+- Ruling 16: a collection rename deletes the audit rows of the old name. The runner cannot tell a rename from a drop and an add, so it fails closed. (A renamed collection loses its history. To keep it, the generator must record the rename; see section 9.)

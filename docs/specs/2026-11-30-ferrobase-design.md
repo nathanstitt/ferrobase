@@ -296,6 +296,7 @@ A rule can read other tables (for example, "the user is a member of this project
 - **RPC functions and channels:** see section 5.
 - **Jobs and cron:** registered by calls while the server entry loads, as hooks and routes are; not declared in the manifest. Persistent, with retries.
 - **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package. Part 3c builds the mechanism: the binary gives the catalogue, with the registries of each Rust package of the server. Each named registry comes with its core consumer.
+  - **Audit** (`docs/specs/2026-12-22-audit-core-design.md`): the first product registry. A package registers a collection of its own and the fields to record: JS with `registries.provide('ferrobase.audit', …)`, Rust with `PackageDecl.audit`. Each change of a record of that collection writes one row of the core collection `audit` in the same transaction: the time, the operation, the record, the actor and the old and new values of the registered fields. A user reads the rows of a record while that user can read the record; a superuser reads all rows. Clients read the rows through sync and aggregates. A core timer trims old rows.
 - **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits the bytes into frames. JS handles each frame. Part 3c-2 builds the plain listeners on loopback (`docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sections 8 and 18); the TLS listeners (3c-3) are not built.
   - Rust splits the bytes into frames of three forms: a line, a count of bytes, or the lines up to a terminator line.
   - Each frame is one call on a shared thread. The state of a connection is JSON that Rust keeps and gives to each call (part 3c).
@@ -360,7 +361,7 @@ Run the down steps of each migration after the target version, in reverse order.
 1. Refuse if an installed package depends on this one.
 2. Back up the database.
 3. In one transaction, drop each object that the package owns (tables, indexes, FTS tables, triggers), from the server's record of the package schema.
-4. In the same transaction, remove core rows that point to the package's rows (audit log, search index, files, jobs, Yjs documents).
+4. In the same transaction, remove core rows that point to the package's rows (audit log, search index, files, jobs, Yjs documents). The rows of the audit log go by the address range of the package, so the rows of a collection that an earlier version dropped go too. A package migration that drops or renames a collection also removes the audit rows of that collection, in its own transaction.
 5. Rebuild the bundles and the JS runtime pool.
 
 Uninstall does not replay the down steps, because a drop of the owned objects is more reliable.

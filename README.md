@@ -2855,6 +2855,85 @@ rules: {
 
 When a manager removes the membership, the user gets a delete of the row in its subscription.
 
+## The audit log
+
+The audit log records who changed a record, what changed, and when. A package registers a collection of its own and the fields to record. Then each change of a record of that collection writes one row of the core collection `audit`, in the same transaction as the change. The design is `docs/specs/2026-12-22-audit-core-design.md`.
+
+### Register a collection
+
+A JS package gives one entry to the core registry `ferrobase.audit` for each collection, in its server entry:
+
+```ts
+import { registries } from 'ferrobase:server'
+
+registries.provide('ferrobase.audit', { collection: 'notes', fields: ['title', 'done'], parent: 'project' })
+```
+
+A Rust package gives the same data in its `PackageDecl`:
+
+```rust
+audit: &[AuditDecl { collection: "notes", fields: &["title", "done"], parent: Some("project") }],
+```
+
+- `collection` is the short name of a collection of the same package. A core collection (such as `users`) cannot be registered.
+- `fields` names 1 to 64 fields. A system column (`id`, `_seq`, `_version`, `_doc`) and a field with a field read rule cannot be registered: one audit row has one read rule for all its values.
+- `parent` is optional. It is a required relation field of the collection, into the same package or into a core collection. It controls who reads the rows after the record is deleted (see below).
+- Each collection has at most one registration. A bundle has at most 64 entries, for all its JS packages together. A Rust package has at most 64 declarations.
+
+A wrong entry refuses the JS bundle at load with `audit_registration` and the reason. A wrong Rust declaration stops the start with the same code.
+
+### What a row holds
+
+| Field | Contents |
+|---|---|
+| `at` | The time of the commit, in ms |
+| `op` | `create`, `update` or `delete` |
+| `collection` | The address of the collection, `<package>/<short name>` |
+| `record` | The id of the record |
+| `parent` | The value of the `parent` field (for a delete: the last value), or null |
+| `actor_kind` | `user`, `system`, `cli` (the control socket) or `job` (a job or a cron run) |
+| `actor` | The user id when `actor_kind` is `user`, else null |
+| `changes` | `{ "<field>": [old, new] }` for each registered field that changed. For a create, old is null. For a delete, new is null and each registered field has its last value |
+
+- A commit writes at most one row for each record. Two changes of one record in one transaction give one row, with the first old value and the last new value. A create and a delete in one transaction give no row.
+- An update that changes no registered field gives no row.
+- Raw SQL writes and the cascades of foreign keys give rows too.
+- A value of more than 1 KiB of JSON is stored as `{"_truncated": <bytes>}`.
+- A write of a client, RPC, a route or a channel records the caller as the actor. An impersonated write records the target user. To record a user for a write that server code does with full authority, use `db.withActor(userId)` (JS) or `PackageData::with_actor(user)` (Rust). The authority and the rule checks stay those of the handle. The write fails with `unknown_actor` unless the id is the id of an enabled, not-deleted user.
+- Only the core writes `audit`. A client write, a full-authority record write, raw SQL and the SQL of a package that write `audit` fail with `audit_read_only`.
+
+### Read the rows
+
+Clients read `audit` through sync, as any other core collection: with a `sub` or an aggregate. Server code reads it with the normal read API. `audit` has no relation field, so no `expand` reaches it.
+
+- A `sub` or an aggregate on `audit` must have `collection` equal to one value in its `where`. Else it fails with `audit_collection_required`. Example: `collection` is `notes/notes`, `record` is in the ids that the screen shows, ordered by `at`.
+- **The read rule.** A user reads the rows of a record while that user can read the record. The server uses the read rule of the collection of the record, as it is now. So a user who gets access to a record also reads the history from before; a user who loses access reads none of it.
+- **A deleted record.** A deleted record has no row for the rule. Its rows go to each user who can read the row that its `parent` field named. With no `parent`, only a superuser reads them. Give a `parent` only when each user who reads the parent row can also read the record. Else the history of a deleted record goes to users who could never read the record. The load refuses a `parent` when each signed-in user reads the parent collection and not each user reads the record collection. It cannot find each other case.
+- **A superuser** reads all rows, also the rows of a collection that is no longer registered. Nobody else reads those rows.
+- The rule reads other tables, so a subscription on `audit` is queried again after a commit that changes the record collection, its parent collection, a table of their rules or `users`. It holds at most 10 000 rows.
+
+### Retention
+
+A core timer runs the trim every hour. Each step deletes at most 1000 rows in one write. The deletes go to subscribers as deletes.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `audit.keepDays` | 180 | 1 to 3650 | A row older than this number of days goes |
+| `audit.maxPerRecord` | 1000 | 10 to 100000 | The trim keeps this number of the newest rows of each record |
+
+A value out of its range stops the start.
+
+### Deleted user
+
+A user delete keeps the `users` row with `deleted` set to true, and with its name. An audit row keeps only the actor id. So a client reads the `users` row by that id and shows its name, for example "Alice (deleted)". When a client finds no `users` row, it shows "Deleted user", never "System". `actor_kind` tells a user from the system.
+
+### Package removal and schema changes
+
+- The uninstall of a package removes all audit rows of the package, in the uninstall transaction. This includes the rows of a collection that an earlier version dropped.
+- A package migration that drops a collection removes the audit rows of that collection, in the migration transaction. Thus a later collection with the same name never shows the old rows.
+- A migration that renames a collection removes the rows of the old name, as a drop does. The runner cannot tell a rename from a drop and an add. The renamed collection starts with no history.
+- When a removal deletes rows, a client cursor from before it gets a full read, so the client drops the rows.
+
 ## Filters and rules as JSON
 
 The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
@@ -4899,7 +4978,7 @@ registries.provide('<registry name>', value)
 - A **data** registry takes a JSON value. The server reads it one time at load. The value is copied with its own data properties only: a getter, a function, a class instance, `NaN` or a cycle refuses the bundle with the path of the fault.
 - A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
 - `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
-- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares none. The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
+- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). The core declares `ferrobase.audit` (see "The audit log"). The Rust package `dav` declares `dav.calendars`, `dav.addressbooks`, `dav.files` and `dav.hooks` (see "DAV"). Each other name refuses the bundle.
 
 The load refuses a bundle with one of these codes:
 
@@ -4909,6 +4988,7 @@ The load refuses a bundle with one of these codes:
 | `registry_not_a_peer` | The registry belongs to an installed package that is not a peer of the package that gives the entry |
 | `registry_conflict` | A second entry from the same package for a registry that takes one entry for each package, or more entries than the registry takes (its `max_entries`) |
 | `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
+| `audit_registration` | An entry of `ferrobase.audit` that the schema refuses (see "The audit log") |
 
 A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.
 
@@ -5567,4 +5647,5 @@ web/                          # the website ferrobase.org (Astro), see web/READM
 - [JS runtime, jobs and logs: parts 3a and 3b](docs/specs/2026-12-06-js-runtime-3-design.md)
 - [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
 - [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
+- [The record audit log](docs/specs/2026-12-22-audit-core-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)
