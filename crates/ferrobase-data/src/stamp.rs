@@ -7,7 +7,9 @@
 //! set-null row), so for those rows the pass runs no statement. It finds the other rows in the
 //! preupdate capture, which records every row change of the batch, the foreign-key actions of SQLite
 //! and the rows that raw SQL changes included. A row that raw SQL made or changed also gets its `_version`
-//! from the pass, whatever the statement wrote (spec sections 6.5 and 15.2). The capture ignores tables whose name starts with `_`,
+//! from the pass, whatever the statement wrote (spec sections 6.5 and 15.2). One exception: the audit writer inserts its rows
+//! under the raw mark with the final `_seq` and `_version` (`audit::write_rows`), so the pass runs no statement for an audit
+//! row that has the number of the commit, unless the batch deleted the same id first. The capture ignores tables whose name starts with `_`,
 //! so the tombstone writes and the stamping updates of this pass add nothing that it must read again.
 //! A stamping update is captured as a change of its row, and `to_changes` merges it into that row's
 //! one change.
@@ -237,7 +239,8 @@ fn past(end: StampEnd<'_>) -> Result<(), WriteError> {
 /// Runs the stamping pass for the commit `seq` at the time `at` (milliseconds). With `end`, each statement of the
 /// pass runs only before the end of the time (`hook_timeout` after it). Cost: one pass over the batch's captured
 /// changes in memory, one `UPDATE` by primary key for each row whose `_seq` is not `seq` yet and for each row that
-/// raw SQL made or changed, one tombstone read for each row that raw SQL made, and one upsert for each deleted row.
+/// raw SQL made or changed, one tombstone read for each row that raw SQL made, and one upsert for each deleted row. An
+/// audit row that the audit writer inserted with `seq` costs nothing, unless the batch deleted its id first.
 pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: StampEnd<'_>) -> Result<Stamped, WriteError> {
     let touched = collect(feed)?;
     // The pass's own updates are bookkeeping, not record writes: a row that only raw SQL changed stays a raw change.
@@ -246,8 +249,11 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: 
     for (key, present) in &touched.present {
         let (name, id) = key;
         // An audit row with the number of the commit is one that the audit writer inserted in this commit with its final
-        // `_seq` and `_version` (`audit::write_rows`): only the core writes that table, and no core path changes a row.
-        if present.seq == Some(seq) && (!present.raw || crate::audit::is_audit(name)) {
+        // `_seq` and `_version` (`audit::write_rows`): only the core writes that table, and no core path inserts or updates
+        // an audit row with the commit's seq except `write_rows`. Its insert reads only `_tombstones`, which this pass
+        // writes later, so when the batch deleted the same id first, the pass gives the row its version as for a raw row.
+        let audit_final = crate::audit::is_audit(name) && !touched.deleted.contains_key(key);
+        if present.seq == Some(seq) && (!present.raw || audit_final) {
             continue;
         }
         past(end)?;
@@ -351,5 +357,94 @@ mod tests {
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");
         assert!(error.to_string().contains("demo/items"), "{error}");
+    }
+
+    /// The number of the commit in the audit tests.
+    const SEQ_NOW: i64 = 9;
+
+    /// A connection with the core `audit` table and `_tombstones`, and the capture that records it.
+    fn audit_db() -> (Connection, Capture, Schema) {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE audit (id TEXT PRIMARY KEY, op TEXT, _seq INTEGER NOT NULL DEFAULT 0, _version INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE _tombstones (collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+                 version INTEGER NOT NULL, PRIMARY KEY (collection, id)) STRICT, WITHOUT ROWID;",
+        )
+        .unwrap();
+        conn.execute_batch(crate::departures::DEPARTURES_DDL).unwrap();
+        let capture = Capture::default();
+        capture.install(&conn);
+        let json = r#"{"formatVersion":6,"collections":{"audit":{"fields":{"op":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+        let schema = Schema::from_compiled(&PackageName::builtin(), json).unwrap();
+        (conn, capture, schema)
+    }
+
+    /// Runs `statements` as the core audit writer runs its insert: under the raw mark and an audit pass.
+    fn as_writer(conn: &Connection, capture: &Capture, statements: &str) {
+        let _raw = capture.raw_mark();
+        let _pass = crate::audit::AuditPass::enter();
+        conn.execute_batch(statements).unwrap();
+    }
+
+    /// Runs the stamp of the commit [`SEQ_NOW`]: the count of stamped rows and the `(_seq, _version)` of the audit row `a1`.
+    fn stamp_audit(conn: &Connection, capture: &Capture, schema: &Schema) -> (usize, (i64, i64)) {
+        let audit = CollectionName::parse("audit").unwrap();
+        let tables = table_names(schema);
+        let columns = BTreeMap::from([(audit, ["id", "op", SEQ, VERSION].map(String::from).to_vec())]);
+        let no_files = BTreeMap::new();
+        let triggers = crate::raw_sql::TriggerMap::default();
+        let watched = crate::departures::WatchSet::default();
+        let feed = Feed {
+            capture,
+            tables: &tables,
+            columns: &columns,
+            file_fields: &no_files,
+            auth_triggers: &[],
+            access: None,
+            triggers: &triggers,
+            watched: &watched,
+            audit: schema.audit(),
+        };
+        let stamped = stamp(conn, &feed, SEQ_NOW, 0, None).unwrap().stamped;
+        let row = conn.query_row("SELECT _seq, _version FROM audit WHERE id = 'a1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        (stamped, row)
+    }
+
+    /// The audit writer inserts its row with the `_seq` of the commit and its final `_version`: the stamp runs no
+    /// statement for it.
+    #[test]
+    fn the_stamp_leaves_an_audit_row_that_has_the_number_of_the_commit() {
+        let (conn, capture, schema) = audit_db();
+        as_writer(&conn, &capture, "INSERT INTO audit (id, op, _seq, _version) VALUES ('a1', 'create', 9, 1)");
+        assert_eq!(stamp_audit(&conn, &capture, &schema), (0, (SEQ_NOW, 1)));
+    }
+
+    /// An audit row without the number of the commit gets the `_seq` and the `_version` of a row that a raw insert made:
+    /// one above a tombstone of its id.
+    #[test]
+    fn the_stamp_gives_an_audit_row_without_the_number_of_the_commit_the_version_of_a_raw_row() {
+        let (conn, capture, schema) = audit_db();
+        conn.execute("INSERT INTO _tombstones (collection, id, seq, at, version) VALUES ('audit', 'a1', 1, 0, 7)", []).unwrap();
+        as_writer(&conn, &capture, "INSERT INTO audit (id, op, _seq, _version) VALUES ('a1', 'create', 3, 1)");
+        assert_eq!(stamp_audit(&conn, &capture, &schema), (1, (SEQ_NOW, 8)));
+    }
+
+    /// When the batch deleted the id of an audit row before the writer inserted it again, the insert saw no tombstone
+    /// (the stamp writes it later): the stamp gives the row a version above the deleted one.
+    #[test]
+    fn an_audit_row_of_an_id_that_the_batch_deleted_gets_a_version_above_the_delete() {
+        let (conn, capture, schema) = audit_db();
+        {
+            let _pass = crate::audit::AuditPass::enter();
+            capture.set_enabled(false);
+            conn.execute("INSERT INTO audit (id, op, _seq, _version) VALUES ('a1', 'create', 2, 5)", []).unwrap();
+            capture.set_enabled(true);
+        }
+        as_writer(
+            &conn,
+            &capture,
+            "DELETE FROM audit WHERE id = 'a1'; INSERT INTO audit (id, op, _seq, _version) VALUES ('a1', 'create', 9, 1)",
+        );
+        assert_eq!(stamp_audit(&conn, &capture, &schema), (1, (SEQ_NOW, 6)));
     }
 }

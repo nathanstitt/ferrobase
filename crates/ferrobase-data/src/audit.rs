@@ -162,8 +162,8 @@ thread_local! {
 }
 
 /// While it lives, the authorizer of each connection lets a statement that this thread prepares write `audit`. Only the
-/// core holds one, around fixed statements of its own: the audit writer ([`write_rows`]), the stamp of the audit rows of
-/// a commit, one step of the retention trim ([`trim_step`]), the uninstall of a package (`uninstall::uninstall_on`),
+/// core holds one, around fixed statements of its own: the audit writer ([`write_rows`]), the stamp of an audit row only
+/// as a fallback (a row without the number of the commit, or of an id that the batch deleted first), one step of the retention trim ([`trim_step`]), the uninstall of a package (`uninstall::uninstall_on`),
 /// around its delete of the rows of the package, and the delete of the rows of a collection that a package migration
 /// dropped (`uninstall::delete_audit_rows_on`). No statement of a caller (raw SQL, an `also` step, a package, a hook)
 /// runs while one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass, so no
@@ -375,7 +375,7 @@ pub const MAX_VALUE_BYTES: usize = 1024;
 
 /// The statement that writes one audit row. The tables are constants, never values. It writes the final `_seq` (`?10`,
 /// the number of the commit) and `_version` at once, so the stamping pass of the commit has nothing to do for the row
-/// (`stamp::stamp`): the `_version` is the one that the pass gives a row that a raw insert made, one above the version
+/// (`stamp::stamp`), unless the batch deleted the same id first (the pass writes that tombstone later): the `_version` is the one that the pass gives a row that a raw insert made, one above the version
 /// of a tombstone of the same id in the collection `?11`, else 1. This saves an update of the row and of its `_seq`
 /// index, and a tombstone read in its own statement, in each commit that writes an audit row.
 const INSERT: &str = "INSERT INTO \"audit\" (\"id\", \"at\", \"op\", \"collection\", \"record\", \"parent\", \"actor_kind\", \"actor\", \

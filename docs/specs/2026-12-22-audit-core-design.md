@@ -190,8 +190,9 @@ The `UPDATE` and the tombstone read of the stamp were waste: the audit writer kn
 
 ### 8.3 The change
 
-- The audit insert writes the final `_seq` (the number of the commit) and the final `_version` at once. The `_version` comes from a subquery in the same statement: one above the version of a tombstone of the same id in `audit`, else 1. This is the value that the stamp gave a row of a raw insert (test `an_audit_row_gets_the_number_of_its_commit_and_a_version_above_a_tombstone_of_its_id`).
-- The stamp does not touch an audit row that has the number of the commit. Only the core writes `audit` (the authorizer refuses all other writes), and no core path updates an audit row. So such a row is always one that the audit writer inserted in this commit.
+- The audit insert writes the final `_seq` (the number of the commit) and the final `_version` at once. The `_version` comes from a subquery in the same statement: one above the version of a tombstone of the same id in `audit`, else 1. When the batch did not delete the same id first, this is the value that the stamp gives a row of a raw insert (test `an_audit_row_gets_the_number_of_its_commit_and_a_version_above_a_tombstone_of_its_id`).
+- The stamp does not touch an audit row that has the number of the commit, unless the batch deleted the same id first. Only the core writes `audit` (the authorizer refuses all other writes), and no core path inserts or updates an audit row with the number of the commit except the audit writer. So such a row is always one that the audit writer inserted in this commit.
+- The subquery reads only `_tombstones`, and the stamp writes the tombstones of the batch after the audit writer. So, for an id that the batch deleted first, the stamp gives the row its `_seq` and `_version` as for a raw insert: one above the version of the delete. An audit row without the number of the commit also gets them from the stamp (tests in `stamp.rs`).
 - The insert is prepared once for all the audit rows of a commit, not once for each row. It stays outside the statement cache.
 
 The security of the write does not change: the same fixed statements run under the same pass, and no statement prepared under the pass goes into a cache.
