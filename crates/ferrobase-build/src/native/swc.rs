@@ -820,7 +820,9 @@ impl swc_ecma_visit::Visit for UntypedFields {
 /// `x = undefined;` stays). The scope is [`is_node_modules_script`] of `file`, the module as the app shows it: app and
 /// package source keep the standard field, and Rolldown's TypeScript transform reads a `.ts` file. `None`, with no
 /// reprint, when the file has no such field or does not parse as JavaScript with JSX (then Rolldown reports its own
-/// error). With `maps`, the map of the step.
+/// error). With `maps`, the map of the step. The other comments of the file stay, but a comment attached to a removed
+/// field (`/** @type {X} */ x;`, `x; // note`) is dropped: SWC prints a comment only next to a node it prints, where
+/// Babel's `path.remove()` moves it to a sibling. License and `/*#__PURE__*/` comments are not attached to a field.
 ///
 /// # Errors
 ///
