@@ -1,8 +1,10 @@
 package com.margelo.nitro.ferrobase
 
+import java.io.IOException
 import java.net.URI
 import java.net.URISyntaxException
 import java.nio.CharBuffer
+import java.nio.channels.OverlappingFileLockException
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 
@@ -12,6 +14,7 @@ import java.nio.charset.CodingErrorAction
 // The codes of the reject messages (`<Code>: <text>`), as FilesError of @ferrobase/client/files.
 enum class DownloadErrorCode {
     InvalidName,
+    InvalidRequest,
     Exists,
     TooLarge,
     NoSpace,
@@ -21,6 +24,7 @@ enum class DownloadErrorCode {
     Aborted,
     Busy,
     Network,
+    Io,
     Unsupported,
 }
 
@@ -37,9 +41,11 @@ object DownloadRules {
     const val MAX_NAME_BYTES = 255
     const val PROGRESS_BYTES = 256L * 1024
     const val COPY_BLOCK_BYTES = 64 * 1024
+    const val PART_TOKEN_BYTES = 16
+    private const val PART_SUFFIX = ".ferrobase-part"
     private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
     private const val MAX_SAFE_INTEGER = 9007199254740991.0
-    private val PART_FILE = Regex("^\\..+\\.[0-9]+\\.part$", RegexOption.DOT_MATCHES_ALL)
+    private val PART_FILE = Regex("^\\..+\\.[0-9a-f]{32}\\.ferrobase-part$", RegexOption.DOT_MATCHES_ALL)
 
     fun originOf(uri: URI): Origin {
         val scheme = uri.scheme.lowercase()
@@ -54,14 +60,14 @@ object DownloadRules {
         val uri = try {
             URI(url)
         } catch (error: URISyntaxException) {
-            throw DownloadException(DownloadErrorCode.Unsupported, "the URL is not valid: ${error.reason}")
+            throw DownloadException(DownloadErrorCode.InvalidRequest, "the URL is not valid: ${error.reason}")
         }
         val scheme = uri.scheme?.lowercase()
         if (scheme != "http" && scheme != "https") {
-            throw DownloadException(DownloadErrorCode.Unsupported, "only http and https URLs are supported")
+            throw DownloadException(DownloadErrorCode.InvalidRequest, "only http and https URLs are supported")
         }
         if (uri.host.isNullOrEmpty()) {
-            throw DownloadException(DownloadErrorCode.Unsupported, "the URL has no host")
+            throw DownloadException(DownloadErrorCode.InvalidRequest, "the URL has no host")
         }
         return uri
     }
@@ -102,8 +108,13 @@ object DownloadRules {
     private fun resolveBase(url: URI): URI =
         if (url.rawPath.isNullOrEmpty()) URI("${url.scheme}://${url.rawAuthority}/") else url
 
+    // When the caller sends no Accept-Encoding, the request sends `Accept-Encoding: identity`. Then OkHttp does not
+    // add gzip and unzip the body: the file gets the bytes as the server sends them, and Content-Length is valid.
+    fun needsIdentityEncoding(headerNames: List<String>): Boolean =
+        headerNames.none { it.equals("Accept-Encoding", ignoreCase = true) }
+
     // 1-255 bytes of UTF-8, not `.` or `..`, with no `/`, `\`, NUL or control character. A name that looks like a
-    // part file fails too: the next start in that directory would delete it.
+    // part file fails too: a later start in that directory could delete it.
     fun checkFileName(name: String) {
         if (name == "." || name == "..") {
             throw DownloadException(DownloadErrorCode.InvalidName, "the file name cannot be . or ..")
@@ -121,10 +132,17 @@ object DownloadRules {
         }
     }
 
-    // `.<fileName>.<id>.part`. When that is more than 255 bytes, the file name in it is cut at a code point. The id
-    // keeps it unique among the running downloads.
-    fun partFileName(fileName: String, id: Long): String {
-        val suffix = ".$id.part"
+    // The token of a part file: 128 random bits (the caller gives them) in lower-case hex. Each start has its own, so
+    // two processes or two instances never share a part file.
+    fun partToken(bytes: ByteArray): String {
+        require(bytes.size == PART_TOKEN_BYTES) { "a part token is $PART_TOKEN_BYTES bytes" }
+        return bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    // `.<fileName>.<token>.ferrobase-part`. When that is more than 255 bytes, the file name in it is cut at a code
+    // point. The token keeps it unique.
+    fun partFileName(fileName: String, token: String): String {
+        val suffix = ".$token$PART_SUFFIX"
         val room = MAX_NAME_BYTES - 1 - suffix.length
         val out = StringBuilder(".")
         var used = 0
@@ -144,10 +162,36 @@ object DownloadRules {
 
     fun isPartFileName(name: String): Boolean = PART_FILE.matches(name)
 
+    // Deletes each part file that no download holds. A running download holds an exclusive lock on its part file
+    // until the rename. tryLock gives the lock, or null when another process holds it; an
+    // OverlappingFileLockException means that this process holds it (another instance); an IOException means that
+    // the file has gone. In each of these cases the file stays. The lock is released after the delete.
+    fun <L> sweepStaleParts(
+        names: Collection<String>,
+        tryLock: (String) -> L?,
+        delete: (String) -> Unit,
+        release: (L) -> Unit
+    ) {
+        for (name in names.filter(::isPartFileName)) {
+            val lock = try {
+                tryLock(name)
+            } catch (error: OverlappingFileLockException) {
+                null
+            } catch (error: IOException) {
+                null
+            } ?: continue
+            try {
+                delete(name)
+            } finally {
+                release(lock)
+            }
+        }
+    }
+
     // The id from JS: a whole number from 0 to 2^53 - 1.
     fun idOf(value: Double): Long {
         if (!value.isFinite() || value < 0 || value > MAX_SAFE_INTEGER || value != Math.floor(value)) {
-            throw DownloadException(DownloadErrorCode.Unsupported, "the download id is not a whole number from 0 to 2^53 - 1")
+            throw DownloadException(DownloadErrorCode.InvalidRequest, "the download id is not a whole number from 0 to 2^53 - 1")
         }
         return value.toLong()
     }
@@ -158,7 +202,7 @@ object DownloadRules {
             return null
         }
         if (!value.isFinite() || value < 0 || value != Math.floor(value)) {
-            throw DownloadException(DownloadErrorCode.Unsupported, "maxBytes is not a whole number that is 0 or more")
+            throw DownloadException(DownloadErrorCode.InvalidRequest, "maxBytes is not a whole number that is 0 or more")
         }
         return value.toLong()
     }

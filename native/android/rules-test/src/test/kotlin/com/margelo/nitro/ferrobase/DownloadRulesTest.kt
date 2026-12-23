@@ -8,6 +8,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+private const val TOKEN = "0123456789abcdef0123456789abcdef"
+
 class DownloadRulesTest {
     private val headers = listOf("Authorization" to "Bearer x", "X-Trace" to "1")
 
@@ -50,7 +52,7 @@ class DownloadRulesTest {
     @Test
     fun firstUrlRefusesOtherSchemesAndBadUrls() {
         for (url in listOf("file:///etc/passwd", "content://x/y", "data:text/plain,hi", "ftp://example.com/", "example.com/x", "https:///x", "http://exa mple.com/", "")) {
-            failsWith(DownloadErrorCode.Unsupported) { DownloadRules.firstUrl(url) }
+            failsWith(DownloadErrorCode.InvalidRequest) { DownloadRules.firstUrl(url) }
         }
     }
 
@@ -157,7 +159,7 @@ class DownloadRulesTest {
     fun badFileNamesFail() {
         val bad = listOf(
             "", ".", "..", "a/b", "/a", "a\\b", "a\u0000b", "a\nb", "a\tb", "a\u007Fb", "a\u0085b",
-            "a".repeat(256), "é".repeat(128), "a\uD800b", ".x.12.part",
+            "a".repeat(256), "é".repeat(128), "a\uD800b", ".x.${TOKEN}.ferrobase-part",
         )
         for (name in bad) {
             failsWith(DownloadErrorCode.InvalidName) { DownloadRules.checkFileName(name) }
@@ -167,28 +169,96 @@ class DownloadRulesTest {
     // The part file
 
     @Test
-    fun thePartFileNameHasTheFileNameAndTheId() {
-        assertEquals(".report.pdf.7.part", DownloadRules.partFileName("report.pdf", 7))
-        assertTrue(DownloadRules.isPartFileName(DownloadRules.partFileName("report.pdf", 7)))
+    fun thePartTokenIs128BitsInLowerCaseHex() {
+        val bytes = ByteArray(16) { (it * 17).toByte() }
+        assertEquals("00112233445566778899aabbccddeeff", DownloadRules.partToken(bytes))
+        assertFailsWith<IllegalArgumentException> { DownloadRules.partToken(ByteArray(15)) }
+    }
+
+    @Test
+    fun thePartFileNameHasTheFileNameAndTheToken() {
+        assertEquals(".report.pdf.$TOKEN.ferrobase-part", DownloadRules.partFileName("report.pdf", TOKEN))
+        assertTrue(DownloadRules.isPartFileName(DownloadRules.partFileName("report.pdf", TOKEN)))
     }
 
     @Test
     fun thePartFileNameOfALongNameStaysAt255BytesOnACodePoint() {
-        val ascii = DownloadRules.partFileName("a".repeat(255), 123)
+        val ascii = DownloadRules.partFileName("a".repeat(255), TOKEN)
         assertEquals(255, ascii.toByteArray(Charsets.UTF_8).size)
-        assertTrue(ascii.endsWith(".123.part"))
+        assertTrue(ascii.endsWith(".$TOKEN.ferrobase-part"))
         assertTrue(DownloadRules.isPartFileName(ascii))
-        val wide = DownloadRules.partFileName("é".repeat(127), 1)
+        val wide = DownloadRules.partFileName("é".repeat(127), TOKEN)
         assertTrue(wide.toByteArray(Charsets.UTF_8).size <= 255)
         assertEquals(wide, String(wide.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
-        assertTrue(wide.endsWith("é.1.part"))
+        assertTrue(wide.endsWith("é.$TOKEN.ferrobase-part"))
     }
 
     @Test
-    fun isPartFileNameKnowsOnlyPartFiles() {
-        for (name in listOf("report.pdf", ".report.pdf", ".report.part", "report.7.part", ".report.x7.part", ".7.part")) {
+    fun isPartFileNameKnowsOnlyOurPartFiles() {
+        val others = listOf(
+            "report.pdf", ".report.pdf", ".report.part", ".report.7.part", ".report.$TOKEN.part",
+            "report.$TOKEN.ferrobase-part", ".report.${TOKEN.drop(1)}.ferrobase-part",
+            ".report.${TOKEN.uppercase()}.ferrobase-part", ".$TOKEN.ferrobase-part",
+        )
+        for (name in others) {
             assertFalse(DownloadRules.isPartFileName(name), name)
         }
+    }
+
+    // The sweep of stale part files
+
+    private class FakeLock(val name: String)
+
+    @Test
+    fun theSweepDeletesOnlyAPartFileWhoseLockItGets() {
+        val stale = ".a.$TOKEN.ferrobase-part"
+        val liveHere = ".b.$TOKEN.ferrobase-part"
+        val liveElsewhere = ".c.$TOKEN.ferrobase-part"
+        val gone = ".d.$TOKEN.ferrobase-part"
+        val events = mutableListOf<String>()
+        DownloadRules.sweepStaleParts(
+            listOf("report.pdf", ".x.7.part", stale, liveHere, liveElsewhere, gone),
+            tryLock = { name ->
+                events.add("try $name")
+                when (name) {
+                    stale -> FakeLock(name)
+                    liveHere -> throw java.nio.channels.OverlappingFileLockException()
+                    gone -> throw java.io.IOException("no such file")
+                    else -> null
+                }
+            },
+            delete = { name -> events.add("delete $name") },
+            release = { lock -> events.add("release ${lock.name}") },
+        )
+        assertEquals(
+            listOf("try $stale", "delete $stale", "release $stale", "try $liveHere", "try $liveElsewhere", "try $gone"),
+            events,
+        )
+    }
+
+    @Test
+    fun theSweepReleasesTheLockWhenTheDeleteFails() {
+        val stale = ".a.$TOKEN.ferrobase-part"
+        val released = mutableListOf<String>()
+        assertFailsWith<IllegalStateException> {
+            DownloadRules.sweepStaleParts(
+                listOf(stale),
+                tryLock = { FakeLock(it) },
+                delete = { throw IllegalStateException("disk") },
+                release = { released.add(it.name) },
+            )
+        }
+        assertEquals(listOf(stale), released)
+    }
+
+    // The request headers
+
+    @Test
+    fun identityEncodingIsAddedOnlyWhenTheCallerGaveNoAcceptEncoding() {
+        assertTrue(DownloadRules.needsIdentityEncoding(listOf("Authorization", "X-Trace")))
+        assertTrue(DownloadRules.needsIdentityEncoding(emptyList()))
+        assertFalse(DownloadRules.needsIdentityEncoding(listOf("accept-encoding")))
+        assertFalse(DownloadRules.needsIdentityEncoding(listOf("Accept-Encoding")))
     }
 
     // The numbers from JS
@@ -198,7 +268,7 @@ class DownloadRulesTest {
         assertEquals(0L, DownloadRules.idOf(0.0))
         assertEquals(9007199254740991L, DownloadRules.idOf(9007199254740991.0))
         for (value in listOf(-1.0, 1.5, Double.NaN, Double.POSITIVE_INFINITY, 9007199254740992.0 * 2)) {
-            failsWith(DownloadErrorCode.Unsupported) { DownloadRules.idOf(value) }
+            failsWith(DownloadErrorCode.InvalidRequest) { DownloadRules.idOf(value) }
         }
     }
 
@@ -208,7 +278,7 @@ class DownloadRulesTest {
         assertEquals(0L, DownloadRules.maxBytesOf(0.0))
         assertEquals(1000L, DownloadRules.maxBytesOf(1000.0))
         for (value in listOf(-1.0, 0.5, Double.NaN, Double.POSITIVE_INFINITY)) {
-            failsWith(DownloadErrorCode.Unsupported) { DownloadRules.maxBytesOf(value) }
+            failsWith(DownloadErrorCode.InvalidRequest) { DownloadRules.maxBytesOf(value) }
         }
     }
 

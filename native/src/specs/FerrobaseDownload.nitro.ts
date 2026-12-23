@@ -4,9 +4,24 @@ import type { HybridObject } from 'react-native-nitro-modules'
 // Add a value to apiVersion when the API changes, in the spec, in the Kotlin and Swift code and in src/index.ts.
 //
 // A download writes one file below the cache or the documents directory of the app. JS gives a file name and a
-// directory kind, never a path. A failed start rejects with the message `<Code>: <text>`. The codes are InvalidName,
-// Exists, TooLarge, NoSpace, HttpStatus (the text starts with the status), TooManyRedirects, InsecureRedirect,
-// Aborted, Network and Unsupported.
+// directory kind, never a path. A failed start rejects with the message `<Code>: <text>`. The codes:
+// - InvalidName: the file name breaks the name rule.
+// - InvalidRequest: a bad URL (or not http or https), a bad header, a bad id or a bad maxBytes.
+// - Exists: the file exists and overwrite is false.
+// - Busy: a download with this id runs.
+// - TooLarge: the body is more than maxBytes.
+// - NoSpace: the disk has less free space than Content-Length, or it became full.
+// - HttpStatus: the last answer is not 2xx. The text starts with the status.
+// - TooManyRedirects: more than 10 redirects.
+// - InsecureRedirect: a redirect from https to http, or to a URL that is not http or https.
+// - Network: a connection or read error, or a redirect with a missing or bad Location.
+// - Io: a local file error.
+// - Aborted: cancel stopped the download.
+// - Unsupported: the platform cannot do the download (no React context, no iOS code yet).
+// The request sends `Accept-Encoding: identity` when the caller gives no Accept-Encoding header, so the file gets the
+// bytes as the server sends them and Content-Length stays valid.
+// onProgress can be called after the promise settles (the native side does not wait for the JS thread). The JS
+// layer ignores such a call.
 
 // The directory of the file: the cache or the documents directory of the app.
 export type DownloadDir = 'cache' | 'documents'
