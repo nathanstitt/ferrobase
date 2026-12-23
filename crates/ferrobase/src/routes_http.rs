@@ -510,6 +510,19 @@ pub(crate) fn refused(refusal: &CallerRefusal) -> Response {
     error_answer(refusal.status, &error, refusal.retry_after)
 }
 
+/// [`refused`] for a request of the v1 data API with the id `request_id`: a 500 body also has `requestId`, the value of
+/// its `X-Request-Id` (one id for each request).
+pub(crate) fn refused_in(refusal: &CallerRefusal, request_id: &str) -> Response {
+    let mut error = json!({ "code": refusal.code, "message": refusal.message });
+    if let Some(seconds) = refusal.retry_after {
+        error["retryAfter"] = json!(seconds);
+    }
+    if refusal.status == 500 {
+        error["requestId"] = json!(request_id);
+    }
+    error_answer(refusal.status, &error, refusal.retry_after)
+}
+
 /// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs each scope of `needed`).
 async fn caller_of(service: &RouteService, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
     caller_with(service.caller.as_ref(), token, needed).await
@@ -519,7 +532,23 @@ async fn caller_of(service: &RouteService, token: &str, needed: ScopeNeed) -> Re
 /// help-value routes use it with no route service. Each entry point states its need: an answer that carries data needs
 /// `read` (fix H). A session has each scope.
 pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: ScopeNeed) -> Result<RouteIdentity, Box<Response>> {
-    let identity = caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
+    caller_with_id(caller, token, needed, None).await
+}
+
+/// [`caller_with`] for an answer that a v1 file path makes too: with `request_id` (the id of the v1 request), a 500
+/// refusal has it in its body ([`refused_in`]).
+pub(crate) async fn caller_with_id(
+    caller: &dyn RouteCaller,
+    token: &str,
+    needed: ScopeNeed,
+    request_id: Option<&str>,
+) -> Result<RouteIdentity, Box<Response>> {
+    let identity = caller.caller(token).await.map_err(|refusal| {
+        Box::new(match request_id {
+            Some(id) => refused_in(&refusal, id),
+            None => refused(&refusal),
+        })
+    })?;
     match RouteScopes::lacking(identity.scopes, needed) {
         None => Ok(identity),
         Some(scope) => Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}")))),
@@ -534,13 +563,18 @@ pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, needed: S
 ///
 /// The answer to send: no `Authorization` header is 401 `unauthenticated`; a header that does not parse is the refusal
 /// of [`bearer`]; a bearer with no caller is the refusal of `caller`; a missing scope is 403 `insufficient_scope`, as
-/// [`caller_with`] answers.
-pub(crate) async fn api_caller(caller: &dyn RouteCaller, headers: &HeaderMap, needed: ScopeNeed) -> Result<Identity, Box<Response>> {
+/// [`caller_with`] answers. A 500 refusal of `caller` has `request_id` in its body ([`refused_in`]).
+pub(crate) async fn api_caller(
+    caller: &dyn RouteCaller,
+    headers: &HeaderMap,
+    needed: ScopeNeed,
+    request_id: &str,
+) -> Result<Identity, Box<Response>> {
     let Some(token) = bearer(headers)?.map(Zeroizing::new) else {
         let missing = BearerRefusal::Missing;
         return Err(Box::new(refuse(missing.status(), missing.code(), missing.message())));
     };
-    let identity = caller.identity(&token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
+    let identity = caller.identity(&token).await.map_err(|refusal| Box::new(refused_in(&refusal, request_id)))?;
     let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
     match RouteScopes::lacking(scopes, needed) {
         None => Ok(identity),
@@ -1105,7 +1139,7 @@ mod tests {
 
     /// The answer of [`api_caller`] for `headers` and `needed`.
     async fn api_answer(headers: &HeaderMap, needed: ScopeNeed) -> ApiAnswer {
-        match api_caller(&table_callers(), headers, needed).await {
+        match api_caller(&table_callers(), headers, needed, "api-1").await {
             Ok(identity) => Ok(identity.binding),
             Err(response) => Err(status_and_code(*response).await),
         }
@@ -1171,6 +1205,44 @@ mod tests {
 
         assert_eq!(api_answer(&with_bearers(&["Bearer session"]), ScopeNeed::Read).await, Ok(Binding::Session("s-session".to_owned())));
         assert!(caller_with(&table_callers(), "session", ScopeNeed::Read).await.is_ok());
+    }
+
+    /// N2 of the final review: on a v1 path, the 500 of the caller check (a caller with the session kind of server code)
+    /// has in its body the id of its `X-Request-Id`. Twin: the 401 of a token that is not valid has no `requestId`.
+    #[tokio::test]
+    async fn a_v1_caller_fault_has_the_id_of_its_header() {
+        use tower::ServiceExt as _;
+        let backend: crate::data_http::BackendSource = Arc::new(|| None);
+        let clock = Arc::new(ferrobase_data::TestClock::at(0));
+        let api = crate::data_http::DataApi::new(backend, Arc::new(table_callers()), PlainHttpPeers::loopback_only(), clock);
+        let router = crate::data_http::router(Arc::new(api));
+        let answer = |token: &'static str| {
+            let router = router.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri("/api/ferrobase/v1/records/query")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"collection": "users"}"#))
+                    .unwrap();
+                request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000))));
+                let response = router.oneshot(request).await.unwrap();
+                let header = response.headers().get("x-request-id").and_then(|value| value.to_str().ok()).map(str::to_owned);
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+                (status, header, serde_json::from_slice::<Value>(&body).unwrap()["error"].clone())
+            }
+        };
+        let (status, header, error) = answer("server").await;
+        assert_eq!((status, error["code"].as_str()), (500, Some("server_error")), "{error}");
+        assert!(header.is_some(), "the 500 has X-Request-Id");
+        assert_eq!(error["requestId"].as_str(), header.as_deref(), "the body and the header have one id: {error}");
+
+        let (status, header, error) = answer("revoked").await;
+        assert_eq!((status, error["code"].as_str()), (401, Some("invalid_token")), "{error}");
+        assert!(header.is_some(), "the 401 has X-Request-Id");
+        assert_eq!(error.get("requestId"), None, "a 401 has no requestId: {error}");
     }
 
     /// M4 (item b) of the final review: the recheck of a token before a write refuses a caller with the session kind of

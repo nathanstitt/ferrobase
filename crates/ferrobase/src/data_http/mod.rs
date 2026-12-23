@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 use crate::files_http::FileService;
 use crate::routes_http::{
     AnswerCode, DrainLimits, RouteCaller, admit_request, api_caller, bearer, before, busy, closing, drain_later_with, finish, refuse,
-    refused,
+    refused_in,
 };
 
 /// The path below which the v1 data API is.
@@ -319,16 +319,17 @@ async fn serve(api: &Arc<DataApi>, route: Route, peer: SocketAddr, request: Requ
     response
 }
 
-/// The caller of a request: with the scope of the route, or any credential for a path that gives no data.
-async fn caller_of(api: &DataApi, headers: &axum::http::HeaderMap, need: Option<ScopeNeed>) -> Result<Identity, Refusal> {
+/// The caller of a request: with the scope of the route, or any credential for a path that gives no data. A 500 refusal
+/// has `request_id` in its body.
+async fn caller_of(api: &DataApi, headers: &axum::http::HeaderMap, need: Option<ScopeNeed>, request_id: &str) -> Result<Identity, Refusal> {
     if let Some(need) = need {
-        return api_caller(api.caller.as_ref(), headers, need).await;
+        return api_caller(api.caller.as_ref(), headers, need, request_id).await;
     }
     let Some(token) = bearer(headers)?.map(Zeroizing::new) else {
         let missing = BearerRefusal::Missing;
         return Err(Box::new(refuse(missing.status(), missing.code(), missing.message())));
     };
-    api.caller.identity(&token).await.map_err(|refusal| Box::new(refused(&refusal)))
+    api.caller.identity(&token).await.map_err(|refusal| Box::new(refused_in(&refusal, request_id)))
 }
 
 /// An answer that ends a request before its work (boxed: an answer is large).
@@ -346,7 +347,7 @@ async fn checked(
     if let Some(refusal) = admit_request(api.caller.as_ref(), &api.plain_http, &parts.headers, &parts.extensions, peer.ip()) {
         return Err(Box::new(refusal));
     }
-    let identity = caller_of(api, &parts.headers, route.need()).await?;
+    let identity = caller_of(api, &parts.headers, route.need(), request_id).await?;
     let credential = credential_of(&identity);
     logged.user = Some(identity.user.id.as_str().to_owned());
     logged.credential = Some(credential.clone());
@@ -437,17 +438,16 @@ async fn filed(
     body: &mut Option<Body>,
     place: InFlight,
 ) -> Result<Response, Refusal> {
-    use crate::files_http::{v1_download_answer, v1_upload_answer, with_request_id};
+    use crate::files_http::{v1_download_answer, v1_upload_answer};
     let Some(files) = api.files.clone() else { return Err(Box::new(busy())) };
     // An error body of the file service has the id of this request, as its `X-Request-Id` (ruling 20).
-    let id_of_request = request_id.to_owned();
     if matches!(route, Route::Upload) {
-        let response = with_request_id(id_of_request, v1_upload_answer(&files, parts, peer.ip(), body.take())).await;
+        let response = v1_upload_answer(&files, (parts, request_id), peer.ip(), body.take()).await;
         drop(place);
         return Ok(response);
     }
     let Some(id) = file_id(parts.uri.path()) else { return Err(Box::new(crate::files_http::not_found())) };
-    let response = with_request_id(id_of_request, v1_download_answer(&files, parts, peer.ip(), &id)).await;
+    let response = v1_download_answer(&files, (parts, request_id), peer.ip(), &id).await;
     Ok(held_to_end(response, place))
 }
 

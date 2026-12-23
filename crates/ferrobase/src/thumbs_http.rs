@@ -362,7 +362,7 @@ async fn serve(service: &Arc<FileService>, parts: &Parts, peer: IpAddr, id: &str
     let Some(size) = ThumbSize::parse(size_text).filter(|_| is_ulid(id)) else { return not_found() };
     let Some(files) = (service.files)() else { return busy() };
     // A thumbnail shows the file, so it has the access of its file: a bearer needs the scope `read` (fix H).
-    let (record, access) = match access_of(service, parts, peer, (&files, id), Admit::Any(ScopeNeed::Read)).await {
+    let (record, access) = match access_of(service, parts, peer, (&files, id), (Admit::Any(ScopeNeed::Read), None)).await {
         Ok(found) => found,
         Err(response) => return *response,
     };
@@ -383,6 +383,7 @@ async fn serve(service: &Arc<FileService>, parts: &Parts, peer: IpAddr, id: &str
         file_type: "image/webp",
         disposition: DISPOSITION.to_string(),
         public: record.is_public_and_held(),
+        request_id: None,
     };
     send_served(&files, &served, access, headers, head, service).await
 }

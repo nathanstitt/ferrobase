@@ -40,8 +40,8 @@ use ferrobase_packages::package_auth::BearerRefusal;
 
 use crate::file_settings::FileSettings;
 use crate::routes_http::{
-    DrainLimits, RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac,
-    read_only, refuse, refused, streamed,
+    DrainLimits, RouteCaller, bearer, before, busy, caller_with, caller_with_id, closing, drain_later_with, drain_with, error_answer,
+    master_mac, read_only, refuse, refused, streamed,
 };
 use crate::thumbs_http::ThumbWork;
 
@@ -135,23 +135,18 @@ pub struct FileService {
     next_request: AtomicU64,
 }
 
-tokio::task_local! {
-    /// The request id of the v1 data API request whose answer this task makes (ruling 20: one id for each request). The
-    /// value belongs to one task and lives only while [`with_request_id`] runs its future.
-    static GIVEN_REQUEST_ID: String;
-}
-
-/// Runs `answer` with `id` as the request id of each error body that the file service gives in it, so that the body
-/// and the `X-Request-Id` of a v1 file path have the same id. Only the paths of `data_http` use it.
-pub(crate) async fn with_request_id<F: Future>(id: String, answer: F) -> F::Output {
-    GIVEN_REQUEST_ID.scope(id, answer).await
-}
-
 impl FileService {
     /// The id of a request of this service for the route `route`, as `upload-1`: the answer of a 500 and its log line have
-    /// it. In [`with_request_id`] it is the id given there.
+    /// it.
     pub(crate) fn request_id(&self, route: &str) -> String {
-        GIVEN_REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| format!("{route}-{}", self.next_request.fetch_add(1, Ordering::Relaxed)))
+        format!("{route}-{}", self.next_request.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The id of a request: `given`, the id of the v1 data API request that the answer serves (ruling 20: one id for each
+    /// request, so the body and the `X-Request-Id` agree), else [`FileService::request_id`] for `route` (a path of
+    /// `/api/files`).
+    pub(crate) fn request_id_or(&self, given: Option<&str>, route: &str) -> String {
+        given.map_or_else(|| self.request_id(route), str::to_owned)
     }
 
     /// A service. `files` gives the files service of now; `clock` times the idle limit of an upload.
@@ -278,23 +273,30 @@ impl Admit {
 
 /// The answer of `POST /api/ferrobase/v1/files` (ruling 26): the answer of `/api/files` with the scope `write` (ruling
 /// 30). Its answer is only the id, name, size and type of the bytes that the same request sent, which is no data of the
-/// store. `data_http` routes the path: it gives the request id, the limit of the credential and the log line.
+/// store. `data_http` routes the path: it gives the request id `request_id` (of each error body here), the limit of the
+/// credential and the log line.
 pub(crate) async fn v1_upload_answer(
     service: &Arc<FileService>,
-    parts: &axum::http::request::Parts,
+    (parts, request_id): (&axum::http::request::Parts, &str),
     peer: IpAddr,
     body: Option<Body>,
 ) -> Response {
     let mut body = body;
-    let response = answer(service, parts, peer, &mut body, ScopeNeed::Write).await;
+    let response = answer(service, parts, peer, &mut body, (ScopeNeed::Write, Some(request_id))).await;
     finish_unread_with(&service.clock, body, response, DRAIN)
 }
 
 /// The answer of `GET` and `HEAD /api/ferrobase/v1/files/{id}` (ruling 26): the download of `/api/files/{id}` with a
-/// bearer that has the scope `read` (ruling 30). `data_http` routes the path, as for [`v1_upload_answer`].
-pub(crate) async fn v1_download_answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, id: &str) -> Response {
+/// bearer that has the scope `read` (ruling 30). `data_http` routes the path and gives `request_id`, as for
+/// [`v1_upload_answer`].
+pub(crate) async fn v1_download_answer(
+    service: &Arc<FileService>,
+    (parts, request_id): (&axum::http::request::Parts, &str),
+    peer: IpAddr,
+    id: &str,
+) -> Response {
     let head = parts.method == Method::HEAD;
-    let mut response = serve(service, parts, peer, id, head, Admit::Bearer(ScopeNeed::Read)).await;
+    let mut response = serve(service, parts, peer, id, head, (Admit::Bearer(ScopeNeed::Read), Some(request_id))).await;
     if head {
         *response.body_mut() = Body::empty();
     }
@@ -339,7 +341,7 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
     let mut body = Some(body);
     // An upload needs `write` only: its answer `{id, size, type, name}` is the receipt of the caller's own bytes, as a
     // `writeResult` gives `seq` (fix H ruling R5).
-    let response = answer(&service, &parts, peer.ip(), &mut body, ScopeNeed::Write).await;
+    let response = answer(&service, &parts, peer.ip(), &mut body, (ScopeNeed::Write, None)).await;
     finish_unread_with(&service.clock, body, response, DRAIN)
 }
 
@@ -369,13 +371,14 @@ pub(crate) fn insecure_bearer(plain_http: &PlainHttpPeers, parts: &axum::http::r
     headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN))
 }
 
-/// The answer of an upload whose caller needs the scope `need` (the path states it).
+/// The answer of an upload whose caller needs the scope `need` (the path states it). `given` is the request id of a v1
+/// path, for a 500 body; with none the service counts its own (`upload-N`).
 async fn answer(
     service: &Arc<FileService>,
     parts: &axum::http::request::Parts,
     peer: IpAddr,
     body: &mut Option<Body>,
-    need: ScopeNeed,
+    (need, given): (ScopeNeed, Option<&str>),
 ) -> Response {
     let headers = &parts.headers;
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
@@ -389,7 +392,7 @@ async fn answer(
         Ok(None) => return refuse(401, "invalid_token", "sign in to upload a file"),
         Ok(Some(token)) => token,
     };
-    let identity = match caller_with(service.caller.as_ref(), &token, need).await {
+    let identity = match caller_with_id(service.caller.as_ref(), &token, need, given).await {
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
@@ -464,7 +467,7 @@ async fn answer(
         Err(PutError::NoSpace) => refuse(507, "no_space", "the file store has no space left"),
         Err(PutError::ReadOnly) => read_only(),
         Err(PutError::Storage(detail)) => {
-            let request = service.request_id("upload");
+            let request = service.request_id_or(given, "upload");
             tracing::error!(%request, %detail, "an upload could not be stored");
             let error = json!({ "code": "server_error", "message": "the server could not store the file", "requestId": request });
             error_answer(500, &error, None)
@@ -642,10 +645,10 @@ pub(crate) fn not_found() -> Response {
     refuse(404, "not_found", "no such file")
 }
 
-/// `500 server_error` for a download. The one log line has the request id that the answer gives, the file and the cause
-/// (an id, a hash, a code: no byte of a file).
-pub(crate) fn server_error(service: &FileService, file: &str, cause: &str) -> Response {
-    let request = service.request_id("download");
+/// `500 server_error` for a download. The one log line has the request id that the answer gives (`given`, the id of a v1
+/// request, or a count of the service), the file and the cause (an id, a hash, a code: no byte of a file).
+pub(crate) fn server_error(service: &FileService, given: Option<&str>, file: &str, cause: &str) -> Response {
+    let request = service.request_id_or(given, "download");
     tracing::error!(%request, %file, %cause, "a download failed");
     let error = json!({ "code": "server_error", "message": "the server could not read the file", "requestId": request });
     error_answer(500, &error, None)
@@ -734,21 +737,22 @@ async fn download(
     let (parts, _) = request.into_parts();
     let head = parts.method == Method::HEAD;
     // The answer carries the bytes of a file: a bearer needs the scope `read` (fix H).
-    let mut response = serve(&service, &parts, peer.ip(), &id, head, Admit::Any(ScopeNeed::Read)).await;
+    let mut response = serve(&service, &parts, peer.ip(), &id, head, (Admit::Any(ScopeNeed::Read), None)).await;
     if head {
         *response.body_mut() = Body::empty();
     }
     response
 }
 
-/// The answer of a download whose path takes its caller as `admit` says.
+/// The answer of a download whose path takes its caller as `admit` says. `given` is the request id of a v1 path, for a
+/// 500 body.
 async fn serve(
     service: &Arc<FileService>,
     parts: &axum::http::request::Parts,
     peer: IpAddr,
     id: &str,
     head: bool,
-    admit: Admit,
+    (admit, given): (Admit, Option<&str>),
 ) -> Response {
     let headers = &parts.headers;
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
@@ -758,7 +762,7 @@ async fn serve(
         return not_found();
     }
     let Some(files) = (service.files)() else { return busy() };
-    let (record, access) = match access_of(service, parts, peer, (&files, id), admit).await {
+    let (record, access) = match access_of(service, parts, peer, (&files, id), (admit, given)).await {
         Ok(found) => found,
         Err(response) => return *response,
     };
@@ -770,6 +774,7 @@ async fn serve(
         file_type: &record.file_type,
         disposition,
         public: record.is_public_and_held(),
+        request_id: given,
     };
     send_served(&files, &served, access, headers, head, service).await
 }
@@ -778,13 +783,13 @@ async fn serve(
 /// each other case of no access is the one 404 of a file that cannot be read). The download and the thumbnail route use
 /// it, so a thumbnail has the access of its file. The rule of plain HTTP comes first and reads the header, not the
 /// branch: a bearer next to a signature crossed the same link. `admit` says which ways the path takes and the scope of
-/// a bearer.
+/// a bearer; `given` is the request id of a v1 path, for a 500 body.
 pub(crate) async fn access_of(
     service: &Arc<FileService>,
     parts: &axum::http::request::Parts,
     peer: IpAddr,
     (files, id): (&Arc<Files>, &str),
-    admit: Admit,
+    (admit, given): (Admit, Option<&str>),
 ) -> Result<(FileRecord, Access), Box<Response>> {
     if insecure_bearer(&service.plain_http, parts, peer) {
         return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
@@ -794,14 +799,14 @@ pub(crate) async fn access_of(
         Admit::Bearer(_) => None,
     };
     let Some((exp, sig)) = signature else {
-        return bearer_read(service, files, parts, id, admit).await;
+        return bearer_read(service, files, parts, id, (admit, given)).await;
     };
     let end = match files.check_signature(id, &exp, &sig) {
         Ok(end) => end,
         Err(UrlRefusal::Expired) => return Err(Box::new(refuse(403, "url_expired", "the signed URL has ended"))),
         Err(UrlRefusal::Invalid) => return Err(Box::new(refuse(403, "invalid_signature", "the signed URL is not valid"))),
     };
-    match row_of(service, files, id).await? {
+    match row_of(service, files, id, given).await? {
         Some(record) => Ok((record, Access::Signed(end))),
         None => Err(Box::new(not_found())),
     }
@@ -814,7 +819,7 @@ async fn bearer_read(
     files: &Arc<Files>,
     parts: &axum::http::request::Parts,
     id: &str,
-    admit: Admit,
+    (admit, given): (Admit, Option<&str>),
 ) -> Result<(FileRecord, Access), Box<Response>> {
     let headers = &parts.headers;
     let Some(token) = bearer(headers)? else {
@@ -822,29 +827,35 @@ async fn bearer_read(
             let missing = BearerRefusal::Missing;
             return Err(Box::new(refuse(missing.status(), missing.code(), missing.message())));
         }
-        let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
+        let record = row_of(service, files, id, given).await?.ok_or_else(|| Box::new(not_found()))?;
         // No bearer and no signature: only a file that a public field holds.
         return if record.is_public_and_held() { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
     };
-    let identity = caller_with(service.caller.as_ref(), &token, admit.need()).await?;
-    let record = row_of(service, files, id).await?.ok_or_else(|| Box::new(not_found()))?;
+    let identity = caller_with_id(service.caller.as_ref(), &token, admit.need(), given).await?;
+    let record = row_of(service, files, id, given).await?.ok_or_else(|| Box::new(not_found()))?;
     if record.is_public_and_held() {
         return Ok((record, Access::Bearer));
     }
     match can_read(files.database(), &identity.user, &record).await {
         Ok(true) => Ok((record, Access::Bearer)),
         Ok(false) => Err(Box::new(not_found())),
-        Err(fault) => Err(Box::new(server_error(service, id, &format!("the record that holds the file could not be read: {fault}")))),
+        Err(fault) => {
+            let cause = format!("the record that holds the file could not be read: {fault}");
+            Err(Box::new(server_error(service, given, id, &cause)))
+        }
     }
 }
 
-/// The row of a file, read on a blocking thread.
-async fn row_of(service: &FileService, files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<Response>> {
+/// The row of a file, read on a blocking thread. `given` is the request id of a v1 path, for a 500 body.
+async fn row_of(service: &FileService, files: &Arc<Files>, id: &str, given: Option<&str>) -> Result<Option<FileRecord>, Box<Response>> {
     let (files, file) = (files.clone(), id.to_string());
     match ferrobase_log::spawn_blocking(move || files.get(&file)).await {
         Ok(Ok(record)) => Ok(record),
-        Ok(Err(error)) => Err(Box::new(server_error(service, id, &format!("the row of the file could not be read: {}", error.code)))),
-        Err(_) => Err(Box::new(server_error(service, id, "the task that reads the row of the file panicked or was cancelled"))),
+        Ok(Err(error)) => {
+            let cause = format!("the row of the file could not be read: {}", error.code);
+            Err(Box::new(server_error(service, given, id, &cause)))
+        }
+        Err(_) => Err(Box::new(server_error(service, given, id, "the task that reads the row of the file panicked or was cancelled"))),
     }
 }
 
@@ -941,7 +952,7 @@ fn header_value(text: &str, fallback: &'static str) -> HeaderValue {
 /// download) is a 404; a blob that is gone under a row is a fault of the store.
 pub(crate) async fn blob_fault(service: &FileService, files: &Arc<Files>, served: &Served<'_>, error: &std::io::Error) -> Response {
     match error.kind() {
-        std::io::ErrorKind::NotFound => match row_of(service, files, served.file).await {
+        std::io::ErrorKind::NotFound => match row_of(service, files, served.file, served.request_id).await {
             Ok(None) => return not_found(),
             Ok(Some(_)) => {}
             Err(response) => return *response,
@@ -950,7 +961,8 @@ pub(crate) async fn blob_fault(service: &FileService, files: &Arc<Files>, served
         std::io::ErrorKind::WouldBlock => return busy(),
         _ => {}
     }
-    server_error(service, served.file, &format!("the blob {} of the file row cannot be opened: {:?}", served.hash, error.kind()))
+    let cause = format!("the blob {} of the file row cannot be opened: {:?}", served.hash, error.kind());
+    server_error(service, served.request_id, served.file, &cause)
 }
 
 /// What a download answers with: a file or a thumbnail.
@@ -967,6 +979,9 @@ pub(crate) struct Served<'a> {
     pub disposition: String,
     /// True for a file of a public field that a record holds.
     pub public: bool,
+    /// The request id of the v1 data API request that the answer serves (the id of a 500 body), or `None` for a path of
+    /// `/api/files`, whose 500 counts its own id.
+    pub request_id: Option<&'a str>,
 }
 
 /// The longest life of a presigned URL (ruling 12).
@@ -1004,10 +1019,13 @@ async fn redirect_answer(service: &FileService, files: &Arc<Files>, served: &Ser
     let url = match files.store().presign_get(served.hash, get).await {
         Ok(Some(url)) => url,
         Ok(None) => return None,
-        Err(error) => return Some(server_error(service, served.file, &format!("the presigned URL could not be made: {error}"))),
+        Err(error) => {
+            let cause = format!("the presigned URL could not be made: {error}");
+            return Some(server_error(service, served.request_id, served.file, &cause));
+        }
     };
     let Ok(location) = HeaderValue::from_str(&url) else {
-        return Some(server_error(service, served.file, "the presigned URL is not a header value"));
+        return Some(server_error(service, served.request_id, served.file, "the presigned URL is not a header value"));
     };
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::FOUND;
@@ -1208,6 +1226,8 @@ mod tests {
         assert_eq!(first.request_id("upload"), "upload-1");
         assert_eq!(second.request_id("upload"), "upload-1");
         assert_eq!(first.request_id("upload"), "upload-2");
+        assert_eq!(first.request_id_or(Some("api-9"), "upload"), "api-9", "a v1 request gives its own id");
+        assert_eq!(first.request_id_or(None, "upload"), "upload-3", "a path of /api/files counts");
     }
 
     /// A body that the test feeds, and the sender of its frames.
