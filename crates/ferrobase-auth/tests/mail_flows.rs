@@ -11,6 +11,7 @@ use ferrobase_auth::{
     test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
 use ferrobase_data::{Clock as _, WriteError, test_id};
+use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
 use crate::log_lines::test_log;
@@ -690,8 +691,7 @@ async fn trust_changes_end_open_mail_tokens() {
                 0
             }
         };
-        // A change of role or of `superuser` deletes the tokens in the user-change worker (final review of 1c, item 5).
-        auth.user_changes_settled().await;
+        // A change of role or the loss of `superuser` deletes the tokens in its commit (its trigger).
         assert_eq!(open_tokens(&auth, &user.id), left, "{event}: the open tokens after it");
     }
     // An invite token goes with a disable too.
@@ -741,9 +741,10 @@ async fn a_token_after_a_role_change_by_r43_or_set_role_is_refused_before_the_wo
 }
 
 /// Final review of 1c, item 5: a change of role on each path (R43, the CLI's set-role, a system write with no auth
-/// function, raw SQL of server code) deletes the open mail tokens and the live OTP code of the user, as R43 did alone
-/// before. Each path goes through the user-change worker, which does it. The positive control: the reset token and the
-/// OTP code are there before each change.
+/// function, raw SQL of server code) deletes the open mail tokens and the live OTP code of the user in the commit of the
+/// change: the trigger of the role does it, so a caller reads the effect after its own write. The test reads them while
+/// the user-change worker is held at the effect of the change. The positive control: the reset token and the OTP code
+/// are there before each change.
 #[tokio::test]
 async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
     let auth = TestAuth::start(tinycld().set("auth.otp.enabled", "true")).await;
@@ -760,6 +761,7 @@ async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
         // The code is stored by a task after the answer, which ends before its mail goes.
         assert_eq!(mails_to(&auth, &user.email, MailKind::Otp).await.len(), 1, "{path}: the OTP mail");
         assert_eq!(left(&user), (1, 1), "{path}: the reset token and the OTP code");
+        let (reached, release) = auth.auth().hold_user_change_end();
         match path {
             "R43" => {
                 let body = serde_json::to_vec(&json!({"role": "guest"})).expect("JSON");
@@ -793,9 +795,48 @@ async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
                     .expect("the raw statement");
             }
         }
-        auth.user_changes_settled().await;
+        let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+        assert!(held.is_ok(), "{path}: the worker reached the hold");
         assert_eq!(left(&user), (0, 0), "{path} left the mail tokens or the OTP code of a user whose role changed");
+        release.send(()).expect("the release");
+        auth.user_changes_settled().await;
     }
+}
+
+/// The loss of `superuser` by a system write with no auth function deletes the open mail tokens and the live OTP code
+/// of the user in the commit of the write (the trigger of the flag), read while the user-change worker is held at the
+/// effect of the change. The positive control: they are there before the write.
+#[tokio::test]
+async fn a_superuser_removal_by_a_system_write_ends_mail_tokens_and_the_otp_code_in_its_commit() {
+    let auth = TestAuth::start(tinycld().set("auth.otp.enabled", "true")).await;
+    auth.make_superuser().await;
+    let new =
+        NewTestUser { role: "member".into(), email: Some("super.lost@example.test".into()), superuser: true, ..NewTestUser::default() };
+    let user = auth.make_user_with(new).await;
+    let cli = Actor::Cli { uid: 0 };
+    let link = auth.auth().password_reset_link(&cli, &user.id, ferrobase_auth::invite::SendMail::default());
+    assert!(link.is_ok(), "{link:?}");
+    let otp = auth.http().post("/api/auth/otp/request", &json!({"email": user.email})).await;
+    assert_eq!(otp.status, 200, "{otp:?}");
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Otp).await.len(), 1, "the OTP mail");
+    let left = || (open_tokens(&auth, &user.id), count(&auth, "SELECT count(*) FROM _otp WHERE user = ?1", &user.id));
+    assert_eq!(left(), (1, 1), "the reset token and the OTP code");
+    let (reached, release) = auth.auth().hold_user_change_end();
+    let (database, id) = (auth.database().clone(), user.id.clone());
+    ferrobase_spawn::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET superuser = 0 WHERE id = ?1", [&id])?;
+            Ok::<(), WriteError>(())
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the system write");
+    let held = ferrobase_spawn::spawn_blocking(move || reached.recv_timeout(HANG_GUARD)).await.expect("the wait ends");
+    assert!(held.is_ok(), "the worker reached the hold");
+    assert_eq!(left(), (0, 0), "the loss of superuser left the mail tokens or the OTP code");
+    release.send(()).expect("the release");
+    auth.user_changes_settled().await;
 }
 
 /// Review 23, item 1 (probe P8a): a thief starts an email change (R17); the owner's manager ends the user's sessions
