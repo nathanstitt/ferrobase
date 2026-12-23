@@ -215,16 +215,21 @@ pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthRe
 /// The headers of a page document with the frame policy `policy`: the one `frame-ancestors` part of the base policy
 /// gets the sources of `policy`, and each other byte of the policy stays. `X-Frame-Options` goes only when the policy
 /// lets an origin frame the page. A base with no policy, a policy with no `frame-ancestors` part or with more than one,
-/// or a new value that is not a header value gives the base (fail closed).
+/// or a new value that is not a header value gives the base (fail closed). Each of these logs the warn line
+/// `frame_ancestors_failed`, except a base with no policy (`dev`, or no build).
 pub(crate) fn framed_headers(base: &[(HeaderName, HeaderValue)], policy: &FrameAncestors) -> Vec<(HeaderName, HeaderValue)> {
-    let Some(text) = base.iter().find(|(name, _)| name == header::CONTENT_SECURITY_POLICY).and_then(|(_, value)| value.to_str().ok())
-    else {
+    let Some((_, csp)) = base.iter().find(|(name, _)| name == header::CONTENT_SECURITY_POLICY) else {
+        return base.to_vec();
+    };
+    let Ok(text) = csp.to_str() else {
+        tracing::warn!("frame_ancestors_failed: the base policy is not text, so no origin can frame the page");
         return base.to_vec();
     };
     // `split` and `join` with the same separator give back each byte, so only the replaced part changes.
     let mut parts: Vec<String> = text.split("; ").map(str::to_string).collect();
     let mut frame_parts = parts.iter_mut().filter(|part| part.starts_with("frame-ancestors "));
     let (Some(part), None) = (frame_parts.next(), frame_parts.next()) else {
+        tracing::warn!("frame_ancestors_failed: the base policy has no single frame-ancestors part, so no origin can frame the page");
         return base.to_vec();
     };
     *part = format!("frame-ancestors {}", policy.source_list());
@@ -854,6 +859,8 @@ mod tests {
             let (others, frame) = split_policy(csp);
             assert_eq!(others, base_others, "{policy:?}: the other parts are byte-equal, in order");
             assert_eq!(frame.as_deref(), Some(sources), "{policy:?}");
+            let whole = BASE_CSP.replace("frame-ancestors 'none'", &format!("frame-ancestors {sources}"));
+            assert_eq!(csp, whole.as_bytes(), "{policy:?}: the whole policy, with the part in its place");
             assert_eq!(value_of(&framed, &header::X_FRAME_OPTIONS), frame_options, "{policy:?}");
             assert_eq!(value_of(&framed, &header::REFERRER_POLICY), Some(&b"no-referrer"[..]), "{policy:?}");
         }
@@ -861,7 +868,29 @@ mod tests {
 
     #[test]
     fn framed_headers_of_a_base_with_no_policy_are_the_base() {
-        assert!(framed_headers(&[], &FrameAncestors::Any).is_empty());
+        let (framed, text) = crate::test_log::capture(|| framed_headers(&[], &FrameAncestors::Any));
+        assert!(framed.is_empty());
+        assert!(!text.contains("frame_ancestors_failed"), "no policy (dev) logs nothing: {text}");
+    }
+
+    #[test]
+    fn framed_headers_of_a_base_with_no_single_frame_ancestors_warn_and_are_the_base() {
+        let with_policy = |value: HeaderValue| {
+            vec![(header::CONTENT_SECURITY_POLICY, value), (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"))]
+        };
+        let table = [
+            ("no frame-ancestors part", with_policy(HeaderValue::from_static("default-src 'self'"))),
+            (
+                "two frame-ancestors parts",
+                with_policy(HeaderValue::from_static("frame-ancestors 'none'; default-src 'self'; frame-ancestors 'none'")),
+            ),
+            ("a policy that is not text", with_policy(HeaderValue::from_bytes(b"default-src \xff; frame-ancestors 'none'").unwrap())),
+        ];
+        for (case, base) in table {
+            let (framed, text) = crate::test_log::capture(|| framed_headers(&base, &FrameAncestors::Any));
+            assert_eq!(framed, base, "{case}: the base, so no origin can frame the page");
+            assert_eq!(text.matches("frame_ancestors_failed").count(), 1, "{case}: one warn line: {text}");
+        }
     }
 
     /// The answer of `method path` with `accept`, where the policy closure counts its calls in `asked` and gives
