@@ -526,6 +526,8 @@ impl Unit {
         if idle.is_err() {
             self.job_failed.set(true);
         }
+        // A dropped job leaves a module pending with no job left, which reads as a module that never loads.
+        self.take_dropped_job().await;
         let memory = self.memory;
         self.context
             .with(|ctx| -> Result<(), LoadError> {
@@ -535,6 +537,10 @@ impl Unit {
                     let thrown =
                         job.into_value(&ctx).map_or_else(|error| Thrown::Message(error.to_string()), |value| Thrown::read(value, true));
                     return Err(load_error(thrown, memory, &self.state.refusals));
+                }
+                // The memory limit was reached: the states of the modules below are its effects, not their own faults.
+                if self.state.out_of_memory.get() {
+                    return Err(LoadError::MemoryLimit { bytes: memory });
                 }
                 match module.state() {
                     PromiseState::Resolved => {}
@@ -553,9 +559,6 @@ impl Unit {
                             };
                         }
                     }
-                }
-                if self.state.out_of_memory.get() {
-                    return Err(LoadError::MemoryLimit { bytes: memory });
                 }
                 if self.state.unhandled.get() > 0 {
                     let reason = self.state.rejection.borrow().clone().unwrap_or_else(|| "no reason".to_string());
@@ -608,16 +611,22 @@ impl Unit {
                 job_error = Some(end);
             }
         }
-        // At the memory limit QuickJS can drop a promise job that it has no memory to queue (`JS_EnqueueJob` in a
-        // promise reaction): the job that queued it does not fail, the JS that awaits the promise never runs again,
-        // and the out-of-memory error stays in the context. The call then waits with no request open; it ran out of
-        // memory, so it ends `OutOfMemory`, not `NeverEnds`. The error is taken, so that no later turn reads it.
+        // A dropped job leaves the call waiting with no request open; it ran out of memory, so it ends `OutOfMemory`,
+        // not `NeverEnds`.
+        self.take_dropped_job().await;
+        Ran { promise, failed, job_error }
+    }
+
+    /// At the memory limit QuickJS can drop a promise job that it has no memory to queue (`JS_EnqueueJob` in a promise
+    /// reaction): the job that queued it does not fail, the JS that awaits the promise never runs again, and the
+    /// out-of-memory error stays in the context. This marks the memory limit as reached when that error is there. Any
+    /// error that is there is taken, so that no later turn reads it.
+    async fn take_dropped_job(&self) {
         let dropped_job =
             self.context.with(|ctx| ctx.has_exception() && matches!(Thrown::read(ctx.catch(), false), Thrown::OutOfMemory)).await;
         if dropped_job {
             self.state.out_of_memory.set(true);
         }
-        Ran { promise, failed, job_error }
     }
 
     /// The state of the promise of a call, and its end when it settled.
