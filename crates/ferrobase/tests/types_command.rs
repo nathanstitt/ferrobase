@@ -547,7 +547,10 @@ fn types_of_the_client_fixture_equal_its_files() {
     for file in [ENV, FIELDS] {
         std::fs::remove_file(app.path().join(file)).unwrap();
     }
-    assert_eq!(written(&types(app.path())).len(), 2);
+    // The installed set of the app is written too: the copy has none (spec 14.4.6).
+    let want: BTreeSet<String> =
+        [ENV, FIELDS, "ferrobase-installed.json"].iter().map(|file| app.path().join(file).display().to_string()).collect();
+    assert_eq!(written(&types(app.path())).into_iter().collect::<BTreeSet<_>>(), want);
     for file in [ENV, FIELDS] {
         assert_eq!(
             read(app.path(), file),

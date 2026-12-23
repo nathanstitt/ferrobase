@@ -155,3 +155,160 @@ fn only_a_dependant_gets_them() {
     let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]));
     assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
 }
+
+/// The `exports` of `notes` in the imports tests (spec 14.4.6).
+const NOTES_EXPORTS: &str = r#"{"./ui/*": "./ui/*", "./forms": "./forms/index", "./card/*": "./card/*.tsx"}"#;
+
+/// The optional import of the tests, in a file of `extra` and in a shell file.
+const CAL_IMPORT: &str = "import cal from '@t/cal/api?optional'\n\nexport const events = cal ? cal.events : undefined\n";
+
+/// An app with no `node_modules`: `notes` (`@t/notes`, exports `notes_exports`), `extra` (`@t/extra`, no `exports`; requires
+/// `notes`, and `cal` is an optional peer from `@t/cal`, with an optional import in a route), a shell file with the same
+/// import (`optionalPackages` names `cal`), and the app `paths` `~/*`. `cal` is a local package when `cal_installed`.
+fn imports_app(notes_exports: &str, cal_installed: bool) -> tempfile::TempDir {
+    let app = ferrobase_testlog::private_tempdir();
+    write(app.path(), "package.json", r#"{"ferrobase": {"optionalPackages": {"cal": "@t/cal"}}}"#);
+    write(
+        app.path(),
+        "tsconfig.json",
+        "{\n    // The app's own aliases.\n    \"compilerOptions\": { \"paths\": { \"~/*\": [\"./*\"] } },\n}\n",
+    );
+    write_manifest(app.path(), "notes", &[]);
+    write(app.path(), "packages/notes/package.json", &format!(r#"{{"name": "@t/notes", "exports": {notes_exports}}}"#));
+    write(
+        app.path(),
+        "packages/extra/manifest.ts",
+        "export default { name: 'extra', version: '1.0.0', description: 'Test package extra', peerVersions: { ferrobase: '*', notes: '^1.0', cal: '^1.0' }, optionalPeers: ['cal'], peerSources: { cal: '@t/cal' } }\n",
+    );
+    write(app.path(), "packages/extra/package.json", r#"{"name": "@t/extra"}"#);
+    write(app.path(), "packages/extra/app/index.tsx", CAL_IMPORT);
+    write(app.path(), "lib/shell.ts", CAL_IMPORT);
+    if cal_installed {
+        write_manifest(app.path(), "cal", &[]);
+        write(app.path(), "packages/cal/package.json", r#"{"name": "@t/cal", "exports": {"./api": "./api.ts"}}"#);
+        write(app.path(), "packages/cal/api.ts", "export const events = 1\n");
+    }
+    app
+}
+
+/// The stdout of `ferrobase types` (the files that it wrote), after a check of its exit code.
+fn types_stdout(app: &Path) -> String {
+    let output = exit_output(&mut ferrobase(&["types", "--app", app.to_str().unwrap()]));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stdout:\n{stdout}\nstderr:\n{}", String::from_utf8_lossy(&output.stderr));
+    stdout
+}
+
+/// The `compilerOptions.paths` of the generated `tsconfig.ferrobase.json` in `dir`.
+fn paths_of(app: &Path, dir: &str) -> serde_json::Map<String, serde_json::Value> {
+    let file = if dir.is_empty() { "tsconfig.ferrobase.json".to_string() } else { format!("{dir}/tsconfig.ferrobase.json") };
+    let json: serde_json::Value = serde_json::from_str(&read(app, &file)).unwrap_or_else(|e| panic!("{file} is not JSON: {e}"));
+    json["compilerOptions"]["paths"].as_object().unwrap_or_else(|| panic!("{file} has no paths: {json}")).clone()
+}
+
+fn keys(paths: &serde_json::Map<String, serde_json::Value>) -> std::collections::BTreeSet<&str> {
+    paths.keys().map(String::as_str).collect()
+}
+
+fn set<'a>(items: &[&'a str]) -> std::collections::BTreeSet<&'a str> {
+    items.iter().copied().collect()
+}
+
+/// Spec 14.4.6, ruling 14: the paths of each peer entry, relative to the file, with explicit extensions, after the app's own
+/// paths (rebased); the package's own npm name reads any own file (ruling 7).
+#[test]
+fn types_write_the_paths_of_peer_entries() {
+    let app = imports_app(NOTES_EXPORTS, false);
+    types_stdout(app.path());
+    let paths = paths_of(app.path(), "packages/extra");
+    assert_eq!(keys(&paths), set(&["~/*", "@t/notes/ui/*", "@t/notes/forms", "@t/notes/card/*", "@t/extra/*"]), "{paths:?}");
+    let any = |ext: &str| {
+        ["../notes/ui/*.ts", "../notes/ui/*.tsx", "../notes/ui/*/index.ts", "../notes/ui/*/index.tsx"].map(|p| p.replace("ui/*", ext))
+    };
+    assert_eq!(paths["@t/notes/ui/*"], serde_json::json!(any("ui/*")));
+    assert_eq!(paths["@t/notes/forms"], serde_json::json!(any("forms/index")));
+    assert_eq!(paths["@t/notes/card/*"], serde_json::json!(["../notes/card/*.tsx"]));
+    assert_eq!(paths["@t/extra/*"], serde_json::json!(["./*.ts", "./*.tsx", "./*/index.ts", "./*/index.tsx"]));
+    assert_eq!(paths["~/*"], serde_json::json!(["../../*"]));
+    // The twin: `notes` has no peer and no optional import, so it gets no file.
+    assert!(!app.path().join("packages/notes/tsconfig.ferrobase.json").exists());
+    // The shell, by the same rules: its own paths, and no peer entry (cal is absent).
+    let shell = paths_of(app.path(), "");
+    assert_eq!(keys(&shell), set(&["~/*"]), "{shell:?}");
+    assert_eq!(shell["~/*"], serde_json::json!(["./*"]));
+
+    // An array target gives its targets in order; a conditions target those of `import`, then `default`.
+    write(
+        app.path(),
+        "packages/notes/package.json",
+        r#"{"name": "@t/notes", "exports": {"./forms": ["./forms/index.ts", "./forms/alt"], "./card/*": {"types": "./card/*.d.ts", "import": "./card/*.tsx", "default": "./card/*.js"}}}"#,
+    );
+    types_stdout(app.path());
+    let paths = paths_of(app.path(), "packages/extra");
+    assert_eq!(keys(&paths), set(&["~/*", "@t/notes/forms", "@t/notes/card/*", "@t/extra/*"]), "{paths:?}");
+    let alt = ["../notes/forms/alt.ts", "../notes/forms/alt.tsx", "../notes/forms/alt/index.ts", "../notes/forms/alt/index.tsx"];
+    let forms: Vec<&str> = std::iter::once("../notes/forms/index.ts").chain(alt).collect();
+    assert_eq!(paths["@t/notes/forms"], serde_json::json!(forms));
+    assert_eq!(paths["@t/notes/card/*"], serde_json::json!(["../notes/card/*.tsx", "../notes/card/*.js"]));
+}
+
+/// Spec 14.4.6: an absent optional peer gets no `typeof import` (with `skipLibCheck` a failed one is `any` in silence),
+/// only the catch-all with the type `unknown`.
+#[test]
+fn types_declare_an_absent_optional_import() {
+    let app = imports_app(NOTES_EXPORTS, false);
+    types_stdout(app.path());
+    for dir in ["packages/extra", ""] {
+        let file = if dir.is_empty() { "ferrobase-optional.d.ts".to_string() } else { format!("{dir}/ferrobase-optional.d.ts") };
+        let text = read(app.path(), &file);
+        assert!(text.contains("declare module '*?optional' { const m: unknown; export default m }"), "{file}:\n{text}");
+        assert!(!text.contains("typeof import"), "{file}:\n{text}");
+    }
+    // The twin: `notes` has no optional import and gets no file.
+    assert!(!app.path().join("packages/notes/ferrobase-optional.d.ts").exists());
+}
+
+/// Spec 14.4.6: an installed optional peer gets the type of its entry or `undefined`, and the paths of its entries; a
+/// package that declares the module itself gets no second declaration.
+#[test]
+fn types_declare_an_installed_optional_import() {
+    let app = imports_app(NOTES_EXPORTS, true);
+    types_stdout(app.path());
+    let declaration = "declare module '@t/cal/api?optional' { const m: typeof import('@t/cal/api') | undefined; export default m }";
+    for dir in ["packages/extra", ""] {
+        let file = if dir.is_empty() { "ferrobase-optional.d.ts".to_string() } else { format!("{dir}/ferrobase-optional.d.ts") };
+        let text = read(app.path(), &file);
+        assert!(text.contains(declaration), "{file}:\n{text}");
+    }
+    assert_eq!(paths_of(app.path(), "packages/extra")["@t/cal/api"], serde_json::json!(["../cal/api.ts"]));
+    assert_eq!(paths_of(app.path(), "")["@t/cal/api"], serde_json::json!(["./packages/cal/api.ts"]));
+
+    write(
+        app.path(),
+        "packages/extra/cal.d.ts",
+        "declare module '@t/cal/api?optional' {\n    const m: { events: number } | undefined\n    export default m\n}\n",
+    );
+    types_stdout(app.path());
+    let text = read(app.path(), "packages/extra/ferrobase-optional.d.ts");
+    assert!(!text.contains("@t/cal/api?optional"), "{text}");
+    // The twin: the shell declares nothing itself, and keeps the declaration.
+    assert!(read(app.path(), "ferrobase-optional.d.ts").contains(declaration));
+}
+
+/// Owner item 4: `ferrobase-installed.json` gives the npm name, package name and directory of each installed package, and
+/// the declared optional packages, for the vite plugin. A second run writes no file.
+#[test]
+fn types_write_the_installed_set() {
+    let app = imports_app(NOTES_EXPORTS, true);
+    let first = types_stdout(app.path());
+    let json: serde_json::Value = serde_json::from_str(&read(app.path(), "ferrobase-installed.json")).unwrap();
+    assert_eq!(json["formatVersion"], 1, "{json}");
+    let installed = json["installed"].as_object().unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(keys(installed), set(&["@t/cal", "@t/extra", "@t/notes"]));
+    assert_eq!(installed["@t/notes"], serde_json::json!({ "package": "notes", "dir": "packages/notes" }));
+    assert_eq!(installed["@t/cal"], serde_json::json!({ "package": "cal", "dir": "packages/cal" }));
+    assert_eq!(json["optional"], serde_json::json!({ "cal": "@t/cal" }));
+    assert!(first.contains("ferrobase-installed.json"), "{first}");
+
+    assert_eq!(types_stdout(app.path()), "", "a second run writes no file");
+}

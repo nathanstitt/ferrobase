@@ -235,6 +235,29 @@ impl Tsconfig {
     }
 }
 
+/// The `paths` of the app's `tsconfig.json` after `extends` (the nearest file of the chain that sets them), in the order of
+/// that file, each target an absolute lexical path: relative to the `baseUrl` that applies, else to the file that sets
+/// `paths` (TypeScript's rule). `ferrobase types` writes them again beside the paths of the peer entries, because
+/// TypeScript replaces `paths` on `extends` (spec 14.4.6). Empty with no `tsconfig.json` or no `paths`.
+///
+/// # Errors
+///
+/// As [`Tsconfig::load`]: a file that cannot be read or parsed, or a target outside the app.
+pub fn app_tsconfig_paths(app: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, BuildError> {
+    let Some(tsconfig) = Tsconfig::load(app)? else { return Ok(Vec::new()) };
+    let mut chain = Vec::new();
+    collect_chain(tsconfig.file(), &mut chain, 0);
+    // The same rule as `Tsconfig::check_chain`, which checked these targets at the load.
+    let config_dir = app.to_string_lossy().into_owned();
+    let absolute = |dir: &Path, path: &Path| normalize(&dir.join(path.to_string_lossy().replace("${configDir}", &config_dir)));
+    let base = chain.iter().find_map(|c| c.compiler_options.base_url.as_ref().map(|b| absolute(c.directory(), b)));
+    let Some((defined_in, paths)) = chain.iter().find_map(|c| c.compiler_options.paths.as_ref().map(|p| (c, p))) else {
+        return Ok(Vec::new());
+    };
+    let root = base.unwrap_or_else(|| defined_in.directory().to_path_buf());
+    Ok(paths.iter().map(|(alias, targets)| (alias.clone(), targets.iter().map(|target| absolute(&root, target)).collect())).collect())
+}
+
 /// The package entry of a tsconfig alias to a package directory (G47).
 ///
 /// Rolldown resolves a directory through the main fields of its `package.json` and reads `exports` only when they fail,
@@ -445,6 +468,26 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 14.4.6: the app's own `paths` with absolute targets, from the file that sets them or its `baseUrl`, through
+    /// `extends`; none with no `tsconfig.json`.
+    #[test]
+    fn the_app_paths_are_absolute() {
+        let (_dir, app) = alias_app(
+            "{\n  // a comment\n  \"compilerOptions\": { \"paths\": { \"~/*\": [\"./*\"], \"@lib\": [\"./lib/index.ts\", \"./lib/alt\"] } },\n}\n",
+        );
+        let want = |rows: &[(&str, &[&str])]| -> Vec<(String, Vec<PathBuf>)> {
+            rows.iter().map(|(key, targets)| ((*key).to_string(), targets.iter().map(|t| app.join(t)).collect())).collect()
+        };
+        assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[("~/*", &["*"]), ("@lib", &["lib/index.ts", "lib/alt"])]));
+
+        put(&app, "config/base.json", r#"{"compilerOptions":{"baseUrl":"..","paths":{"@x/*":["src/*"]}}}"#);
+        put(&app, "tsconfig.json", r#"{"extends":"./config/base.json"}"#);
+        assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[("@x/*", &["src/*"])]));
+
+        std::fs::remove_file(app.join("tsconfig.json")).unwrap();
+        assert_eq!(app_tsconfig_paths(&app).unwrap(), want(&[]));
+    }
 
     #[test]
     fn a_path_from_the_app_goes_up_for_a_target_outside() {

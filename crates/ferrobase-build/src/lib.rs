@@ -77,11 +77,15 @@ pub use output::{
     ServerModuleFile, ServerPackageFile, ServerStepFile, SourceMaps, no_duplicate_keys, read_manifest,
 };
 pub use package_files::is_package_directory;
-pub use package_imports::{ExportsError, ImportingPackage, PackageExports, PackageImports, parse_exports};
+pub use package_imports::{
+    ExportsError, ImportingPackage, OPTIONAL_QUERY, PackageExports, PackageImports, import_package_name, optional_specifiers,
+    parse_exports, type_entries,
+};
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
+pub use resolve::app_tsconfig_paths;
 pub use routes::{RESERVED_MOUNTS, Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{
     USERS_FILE, build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files, build_users_bundle_with_files,

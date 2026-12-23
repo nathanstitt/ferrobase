@@ -14,6 +14,7 @@ pub(crate) use exports_list::MemberCheck;
 pub use exports_map::{ExportsError, PackageExports, parse_exports};
 pub(crate) use exports_map::{match_export, path_is_inside};
 use optional::MemberUse;
+pub use optional::{QUERY as OPTIONAL_QUERY, optional_specifiers};
 use rolldown::plugin::{PluginContext, PluginContextResolveOptions};
 use rolldown_common::ResolvedId;
 
@@ -433,6 +434,32 @@ pub(crate) async fn resolve_entry(
     Ok(None)
 }
 
+/// The npm name at the start of a bare import (`pkg`, `@scope/pkg`), or `None` for a relative or absolute path.
+pub fn import_package_name(specifier: &str) -> Option<&str> {
+    crate::sources::package_name(specifier)
+}
+
+/// The entries of `package` that a peer can import, for `ferrobase types` (spec 14.4.6): each key of its `exports` as
+/// the import that names it (`<npm>` for `.`, `<npm>/<path>` for `./<path>`) with its targets in order, then the implicit
+/// client entry `<npm>/schema` (ruling 8) when no key is `./schema`. None for a package with no npm name.
+pub fn type_entries(package: &ImportingPackage) -> Vec<(String, Vec<String>)> {
+    let Some(npm) = &package.npm else { return Vec::new() };
+    let import = |key: &str| if key == "." { npm.clone() } else { format!("{npm}/{}", key.trim_start_matches("./")) };
+    let mut entries: Vec<(String, Vec<String>)> = package
+        .exports
+        .entries
+        .iter()
+        .filter(|(_, targets)| !targets.is_empty())
+        .map(|(key, targets)| (import(key), targets.clone()))
+        .collect();
+    if let Some(schema) = &package.schema
+        && !package.exports.entries.iter().any(|(key, _)| key == "./schema")
+    {
+        entries.push((import("./schema"), vec![schema_target(schema)]));
+    }
+    entries
+}
+
 /// The target of the manifest `schema` path: `./<path>` with no source extension.
 fn schema_target(schema: &str) -> String {
     let path = schema.strip_prefix("./").unwrap_or(schema);
@@ -486,6 +513,29 @@ mod tests {
         let file = Path::new("/app").join(label);
         let package = imports.owner_of(&file).unwrap_or_else(|| panic!("{label} is no file of a package of the map"));
         Importer::Package { package, label }
+    }
+
+    /// Spec 14.4.6: the entries that `ferrobase types` maps, by the import that names each; the implicit schema entry
+    /// only when no key is `./schema`; none with no npm name.
+    #[test]
+    fn the_type_entries_of_a_package() {
+        let set = the_set(&[]);
+        let entries = |package: &ImportingPackage| -> Vec<(String, Vec<String>)> { type_entries(package) };
+        let owned = |rows: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            rows.iter().map(|(key, targets)| ((*key).to_string(), targets.iter().map(|t| (*t).to_string()).collect())).collect()
+        };
+        assert_eq!(
+            entries(&set[0]),
+            owned(&[("@t/notes/ui/*", &["./ui/*"]), ("@t/notes/forms", &["./forms/index"]), ("@t/notes/schema", &["./schema"])])
+        );
+        let mut root = package("root", json!({".": ["./main.ts", "./alt"], "./schema": "./own-schema.ts"}), &[], &[], &[]);
+        root.schema = Some("./schema.ts".to_string());
+        assert_eq!(entries(&root), owned(&[("@t/root", &["./main.ts", "./alt"]), ("@t/root/schema", &["./own-schema.ts"])]));
+        let mut nameless = set[0].clone();
+        nameless.npm = None;
+        assert_eq!(entries(&nameless), owned(&[]));
+        assert_eq!(import_package_name("@t/cal/api?optional"), Some("@t/cal"));
+        assert_eq!(import_package_name("./x"), None);
     }
 
     /// Ruling of the review of Task 1: an importer package always comes from the map (`MapPackage` has no other

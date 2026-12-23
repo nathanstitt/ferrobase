@@ -10,6 +10,9 @@
 //! A package that has `server/rpc.ts` also gets `<package>/ferrobase-rpc.ts`: the typed stub of its functions and of
 //! those of its required peers (plan 2d-1, ruling 9). A package that loses `server/rpc.ts` loses the stub.
 //!
+//! The files of the imports between packages (`tsconfig.ferrobase.json`, `ferrobase-optional.d.ts` and
+//! `ferrobase-installed.json`, spec 14.4.6) are written by the module `imports`.
+//!
 //! The text depends only on the compiled schemas and the peers: the same input gives the same bytes on each machine and
 //! in each directory (names in a fixed order, LF line ends, no time, no absolute path). `build` checks the files that
 //! server code reads against this text and does not write them; `serve` (without `--prebuilt`) and this command write
@@ -34,6 +37,8 @@ use crate::{
     app::{App, Origin, Package},
     migrate::Outcome,
 };
+
+mod imports;
 
 /// The declaration file, relative to a package.
 pub const ENV_FILE: &str = "server/ferrobase-env.d.ts";
@@ -467,11 +472,13 @@ fn log_rust_peers(app: &App, package: &PackageName) {
 
 /// Writes each generated file whose content differs, in the `server` directory of each package that has one, with the
 /// text of that package. A package with no `server` directory gets no file. Returns the paths that it wrote: for each
-/// package in the order of the base set, the declaration file, the field module and the `tsconfig.json`.
+/// package in the order of the base set, the declaration file, the field module and the `tsconfig.json`; then the stubs
+/// of the functions; then the files of the imports between packages (the module `imports`).
 ///
 /// # Errors
 ///
-/// A `server` that links outside its package, or a file that cannot be read or written.
+/// A `server` that links outside its package, a file that cannot be read or written, an app `tsconfig.json` that cannot
+/// be read, or an optional package with two npm names.
 pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     for (package, dir) in server_dirs(app) {
@@ -486,6 +493,7 @@ pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
         }
     }
     written.extend(write_rpc_stubs(app)?);
+    written.extend(imports::write_import_types(app)?);
     Ok(written)
 }
 

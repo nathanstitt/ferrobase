@@ -25,7 +25,8 @@
         "./updates": {
             "react-native": "./src/updates.native.ts",
             "default": "./src/updates.ts"
-        }
+        },
+        "./vite": "./src/vite.ts"
     },
     "imports": {
         "#dev-server": {
@@ -41,13 +42,17 @@
     "peerDependencies": {
         "@tanstack/db": "1.0.0-rc.1.6",
         "react": "19.3.0",
-        "react-native-keychain": "11.0.0"
+        "react-native-keychain": "11.0.0",
+        "vite": ">=8.4.0"
     },
     "peerDependenciesMeta": {
         "react": {
             "optional": true
         },
         "react-native-keychain": {
+            "optional": true
+        },
+        "vite": {
             "optional": true
         }
     },
@@ -61,6 +66,7 @@
         "react-dom": "19.3.0",
         "react-native-keychain": "11.0.0",
         "typescript": "^7.0.2",
+        "vite": "8.4.0",
         "vitest": "^5.1.2"
     }
 }

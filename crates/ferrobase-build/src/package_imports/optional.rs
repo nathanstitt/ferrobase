@@ -32,7 +32,7 @@ use oxc::{
 use crate::error::{BuildError, OptionalForm, OptionalUse};
 
 /// The query of an optional import.
-pub(crate) const QUERY: &str = "?optional";
+pub const QUERY: &str = "?optional";
 
 /// A member of the binding of a `?optional` import that the code uses (`x.a`, `x?.a`, `<x.A />`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +132,29 @@ pub(crate) fn rewrite(
         text.replace_range(edit.start as usize..edit.end as usize, &edit.text);
     }
     Ok(Some(Rewritten { code: text, members }))
+}
+
+/// The `?optional` imports of the script `path` (its text `code`), as written, with the query, in the order of the file:
+/// what `ferrobase types` declares (spec 14.4.6). A file that is no script or does not parse has none; the build reports
+/// the error.
+pub fn optional_specifiers(path: &str, code: &str) -> Vec<String> {
+    let Some(source_type) = crate::syntax::source_type(path).filter(|_| code.contains(QUERY)) else { return Vec::new() };
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, source_type).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for statement in &parsed.program.body {
+        // A specifier with a lone surrogate has no `&str`: it names no package.
+        if let Some(ModuleDeclaration::ImportDeclaration(import)) = statement.as_module_declaration()
+            && let Some(specifier) = import.source.value.as_str()
+            && specifier.ends_with(QUERY)
+        {
+            found.push(specifier.to_string());
+        }
+    }
+    found
 }
 
 /// One replacement of the text `start..end`.
@@ -394,6 +417,17 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    /// `ferrobase types` reads the `?optional` imports of a file from its syntax: text in a string or a comment is none,
+    /// and a file that does not parse has none (the build reports it).
+    #[test]
+    fn the_optional_specifiers_of_a_file() {
+        let code = "// import x from '@t/no/a?optional'\nimport cal from '@t/cal/api?optional'\nimport { y } from '@t/notes/ui/a'\nimport z from '@t/z?optional'\nconst s = \"import q from '@t/q?optional'\"\n";
+        assert_eq!(optional_specifiers("a/b.tsx", code), ["@t/cal/api?optional", "@t/z?optional"]);
+        assert_eq!(optional_specifiers("a/b.ts", "import cal from '@t/cal/api'\n"), Vec::<String>::new());
+        assert_eq!(optional_specifiers("a/b.ts", "import cal from '@t/cal/api?optional'\nconst = \n"), Vec::<String>::new());
+        assert_eq!(optional_specifiers("a/b.css", "import cal from '@t/cal/api?optional'\n"), Vec::<String>::new());
+    }
 
     const ID: SourceType = SourceType::tsx();
     const LABEL: &str = "packages/extra/routes/index.tsx";
