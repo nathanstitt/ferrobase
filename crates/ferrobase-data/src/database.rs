@@ -6985,15 +6985,16 @@ impl Database {
         self.commit_wake.subscribe()
     }
 
-    /// Claims the next due job (spec 11.3): the waiting job with the lowest `run_at` (then id) whose `run_at` is at or
-    /// before the writer's time becomes `running`, and its `attempts` goes up by one. `None` when no job is due. The
-    /// writer is single, so one claim gives a job to one run.
+    /// Claims the next due row of the kind `kind` (spec 11.3): the waiting row of that kind with the lowest `run_at`
+    /// (then id) whose `run_at` is at or before the writer's time becomes `running`, and its `attempts` goes up by one.
+    /// `None` when no row of the kind is due. A row of the other kind is never claimed. The writer is single, so one
+    /// claim gives a row to one run.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn claim_job(&self) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
-        match self.job_command(crate::jobs::JobCommand::Claim)? {
+    pub fn claim_job(&self, kind: crate::jobs::JobKind) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
+        match self.job_command(crate::jobs::JobCommand::Claim(kind))? {
             crate::jobs::JobAnswer::Claimed(claimed) => Ok(claimed),
             other => Err(write_storage(format!("the claim of a job got the answer {other:?}"))),
         }
@@ -7014,15 +7015,16 @@ impl Database {
         }
     }
 
-    /// Sets each `running` row to `waiting` with `run_at = now`, or to `failed` when its attempts are at `limit_of(package, name)`
-    /// (spec 11.5): the runs that a stop of the server cut. Returns the count. The runner calls it before it starts.
+    /// Sets each `running` row of the kind `kind` to `waiting` with `run_at = now`, or to `failed` when its attempts are
+    /// at `limit_of(package, name)` (spec 11.5): the runs that a stop of the server cut. A row of the other kind is not
+    /// touched. Returns the count. The runner of the kind calls it before it starts.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn recover_jobs(&self, limit_of: &dyn Fn(&str, &str) -> u32) -> Result<usize, WriteError> {
+    pub fn recover_jobs(&self, kind: crate::jobs::JobKind, limit_of: &dyn Fn(&str, &str) -> u32) -> Result<usize, WriteError> {
         let running = self
-            .with_reader(|conn| crate::jobs::running_rows(conn).map_err(storage))
+            .with_reader(|conn| crate::jobs::running_rows(conn, kind).map_err(storage))
             .map_err(|error| write_storage(format!("the running jobs could not be read: {error}")))?;
         let decided = running.into_iter().map(|(id, package, name, attempts)| (id, attempts >= limit_of(&package, &name))).collect();
         match self.job_command(crate::jobs::JobCommand::Recover(decided))? {
@@ -7041,13 +7043,13 @@ impl Database {
         self.with_reader(|conn| crate::jobs::failed_rows(conn).map_err(storage))
     }
 
-    /// The `run_at` of the next waiting job, if one waits (read on a reader connection).
+    /// The `run_at` of the next waiting row of the kind `kind`, if one waits (read on a reader connection).
     ///
     /// # Errors
     ///
     /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
-    pub fn next_job_at(&self) -> Result<Option<i64>, QueryError> {
-        self.with_reader(|conn| crate::jobs::next_run_at(conn).map_err(storage))
+    pub fn next_job_at(&self, kind: crate::jobs::JobKind) -> Result<Option<i64>, QueryError> {
+        self.with_reader(|conn| crate::jobs::next_run_at(conn, kind).map_err(storage))
     }
 
     /// Sends one command of the job runner to the writer and waits for its answer.

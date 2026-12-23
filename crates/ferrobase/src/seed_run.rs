@@ -531,7 +531,7 @@ impl Drive<'_> {
             tokio::select! {
                 () = quiet => {
                     let database = self.database.clone();
-                    match blocking(move || database.next_job_at()).await?.map_err(|error| anyhow!("the next job was not read: {error}"))? {
+                    match blocking(move || database.next_job_at(ferrobase_data::JobKind::Job)).await?.map_err(|error| anyhow!("the next job was not read: {error}"))? {
                         Some(at) => clock.jump_to(at),
                         None => return Ok(()),
                     }

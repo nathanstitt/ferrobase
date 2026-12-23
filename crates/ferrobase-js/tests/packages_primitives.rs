@@ -352,8 +352,8 @@ async fn jobs_by_package() {
         .db
         .with_writer(|conn| {
             conn.execute(
-                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                 VALUES (?1, 'crm', 'only-notes', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'job', 'crm', 'only-notes', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
                 [ferrobase_data::test_id("foreign")],
             )
         })

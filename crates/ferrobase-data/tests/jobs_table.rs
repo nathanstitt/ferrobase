@@ -6,13 +6,14 @@
 use crate::scripted;
 use crate::support;
 
+use std::collections::BTreeSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
 
 use ferrobase_data::{
-    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, MAX_JOB_PAYLOAD, NewJob, Op,
+    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, JobKind, MAX_JOB_PAYLOAD, NewJob, Op,
     Operation, Options, Origin, PackageName, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, Value, test_id,
 };
 use scripted::{Script, Scripted};
@@ -284,8 +285,8 @@ fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
     fx.db
         .with_writer(|conn| {
             conn.execute(
-                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                 VALUES (?1, 'app', 'raw', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'job', 'app', 'raw', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
                 [test_id("raw")],
             )
         })
@@ -293,4 +294,118 @@ fn a_closure_that_writes_a_job_row_wakes_the_runner_and_a_read_does_not() {
         .unwrap();
     assert!(wake.has_changed().unwrap(), "a closure that added a due job did not wake the runner");
     assert_eq!(*wake.borrow_and_update(), start + 1);
+}
+
+/// Inserts an `after` row `id` with raw SQL (the commit writes these rows in a later task): key NULL, the state, the
+/// attempts, `run_at` and `updated_at` as given.
+fn insert_after(fx: &Fx, id: &str, state: &str, attempts: i64, run_at: i64, updated_at: i64) {
+    let (id, state) = (id.to_string(), state.to_string());
+    fx.db
+        .with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'after', 'app', 'notes:create:0', '{}', NULL, ?2, ?3, ?4, NULL, 0, ?5)",
+                rusqlite::params![id, state, attempts, run_at, updated_at],
+            )
+        })
+        .unwrap()
+        .unwrap();
+}
+
+/// The (id, kind, state) of each row of `_jobs`, as a set.
+fn kinds(fx: &Fx) -> BTreeSet<(String, String, String)> {
+    fx.db
+        .with_writer(|conn| {
+            let mut statement = conn.prepare("SELECT id, kind, state FROM _jobs").unwrap();
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+        })
+        .unwrap()
+}
+
+fn triple(id: &str, kind: &str, state: &str) -> (String, String, String) {
+    (id.to_string(), kind.to_string(), state.to_string())
+}
+
+/// A claim of the job runner never takes an `after` row, and the claim of the after runner takes it. Mutation: a claim
+/// with no kind in its `WHERE` → the job claim takes the after row.
+#[test]
+fn a_job_claim_never_takes_an_after_row() {
+    let fx = open();
+    insert_after(&fx, "after-1", "waiting", 0, 0, 0);
+    assert_eq!(fx.db.claim_job(JobKind::Job).unwrap(), None, "the job claim took an after row");
+    let claimed = fx.db.claim_job(JobKind::After).unwrap().expect("a due after row");
+    assert_eq!((claimed.id.as_str(), claimed.kind, claimed.attempts), ("after-1", JobKind::After, 1));
+    assert_eq!(kinds(&fx), [triple("after-1", "after", "running")].into());
+}
+
+/// The twin: the after claim never takes a job row, and the job claim takes it.
+#[test]
+fn an_after_claim_never_takes_a_job_row() {
+    let fx = open();
+    let id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    assert_eq!(fx.db.claim_job(JobKind::After).unwrap(), None, "the after claim took a job row");
+    let claimed = fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!((claimed.id, claimed.kind), (id.clone(), JobKind::Job));
+    assert_eq!(kinds(&fx), [triple(&id, "job", "running")].into());
+}
+
+/// A waiting job with a key does not take the place of an after row of the same package and name: the after row has no
+/// key. The key still dedupes the job.
+#[test]
+fn a_key_of_a_job_does_not_dedupe_an_after_row() {
+    let fx = open();
+    let first = fx.db.enqueue_job(&origin("a"), job("notes:create:0", Some("k"), 0), None).unwrap();
+    insert_after(&fx, "after-1", "waiting", 0, 0, 0);
+    assert_eq!(fx.db.enqueue_job(&origin("b"), job("notes:create:0", Some("k"), 0), None).unwrap(), first);
+    assert_eq!(kinds(&fx), [triple(&first, "job", "waiting"), triple("after-1", "after", "waiting")].into());
+}
+
+/// The recovery of the after runner sets a cut `after` row back to `waiting`, and one at its limit to `failed`; it does
+/// not touch a cut job row.
+#[test]
+fn recover_sets_a_cut_after_row_back_to_waiting_and_at_the_limit_to_failed() {
+    let fx = open();
+    insert_after(&fx, "after-cut", "running", 1, 0, 0);
+    insert_after(&fx, "after-last", "running", 5, 0, 0);
+    let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!(fx.db.recover_jobs(JobKind::After, &|_, _| 5).unwrap(), 2);
+    assert_eq!(
+        kinds(&fx),
+        [triple("after-cut", "after", "waiting"), triple("after-last", "after", "failed"), triple(&job_id, "job", "running")].into()
+    );
+}
+
+/// The twin: the recovery of the job runner does not touch a cut `after` row (the after runner can still run it).
+#[test]
+fn recover_of_jobs_leaves_a_running_after_row() {
+    let fx = open();
+    insert_after(&fx, "after-cut", "running", 1, 0, 0);
+    let job_id = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    fx.db.claim_job(JobKind::Job).unwrap().expect("a due job");
+    assert_eq!(fx.db.recover_jobs(JobKind::Job, &|_, _| 5).unwrap(), 1);
+    assert_eq!(kinds(&fx), [triple("after-cut", "after", "running"), triple(&job_id, "job", "waiting")].into());
+}
+
+/// The next due time of one kind ignores the rows of the other kind, so that a due row of the other kind never wakes a
+/// runner in a loop.
+#[test]
+fn the_next_due_time_of_jobs_ignores_a_due_after_row() {
+    let fx = open();
+    insert_after(&fx, "after-1", "waiting", 0, 7, 0);
+    assert_eq!(fx.db.next_job_at(JobKind::Job).unwrap(), None);
+    assert_eq!(fx.db.next_job_at(JobKind::After).unwrap(), Some(7));
+    fx.db.enqueue_job(&origin("a"), job("j", None, 5_000), None).unwrap();
+    assert_eq!(fx.db.next_job_at(JobKind::Job).unwrap(), Some(NOW + 5_000));
+    assert_eq!(fx.db.next_job_at(JobKind::After).unwrap(), Some(7));
+}
+
+/// The trim deletes a `failed` after row older than the retention, and keeps a newer one.
+#[test]
+fn the_trim_deletes_failed_after_rows_after_the_retention() {
+    let fx = open();
+    insert_after(&fx, "after-old", "failed", 5, 0, 0);
+    insert_after(&fx, "after-new", "failed", 5, 0, NOW);
+    fx.db.trim_now().unwrap();
+    assert_eq!(kinds(&fx), [triple("after-new", "after", "failed")].into());
 }

@@ -154,7 +154,8 @@ fn fill(conn: &Connection) -> rusqlite::Result<()> {
         for state in ["waiting", "running", "failed", "replaced"] {
             let id = format!("{package}-{state}");
             conn.execute(
-                "INSERT INTO _jobs (id, package, name, payload, state, attempts, run_at, created_at, updated_at) VALUES (?1, ?2, 'j', '{}', ?3, 0, 0, 0, 0)",
+                "INSERT INTO _jobs (id, kind, package, name, payload, state, attempts, run_at, created_at, updated_at) \
+                 VALUES (?1, 'job', ?2, 'j', '{}', ?3, 0, 0, 0, 0)",
                 params![id, package, state],
             )?;
         }

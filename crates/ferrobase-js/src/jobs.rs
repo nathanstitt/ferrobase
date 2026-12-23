@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, Origin, PackageName, WriteError};
+use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, JobKind, Origin, PackageName, WriteError};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -164,7 +164,7 @@ impl Jobs {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
         let registrations = source().registrations();
-        let recovered = database.recover_jobs(&|package, name| attempts_limit(&registrations, &settings, package, name))?;
+        let recovered = database.recover_jobs(JobKind::Job, &|package, name| attempts_limit(&registrations, &settings, package, name))?;
         if recovered > 0 {
             tracing::info!(recovered, "the runs that a stop cut go back to waiting");
         }
@@ -236,7 +236,7 @@ impl Jobs {
                 // between the two reads is seen in the count.
                 let next = blocking({
                     let database = inner.database.clone();
-                    move || database.next_job_at().map_err(|error| error.to_string())
+                    move || database.next_job_at(JobKind::Job).map_err(|error| error.to_string())
                 })
                 .await;
                 let quiet = inner.in_claim.load(Ordering::SeqCst) == 0;
@@ -419,7 +419,7 @@ async fn run_loop(inner: Arc<Inner>) {
         let mut claim = Claim::new(&inner);
         let claimed = blocking({
             let database = inner.database.clone();
-            move || Ok(database.claim_job())
+            move || Ok(database.claim_job(JobKind::Job))
         })
         .await;
         // A claim that the writer refuses as busy met a writer that has stopped (the stop of the server): it is no fault
@@ -489,7 +489,7 @@ async fn run_loop(inner: Arc<Inner>) {
         drop((place, permit, claim));
         let next = blocking({
             let database = inner.database.clone();
-            move || database.next_job_at().map_err(|error| error.to_string())
+            move || database.next_job_at(JobKind::Job).map_err(|error| error.to_string())
         })
         .await
         .unwrap_or_else(|error| {
