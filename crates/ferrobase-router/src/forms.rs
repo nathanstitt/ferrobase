@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     admin::PackageCommand,
+    build_key::BUILD_OUT,
     cgroup::Limits,
     helper::checks::{MAX_ENV_NAMES, dsn_ok, env_name_ok, grant_ok, is_shard_name, is_slug, outside_root, set_key_ok, spec_ok, value_ok},
     privileged::{Code, PrivError},
@@ -60,7 +61,7 @@ pub enum SpawnForm {
     Build {
         /// The org.
         slug: String,
-        /// The build number: the output `builds/tmp-<n>`.
+        /// The build number: the output `builds/tmp-<n>/out`.
         n: u32,
         /// The slot of the range (required in `Helper` mode).
         slot: Option<u32>,
@@ -252,7 +253,7 @@ pub fn child_spec(form: &SpawnForm, layout: &Layout, ids: &UidMap) -> Result<Chi
             args.extend(["build".into(), "--app".into(), arg(app), "--data".into(), arg(&org.join("data"))]);
             set_args(set, false, &mut args)?;
             args.extend(["--env-file".into(), arg(&org.join("runtime").join("operator.env"))]);
-            args.extend(["--out".into(), arg(&root.join("builds").join(format!("tmp-{n}")))]);
+            args.extend(["--out".into(), arg(&root.join("builds").join(format!("tmp-{n}")).join(BUILD_OUT))]);
             args.extend(["--max-memory".into(), memory_mb.to_string().into(), "--time-limit".into(), seconds.to_string().into()]);
             args.push("--json".into());
             let tmp = org.join("tmp");

@@ -17,7 +17,7 @@ use std::{
 
 use ferrobase_router::{
     admin::PackageCommand,
-    build_key::{BuildKey, BuildName, canonical_json, is_build_id},
+    build_key::{BUILD_OUT, BuildKey, BuildName, canonical_json, is_build_id},
     cgroup::Limits,
     child::{ChildExit, GroupState, GroupWatch, RunEvent, Sig, StartFault},
     forms::{ChildSpec, Hidden, Layout, SpawnForm, child_spec},
@@ -606,7 +606,7 @@ fn h5_the_build_form() {
             "--env-file",
             "/srv/root/orgs/acme/runtime/operator.env",
             "--out",
-            "/srv/root/builds/tmp-4",
+            "/srv/root/builds/tmp-4/out",
             "--max-memory",
             "900",
             "--time-limit",
@@ -1275,6 +1275,13 @@ fn write_build_json(dir: &Path, inputs: &Value) {
     std::fs::write(dir.join("build.json"), json!({"buildId": BUILD_ID, "formatVersion": 1, "inputs": inputs}).to_string()).unwrap();
 }
 
+/// Makes the output `builds/tmp-<n>/out/` of a build that the test writes by hand, and gives its path.
+fn out_dir(builds: &Path, n: u32) -> PathBuf {
+    let dir = builds.join(format!("tmp-{n}")).join(BUILD_OUT);
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
 #[tokio::test]
 async fn h12_seal() {
     let mut running = Running::start(Some("exec sleep 300"), |config, _| config).await;
@@ -1283,10 +1290,14 @@ async fn h12_seal() {
     assert_eq!(control.ask(json!({"op": "makeBuildDir", "n": 1, "slot": 0})).await["answer"], "done");
     let tmp = builds.join("tmp-1");
     assert_eq!(mode_of(&tmp), 0o700);
+    let out = out_dir(&builds, 1);
     let inputs = json!({"packages": {"b": "2", "a": "1"}, "schema": [1, 2]});
-    write_build_json(&tmp, &inputs);
-    std::fs::create_dir(tmp.join("client")).unwrap();
-    std::fs::write(tmp.join("client/app.js"), "x").unwrap();
+    write_build_json(&out, &inputs);
+    std::fs::create_dir(out.join("client")).unwrap();
+    std::fs::write(out.join("client/app.js"), "x").unwrap();
+    // What a build leaves beside its output (the temp directory of a killed build) goes with `tmp-1`, outside the key.
+    std::fs::create_dir(tmp.join(".out.building-9-0")).unwrap();
+    std::fs::write(tmp.join(".out.building-9-0/half.js"), "half").unwrap();
     let sealed = control.ask(json!({"op": "sealBuild", "n": 1, "maxMb": 2048})).await;
     assert_eq!(sealed["answer"], "sealed", "{sealed}");
     // The key is the hash of the sealed tree and the hash of the inputs: the claimed build id is not trusted (B9).
@@ -1302,39 +1313,58 @@ async fn h12_seal() {
     assert_eq!(mode_of(&done.join("client")), 0o555);
     assert_eq!(mode_of(&done.join("client/app.js")), 0o444);
     assert_eq!(mode_of(&done.join("build.json")), 0o444);
+    let mut top: Vec<String> =
+        std::fs::read_dir(&done).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    top.sort();
+    assert_eq!(top, ["build.json", "client"], "the output is at the top of builds/<key>/");
     let listed = control.ask(json!({"op": "listBuilds"})).await;
     assert_eq!(listed["names"], json!([key.as_str()]));
 
     // A second seal of the same build (an equal tree) drops the new one.
     control.ask(json!({"op": "makeBuildDir", "n": 2, "slot": 0})).await;
-    write_build_json(&builds.join("tmp-2"), &inputs);
-    std::fs::create_dir(builds.join("tmp-2/client")).unwrap();
-    std::fs::write(builds.join("tmp-2/client/app.js"), "x").unwrap();
+    let out = out_dir(&builds, 2);
+    write_build_json(&out, &inputs);
+    std::fs::create_dir(out.join("client")).unwrap();
+    std::fs::write(out.join("client/app.js"), "x").unwrap();
     assert_eq!(control.ask(json!({"op": "sealBuild", "n": 2, "maxMb": 2048})).await["key"], key.as_str());
     assert!(!builds.join("tmp-2").exists());
 
-    // A link, a hard-linked file, a `build.json` over 1 MiB: refused, nothing renamed.
-    let cases: [(u32, &str); 3] = [(3, "bad_path"), (4, "bad_path"), (5, "bad_name")];
+    // A link, a hard-linked file, a `build.json` over 1 MiB, an output that is a link: refused, nothing renamed.
+    let cases: [(u32, &str); 4] = [(3, "bad_path"), (4, "bad_path"), (5, "bad_name"), (7, "bad_path")];
     for (n, want) in cases {
         control.ask(json!({"op": "makeBuildDir", "n": n, "slot": 0})).await;
-        let dir = builds.join(format!("tmp-{n}"));
-        write_build_json(&dir, &json!({"n": n}));
+        let tmp = builds.join(format!("tmp-{n}"));
+        let dir = tmp.join(BUILD_OUT);
+        if n == 7 {
+            let real = running.root.join("orgs/real-out");
+            std::fs::create_dir_all(&real).unwrap();
+            write_build_json(&real, &json!({"n": n}));
+            std::os::unix::fs::symlink(&real, &dir).unwrap();
+        } else {
+            out_dir(&builds, n);
+            write_build_json(&dir, &json!({"n": n}));
+        }
         match n {
             3 => std::os::unix::fs::symlink("/etc/hostname", dir.join("link")).unwrap(),
             4 => std::fs::hard_link(dir.join("build.json"), dir.join("twice")).unwrap(),
-            _ => std::fs::write(dir.join("build.json"), vec![b' '; (1 << 20) + 1]).unwrap(),
+            5 => std::fs::write(dir.join("build.json"), vec![b' '; (1 << 20) + 1]).unwrap(),
+            _ => {}
         }
         assert_eq!(code(&control.ask(json!({"op": "sealBuild", "n": n, "maxMb": 2048})).await), want, "tmp-{n}");
-        assert!(dir.exists(), "tmp-{n} stays: nothing is renamed");
-        assert_eq!(mode_of(&dir), 0o555, "tmp-{n} was locked before its entries were listed (fix 4)");
+        assert!(dir.symlink_metadata().is_ok(), "tmp-{n}/out stays: nothing is renamed");
+        assert_eq!(mode_of(&tmp), 0o700, "tmp-{n} is of the owner of the seal before its output is read");
+        if n == 5 {
+            assert_eq!(mode_of(&dir.join("build.json")), 0o444, "tmp-{n}/out was locked before build.json was read (fix 4)");
+        }
     }
     let names: BTreeSet<String> =
         std::fs::read_dir(&builds).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert_eq!(names, [key.as_str().to_string(), "tmp-3".into(), "tmp-4".into(), "tmp-5".into()].into_iter().collect());
+    let left = [key.as_str().to_string(), "tmp-3".into(), "tmp-4".into(), "tmp-5".into(), "tmp-7".into()];
+    assert_eq!(names, left.into_iter().collect());
 
     // Fix 4: while a child of the slot of `MakeBuildDir` lives, the seal is `busy`; after its exit it seals (the twin).
     control.ask(json!({"op": "makeBuildDir", "n": 6, "slot": 2})).await;
-    write_build_json(&builds.join("tmp-6"), &json!({"n": 6}));
+    write_build_json(&out_dir(&builds, 6), &json!({"n": 6}));
     std::fs::create_dir_all(running.root.join("orgs/a/tmp")).unwrap();
     std::fs::create_dir_all(running.root.join("orgs/a/data")).unwrap();
     let mut job = build_form("a", Some(2));
@@ -1368,7 +1398,7 @@ async fn h12_the_slot_of_a_build_is_busy_during_its_seal() {
     running.org_dirs("a");
     let (mut control, session) = running.session().await;
     assert_eq!(control.ask(json!({"op": "makeBuildDir", "n": 7, "slot": 3})).await["answer"], "done");
-    write_build_json(&running.root.join("builds/tmp-7"), &json!({"n": 7}));
+    write_build_json(&out_dir(&running.root.join("builds"), 7), &json!({"n": 7}));
     control.send(&json!({"op": "sealBuild", "n": 7, "maxMb": 2048})).await;
     running.event(|event| *event == RunEvent::SealWaits { n: 7 }).await;
     assert_eq!(code(&running.spawn(session, &build_form("a", Some(3))).await.1), "busy", "a job on the slot during the seal");
@@ -1469,7 +1499,7 @@ async fn h13_the_log_holds_no_value() {
     assert_eq!(answer["answer"], "spawned", "{answer}");
     conn.until_exit().await;
     control.ask(json!({"op": "makeBuildDir", "n": 9, "slot": 0})).await;
-    write_build_json(&running.root.join("builds/tmp-9"), &json!({"note": "marker-build-13"}));
+    write_build_json(&out_dir(&running.root.join("builds"), 9), &json!({"note": "marker-build-13"}));
     assert_eq!(control.ask(json!({"op": "sealBuild", "n": 9, "maxMb": 2048})).await["answer"], "sealed");
 
     // Five refusals.

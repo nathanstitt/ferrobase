@@ -67,6 +67,7 @@ while [ $# -gt 0 ]; do
     case "$1" in --out) out=$2; shift ;; esac
     shift
 done
+mkdir "$out"
 printf '{"buildId":"FAKE_ID","formatVersion":1,"inputs":{"app":"one"}}' > "$out/build.json"
 echo client > "$out/app.js"
 echo '{"ok":true}'"#;

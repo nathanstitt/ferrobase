@@ -297,7 +297,7 @@ impl Privileged {
         }
     }
 
-    /// Seals `builds/tmp-<n>/` (rulings 10 and 28); a tree whose files hold more than `max_mb` MiB is `limit`.
+    /// Seals the output `builds/tmp-<n>/out/` (rulings 10 and 28); a tree whose files hold more than `max_mb` MiB is `limit`.
     ///
     /// # Errors
     ///

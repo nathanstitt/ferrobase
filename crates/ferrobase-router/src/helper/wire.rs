@@ -58,7 +58,7 @@ pub enum Request {
         /// The slot.
         slot: u32,
     },
-    /// Seals `builds/tmp-<n>/`.
+    /// Seals the output `builds/tmp-<n>/out/`.
     SealBuild {
         /// The build number.
         n: u32,

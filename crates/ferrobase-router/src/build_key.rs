@@ -20,6 +20,11 @@ pub const INPUTS_HASH_LEN: usize = 16;
 /// The prefix of the name of a build directory that is not sealed: `tmp-<n>`.
 pub const TMP_PREFIX: &str = "tmp-";
 
+/// The output of a build in its `builds/tmp-<n>/` (`--out builds/tmp-<n>/out`): the seal renames it to `builds/<key>/`.
+/// The build writes its temp directory beside its output (`.out.building-<pid>-<n>`, so that its last step is a rename),
+/// and only `tmp-<n>/` is the slot's: the slot cannot write in `builds/`.
+pub const BUILD_OUT: &str = "out";
+
 /// The first number of `tmp-<n>` that the delete of a sealed build takes for its rename out of the store; the router's
 /// own build numbers stay below it.
 pub const FIRST_DELETE_NUMBER: u32 = 1 << 31;

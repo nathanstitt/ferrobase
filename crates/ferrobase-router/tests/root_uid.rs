@@ -818,3 +818,66 @@ async fn ru3_a_shard_uid_cannot_read_another_org() {
     assert_eq!(String::from_utf8_lossy(&own.stdout), "xx\n");
     child.child.child.kill().await.unwrap();
 }
+
+/// RU8 (the root run of the cgroup check; the twin: B18 of `tests/builds.rs`): a real first build through the helper as
+/// root runs with the uid of its slot, writes only inside the `builds/tmp-<n>/` that `makeBuildDir` gave to the slot
+/// (`builds/` is of root, 0711), and its output seals into `builds/<key>/` of root, read-only, with `build.json` at the
+/// top.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn ru8_a_real_build_of_a_slot_uid_writes_only_its_tmp_dir_and_seals() {
+    let mut world = RootHelper::start().await;
+    // The app: a copy of the `ops` fixture that each uid can read, outside the root.
+    let fixture = world.bin_parent.path().join("fixture");
+    crate::builds::copy_tree(Path::new(crate::builds::FIXTURE), &fixture);
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+    std::os::unix::fs::symlink(modules, fixture.join("app/node_modules")).unwrap();
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+    world.router_dir("orgs/acme/data");
+    world.router_dir("orgs/acme/tmp");
+    let runtime = world.router_dir("orgs/acme/runtime");
+    let env_file = runtime.join("operator.env");
+    std::fs::write(&env_file, "FERROBASE_TEST_VALUE=1\n").unwrap();
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    chown(&env_file, ROUTER_UID, ROUTER_GID);
+    let (mut control, session) = world.session().await;
+    let made = control.ask(json!({"op": "makeBuildDir", "n": 1, "slot": 0})).await;
+    assert_eq!(made["answer"], "done", "{made}");
+    let given = control.ask(json!({"op": "give", "target": GiveTarget::Org("acme".into()), "to": Owner::Slot(0)})).await;
+    assert_eq!(given["answer"], "given", "{given}");
+    let form = SpawnForm::Build {
+        slug: "acme".into(),
+        n: 1,
+        slot: Some(0),
+        app: fixture.join("app"),
+        set: BTreeMap::new(),
+        memory_mb: 2048,
+        seconds: 600,
+        limits: Some(Limits { memory_mb: 2048, pids: 1024, cpu: 200 }),
+    };
+    let mut conn = world.router().await;
+    let spawned = conn.ask(json!({"op": "spawn", "session": session, "form": form})).await;
+    assert_eq!(spawned["answer"], "spawned", "{spawned}");
+    let mut lines = Vec::new();
+    let exited = loop {
+        let frame = conn.recv().await;
+        if frame["answer"] == "exited" {
+            break frame;
+        }
+        if let Some(text) = frame["text"].as_str() {
+            lines.push(text.to_string());
+        }
+    };
+    assert_eq!(exited["code"], 0, "the build of the slot uid passed: {exited}\n{}", lines.join("\n"));
+    let sealed = control.ask(json!({"op": "sealBuild", "n": 1, "maxMb": 2048})).await;
+    assert_eq!(sealed["answer"], "sealed", "{sealed}");
+    let key = sealed["key"].as_str().unwrap();
+    let builds = world.root.join("builds");
+    let names: Vec<String> =
+        std::fs::read_dir(&builds).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, [key.to_string()], "one sealed build, no tmp-1 and nothing beside it");
+    let dir = builds.join(key);
+    let meta = std::fs::metadata(&dir).unwrap();
+    assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o7777), (0, 0, 0o555), "the sealed build is of root, read-only");
+    assert!(dir.join("build.json").is_file(), "build.json is at the top of builds/<key>/");
+}

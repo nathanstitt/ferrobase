@@ -17,7 +17,7 @@ use std::{
 
 use ferrobase_data::Clock as _;
 use ferrobase_router::{
-    build_key::{BuildKey, BuildName, MAX_SEAL_ENTRIES, MAX_SEAL_MB},
+    build_key::{BUILD_OUT, BuildKey, BuildName, MAX_SEAL_ENTRIES, MAX_SEAL_MB},
     builds::{BUILD_FAILED, BuildError, BuildEvent, Builds, KILL_GRACE},
     cgroup::Limits,
     child::RunEvent,
@@ -56,7 +56,7 @@ const UID_RANGE: u32 = 8;
 const FAKE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The `ops` fixture of the core: the smallest app with a package (`demo`) that can get a grant.
-const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ferrobase/tests/fixtures/ops");
+pub(crate) const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ferrobase/tests/fixtures/ops");
 
 /// The fake `ferrobase build`: it reads `--out` and `--data`, takes the slug from the data directory, and then, with
 /// the files of the directory of gates `GATES`: writes a line into the FIFO `started-<slug>` when it exists, waits until
@@ -76,9 +76,18 @@ if [ -p "$gates/$slug" ]; then read line < "$gates/$slug"; fi
 if [ -f "$gates/fail-$slug" ]; then echo '{"ok":false,"error":{"code":"compile_error"}}'; exit 1; fi
 inputs='{"app":"one"}'
 if [ -f "$gates/inputs-$slug" ]; then read inputs < "$gates/inputs-$slug"; fi
+mkdir "$out"
 printf '{"buildId":"FAKE_ID","formatVersion":1,"inputs":%s}' "$inputs" > "$out/build.json"
 echo client > "$out/app.js"
 echo '{"ok":true}'"#;
+
+/// The wrapper of the real `ferrobase` of [`Setup::builds_read_only`]: `builds/` (0711 of the test's uid, made by the
+/// in-process helper) is 0555 while the job runs, and 0711 again after it, before the seal.
+const READ_ONLY_BUILDS: &str = r#"chmod 0555 "BUILDS"
+REAL "$@"
+code=$?
+chmod 0711 "BUILDS"
+exit $code"#;
 
 /// The mode of the privileged steps of a test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +101,9 @@ struct Setup<'a> {
     mode: Mode,
     /// True: the real `ferrobase` and a copy of the `ops` fixture as the app; false: the fake build.
     real: bool,
+    /// With `real`: the real `ferrobase` runs in a wrapper that makes `builds/` read-only for the job while it runs, so
+    /// that a write of the job outside its `builds/tmp-<n>/` fails, as it does for a slot uid under the root helper.
+    builds_read_only: bool,
     /// The keys of `[builds]`.
     builds: &'a str,
     /// A fake cgroup root (a plain directory), with the limits of the shards.
@@ -102,7 +114,7 @@ struct Setup<'a> {
 
 impl<'a> Setup<'a> {
     fn new(mode: Mode) -> Setup<'a> {
-        Setup { mode, real: false, builds: "", cgroup_root: None, record: false }
+        Setup { mode, real: false, builds_read_only: false, builds: "", cgroup_root: None, record: false }
     }
 }
 
@@ -142,7 +154,7 @@ fn private_file(path: &Path, text: &str) {
 }
 
 /// Copies the tree `from` into `to` (files and directories only).
-fn copy_tree(from: &Path, to: &Path) {
+pub(crate) fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -166,7 +178,15 @@ impl World {
             copy_tree(Path::new(FIXTURE), &fixture);
             let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
             std::os::unix::fs::symlink(modules, fixture.join("app/node_modules")).unwrap();
-            (ferrobase_bin(), fixture.join("app"))
+            let bin = if setup.builds_read_only {
+                let body = READ_ONLY_BUILDS
+                    .replace("BUILDS", &root.join("builds").display().to_string())
+                    .replace("REAL", &ferrobase_bin().display().to_string());
+                fake_bin(parent.path(), "ferrobase", &body)
+            } else {
+                ferrobase_bin()
+            };
+            (bin, fixture.join("app"))
         } else {
             let body = FAKE_BUILD.replace("GATES", &gates.display().to_string()).replace("FAKE_ID", FAKE_ID);
             let app = parent.path().join("app");
@@ -716,11 +736,18 @@ async fn b8_the_steps_of_a_build_in_order() {
 // ---------------------------------------------------------------------------------------------------------------------
 // B9: the seal does not trust `build.json`.
 
+/// Makes the output `builds/tmp-<n>/out/` of a build that the test writes by hand, and gives its path.
+fn out_dir(root: &Path, n: u32) -> PathBuf {
+    let dir = root.join("builds").join(format!("tmp-{n}")).join(BUILD_OUT);
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
 /// Seals a tree with the files `files` (path, text) and a `build.json` that claims [`FAKE_ID`] and `inputs`, as the
 /// build number `n`.
 async fn seal_tree(world: &World, n: u32, files: &[(&str, &str)], inputs: &Value) -> Result<BuildKey, PrivError> {
     world.privileged.make_build_dir(n, 0).await?;
-    let dir = world.root.join("builds").join(format!("tmp-{n}"));
+    let dir = out_dir(&world.root, n);
     std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "formatVersion": 1, "inputs": inputs}).to_string()).unwrap();
     for (path, text) in files {
         std::fs::write(dir.join(path), text).unwrap();
@@ -762,7 +789,7 @@ async fn b9_a_forged_build_json_cannot_claim_the_key_of_another_build() {
 /// `builds.maxMb` of the settings.
 async fn seal_sparse(world: &World, n: u32, size: u64) -> Result<BuildKey, PrivError> {
     world.privileged.make_build_dir(n, 0).await?;
-    let dir = world.root.join("builds").join(format!("tmp-{n}"));
+    let dir = out_dir(&world.root, n);
     std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {"app": "one"}}).to_string()).unwrap();
     std::fs::File::create(dir.join("big.bin")).unwrap().set_len(size).unwrap();
     world.privileged.seal_build(n, world.settings.builds.max_mb).await.map(|sealed| sealed.key)
@@ -798,7 +825,7 @@ async fn b10_the_seal_bounds_the_size_of_a_tree() {
 async fn b10_the_seal_bounds_the_entries_of_a_tree() {
     let world = World::start(Setup::new(Mode::Direct)).await;
     world.privileged.make_build_dir(1, 0).await.unwrap();
-    let dir = world.root.join("builds/tmp-1");
+    let dir = out_dir(&world.root, 1);
     std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {}}).to_string()).unwrap();
     for i in 0..MAX_SEAL_ENTRIES {
         std::fs::File::create(dir.join(format!("f{i}"))).unwrap();
@@ -814,7 +841,7 @@ async fn b14_the_helper_caps_the_max_mb_of_a_seal() {
     let world = World::start(Setup::new(Mode::Helper)).await;
     world.privileged.make_build_dir(1, 0).await.unwrap();
     let dir = world.root.join("builds/tmp-1");
-    std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {}}).to_string()).unwrap();
+    std::fs::write(out_dir(&world.root, 1).join("build.json"), json!({"buildId": FAKE_ID, "inputs": {}}).to_string()).unwrap();
     let over = world.privileged.seal_build(1, MAX_SEAL_MB + 1).await;
     assert!(matches!(over, Err(PrivError::Code(Code::Limit))), "{over:?}");
     assert_eq!(world.build_dirs(), ["tmp-1".to_string()].into_iter().collect());
@@ -831,6 +858,20 @@ async fn b14_the_helper_caps_the_max_mb_of_a_seal() {
     assert_eq!(RouterSettings::parse(world.root.clone(), &text(MAX_SEAL_MB)).unwrap().builds.max_mb, MAX_SEAL_MB);
 }
 
+/// B18 (the root run of the cgroup check): a real first build writes only inside the `builds/tmp-<n>/` that the helper
+/// made for its slot. The root twin is RU8 in `tests/root_uid.rs`, where the job runs as a slot uid and cannot write in
+/// `builds/` (of root, 0711).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b18_a_real_build_writes_only_inside_its_tmp_dir() {
+    let world = World::start(Setup { real: true, builds_read_only: true, ..Setup::new(Mode::Helper) }).await;
+    world.org("acme").await;
+    let key = world.build("acme").await.unwrap();
+    assert_eq!(world.build_dirs(), [key.to_string()].into_iter().collect(), "one sealed build, no tmp-<n>");
+    let dir = world.root.join("builds").join(key.as_str());
+    assert_eq!(mode_of(&dir), 0o555);
+    assert!(dir.join("build.json").is_file(), "the build is at the top of builds/<key>/");
+}
+
 /// B15 (fix round 2): the seal stops the read of a directory at the entry bound (lowered to 10 through the test seam,
 /// so that no test makes millions of files): 11 entries are `limit`. The twin: 10 entries seal.
 #[tokio::test]
@@ -844,7 +885,7 @@ async fn b15_the_seal_stops_at_the_entry_bound() {
         [(1, 10, 0, false), (2, 9, 0, true), (3, 0, 9, false), (4, 0, 8, true), (5, 4, 5, false), (6, 4, 4, true)]
     {
         direct.make_build_dir(n, 0).await.unwrap();
-        let dir = world.root.join("builds").join(format!("tmp-{n}"));
+        let dir = out_dir(&world.root, n);
         std::fs::write(dir.join("build.json"), json!({"buildId": FAKE_ID, "inputs": {"n": n}}).to_string()).unwrap();
         for i in 0..top {
             std::fs::write(dir.join(format!("f{i}")), format!("{i}")).unwrap();

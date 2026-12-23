@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
-    build_key::{BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, MAX_SEAL_MB, SealedBuild, is_build_id},
+    build_key::{BUILD_OUT, BuildKey, BuildName, FIRST_DELETE_NUMBER, MAX_SEAL_ENTRIES, MAX_SEAL_MB, SealedBuild, is_build_id},
     cgroup::CgroupRoot,
     child::{self, ChildCmd, RunEvent, Sig, StartFault, Started},
     forms::{Layout, SpawnForm, child_spec},
@@ -334,11 +334,12 @@ impl Engine {
         made
     }
 
-    /// Seals `builds/tmp-<n>/` (rulings 10 and 28): makes the tree read-only of root, each directory before its entries
-    /// are listed, and refuses a tree with a link, a hard-linked file or a special file; hashes each entry of the locked
-    /// tree; reads `buildId` and `inputs` of `build.json` (at most 1 MiB); renames the tree to `builds/<key>/`, with the
-    /// hash of the tree (not the `buildId` that the job wrote) and the hash of the inputs as the key, or removes it when
-    /// that name exists (an equal tree). While a child of the slot of `MakeBuildDir { n, slot }`
+    /// Seals the output `builds/tmp-<n>/out/` (rulings 10 and 28): makes `tmp-<n>` of root, then the tree read-only of
+    /// root, each directory before its entries are listed, and refuses a tree with a link, a hard-linked file or a
+    /// special file; hashes each entry of the locked tree; reads `buildId` and `inputs` of `build.json` (at most 1 MiB);
+    /// renames the tree to `builds/<key>/`, with the hash of the tree (not the `buildId` that the job wrote) and the hash
+    /// of the inputs as the key (or drops it when that name exists: an equal tree), and removes `tmp-<n>`. While a child
+    /// of the slot of `MakeBuildDir { n, slot }`
     /// lives, the seal is `busy` (security review, fix 4): no process of the job may still write in the tree. A tree whose
     /// file sizes (at the lock) add up to more than `max_mb` MiB, or with more than [`MAX_SEAL_ENTRIES`] entries, is
     /// `limit`; a file that gives more or fewer bytes than its size at the lock is `bad_path` (fix round 1, I1). A
@@ -442,17 +443,23 @@ fn builds_dir(root: &OwnedFd, ids: &UidMap) -> Result<OwnedFd, PrivError> {
     uids::reach(root, &[("builds".to_string(), Holder::Root)], ids)
 }
 
-/// The seal of `builds/tmp-<n>/` with the owner `owner` and the bound `max_mb` of the file sizes.
+/// The seal of the output `builds/tmp-<n>/out/` with the owner `owner` and the bound `max_mb` of the file sizes.
 fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: SealBounds) -> Result<SealedBuild, PrivError> {
     let builds = builds_dir(root, ids)?;
     let name = format!("tmp-{n}");
-    let dir = fsat::open_dir(&builds, OsStr::new(&name)).map_err(|_| PrivError::Code(Code::BadPath))?;
-    let top = fsat::facts_of(&dir).map_err(|error| io_code("sealBuild", &error))?;
+    let tmp = fsat::open_dir(&builds, OsStr::new(&name)).map_err(|_| PrivError::Code(Code::BadPath))?;
+    let top = fsat::facts_of(&tmp).map_err(|error| io_code("sealBuild", &error))?;
     if top.uid != ids.root_uid && !ids.may_hold(top.uid) {
         return Err(PrivError::Code(Code::BadPath));
     }
-    // Each directory is locked (of root, 0555) before its entries are listed: a process of the job can then add no
-    // entry to a part that is sealed (security review, fix 4). A refused tree stays locked; `DeleteBuild` removes it.
+    // `tmp-<n>` is of the slot until here. A process of the slot that could still write in it could put another tree
+    // in the name `out` after the seal of `out` and before its rename, so it is of `owner`, 0700, first.
+    fsat::chown_fd(&tmp, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
+    fsat::chmod_fd(&tmp, 0o700).map_err(|error| io_code("sealBuild", &error))?;
+    let dir = fsat::open_dir(&tmp, OsStr::new(BUILD_OUT)).map_err(|_| PrivError::Code(Code::BadPath))?;
+    // Each directory is locked (of root, 0555; the top 0755 until its rename) before its entries are listed: a process
+    // of the job can then add no entry to a part that is sealed (security review, fix 4). A refused tree stays locked;
+    // `DeleteBuild` removes it.
     let mut entries = Vec::new();
     seal_tree(&dir, owner, 0, b"", &mut entries, &mut bounds)?;
     let bytes = match fsat::read_at(&dir, OsStr::new(BUILD_JSON), MAX_BUILD_JSON) {
@@ -469,14 +476,17 @@ fn seal(root: &OwnedFd, ids: &UidMap, owner: (u32, u32), n: u32, mut bounds: Sea
     // The job wrote `build.json`, so its `buildId` is a claim only: the key names the sealed bytes (the carried finding
     // of the Task 3b review). An equal key is then an equal tree, and the drop of the new copy below loses nothing.
     let key = BuildKey::of(&tree_id(&mut entries), &inputs).ok_or(PrivError::Code(Code::BadName))?;
-    drop(dir);
     let exists = fsat::facts_at(&builds, OsStr::new(key.as_str())).map_err(|error| io_code("sealBuild", &error))?.is_some();
-    if exists {
-        fsat::remove_tree(&builds, OsStr::new(&name)).map_err(|error| io_code("sealBuild", &error))?;
-    } else {
-        nix::fcntl::renameat(&builds, name.as_str(), &builds, key.as_str())
-            .map_err(|errno| io_code("sealBuild", &fsat::io_error(errno)))?;
+    if !exists {
+        nix::fcntl::renameat(&tmp, BUILD_OUT, &builds, key.as_str()).map_err(|errno| io_code("sealBuild", &fsat::io_error(errno)))?;
+        // A directory that moves to another parent must be writable for the process (rename(2), `EACCES`): in `Direct`
+        // mode the router is not root, so the top is 0555 only after the move.
+        fsat::chmod_fd(&dir, 0o555).map_err(|error| io_code("sealBuild", &error))?;
     }
+    drop(dir);
+    drop(tmp);
+    // `tmp-<n>` goes with what the build left beside its output, and with the output when an equal tree has the key.
+    fsat::remove_tree(&builds, OsStr::new(&name)).map_err(|error| io_code("sealBuild", &error))?;
     Ok(SealedBuild { key, build_id, inputs })
 }
 
@@ -602,7 +612,10 @@ fn seal_tree(
         return Err(PrivError::Code(Code::BadPath));
     }
     fsat::chown_fd(dir, owner.0, owner.1).map_err(|error| io_code("sealBuild", &error))?;
-    fsat::chmod_fd(dir, 0o555).map_err(|error| io_code("sealBuild", &error))?;
+    // The top stays writable for `owner` (root, or the router in `Direct` mode) for its rename to `builds/<key>/`; no
+    // process of the slot can write in a directory of `owner` with 0755.
+    let mode = if depth == 0 { 0o755 } else { 0o555 };
+    fsat::chmod_fd(dir, mode).map_err(|error| io_code("sealBuild", &error))?;
     // The bound counts the names of the whole tree, also those of the directories above that are not done yet (fix
     // round 3): a tree of many levels cannot hold the bound at each level.
     for name in bounds.list(dir)? {
