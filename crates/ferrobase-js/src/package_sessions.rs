@@ -3,7 +3,7 @@
 //!
 //! An email proof is a server record, not the word of the package. `codes.issue({ proof: 'email', mail })` makes the code
 //! in Rust, stores the normal form of the email with the code, and mails the code through the service: server code never
-//! sees it. A redeem of such a code in a route call puts `(package, email)` in the [`ProofSlot`] of that attempt of the
+//! sees it. A redeem of such a code in a route call puts `(package, email)` in the `ProofSlot` of that attempt of the
 //! call. The slot dies with the attempt: another request, an `after()` run, a job, a hook and a retry attempt each have
 //! their own empty slot, and only a route call has one that a redeem fills.
 use std::future::Future;
@@ -322,7 +322,7 @@ fn code_space(c: char) -> bool {
 }
 
 /// True when `text` holds [`CODE_PLACE`] exactly one time, as a token of its own: the character before it and the one
-/// after it are each a [`code_space`] or the start or the end of the text. So no URL, tag or word holds the code.
+/// after it are each a space, a tab or a line end (`code_space`), or the start or the end of the text. So no URL, tag or word holds the code.
 #[must_use]
 pub fn one_code_place(text: &str) -> bool {
     let mut places = text.match_indices(CODE_PLACE);
