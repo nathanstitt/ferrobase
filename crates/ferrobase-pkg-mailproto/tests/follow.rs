@@ -701,6 +701,47 @@ async fn a_batch_holds_no_body() {
     started.stop().await;
 }
 
+/// The thread task can move its cursor past a change with a full pass before the follower sends the batch of that
+/// change: the start pass fails, so the task is dirty, and it takes its first batch with a full pass whose mark is the
+/// newest number of the database. The follower is held at its second batch (the send seam), so the order is fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_pass_can_pass_a_batch_that_is_not_sent() {
+    let fx = fixture().await;
+    let inst = MailInstance::of_context(fx.h.cx()).expect("an instance");
+    let fail_start = Arc::new(AtomicBool::new(true));
+    let fail = Arc::clone(&fail_start);
+    inst.set_threads_fault(Arc::new(move |_| fail.load(Ordering::SeqCst)));
+    let (held_tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    inst.set_send_hook(Arc::new(move |batch| {
+        let _ = held_tx.send(batch.through);
+        // A failure path only: the test sends each release, and a test that ends drops the sender.
+        let released = release_rx.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(HANG_GUARD);
+        assert!(!matches!(released, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "the release of the follower");
+    }));
+    let started = fx.start_inst(inst).await;
+    fail_start.store(false, Ordering::SeqCst);
+    let before = *started.inst.follow_counts().borrow();
+    assert!(before.threads.failures >= 1, "the start pass failed: the thread task is dirty");
+    let mut receiver = started.inst.changes();
+    fx.marker("d-first");
+    tokio::time::timeout(HANG_GUARD, held.recv()).await.expect("the first batch is held").expect("the hook");
+    // The first batch was read before this delivery, so it does not hold bob's new state row.
+    let one = fx.deliver("m-late", "late", T0).await;
+    let seq = fx.seq_of(Table::States, &one.bob_state);
+    release.send(()).expect("the release of the first batch");
+    let counts = started.wait_cursor(FollowTask::Threads, seq).await;
+    assert!(counts.threads.full_passes > before.threads.full_passes, "a full pass moved the cursor: {counts:?}");
+    let mut changes = Vec::new();
+    while let Ok(batch) = receiver.try_recv() {
+        changes.extend(batch.changes.iter().cloned());
+    }
+    assert!(changes.iter().any(|change| change.id == one.bob_state), "bob's state row is in a batch");
+    drop(release);
+    started.stop().await;
+}
+
 /// F11 (fix round 2, item 5): the thread task is held at a batch while more than `EVENTS` batches come. It falls behind
 /// (`Lagged`), and after the release it does a full pass: the summary is right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
