@@ -25,7 +25,9 @@
 //! Known gaps (Babel refuses, the build accepts): type-only imports against `let` or a class, and `import type a` or
 //! `import type * as a` against any value; `import a = require(..)` against `let`; a named import against
 //! `import a = N.b`; the Rule B pairs in a block inside a function, arrow, method or static-block body, or inside a
-//! namespace body; a catch parameter against a function in its catch block.
+//! namespace body; a catch parameter against a function in its catch block; the Rule B pairs in a file whose only
+//! module syntax is `import x = N.b` or an `export` inside a `namespace` or `declare namespace` body (Babel takes both
+//! as module syntax, the judge does not).
 #![cfg_attr(not(test), expect(dead_code, reason = "the client plugins call it from NB-2 Task 3"))]
 
 use std::collections::{HashMap, HashSet};
@@ -687,6 +689,9 @@ mod tests {
             "export {}; () => { { function a() {} function a() {} } }",
             "export {}; namespace N { function a() {} function a() {} }",
             "export {}; try {} catch (a) { function a() {} }",
+            "import x = N.b\nfunction a() {}\nfunction a() {}",
+            "namespace N { export const x = 1 }\nfunction a() {}\nfunction a() {}",
+            "declare namespace N { export const x: number }\nfunction a() {}\nfunction a() {}",
         ] {
             sources.push(gap.to_string());
         }
