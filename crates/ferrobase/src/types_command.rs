@@ -616,7 +616,20 @@ pub const SLOTS_FILE: &str = "ferrobase-slots.ts";
 /// The files that a type ref `<path>` may name, in the order of TypeScript's resolution of an import.
 const TYPE_FILES: [&str; 6] = ["", ".ts", ".tsx", ".d.ts", "/index.ts", "/index.tsx"];
 /// The files that an entry `<path>` may name: a module, so no declaration file.
-const ENTRY_FILES: [&str; 5] = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"];
+const ENTRY_FILES: [&str; 9] = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+/// The platform files of an entry with no file of [`ENTRY_FILES`], for web and for native: the build takes one of each,
+/// so the generated file checks each that exists.
+const PLATFORM_ENTRY_FILES: [[&str; 2]; 2] = [[".web.tsx", ".web.ts"], [".native.tsx", ".native.ts"]];
+
+/// The files of the entry `path` in `dir` that the generated file imports, relative to `dir`: the plain file first, else
+/// each platform file. `path` itself when no file exists (tsc then names the import).
+fn entry_files(dir: &Path, path: &str) -> Vec<String> {
+    if let Some(file) = script_file(dir, path, &ENTRY_FILES) {
+        return vec![file];
+    }
+    let platform: Vec<String> = PLATFORM_ENTRY_FILES.iter().filter_map(|suffixes| script_file(dir, path, suffixes)).collect();
+    if platform.is_empty() { vec![path.to_string()] } else { platform }
+}
 
 /// The first file of `path` + each of `suffixes` that exists in `dir`, relative to `dir`.
 fn script_file(dir: &Path, path: &str, suffixes: &[&str]) -> Option<String> {
@@ -721,8 +734,7 @@ pub fn slots_text(app: &App, owner: Option<&PackageName>) -> anyhow::Result<Opti
         let mut entry = 0;
         for (key, entries) in &own.manifest.client.slots {
             let Some(index) = types.iter().position(|slot| &slot.key == key) else { continue };
-            for given in entries {
-                let file = script_file(dir, &given.module, &ENTRY_FILES).unwrap_or_else(|| given.module.clone());
+            for file in entries.iter().flat_map(|given| entry_files(dir, &given.module)) {
                 imports.push_str(&format!("import e{entry} from {}\n", quote(&format!("./{file}"))));
                 checks.push_str(&format!("e{entry} satisfies T{index}\n"));
                 entry += 1;
