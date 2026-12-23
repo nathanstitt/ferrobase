@@ -53,6 +53,69 @@ const MAIL_FILTER_MAX: usize = 320;
 /// token of the ready line in it, else the control guard answers 403 `forbidden`.
 pub const CONTROL_HEADER: &str = "x-ferrobase-control";
 
+/// The path of the claim route (plan test-e2e, Task 6 fix round 1): the one control route that takes a claim code in place
+/// of the control token.
+pub const CLAIM_PATH: &str = "/_test/claim";
+
+/// The most time that a claim code lives, on the clock of the instance (the clock of auth): 30 s.
+pub const CLAIM_LIFE_MS: i64 = 30_000;
+
+/// The most claim codes that one instance holds at a time; a claim past it is refused with 503 `too_many_claims`.
+const CLAIMS_MAX: usize = 1_000;
+
+/// The claim codes of one instance (plan test-e2e, Task 6 fix round 1). `/_test/session` with `"cookie": true, "claim":
+/// true` (a control call with the token, from the Node harness) keeps the `Set-Cookie` of the session that it made under a
+/// new random code, and answers the code in place of the cookie. `/_test/claim {"code"}` answers that `Set-Cookie` one
+/// time. So a browser context takes the cookie with no control token: the token is never in a request of the browser,
+/// so never in a Playwright trace. A code gives only the cookie of the session of its own call, ends at its first use or
+/// after [`CLAIM_LIFE_MS`], and lives in memory only: each instance (each open, so each reset) has its own empty set.
+#[derive(Default)]
+pub struct Claims {
+    codes: std::sync::Mutex<std::collections::HashMap<String, Claim>>,
+}
+
+/// One claim code: the cookie it gives and its end on the clock of the instance.
+struct Claim {
+    set_cookie: HeaderValue,
+    ends_ms: i64,
+}
+
+impl std::fmt::Debug for Claims {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Claims(..)")
+    }
+}
+
+impl Claims {
+    fn codes(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Claim>> {
+        // A panic under the lock leaves a map that is still whole (each change is one insert or one remove).
+        self.codes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A new code for `set_cookie`, which ends at `now_ms + CLAIM_LIFE_MS`. The ended codes go first.
+    fn add(&self, set_cookie: HeaderValue, now_ms: i64) -> Result<String, UserRefusal> {
+        let code = random::token("fbcl_").map_err(|error| refusal_of(error, "/_test/session", "the claim code was not made"))?;
+        let mut codes = self.codes();
+        codes.retain(|_, claim| claim.ends_ms > now_ms);
+        if codes.len() >= CLAIMS_MAX {
+            return Err(UserRefusal {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "too_many_claims".to_string(),
+                message: format!("the server holds {CLAIMS_MAX} claim codes that are not used yet"),
+            });
+        }
+        codes.insert(code.to_string(), Claim { set_cookie, ends_ms: now_ms.saturating_add(CLAIM_LIFE_MS) });
+        Ok(code.to_string())
+    }
+
+    /// The cookie of `code` when the code is known and has not ended at `now_ms`; the code is gone after this call in each
+    /// case, so a second use gets `None`.
+    fn take(&self, code: &str, now_ms: i64) -> Option<HeaderValue> {
+        let claim = self.codes().remove(code)?;
+        (claim.ends_ms > now_ms).then_some(claim.set_cookie)
+    }
+}
+
 /// The path of the reset route, which is on the outer router of test-server (ruling 1e), not in [`control_router`].
 pub const RESET_PATH: &str = "/_test/reset";
 
@@ -107,6 +170,9 @@ pub trait Control: Send + Sync {
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
     /// move) when the time would overflow.
     fn advance(&self, by_ms: i64) -> Option<i64>;
+    /// The time of the clock of the instance (the clock of auth), in milliseconds since the Unix epoch: the clock of the
+    /// claim codes.
+    fn now_ms(&self) -> i64;
     /// Makes a user of `role` (a superuser when `superuser`) and a session of it.
     fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
     /// Makes a session of the user that has `email` (a seeded user, whose password the test does not need).
@@ -1127,6 +1193,10 @@ impl Control for Running {
         self.clock.advance(by_ms)
     }
 
+    fn now_ms(&self) -> i64 {
+        ferrobase_data::Clock::now_ms(self.clock.as_ref())
+    }
+
     fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
         let auth = self.auth.clone();
         Box::pin(async move { make_user(&auth, role, superuser).await })
@@ -1412,22 +1482,26 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// not read is 400 `bad_request`. A body over 1 MiB is 413. Each route is behind [`control_guard`]. `port` is the port
 /// that the server listens on, and `token` the control token of the process, which each request sends in
 /// [`CONTROL_HEADER`].
+///
+/// [`CLAIM_PATH`] is the one route with another guard ([`claim_guard`]): the checks of [`control_guard`] but the control
+/// token, since a claim code stands in its place (see [`Claims`]). The claim codes of the router are its own, so each
+/// instance (each reset) starts with none.
 pub fn control_router(control: Arc<dyn Control>, port: u16, token: ControlToken) -> Router {
+    let claims = Arc::new(Claims::default());
     let routes = control_routes().into_iter().fold(Router::new(), |router, (path, route)| router.route(path, route));
-    routes
-        .layer(DefaultBodyLimit::max(BODY_MAX))
-        .layer(middleware::from_fn_with_state(GuardState { port, token }, guard))
-        .with_state(control)
+    let guarded = routes.layer(middleware::from_fn_with_state(GuardState { port, token }, guard));
+    let claim = Router::new().route(CLAIM_PATH, post(claim)).layer(middleware::from_fn_with_state(port, claim_guard_layer));
+    guarded.merge(claim).layer(axum::Extension(claims)).layer(DefaultBodyLimit::max(BODY_MAX)).with_state(control)
 }
 
-/// The paths of [`control_router`], in its order. With [`RESET_PATH`] they are the control routes of test-server (product
-/// build): the guard test and the test of the absence on `serve` and `dev` read them here, so a new route cannot be
-/// missed. A build with the feature `test-support` also merges other unguarded `/_test` routes into each instance
-/// (`/_test/convert*`, `/_test/log/*`, `/_test/live`, in `instance.rs`); they are not control routes, are in no product
-/// build, and these tests leave them out.
+/// The paths of [`control_router`], in its order, with [`CLAIM_PATH`] last. With [`RESET_PATH`] they are the control routes
+/// of test-server (product build): the guard test and the test of the absence on `serve` and `dev` read them here, so a new
+/// route cannot be missed. A build with the feature `test-support` also merges other unguarded `/_test` routes into each
+/// instance (`/_test/convert*`, `/_test/log/*`, `/_test/live`, in `instance.rs`); they are not control routes, are in no
+/// product build, and these tests leave them out.
 #[must_use]
 pub fn control_paths() -> Vec<&'static str> {
-    control_routes().into_iter().map(|(path, _)| path).collect()
+    control_routes().into_iter().map(|(path, _)| path).chain([CLAIM_PATH]).collect()
 }
 
 /// The one list of the control routes, which [`control_router`] and [`control_paths`] both read.
@@ -1451,6 +1525,19 @@ fn control_routes() -> [(&'static str, axum::routing::MethodRouter<Arc<dyn Contr
 /// and only as a form or `text/plain`), and [`CONTROL_HEADER`] is the control token of the process, compared in constant
 /// time (another local process cannot read the ready line); else 403 `forbidden`.
 fn control_guard(peer: SocketAddr, headers: &HeaderMap, state: &GuardState) -> Result<(), StatusCode> {
+    claim_guard(peer, headers, state.port)?;
+    let mut tokens = headers.get_all(CONTROL_HEADER).iter();
+    match (tokens.next(), tokens.next()) {
+        (Some(given), None) if state.token.matches(given.as_bytes()) => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+/// The guard of [`CLAIM_PATH`]: the loopback peer, the one `Host` of this server and the JSON type of [`control_guard`],
+/// with no control token. The route needs no token because the code of its body is a secret of the same strength
+/// (32 bytes of the OS random source) that only a control call with the token made, for one session, for one use and for
+/// at most [`CLAIM_LIFE_MS`]; the browser that sends it then never holds the control token.
+fn claim_guard(peer: SocketAddr, headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
     if !is_loopback(peer.ip()) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1459,7 +1546,7 @@ fn control_guard(peer: SocketAddr, headers: &HeaderMap, state: &GuardState) -> R
         (Some(host), None) => host.to_str().map_err(|_| StatusCode::FORBIDDEN)?,
         _ => return Err(StatusCode::FORBIDDEN),
     };
-    if !(is_host_of(host, "127.0.0.1", state.port) || is_host_of(host, "localhost", state.port)) {
+    if !(is_host_of(host, "127.0.0.1", port) || is_host_of(host, "localhost", port)) {
         return Err(StatusCode::FORBIDDEN);
     }
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).ok_or(StatusCode::FORBIDDEN)?;
@@ -1467,11 +1554,7 @@ fn control_guard(peer: SocketAddr, headers: &HeaderMap, state: &GuardState) -> R
     if !essence.eq_ignore_ascii_case("application/json") {
         return Err(StatusCode::FORBIDDEN);
     }
-    let mut tokens = headers.get_all(CONTROL_HEADER).iter();
-    match (tokens.next(), tokens.next()) {
-        (Some(given), None) if state.token.matches(given.as_bytes()) => Ok(()),
-        _ => Err(StatusCode::FORBIDDEN),
-    }
+    Ok(())
 }
 
 fn is_host_of(host: &str, name: &str, port: u16) -> bool {
@@ -1496,6 +1579,11 @@ fn forbidden() -> Response {
 /// made has no peer, and the extractor refuses the request.
 async fn guard(State(state): State<GuardState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next) -> Response {
     if control_guard(peer, request.headers(), &state).is_ok() { next.run(request).await } else { forbidden() }
+}
+
+/// The layer of [`claim_guard`]; it reads the peer as [`guard`] does.
+async fn claim_guard_layer(State(port): State<u16>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next) -> Response {
+    if claim_guard(peer, request.headers(), port).is_ok() { next.run(request).await } else { forbidden() }
 }
 
 async fn settled(State(control): State<Arc<dyn Control>>) -> Json<serde_json::Value> {
@@ -1552,6 +1640,9 @@ struct SessionBody {
     email: String,
     #[serde(default)]
     cookie: bool,
+    /// With `cookie`: the answer has a claim code in place of the `Set-Cookie` (see [`Claims`]).
+    #[serde(default)]
+    claim: bool,
 }
 
 /// The answer of a refusal.
@@ -1564,9 +1655,24 @@ fn refused(refusal: UserRefusal) -> Response {
 /// only `test-server` serves: no password is needed because the route mints a session for any email, so it must never be on
 /// `serve` or `dev`. With `"cookie": true` the session has a refresh token too, only in the `Set-Cookie` of the answer
 /// (spec 7.2, the cookie of a browser sign-in), so that a test browser takes the session with no password (rulings 20, 21).
-async fn session(State(control): State<Arc<dyn Control>>, Json(body): Json<SessionBody>) -> Response {
+///
+/// With `"cookie": true, "claim": true` the answer is `{"id", "token", "claim"}` and has no `Set-Cookie`: `claim` is a code
+/// that [`CLAIM_PATH`] takes one time, within [`CLAIM_LIFE_MS`], for the `Set-Cookie` of this session ([`Claims`]). A
+/// `claim` with no `cookie` is 400 `bad_request`.
+async fn session(
+    State(control): State<Arc<dyn Control>>,
+    axum::Extension(claims): axum::Extension<Arc<Claims>>,
+    Json(body): Json<SessionBody>,
+) -> Response {
+    if body.claim && !body.cookie {
+        return bad_request("claim needs cookie: true");
+    }
     if body.cookie {
         return match control.browser_session(body.email).await {
+            Ok(made) if body.claim => match claims.add(made.set_cookie, control.now_ms()) {
+                Ok(code) => Json(json!({"id": made.user.id, "token": made.user.token, "claim": code})).into_response(),
+                Err(refusal) => refused(refusal),
+            },
             Ok(made) => {
                 let mut response = Json(json!({"id": made.user.id, "token": made.user.token})).into_response();
                 response.headers_mut().insert(header::SET_COOKIE, made.set_cookie);
@@ -1578,6 +1684,31 @@ async fn session(State(control): State<Arc<dyn Control>>, Json(body): Json<Sessi
     match control.session(body.email).await {
         Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
         Err(refusal) => refused(refusal),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimBody {
+    code: String,
+}
+
+/// [`CLAIM_PATH`] `{"code": c}`: the `Set-Cookie` of the session of the code, which auth code wrote at the call of
+/// `/_test/session` (`browser_session_response`, ruling 20), with the body `{}`. The code ends here. A code that is used,
+/// unknown or ended gets 403 `forbidden`, the answer of the guard, so the answer tells nothing about the code. A body that
+/// does not read is 400 `bad_request`.
+async fn claim(
+    State(control): State<Arc<dyn Control>>,
+    axum::Extension(claims): axum::Extension<Arc<Claims>>,
+    Body(body): Body<ClaimBody>,
+) -> Response {
+    match claims.take(&body.code, control.now_ms()) {
+        Some(set_cookie) => {
+            let mut response = Json(json!({})).into_response();
+            response.headers_mut().insert(header::SET_COOKIE, set_cookie);
+            response
+        }
+        None => forbidden(),
     }
 }
 

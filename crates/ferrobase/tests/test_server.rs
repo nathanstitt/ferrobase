@@ -18,8 +18,8 @@ use std::{
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, seed::fixture_app, start_app_with, wait_guarded};
 use ferrobase::test_server::{
-    BrowserSession, CONTROL_HEADER, Control, ControlToken, NewUser, RESET_PATH, RecordRequest, Slot, UserRefusal, control_paths,
-    control_router,
+    BrowserSession, CLAIM_LIFE_MS, CLAIM_PATH, CONTROL_HEADER, Control, ControlToken, NewUser, RESET_PATH, RecordRequest, Slot,
+    UserRefusal, control_paths, control_router,
 };
 use ferrobase_data::seed::{seed_row_id, seed_user_id};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -605,6 +605,8 @@ struct Stub {
     records: std::sync::atomic::AtomicUsize,
     /// Set when a wait of `mails_settled` ran to its end: from then on `mails` gives one mail, as a queue that drained.
     settled_mails: Arc<std::sync::atomic::AtomicBool>,
+    /// The time of `now_ms`, the clock of the claim codes; a test moves it.
+    now: std::sync::atomic::AtomicI64,
 }
 
 impl Control for Stub {
@@ -618,6 +620,10 @@ impl Control for Stub {
 
     fn advance(&self, by_ms: i64) -> Option<i64> {
         (by_ms != i64::MAX).then(|| 1_000 + by_ms)
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.now.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn user(&self, _role: String, _superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
@@ -669,13 +675,15 @@ impl Control for Stub {
 }
 
 /// Each route of `control_router` with a body that it takes. `RESET_PATH` is on the outer router of test-server.
-const CONTROL_ROUTES: [(&str, &str); 10] = [
+/// `CLAIM_PATH` is not here: it has its own guard (no control token), which the guard test checks after these.
+const CONTROL_ROUTES: [(&str, &str); 11] = [
     ("/_test/settled", "{}"),
     ("/_test/jobs-idle", "{}"),
     ("/_test/clock", "{\"advanceMs\":5}"),
     ("/_test/user", "{\"role\":\"member\"}"),
     ("/_test/session", "{\"email\":\"ann@example.test\"}"),
     ("/_test/session", "{\"email\":\"ann@example.test\",\"cookie\":true}"),
+    ("/_test/session", "{\"email\":\"ann@example.test\",\"cookie\":true,\"claim\":true}"),
     ("/_test/mail", "{}"),
     ("/_test/push", "{}"),
     ("/_test/stats", "{}"),
@@ -717,9 +725,9 @@ async fn through(router: &axum::Router, peer: &str, path: &str, body: &str, head
 /// of paths is the set of the routers (`control_paths`), so a new route that `CONTROL_ROUTES` does not list fails here.
 #[tokio::test]
 async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
-    let given: std::collections::BTreeSet<&str> = CONTROL_ROUTES.iter().map(|(path, _)| *path).collect();
+    let given: std::collections::BTreeSet<&str> = CONTROL_ROUTES.iter().map(|(path, _)| *path).chain([CLAIM_PATH]).collect();
     let real: std::collections::BTreeSet<&str> = control_paths().into_iter().collect();
-    assert_eq!(given, real, "CONTROL_ROUTES names each route of the control router");
+    assert_eq!(given, real, "CONTROL_ROUTES and CLAIM_PATH name each route of the control router");
     assert!(!real.contains(RESET_PATH), "the reset route is on the outer router only");
 
     let token = ControlToken::generate().unwrap();
@@ -763,6 +771,18 @@ async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
         assert_ne!(status, 403, "{path} by the name localhost from ::1: {text}");
     }
     assert_eq!(stub.records.load(std::sync::atomic::Ordering::SeqCst), 2, "the record ran for each request that passed");
+
+    // CLAIM_PATH, with its own rule: each check but the control token. A refused request does not use the code: after
+    // the refusals the code still works, one time, also with no control token.
+    let code = claim_code(&control, &right).await;
+    let claim_body = json!({"code": code}).to_string();
+    for (case, peer, headers) in refused.iter().filter(|(case, _, _)| !case.contains("control token")) {
+        let (status, text) = through(&control, peer, CLAIM_PATH, &claim_body, headers).await;
+        assert_eq!(status, 403, "{CLAIM_PATH} with {case}: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["code"], "forbidden", "{CLAIM_PATH} with {case}: {text}");
+    }
+    let (status, text) = through(&control, "127.0.0.1:4000", CLAIM_PATH, &claim_body, &with(CONTROL_HEADER, None)).await;
+    assert_eq!(status, 200, "{CLAIM_PATH} with each check right and no control token: {text}");
     let (status, text) = through(&outer, "127.0.0.1:4000", RESET_PATH, "{}", &right).await;
     assert_eq!((status, serde_json::from_str::<Value>(&text).unwrap()["error"]["code"].clone()), (503, json!("server_stopped")));
 
@@ -773,6 +793,63 @@ async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
     let (status, text) = through(&control, "127.0.0.1:4000", "/_test/clock", &overflow, &right).await;
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
+}
+
+/// A claim code of `control`: `/_test/session` with `cookie` and `claim`, with the headers `right`.
+async fn claim_code(control: &axum::Router, right: &Headers) -> String {
+    let body = "{\"email\":\"ann@example.test\",\"cookie\":true,\"claim\":true}";
+    let (status, text) = through(control, "127.0.0.1:4000", "/_test/session", body, right).await;
+    assert_eq!(status, 200, "{text}");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    let want: std::collections::BTreeSet<String> = ["claim", "id", "token"].into_iter().map(String::from).collect();
+    assert_eq!(keys_of(&answer), want, "{answer}");
+    answer["claim"].as_str().unwrap_or_else(|| panic!("no claim: {answer}")).to_string()
+}
+
+/// `POST CLAIM_PATH {"code"}` through `control` from a loopback peer with no control token: the status and the
+/// `Set-Cookie` of the answer.
+async fn claim_with(control: &axum::Router, code: &str) -> (u16, Option<String>) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(CLAIM_PATH)
+        .header("Host", format!("127.0.0.1:{GUARD_PORT}"))
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(json!({"code": code}).to_string()))
+        .unwrap();
+    let peer: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    let response = control.clone().layer(MockConnectInfo(peer)).oneshot(request).await.unwrap();
+    let cookie = response.headers().get("set-cookie").map(|value| value.to_str().unwrap().to_string());
+    (response.status().as_u16(), cookie)
+}
+
+/// Task 6 fix round 1: a claim code of `/_test/session` (`cookie` and `claim`) gives the cookie of its session one time,
+/// with no control token; a second use, an unknown code and a code past its life (the clock of the instance) get 403. The
+/// answer of the session call has the code and no `Set-Cookie`; `claim` with no `cookie` is 400.
+#[tokio::test]
+async fn a_claim_code_gives_the_cookie_once_within_its_life() {
+    let token = ControlToken::generate().unwrap();
+    let stub = Arc::new(Stub::default());
+    let control = control_router(stub.clone(), GUARD_PORT, token.clone());
+    let right = right_headers(token.text());
+
+    let code = claim_code(&control, &right).await;
+    assert!(code.starts_with("fbcl_") && code.len() >= 5 + 43, "32 random bytes: {code}");
+    assert_eq!(claim_with(&control, &code).await, (200, Some("c=1".to_string())), "the first use gives the cookie");
+    assert_eq!(claim_with(&control, &code).await, (403, None), "a second use is refused");
+    assert_eq!(claim_with(&control, "fbcl_unknown").await, (403, None), "an unknown code is refused");
+
+    let code = claim_code(&control, &right).await;
+    stub.now.store(CLAIM_LIFE_MS - 1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(claim_with(&control, &code).await.0, 200, "a code just before its end works");
+    let code = claim_code(&control, &right).await;
+    let made = stub.now.load(std::sync::atomic::Ordering::SeqCst);
+    stub.now.store(made + CLAIM_LIFE_MS, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(claim_with(&control, &code).await, (403, None), "a code past its life is refused");
+
+    let (status, text) =
+        through(&control, "127.0.0.1:4000", "/_test/session", "{\"email\":\"a@example.test\",\"claim\":true}", &right).await;
+    assert_eq!(status, 400, "claim with no cookie: {text}");
 }
 
 /// Item G of the Task 5 review: `/_test/mail` with `settle: true` reads the mails only after the wait of `mails_settled`
@@ -1862,6 +1939,66 @@ fn the_session_route_with_cookie_sets_the_refresh_cookie_and_keeps_it_out_of_the
     let (cookie, body) = session(&json!({"email": email}));
     assert_eq!(cookie, None, "no cookie with no cookie: {body}");
     assert_eq!(keys_of(&body), want, "{body}");
+}
+
+/// Task 6 fix round 1, on a real test server: `/_test/session` with `cookie` and `claim` answers a code and no
+/// `Set-Cookie`; `/_test/claim` with the code and no control token answers the refresh cookie of that session (written by
+/// auth code), which refreshes it; the code is then used. A code past its 30 s on the server clock (`/_test/clock`) is
+/// refused, and a reset empties the codes of the instance before it.
+#[test]
+fn a_claim_code_gives_the_refresh_cookie_of_its_session_and_a_reset_empties_the_codes() {
+    let tmp = ferrobase_testlog::private_tempdir();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let email = format!("{}@example.test", member["id"].as_str().unwrap().to_ascii_lowercase());
+    let code = || {
+        let response = server
+            .control_post("/_test/session")
+            .send_string(&json!({"email": email, "cookie": true, "claim": true}).to_string())
+            .unwrap_or_else(|error| panic!("/_test/session: {error}"));
+        assert_eq!(response.header("Set-Cookie"), None, "the claim answer has no cookie");
+        let body = json_of(response);
+        assert_eq!(body["id"], member["id"], "{body}");
+        body["claim"].as_str().unwrap_or_else(|| panic!("no claim: {body}")).to_string()
+    };
+    // The status, the body, and the refresh cookie pair of a claim answer that sets one.
+    let post_claim = |code: &str| -> (u16, Value, Option<String>) {
+        let answer = ureq::post(&format!("{}{CLAIM_PATH}", server.url))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({"code": code}).to_string());
+        match answer {
+            Ok(response) => {
+                let pair = refresh_pair(&response);
+                (response.status(), json_of(response), Some(pair))
+            }
+            Err(error) => {
+                let (status, body) = answer_of(Err(error));
+                (status, body, None)
+            }
+        }
+    };
+    let refused = |code: &str| {
+        let (status, body, pair) = post_claim(code);
+        assert_eq!((status, &body["error"]["code"], pair), (403, &json!("forbidden"), None), "{body}");
+    };
+
+    let first = code();
+    let (status, body, pair) = post_claim(&first);
+    assert_eq!(status, 200, "{body}");
+    let pair = pair.unwrap_or_else(|| panic!("no cookie: {body}"));
+    let (status, body, _) = refresh_with(&server, &pair);
+    assert_eq!(status, 200, "the claimed cookie refreshes: {body}");
+    assert_eq!(body["user"]["id"], member["id"], "the cookie of the session of the code: {body}");
+    refused(&first);
+
+    let late = code();
+    advance(&server, CLAIM_LIFE_MS);
+    refused(&late);
+
+    let kept = code();
+    let (status, answer) = reset_of(&server);
+    assert_eq!(status, 200, "{answer}");
+    refused(&kept);
 }
 
 /// Moves the clock of `server` by `ms` with `/_test/clock`.
