@@ -16,7 +16,7 @@ TinyCld shows one audit log screen for the whole org to the owner and the admins
 - R-S1: no new pass for a core migration. Edit `crates/ferrobase/core/migrations/0008_audit.sql` in place (through `client/src/schema.ts` and the generator). Nothing is released, and the standing rule is: no backward compatibility, replace formats outright. Update the pin of 0008 in `crates/ferrobase/tests/migration_pins.rs` with a comment that 0008 is unreleased. A dev DB that applied the old 0008 must be made again; the PR text says so.
 - R-D1: a "manager" is exactly what `manage::is_manager` means: the role is in `auth.managerRoles` AND in `auth.roles`. There is one definition everywhere: the read rule, the read API and the events. In the rule, the roles are bound values. Add a test with a role that is in `managerRoles` but not in `auth.roles`, if the config allows that.
 - R-J: a job that writes with `db.as(user)` records `actor_kind = 'job'`. This is not a defect: the job did the write, and `db.as` sets the rules, not the actor. Document it, and point to `db.withActor(u)` for a write that must name a user.
-- R1: the read API orders by `(at DESC, id DESC)`. Cost if wrong: rows after a backward step of the clock show out of order.
+- R1 (changed by the controller 2026-12-23): the read API orders by `(at DESC, _seq DESC, id DESC)`, and the cursor is `(at, _seq, id)`. ULID ids of one ms have no order; id breaks ties only inside one commit. Indexes `(at,_seq)`, `(collection,at,_seq)`, `(actor,at,_seq)`.
 - R2: the read API is on the db handles, not on a new `ctx.audit`. Cost if wrong: an API rename.
 - R3: an event row has a `package` column, so the uninstall removes the events of the package. Cost if wrong: one more column.
 - R4: the redacted marker also hides whether a value is null. Cost if wrong: none known.
@@ -100,12 +100,12 @@ TinyCld shows one audit log screen for the whole org to the owner and the admins
   - `op` adds `event`;
   - `collection`, `record` and `changes` become optional;
   - new fields: `kind` (text, optional), `detail` (json, optional), `package` (text, optional).
-  - Indexes: `(at, id)` replaces `(at)`. Add `(collection, at, id)` and `(actor, at, id)`. Keep `(collection, record, at)`, `(collection, parent, at)` and `(_seq)` (the `_seq` index is implicit, if it is).
+  - Indexes: `(at, _seq)` replaces `(at)`. Add `(collection, at, _seq)` and `(actor, at, _seq)`. Keep `(collection, record, at)`, `(collection, parent, at)` and `(_seq)` (the `_seq` index is implicit, if it is).
   - Regenerate `crates/ferrobase/core/migrations/0008_audit.sql` and `schema.compiled.json` with the generator and the bless (`FERROBASE_BLESS=1`; `ferrobase schema print --core`). Update the pin of 0008 in `migration_pins.rs`, with a comment that 0008 is unreleased (R-S1). Update every copy of the audit schema JSON (Facts).
 - `audit_target_sql`: each record branch and each parent branch gets `op IS NOT 'event'`. That is bound text `'event'` or a bound value; prefer a bound value. Test: an event row (inserted in a test under the audit pass, or through the writer once Task 5 exists; for now, a test-only insert under `AuditPass` in the data crate's tests if the pass is reachable, else a `#[cfg(test)]` unit test) of a registered collection and record is not readable through the record rule by the record's reader.
 - Trim: `CAP_PAGE` / `CAP_COUNT` / `CAP_DELETE` skip rows with a NULL `record` (or a NULL `collection`). Test: a NULL-record row does not break a cap step, and the age cut removes it.
 - Uninstall and dropped-collection delete: also delete rows with `package = <name>` in the uninstall (not in the collection drop). Count them in `owned_on`. Test.
-- Use the new `(at, id)` index in the age trim if the plan of the query changes; keep the trim tests green.
+- Use the new `(at, _seq)` index in the age trim if the plan of the query changes; keep the trim tests green.
 - The audit writer keeps writing `kind`, `detail` and `package` as NULL for record rows.
 
 ### Task 3: the read API
@@ -115,12 +115,12 @@ TinyCld shows one audit log screen for the whole org to the owner and the admins
   - `AuditReader::{All, Managers}`;
   - `Database::audit_log(reader, query) -> Result<AuditPage { rows, next: Option<AuditCursor> }, ...>`.
   - A row has all columns, with `changes` and `detail` as JSON.
-  - The order is `at DESC, id DESC`, with a keyset `before (at, id)` (exclusive).
+  - The order is `at DESC, _seq DESC, id DESC`, with a keyset `before (at, _seq, id)` (exclusive).
   - The cursor is opaque text (for example base64url or `<at>.<id>`), parsed strictly; `audit_cursor` on a bad one.
 - SQL:
   - Static statements, with each value bound. Lists go through `json_each`, or a small fixed set of static forms chosen by which filters are present.
-  - With 2 or more collections, run one indexed query per collection (`(collection, at, id)`), each with LIMIT n+1, and merge in Rust.
-  - With no collection filter and an actor filter, use `(actor, at, id)`. With nothing else, use `(at, id)`. With a record, use `(collection, record, at)`.
+  - With 2 or more collections, run one indexed query per collection (`(collection, at, _seq)`), each with LIMIT n+1, and merge in Rust.
+  - With no collection filter and an actor filter, use `(actor, at, _seq)`. With nothing else, use `(at, _seq)`. With a record, use `(collection, record, at)`.
   - `Managers` = only the collections registered `Managers` (from the current `AuditSet`) plus event rows whose `collection IS NULL`. The intersection with the query's `collections` is done in Rust, so an asked collection that is not a managers collection gives no rows (not an error).
   - Check each plan with `EXPLAIN QUERY PLAN` in a test (no `SCAN audit` without an index for each filter form).
 - The reader check (live, in the same read transaction as the page):
