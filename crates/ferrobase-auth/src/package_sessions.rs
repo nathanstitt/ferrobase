@@ -3,9 +3,11 @@
 //! its own row (R9). The demo marker `users.demo_package` (R10) names the one package that can start a session of the
 //! user with no proof.
 use std::net::IpAddr;
+use std::time::Duration;
 
 use ferrobase_data::grants::SessionsGrant;
-use ferrobase_data::{Op, PackageName, Row, SeatActor, SeatCause, SeatKind, Value as DataValue};
+use ferrobase_data::{Op, PackageName, Row, SeatActor, SeatCause, SeatKind, UserId, Value as DataValue, WriteError};
+use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde_json::json;
 
@@ -19,9 +21,9 @@ use crate::{
     ops::{map_guard, not_found, note_from, users},
     random,
     secrets::MacLabel,
-    service::{Actor, Auth},
-    sessions::storage,
-    settings::AuthSettings,
+    service::{Actor, Auth, Request, SessionAnswer, UserView},
+    sessions::{Ended, Grant, NewSession, PackageStart, Prepared, Started, Which, storage, user_disabled},
+    settings::{AuthSettings, OrgSettings},
     throttle::{LimitClass, ThrottleKey},
 };
 
@@ -64,6 +66,89 @@ pub fn check_reason(text: &str) -> AuthResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The email-proof starts of one target user in 15 minutes (class K, decision D3).
+pub const PACKAGE_STARTS_PER_TARGET: u32 = 10;
+
+/// The shortest life of a package session that a start may ask for (`ttlMs`, R14): 5 minutes.
+pub const MIN_PACKAGE_TTL_MS: i64 = 300_000;
+
+/// The absolute life of a session: `auth.sessionMaxDays`, in milliseconds.
+pub(crate) fn max_session_ms(settings: &AuthSettings) -> i64 {
+    i64::from(settings.session_max_days) * 24 * 60 * 60 * 1000
+}
+
+/// The rule of the `ttlMs` of a start (R14): [`MIN_PACKAGE_TTL_MS`] to `auth.sessionMaxDays`.
+///
+/// # Errors
+///
+/// `invalid_request` (400).
+pub fn check_ttl(settings: &AuthSettings, ttl_ms: i64) -> AuthResult<()> {
+    let max = max_session_ms(settings);
+    if (MIN_PACKAGE_TTL_MS..=max).contains(&ttl_ms) {
+        return Ok(());
+    }
+    Err(AuthError::new("invalid_request", 400, format!("ttlMs is a whole number of milliseconds from {MIN_PACKAGE_TTL_MS} to {max}")))
+}
+
+/// The arguments of [`Auth::package_start`] (`ctx.auth.sessions.start`, R13).
+#[derive(Debug, Clone, Copy)]
+pub struct StartArgs<'a> {
+    /// The package of the route call.
+    pub package: &'a PackageName,
+    /// The grant `sessions` of the package.
+    pub grant: &'a SessionsGrant,
+    /// The normal-form email that a code of this package proved in this call, if any. The caller gives only the proof of
+    /// the same package.
+    pub proof_email: Option<&'a str>,
+    /// The id of the user of the session.
+    pub user: &'a str,
+    /// The reason of the session: see [`check_reason`].
+    pub reason: &'a str,
+    /// The life of the session in milliseconds; `None` for the normal limits.
+    pub ttl_ms: Option<i64>,
+    /// The route request.
+    pub request: &'a Request<'a>,
+}
+
+/// What the write of a start found.
+enum StartOutcome {
+    /// The session row is written: the prepared session of the proof, the user, the proof, and the sessions that the cap
+    /// ended.
+    Started(Box<Prepared>, UserView, Proof, Ended),
+    /// A check refused the start; nothing was written.
+    Refused(AuthError),
+}
+
+/// The values of the target of a start that the checks of R13 read, in the write.
+struct StartTarget {
+    deleted: bool,
+    disabled: bool,
+    superuser: bool,
+    role: String,
+    marker: Option<String>,
+    email: Option<String>,
+}
+
+/// The target `id` as a start reads it in `tx`: the user row and the email of its credential.
+fn start_target_in(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<Option<StartTarget>> {
+    tx.query_row(
+        "SELECT u.deleted, u.disabled, u.superuser, u.role, u.demo_package, c.email \
+         FROM users u LEFT JOIN _credentials c ON c.user = u.id WHERE u.id = ?1",
+        [id],
+        |row| {
+            Ok(StartTarget {
+                deleted: row.get(0)?,
+                disabled: row.get(1)?,
+                superuser: row.get(2)?,
+                role: row.get(3)?,
+                marker: row.get(4)?,
+                email: row.get(5)?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// An email that a code of `package` proved in the route call (the proof slot of the call, R7).
@@ -331,6 +416,171 @@ impl Auth {
             Err(error) if error.code == "conflict" => found()?.ok_or(error),
             Err(error) => Err(error),
         }
+    }
+
+    /// `ctx.auth.sessions.start` (R13): a session of the kind `package` for the user `args.user`, with a refresh token
+    /// and no step-up proof. Call it on a blocking thread. Each call is a new session: two starts at once make two rows.
+    ///
+    /// First the reason and the ttl (`invalid_request`), then class K by the client address (`rate_limited`). Then ONE
+    /// system write reads the user again and refuses, in this order: `not_found` (missing or deleted), `user_disabled`,
+    /// `invalid_target` (a superuser, a role not in `start`, a manager role, `auth.firstRole`, or a grant that breaks
+    /// the role bounds of the settings now), `proof_required` (no email proof of the user's current email, and no demo
+    /// start: the demo marker of the user is this package and the grant has `demo`), `mfa_enrolled` (a confirmed TOTP),
+    /// `mfa_required` (`requireMfa` on), and `insecure_transport` (a browser on a plain-http public URL). Then, in the
+    /// same write: class K by the target for an email proof ([`PACKAGE_STARTS_PER_TARGET`], counted after the commit),
+    /// the grant ceiling `maxStartsPerHour` of a demo start (by package and target, in 60 minutes), the cap
+    /// `auth.packageSessions.maxPerUser` (the oldest live sessions of the user and the package end with the reason
+    /// `replaced`), and the row with the event `session.package_start` (actor `package:<name>`).
+    ///
+    /// # Errors
+    ///
+    /// The refusals above, `busy`, `storage`.
+    pub fn package_start(&self, args: StartArgs<'_>) -> AuthResult<SessionAnswer> {
+        check_reason(args.reason)?;
+        if let Some(ttl) = args.ttl_ms {
+            check_ttl(&self.settings, ttl)?;
+        }
+        self.throttle.check(LimitClass::K, &ThrottleKey::Address(limit_key(args.request.ip)))?;
+        let user = UserId::from(args.user.to_string());
+        let actor = Actor::Package { name: args.package.as_str().to_string() };
+        let start = PackageStart { package: args.package.as_str(), reason: args.reason, ttl_ms: args.ttl_ms };
+        // The proof is known only inside the write, so a session of each proof is ready; the write keeps one.
+        let prepare = |proof: Proof| {
+            let new = NewSession {
+                user: &user,
+                kind: SessionKind::Package,
+                method: proof.as_str(),
+                mfa: false,
+                request: args.request,
+                actor: Some(&actor),
+                package: Some(start),
+            };
+            self.prepare_session(Grant::PackageStart(proof), new)
+        };
+        let (by_email, by_demo) = (prepare(Proof::Email)?, prepare(Proof::Demo)?);
+        let auth = self.arc()?;
+        let now = self.timer.now_ms();
+        let (package, grant, target) = (args.package.as_str().to_string(), args.grant.clone(), args.user.to_string());
+        let proof_email = args.proof_email.map(str::to_string);
+        let (ip, user_agent, browser) = (args.request.ip, args.request.user_agent.to_string(), args.request.browser);
+        let (_, outcome) = self
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<StartOutcome, WriteError> {
+                let request = Request { ip, user_agent: &user_agent, browser };
+                let proof = match auth.start_checks_in(tx, &target, &package, &grant, proof_email.as_deref(), &request) {
+                    Ok(proof) => proof,
+                    Err(error) => return Ok(StartOutcome::Refused(error)),
+                };
+                let limited = match proof {
+                    // Checked here, counted after the commit: a refused start does not count for the target.
+                    Proof::Email => auth.throttle.check(LimitClass::K, &ThrottleKey::User(target.clone())),
+                    Proof::Demo => match grant.demo.as_ref().and_then(|demo| demo.max_starts_per_hour) {
+                        Some(limit) => {
+                            let key = ThrottleKey::Ceiling(format!("{package}\u{0}{target}"));
+                            auth.throttle.check_ceiling(&key, limit, Duration::from_secs(60 * 60))
+                        }
+                        None => Ok(()),
+                    },
+                };
+                if let Err(error) = limited {
+                    return Ok(StartOutcome::Refused(error));
+                }
+                let ended = auth.cap_in(tx, &package, &target, now)?;
+                let prepared = match proof {
+                    Proof::Email => by_email,
+                    Proof::Demo => by_demo,
+                };
+                match prepared.insert(tx)? {
+                    Started::Live(user) => Ok(StartOutcome::Started(Box::new(prepared), user, proof, ended)),
+                    // The checks above read the same row in this write; a change here is a fault: roll back.
+                    Started::Gone | Started::Disabled => {
+                        Err(WriteError::Storage("the user of a package start changed in its write".into()))
+                    }
+                }
+            })
+            .map_err(storage)?;
+        match outcome {
+            StartOutcome::Refused(error) => Err(error),
+            StartOutcome::Started(prepared, user, proof, ended) => {
+                self.after_end(ended);
+                if proof == Proof::Email {
+                    self.throttle.fail(LimitClass::K, &ThrottleKey::User(args.user.to_string()));
+                }
+                Ok(prepared.answer(user))
+            }
+        }
+    }
+
+    /// The checks of R13 on the target `target` of a start of `package`, in the write `tx`, in their order; the proof.
+    fn start_checks_in(
+        &self,
+        tx: &Transaction<'_>,
+        target: &str,
+        package: &str,
+        grant: &SessionsGrant,
+        proof_email: Option<&str>,
+        request: &Request<'_>,
+    ) -> AuthResult<Proof> {
+        let found = start_target_in(tx, target).map_err(storage)?;
+        let Some(user) = found.filter(|user| !user.deleted) else { return Err(not_found()) };
+        if user.disabled {
+            return Err(user_disabled());
+        }
+        let settings = &self.settings;
+        if above_demo(settings, &user.role, user.superuser) || !grant.start.contains(&user.role) {
+            return Err(AuthError::new(
+                "invalid_target",
+                422,
+                "a package starts sessions only for a role of sessions.start that is not a manager role or the first role, and never for a superuser",
+            ));
+        }
+        if let Some(problem) = grant.role_problem(&settings.roles, &settings.manager_roles, &settings.first_role) {
+            return Err(AuthError::new("invalid_target", 422, problem));
+        }
+        // The email proof is of the user's email now: a proof of an email that the user no longer has proves nothing.
+        let current = user.email.as_deref().and_then(|email| names::email(email).ok());
+        let proof = if proof_email.is_some_and(|proved| current.as_deref() == Some(proved)) {
+            Proof::Email
+        } else if user.marker.as_deref() == Some(package) && grant.demo.is_some() {
+            Proof::Demo
+        } else {
+            return Err(proof_required());
+        };
+        if crate::mfa::enrolled_in(tx, target).map_err(storage)? {
+            return Err(AuthError::new("mfa_enrolled", 403, "the user has a second factor: a package cannot start a session of it"));
+        }
+        if OrgSettings::require_mfa_in(tx)? {
+            return Err(AuthError::new("mfa_required", 403, "the org requires a second factor: a package cannot start a session"));
+        }
+        // `password_change_required` (403) comes here when the state of a required password change exists (F7).
+        self.secure_transport(request)?;
+        Ok(proof)
+    }
+
+    /// The cap of R21 in `tx`: while the user `target` has `auth.packageSessions.maxPerUser` live sessions of `package`
+    /// or more, the oldest (by `created_at`) ends with the reason `replaced`, so that the new one fits.
+    fn cap_in(&self, tx: &Transaction<'_>, package: &str, target: &str, now: i64) -> Result<Ended, WriteError> {
+        let live: i64 = tx.query_row(
+            "SELECT count(*) FROM _sessions WHERE kind = 'package' AND package = ?1 AND user = ?2 AND ended_at IS NULL",
+            params![package, target],
+            |row| row.get(0),
+        )?;
+        let over = live - i64::from(self.settings.package_sessions_max_per_user) + 1;
+        let mut ended = Vec::new();
+        if over <= 0 {
+            return Ok(ended);
+        }
+        let oldest: Vec<String> = {
+            let mut statement = tx.prepare(
+                "SELECT id FROM _sessions WHERE kind = 'package' AND package = ?1 AND user = ?2 AND ended_at IS NULL \
+                 ORDER BY created_at, seq LIMIT ?3",
+            )?;
+            statement.query_map(params![package, target, over], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for id in oldest {
+            ended.extend(self.ended_in(tx, Which::One(&id), "replaced", now)?);
+        }
+        Ok(ended)
     }
 
     /// The check of a new demo user of `role`: `invalid_target` for a superuser, a manager role or `auth.firstRole`.

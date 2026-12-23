@@ -4,15 +4,16 @@
 //! An email-proof code gets the auth normal form of its email (`invalid_email` otherwise) and the class K counts of auth
 //! before the pool makes it; the pool then stores it and this service mails it with the app mail (`mail.sendsPerMinute`
 //! applies). A redeem in a route call checks class T of the client address first, and a wrong code of an email-proof code
-//! counts there. `ensure` hands the request to the auth service on a blocking thread, with the proof of the call. `start`
-//! comes in a later task; until then it is `unavailable_here`.
+//! counts there. `ensure` and `start` hand the request to the auth service on a blocking thread, with the proof of the
+//! call; `start` uses only a proof of the package of the call.
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use ferrobase_auth::http::address::limit_key;
-use ferrobase_auth::package_sessions::{EnsureArgs, ProvedEmail};
+use ferrobase_auth::package_sessions::{EnsureArgs, ProvedEmail, StartArgs};
+use ferrobase_auth::service::Request;
 use ferrobase_auth::sessions::Which;
 use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
 use ferrobase_auth::{Actor, Auth, AuthError};
@@ -68,11 +69,6 @@ fn mail_refusal(refused: AppMailRefusal) -> SessionsRefusal {
     SessionsRefusal { code: refused.code, status, message: refused.message }
 }
 
-fn not_yet(what: &str) -> SessionsFuture {
-    let message = format!("{what} is not available on this server yet");
-    Box::pin(std::future::ready(Err(SessionsRefusal { code: "unavailable_here", status: 400, message })))
-}
-
 impl AppSessions for PackageSessionsService {
     fn code_check(&self, _package: &PackageName, ip: IpAddr, email: &str) -> Result<String, SessionsRefusal> {
         let auth = self.auth()?;
@@ -126,8 +122,58 @@ impl AppSessions for PackageSessionsService {
         })
     }
 
-    fn start(&self, _request: StartRequest) -> SessionsFuture {
-        not_yet("ctx.auth.sessions.start")
+    fn start_check(&self, reason: &str, ttl_ms: Option<i64>) -> Result<(), SessionsRefusal> {
+        let auth = self.auth()?;
+        ferrobase_auth::package_sessions::check_reason(reason).map_err(refusal_of)?;
+        match ttl_ms {
+            Some(ttl) => ferrobase_auth::package_sessions::check_ttl(auth.settings(), ttl).map_err(refusal_of),
+            None => Ok(()),
+        }
+    }
+
+    fn start(&self, request: StartRequest) -> SessionsFuture {
+        let auth = self.auth.clone();
+        Box::pin(async move {
+            let Some(grant) = request.grant.clone() else {
+                let message = format!("ctx.auth.sessions.start needs the capability sessions of the package {}", request.package);
+                return Err(SessionsRefusal { code: "capability_missing", status: 403, message });
+            };
+            let auth = auth.upgrade().ok_or_else(stopping)?;
+            let browser = request.client.browser;
+            let started = ferrobase_log::spawn_blocking(move || {
+                // Only the proof of this package counts: a proof of another package proves nothing here.
+                let proof_email = request.proof.as_ref().filter(|proof| proof.package == request.package).map(|proof| proof.email.as_str());
+                let client = &request.client;
+                let http = Request { ip: client.ip, user_agent: &client.user_agent, browser: client.browser };
+                auth.package_start(StartArgs {
+                    package: &request.package,
+                    grant: &grant,
+                    proof_email,
+                    user: &request.user,
+                    reason: &request.reason,
+                    ttl_ms: request.ttl_ms,
+                    request: &http,
+                })
+            })
+            .await;
+            match started {
+                Ok(Ok(mut answer)) => {
+                    // A browser gets its refresh token only in the cookie that Rust sets, never in the body (R15).
+                    if browser {
+                        answer.refresh_token = None;
+                    }
+                    serde_json::to_value(&answer).map_err(|error| {
+                        tracing::error!(%error, "the answer of a start of server code is not JSON");
+                        SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() }
+                    })
+                }
+                Ok(Err(error)) => Err(refusal_of(error)),
+                Err(error) => {
+                    tracing::error!(%error, "a start of server code did not run");
+                    Err(SessionsRefusal { code: "server_error", status: 500, message: "the request could not be served".to_string() })
+                }
+            }
+        })
     }
 
     fn end_started(&self, session: String) -> Pin<Box<dyn Future<Output = ()> + Send>> {

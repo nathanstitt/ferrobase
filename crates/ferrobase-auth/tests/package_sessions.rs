@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use ferrobase_auth::{
     AuthResult,
     http::{LimitedKinds, ROUTES, StepUp, guard::BODY_LIMIT},
-    package_sessions::{EnsureArgs, Ensured, Proof, ProvedEmail, check_reason},
-    service::{Actor, SessionAnswer},
-    test_support::{HttpClient, Reply, SettingsPatch, TestAuth, TestUser},
+    package_sessions::{EnsureArgs, Ensured, Proof, ProvedEmail, StartArgs, check_reason},
+    service::{Actor, Request, SessionAnswer},
+    test_support::{HttpClient, NewTestUser, Reply, SettingsPatch, TestAuth, TestUser},
 };
-use ferrobase_data::PackageName;
-use ferrobase_data::grants::SessionsGrant;
+use ferrobase_data::grants::{DemoGrant, SessionsGrant};
+use ferrobase_data::{Clock as _, PackageName};
 use serde_json::{Value, json};
 
 /// The error code of `reply`; empty for an answer with no JSON error (such as 204).
@@ -785,4 +785,321 @@ async fn ensure_of_a_taken_sign_in_name_is_conflict() {
     assert_eq!((refused.code, refused.status), ("conflict", 409), "{}", refused.message);
     assert!(ids_of_email(&auth, "taken@example.test").is_empty(), "no user row");
     assert!(created_events(&auth).is_empty(), "no event");
+}
+
+/// The grant `sessions` of the start tests: sessions of `guest`, and demo starts with no ceiling.
+fn start_grant() -> SessionsGrant {
+    SessionsGrant { start: vec!["guest".to_string()], create: None, demo: Some(DemoGrant { max_starts_per_hour: None }) }
+}
+
+/// One call of `start`: the package, the grant, the proved email, the user, the reason, the ttl and the request.
+struct StartCall {
+    package: &'static str,
+    grant: SessionsGrant,
+    proof_email: Option<String>,
+    user: String,
+    reason: String,
+    ttl_ms: Option<i64>,
+    ip: std::net::IpAddr,
+    browser: bool,
+}
+
+impl StartCall {
+    /// A native start of `demo` for `user` with the start grant and a proof of `email` (in its normal form).
+    fn proved(user: &TestUser) -> StartCall {
+        let proof = ferrobase_auth::names::email(&user.email).expect("an email");
+        StartCall { proof_email: Some(proof), ..StartCall::bare(&user.id) }
+    }
+
+    /// A native start of `demo` for the user `id` with the start grant and no proof.
+    fn bare(id: &str) -> StartCall {
+        StartCall {
+            package: "demo",
+            grant: start_grant(),
+            proof_email: None,
+            user: id.to_string(),
+            reason: "the demo".to_string(),
+            ttl_ms: None,
+            ip: std::net::IpAddr::from([192, 0, 2, 1]),
+            browser: false,
+        }
+    }
+
+    /// [`ferrobase_auth::service::Auth::package_start`] of this call, on the current thread.
+    fn run(&self, auth: &ferrobase_auth::Auth) -> AuthResult<SessionAnswer> {
+        let package = PackageName::parse(self.package).expect("a package name");
+        let request = Request { ip: self.ip, user_agent: "start-browser/1.0", browser: self.browser };
+        let args = StartArgs {
+            package: &package,
+            grant: &self.grant,
+            proof_email: self.proof_email.as_deref(),
+            user: &self.user,
+            reason: &self.reason,
+            ttl_ms: self.ttl_ms,
+            request: &request,
+        };
+        auth.package_start(args)
+    }
+
+    /// This call on a blocking thread.
+    async fn on(self, auth: &TestAuth) -> AuthResult<SessionAnswer> {
+        let service = auth.auth().clone();
+        ferrobase_spawn::spawn_blocking(move || self.run(&service)).await.expect("the call ends")
+    }
+}
+
+/// One SQL statement on the auth tables, as a system write (the test sets the state of a target); `?1` is `id`, when
+/// the statement has it.
+fn exec(auth: &TestAuth, sql: &'static str, id: &str) {
+    let id = id.to_string();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            if sql.contains("?1") {
+                tx.execute(sql, [&id])?;
+            } else {
+                tx.execute(sql, [])?;
+            }
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+}
+
+/// The ids of the package sessions of the user `id`, as (id, ended reason).
+fn package_rows(auth: &TestAuth, id: &str) -> Vec<(String, Option<String>)> {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            let mut statement = conn.prepare("SELECT id, ended_reason FROM _sessions WHERE user = ?1 AND kind = 'package' ORDER BY seq")?;
+            statement.query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        })
+        .expect("the sessions")
+}
+
+/// The settings of the start tests: the roles of the demo marker tests, and a plain-http public URL that is not local,
+/// so that a browser start is `insecure_transport`.
+fn start_settings() -> SettingsPatch {
+    demo_settings().set("http.publicUrl", "http://192.168.1.5:8080")
+}
+
+/// R13: one user breaks each check at once; each step removes one cause, in the order of R13, and the next refusal comes:
+/// `not_found` (deleted: a twin, because a delete cannot be undone), `user_disabled`, `invalid_target` (superuser; the manager role `admin`; the role `member`
+/// that is not in `start`), `proof_required` (no proof and no marker; the marker of another package; the marker with a
+/// grant with no `demo`), `mfa_enrolled`, `mfa_required`, `insecure_transport` (a browser on a plain-http public URL);
+/// then the start passes. No refusal writes a session row.
+#[tokio::test]
+async fn start_refusals_in_order() {
+    let auth = TestAuth::start(start_settings()).await;
+    // Another superuser, so that the target can stop being one.
+    auth.make_superuser().await;
+    let new = || NewTestUser { role: "admin".to_string(), superuser: true, disabled: true, ..NewTestUser::default() };
+    // A delete cannot be undone, so the first step is a twin of the target with each cause and the delete.
+    let deleted = auth.make_user_with(new()).await;
+    auth.enrol_totp(&deleted.id).await;
+    exec(&auth, "UPDATE users SET deleted = 1 WHERE id = ?1", &deleted.id);
+    let error = StartCall::proved(&deleted).on(&auth).await.expect_err("deleted");
+    assert_eq!((error.code, error.status), ("not_found", 404), "deleted");
+    assert!(package_rows(&auth, &deleted.id).is_empty(), "deleted: no session row");
+    let target = auth.make_user_with(new()).await;
+    let id = target.id.clone();
+    auth.enrol_totp(&id).await;
+    exec(&auth, "INSERT INTO _settings (key, value, updated_at) VALUES ('requireMfa', 'true', 0)", "");
+    let (held, kept) = (&auth, id.clone());
+    let refused = move |call: StartCall, what: &'static str| {
+        let kept = kept.clone();
+        async move {
+            let error = call.on(held).await.expect_err(what);
+            assert!(package_rows(held, &kept).is_empty(), "{what}: no session row");
+            (error.code, error.status)
+        }
+    };
+    let proved = || StartCall::proved(&target);
+    let bare = || StartCall::bare(&id);
+    assert_eq!(refused(proved(), "disabled").await, ("user_disabled", 403));
+    exec(&auth, "UPDATE users SET disabled = 0 WHERE id = ?1", &id);
+    assert_eq!(refused(proved(), "a superuser").await, ("invalid_target", 422));
+    exec(&auth, "UPDATE users SET superuser = 0 WHERE id = ?1", &id);
+    assert_eq!(refused(proved(), "the manager role admin").await, ("invalid_target", 422));
+    exec(&auth, "UPDATE users SET role = 'member' WHERE id = ?1", &id);
+    assert_eq!(refused(proved(), "a role not in start").await, ("invalid_target", 422));
+    exec(&auth, "UPDATE users SET role = 'guest' WHERE id = ?1", &id);
+    assert_eq!(refused(bare(), "no proof and no marker").await, ("proof_required", 403));
+    exec(&auth, "UPDATE users SET demo_package = 'other' WHERE id = ?1", &id);
+    assert_eq!(refused(bare(), "the marker of another package").await, ("proof_required", 403));
+    exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &id);
+    let no_demo = StartCall { grant: SessionsGrant { demo: None, ..start_grant() }, ..bare() };
+    assert_eq!(refused(no_demo, "the marker with a grant with no demo").await, ("proof_required", 403));
+    assert_eq!(refused(bare(), "a confirmed TOTP").await, ("mfa_enrolled", 403));
+    exec(&auth, "DELETE FROM _totp WHERE user = ?1", &id);
+    assert_eq!(refused(bare(), "requireMfa").await, ("mfa_required", 403));
+    exec(&auth, "DELETE FROM _settings WHERE key = 'requireMfa'", "");
+    let browser = StartCall { browser: true, ..bare() };
+    assert_eq!(refused(browser, "a browser on plain http").await, ("insecure_transport", 403));
+    let started = bare().on(&auth).await.expect("the start passes");
+    assert_eq!(package_rows(&auth, &id), [(started.session.id.clone(), None)], "one live row");
+    assert_eq!(row(&auth, &started.session.id).1, "demo", "a demo start");
+}
+
+/// A start with an email proof writes the row (kind `package`, package `demo`, the reason, method `email`, `proved_at`
+/// 0) and one event `session.package_start` with the actor `package:demo`; a native answer has a refresh token and the
+/// session kind `package`.
+#[tokio::test]
+async fn start_writes_the_row_and_event() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let user = auth.make_user("guest").await;
+    let answer = StartCall::proved(&user).on(&auth).await.expect("a start");
+    let id = answer.session.id.clone();
+    assert_eq!(row(&auth, &id), ("package".into(), "email".into(), Some("demo".into()), Some("the demo".into()), 0));
+    assert_eq!((answer.session.kind, answer.session.proved_at, answer.session.mfa), ("package", 0, false));
+    assert!(answer.refresh_token.as_deref().is_some_and(|token| token.starts_with("fb_rt_")), "a refresh token");
+    assert_eq!(answer.user.id, user.id);
+    let events: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.package_start").collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].actor.as_deref(), Some("package:demo"));
+    assert_eq!(events[0].detail, json!({"package": "demo", "reason": "the demo", "proof": "email"}));
+    assert_eq!((events[0].user.as_deref(), events[0].session.as_deref()), (Some(user.id.as_str()), Some(id.as_str())));
+    assert_eq!((events[0].ip.as_str(), events[0].user_agent.as_str()), ("192.0.2.0/24", "start-browser/1.0"));
+}
+
+/// The proof of `ANN@Example.com` (the normal form, as the proof slot keeps it) matches the user `ann@example.com`.
+#[tokio::test]
+async fn a_proof_of_another_case_matches() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let new = NewTestUser { role: "guest".to_string(), email: Some("ann@example.com".to_string()), ..NewTestUser::default() };
+    let user = auth.make_user_with(new).await;
+    let proof = ferrobase_auth::names::email("ANN@Example.com").expect("an email");
+    let answer = StartCall { proof_email: Some(proof), ..StartCall::bare(&user.id) }.on(&auth).await.expect("a start");
+    assert_eq!(row(&auth, &answer.session.id).1, "email");
+}
+
+/// A proof of `ann@example.com`, then the user's email changes to `bob@example.com`: the start is `proof_required`.
+#[tokio::test]
+async fn a_proof_of_the_old_email_is_refused() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let new = NewTestUser { role: "guest".to_string(), email: Some("ann@example.com".to_string()), ..NewTestUser::default() };
+    let user = auth.make_user_with(new).await;
+    let call = || StartCall { proof_email: Some("ann@example.com".to_string()), ..StartCall::bare(&user.id) };
+    exec(&auth, "UPDATE _credentials SET email = 'bob@example.com' WHERE user = ?1", &user.id);
+    exec(&auth, "UPDATE users SET email = 'bob@example.com' WHERE id = ?1", &user.id);
+    let refused = call().on(&auth).await.expect_err("the old email");
+    assert_eq!(refused.code, "proof_required");
+    assert!(package_rows(&auth, &user.id).is_empty());
+    // The twin: the proof of the new email passes.
+    let proved = StartCall { proof_email: Some("bob@example.com".to_string()), ..StartCall::bare(&user.id) };
+    assert!(proved.on(&auth).await.is_ok());
+}
+
+/// The `expires_at` of the session row `id`.
+fn expires_at(auth: &TestAuth, id: &str) -> i64 {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT expires_at FROM _sessions WHERE id = ?1", [&id], |row| row.get(0)))
+        .expect("the session row")
+}
+
+/// R14: a ttl under 300000 ms and over `auth.sessionMaxDays` is `invalid_request`; a ttl of 300000 gives `expires_at` =
+/// now + 300000; no ttl gives now + `auth.sessionMaxDays`.
+#[tokio::test]
+async fn ttl_bounds() {
+    let auth = TestAuth::start(demo_settings().set("auth.sessionMaxDays", "2").set("auth.sessionIdleDays", "1")).await;
+    let user = auth.make_user("guest").await;
+    let max = 2 * 24 * 60 * 60 * 1000;
+    for ttl in [299_999, max + 1, -1] {
+        let refused = StartCall { ttl_ms: Some(ttl), ..StartCall::proved(&user) }.on(&auth).await.expect_err("a ttl out of bounds");
+        assert_eq!((refused.code, refused.status), ("invalid_request", 400), "ttl {ttl}");
+    }
+    assert!(package_rows(&auth, &user.id).is_empty());
+    let now = auth.clock().now_ms();
+    let short = StartCall { ttl_ms: Some(300_000), ..StartCall::proved(&user) }.on(&auth).await.expect("5 minutes");
+    assert_eq!(expires_at(&auth, &short.session.id), now + 300_000);
+    let longest = StartCall { ttl_ms: Some(max), ..StartCall::proved(&user) }.on(&auth).await.expect("sessionMaxDays");
+    assert_eq!(expires_at(&auth, &longest.session.id), now + max);
+    let normal = StartCall::proved(&user).on(&auth).await.expect("no ttl");
+    assert_eq!(expires_at(&auth, &normal.session.id), now + max);
+}
+
+/// R21: with `auth.packageSessions.maxPerUser` 2, the third start ends the first (reason `replaced`) and the other two
+/// stay live. A session of the same user and another package is not counted and stays live.
+#[tokio::test]
+async fn the_cap_ends_the_oldest() {
+    let auth = TestAuth::start(demo_settings().set("auth.packageSessions.maxPerUser", "2")).await;
+    let user = auth.make_user("guest").await;
+    let other = StartCall { package: "other", ..StartCall::bare(&user.id) };
+    exec(&auth, "UPDATE users SET demo_package = 'other' WHERE id = ?1", &user.id);
+    let kept = other.on(&auth).await.expect("a session of package other").session.id;
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        ids.push(StartCall::proved(&user).on(&auth).await.unwrap_or_else(|error| panic!("start {n}: {error:?}")).session.id);
+    }
+    let rows: std::collections::BTreeMap<String, Option<String>> = package_rows(&auth, &user.id).into_iter().collect();
+    let expected: std::collections::BTreeMap<String, Option<String>> =
+        [(kept, None), (ids[0].clone(), Some("replaced".to_string())), (ids[1].clone(), None), (ids[2].clone(), None)]
+            .into_iter()
+            .collect();
+    assert_eq!(rows, expected);
+}
+
+/// Class K of the starts: 10 email-proof starts of one target pass and the 11th is `rate_limited`. Demo starts of one
+/// target from different addresses are not limited by the target (11 pass), but by the grant ceiling
+/// `maxStartsPerHour: 3` (the 4th is `rate_limited`). One address passes 30 starts and ensures in sum; the 31st is
+/// `rate_limited`.
+#[tokio::test]
+async fn limits_of_class_k() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let address = |n: u8| std::net::IpAddr::from([198, 51, 100, n]);
+    let target = auth.make_user("guest").await;
+    for n in 0..10u8 {
+        let call = StartCall { ip: address(n), ..StartCall::proved(&target) };
+        call.on(&auth).await.unwrap_or_else(|error| panic!("email start {n}: {error:?}"));
+    }
+    let limited = StartCall { ip: address(10), ..StartCall::proved(&target) }.on(&auth).await.expect_err("the 11th of one target");
+    assert_eq!((limited.code, limited.status), ("rate_limited", 429));
+    let demo = auth.make_user("guest").await;
+    exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &demo.id);
+    for n in 0..11u8 {
+        let call = StartCall { ip: address(20 + n), ..StartCall::bare(&demo.id) };
+        call.on(&auth).await.unwrap_or_else(|error| panic!("demo start {n}: {error:?}"));
+    }
+    let capped = auth.make_user("guest").await;
+    exec(&auth, "UPDATE users SET demo_package = 'demo' WHERE id = ?1", &capped.id);
+    let ceiling = SessionsGrant { demo: Some(DemoGrant { max_starts_per_hour: Some(3) }), ..start_grant() };
+    for n in 0..3u8 {
+        let call = StartCall { ip: address(40 + n), grant: ceiling.clone(), ..StartCall::bare(&capped.id) };
+        call.on(&auth).await.unwrap_or_else(|error| panic!("ceiling start {n}: {error:?}"));
+    }
+    let over = StartCall { ip: address(43), grant: ceiling, ..StartCall::bare(&capped.id) }.on(&auth).await.expect_err("the 4th");
+    assert_eq!(over.code, "rate_limited", "{}", over.message);
+    // One address: 15 demo starts and 15 ensures pass, the 31st request is `rate_limited`.
+    let one = std::net::IpAddr::from([203, 0, 113, 1]);
+    let member = auth.make_user("member").await;
+    for n in 0..15 {
+        StartCall { ip: one, ..StartCall::bare(&demo.id) }.on(&auth).await.unwrap_or_else(|error| panic!("start {n}: {error:?}"));
+        let ensure = EnsureCall { ip: one, ..EnsureCall::proved(&member.email) };
+        ensure.on(&auth).await.unwrap_or_else(|error| panic!("ensure {n}: {error:?}"));
+    }
+    let limited = StartCall { ip: one, ..StartCall::bare(&demo.id) }.on(&auth).await.expect_err("the 31st of one address");
+    assert_eq!(limited.code, "rate_limited");
+}
+
+/// Two threads that start for one user at once make two sessions: two rows, two ids.
+#[tokio::test]
+async fn parallel_starts_are_separate() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let user = auth.make_user("guest").await;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            let (service, barrier, call) = (auth.auth().clone(), barrier.clone(), StartCall::proved(&user));
+            ferrobase_spawn::spawn_blocking(move || {
+                barrier.wait();
+                call.run(&service)
+            })
+        })
+        .collect();
+    let mut answered = BTreeSet::new();
+    for call in calls {
+        answered.insert(call.await.expect("the call ends").expect("a start").session.id);
+    }
+    let rows: BTreeSet<String> = package_rows(&auth, &user.id).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(answered.len(), 2, "two ids");
+    assert_eq!(rows, answered, "two rows");
 }

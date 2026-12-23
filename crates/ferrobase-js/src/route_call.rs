@@ -272,7 +272,7 @@ impl HeadSlot {
     }
 
     /// True while the call may still answer.
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         matches!(*self.state(), HeadState::Open(_))
     }
 }

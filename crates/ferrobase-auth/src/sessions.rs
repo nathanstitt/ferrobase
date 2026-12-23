@@ -120,11 +120,8 @@ pub(crate) enum Grant {
     /// no refresh token; its one access token lives to the session's end.
     Impersonation,
     /// The route of a package starts a session of the kind `package` for a user with this proof (the package-sessions
-    /// design). The session has a refresh token (R3) and no step-up proof (`proved_at` is 0).
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "`ctx.auth.sessions.start` (Task 8 of the package-sessions plan) builds it in the binary")
-    )]
+    /// design). The session has a refresh token (R3) and no step-up proof (`proved_at` is 0). Only
+    /// `package_sessions.rs` builds it (and the test support).
     PackageStart(package_sessions::Proof),
 }
 
@@ -398,7 +395,7 @@ pub(crate) fn invalid_credentials() -> AuthError {
     AuthError::new("invalid_credentials", 401, "the name or the password is wrong")
 }
 
-fn user_disabled() -> AuthError {
+pub(crate) fn user_disabled() -> AuthError {
     AuthError::new("user_disabled", 403, "the user is disabled")
 }
 
@@ -860,8 +857,16 @@ impl Auth {
             (token, exp, exp)
         } else {
             let (token, exp) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
-            let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
-            (token, exp, now.saturating_add(max_ms))
+            let max_ms = package_sessions::max_session_ms(&self.settings);
+            // The ttl of a package start (R14): the smaller of now + ttl and the absolute limit.
+            let life = match (grant, new.package.and_then(|start| start.ttl_ms)) {
+                (Grant::PackageStart(_), Some(ttl)) => {
+                    package_sessions::check_ttl(&self.settings, ttl)?;
+                    ttl.min(max_ms)
+                }
+                _ => max_ms,
+            };
+            (token, exp, now.saturating_add(life))
         };
         // The method of a package session is its proof (decision D1), whatever the caller gave.
         let method = match grant {
@@ -1512,9 +1517,6 @@ fn package_of(grant: Grant, new: &NewSession<'_>) -> AuthResult<Option<(String, 
     match (grant, new.package) {
         (Grant::PackageStart(_), Some(start)) if is_package && !new.mfa && !start.package.is_empty() => {
             package_sessions::check_reason(start.reason)?;
-            if start.ttl_ms.is_some() {
-                return Err(AuthError::storage("the life of a package session is not taken yet"));
-            }
             Ok(Some((start.package.to_string(), start.reason.to_string())))
         }
         (Grant::PackageStart(_), _) => Err(AuthError::storage("a package start needs the kind package, a package and no second factor")),
@@ -1581,20 +1583,20 @@ mod tests {
         package_of(grant, &new).map_err(|error| error.code.to_string())
     }
 
-    /// `package_of` refuses each mix that is not a whole package start: a second factor, an empty package name, a ttl
-    /// (until it is taken), the kind `package` from another grant, and a package start of another kind. The positive
-    /// controls: a whole package start, and a sign-in of kind `user`.
+    /// `package_of` refuses each mix that is not a whole package start: a second factor, an empty package name, the kind
+    /// `package` from another grant, and a package start of another kind. The positive controls: a whole package start
+    /// (also with a ttl), and a sign-in of kind `user`.
     #[test]
     fn package_of_refuses_each_wrong_mix() {
         let start = |package| Some(PackageStart { package, reason: "r", ttl_ms: None });
         let grant = Grant::PackageStart(Proof::Email);
         assert_eq!(check(grant, SessionKind::Package, false, start("demo")), Ok(Some(("demo".into(), "r".into()))), "the control");
-        assert_eq!(check(Grant::FirstFactorDone, SessionKind::User, false, None), Ok(None), "a sign-in");
         let ttl = Some(PackageStart { package: "demo", reason: "r", ttl_ms: Some(300_000) });
+        assert_eq!(check(grant, SessionKind::Package, false, ttl), Ok(Some(("demo".into(), "r".into()))), "a start with a ttl");
+        assert_eq!(check(Grant::FirstFactorDone, SessionKind::User, false, None), Ok(None), "a sign-in");
         let refused = [
             ("mfa true", check(grant, SessionKind::Package, true, start("demo"))),
             ("an empty package name", check(grant, SessionKind::Package, false, start(""))),
-            ("ttl_ms Some", check(grant, SessionKind::Package, false, ttl)),
             ("no package", check(grant, SessionKind::Package, false, None)),
             ("kind package from a sign-in", check(Grant::FirstFactorDone, SessionKind::Package, false, start("demo"))),
             ("kind package with no package from a sign-in", check(Grant::FirstFactorDone, SessionKind::Package, false, None)),

@@ -53,6 +53,69 @@ routes.post('/ensure-in-transaction', async (request, ctx) => {
     })
 }, { public: true })
 
+// A redeem, then `ctx.auth.sessions.start` of `user` two times in the same call: the first answer and the code of the
+// second.
+routes.post('/start-twice', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    return answer(async () => {
+        await codes.redeem({ id, code, purpose: 'signin' })
+        const first = await ctx.auth.sessions.start(user, { reason: 'first' })
+        try {
+            await ctx.auth.sessions.start(user, { reason: 'second' })
+            return { first, second: 'started' }
+        } catch (error) {
+            return { first, second: (error as { code?: string }).code }
+        }
+    })
+}, { public: true })
+
+// A redeem, then `ctx.auth.sessions.start` inside a transaction of `ctx.admin.db`.
+routes.post('/start-in-transaction', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    return answer(async () => {
+        await codes.redeem({ id, code, purpose: 'signin' })
+        return await ctx.admin.db.transaction(async () => ctx.auth.sessions.start(user, { reason: 'r' }))
+    })
+}, { public: true })
+
+// A stream route that answers first and calls `ctx.auth.sessions.start` in the body: the body is `head:` and the code of
+// the throw. The stream pulls its first chunk when it is made, so the start waits for the second pull: the client reads
+// it after the head went out.
+routes.post('/start-after-respond', async (request, ctx) => {
+    const { id, code, user } = await request.json()
+    await codes.redeem({ id, code, purpose: 'signin' })
+    let step = 0
+    const stream = new ReadableStream({
+        async pull(controller) {
+            step += 1
+            if (step === 1) {
+                controller.enqueue(new TextEncoder().encode('head:'))
+                return
+            }
+            if (step > 2) {
+                controller.close()
+                return
+            }
+            try {
+                await ctx.auth.sessions.start(user, { reason: 'r' })
+                controller.enqueue(new TextEncoder().encode('started'))
+            } catch (error) {
+                controller.enqueue(new TextEncoder().encode(`${(error as { code?: string }).code}`))
+            }
+        },
+    })
+    return new Response(stream)
+}, { public: true, stream: true })
+
+// `ctx.auth.sessions.start` in an rpc call: the code of the throw, or the answer.
+rpc.define('demo.start', async (args: { user: string }, ctx) => {
+    try {
+        return { ok: await ctx.auth.sessions.start(args.user, { reason: 'r' }) }
+    } catch (error) {
+        return { code: (error as { code?: string }).code }
+    }
+})
+
 // `ctx.auth.users.ensure` in an rpc call: the code of the throw, or the answer.
 rpc.define('demo.ensure', async (args: { email: string }, ctx) => {
     try {

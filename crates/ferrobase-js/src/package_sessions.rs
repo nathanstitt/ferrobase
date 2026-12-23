@@ -99,7 +99,6 @@ impl RouteSessionSlot {
 
     /// Marks a start in flight. `conflict` when the call started (or starts) a session already; `unavailable_here` when
     /// the answer went out.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the start of Task 8 calls it"))]
     pub(crate) fn begin(&self) -> Result<(), &'static str> {
         let mut state = self.state();
         match *state {
@@ -112,8 +111,16 @@ impl RouteSessionSlot {
         }
     }
 
+    /// Gives the slot back after a start in flight that wrote no session row, so that the call may start again. A slot
+    /// that is not in flight stays as it is.
+    pub(crate) fn abort(&self) {
+        let mut state = self.state();
+        if matches!(*state, SlotState::Starting) {
+            *state = SlotState::Empty;
+        }
+    }
+
     /// Keeps the session of the start in flight. When the slot was closed first, the session comes back, for its end.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the start of Task 8 calls it"))]
     pub(crate) fn finish(&self, started: StartedSession) -> Result<(), StartedSession> {
         let mut state = self.state();
         match *state {
@@ -253,7 +260,16 @@ pub trait AppSessions: Send + Sync {
     /// `ctx.auth.users.ensure`.
     fn ensure(&self, request: EnsureRequest) -> SessionsFuture;
 
-    /// `ctx.auth.sessions.start`.
+    /// The checks of the options of `ctx.auth.sessions.start` that need no write: the reason and the ttl
+    /// (`invalid_request`). The host runs them before it takes the session slot of the call.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a check.
+    fn start_check(&self, reason: &str, ttl_ms: Option<i64>) -> Result<(), SessionsRefusal>;
+
+    /// `ctx.auth.sessions.start`: the session answer as JSON, with `session.id`. A refusal wrote no session row, except
+    /// a `server_error`, after which the host takes no other start in the call.
     fn start(&self, request: StartRequest) -> SessionsFuture;
 
     /// Ends the session `session` that a route call started and that no answer carries (reason `route_failed`).
@@ -365,6 +381,92 @@ pub(crate) fn prepare_ensure(text: &str, context: &SideContext, taken: Taken) ->
     }))
 }
 
+/// The names that a request of `auth.sessions.start` may have.
+const START_NAMES: [&str; 5] = ["op", "h", "user", "reason", "ttlMs"];
+
+/// The checks of `ctx.auth.sessions.start` (side kind `auth.sessions.start`, R13) in the host, in order:
+/// `unavailable_here` (not a route call, a listener call or a seed, no session slot, the head of the answer went out
+/// already, or no sessions service; the side requests refuse a transaction and a hook before this), the grant
+/// `sessions` of the package of the call (`capability_missing`), the names and types of the request and the checks of
+/// [`AppSessions::start_check`] (`invalid_request`), then the session slot of the call (`conflict` for a second start).
+/// The package, the client, the grant and the email proof come from the call, never from the text of the request.
+pub(crate) fn prepare_start(text: &str, context: &SideContext, taken: Taken) -> Result<SideWork, String> {
+    let name = "ctx.auth.sessions.start";
+    let route = context.route.as_ref().filter(|_| context.listener.is_none() && context.seed.is_none());
+    let Some((route, http)) = route.and_then(|route| route.http.as_ref().map(|http| (route, http))) else {
+        return Err(unavailable_here(format!("{name} works only in a route call")));
+    };
+    if !context.head.is_open() {
+        return Err(unavailable_here(format!("{name} works only before the route answers")));
+    }
+    let Some(service) = context.sessions.clone() else {
+        return Err(unavailable_here(format!("{name} needs a server")));
+    };
+    let Some(package) = context.fetch.package.clone() else {
+        return Err(unavailable_here(format!("{name} works only in the call of a package")));
+    };
+    let Some(grant) = context.fetch.grants.sessions.clone() else {
+        return Err(error_message("capability_missing", &format!("{name} needs the capability sessions of the package {package}")));
+    };
+    let invalid = |message: &str| error_message("invalid_request", &format!("{name}: {message}"));
+    let Some(serde_json::Value::Object(json)) = serde_json::from_str::<serde_json::Value>(text).ok() else {
+        return Err(invalid("a request is a JSON object"));
+    };
+    if let Some(field) = json.keys().find(|field| !START_NAMES.contains(&field.as_str())) {
+        let cut: String = field.chars().take(64).collect();
+        return Err(error_message("invalid_request", &format!("{cut} is not an option of {name}")));
+    }
+    let Some(serde_json::Value::String(user)) = json.get("user") else { return Err(invalid("userId must be a string")) };
+    let Some(serde_json::Value::String(reason)) = json.get("reason") else { return Err(invalid("reason must be a string")) };
+    let ttl_ms = match json.get("ttlMs") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_i64().ok_or_else(|| invalid("ttlMs must be a whole number of milliseconds"))?),
+    };
+    service.start_check(reason, ttl_ms).map_err(|refusal| error_message(refusal.code, &refusal.message))?;
+    let permit = taken.ok_or_else(|| {
+        error_message("limit_exceeded", &format!("a call has too many requests in flight: wait for one to end before {name}"))
+    })?;
+    // One start for each route call (R15): a second is `conflict`, also while the first is in flight.
+    http.begin().map_err(|code| error_message(code, &format!("{name} starts one session for each route call")))?;
+    let request = StartRequest {
+        package,
+        client: http.client().clone(),
+        grant: Some(grant),
+        proof: route.proof.get(),
+        user: user.clone(),
+        reason: reason.clone(),
+        ttl_ms,
+    };
+    let work = service.start(request);
+    let slot = http.clone();
+    Ok(Box::pin(async move {
+        let _held = permit;
+        match work.await {
+            Ok(answer) => {
+                let Some(id) = answer["session"]["id"].as_str().map(str::to_string) else {
+                    // An answer with no session id: the slot stays taken, so the call starts nothing more.
+                    return error_message("server_error", "the start answered no session");
+                };
+                match slot.finish(StartedSession { id, cookie: None }) {
+                    Ok(()) => answer.to_string(),
+                    // The answer of the route went out before the start ended: no answer carries the session, so it ends.
+                    Err(back) => {
+                        service.end_started(back.id).await;
+                        error_message("server_error", "the route answered before the session started")
+                    }
+                }
+            }
+            Err(refusal) => {
+                // A refusal wrote no row, so the call may start again; after a fault it is not known, so it may not.
+                if refusal.code != "server_error" {
+                    slot.abort();
+                }
+                error_message(refusal.code, &refusal.message)
+            }
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +489,19 @@ mod tests {
         assert_eq!(slot.close().map(|session| session.id), Some("s1".to_string()));
         assert_eq!(slot.begin(), Err("unavailable_here"), "the answer went out");
         assert!(slot.close().is_none());
+    }
+
+    /// A start that wrote no row gives the slot back; an abort of a slot that is not in flight changes nothing.
+    #[test]
+    fn an_abort_gives_the_slot_back_only_in_flight() {
+        let slot = RouteSessionSlot::new(client());
+        assert_eq!(slot.begin(), Ok(()));
+        slot.abort();
+        assert_eq!(slot.begin(), Ok(()), "the call may start again");
+        assert!(slot.finish(started("s3")).is_ok());
+        slot.abort();
+        assert_eq!(slot.begin(), Err("conflict"), "a started session stays");
+        assert_eq!(slot.close().map(|session| session.id), Some("s3".to_string()));
     }
 
     #[test]

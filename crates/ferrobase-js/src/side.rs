@@ -76,6 +76,9 @@ pub(crate) enum SideKind {
     /// `ctx.auth.users.ensure` (the package-sessions design, R12): the user of an email that the call proved, or a new
     /// one. Served only in a route call, outside a transaction.
     AuthUsersEnsure,
+    /// `ctx.auth.sessions.start` (the package-sessions design, R13): a session of the kind `package`. Served only in a
+    /// route call, outside a transaction, before the answer, one time for each call.
+    AuthSessionsStart,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -129,6 +132,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "listener.frame" => Some(SideKind::ListenerFrame),
         "auth.events" => Some(SideKind::AuthEvents),
         "auth.users.ensure" => Some(SideKind::AuthUsersEnsure),
+        "auth.sessions.start" => Some(SideKind::AuthSessionsStart),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -172,6 +176,7 @@ impl SideKind {
             SideKind::ListenerFrame => "listener.frame",
             SideKind::AuthEvents => "auth.events",
             SideKind::AuthUsersEnsure => "auth.users.ensure",
+            SideKind::AuthSessionsStart => "auth.sessions.start",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -209,6 +214,7 @@ impl SideKind {
                 | SideKind::ListenerFrame
                 | SideKind::AuthEvents
                 | SideKind::AuthUsersEnsure
+                | SideKind::AuthSessionsStart
         )
     }
 
@@ -224,6 +230,7 @@ impl SideKind {
                 | SideKind::MailSend
                 | SideKind::AuthEvents
                 | SideKind::AuthUsersEnsure
+                | SideKind::AuthSessionsStart
                 | SideKind::PushSend
                 | SideKind::FilesPut
                 | SideKind::FilesGet
@@ -263,8 +270,8 @@ impl SideKind {
             // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
-            // An ensure writes through the single writer, which an open transaction of the call holds (R11).
-            SideKind::AuthUsersEnsure => true,
+            // An ensure and a start write through the single writer, which an open transaction of the call holds (R11).
+            SideKind::AuthUsersEnsure | SideKind::AuthSessionsStart => true,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing | SideKind::TestProof => false,
         }
@@ -665,6 +672,10 @@ impl Side {
                 Err(answer) => self.answer_now(request, answer),
             },
             Some(SideKind::AuthUsersEnsure) => match crate::package_sessions::prepare_ensure(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthSessionsStart) => match crate::package_sessions::prepare_start(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },

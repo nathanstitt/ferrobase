@@ -147,6 +147,7 @@ fn settings_env_names() {
         ("auth.app.link", "FERROBASE_AUTH_APP_LINK"),
         ("auth.throttle.packageSessions", "FERROBASE_AUTH_THROTTLE_PACKAGE_SESSIONS"),
         ("auth.throttle.packageCodesPerEmail", "FERROBASE_AUTH_THROTTLE_PACKAGE_CODES_PER_EMAIL"),
+        ("auth.packageSessions.maxPerUser", "FERROBASE_AUTH_PACKAGE_SESSIONS_MAX_PER_USER"),
     ];
     let keys: Vec<&str> = AuthSettings::KEYS.iter().map(|key| key.key).collect();
     assert_eq!(keys, expected.iter().map(|(key, _)| *key).collect::<Vec<_>>());
@@ -216,6 +217,7 @@ fn settings_defaults() {
         (50, "auth.app.link", ""),
         (51, "auth.throttle.packageSessions", "30"),
         (52, "auth.throttle.packageCodesPerEmail", "5"),
+        (53, "auth.packageSessions.maxPerUser", "1000"),
     ];
     let listed: std::collections::BTreeSet<&str> = rows.iter().map(|(_, key, _)| *key).collect();
     let keys: std::collections::BTreeSet<&str> = AuthSettings::KEYS.iter().map(|setting| setting.key).collect();
@@ -247,7 +249,7 @@ fn settings_defaults() {
         [s.throttle_account_failures, s.throttle_address_failures, s.throttle_window_minutes, s.throttle_mails_per_hour],
         [10, 30, 15, 3]
     );
-    assert_eq!([s.throttle_package_sessions, s.throttle_package_codes_per_email], [30, 5]);
+    assert_eq!([s.throttle_package_sessions, s.throttle_package_codes_per_email, s.package_sessions_max_per_user], [30, 5, 1000]);
     assert_eq!([s.reset_minutes, s.verify_hours, s.email_change_minutes, s.invite_days], [30, 24, 30, 7]);
     assert!(!s.otp_enabled && s.impersonation_notice);
     assert_eq!([s.otp_minutes, s.mfa_verify_minutes, s.mfa_enrol_minutes, s.step_up_minutes, s.impersonation_minutes], [10, 5, 15, 10, 60]);

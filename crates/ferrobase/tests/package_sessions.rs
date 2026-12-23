@@ -128,6 +128,12 @@ impl Scene {
     /// One request to a route of the app from a loopback peer with no bearer; the answer must be 200 (each route
     /// catches each throw). The JSON body.
     async fn call(&self, method: &str, path: &str, body: &Value) -> Value {
+        let text = self.call_text(method, path, body).await;
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("the body {text:?} is not JSON: {error}"))
+    }
+
+    /// As [`Scene::call`], the body as text.
+    async fn call_text(&self, method: &str, path: &str, body: &Value) -> String {
         let mut request = axum::http::Request::builder()
             .method(method)
             .uri(format!("/api/demo{path}"))
@@ -140,7 +146,7 @@ impl Scene {
         let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
         let text = String::from_utf8_lossy(&bytes).into_owned();
         assert_eq!(status, 200, "{text}");
-        serde_json::from_str(&text).unwrap_or_else(|error| panic!("the body {text:?} is not JSON: {error}"))
+        text
     }
 
     async fn issue(&self, options: &Value) -> Value {
@@ -415,4 +421,77 @@ async fn ensure_after_redeem_in_one_route() {
     let body = bare.proved_body("ann@example.com", "ann@example.com").await;
     let refused = bare.call("POST", "/ensure-after-redeem", &body).await;
     assert_eq!(refused["code"], "capability_missing", "no grant: {refused}");
+}
+
+impl Scene {
+    /// The body of a route that redeems a new email-proof code of the email of `user` and then starts a session of it.
+    async fn start_body(&self, user: &ferrobase_auth::test_support::TestUser) -> Value {
+        let id = self.issue_proof(&user.email).await;
+        json!({ "id": id, "code": self.last_code(), "user": user.id })
+    }
+
+    /// The package sessions of the user `id`, as (id, ended reason).
+    fn package_rows(&self, id: &str) -> Vec<(String, Option<String>)> {
+        let id = id.to_string();
+        self.auth
+            .database()
+            .auth_read(move |conn| {
+                let mut statement =
+                    conn.prepare("SELECT id, ended_reason FROM _sessions WHERE user = ?1 AND kind = 'package' ORDER BY seq")?;
+                statement.query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+            })
+            .unwrap()
+    }
+
+    /// The function `name` of an rpc call of a member with `args`.
+    async fn rpc_value(&self, name: &str, args: Value) -> Value {
+        let found = self.pool.find_function(name).expect("the function");
+        let identity = ferrobase_js::RouteIdentity {
+            user: ferrobase_data::test_user(ferrobase_data::test_id("ann"), "member"),
+            scopes: None,
+            mark: None,
+            recheck: None,
+        };
+        let request =
+            ferrobase_js::rpc::RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-rpc".to_string(), identity };
+        let limits =
+            ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
+    }
+}
+
+/// R15: a route that redeems an email-proof code and calls `ctx.auth.sessions.start` two times: the first answers the
+/// session (kind `package`, a refresh token for a request with no `Origin`), the second throws `conflict`, and the first
+/// session is live.
+#[tokio::test]
+async fn one_start_per_call() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let body = scene.start_body(&user).await;
+    let answer = scene.call("POST", "/start-twice", &body).await;
+    let first = &answer["ok"]["first"];
+    assert_eq!(answer["ok"]["second"], "conflict", "{answer}");
+    assert_eq!(first["session"]["kind"], "package", "{answer}");
+    assert!(first["refreshToken"].as_str().is_some_and(|token| token.starts_with("fb_rt_")), "{answer}");
+    assert_eq!(first["user"]["id"], user.id.as_str());
+    let id = first["session"]["id"].as_str().unwrap_or_else(|| panic!("an id: {answer}")).to_string();
+    assert_eq!(scene.package_rows(&user.id), [(id, None)], "one live session");
+}
+
+/// R11: `ctx.auth.sessions.start` is `unavailable_here` in an rpc call, inside a transaction of `ctx.admin.db`, and
+/// in the body of a stream route after the head went out. None of them writes a session. The twin: the same proof in a
+/// plain route starts (`one_start_per_call`).
+#[tokio::test]
+async fn start_is_refused_outside_a_route() {
+    let scene = Scene::with_sessions(Some(guest_grant())).await;
+    let user = scene.auth.make_user("guest").await;
+    let rpc = scene.rpc_value("demo.start", json!({ "user": user.id })).await;
+    assert_eq!(rpc, json!({ "code": "unavailable_here" }), "in an rpc call");
+    let body = scene.start_body(&user).await;
+    let refused = scene.call("POST", "/start-in-transaction", &body).await;
+    assert_eq!(refused["code"], "unavailable_here", "in a transaction: {refused}");
+    let body = scene.start_body(&user).await;
+    let streamed = scene.call_text("POST", "/start-after-respond", &body).await;
+    assert_eq!(streamed, "head:unavailable_here", "after the head");
+    assert!(scene.package_rows(&user.id).is_empty(), "no session");
 }

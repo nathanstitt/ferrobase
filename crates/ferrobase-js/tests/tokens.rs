@@ -1000,6 +1000,10 @@ impl AppSessions for RecordingSessions {
         Box::pin(std::future::ready(Err(unavailable())))
     }
 
+    fn start_check(&self, _reason: &str, _ttl_ms: Option<i64>) -> Result<(), SessionsRefusal> {
+        Err(unavailable())
+    }
+
     fn start(&self, _request: StartRequest) -> SessionsFuture {
         Box::pin(std::future::ready(Err(unavailable())))
     }
