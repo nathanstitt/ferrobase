@@ -132,6 +132,8 @@ fn a_node_modules_script_with_no_flow_keeps_its_bytes() {
         ("new.js", "function C() {}\nconst T = 1, x = 2;\nmodule.exports = new C<T>(x);\n"),
         ("async.js", "const async = 1, T = 2, x = 3;\nmodule.exports = async<T>(x);\n"),
         ("tag.js", "const tag = 1, T = 2;\nmodule.exports = tag<T>`s`;\n"),
+        ("opt.js", "const a = { b: 1 }, T = 2, x = 3;\nmodule.exports = a?.b<T>(x);\n"),
+        ("opt2.js", "const a = { b: { c: 1 } }, T = 2, x = 3;\nmodule.exports = a?.b.c<T>(x);\n"),
         ("cond.js", "const a = 1, b = 2;\nmodule.exports = a ? (b) : c => c;\n"),
         ("m.mjs", "export const a = { b: 1 };\n"),
         ("c.cjs", "module.exports = { b: 1 };\n"),
@@ -172,6 +174,8 @@ fn type_arguments_in_a_flow_file_with_no_flow_comment_fail() {
         "const n: number = 1;\nmodule.exports = f<T>(n);\n",
         "const n: number = 1;\nmodule.exports = new Map<string, number>();\n",
         "const n: number = 1;\nmodule.exports = tag<T>`s`;\n",
+        "const n: number = 1;\nmodule.exports = a?.b<T>(n);\n",
+        "const n: number = 1;\nmodule.exports = a?.b.c<T>(n);\n",
         "const n: number = 1;\nmodule.exports = <C<T> />;\n",
     ] {
         let id = "/a/node_modules/typed-args/index.js";

@@ -449,7 +449,7 @@ pub(crate) enum FlowFinding {
 ///
 /// Flow that is also plain JavaScript with another meaning (the decision follows SWC's Flow parse, and Babel's reading
 /// with no `@flow` comment where the two differ):
-/// - `f<T>(x)`, `new C<T>(x)`, `async<T>(x)`, ``tag<T>`s` ``: type arguments to SWC, two comparisons to Babel (its Flow
+/// - `f<T>(x)`, `a?.b<T>(x)`, `new C<T>(x)`, `async<T>(x)`, ``tag<T>`s` ``: type arguments to SWC, two comparisons to Babel (its Flow
 ///   rules for them need the pragma). They do not count as Flow; in a file with Flow they are an error
 ///   ([`needs_flow_strip_by_parse`]). The type arguments of a JSX element (`<C<T> />`, which Babel refuses with no
 ///   pragma) are treated the same way.
@@ -579,9 +579,16 @@ impl swc_ecma_visit::Visit for FlowNodes {
         self.flow |= node.optional;
         node.visit_children_with(self);
     }
-    // The type arguments of these four are also plain JavaScript (see `flow_finding`): their place is kept, and the
+    // The type arguments of these are also plain JavaScript (see `flow_finding`): their place is kept, and the
     // visit goes on in the other parts only.
     fn visit_call_expr(&mut self, node: &swc_ecma_ast::CallExpr) {
+        self.type_arguments(node.type_args.as_deref());
+        node.callee.visit_with(self);
+        node.args.visit_with(self);
+    }
+    // An optional-chain call (`a?.b<T>(x)` is `(a?.b < T) > x` in plain JavaScript). `a?.<T>(x)`, which is no plain
+    // JavaScript, is recorded the same way: alone, it goes to Rolldown, which fails on it.
+    fn visit_opt_call(&mut self, node: &swc_ecma_ast::OptCall) {
         self.type_arguments(node.type_args.as_deref());
         node.callee.visit_with(self);
         node.args.visit_with(self);
@@ -1358,7 +1365,6 @@ mod tests {
             "declare export function f(): void;\n",
             "declare module.exports: { a: number };\n",
             "const b = (a: any);\n",
-            "const r = a?.<T>(x);\n",
             "enum E {A, B}\n",
             "component Foo(x: number) { return x }\n",
         ] {
@@ -1379,6 +1385,9 @@ mod tests {
             "const r = async<T>(x);\n",
             "const r = tag<T>`s`;\n",
             "const r = <C<T> />;\n",
+            "const r = a?.b<T>(x);\n",
+            "const r = a?.b.c<T>(x);\n",
+            "const r = a?.<T>(x);\n",
             "const r = a ? (b) : c => c;\n",
             "const = ;\n",
             "type\nT = 1;\n",
