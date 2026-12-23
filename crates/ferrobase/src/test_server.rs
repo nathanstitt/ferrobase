@@ -1408,9 +1408,10 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 /// for the user that has the email (404 `not_found` for none; with `"cookie": true` the refresh cookie too). Plan test-e2e,
 /// Task 5: `/_test/mail` `{"to"?, "kind"?}` answers `{"mails": [...], "dropped": [...]}`, `/_test/push` `{}` answers
 /// `{"pushes": [...]}`, `/_test/stats` `{}` answers `{"openSockets": n, "droppedMails": n}`, and `/_test/record`
-/// `{"op", "collection", "id"?, "data"?}` reads or writes one record with full authority. A body of these four that does not read is 400 `bad_request`. A body over 1 MiB
-/// is 413. Each route is behind [`control_guard`]. `port` is the port that the server listens on, and `token` the control
-/// token of the process, which each request sends in [`CONTROL_HEADER`].
+/// `{"op", "collection", "id"?, "data"?}` reads or writes one record with full authority. A body of these four that does
+/// not read is 400 `bad_request`. A body over 1 MiB is 413. Each route is behind [`control_guard`]. `port` is the port
+/// that the server listens on, and `token` the control token of the process, which each request sends in
+/// [`CONTROL_HEADER`].
 pub fn control_router(control: Arc<dyn Control>, port: u16, token: ControlToken) -> Router {
     let routes = control_routes().into_iter().fold(Router::new(), |router, (path, route)| router.route(path, route));
     routes
@@ -1623,10 +1624,10 @@ struct MailBody {
 /// `"dropped": [{to, kind, reason}]` (plan test-e2e, Task 5c) are the mails that auth did not send and that no error
 /// reports, the last [`MAIL_KEPT`], the oldest first, with the same filters. `reason` is `throttled` (a limit of class M,
 /// only when the throttles count: `--set test.throttles=on` or a reset with `"throttles": true`), `unknown_target` (R13
-/// or R22 for an address that no user can take, a request that named no valid address, or R15 of a user with no address:
-/// the route sends no mail and its answer does not show it), `queue_full`, `lookup_bound` (R22 got no task) or
-/// `render_failed` ([`ferrobase_auth::mail::DropReason`]). `to` is the normal form of the address, or null when there is
-/// none. A reset empties them too.
+/// or R22 for an address that no user can take, a request that named no valid address, or R15, R41 or R45 of a user with
+/// no address: the route sends no mail and its answer does not show it), `queue_full`, `lookup_bound` (R22 got no task),
+/// `render_failed` or `failed` (the lookup of R13 or R22 after the answer failed) ([`ferrobase_auth::mail::DropReason`]).
+/// `to` is the normal form of the address, or null when there is none. A reset empties them too.
 async fn mail(State(control): State<Arc<dyn Control>>, Body(body): Body<MailBody>) -> Response {
     let MailBody { to, kind, settle } = body;
     if [&to, &kind].into_iter().flatten().any(|filter| filter.len() > MAIL_FILTER_MAX) {

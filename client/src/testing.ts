@@ -176,13 +176,15 @@ export interface DroppedMail {
  * Why auth did not send a mail:
  * - `throttled`: a limit of class M (spec 14.2); only when the throttles count.
  * - `unknown_target`: no user can take the mail. A password reset or a sign-in code for an address of no user, a request
- *   that named no valid address, or an email verification of a user with no address (`to` is `null` for the last two).
- *   The route sends no mail, and its answer does not show it.
+ *   that named no valid address, or an email verification, a new invite or a manager's reset link (with `sendMail` and
+ *   no `sendTo`) of a user with no address (`to` is `null` for all but the first). The route sends no mail, and its
+ *   answer does not show it.
  * - `queue_full`: the mail queue of auth was full.
  * - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
  * - `render_failed`: the mail templates did not render the mail.
+ * - `failed`: the lookup of a password reset or a sign-in code request failed after the answer (a storage error).
  */
-export const DROP_REASONS = ['throttled', 'unknown_target', 'queue_full', 'lookup_bound', 'render_failed'] as const
+export const DROP_REASONS = ['throttled', 'unknown_target', 'queue_full', 'lookup_bound', 'render_failed', 'failed'] as const
 
 /** One of {@link DROP_REASONS}. */
 export type DropReason = (typeof DROP_REASONS)[number]
@@ -469,7 +471,10 @@ function isDroppedMail(value: unknown): value is DroppedMail {
 /** The answer of `/_test/mail`: both lists, each item checked; another answer throws. */
 function mailAnswerOf(answer: unknown): { mails: CapturedMail[]; dropped: DroppedMail[] } {
     const path = '/_test/mail'
-    return { mails: itemsOf(path, listOf(path, answer, 'mails'), isMail), dropped: itemsOf(path, listOf(path, answer, 'dropped'), isDroppedMail) }
+    return {
+        mails: itemsOf(path, listOf(path, answer, 'mails'), isMail),
+        dropped: itemsOf(path, listOf(path, answer, 'dropped'), isDroppedMail),
+    }
 }
 
 function isPush(value: unknown): value is CapturedPush {
