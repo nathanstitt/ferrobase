@@ -830,8 +830,10 @@ impl swc_ecma_visit::Visit for UntypedFields {
 /// class field with no value and no decorator is removed (the rule of the Flow strip, [`BabelFlowClassFields`]), so a
 /// value that a parent class sets survives. Metro's Babel removes such a field in every file, also with no Flow
 /// (checked with `@react-native/babel-preset` 0.88.0: `class A extends B { x; }` keeps the `x` that `B` sets; a field
-/// `x = undefined;` stays). The scope is [`is_node_modules_script`] of `file`, the module as the app shows it: app and
-/// package source keep the standard field, and Rolldown's TypeScript transform reads a `.ts` file. `None`, with no
+/// `x = undefined;` stays). The scope is [`is_node_modules_script`] of `file`, the module as the app shows it: app
+/// source keeps the standard field, and Rolldown's TypeScript transform reads a `.ts` file. Package source installed
+/// in `node_modules` (a client package's companion) keeps it too: the caller does not call this for such a module
+/// (`native::untyped_fields`, `native::web_transforms`). `None`, with no
 /// reprint, when the file has no such field or does not parse as JavaScript with JSX (then Rolldown reports its own
 /// error). With `maps`, the map of the step. The other comments of the file stay, but a comment attached to a removed
 /// field (`/** @type {X} */ x;`, `x; // note`) is dropped: SWC prints a comment only next to a node it prints, where

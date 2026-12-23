@@ -191,6 +191,48 @@ fn assert_web_serves_notes(out: &Path, manifest: &serde_json::Value) {
     assert!(!list.is_empty() && list.iter().all(|name| **name != entry), "the list is in {list:?}, the entry is {entry}");
 }
 
+/// Writes a client package's companion `@acme/notes-client` in `node_modules` of `root` and a plain package `plainfields`,
+/// each with a class field with no value, and a route `app/fields.tsx` that imports both. Gives the client package.
+fn write_fields_packages(root: &Path) -> ClientPackage {
+    let companion = root.join("node_modules/@acme/notes-client");
+    write(&companion, "package.json", "{\"name\": \"@acme/notes-client\", \"version\": \"1.0.0\", \"main\": \"lib.js\"}");
+    write(&companion, "lib.js", "export class P { pkgSourceField; marker = 'MARKER_PKG_SOURCE' }\n");
+    write(root, "node_modules/plainfields/package.json", "{\"name\": \"plainfields\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    write(root, "node_modules/plainfields/index.js", "export class Q { plainOnlyField; marker = 'MARKER_PLAIN' }\n");
+    write(
+        root,
+        "app/fields.tsx",
+        "import { P } from '@acme/notes-client'\nimport { Q } from 'plainfields'\nexport default function Fields() { return String([new P().marker, new Q().marker]) }\n",
+    );
+    let dir = companion.canonicalize().unwrap();
+    ClientPackage { companion: Some("@acme/notes-client".into()), ..extra(&dir) }
+}
+
+/// The class-field rule of Metro's Babel is for third-party scripts of `node_modules`: package source installed there
+/// (a client package's companion) keeps its standard fields, as the app's own source does.
+fn assert_fields(code: &str) {
+    assert!(code.contains("MARKER_PKG_SOURCE") && code.contains("MARKER_PLAIN"), "the packages are not in the output");
+    assert!(code.contains("pkgSourceField"), "the field of package source was removed");
+    assert!(!code.contains("plainOnlyField"), "the field of the plain package is in the output");
+}
+
+#[tokio::test]
+async fn a_companion_in_node_modules_keeps_its_fields_on_the_web() {
+    let fixture = web_app();
+    let package = write_fields_packages(&fixture.root);
+    let (out, _) = web(&fixture.root, vec![package]).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let code: String = texts(out.path()).into_iter().filter(|(name, _)| name.ends_with(".js")).map(|(_, text)| text).collect();
+    assert_fields(&code);
+}
+
+#[tokio::test]
+async fn a_companion_in_node_modules_keeps_its_fields_on_native() {
+    let fixture = native_app();
+    let package = write_fields_packages(&fixture.root);
+    let (_out, _, code) = native(&fixture.root, Platform::Ios, vec![package]).await.unwrap_or_else(|errors| panic!("{errors:#?}"));
+    assert_fields(&code);
+}
+
 /// B3, Q3: a settings component resolves with the platform files of each build: `.web` on the web, `.ios` before
 /// `.native` on iOS, `.native` on Android.
 #[tokio::test]

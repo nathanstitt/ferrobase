@@ -340,9 +340,14 @@ const TEST_APP: &str = "/a";
 /// # Errors
 ///
 /// A `BuildError::NativeTransform` of the step that failed.
+///
+/// The module is not app or package source of a client package (no package is known), so a plain script of
+/// `node_modules` gets the class-field rule.
 #[doc(hidden)]
 pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
-    native::module_transforms(id, code, worklets_version, || sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id)))
+    native::module_transforms(id, code, worklets_version, false, || {
+        sources::display(std::path::Path::new(TEST_APP), std::path::Path::new(id))
+    })
 }
 
 /// The results of a script with the Oxc pre-check and with the SWC path alone ([`precheck_comparison_for_tests`]).
@@ -370,7 +375,7 @@ pub fn precheck_comparison_for_tests(app: &std::path::Path, id: &str, code: &str
     use native::precheck::ScriptText;
     let file = || sources::display(app, std::path::Path::new(id));
     let results = |script: &ScriptText<'_>| {
-        let native = native::module_transforms_of(id, script, None, file);
+        let native = native::module_transforms_of(id, script, None, false, file);
         let web = native::swc::needs_flow_strip_on_web(id, script, file);
         (format!("{native:?}"), format!("{web:?}"))
     };
@@ -403,7 +408,9 @@ pub fn native_source_transforms_for_tests(
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
     let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
-    let code = native::source_transforms(Some(&step), id, code, worklets_version, || sources::display(app, std::path::Path::new(id)))?;
+    let is_source = react_compiler::is_source(app, &react_compiler::source_packages(app, &[])?, id);
+    let file = || sources::display(app, std::path::Path::new(id));
+    let code = native::source_transforms(Some(&step), id, code, worklets_version, is_source, file)?;
     Ok((code, step.finish().0))
 }
 
