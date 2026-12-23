@@ -4,7 +4,7 @@
 //! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
 //! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
@@ -426,6 +426,13 @@ struct State {
     route_stream: usize,
     /// The id of the next place.
     next_place: u64,
+    /// The number of the next caller of `place`: callers of a class get their places in this order when a raised call
+    /// waits (`held`).
+    next_arrival: u64,
+    /// The arrival numbers of the raised calls (more than one place) of each class that wait because their places are
+    /// not free. A later caller of that class waits behind the first of them, so lighter calls cannot take its places
+    /// one at a time for ever; an earlier caller does not wait for it.
+    held: [BTreeSet<u64>; 6],
     /// The places whose call has not started (no `Started` event seen yet): their slot and class.
     unstarted: HashMap<u64, (usize, Class)>,
     /// The places that the end of their thread counted at the head of their class (`thread_ended`): the call takes the
@@ -596,6 +603,8 @@ impl Threads {
                 listener: 0,
                 route_stream: 0,
                 next_place: 0,
+                next_arrival: 0,
+                held: Default::default(),
                 unstarted: HashMap::new(),
                 reserved: HashSet::new(),
                 closed: false,
@@ -873,6 +882,8 @@ struct Waiting<'a> {
     shared: &'a Shared,
     class: Class,
     head: bool,
+    /// The arrival number of a raised call that holds its class (`State::held`); the drop gives it back.
+    held: Option<u64>,
 }
 
 impl<'a> Waiting<'a> {
@@ -883,7 +894,15 @@ impl<'a> Waiting<'a> {
         } else {
             state.waiting += 1;
         }
-        Waiting { shared, class, head }
+        Waiting { shared, class, head, held: None }
+    }
+
+    /// Holds the class for the raised caller of arrival number `arrival`: later callers of the class wait behind it.
+    fn hold(&mut self, state: &mut State, arrival: u64) {
+        if self.held.is_none() {
+            state.held[self.class.index()].insert(arrival);
+            self.held = Some(arrival);
+        }
     }
 }
 
@@ -896,6 +915,11 @@ impl Drop for Waiting<'_> {
                 *head = head.saturating_sub(1);
             } else {
                 state.waiting = state.waiting.saturating_sub(1);
+            }
+            // A raised caller that took its place, or whose wait ended (its limit, a cancel, the end of the pool),
+            // lets the later callers of its class go; the notify below wakes them.
+            if let Some(arrival) = self.held {
+                state.held[self.class.index()].remove(&arrival);
             }
         }
         // A call at the head that took its place lets the others try again.
@@ -988,7 +1012,9 @@ pub(crate) async fn place_of_memory(shared: &Arc<Shared>, class: Class, generati
 
 /// Waits for a place of `class` for the caller `waiting`, when it is counted already. A caller at the head of its
 /// class (a call whose thread ended before it started) goes before each other caller of that class; a caller of the
-/// other class does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
+/// other class does not wait for it. A raised caller (more than one place) whose places are not free holds its class:
+/// each caller of that class that came after it waits until it has its places or leaves its wait; a caller that came
+/// before it does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
 /// helper does not run; while callers wait, that helper itself tries again (`restart`).
 async fn wait_for_place<'a>(
     shared: &'a Arc<Shared>,
@@ -1000,6 +1026,7 @@ async fn wait_for_place<'a>(
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     let weight = threads.weight(memory);
+    let mut arrival: Option<u64> = None;
     loop {
         let notified = threads.changed.notified();
         let mut notified = std::pin::pin!(notified);
@@ -1009,7 +1036,19 @@ async fn wait_for_place<'a>(
             if state.closed {
                 return PlaceWait::Closed;
             }
-            if (head || state.head[class.index()] == 0)
+            let arrival = match arrival {
+                Some(arrival) => arrival,
+                None => {
+                    let next = state.next_arrival;
+                    state.next_arrival += 1;
+                    *arrival.insert(next)
+                }
+            };
+            // Arrival order in a class: a caller waits behind the calls at the head of its class and behind a raised
+            // call of its class that came first and waits for its places (`State::held`).
+            let in_order =
+                head || (state.head[class.index()] == 0 && state.held[class.index()].first().is_none_or(|first| *first >= arrival));
+            if in_order
                 && let Some(slot) = threads.choose(&state, class, only, weight)
                 && let Some(thread) = state.slots[slot].thread.clone()
             {
@@ -1043,8 +1082,12 @@ async fn wait_for_place<'a>(
                 shared.changes.bump();
                 return PlaceWait::Place(Place { shared: shared.clone(), id, slot, class, thread, generation, memory, weight });
             }
-            if waiting.is_none() {
-                waiting = Some(Waiting::count(shared, &mut state, class, false));
+            let waiter = waiting.get_or_insert_with(|| Waiting::count(shared, &mut state, class, false));
+            // A raised caller (more than one place) holds its class while it waits: else lighter callers that come
+            // later take each place that frees, and it never gets its places together. A caller at the head goes
+            // first anyway.
+            if weight > 1 && !head {
+                waiter.hold(&mut state, arrival);
             }
             let empty: Vec<usize> = state
                 .slots
@@ -1403,7 +1446,7 @@ impl Place {
                     let waiting = {
                         let mut state = shared.threads.state();
                         if state.reserved.remove(&self.id) {
-                            Waiting { shared: &shared, class, head: true }
+                            Waiting { shared: &shared, class, head: true, held: None }
                         } else {
                             Waiting::count(&shared, &mut state, class, true)
                         }

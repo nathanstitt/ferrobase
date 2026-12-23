@@ -137,6 +137,68 @@ fn a_raised_call_runs_on_a_thread_that_is_not_a_whole_number_of_places() {
     assert_eq!(routes.status(call), 200);
 }
 
+/// Places go in arrival order in a class: a raised route call that waits for its places holds the head of its class.
+/// A thread of 4 places is full of 4 normal route calls; a raised call of 3 places waits. One normal call ends, so 1
+/// place is free, which the raised call cannot use yet. A normal route call that comes later must not take that place:
+/// it waits behind the raised call. When 2 more normal calls end, the raised call starts, and the later call still
+/// waits (the thread is full again).
+#[test]
+fn a_later_normal_call_waits_behind_a_raised_call() {
+    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 4, "");
+    let pool = &routes.pool;
+    let normal: Vec<_> = ["a", "b", "c", "d"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
+    wait_for(pool, |counts| counts.shared_calls == 4);
+    let raised = routes.spawn_route("notes", "/big/raised");
+    wait_for(pool, |counts| counts.waiting_calls == 1);
+    let mut normal = normal.into_iter();
+    pool.open_for_tests("a");
+    assert_eq!(routes.status(normal.next().unwrap()), 200);
+    // The place of `a` is free, and only the raised call waits: it cannot take 1 place.
+    wait_for(pool, |counts| counts.shared_calls == 3 && counts.waiting_calls == 1);
+    let later = routes.spawn_route("crm", "/big/later");
+    wait_for(pool, |counts| counts.shared_calls + counts.waiting_calls == 5);
+    assert_eq!(
+        (pool.counts().shared_calls, pool.counts().waiting_calls),
+        (3, 2),
+        "the later normal call took the place that the raised call waits for"
+    );
+    pool.open_for_tests("b");
+    pool.open_for_tests("c");
+    pool.wait_for_requests_for_tests("wait:raised", 1);
+    assert_eq!((pool.counts().shared_calls, pool.counts().waiting_calls), (2, 1), "the raised call and `d` hold the thread");
+    assert!(!pool.requests_for_tests().contains(&"wait:later".to_string()), "the later call started before the raised call");
+    for gate in ["d", "raised", "later"] {
+        pool.open_for_tests(gate);
+    }
+    for call in normal.chain([raised, later]) {
+        assert_eq!(routes.status(call), 200);
+    }
+}
+
+/// A raised call that leaves its wait (its wait for a place ends) gives the head of its class back: a normal route
+/// call that comes later takes a free place at once.
+#[test]
+fn a_raised_call_that_stops_waiting_lets_the_later_calls_go() {
+    let routes = RoutePool::start(&[("notes", Some(3 * CALL_MEMORY)), ("crm", None)], 4, "");
+    let pool = &routes.pool;
+    let normal: Vec<_> = ["a", "b"].iter().map(|gate| routes.spawn_route("crm", &format!("/big/{gate}"))).collect();
+    wait_for(pool, |counts| counts.shared_calls == 2);
+    // 2 places are free; the raised call needs 3, and its wait ends at once.
+    match routes.answer(routes.spawn_route_waiting("notes", "/big/raised", Duration::ZERO)) {
+        ferrobase_js::RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (503, "server_busy")),
+        ferrobase_js::RouteResponse::Head { status, .. } => panic!("the raised call must not get 3 of 2 free places; it gave {status}"),
+    }
+    let later = routes.spawn_route("crm", "/big/later");
+    wait_for(pool, |counts| counts.shared_calls + counts.waiting_calls == 3);
+    assert_eq!((pool.counts().shared_calls, pool.counts().waiting_calls), (3, 0), "the later call must take a free place");
+    for gate in ["a", "b", "later"] {
+        pool.open_for_tests(gate);
+    }
+    for call in normal.into_iter().chain([later]) {
+        assert_eq!(routes.status(call), 200);
+    }
+}
+
 /// The route `/alloc` holds 30 MiB in one buffer.
 const ALLOC: &str = "routes.get('/alloc', () => { const held = new Uint8Array(30 * 1024 * 1024); held[held.length - 1] = 1; \
                      return new Response(String(held.length)) }, { public: true })";

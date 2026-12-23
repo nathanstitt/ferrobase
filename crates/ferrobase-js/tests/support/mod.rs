@@ -910,6 +910,12 @@ jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
     /// The route call `GET path` of the package `package` as a task. It waits for its place with no bound (a held
     /// timer), and no limit of the call comes.
     pub fn spawn_route(&self, package: &str, path: &str) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
+        self.spawn_route_waiting(package, path, HOUR)
+    }
+
+    /// As `spawn_route`, with the longest wait for a place `wait` (`Duration::ZERO`: the call takes a place at once or
+    /// gets `server_busy`).
+    pub fn spawn_route_waiting(&self, package: &str, path: &str, wait: Duration) -> tokio::task::JoinHandle<ferrobase_js::RouteResponse> {
         let matched = match self.pool.find_route(package, "GET", path) {
             ferrobase_js::RouteLookup::Found(found) => found,
             other => panic!("GET {path} of {package} finds no route: {other:?}"),
@@ -924,7 +930,7 @@ jobs.define('hold', async () => {{ await __test.wait('job'); return 'held' }})
             body: None,
             request_id: format!("request-{package}-{path}"),
         };
-        let limits = ferrobase_js::RouteLimits { call: HOUR, stream_call: HOUR, wait: HOUR };
+        let limits = ferrobase_js::RouteLimits { call: HOUR, stream_call: HOUR, wait };
         let pool = self.pool.clone();
         ferrobase_log::spawn_on(self.runtime.handle(), async move { pool.route(request, limits).await })
     }

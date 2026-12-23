@@ -364,9 +364,13 @@ other types are `Read`, `Fragment` (a brand: only the functions of `read` make o
   call never needs more places than a thread has.
 - A call of `m` bytes takes `ceil(m / call memory)` places of its shared thread. The pool and the engine of the thread
   count places with the same function (`call::places_of`). The slot choice needs that many free places, and each class
-  cap counts places. So the memory limits of the calls of a
-  thread together never pass the memory of the thread. A class that holds no place takes a call larger than its cap
-  alone, so such a call never waits for ever.
+  cap counts places. So the memory limits of the calls of a thread together never pass the memory of the thread. A
+  class that holds no place takes a call larger than its cap alone, so such a call never waits for ever.
+- Places go in arrival order in a class. A raised call (more than one place) whose places are not free holds its
+  class: each call of that class that comes after it waits until the raised call has its places or leaves its wait (its
+  `wait` limit, a cancel, the end of the pool). A call that came before it does not wait for it. A call at the head of
+  its class (its thread ended before it started) still goes first. So normal calls cannot take each free place one at
+  a time, and a raised call does not wait for ever behind them. The wait of a call keeps its limit.
 - The runtime of the call has the memory limit `m`, and the bytes that Rust holds for the call (the answers in the
   mailbox and the requests not answered) have the same limit. An idle runtime serves only a call of its own memory
   limit. A kept runtime holds the places of its memory.
