@@ -793,6 +793,13 @@ pub(crate) fn shut_down() -> DbError {
     error("server_busy", "the database shut down: the read has ended".into())
 }
 
+/// `storage` when the transaction of the read is gone: SQLite rolls a transaction back by itself after some failures of
+/// a statement (an I/O error, a full disk, no memory), so the read has no snapshot left and ends; else `None`.
+fn lost_snapshot(conn: &Connection) -> Option<DbError> {
+    conn.is_autocommit()
+        .then(|| DbError::from(&storage("a failure of SQLite rolled the read back: its snapshot is gone, and the read has ended")))
+}
+
 /// The error of a request after the end of the hold.
 fn expired() -> DbError {
     error("read_expired", "the read held its snapshot for its hold (holdMs): it has ended".into())
@@ -1096,6 +1103,10 @@ impl<'c> Session<'c, '_> {
         }
         if self.shared.dropped.load(Ordering::SeqCst) {
             return Err((ReadEnd::Ended, None));
+        }
+        // After a failure that rolled the transaction back: each later request would read outside the snapshot.
+        if let Some(error) = lost_snapshot(self.conn) {
+            return Err((ReadEnd::Failed(error), None));
         }
         let message = match self.task.real_end {
             Some(end) => match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
@@ -1422,6 +1433,18 @@ mod tests {
 
     fn timer() -> Arc<dyn HookTimer> {
         Arc::new(SystemTimer)
+    }
+
+    /// A read whose transaction is open keeps its snapshot; one whose transaction SQLite rolled back (here by hand, as
+    /// SQLite does after `SQLITE_FULL` or an I/O error) ends with `storage`.
+    #[test]
+    fn a_read_with_no_transaction_has_lost_its_snapshot() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("BEGIN DEFERRED").unwrap();
+        assert!(lost_snapshot(&conn).is_none(), "an open transaction");
+        conn.execute_batch("ROLLBACK").unwrap();
+        let error = lost_snapshot(&conn).expect("no transaction");
+        assert_eq!(error.code, "storage", "{error:?}");
     }
 
     /// The size of a member is the length of `"name":value,` as `serde_json` writes it: exact for a text and an
