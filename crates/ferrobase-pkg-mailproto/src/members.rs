@@ -11,7 +11,7 @@ use ferrobase_packages::package_data::{DataError, PackageData};
 
 use crate::model::MemberRole;
 use crate::route::{NormalAddress, normal_address};
-use crate::rows::{ADDRESSES, DOMAINS, GROUP_MEMBERS, MEMBERS, USERS, eq, find_all, find_in, text};
+use crate::rows::{ADDRESSES, DOMAINS, GROUP_MEMBERS, MEMBERS, USERS, eq, find_all, find_in, no_mail_user, text};
 
 /// The answer of [`send_as`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +25,8 @@ pub enum SendAs {
     },
     /// The user is only a `reader` of the mailbox of the address: a reader cannot send (spec 9.1).
     Reader,
-    /// Each other case: no such address, a group address, the catch-all, a guest, or a user who is not a member.
+    /// Each other case: no such address, a group address, the catch-all, a guest, a deleted user, or a user who is not a
+    /// member.
     Denied,
 }
 
@@ -72,14 +73,11 @@ pub(crate) fn group_users(data: &PackageData, groups: &[String]) -> Result<BTree
     Ok(users)
 }
 
-/// The core role of a guest.
-const GUEST: &str = "guest";
-
-/// The users of `users` whose role is `guest`.
-fn guests(data: &PackageData, users: &[String]) -> Result<BTreeSet<String>, DataError> {
+/// The users of `users` that are no users of mail: the guests and the deleted users ([`no_mail_user`]).
+fn no_mail_users(data: &PackageData, users: &[String]) -> Result<BTreeSet<String>, DataError> {
     Ok(find_in(data, USERS, "id", users)?
         .iter()
-        .filter(|row| text(row, "role") == Some(GUEST))
+        .filter(|row| no_mail_user(row))
         .filter_map(|row| text(row, "id"))
         .map(str::to_string)
         .collect())
@@ -87,8 +85,8 @@ fn guests(data: &PackageData, users: &[String]) -> Result<BTreeSet<String>, Data
 
 /// Each user of `mailbox`, one time, with the highest role of its direct rows and of its groups' rows (ruling 44), in
 /// user id order. A row with a role that is not known is not used. A guest is never a user of a mailbox (spec 11.3: a
-/// guest reads and writes nothing of a mailbox), whatever rows name it, so it is never a writer: the sweep deletes its
-/// drafts.
+/// guest reads and writes nothing of a mailbox), and a deleted user is none either (core spec 6a), whatever rows name
+/// them, so neither is ever a writer.
 ///
 /// # Errors
 /// The read errors of `data`.
@@ -112,17 +110,17 @@ pub fn mailbox_users(data: &PackageData, mailbox: &str) -> Result<Vec<(String, M
         }
     }
     let ids: Vec<String> = users.keys().cloned().collect();
-    let guests = guests(data, &ids)?;
-    Ok(users.into_iter().filter(|(user, _)| !guests.contains(user)).collect())
+    let out = no_mail_users(data, &ids)?;
+    Ok(users.into_iter().filter(|(user, _)| !out.contains(user)).collect())
 }
 
 /// Each mailbox of `user`, one time, with the highest role of the user's direct rows and of its groups' rows, in mailbox
-/// id order. A guest has none (spec 11.3).
+/// id order. A guest has none (spec 11.3), and a deleted user has none (core spec 6a).
 ///
 /// # Errors
 /// The read errors of `data`.
 pub fn user_mailboxes(data: &PackageData, user: &str) -> Result<Vec<(String, MemberRole)>, DataError> {
-    if !guests(data, &[user.to_string()])?.is_empty() {
+    if !no_mail_users(data, &[user.to_string()])?.is_empty() {
         return Ok(Vec::new());
     }
     let mut rows = find_all(data, MEMBERS, eq("user", user))?;
@@ -145,8 +143,8 @@ fn role_in(data: &PackageData, user: &str, mailbox: &str) -> Result<Option<Membe
 
 /// Whether `user` may send as `address` (spec 16, ruling 22): an address row of a mailbox where the user is an `owner` or
 /// a `member`. The whole address is made lower case and is looked up with an exact compare, so a stored local part with
-/// an upper-case letter never matches. A group address, the catch-all (`*`) and a guest are always `Denied`; a
-/// sub-address is not the base address.
+/// an upper-case letter never matches. A group address, the catch-all (`*`), a guest and a deleted user are always
+/// `Denied`; a sub-address is not the base address.
 ///
 /// # Errors
 /// The read errors of `data`.
@@ -156,9 +154,10 @@ pub fn send_as(data: &PackageData, user: &str, address: &str) -> Result<SendAs, 
     if local == "*" {
         return Ok(SendAs::Denied);
     }
-    // A guest never sends (spec 11.3: a guest has no mail), whatever rows name it.
+    // A guest never sends (spec 11.3: a guest has no mail), and a deleted user never sends (core spec 6a), whatever rows
+    // name them.
     let Some(account) = data.get(USERS, user)? else { return Ok(SendAs::Denied) };
-    if text(&account, "role") == Some(GUEST) {
+    if no_mail_user(&account) {
         return Ok(SendAs::Denied);
     }
     let Some(domain_row) = find_all(data, DOMAINS, eq("name", &domain))?.into_iter().next() else { return Ok(SendAs::Denied) };

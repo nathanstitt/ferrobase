@@ -45,8 +45,9 @@ fn notes_status(status: &Value) -> &Value {
     packages.iter().find(|entry| entry["package"] == "notes").unwrap_or_else(|| panic!("no notes: {status}"))
 }
 
-/// Reverses the migrations of `drive` in `data`. `drive` requires `notes` (it imports the emoji normalizer of `notes`),
-/// so a `down` of `notes` needs `drive` reversed first (`package_required_by`).
+/// Reverses each migration of `drive` in `data`. `drive` requires `notes` (it gives an entry to the slot `notes.cards`
+/// and imports the emoji normalizer of `notes`), so a `down` of `notes` is refused with `package_required_by` while
+/// `drive` has applied migrations.
 fn reverse_drive(app: &Path, data: &Path) {
     migrate("down", app, &["--data", text(data), "--package", "drive", "--to", "none"]).assert_code(0);
 }
@@ -588,9 +589,17 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(
         core_applied,
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
+        [
+            "0001_users.sql",
+            "0002_role.sql",
+            "0003_seq.sql",
+            "0004_users_auth.sql",
+            "0005_groups.sql",
+            "0006_app_passwords.sql",
+            "0007_users_deleted.sql"
+        ]
     );
-    // The example also has `drive` and its peer `dav`. `dav` comes first; `drive` needs `notes` too, so it comes last.
+    // The example also has `drive`, which comes after its peers `dav` and `notes` in the order.
     let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
     assert_eq!(listed, ["ferrobase", "dav", "notes", "drive"]);
     let notes = notes_status(&json);
@@ -622,8 +631,7 @@ fn status_shows_the_order() {
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     json.assert_code(0);
     let value = json.json();
-    // `drive` and its peer `dav` are packages of the example too; `crm` still comes after `notes`, and so does `drive`
-    // (it needs `notes`), after `crm` by name.
+    // `drive` and its peer `dav` are packages of the example too; `crm` and `drive` come after their peer `notes`.
     assert_eq!(value["order"], json!(["ferrobase", "dav", "notes", "crm", "drive"]), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
     assert_eq!(listed, ["ferrobase", "dav", "notes", "crm", "drive"]);
@@ -662,11 +670,11 @@ fn down_works_when_an_unrelated_package_fails_its_set_check() {
     let app = example_copy();
     let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
-    reverse_drive(app.path(), data.path());
     write_manifest(app.path(), "crm", &[("ghost", "*")]);
     let refused = migrate("generate", app.path(), &["--package", "notes", "--name", "x"]);
     refused.assert_code(1);
     assert!(refused.stderr.contains("ghost"), "{}", refused.stderr);
+    reverse_drive(app.path(), data.path());
     let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0004_search", "--json"]);
     reversed.assert_code(0);
     assert_eq!(reversed.json(), json!({"status": "reversed", "package": "notes", "reversed": ["0005_author_note_count.sql"]}));
@@ -707,8 +715,8 @@ fn the_connection_of_down_has_recursive_triggers_on() {
     let app = example_copy();
     let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
-    reverse_drive(app.path(), data.path());
     let file = data.path().join("db/data.sqlite");
+    reverse_drive(app.path(), data.path());
     let probe = |sql: &str| ferrobase_data::connection::open(&file).unwrap().execute_batch(sql).unwrap();
     probe(
         "CREATE TABLE probe (value INTEGER);

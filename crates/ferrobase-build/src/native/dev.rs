@@ -25,14 +25,17 @@ use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
-    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
-    entry::NativeEntry, maps, native_app_name, notice, plugin, swc, worklets_version,
+    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform,
+    assets::{self, NativeAsset},
+    bundler_options, dev_stubs,
+    entry::NativeEntry,
+    maps, native_app_name, notice, plugin, swc, worklets_version,
 };
 use crate::absorbed::{AbsorbedAliases, Side};
 use crate::client_packages::{ClientOwners, check_client_packages};
 use crate::dev::{
     ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
-    forget_deleted, joined, lock, page_change, sort_warning, with_delivery,
+    forget_deleted, forget_deleted_edges, joined, lock, page_change, sort_warning, with_delivery,
 };
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines, js_string};
@@ -299,7 +302,16 @@ impl DevNative {
     pub async fn change(&self, changes: &[FileChange]) -> NativeTask {
         let core = self.core.clone();
         let changes = changes.to_vec();
-        joined(ferrobase_spawn::spawn(async move { core.change(&changes).await })).await
+        joined(ferrobase_spawn::spawn(async move { core.change(&changes, None).await })).await
+    }
+
+    /// As [`DevNative::change`], after a check of the style modules (`scan`, from [`stale_style_entries`] of this
+    /// engine's [`DevNative::style_inputs`]): the start of the task takes its result for each entry that it checked, and
+    /// does not scan again (plan nb-g40, R6: one class scan for a batch).
+    pub async fn change_checked(&self, changes: &[FileChange], scan: StyleScan) -> NativeTask {
+        let core = self.core.clone();
+        let changes = changes.to_vec();
+        joined(ferrobase_spawn::spawn(async move { core.change(&changes, Some(&scan)).await })).await
     }
 
     /// Reads the routes again and builds everything in the same engine. Each registered client gets a reload.
@@ -368,7 +380,9 @@ impl DevNative {
     }
 
     /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
-    /// query. The session merges the changes of a batch with these (as `DevWeb::module_files`).
+    /// query. The session merges the changes of a batch with these (as `DevWeb::module_files`). It gives the engine a
+    /// changed path only when the path is one of these, a file of [`DevNative::asset_files`], or in [`DevNative::missing`]
+    /// (plan nb-g40, R1, R11, R12).
     #[must_use]
     pub fn module_files(&self) -> BTreeSet<PathBuf> {
         self.core
@@ -381,6 +395,33 @@ impl DevNative {
                 Path::new(file).is_absolute().then(|| PathBuf::from(file))
             })
             .collect()
+    }
+
+    /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3), as `DevWeb::missing`.
+    #[must_use]
+    pub fn missing(&self) -> crate::MissingSet {
+        lock(&self.core.findings.missing).set()
+    }
+
+    /// Says that the session dropped a change that it did not give the engine, as `DevWeb::note_dropped`.
+    pub fn note_dropped(&self) {
+        self.core.note_dropped();
+    }
+
+    /// The assets that the entry reaches after the last task (plan nb-g40, R12): a change of one of their files (a
+    /// scale file, which is no module) is work of the engine, which makes the asset module again.
+    #[must_use]
+    pub fn asset_files(&self) -> UsedAssets {
+        let record = lock(&self.core.assets);
+        UsedAssets { assets: record.used.values().cloned().collect(), platform: Some(self.core.platform) }
+    }
+
+    /// What [`stale_style_entries`] compares, for each CSS entry whose style module the engine keeps (plan nb-g40, R6):
+    /// a copy, so the caller can drop its lock of the engine before the scan.
+    #[must_use]
+    pub fn style_inputs(&self) -> StyleInputs {
+        let styles = lock(&self.core.styles);
+        StyleInputs(styles.iter().map(|(entry, styles)| (entry.clone(), styles.inputs_of_current())).collect())
     }
 
     /// How many times the lowering step ran for a whole chunk (for a test).
@@ -574,7 +615,12 @@ impl Core {
     }
 
     /// The body of [`DevNative::change`].
-    async fn change(&self, changes: &[FileChange]) -> NativeTask {
+    async fn change(&self, changes: &[FileChange], scan: Option<&StyleScan>) -> NativeTask {
+        let _turn = self.turn.lock().await;
+        self.begin(scan).await;
+        forget_deleted(&self.findings.missing, |path| lock(&self.entry).owners.canonical_forms(path), changes);
+        // After `begin`: the record of used assets and the module infos are of the last task, which has ended.
+        let changes = &self.with_asset_modules(changes);
         let changed: FxIndexMap<PathBuf, WatcherChangeKind> = changes
             .iter()
             .map(|change| {
@@ -586,17 +632,17 @@ impl Core {
                 (change.path.clone(), kind)
             })
             .collect();
-        let _turn = self.turn.lock().await;
-        self.begin().await;
         let deletes_a_module = changes
             .iter()
-            .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
+            .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some())
+            || self.deletes_a_watched_file(changes).await;
         // As `DevWeb::change`: the old imports of a deleted module leave the map of the import chain.
-        forget_deleted(&self.findings.resolved, changes);
+        forget_deleted_edges(&self.findings.resolved, changes);
+        self.clear_resolver_cache_if_dropped().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
         if !deletes_a_module {
-            return self.take_task().await;
+            return self.finish_change().await;
         }
         // As `DevWeb::change` (5d): the build after the HMR stage scans each changed file again as an entry, and a deleted
         // file cannot be resolved, so its result says nothing about the files (an editor's rename, a `git checkout`). It
@@ -612,7 +658,78 @@ impl Core {
             let _ = self.engine.wait_for_ongoing_bundle().await;
             self.settle().await;
         }
-        self.take_task().await
+        self.finish_change().await
+    }
+
+    /// The task of a change. After a good task, the failed imports of each importer that left the graph leave the record
+    /// (plan nb-g40, R3), as `DevWeb`'s: a module of the graph that the task built has no failed import. After a failed
+    /// task the graph can be partial, so the record stays as it is.
+    async fn finish_change(&self) -> NativeTask {
+        let task = self.take_task().await;
+        if task.build.is_ok() {
+            // The engine is asked with no lock of the record held.
+            let importers = lock(&self.findings.missing).importers();
+            let gone: BTreeSet<String> = importers
+                .into_iter()
+                .filter(|importer| {
+                    !self
+                        .engine
+                        .get_module_info(importer)
+                        .is_some_and(|info| info.is_entry || !info.importers.is_empty() || !info.dynamic_importers.is_empty())
+                })
+                .collect();
+            lock(&self.findings.missing).retain_importers(|importer, _| !gone.contains(importer));
+        }
+        task
+    }
+
+    /// `changes`, with an `Update` of the module of each used asset that a changed file belongs to (a scale file, which
+    /// `asset_module` reads and Rolldown does not load), so that Rolldown loads the module again (plan nb-g40, R12). A
+    /// changed file that is no module is not given to the engine: the build would scan it as an entry, and a deleted
+    /// one could not be resolved. A changed module stays, also when it is a file of another asset (`x.ios.png`, which
+    /// the asset of `x.png` takes on iOS).
+    fn with_asset_modules(&self, changes: &[FileChange]) -> Vec<FileChange> {
+        let record = lock(&self.assets);
+        let mut out: Vec<FileChange> = Vec::new();
+        for change in changes {
+            let owners: Vec<PathBuf> = record
+                .used
+                .iter()
+                .filter(|(_, asset)| assets::is_file_of(asset, &change.path, self.platform))
+                .map(|(module, _)| PathBuf::from(module.split('?').next().unwrap_or(module)))
+                .collect();
+            if owners.is_empty() || self.engine.get_module_info(&change.path.to_string_lossy()).is_some() {
+                out.push(change.clone());
+            }
+            for path in owners {
+                let named = |c: &FileChange| c.path == path;
+                if !changes.iter().any(named) && !out.iter().any(named) {
+                    out.push(FileChange { path, kind: ChangeKind::Update });
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `changes` delete a file that a module of the last build watches (a file below a class-scan directory of
+    /// the style module). The HMR stage makes the module again, but the build after it scans the deleted path as an
+    /// entry, as it does a deleted module, so the same full build follows.
+    async fn deletes_a_watched_file(&self, changes: &[FileChange]) -> bool {
+        let deleted: Vec<&Path> =
+            changes.iter().filter(|change| change.kind == ChangeKind::Delete).map(|change| change.path.as_path()).collect();
+        if deleted.is_empty() {
+            return false;
+        }
+        let bundler = self.engine.bundler();
+        let bundler = bundler.lock().await;
+        let Some(handle) = &bundler.last_bundle_handle else { return false };
+        // The rule of Rolldown's HMR stage (`compute_hmr_update_for_file_changes`): a module watches a changed path when
+        // one of its transform dependencies is the path or a directory above it. They are kept across incremental builds.
+        handle
+            .plugin_driver()
+            .transform_dependencies
+            .iter()
+            .any(|entry| deleted.iter().any(|path| path.ancestors().any(|ancestor| entry.value().contains(ancestor))))
     }
 
     /// Starts a full build of the engine. Its scan resolves each import again, so the roots of the one-copy backstop
@@ -624,16 +741,17 @@ impl Core {
 
     /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's
     /// findings) belongs to no caller, and is dropped. Each call runs in a task of its own, so this is a guard.
-    async fn begin(&self) {
+    async fn begin(&self, scan: Option<&StyleScan>) {
         // A closed engine has nothing running; the call that follows gives the error.
         let _ = self.engine.wait_for_ongoing_bundle().await;
         let _ = self.collect();
         self.settle().await;
         // Review 11, item 2: a style module stays only while a module made now would be the same (its stylesheets have
         // the same bytes, and a class scan gives the same candidates); a load in this task makes each other one again.
-        // The scan is cheap; Tailwind's build and uniwind's build code are not.
+        // The scan is cheap; Tailwind's build and uniwind's build code are not. An entry that the caller's `scan`
+        // checked for this task is not scanned again (plan nb-g40, R6): a change after that check is a later batch.
         let mut styles = lock(&self.styles);
-        styles.retain(|_, styles| styles.still_current());
+        styles.retain(|entry, styles| scan.and_then(|scan| scan.current(entry)).unwrap_or_else(|| styles.still_current()));
         *lock(&self.styles_kept) = styles.keys().cloned().collect();
     }
 
@@ -656,10 +774,13 @@ impl Core {
         };
         let help_warnings = entry.as_ref().map_or_default(|entry| entry.help_warnings.clone());
         let _turn = self.turn.lock().await;
-        self.begin().await;
+        self.begin(None).await;
+        // The full build resolves each import again: a failed one records itself again.
+        lock(&self.findings.missing).clear();
         if let Some(entry) = entry {
             *lock(&self.entry) = entry;
         }
+        self.clear_resolver_cache_if_dropped().await;
         self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle().await;
@@ -944,6 +1065,8 @@ impl Core {
         let mut record = lock(&self.assets);
         // A module of the retry list that the entry no longer reaches is not read again.
         record.retry.retain(|(module, _)| reachable.contains(module));
+        record.used.extend(loaded.iter().cloned());
+        record.used.retain(|module, _| reachable.contains(module));
         record.take(loaded, errors);
     }
 
@@ -1012,6 +1135,62 @@ impl Core {
     }
 }
 
+/// The assets that the entry of a native dev engine reaches ([`DevNative::asset_files`]).
+#[derive(Debug, Clone, Default)]
+pub struct UsedAssets {
+    assets: Vec<NativeAsset>,
+    platform: Option<Platform>,
+}
+
+impl UsedAssets {
+    /// Whether a create, an edit or a delete of `path` can change the module of one of the assets: the rule of
+    /// `with_asset_modules`, by names only (no file is read or checked).
+    #[must_use]
+    pub fn holds(&self, path: &Path) -> bool {
+        self.platform.is_some_and(|platform| self.assets.iter().any(|asset| assets::is_file_of(asset, path, platform)))
+    }
+}
+
+/// A copy of what decides whether each kept native style module is still current ([`DevNative::style_inputs`]).
+#[derive(Debug, Clone, Default)]
+pub struct StyleInputs(Vec<(PathBuf, crate::uniwind::StyleCheck)>);
+
+impl StyleInputs {
+    /// Whether a change of `path` can change a kept style module (plan nb-g40, R6): `path` is a stylesheet that Tailwind
+    /// read for it, or a file below a base of its class scan. The session's own classes of a path know only the web
+    /// stylesheet, which a session with no web page has not made. Names only: no file is read.
+    #[must_use]
+    pub fn covers(&self, path: &Path) -> bool {
+        self.0.iter().any(|(_, check)| check.covers(path))
+    }
+}
+
+/// What [`stale_style_entries`] found: for each CSS entry that it checked, whether its style module is still current.
+/// [`DevNative::change_checked`] gives it to the task, so that the start of the task does not scan again.
+#[derive(Debug, Clone, Default)]
+pub struct StyleScan(Vec<(PathBuf, bool)>);
+
+impl StyleScan {
+    /// The CSS entries whose style module a build made now would not be the same.
+    #[must_use]
+    pub fn stale(&self) -> Vec<PathBuf> {
+        self.0.iter().filter(|(_, current)| !current).map(|(entry, _)| entry.clone()).collect()
+    }
+
+    /// Whether the style module of `entry` was still current, when the scan checked it.
+    fn current(&self, entry: &Path) -> Option<bool> {
+        self.0.iter().find(|(checked, _)| checked == entry).map(|(_, current)| *current)
+    }
+}
+
+/// For each CSS entry of `inputs`, whether a build made now would give the same style module (plan nb-g40, R6): each
+/// stylesheet that it read has the same bytes, and a class scan of its sources gives the same candidates. It reads files
+/// and scans the sources: call it off the async worker threads (`spawn_blocking`).
+#[must_use]
+pub fn stale_style_entries(inputs: &StyleInputs) -> StyleScan {
+    StyleScan(inputs.0.iter().map(|(entry, check)| (entry.clone(), check.is_current())).collect())
+}
+
 /// The asset files of the engine, by asset module.
 #[derive(Default)]
 struct AssetRecord {
@@ -1020,6 +1199,9 @@ struct AssetRecord {
     /// The asset modules with a file that could not be read: not in `kept`, and read again at the next build (an
     /// incremental build does not load a module that did not change).
     retry: Vec<(String, NativeAsset)>,
+    /// The asset of each asset module that the entry reaches, by module id: a change of one of its files that is no
+    /// module (a scale file) is an `Update` of its module (plan nb-g40, R12).
+    used: BTreeMap<String, NativeAsset>,
 }
 
 impl AssetRecord {
@@ -1201,6 +1383,7 @@ mod tests {
             kind: "png".into(),
             scales: vec![1.0, 2.0],
             shown: files.iter().map(|f| f.display().to_string()).collect(),
+            source_dir: PathBuf::new(),
             files,
         }
     }

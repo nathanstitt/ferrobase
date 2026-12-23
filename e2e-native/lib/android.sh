@@ -105,6 +105,8 @@ device_start() {
     # No emulator runs, so the console port is chosen here and the serial is emulator-<port>.
     local port="${FERROBASE_E2E_EMULATOR_PORT:-5554}"
     echo "start emulator $ANDROID_AVD on port $port, no window"
+    # The file exists before the wait below opens it (the redirect of a background job runs in the child).
+    : > "$RUN/emulator.log"
     "$ANDROID_HOME/emulator/emulator" -avd "$ANDROID_AVD" -port "$port" -no-window -no-audio -no-boot-anim \
         -no-snapshot-save > "$RUN/emulator.log" 2>&1 &
     EMULATOR_PID=$!
@@ -114,7 +116,8 @@ device_start() {
     # `Boot completed in <n> ms`: that line is the completion event (read as a file event; the wait fails when the
     # emulator ends first). Then adb must reach the device and the property must be 1.
     python3 -I "$HERE/lib/assert-log.py" wait "$RUN/emulator.log" 0 '\| Boot completed in ' "$EMULATOR_PID" > /dev/null \
-        || fail_setup "the emulator ended before its boot completed (see $RUN/emulator.log)"
+        2> "$RUN/emulator.wait-err" \
+        || fail_setup "the wait for the boot of the emulator failed: $(tail -1 "$RUN/emulator.wait-err") (see $RUN/emulator.log)"
     adb_device wait-for-device
     [ "$(adb_device shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
         || fail_setup "the emulator logged the end of its boot, but sys.boot_completed is not 1"
@@ -143,6 +146,8 @@ install_clean() {
 LOG_READER_PID=
 log_reader_start() {
     LOG_FILE="$RUN/logcat.txt"
+    # The file exists before a wait opens it (the redirect of a background job runs in the child).
+    : > "$LOG_FILE"
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I AndroidJUnitRunner:V \
         TestRunner:V Maestro:V '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
@@ -170,6 +175,8 @@ log_dump() {
 LOG_WAIT_PID=
 LOG_WAIT_AFTER=0
 log_wait_start() {
+    # The file exists before log_wait_attached opens it (the redirect of a background job runs in the child).
+    : > "$1"
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
     LOG_WAIT_PID=$!
     log_wait_attached "$1"
@@ -177,7 +184,7 @@ log_wait_start() {
 
 # log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
 # (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
-# hang guard ended the wait.
+# hang guard ended the wait, 5 when the log file is missing.
 log_wait_line() {
     python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
         > /dev/null 2> "$1.wait-err"

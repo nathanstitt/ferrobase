@@ -8,8 +8,8 @@
 //! [`FALLBACK_RECEIVED_MS`]), never from the seed clock, so a second run writes the same values: its puts only mark.
 //!
 //! The seed writes:
-//! - for each user of the app who is not a guest and has no profile: a profile and a personal mailbox with its `owner`
-//!   row;
+//! - for each user of the app who is not a guest, is not deleted (core spec 6a) and has no profile: a profile and a
+//!   personal mailbox with its `owner` row;
 //! - the domain [`DOMAIN`] (coverage `everyone`);
 //! - the shared mailbox [`SUPPORT`] with an `owner`, a `member` and a `reader` (the first users who are not guests, in id
 //!   order). When a seed of the app made the core group [`TEAM`] before this seed, the group is the `member` (ruling
@@ -18,12 +18,12 @@
 //! - the six special folders of each mailbox (one set for each mailbox: the state is shared);
 //! - the twelve messages of [`CORPUS`] in the shared mailbox, with their threads, one shared state row for each message
 //!   (in the inbox), one `thread_states` row for each thread, and the counters of the mailbox;
-//! - one demo draft of the `owner` of the shared mailbox, in its Drafts folder: a message with no thread and a state row
-//!   whose `user` is the author. Only the author reads it. It counts in the quota and in no summary.
+//! - one demo draft of the `owner` of the shared mailbox (its `sent_by`), in its Drafts folder: a message with no thread
+//!   and a state row with no thread. Each member reads it. It counts in the quota and in no summary.
 //!
 //! The seed is a job of the superuser: it writes with static statements and no rule applies. Each row is derived from
 //! the users and the corpus as the store, the reconciler and the summaries make it, so it holds the server invariants
-//! (`states.user` is `sent_by` exactly for the draft).
+//! (`states.thread` is null exactly for the draft).
 //!
 //! A row that exists with another id (a user or the reconciler made it) is used as it is, and the seed does not write
 //! it. A blob is stored only for a message row that has none yet, so a second run stores no new blob.
@@ -222,11 +222,11 @@ const MESSAGES: Table = Table {
 
 const STATES: Table = Table {
     collection: "mailproto/states",
-    columns: &["id", "message", "user", "mailbox", "thread", "folder", "seen", "flagged", "draft", "received_at"],
-    insert: "INSERT INTO \"mailproto_states\" (\"id\", \"message\", \"user\", \"mailbox\", \"thread\", \"folder\", \"seen\", \
-             \"flagged\", \"draft\", \"received_at\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-    update: "UPDATE \"mailproto_states\" SET \"message\" = ?2, \"user\" = ?3, \"mailbox\" = ?4, \"thread\" = ?5, \"folder\" = ?6, \
-             \"seen\" = ?7, \"flagged\" = ?8, \"draft\" = ?9, \"received_at\" = ?10 WHERE \"id\" = ?1",
+    columns: &["id", "message", "mailbox", "thread", "folder", "seen", "flagged", "draft", "received_at"],
+    insert: "INSERT INTO \"mailproto_states\" (\"id\", \"message\", \"mailbox\", \"thread\", \"folder\", \"seen\", \"flagged\", \
+             \"draft\", \"received_at\") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    update: "UPDATE \"mailproto_states\" SET \"message\" = ?2, \"mailbox\" = ?3, \"thread\" = ?4, \"folder\" = ?5, \"seen\" = ?6, \
+             \"flagged\" = ?7, \"draft\" = ?8, \"received_at\" = ?9 WHERE \"id\" = ?1",
 };
 
 const THREAD_STATES: Table = Table {
@@ -278,7 +278,8 @@ fn default_limits() -> Result<ParseLimits, PackageError> {
 #[derive(Clone)]
 struct User {
     id: String,
-    guest: bool,
+    /// A guest or a deleted user (core spec 6a): the seed gives it nothing.
+    no_mail: bool,
     name: Option<String>,
     email: Option<String>,
     username: Option<String>,
@@ -321,12 +322,12 @@ impl World {
         cx.db()
             .read(move |conn| {
                 let mut world = World::default();
-                let mut users = conn.prepare("SELECT id, role, name, email, username FROM users ORDER BY id")?;
+                let mut users = conn.prepare("SELECT id, role, name, email, username, deleted FROM users ORDER BY id")?;
                 world.users = users
                     .query_map([], |row| {
                         Ok(User {
                             id: row.get(0)?,
-                            guest: column(row, 1)?.as_deref() == Some(GUEST),
+                            no_mail: column(row, 1)?.as_deref() == Some(GUEST) || row.get::<_, bool>(5)?,
                             name: column(row, 2)?,
                             email: column(row, 3)?,
                             username: column(row, 4)?,
@@ -384,9 +385,9 @@ impl World {
             .map_err(|error| failed(&error))
     }
 
-    /// The users who are not guests, in id order.
+    /// The users who are not guests and not deleted, in id order.
     fn members(&self) -> Vec<&User> {
-        self.users.iter().filter(|user| !user.guest).collect()
+        self.users.iter().filter(|user| !user.no_mail).collect()
     }
 }
 
@@ -617,9 +618,9 @@ fn support(cx: &SeedContext, world: &World, plan: &mut Plan, stored: &[Stored]) 
     Ok(())
 }
 
-/// The demo draft of `author` (the owner of the shared mailbox) in the Drafts folder `drafts` of `mailbox`: a message
-/// with no thread, and its state row with the author as `user`. Only the author reads it (the read rules of `messages`
-/// and `states`). It counts in the quota of the mailbox, and in no thread summary.
+/// The demo draft of `author` (the owner of the shared mailbox; its `sent_by`) in the Drafts folder `drafts` of
+/// `mailbox`: a message with no thread, and its state row with no thread. Each member reads it, as each other message of
+/// the mailbox. It counts in the quota of the mailbox, and in no thread summary.
 fn demo_draft(
     cx: &SeedContext,
     plan: &mut Plan,
@@ -644,7 +645,7 @@ fn demo_draft(
     };
     plan.put(&MESSAGES, message_row(&draft.blob, &draft.parsed, &target, &meta, None).map_err(|error| failed(&error))?, true);
     let id = keyed(cx, &format!("state:{}", draft.name))?;
-    let fields = StateFields { id: &id, message: &draft.id, author: Some(author), mailbox, thread: None, folder: drafts, received_at };
+    let fields = StateFields { id: &id, message: &draft.id, mailbox, thread: None, folder: drafts, received_at };
     plan.put(&STATES, state_row(fields, &state), true);
     Ok(())
 }
@@ -700,8 +701,7 @@ fn messages(
         // A fixed pattern of flags, so that the app shows read, unread and flagged mail.
         let state = StateTarget { folder: SpecialFolder::Inbox, seen: index % 3 == 0, flagged: index % 4 == 1 };
         let id = keyed(cx, &format!("state:{}", message.name))?;
-        let fields =
-            StateFields { id: &id, message: &message.id, author: None, mailbox, thread: Some(&thread_id), folder: inbox, received_at };
+        let fields = StateFields { id: &id, message: &message.id, mailbox, thread: Some(&thread_id), folder: inbox, received_at };
         state_rows.push(state_row(fields, &state));
         summaries.entry(thread_id.clone()).or_default().add(state.seen, state.flagged, Some(received_at), inbox);
     }

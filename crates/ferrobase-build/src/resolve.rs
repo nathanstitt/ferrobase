@@ -6,6 +6,7 @@
 //! once to check it (a parse error, a target outside the app), and explains an import that did not
 //! resolve (the importer, the alias that matched and the paths that it tried, a native-only file).
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -341,8 +342,8 @@ impl AliasEntries {
         kind: rolldown_common::ImportKind,
     ) -> Result<Option<(String, PathBuf)>, BuildError> {
         let Some((lexical, package)) = alias_package(&self.app, target) else { return Ok(None) };
-        let Some(json) = std::fs::read_to_string(package.join("package.json"))
-            .ok()
+        // The guards of a read in a resolve hook (no link, no FIFO, a size cap), with the package as the only root.
+        let Some(json) = read_package_json(&package.join("package.json"), std::slice::from_ref(&package))
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         else {
             return Ok(None);
@@ -447,13 +448,12 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
     let mut bases = Vec::new();
     if specifier.starts_with('.') {
         bases.push(importer.parent().unwrap_or(app).join(specifier));
-    } else if let Some(tsconfig) = tsconfig {
-        if let Some((alias, tried)) = tsconfig.matched_alias(specifier) {
+    } else {
+        let (alias, alias_bases) = alias_bases(app, tsconfig, specifier);
+        if let Some((alias, tried)) = alias {
             line.push_str(&format!("; the tsconfig alias \"{alias}\" maps it to {} and no file exists there", tried.join(", ")));
-            bases.extend(tried.iter().map(|p| app.join(p)));
-        } else if let Some(candidate) = tsconfig.base_url_candidate(specifier) {
-            bases.push(app.join(&candidate));
         }
+        bases = alias_bases;
     }
     let native = native_files(app, &bases);
     if !native.is_empty() {
@@ -463,6 +463,355 @@ pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, import
         ));
     }
     line
+}
+
+/// For a specifier that is not relative: the tsconfig alias that matches it with the paths that it tried (relative to
+/// `app`), and the paths that the alias or else the `baseUrl` maps it to (absolute).
+fn alias_bases(app: &Path, tsconfig: Option<&Tsconfig>, specifier: &str) -> (Option<(String, Vec<String>)>, Vec<PathBuf>) {
+    let Some(tsconfig) = tsconfig else { return (None, Vec::new()) };
+    if let Some((alias, tried)) = tsconfig.matched_alias(specifier) {
+        let bases = tried.iter().map(|p| app.join(p)).collect();
+        return (Some((alias, tried)), bases);
+    }
+    (None, tsconfig.base_url_candidate(specifier).map(|candidate| app.join(candidate)).into_iter().collect())
+}
+
+/// The nearest directory above `file` with a `package.json` file, at or below one of `bounds` (the project roots): the
+/// package scope of `file`, where Node reads the `imports` of a `#` specifier. A stat only: no file is read. `None`
+/// when no such directory is inside the bounds (a `package.json` above the app is not the app's).
+fn package_scope(file: &Path, bounds: &[PathBuf]) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .take_while(|dir| bounds.iter().any(|bound| dir.starts_with(bound)))
+        .find(|dir| dir.join("package.json").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// The canonical file of the module id `importer` (its query cut), as `ClientOwners::judge` takes it; the id's path as
+/// it is when it cannot be made canonical (a file that is gone). No file is read.
+pub(crate) fn canonical_importer(importer: &str) -> PathBuf {
+    let file = Path::new(crate::web::split_query(importer).0);
+    file.canonicalize().unwrap_or_else(|_| file.to_path_buf())
+}
+
+/// The path that the relative or absolute import `specifier` of `importer` names, lexically normalized, without a
+/// query or a hash (as [`relative_base`]). `None` for any other specifier.
+pub(crate) fn specifier_base(importer: &Path, specifier: &str) -> Option<PathBuf> {
+    let plain = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    if Path::new(plain).is_absolute() {
+        return Some(normalize(Path::new(plain)));
+    }
+    relative_base(importer, specifier)
+}
+
+/// The paths that would resolve the `ferrobase:packages/file/…` id of `path` (a settings component, a help image) in the
+/// package directory `dir` (canonical), as the plugin resolves it (`./<path>` from the package's `package.json`), by
+/// the resolver's own `options`; the package directory is the only root.
+pub(crate) fn package_file_reads(dir: &Path, path: &str, options: &OxcOptions) -> Vec<PathBuf> {
+    missing_paths(&dir.join(path), &[dir.to_path_buf()], options)
+}
+
+/// The paths and roots of plan nb-g40, R2 for the import `specifier` of app code in `importer` (canonical) that did
+/// not resolve, by the resolver's own `options` (`PluginContext::resolver`), as `(paths, roots)`. The project roots
+/// (R4) are the app and `owner`, the canonical directory of the client package that holds `importer`, if any. Each
+/// path is without the query of the specifier, as the resolve was.
+/// - a relative or absolute specifier, a tsconfig alias (each target that it tried) and the `baseUrl` candidate: the
+///   [`missing_paths`] of each, inside the project roots;
+/// - a `#imports` name: the root is the importer's package scope (searched no higher than the project roots), the
+///   path its `package.json` (an `imports` edit);
+/// - a bare name of a package whose canonical root is below no `node_modules` (a linked package or a companion root,
+///   which the watcher sees): the root is that package root, the path its `package.json` (an `exports` edit). A
+///   package below `node_modules` gives nothing: that directory is not watched.
+pub(crate) fn failed_import_reads(
+    app: &Path,
+    tsconfig: Option<&Tsconfig>,
+    importer: &Path,
+    specifier: &str,
+    options: &OxcOptions,
+    owner: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let project: Vec<PathBuf> = std::iter::once(app.to_path_buf()).chain(owner.map(Path::to_path_buf)).collect();
+    let scope = package_scope(importer, &project);
+    if specifier.starts_with('#') {
+        return scope.map_or_default(|root| (vec![root.join("package.json")], vec![root]));
+    }
+    // The resolve used the path before a query (`x.css?url`): so does each path here.
+    let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let mut paths = Vec::new();
+    let mut roots = Vec::new();
+    if let Some(base) = specifier_base(importer, specifier) {
+        paths.extend(missing_paths(&base, &project, options));
+        return (paths, roots);
+    }
+    let (_, bases) = alias_bases(app, tsconfig, specifier);
+    for base in bases {
+        paths.extend(missing_paths(&base, &project, options));
+    }
+    if let Some(name) = crate::sources::package_name(specifier) {
+        let from = importer.parent().unwrap_or(app);
+        let root = crate::sources::named_package_root(from, name).or_else(|| crate::sources::named_package_root(app, name));
+        if let Some(root) = root.filter(|root| !root.components().any(|part| part.as_os_str() == "node_modules")) {
+            paths.push(root.join("package.json"));
+            roots.push(root);
+        }
+    }
+    (paths, roots)
+}
+
+/// The most bytes of a `package.json` that [`missing_paths`] and [`AliasEntries`] read: a larger file is not read.
+const PACKAGE_JSON_CAP: u64 = 1 << 20;
+
+/// The most (importer, specifier) pairs that one [`MissingImports`] keeps (plan nb-g40, R3).
+pub(crate) const MISSING_IMPORTS_CAP: usize = 1024;
+
+/// The path that the relative import `specifier` of `importer` names, lexically normalized, as the resolver joins it:
+/// the part before a query (`?url`) or a hash. `None` for a specifier that is not relative (a package, an alias of a
+/// tsconfig, a `#imports` name) or an importer that is not an absolute path.
+pub(crate) fn relative_base(importer: &Path, specifier: &str) -> Option<PathBuf> {
+    let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == "..";
+    if !relative || !importer.is_absolute() {
+        return None;
+    }
+    Some(normalize(&importer.parent()?.join(specifier)))
+}
+
+/// Each path that would resolve an import to `base` (an absolute, lexically normalized path), by the resolver's own
+/// `options` (the bundle's: `PluginContext::resolver`), so that a Create of one of them can repair the import:
+/// - the path, and the path with each of `extensions`;
+/// - for a path whose extension has `extension_alias` entries (Rolldown's defaults: `.js` is also `.ts` and `.tsx`),
+///   the path with each alias in place of its extension;
+/// - as a directory: its `package.json`, each file that a `main_fields` entry of that file names (with each extension,
+///   and as a directory: each `main_files` name in it with each extension), and each `main_files` name with each
+///   extension.
+///
+/// Nothing for a `base` outside each of `roots` (the canonical project roots: the app root, the importer's package
+/// root), and nothing for a `main_fields` entry that names a path outside them. The `package.json` is read only by
+/// [`read_package_json`]; its path is in the list also when it is not read.
+pub(crate) fn missing_paths(base: &Path, roots: &[PathBuf], options: &OxcOptions) -> Vec<PathBuf> {
+    let base = normalize(base);
+    if !roots.iter().any(|root| base.starts_with(root)) {
+        return Vec::new();
+    }
+    let with = |path: &Path, ext: &str| {
+        let mut text = path.as_os_str().to_owned();
+        text.push(ext);
+        PathBuf::from(text)
+    };
+    let with_each_extension = |path: &Path| -> Vec<PathBuf> {
+        std::iter::once(path.to_path_buf()).chain(options.extensions.iter().map(|ext| with(path, ext))).collect()
+    };
+    let mut paths = with_each_extension(&base);
+    if let Some(name) = base.file_name().map(|name| name.to_string_lossy().into_owned()) {
+        for (extension, aliases) in &options.extension_alias {
+            if let Some(stem) = name.strip_suffix(extension.as_str()) {
+                paths.extend(aliases.iter().map(|alias| base.with_file_name(format!("{stem}{alias}"))));
+            }
+        }
+    }
+    let manifest = base.join("package.json");
+    if let Some(text) = read_package_json(&manifest, roots)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for field in &options.main_fields {
+            if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
+                let main = normalize(&base.join(main));
+                if !roots.iter().any(|root| main.starts_with(root)) {
+                    continue;
+                }
+                paths.extend(with_each_extension(&main));
+                // A `main` that names a directory: the resolver reads its index file.
+                for main_file in &options.main_files {
+                    paths.extend(with_each_extension(&main.join(main_file)).into_iter().skip(1));
+                }
+            }
+        }
+    }
+    paths.push(manifest);
+    for main_file in &options.main_files {
+        paths.extend(with_each_extension(&base.join(main_file)).into_iter().skip(1));
+    }
+    paths
+}
+
+/// The text of the `package.json` at `path`, when it is safe to read in a resolve hook: `path` itself is a regular
+/// file (no link, no FIFO or device, which would block the thread), its canonical path is inside one of `roots`, and
+/// it has at most [`PACKAGE_JSON_CAP`] bytes (also when it grows after the check). `None` otherwise, or when it
+/// cannot be read as UTF-8.
+fn read_package_json(path: &Path, roots: &[PathBuf]) -> Option<String> {
+    read_package_json_with(path, roots, |_| {})
+}
+
+/// [`read_package_json`], with `before_open` called with the canonical path after the checks and before the open, so
+/// that a test can change the file in that window.
+fn read_package_json_with(path: &Path, roots: &[PathBuf], before_open: impl FnOnce(&Path)) -> Option<String> {
+    use std::io::Read as _;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > PACKAGE_JSON_CAP {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A file that became a link or a FIFO after the check: the open fails, or does not wait for a writer.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    before_open(&canonical);
+    let file = options.open(&canonical).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    // `O_NOFOLLOW` covers only the last name of the path: a parent directory changed to a link after the checks, or
+    // a file put in place of the checked one, gives another file. Only the checked file is read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(PACKAGE_JSON_CAP + 1).read_to_end(&mut bytes).ok()?;
+    if u64::try_from(bytes.len()).ok()? > PACKAGE_JSON_CAP {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// What the failed imports of app code of one dev engine would read (plan nb-g40, R2): the exact paths that would
+/// resolve one, and the directories below which a new file can resolve one, each with the importers (module ids) of
+/// those imports. The session passes a change of a file that is no module of the engine only when it is in this set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MissingSet {
+    /// Each exact path, with the importers of the failed imports that it would resolve.
+    pub paths: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Each root (a package root of a bare subpath or of a `#imports` name), with the importers of its failed imports.
+    pub roots: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+impl MissingSet {
+    /// Whether no failed import is recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.roots.is_empty()
+    }
+
+    /// The importers whose failed import a Create of `path` (a file or a directory) can repair: an exact path is `path`
+    /// or below it (a directory moved in), or a root is at or below `path`, or holds it (R4).
+    #[must_use]
+    pub fn importers_of(&self, path: &Path) -> BTreeSet<String> {
+        let exact = self.paths.iter().filter(|(exact, _)| exact.starts_with(path));
+        let roots = self.roots.iter().filter(|(root, _)| root.starts_with(path) || path.starts_with(root));
+        exact.chain(roots).flat_map(|(_, importers)| importers.iter().cloned()).collect()
+    }
+}
+
+/// The paths and roots that one failed import would be repaired by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MissingImport {
+    paths: BTreeSet<PathBuf>,
+    roots: BTreeSet<PathBuf>,
+    /// The lazy entry (its proxy id) of the lazy compile that recorded the pair, if one did.
+    origin: Option<String>,
+}
+
+/// The record of one engine's failed imports of app code (plan nb-g40, R3): for each (importer, specifier) pair, the
+/// exact paths that would resolve it ([`missing_paths`]) and the directories below which a new file can resolve it
+/// (a package root, R2). At most [`MISSING_IMPORTS_CAP`] pairs: a further pair records nothing and logs one `warn`
+/// for the life of the record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MissingImports {
+    pairs: BTreeMap<(String, String), MissingImport>,
+    warned: bool,
+    /// The lazy entry whose compile runs now (web dev only), which each pair recorded meanwhile keeps.
+    origin: Option<String>,
+}
+
+impl MissingImports {
+    /// A lazy compile of the entry `origin` starts (`Some`) or ends (`None`).
+    pub(crate) fn set_origin(&mut self, origin: Option<String>) {
+        self.origin = origin;
+    }
+
+    /// The import `specifier` of `importer` failed: a Create of one of `paths`, or of a file below one of `roots`, can
+    /// repair it. It replaces the last record of the same pair. A pair with no path and no root records nothing.
+    pub(crate) fn insert(
+        &mut self,
+        importer: &str,
+        specifier: &str,
+        paths: impl IntoIterator<Item = PathBuf>,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let record = MissingImport { paths: paths.into_iter().collect(), roots: roots.into_iter().collect(), origin: self.origin.clone() };
+        if record.paths.is_empty() && record.roots.is_empty() {
+            return;
+        }
+        let key = (importer.to_string(), specifier.to_string());
+        if !self.pairs.contains_key(&key) && self.pairs.len() >= MISSING_IMPORTS_CAP {
+            if !self.warned {
+                self.warned = true;
+                tracing::warn!(
+                    importer,
+                    specifier,
+                    cap = MISSING_IMPORTS_CAP,
+                    "the record of failed imports is full: a new file that repairs a further failed import needs an edit of its importer"
+                );
+            }
+            return;
+        }
+        self.pairs.insert(key, record);
+    }
+
+    /// The import `specifier` of `importer` resolved: its record goes.
+    pub(crate) fn resolved(&mut self, importer: &str, specifier: &str) {
+        self.pairs.remove(&(importer.to_string(), specifier.to_string()));
+    }
+
+    /// `importer` was read again or deleted: the record of each of its imports goes.
+    pub(crate) fn forget(&mut self, importer: &str) {
+        self.pairs.retain(|(of, _), _| of != importer);
+    }
+
+    /// `dir` (a file or a directory) was deleted: the record of each importer at or below it goes.
+    pub(crate) fn forget_below(&mut self, dir: &Path) {
+        self.pairs.retain(|(of, _), _| !Path::new(of.split_once('?').map_or(of.as_str(), |(file, _)| file)).starts_with(dir));
+    }
+
+    /// The importer of each pair, and the lazy entry of each pair that a lazy compile recorded.
+    pub(crate) fn importers(&self) -> BTreeSet<String> {
+        self.pairs.iter().flat_map(|((importer, _), record)| std::iter::once(importer.clone()).chain(record.origin.clone())).collect()
+    }
+
+    /// Keeps the pairs for which `keep(importer, lazy entry)` is true.
+    pub(crate) fn retain_importers(&mut self, mut keep: impl FnMut(&str, Option<&str>) -> bool) {
+        self.pairs.retain(|(of, _), record| keep(of, record.origin.as_deref()));
+    }
+
+    /// No failed import is left (a full build, a new engine).
+    pub(crate) fn clear(&mut self) {
+        self.pairs.clear();
+    }
+
+    /// The paths and roots of every pair, each with its importers.
+    pub(crate) fn set(&self) -> MissingSet {
+        let mut set = MissingSet::default();
+        for ((importer, _), record) in &self.pairs {
+            for path in &record.paths {
+                set.paths.entry(path.clone()).or_default().insert(importer.clone());
+            }
+            for root in &record.roots {
+                set.roots.entry(root.clone()).or_default().insert(importer.clone());
+            }
+        }
+        set
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +863,315 @@ mod tests {
         let source: BTreeSet<&str> = SOURCE_EXTENSIONS.iter().copied().collect();
         assert_eq!(plain, source);
         assert_eq!(web, source);
+    }
+
+    /// The bound of a test that would hang (as `HANG_GUARD` of `ferrobase_sync::test_support`): a failure, not a wait.
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Resolve options of the shape of Rolldown's: two extensions, `.js` also `.ts`, `main`, `index`.
+    fn options() -> OxcOptions {
+        OxcOptions {
+            extensions: vec![".ts".into(), ".tsx".into()],
+            extension_alias: vec![(".js".into(), vec![".ts".into(), ".js".into()])],
+            main_fields: vec!["main".into()],
+            main_files: vec!["index".into()],
+            ..OxcOptions::default()
+        }
+    }
+
+    /// A private directory and its canonical path.
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let dir = ferrobase_testlog::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The paths of the import `specifier` of `<root>/app/index.tsx`, with `root` as the only root.
+    fn missing_of(root: &Path, specifier: &str) -> BTreeSet<PathBuf> {
+        relative_base(&root.join("app/index.tsx"), specifier)
+            .map_or_default(|base| missing_paths(&base, &[root.to_path_buf()], &options()))
+            .into_iter()
+            .collect()
+    }
+
+    fn paths_in(dir: &Path, names: &[&str]) -> BTreeSet<PathBuf> {
+        names.iter().map(|name| dir.join(name)).collect()
+    }
+
+    /// Plan nb-g40, Task 2: a relative import with a query names the file before the query, with each extension and
+    /// as a directory.
+    #[test]
+    fn the_paths_of_a_relative_import_drop_its_query() {
+        let (_dir, root) = project();
+        let expected =
+            paths_in(&root.join("app"), &["a.css", "a.css.ts", "a.css.tsx", "a.css/package.json", "a.css/index.ts", "a.css/index.tsx"]);
+        assert_eq!(missing_of(&root, "./a.css?url"), expected);
+    }
+
+    /// Plan nb-g40, Task 2: `extension_alias` gives the path with each alias in place of the extension.
+    #[test]
+    fn the_paths_of_a_relative_import_follow_the_extension_alias() {
+        let (_dir, root) = project();
+        let expected =
+            paths_in(&root.join("lib"), &["x.js", "x.js.ts", "x.js.tsx", "x.ts", "x.js/package.json", "x.js/index.ts", "x.js/index.tsx"]);
+        assert_eq!(missing_of(&root, "../lib/x.js"), expected);
+    }
+
+    /// Plan nb-g40, Task 2: the `main` of a directory's `package.json`, as a file and as a directory.
+    #[test]
+    fn the_paths_of_a_directory_follow_the_main_of_its_package_json() {
+        let (_dir, root) = project();
+        write(&root.join("app/dir/package.json"), r#"{ "main": "lib/main" }"#);
+        let expected = paths_in(
+            &root.join("app/dir"),
+            &[
+                "../dir",
+                "../dir.ts",
+                "../dir.tsx",
+                "package.json",
+                "lib/main",
+                "lib/main.ts",
+                "lib/main.tsx",
+                "lib/main/index.ts",
+                "lib/main/index.tsx",
+                "index.ts",
+                "index.tsx",
+            ],
+        );
+        let expected: BTreeSet<PathBuf> = expected.iter().map(|path| normalize(path)).collect();
+        assert_eq!(missing_of(&root, "./dir"), expected);
+    }
+
+    /// Plan nb-g40, Task 2: a bare name, a `#imports` name and an importer that is no absolute path give no base; a
+    /// base outside the roots gives nothing (R4).
+    #[test]
+    fn a_bare_name_or_a_base_outside_the_roots_gives_nothing() {
+        let (_dir, root) = project();
+        assert_eq!(relative_base(&root.join("app/index.tsx"), "react"), None);
+        assert_eq!(relative_base(&root.join("app/index.tsx"), "#x/fresh"), None);
+        assert_eq!(relative_base(Path::new("app/index.tsx"), "./x"), None);
+        let (_other, outside) = project();
+        assert_eq!(missing_paths(&outside.join("x"), std::slice::from_ref(&root), &options()), Vec::<PathBuf>::new());
+        assert_eq!(missing_of(&root, "../../x"), BTreeSet::new());
+    }
+
+    /// Plan nb-g40, Task 2 (security): a `package.json` that is a link (to a valid file outside the roots) is not
+    /// read; its path is still a path of the import.
+    #[test]
+    fn a_package_json_that_is_a_link_is_not_read() {
+        let (_dir, root) = project();
+        let (_other, outside) = project();
+        write(&outside.join("package.json"), r#"{ "main": "secret" }"#);
+        std::fs::create_dir_all(root.join("app/dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("package.json"), root.join("app/dir/package.json")).unwrap();
+        let paths = missing_of(&root, "./dir");
+        assert!(paths.contains(&root.join("app/dir/package.json")), "{paths:#?}");
+        assert!(!paths.contains(&root.join("app/dir/secret.ts")), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (security): a FIFO named `package.json` is not opened, so the call does not block.
+    #[test]
+    fn a_package_json_that_is_a_fifo_is_not_opened() {
+        let (_dir, root) = project();
+        std::fs::create_dir_all(root.join("app/dir")).unwrap();
+        let fifo = root.join("app/dir/package.json");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo {} failed", fifo.display());
+        let (send, receive) = std::sync::mpsc::channel();
+        let from = root.clone();
+        ferrobase_spawn::spawn_thread(move || send.send(missing_of(&from, "./dir")));
+        let paths = receive.recv_timeout(HANG_GUARD).expect("the call returns");
+        assert!(paths.contains(&fifo), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (security): a `package.json` whose canonical path is outside the roots (a parent directory
+    /// that is a link out) is not read.
+    #[test]
+    fn a_package_json_whose_canonical_path_is_outside_the_roots_is_not_read() {
+        let (_dir, root) = project();
+        let (_other, outside) = project();
+        write(&outside.join("pkg/package.json"), r#"{ "main": "secret" }"#);
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::os::unix::fs::symlink(outside.join("pkg"), root.join("app/linked")).unwrap();
+        let paths = missing_of(&root, "./linked");
+        assert!(paths.contains(&root.join("app/linked/package.json")), "{paths:#?}");
+        assert!(!paths.contains(&root.join("app/linked/secret.ts")), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (security): a `package.json` over 1 MiB is not read.
+    #[test]
+    fn a_package_json_over_the_cap_is_not_read() {
+        let (_dir, root) = project();
+        let pad = "x".repeat(1 << 20);
+        write(&root.join("app/big/package.json"), &format!(r#"{{ "main": "big", "pad": "{pad}" }}"#));
+        write(&root.join("app/small/package.json"), r#"{ "main": "small" }"#);
+        let paths = missing_of(&root, "./big");
+        assert!(paths.contains(&root.join("app/big/package.json")), "{paths:#?}");
+        assert!(!paths.contains(&root.join("app/big/big.ts")), "{paths:#?}");
+        assert!(missing_of(&root, "./small").contains(&root.join("app/small/small.ts")));
+    }
+
+    /// Plan nb-g40, final fix wave (security): a `package.json` that another file replaces after the checks and
+    /// before the open (a parent directory changed to a link has the same effect) is not read: the opened file is not
+    /// the file that was checked.
+    #[test]
+    fn a_package_json_replaced_before_the_open_is_not_read() {
+        let (_dir, root) = project();
+        let manifest = root.join("app/dir/package.json");
+        write(&manifest, r#"{ "main": "checked" }"#);
+        write(&root.join("app/other.json"), r#"{ "main": "swapped" }"#);
+        let swap = |canonical: &Path| std::fs::rename(root.join("app/other.json"), canonical).unwrap();
+        assert_eq!(read_package_json_with(&manifest, std::slice::from_ref(&root), swap), None);
+        // Twin: with no change in the window, the file is read.
+        assert_eq!(read_package_json_with(&manifest, std::slice::from_ref(&root), |_| {}).as_deref(), Some(r#"{ "main": "swapped" }"#));
+    }
+
+    /// Plan nb-g40, final fix wave (R4): a `main` that names a path outside the roots adds no path.
+    #[test]
+    fn a_main_outside_the_roots_adds_no_path() {
+        let (_dir, root) = project();
+        write(&root.join("app/dir/package.json"), r#"{ "main": "../../../outside/x" }"#);
+        let paths = missing_of(&root, "./dir");
+        let outside: Vec<&PathBuf> = paths.iter().filter(|path| !path.starts_with(&root)).collect();
+        assert!(outside.is_empty(), "{outside:#?}");
+        assert!(paths.contains(&root.join("app/dir/package.json")), "{paths:#?}");
+    }
+
+    /// Plan nb-g40, Task 2 (R3): the record of failed imports by (importer, specifier) pair.
+    #[test]
+    fn the_record_of_failed_imports_keeps_each_pair_until_it_resolves_or_its_importer_goes() {
+        let mut record = MissingImports::default();
+        let path = |name: &str| PathBuf::from("/app").join(name);
+        record.insert("/app/a.ts", "./x", [path("x.ts"), path("x/index.ts")], []);
+        record.insert("/app/a.ts", "@l/p/sub", [path("linked/package.json")], [path("linked")]);
+        record.insert("/app/b.ts", "./y", [path("y.ts")], []);
+        record.insert("/app/c.ts", "./z", [], []);
+        assert_eq!(record.paths(), BTreeSet::from([path("x.ts"), path("x/index.ts"), path("linked/package.json"), path("y.ts")]));
+        assert_eq!(record.roots(), BTreeSet::from([path("linked")]));
+        let importers = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(record.importers_of(&path("x.ts")), importers(&["/app/a.ts"]));
+        assert_eq!(record.importers_of(&path("x")), importers(&["/app/a.ts"]), "a directory that holds an exact path");
+        assert_eq!(record.importers_of(&path("linked/sub/new.ts")), importers(&["/app/a.ts"]), "a file below a root");
+        assert_eq!(record.importers_of(Path::new("/app")), importers(&["/app/a.ts", "/app/b.ts"]), "a directory above");
+        assert_eq!(record.importers_of(&path("other.ts")), importers(&[]));
+
+        record.insert("/app/b.ts", "./y", [path("y.tsx")], []);
+        assert!(record.paths().contains(&path("y.tsx")) && !record.paths().contains(&path("y.ts")), "a new record replaces");
+        record.resolved("/app/a.ts", "./x");
+        assert_eq!(record.paths(), BTreeSet::from([path("linked/package.json"), path("y.tsx")]));
+        record.forget("/app/a.ts");
+        assert_eq!((record.paths(), record.roots()), (BTreeSet::from([path("y.tsx")]), BTreeSet::new()));
+        record.clear();
+        assert_eq!(record.paths(), BTreeSet::new());
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R3): a `Delete` of a directory drops the pairs of each importer at or below it
+    /// (also an importer id with a query), and no pair of a file whose name only starts with the directory's.
+    #[test]
+    fn a_deleted_directory_drops_the_pairs_of_its_importers() {
+        let mut record = MissingImports::default();
+        let path = |name: &str| PathBuf::from("/app").join(name);
+        record.insert("/app/lib/sub/a.ts", "./x", [path("lib/sub/x.ts")], []);
+        record.insert("/app/lib/sub/deep/b.ts?raw", "./y", [path("lib/sub/deep/y.ts")], []);
+        record.insert("/app/lib/subway.ts", "./z", [path("lib/z.ts")], []);
+        record.insert("/app/lib/c.ts", "./w", [path("lib/w.ts")], []);
+        record.forget_below(&path("lib/sub"));
+        assert_eq!(record.paths(), BTreeSet::from([path("lib/z.ts"), path("lib/w.ts")]));
+        record.forget_below(&path("lib/c.ts"));
+        assert_eq!(record.paths(), BTreeSet::from([path("lib/z.ts")]), "a file is at or below itself");
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R4): the package scope of an importer is searched no higher than the project
+    /// roots (the app and the importer's own package), so a `package.json` above them gives no root.
+    #[test]
+    fn the_package_scope_stops_at_the_project_roots() {
+        let (_dir, root) = project();
+        write(&root.join("package.json"), "{}");
+        let app = root.join("site");
+        let importer = app.join("app/index.tsx");
+        write(&importer, "");
+        let reads = |importer: &Path, owner: Option<&Path>| failed_import_reads(&app, None, importer, "#x/fresh", &options(), owner);
+        assert_eq!(reads(&importer, None), (Vec::new(), Vec::new()), "a package.json above the app");
+        let linked = root.join("linked");
+        let file = linked.join("src/a.ts");
+        write(&file, "");
+        assert_eq!(reads(&file, Some(&linked)), (Vec::new(), Vec::new()), "a package.json above the importer's package");
+        write(&linked.join("package.json"), "{}");
+        assert_eq!(reads(&file, Some(&linked)), (vec![linked.join("package.json")], vec![linked.clone()]));
+        assert_eq!(reads(&file, None), (Vec::new(), Vec::new()), "an importer outside the app with no package");
+        write(&app.join("package.json"), "{}");
+        assert_eq!(reads(&importer, None), (vec![app.join("package.json")], vec![app.clone()]));
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R2): the paths of a failed import have no query: the resolve used the path
+    /// without it (`x.css?url`), for an alias as for a relative import.
+    #[test]
+    fn the_paths_of_a_failed_import_have_no_query() {
+        let (_dir, root) = project();
+        write(&root.join("tsconfig.json"), r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./*"] } } }"#);
+        let tsconfig = Tsconfig::load(&root).unwrap();
+        let importer = root.join("app/index.tsx");
+        for specifier in ["@/lib/x.css?url", "../lib/x.css?url"] {
+            let (paths, _) = failed_import_reads(&root, tsconfig.as_ref(), &importer, specifier, &options(), None);
+            assert!(paths.contains(&root.join("lib/x.css")), "{specifier}: {paths:#?}");
+            assert!(paths.iter().all(|path| !path.to_string_lossy().contains('?')), "{specifier}: {paths:#?}");
+        }
+    }
+
+    /// Plan nb-g40, fix round of Task 3 (R2): an absolute specifier records the paths that would resolve it, inside the
+    /// project roots only.
+    #[test]
+    fn an_absolute_failed_import_records_its_paths() {
+        let (_dir, root) = project();
+        let importer = root.join("app/index.tsx");
+        let absolute = root.join("lib/fresh");
+        let (paths, roots) = failed_import_reads(&root, None, &importer, &absolute.to_string_lossy(), &options(), None);
+        let paths: BTreeSet<PathBuf> = paths.into_iter().collect();
+        assert!(paths_in(&root.join("lib"), &["fresh", "fresh.ts", "fresh.tsx", "fresh/index.ts"]).is_subset(&paths), "{paths:#?}");
+        assert_eq!(roots, Vec::<PathBuf>::new());
+        let (paths, _) = failed_import_reads(&root, None, &importer, "/elsewhere/fresh", &options(), None);
+        assert_eq!(paths, Vec::<PathBuf>::new());
+    }
+
+    /// The views of [`MissingImports::set`] that the record tests read.
+    impl MissingImports {
+        fn paths(&self) -> BTreeSet<PathBuf> {
+            self.set().paths.into_keys().collect()
+        }
+
+        fn roots(&self) -> BTreeSet<PathBuf> {
+            self.set().roots.into_keys().collect()
+        }
+
+        fn importers_of(&self, path: &Path) -> BTreeSet<String> {
+            self.set().importers_of(path)
+        }
+    }
+
+    /// Plan nb-g40, Task 2 (R3): at most 1 024 pairs; a further pair records nothing and logs one `warn` for the life
+    /// of the record. A pair already in the record can still be recorded again.
+    #[test]
+    fn the_record_of_failed_imports_keeps_at_most_its_cap() {
+        let path = |index: usize| PathBuf::from(format!("/app/f{index}.ts"));
+        let (log, record) = ferrobase_testlog::capture(|| {
+            let mut record = MissingImports::default();
+            for index in 0..MISSING_IMPORTS_CAP + 2 {
+                record.insert(&format!("/app/i{index}.ts"), "./f", [path(index)], []);
+            }
+            record.insert("/app/i0.ts", "./f", [path(9999)], []);
+            record
+        });
+        let paths = record.paths();
+        assert_eq!(paths.len(), MISSING_IMPORTS_CAP);
+        assert!(!paths.contains(&path(MISSING_IMPORTS_CAP)) && !paths.contains(&path(MISSING_IMPORTS_CAP + 1)));
+        assert!(paths.contains(&path(9999)) && !paths.contains(&path(0)), "the pair of /app/i0.ts is replaced");
+        let warns = log.events.iter().filter(|event| event.level == tracing::Level::WARN).count();
+        assert_eq!(warns, 1);
     }
 
     const DUAL: &str = r#"{"name":"fx-dual","main":"cjs.cjs","module":"esm.js","exports":{".":{"import":"./esm.js","require":"./cjs.cjs"},"./sub":{"import":"./sub/esm.js","require":"./sub/cjs.cjs"}}}"#;
@@ -672,5 +1330,23 @@ mod tests {
             }
             other => panic!("the exports file outside the package was taken: {other:?}"),
         }
+    }
+
+    /// The `package.json` of an aliased package is read with the guards of [`read_package_json`]: a `package.json`
+    /// that is a link is not read, so the alias result stands.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_alias_does_not_read_a_package_json_that_is_a_link() {
+        let (_dir, app) = alias_app(DUAL_ALIASES);
+        let package = app.join("node_modules/fx-dual");
+        dual_package(&package, DUAL);
+        std::fs::rename(package.join("package.json"), app.join("fx-dual.json")).unwrap();
+        std::os::unix::fs::symlink(app.join("fx-dual.json"), package.join("package.json")).unwrap();
+        assert_eq!(entry(&app, "fx-dual", rolldown_common::ImportKind::Import), None);
+        // Twin: the same file in place is read.
+        std::fs::remove_file(package.join("package.json")).unwrap();
+        std::fs::rename(app.join("fx-dual.json"), package.join("package.json")).unwrap();
+        let package = package.canonicalize().unwrap();
+        assert_eq!(entry(&app, "fx-dual", rolldown_common::ImportKind::Import), Some(("fx-dual".to_string(), package.join("esm.js"))));
     }
 }

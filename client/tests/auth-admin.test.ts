@@ -90,12 +90,16 @@ describe('auth.admin', () => {
         expect(await codeOf(member.admin.update(id, { name: 'Nope' }))).toBe('forbidden')
     })
 
-    it('remove: the user goes', async () => {
+    it('remove: the user goes; a superuser lists it with deleted', async () => {
         const id = await target('dora')
         expect(await codeOf(member.admin.remove(id))).toBe('forbidden')
         await root.admin.remove(id)
         const page = await root.admin.users({ limit: 100 })
         expect(page.users.map((user) => user.id)).not.toContain(id)
+        const deleted = await root.admin.users({ limit: 100, deleted: true })
+        expect(deleted.users.every((user) => user.state === 'deleted')).toBe(true)
+        expect(deleted.users.find((user) => user.id === id)?.state).toBe('deleted')
+        expect(deleted.users.map((user) => user.id)).not.toContain(memberId)
     })
 
     it('passwordResetLink: a reset token', async () => {

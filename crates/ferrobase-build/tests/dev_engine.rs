@@ -1,11 +1,12 @@
 //! `DevWeb`, the web engine of `ferrobase dev` (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, sections 9 and
 //! 10): its tasks, its clients, the observer client that says what a page would get, and its lazy compiles.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::Diagnostic;
 use ferrobase_build::dev::{
     ChangeKind, ClientUpdate, DevOptions, DevOutput, DevWeb, FileChange, LazyChunk, LazyError, OBSERVER, PageChange, Patch, Task,
 };
+use ferrobase_build::{Diagnostic, MissingSet};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -157,16 +158,7 @@ async fn a_syntax_error_then_its_fix() {
 /// Makes `node_modules` of `app` a directory of links to each entry of the example's, with a copy of the package
 /// `name` in place of its link, and returns the directory of the copy.
 fn own_package(app: &App, name: &str) -> PathBuf {
-    let modules = app.root.join("node_modules");
-    let example = std::fs::read_link(&modules).unwrap();
-    std::fs::remove_file(&modules).unwrap();
-    std::fs::create_dir(&modules).unwrap();
-    for entry in std::fs::read_dir(&example).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name() != name {
-            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
-        }
-    }
+    let (modules, example) = modules_of_links(app, name);
     let package = example.join(name).canonicalize().unwrap();
     for entry in walkdir::WalkDir::new(&package).into_iter().filter_map(Result::ok) {
         let target = modules.join(name).join(entry.path().strip_prefix(&package).unwrap());
@@ -177,6 +169,22 @@ fn own_package(app: &App, name: &str) -> PathBuf {
         }
     }
     modules.join(name)
+}
+
+/// Makes `node_modules` of `app` a directory of links to each entry of the example's but `except`; returns it and the
+/// example's `node_modules`.
+fn modules_of_links(app: &App, except: &str) -> (PathBuf, PathBuf) {
+    let modules = app.root.join("node_modules");
+    let example = std::fs::read_link(&modules).unwrap();
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(&example).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != except {
+            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+        }
+    }
+    (modules, example)
 }
 
 /// No page is connected: the task gives no update, and `page_change` is what a page would get, from the observer
@@ -1003,6 +1011,10 @@ fn client_package(root: &Path, name: &str, peers: &[&str]) -> ferrobase_build::C
         native_modules: Vec::new(),
         schema: None,
         required_peers: peers.iter().map(|peer| (*peer).to_string()).collect(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: std::collections::BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: std::collections::BTreeMap::new(),
         config_bools: Vec::new(),
     }
@@ -1122,4 +1134,284 @@ fn the_native_only_files_are_the_source_files_of_a_native_platform() {
     for path in ["lib/platform.ts", "lib/platform.web.ts", "native.ts", "a.native.css", "lib/native/a.ts", "ios.android", "a.native"] {
         assert!(!DevWeb::native_only(Path::new(path)), "{path}");
     }
+}
+
+/// The paths of a set of failed imports (`DevWeb::missing`), as a set.
+fn missing_paths(missing: &MissingSet) -> BTreeSet<PathBuf> {
+    missing.paths.keys().cloned().collect()
+}
+
+/// The roots of a set of failed imports, as a set.
+fn missing_roots(missing: &MissingSet) -> BTreeSet<PathBuf> {
+    missing.roots.keys().cloned().collect()
+}
+
+/// Writes `app/notes/index.tsx` with an import of `name` from `specifier` and a use of it; returns its path.
+fn notes_importing(app: &App, name: &str, specifier: &str) -> PathBuf {
+    let notes = app.read("app/notes/index.tsx");
+    app.write("app/notes/index.tsx", format!("import {{ {name} }} from '{specifier}'\n{notes}\nexport const usesFresh = () => {name}\n"))
+}
+
+/// Plan nb-g40, Task 3 (R2, R3): a failed relative import of app code records each path that would resolve it, by the
+/// resolver's own options; a good build after the new file leaves no record.
+#[tokio::test]
+async fn a_failed_import_records_the_paths_that_would_resolve_it() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    let task = dev.change(&[change(notes.clone(), ChangeKind::Update)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    let lib = app.root.join("lib");
+    let paths = missing_paths(&missing);
+    for name in ["fresh-value.ts", "fresh-value.tsx", "fresh-value/index.ts", "fresh-value/package.json"] {
+        assert!(paths.contains(&lib.join(name)), "{name}: {paths:#?}");
+    }
+    assert!(!paths.contains(&lib.join("shared.tsx")), "{paths:#?}");
+    let importers = BTreeSet::from([notes.display().to_string()]);
+    assert_eq!(missing.paths.get(&lib.join("fresh-value.ts")), Some(&importers));
+    assert_eq!(missing_roots(&missing), BTreeSet::new());
+
+    let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    let task = dev.change(&[change(created, ChangeKind::Create)]).await;
+    output(&task);
+    assert_eq!(dev.missing(), MissingSet::default());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 3 (R2): a failed import of a bare subpath of a linked package (a directory outside
+/// `node_modules`, linked into it) records the package's canonical root and its `package.json`.
+#[tokio::test]
+async fn a_failed_import_of_a_bare_subpath_of_a_linked_package_records_its_root() {
+    let app = App::new();
+    let (modules, _) = modules_of_links(&app, "@x");
+    app.write("linked-x/package.json", "{ \"name\": \"@x/linked\", \"version\": \"0.0.0\" }\n");
+    app.write("linked-x/sub/old.ts", "export const old = 1\n");
+    std::fs::create_dir(modules.join("@x")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("linked-x"), modules.join("@x/linked")).unwrap();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "fresh", "@x/linked/sub/new");
+    let task = dev.change(&[change(notes.clone(), ChangeKind::Update)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    let root = app.root.join("linked-x");
+    assert_eq!(missing_roots(&missing), BTreeSet::from([root.clone()]));
+    assert_eq!(missing.roots.get(&root), Some(&BTreeSet::from([notes.display().to_string()])));
+    assert!(missing_paths(&missing).contains(&root.join("package.json")), "{:#?}", missing.paths);
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 3 (R2): a failed `#imports` import records the importer's package root and its `package.json`.
+#[tokio::test]
+async fn a_failed_hash_import_records_the_package_root() {
+    let app = App::new();
+    let manifest = app.read("package.json").replacen('{', "{\n    \"imports\": { \"#x/*\": \"./lib/x/*.ts\" },", 1);
+    app.write("package.json", manifest);
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "fresh", "#x/fresh");
+    let task = dev.change(&[change(notes.clone(), ChangeKind::Update)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import"), "{found:#?}");
+    let missing = dev.missing();
+    assert_eq!(missing_roots(&missing), BTreeSet::from([app.root.clone()]));
+    assert!(missing_paths(&missing).contains(&app.root.join("package.json")), "{:#?}", missing.paths);
+    dev.close().await.unwrap();
+}
+
+/// The importers of each recorded path and root of `missing`, as a set.
+fn missing_importers(missing: &MissingSet) -> BTreeSet<String> {
+    missing.paths.values().chain(missing.roots.values()).flatten().cloned().collect()
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a read of the importer again (the `transform` hook) drops the pairs of its
+/// imports that are gone: a failed import of another name replaces the first.
+#[tokio::test]
+async fn a_read_of_the_importer_again_drops_its_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    let notes = notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    errors(&dev.change(&[update(notes.clone())]).await);
+    let lib = app.root.join("lib");
+    assert!(missing_paths(&dev.missing()).contains(&lib.join("fresh-value.ts")), "{:#?}", dev.missing());
+    app.write(
+        "app/notes/index.tsx",
+        format!("import {{ otherValue }} from '../../lib/other-value'\n{original}\nexport const usesOther = () => otherValue\n"),
+    );
+    errors(&dev.change(&[update(notes)]).await);
+    let paths = missing_paths(&dev.missing());
+    assert!(paths.contains(&lib.join("other-value.ts")) && !paths.contains(&lib.join("fresh-value.ts")), "{paths:#?}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a `Delete` of an importer drops its pairs, and a `Delete` of a directory
+/// drops the pairs of each importer below it.
+#[tokio::test]
+async fn a_deleted_importer_or_its_directory_drops_its_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    let lib = app.root.join("lib");
+    for (importer, deleted) in [("lib/broken.ts", "lib/broken.ts"), ("lib/sub/broken.ts", "lib/sub")] {
+        let broken = app.write(importer, "import { freshValue } from './fresh-value'\nexport const broken = () => freshValue\n");
+        app.write("app/notes/index.tsx", &original);
+        let notes = notes_importing(&app, "broken", &format!("../../{}", importer.trim_end_matches(".ts")));
+        errors(&dev.change(&[update(notes)]).await);
+        let fresh = broken.parent().unwrap().join("fresh-value.ts");
+        assert_eq!(dev.missing().paths.get(&fresh), Some(&BTreeSet::from([broken.display().to_string()])), "{importer}");
+        let deleted = app.root.join(deleted);
+        if deleted.is_dir() {
+            std::fs::remove_dir_all(&deleted).unwrap();
+        } else {
+            std::fs::remove_file(&deleted).unwrap();
+        }
+        dev.change(&[change(deleted.clone(), ChangeKind::Delete)]).await;
+        let missing = dev.missing();
+        assert!(!missing_importers(&missing).contains(&broken.display().to_string()), "{importer}: {missing:#?}");
+        assert!(!missing_paths(&missing).contains(&fresh), "{importer}: {missing:#?}");
+    }
+    assert!(!lib.join("sub").exists());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a full build clears the record; it records again only what it resolves.
+#[tokio::test]
+async fn a_full_build_clears_the_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    errors(&dev.change(&[update(app.root.join("app/notes/index.tsx"))]).await);
+    assert!(!dev.missing().is_empty());
+    // The fix reaches the engine by the full build only.
+    app.write("app/notes/index.tsx", &original);
+    dev.full_build().await.unwrap();
+    assert_eq!(dev.missing(), MissingSet::default());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): the pairs of an importer that leaves the graph (its importer drops the import)
+/// go with the task that drops it, not at the next full build: they do not count against the cap.
+#[tokio::test]
+async fn an_importer_that_leaves_the_graph_leaves_the_record() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let original = app.read("app/notes/index.tsx");
+    let broken = app.write("lib/broken.ts", "import { freshValue } from './fresh-value'\nexport const broken = () => freshValue\n");
+    let notes = notes_importing(&app, "broken", "../../lib/broken");
+    errors(&dev.change(&[update(notes.clone())]).await);
+    let fresh = app.root.join("lib/fresh-value.ts");
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&BTreeSet::from([broken.display().to_string()])));
+    app.write("app/notes/index.tsx", &original);
+    output(&dev.change(&[update(notes)]).await);
+    assert_eq!(dev.missing(), MissingSet::default(), "the pairs of an importer that left the graph stayed");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round 2 of Task 3 (R3): a module that a failed lazy compile first brought in (the route imports a
+/// new `lib/helper.ts`, which imports a missing file) keeps its pair after a good task of another module, so that the
+/// new file, made later, still repairs the route.
+#[tokio::test]
+async fn a_new_module_of_a_failed_lazy_compile_keeps_its_record_after_another_good_task() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let helper = app.write("lib/helper.ts", "import { freshValue } from './fresh-value'\nexport const helper = () => freshValue\n");
+    notes_importing(&app, "helper", "../../lib/helper");
+    assert!(dev.lazy(&app.id_of("app/notes/index.tsx"), "c1").await.is_err(), "the lazy compile of the broken route built");
+    let fresh = app.root.join("lib/fresh-value.ts");
+    let importers = BTreeSet::from([helper.display().to_string()]);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
+    let index = app.write("app/index.tsx", home_page(&app, "MARKER_HOME_AFTER_LAZY"));
+    output(&dev.change(&[update(index)]).await);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "the pair of the new module went: {:#?}", dev.missing());
+    let created = app.write("lib/fresh-value.ts", "export const freshValue = 'MARKER_FRESH_VALUE'\n");
+    output(&dev.change(&[change(created, ChangeKind::Create)]).await);
+    let route = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    assert!(
+        route.code.contains("MARKER_FRESH_VALUE") || route.output.files.values().any(|f| f.windows(18).any(|w| w == b"MARKER_FRESH_VALUE"))
+    );
+    assert_eq!(dev.missing(), MissingSet::default());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, fix round of Task 3 (R3): a failed import of a lazy route that the page asked for stays in the record
+/// after a good task of another module, so that the new file can still repair it.
+#[tokio::test]
+async fn a_failed_lazy_compile_keeps_its_record_after_another_good_task() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let notes = notes_importing(&app, "freshValue", "../../lib/fresh-value");
+    assert!(dev.lazy(&app.id_of("app/notes/index.tsx"), "c1").await.is_err(), "the lazy compile of the broken route built");
+    let fresh = app.root.join("lib/fresh-value.ts");
+    let importers = BTreeSet::from([notes.display().to_string()]);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
+    let index = app.write("app/index.tsx", home_page(&app, "MARKER_HOME_AFTER_LAZY"));
+    output(&dev.change(&[update(index)]).await);
+    assert_eq!(dev.missing().paths.get(&fresh), Some(&importers), "{:#?}", dev.missing());
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 4 (R10): the session drops a `Create` of `lib/widget.ts` (no module uses it, no failed import asks
+/// for it) and calls `note_dropped`. The next task of an importer edit resolves `../../lib/widget` again, as production
+/// does: the file wins over the directory `lib/widget/`. A cached hit of the directory would keep `MARKER_DIR`.
+#[tokio::test]
+async fn a_dropped_create_of_a_shadowing_file_clears_the_resolver_cache() {
+    let app = App::new();
+    app.write("lib/widget/index.ts", "export const w = 'MARKER_DIR'\n");
+    let notes = notes_importing(&app, "w", "../../lib/widget");
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    let route = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    assert!(route.code.contains("MARKER_DIR"), "{}", route.code);
+
+    app.write("lib/widget.ts", "export const w = 'MARKER_FILE'\n");
+    dev.note_dropped();
+    let edited = app.read("app/notes/index.tsx");
+    app.write("app/notes/index.tsx", format!("{edited}export const edited = 'MARKER_EDITED'\n"));
+    let task = dev.change(&[update(notes)]).await;
+    let code = &patch_for(&task, "c1").code;
+    let built = output(&task).files.values().any(|f| f.windows(11).any(|w| w == b"MARKER_FILE"));
+    assert!(code.contains("MARKER_FILE") || built, "the importer edit kept the cached directory: {code}");
+    dev.close().await.unwrap();
+}
+
+/// Plan nb-g40, Task 5 (R10): after a dropped `Create` of `lib/widget.ts`, the first visit of a route that imports
+/// `lib/widget` (a lazy compile, no task) resolves it again, as production does: the chunk has the file.
+#[tokio::test]
+async fn a_dropped_create_then_a_lazy_route_takes_the_file() {
+    let app = App::new();
+    app.write("lib/widget/index.ts", "export const w = 'MARKER_DIR'\n");
+    notes_importing(&app, "w", "../../lib/widget");
+    let about = app.read("app/(info)/about.tsx");
+    app.write("app/(info)/about.tsx", format!("import {{ w }} from '../../lib/widget'\n{about}\nexport const usesWidget = () => w\n"));
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    let notes = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    assert!(notes.code.contains("MARKER_DIR"), "{}", notes.code);
+
+    app.write("lib/widget.ts", "export const w = 'MARKER_FILE'\n");
+    dev.note_dropped();
+    let about = visit(&dev, &app, "app/(info)/about.tsx", "c1").await;
+    assert!(about.code.contains("MARKER_FILE"), "the lazy compile kept the cached directory: {}", about.code);
+    dev.close().await.unwrap();
 }

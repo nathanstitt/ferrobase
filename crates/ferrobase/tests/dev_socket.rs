@@ -1,6 +1,7 @@
 //! The dev socket (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 13): `hello`, the frames of a page, the
 //! limits, and the checks of an upgrade. Each test serves `Clients::upgrade` on a port of its own and waits on frames
 //! and events, never on time (`HANG_GUARD` is a failure, not a wait).
+use crate::dev::held_first;
 use crate::log_lines::test_log;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -11,7 +12,7 @@ use axum::{
     http::HeaderMap,
     routing::get,
 };
-use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, PAGE_QUEUE, PageState};
+use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, MAX_HELD_LAZY, MAX_HELD_LAZY_PER_PAGE, PAGE_QUEUE, PageState, PageWait};
 use ferrobase::dev::frames::{
     ClientPlatform, ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame,
 };
@@ -21,7 +22,7 @@ use ferrobase::dev::rules::Action;
 use ferrobase::dev::secret::SessionSecret;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{net::TcpStream, sync::mpsc::Receiver};
 use tokio_tungstenite::{
@@ -498,6 +499,106 @@ async fn a_page_connects_again_with_its_own_id() {
     }
     let _again = server.joined(PAGE_A).await;
     assert_eq!(server.clients.ids(), [PAGE_A]);
+}
+
+/// The result of a wait of `Clients::wait_for_page` that ended, within the hang guard.
+async fn waited(wait: impl Future<Output = PageWait>) -> PageWait {
+    tokio::time::timeout(HANG_GUARD, wait).await.expect("the wait did not end within the hang guard")
+}
+
+/// NB-3: a lazy request waits for the `hello` of its id; the `hello` ends the wait with `Joined`.
+#[tokio::test]
+async fn lazy_hold_a_hello_after_the_wait_joins() {
+    let mut server = Server::start().await;
+    let clients = server.clients.clone();
+    let wait = clients.wait_for_page(PAGE_A);
+    tokio::pin!(wait);
+    held_first(&clients, 1, wait.as_mut()).await;
+    let _page = server.joined(PAGE_A).await;
+    assert_eq!(waited(wait).await, PageWait::Joined);
+}
+
+/// NB-3: ids are compared exactly. The `hello` of another id ends no wait; the limit ends it.
+#[tokio::test]
+async fn lazy_hold_a_hello_of_another_id_ends_no_hold() {
+    let mut server = Server::start().await;
+    let clients = server.clients.clone();
+    let wait = clients.wait_for_page(PAGE_A);
+    tokio::pin!(wait);
+    held_first(&clients, 1, wait.as_mut()).await;
+    let _other = server.joined(PAGE_B).await;
+    clients.fire_lazy_hold_limit();
+    assert_eq!(waited(wait).await, PageWait::Limit);
+}
+
+/// NB-3: a refused `hello` of the id (another session, another build) ends each wait of the id at once: the page
+/// reloads with another id. No limit is fired.
+#[tokio::test]
+async fn lazy_hold_a_hello_of_another_session_or_build_ends_it_at_once() {
+    for (session, build) in [("another", 1), (SESSION, 7)] {
+        let server = Server::start().await;
+        let clients = server.clients.clone();
+        let first = clients.wait_for_page(PAGE_A);
+        let second = clients.wait_for_page(PAGE_A);
+        tokio::pin!(first, second);
+        held_first(&clients, 1, first.as_mut()).await;
+        held_first(&clients, 2, second.as_mut()).await;
+        let mut socket = server.socket().await;
+        socket.hello(PAGE_A, session, build).await;
+        assert_eq!(socket.next().await["t"], "reload", "{session} {build}");
+        assert_eq!((waited(first).await, waited(second).await), (PageWait::Refused, PageWait::Refused), "{session} {build}");
+    }
+}
+
+/// NB-3: the end of the session ends each wait with `Closed` (503).
+#[tokio::test]
+async fn lazy_hold_close_all_ends_each_hold() {
+    let server = Server::start().await;
+    let clients = server.clients.clone();
+    let wait = clients.wait_for_page(PAGE_A);
+    tokio::pin!(wait);
+    held_first(&clients, 1, wait.as_mut()).await;
+    clients.close_all();
+    assert_eq!(waited(wait).await, PageWait::Closed);
+}
+
+/// NB-3: at most `MAX_HELD_LAZY_PER_PAGE` waits of one id and `MAX_HELD_LAZY` in all; one more is `Full` at once.
+#[tokio::test]
+async fn lazy_hold_counts_are_capped() {
+    let server = Server::start().await;
+    let clients = server.clients.clone();
+    let others: Vec<String> = (1..MAX_HELD_LAZY / MAX_HELD_LAZY_PER_PAGE).map(|n| format!("{n:08x}-0000-4000-8000-000000000000")).collect();
+    let ids: Vec<&str> = std::iter::once(PAGE_A).chain(others.iter().map(String::as_str)).collect();
+    let mut waits = Vec::new();
+    for (at, id) in ids.iter().enumerate() {
+        for _ in 0..MAX_HELD_LAZY_PER_PAGE {
+            let mut wait = Box::pin(clients.wait_for_page(id));
+            held_first(&clients, waits.len() + 1, wait.as_mut()).await;
+            waits.push(wait);
+        }
+        if at == 0 {
+            assert_eq!(clients.wait_for_page(PAGE_A).now_or_never(), Some(PageWait::Full), "one more of one id");
+            assert!(clients.until_lazy_held(waits.len()).now_or_never().is_some(), "a wait with no place gave back a place");
+        }
+    }
+    assert_eq!(waits.len(), MAX_HELD_LAZY);
+    assert_eq!(clients.wait_for_page(PAGE_B).now_or_never(), Some(PageWait::Full), "one more in all");
+    assert!(clients.until_lazy_held(MAX_HELD_LAZY).now_or_never().is_some(), "a wait with no place gave back a place");
+    clients.fire_lazy_hold_limit();
+    let ends = tokio::time::timeout(HANG_GUARD, futures_util::future::join_all(waits)).await.expect("the waits did not end");
+    assert!(ends.iter().all(|end| *end == PageWait::Limit), "{ends:?}");
+    tokio::time::timeout(HANG_GUARD, clients.until_lazy_held(0)).await.expect("a wait kept its place");
+}
+
+/// NB-3: a request whose connection closes drops its wait; the wait gives its place back.
+#[tokio::test]
+async fn lazy_hold_a_dropped_wait_gives_its_place_back() {
+    let server = Server::start().await;
+    let clients = server.clients.clone();
+    let mut wait = Box::pin(clients.wait_for_page(PAGE_A));
+    held_first(&clients, 1, wait.as_mut()).await;
+    drop(wait);
+    tokio::time::timeout(HANG_GUARD, clients.until_lazy_held(0)).await.expect("the dropped wait kept its place");
 }
 
 /// What the shell does (a reload once for each build, the close code `CLOSE_BEHIND`) is tested in `tests/dev_shell.rs`.

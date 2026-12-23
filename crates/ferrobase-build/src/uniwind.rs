@@ -57,7 +57,7 @@ pub(crate) mod native_resolve;
 mod npm_form;
 mod visited_json;
 
-pub(crate) use native::{NativeStyles, StyleMode};
+pub(crate) use native::{NativeStyles, StyleCheck, StyleMode};
 use npm_form::NpmFormError;
 pub(crate) use npm_form::parse_css_npm_form;
 use visited_json::VisitedJson;

@@ -156,8 +156,8 @@ fn check_prints_the_order() {
     ok.assert_code(0);
     assert_eq!(
         ok.json(),
-        // The package `drive` of the example needs the Rust package `dav` and the package `notes`, so the order has `dav`
-        // first and `drive` after `notes` (and after `crm`, by name).
+        // The package `drive` of the example needs the Rust package `dav` and the package `notes`, so the order has
+        // `dav` first and `drive` after `notes`.
         json!({"status": "ok", "order": ["dav", "notes", "crm", "drive"], "packages": [
             {"name": "dav", "kind": "rust", "source": {"builtin": "ferrobase-pkg-dav"}},
             {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},

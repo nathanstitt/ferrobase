@@ -48,6 +48,9 @@ pub(crate) struct EngineCore {
     /// The count of the builds of the engine that ended: each call of its output callback.
     #[cfg(feature = "test-support")]
     pub(crate) builds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set when the session dropped a `Create`, a `Delete` or a `package.json` change (plan nb-g40, R10): the engine
+    /// never saw it, so its own rule (`should_clear_resolver_cache`) cannot clear the resolver cache for it.
+    dropped: std::sync::atomic::AtomicBool,
 }
 
 impl EngineCore {
@@ -102,7 +105,25 @@ impl EngineCore {
             clients: Mutex::default(),
             #[cfg(feature = "test-support")]
             builds,
+            dropped: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Records that the session dropped a change that could change a resolution: a `Create`, a `Delete`, or a change
+    /// of a file named `package.json` (plan nb-g40, R10).
+    pub(crate) fn note_dropped(&self) {
+        self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Clears the resolver cache when the session dropped such a change since the last task. rolldown_dev's
+    /// `BundlingTask::should_clear_resolver_cache` clears it for a `Create`, a `Delete` or a `package.json` change that
+    /// the task gets; a dropped one reaches no task, and the cache (which keeps misses and hits) would keep the old
+    /// resolution: a new `widget.ts` next to a directory `widget/` would lose to the cached `widget/index.ts`, where the
+    /// production build takes the file. Called before the task, under the turn.
+    pub(crate) async fn clear_resolver_cache_if_dropped(&self) {
+        if self.dropped.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.engine.bundler().lock().await.clear_resolver_cache();
+        }
     }
 
     /// Registers [`OBSERVER`] and runs the first build. With no client, a task still says what a client would get (5d

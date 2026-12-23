@@ -856,7 +856,7 @@ async fn a_prebuilt_output_of_two_packages_loads_both() {
     let manifest = manifest_of(&target);
     assert_eq!(manifest.format_version, 4);
     let packages: Vec<(&str, &str)> = manifest.server.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str())).collect();
-    // The example's `drive` has server code too. It needs `notes`, so it comes after it.
+    // The example's `drive` has server code too, and comes after its peer `notes`.
     assert_eq!(packages, [("crm", "server/crm.js"), ("notes", "server/notes.js"), ("drive", "server/drive.js")]);
     for (_, entry) in &packages {
         assert!(manifest.server.files.contains_key(*entry) && !manifest.files.contains_key(*entry), "{entry}");

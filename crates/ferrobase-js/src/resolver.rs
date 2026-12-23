@@ -4,6 +4,8 @@
 //! when it runs. This resolver permits only the imports of the graph that the bundle was built with:
 //!
 //! - `ferrobase:runtime` from an instance module `ferrobase:server/<p>`;
+//! - `ferrobase:seed-clock` from `ferrobase:runtime` only (plan seed dates, ruling 11): the engine declares it before the
+//!   runtime module, from the text that it embeds;
 //! - `ferrobase:server`, and `ferrobase:server/<p>` of its own name, from the entry module of `p` (both give
 //!   `ferrobase:server/<p>`), and the same from a chunk `server/<p>_<hash>.js` (a lazy `import()` of files of `p`);
 //! - `./<file>` from a module of the bundle, when `server/<file>` is a chunk of the bundle.
@@ -22,6 +24,7 @@ use rquickjs::{Error, Module};
 
 use crate::Bundle;
 use crate::bundle::{INSTANCE_PREFIX, MODULE_DIRECTORY, RUNTIME_MODULE, file_name_ok, instance_of};
+use crate::seed_clock::SEED_CLOCK_MODULE;
 
 /// The prefix of the message of a refused import.
 pub(crate) const REFUSED: &str = "import_refused:";
@@ -54,6 +57,8 @@ impl ImportTable {
     pub(crate) fn resolve(&self, base: &str, name: &str) -> Result<String, String> {
         let allowed = if name == RUNTIME_MODULE {
             self.instances.contains(base).then(|| name.to_string())
+        } else if name == SEED_CLOCK_MODULE {
+            (base == RUNTIME_MODULE).then(|| name.to_string())
         } else if name == "ferrobase:server" {
             self.package_of(base).map(|package| instance_of(&package))
         } else if name.starts_with(INSTANCE_PREFIX) {
@@ -111,7 +116,7 @@ impl Resolver for BundleResolver {
 }
 
 /// The loader of a runtime of the engine: it declares a chunk of the bundle by its name, and refuses each other name
-/// (the runtime module, the instances and the entries are declared by the engine, in order).
+/// (the seed clock module, the runtime module, the instances and the entries are declared by the engine, in order).
 pub(crate) struct ChunkLoader(Arc<ImportTable>, Arc<Refusals>);
 
 impl Loader for ChunkLoader {
@@ -169,6 +174,8 @@ mod tests {
     use ferrobase_data::{PackageAccess, PackageName};
 
     use super::ImportTable;
+    use crate::bundle::RUNTIME_MODULE;
+    use crate::seed_clock::SEED_CLOCK_MODULE;
     use crate::{Bundle, BundleModule, BundlePackage};
 
     fn name(text: &str) -> PackageName {
@@ -254,6 +261,30 @@ mod tests {
             let message = table.resolve(base, name).unwrap_err();
             assert!(message.starts_with("import_refused:"), "{why}: {message}");
             assert!(message.contains(&format!("{base:?}")) && message.contains(&format!("{name:?}")), "{why}: {message}");
+        }
+    }
+
+    /// Ruling 11 of the seed dates plan: only `ferrobase:runtime` imports `ferrobase:seed-clock`.
+    #[test]
+    fn only_the_runtime_module_imports_the_seed_clock() {
+        let table = table();
+        assert_eq!(table.resolve(RUNTIME_MODULE, SEED_CLOCK_MODULE), Ok(SEED_CLOCK_MODULE.to_string()));
+        let refused = [
+            ("server/notes.js", "an entry"),
+            ("server/chunk-a.js", "a shared chunk"),
+            ("server/notes_h1.js", "a chunk of a package"),
+            ("ferrobase:server/notes", "an instance"),
+            (SEED_CLOCK_MODULE, "the module itself"),
+            ("eval", "a base that is no module of the bundle"),
+        ];
+        for (base, why) in refused {
+            let message = table.resolve(base, SEED_CLOCK_MODULE).unwrap_err();
+            assert!(message.starts_with("import_refused:"), "{why}: {message}");
+        }
+        // The runtime module imports nothing else: an instance, a chunk or the module itself.
+        for name in ["ferrobase:server", "ferrobase:server/notes", "./chunk-a.js", RUNTIME_MODULE] {
+            let message = table.resolve(RUNTIME_MODULE, name).unwrap_err();
+            assert!(message.starts_with("import_refused:"), "{name}: {message}");
         }
     }
 

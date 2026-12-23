@@ -21,7 +21,8 @@ pub struct ClientDirs {
     pub routes: Option<String>,
     /// `client.help`, relative to the package directory.
     pub help: Option<String>,
-    /// Each settings `component` (a module path in the package, no extension).
+    /// Each settings `component` and each slot entry `module` (a module path in the package, no extension): a lazy import
+    /// that a file which comes or goes resolves again.
     pub components: Vec<String>,
     /// The targets of the `exports` of its `package.json` (`./ui/*`, `./forms/index.ts`), in map order (spec 14.4.7).
     pub exports: Vec<String>,
@@ -112,11 +113,21 @@ impl Classes {
     }
 }
 
-/// The directories that a package brings from outside the app, each with the link path where the build finds it.
+/// The directories that a package brings from outside the app, each with the link path where the build finds it, and the
+/// roots of the project: the app and each of those directories, canonical.
 #[derive(Debug, Clone, Default)]
-pub struct LinkMap(Vec<(PathBuf, PathBuf)>);
+pub struct LinkMap {
+    links: Vec<(PathBuf, PathBuf)>,
+    roots: Vec<PathBuf>,
+}
 
 impl LinkMap {
+    /// Whether the canonical path `real` is a root of the project or below one (plan nb-g40, R4).
+    #[must_use]
+    pub fn in_roots(&self, real: &Path) -> bool {
+        self.roots.iter().any(|root| real.starts_with(root))
+    }
+
     /// The path of the file `path` as an engine's graph names its module. A file that a package brings from a directory
     /// outside the app (a linked package, a companion that is a root) has the module id of its path through the link when
     /// the entry imports it, and its real path when another file of the package imports it by a relative path. A change
@@ -124,12 +135,19 @@ impl LinkMap {
     /// must change), else `path`.
     #[must_use]
     pub fn module_paths(&self, path: &Path, modules: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-        let through_links = self.0.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
-        let mut ids: Vec<PathBuf> = std::iter::once(path.to_path_buf()).chain(through_links).filter(|id| modules.contains(id)).collect();
+        let mut ids: Vec<PathBuf> = self.forms(path).into_iter().filter(|id| modules.contains(id)).collect();
         if ids.is_empty() {
             ids.push(path.to_path_buf());
         }
         ids
+    }
+
+    /// The path `path` and each form of it through a link (plan nb-g40, R5): the real path first, then its path through
+    /// each link whose directory holds it.
+    #[must_use]
+    pub fn forms(&self, path: &Path) -> Vec<PathBuf> {
+        let through_links = self.links.iter().filter_map(|(dir, link)| path.strip_prefix(dir).ok().map(|rest| link.join(rest)));
+        std::iter::once(path.to_path_buf()).chain(through_links).collect()
     }
 }
 
@@ -139,7 +157,10 @@ impl Layout {
     pub fn link_map(&self) -> LinkMap {
         let packages = self.app.join("packages");
         let linked = self.linked.iter().map(|(dir, name)| (dir.clone(), packages.join(name)));
-        LinkMap(linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect())
+        let links: Vec<(PathBuf, PathBuf)> =
+            linked.chain(self.companions.iter().map(|companion| (companion.dir.clone(), companion.link.clone()))).collect();
+        let roots = std::iter::once(self.app.clone()).chain(links.iter().map(|(dir, _)| dir.clone())).collect();
+        LinkMap { links, roots }
     }
 }
 
@@ -191,7 +212,8 @@ pub fn classify(layout: &Layout, change: &FileChange) -> Classes {
 }
 
 /// What a path of a client package adds to its classes (ruling 16): a route file that comes or goes, any change below the
-/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component that comes or goes.
+/// help directory (`help_only`: the Tailwind scan reads no help file), and a settings component or a slot entry that comes
+/// or goes.
 #[derive(Debug, Clone, Copy, Default)]
 struct ClientEffect {
     routes: bool,
@@ -823,6 +845,19 @@ mod tests {
         );
         let elsewhere = PathBuf::from("/w/app/lib/a.ts");
         assert_eq!(layout.module_paths(&elsewhere, &by_link), [elsewhere]);
+    }
+
+    /// Plan nb-g40, Task 5 (R5): a file of a linked package or of a companion root has its real form and its form through
+    /// the link; another file has its path only.
+    #[test]
+    fn forms_give_the_real_path_and_each_link_form() {
+        let links = layout().link_map();
+        let real = PathBuf::from("/w/linked/notes/lib/new.ts");
+        assert_eq!(links.forms(&real), [real.clone(), PathBuf::from("/w/app/packages/notes/lib/new.ts")]);
+        let companion = PathBuf::from("/w/companion/notes-client/lib/new.ts");
+        assert_eq!(links.forms(&companion), [companion.clone(), PathBuf::from("/w/app/node_modules/@acme/notes-client/lib/new.ts")]);
+        let elsewhere = PathBuf::from("/w/app/lib/a.ts");
+        assert_eq!(links.forms(&elsewhere), std::slice::from_ref(&elsewhere));
     }
 
     #[test]

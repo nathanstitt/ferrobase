@@ -276,7 +276,7 @@ async fn a_schema_names_a_collection_of_a_peer_only_when_the_peer_is_required() 
     assert!(message.contains("optional_peer_reference") && message.contains("notes/notes"), "{message}");
 
     // The twin: the same schema with `notes` as a required peer loads, with `notes` before `crm` (the package `dav` of
-    // the example comes first; `drive`, which needs `notes` too, comes after `crm` by name).
+    // the example comes first; `drive`, which also needs `notes`, comes after `crm` in name order).
     let required = crm_app(&crm_manifest(", notes: '^1.0'", ""));
     assert_eq!(names_of(required.path()).await, ["dav", "notes", "crm", "drive"]);
 }

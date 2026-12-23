@@ -1,4 +1,4 @@
-//! The core package: the collections that every app has (`users` and `app_passwords` in this version) and their
+//! The core package: the collections that every app has (`users`, the groups and `app_passwords` in this version) and their
 //! migrations, compiled into the binary.
 //!
 //! The binary needs core's compiled schema with no JavaScript runtime at build time, so
@@ -16,13 +16,14 @@ use serde_json::Value;
 pub const COMPILED_SCHEMA: &str = include_str!("../core/schema.compiled.json");
 
 /// The core migration files, by file name.
-pub const MIGRATIONS: [(&str, &str); 6] = [
+pub const MIGRATIONS: [(&str, &str); 7] = [
     ("0001_users.sql", include_str!("../core/migrations/0001_users.sql")),
     ("0002_role.sql", include_str!("../core/migrations/0002_role.sql")),
     ("0003_seq.sql", include_str!("../core/migrations/0003_seq.sql")),
     ("0004_users_auth.sql", include_str!("../core/migrations/0004_users_auth.sql")),
     ("0005_groups.sql", include_str!("../core/migrations/0005_groups.sql")),
     ("0006_app_passwords.sql", include_str!("../core/migrations/0006_app_passwords.sql")),
+    ("0007_users_deleted.sql", include_str!("../core/migrations/0007_users_deleted.sql")),
 ];
 
 /// The marker of the manager roles in the compiled core schema (spec 1c, section 5.1). `core/schema.ts` writes

@@ -131,11 +131,17 @@ fn delete_keys(db: &PackageDb, statement: &'static str, keys: Vec<Vec<SqlValue>>
     Ok(removed)
 }
 
-/// The ids of `ids` that have a row in `collection`, read with full authority.
+/// The ids of `ids` that have a row in `collection`, read with full authority. A row of [`USERS`] in the state "deleted"
+/// (core spec 6a) is not present: the user is gone for the trim.
 fn present(system: &PackageData, collection: &str, ids: &[String]) -> Result<BTreeSet<String>, DavError> {
     let mut found = BTreeSet::new();
     for chunk in ids.chunks(MAX_LITERALS) {
-        let filter = Expr::In(Box::new(Expr::Field("id".to_string())), chunk.iter().map(|id| Scalar::Text(id.clone())).collect());
+        let ids = Expr::In(Box::new(Expr::Field("id".to_string())), chunk.iter().map(|id| Scalar::Text(id.clone())).collect());
+        let filter = if collection == USERS {
+            Expr::And(vec![ids, Expr::Eq(Box::new(Expr::Field("deleted".to_string())), Box::new(Expr::Value(Scalar::Bool(false))))])
+        } else {
+            ids
+        };
         // `system()` (spec 8.2): the trim has its own logic, "does a row with this id exist", which needs no rule. It skips
         // the read rules, so it also finds a row that no user reads, and that only keeps more rows. The rows are full
         // rows of the core read; the trim reads their ids only and gives nothing of them to anyone.

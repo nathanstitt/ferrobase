@@ -1143,9 +1143,9 @@ impl ferrobase_data::HookSession for EmptySession {
         &mut self,
         _call: ferrobase_data::HookCall,
         _tx: &mut dyn ferrobase_data::TxServer,
-        _deadline: std::time::Instant,
-    ) -> Result<ferrobase_data::HookReply, ferrobase_data::HookError> {
-        Ok(ferrobase_data::HookReply::Done)
+        _deadline: ferrobase_data::HookDeadline,
+    ) -> ferrobase_data::HookOutcome {
+        ferrobase_data::HookOutcome { reply: Ok(ferrobase_data::HookReply::Done), cpu: std::time::Duration::ZERO }
     }
 }
 

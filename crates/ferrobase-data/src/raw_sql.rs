@@ -1028,7 +1028,7 @@ pub fn run_unstamped(
     timer: &Arc<dyn HookTimer>,
     scope: Option<(&SqlScope, &TriggerMap)>,
 ) -> Result<Vec<SqlRow>, DbError> {
-    let end = Deadline { at, real: at, limit: Limit::DbTransaction };
+    let end = Deadline { at, real: at, limit: Limit::DbTransaction, cpu: None };
     prepare_raw(conn, text, values, end, timer, None, &[], scope).and_then(|prepared| prepared.run(None)).map_err(RawFailure::into_db_error)
 }
 

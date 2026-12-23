@@ -23,6 +23,9 @@
 #            place, the counter keeps its value, and the app has no new start line
 #   server   a change of a rule of the schema starts the backend again; the app loads again and reads the rows of a
 #            second client (lib/second-client.mjs) and of its own write
+#   unused   a new file that no module uses (native-lab/notes.md) starts no build: the next edit of app/dev.tsx is a Fast
+#            Refresh with no `failed` event, and the screen shows no error. Then an import of a file that is not there
+#            gives a `failed` event, and the new file (lib/fresh-value.ts) repairs it with no edit of the importer
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, jq, node (the second client), cargo (it builds the release
 # binary), the fixture's node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), and the debug binary of
 # e2e-native/build-binaries.sh <platform> debug. Device: lib/ios.sh and lib/android.sh.
@@ -73,12 +76,14 @@ source "$HERE/lib/wait.sh"
 source "$HERE/lib/fixture.sh"
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
+# shellcheck source=lib/dev-port.sh
+source "$HERE/lib/dev-port.sh"
 
 # A run that was killed with `kill -9` left its edits in the fixture, and a marker for each: put those files back before
 # this run reads them. A fixture file that differs from HEAD with no marker is the edit of a developer: the run stops.
 fixture_reset "$FIXTURE" || fail_setup "the fixture is not clean (the lines above name the file); no edit of yours was changed"
 
-ALL_FLOWS=(start refresh hooks helper error route class server)
+ALL_FLOWS=(start refresh hooks helper error route class server unused)
 # The checks of each flow: the runner's own (events and Maestro) and the lines of the log checker. A different number
 # is a failed run.
 expected_checks() {
@@ -91,6 +96,7 @@ expected_checks() {
         route) echo 7 ;;
         class) echo 10 ;;
         server) echo 11 ;;
+        unused) echo 14 ;;
         *) echo 0 ;;
     esac
 }
@@ -126,7 +132,9 @@ for file in dev-files/extra.tsx lib/second-client.mjs maestro/dev-start.yaml mae
     maestro/dev-helper.yaml maestro/dev-error.yaml maestro/dev-route.yaml maestro/dev-class.yaml maestro/dev-server.yaml; do
     [ -f "$HERE/$file" ] || fail_setup "$file is not in e2e-native"
 done
-[ ! -e "$FIXTURE/app/extra.tsx" ] || fail_setup "app/extra.tsx is in the fixture: the flow route adds it"
+for file in "${FIXTURE_ADDED_FILES[@]}"; do
+    [ ! -e "$FIXTURE/$file" ] || fail_setup "$file is in the fixture: a flow adds it"
+done
 [ -d "$FIXTURE/node_modules" ] || fail_setup "the fixture has no node_modules: run pnpm install --frozen-lockfile in $FIXTURE"
 [ -e "$DEBUG_BINARY" ] && [ -f "$DEBUG_BINARY.record" ] \
     || fail_setup "no debug binary $DEBUG_BINARY with its record: run e2e-native/build-binaries.sh $PLATFORM debug"
@@ -173,9 +181,12 @@ record_checks() {
 }
 
 echo "== device"
+# The EXIT trap below calls it; shellcheck 0.11 does not count a trap as a call.
+# shellcheck disable=SC2329
 cleanup() {
     app_unwatch
     stream_server_stop
+    unreverse
     # A run that ended in the middle of a flow: the fixture's files go back.
     fixture_restore
     stream_close
@@ -191,16 +202,14 @@ mkdir -p "$RUN/copy"
 if [ "$PLATFORM" = ios ]; then
     cp -R "$DEBUG_BINARY" "$RUN/copy/Fixture.app"
     install_clean "$RUN/copy"
-    # The stock dev server address of a simulator, for the domain of the app only (never NSGlobalDomain, and never
-    # another simulator than the one that this run found).
-    xcrun simctl spawn "$DEVICE" defaults write "$APP_ID" RCT_jsLocation localhost:8081
 else
     # -g grants the runtime permissions at the install: on API 37 a connection to the dev server asks for
     # ACCESS_LOCAL_NETWORK, and the prompt pauses the app before its bundle request.
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
     adb_device install -g "$DEBUG_BINARY" > /dev/null
-    adb_device reverse tcp:8081 tcp:8081 > /dev/null
 fi
+
+# point_app <port> (lib/dev-port.sh) points the stopped app at the dev server of a flow; unreverse removes its reverse.
 
 app_start() {
     if [ "$PLATFORM" = ios ]; then
@@ -235,25 +244,42 @@ flow_begin() {
     CHANGED_FILES=()
     NONCE=$(uuidgen | tr '[:upper:]' '[:lower:]')
     stream_open "$D/stream"
-    printf '%s\n' "$USER_PASSWORD" | "$FB" auth create-user --data "$D/data" --app "$APPDIR" --public-url http://127.0.0.1:8081 \
+    # The direct path of create-user needs a public URL to load the settings, and stores no URL. The port of the dev
+    # server is not known before the server starts.
+    printf '%s\n' "$USER_PASSWORD" | "$FB" auth create-user --data "$D/data" --app "$APPDIR" --public-url http://127.0.0.1 \
         --id "$USER_ID" --email "$USER_EMAIL" --role member --name Alice --password-stdin > /dev/null 2> "$D/create-user.err" || {
         record FAIL "$FLOW: ferrobase auth create-user failed: $(cat "$D/create-user.err")"
         flow_end
         return 1
     }
     stream_server "$D/server.jsonl" env FERROBASE_PUBLIC_E2E_NONCE="$NONCE" "$FB" dev --app "$APPDIR" --data "$D/data" \
-        --port 8081 --native "$PLATFORM"
+        --port 0 --native "$PLATFORM"
     if ! wait_event '.event == "ready"'; then
         record FAIL "$FLOW: the dev server did not start: $WAIT_FAILURE"
         flow_end
         return 1
     fi
+    # The ready line as the stream gave it (wait_event), not a later read of server.jsonl: tee can write the stream
+    # before the file.
+    READY_LINE="$WAIT_MATCH"
     # The first build of the platform must be good (the ready line says it), or no app can load a bundle.
-    if [ "$(jq -r --arg p "$PLATFORM" 'select(.event == "ready") | .native[] | select(.platform == $p) | .state' "$D/server.jsonl")" != ok ]; then
-        record FAIL "$FLOW: the first build of $PLATFORM failed: $(jq -c 'select(.event == "failed")' "$D/server.jsonl" | head -1 | cut -c1-600)"
+    if [ "$(jq -r --arg p "$PLATFORM" '.native[] | select(.platform == $p) | .state' <<< "$READY_LINE")" != ok ]; then
+        # The stream has each line up to the ready line, so it has the failed events of the first build.
+        record FAIL "$FLOW: the first build of $PLATFORM failed: $(jq -cn 'first(inputs | select(.event == "failed"))' "$D/stream" | cut -c1-600)"
         flow_end
         return 1
     fi
+    if ! DEV_PORT=$(dev_ready_port "$READY_LINE"); then
+        record FAIL "$FLOW: the ready line gives no port: $(jq -c '.url' <<< "$READY_LINE")"
+        flow_end
+        return 1
+    fi
+    if ! point_app "$DEV_PORT"; then
+        record FAIL "$FLOW: the app could not be pointed at the dev server on port $DEV_PORT"
+        flow_end
+        return 1
+    fi
+    echo "  $FLOW: the dev server listens on port $DEV_PORT"
     BEGIN_TIME=$(date '+%Y-%m-%d %H:%M:%S')
     marker begin
     app_start
@@ -340,7 +366,7 @@ PY
     fixture_record "$FIXTURE" "$1" || fail_setup "edit: the hash of $1 was not recorded"
 }
 
-# fixture_restore: the files that the flow changed go back, and the route that it added goes away.
+# fixture_restore: the files that the flow changed go back, and the files that it added go away.
 fixture_restore() {
     local file
     for file in ${CHANGED_FILES[@]+"${CHANGED_FILES[@]}"}; do
@@ -348,8 +374,19 @@ fixture_restore() {
         fixture_unmark "$FIXTURE" "$file"
     done
     CHANGED_FILES=()
-    rm -f "$FIXTURE/app/extra.tsx"
-    fixture_unmark "$FIXTURE" app/extra.tsx
+    for file in "${FIXTURE_ADDED_FILES[@]}"; do
+        fixture_remove_added "$FIXTURE" "$file"
+        fixture_unmark "$FIXTURE" "$file"
+    done
+}
+
+# add <file of the fixture> <text>: a new file of the fixture, as an editor writes it. The marker comes before the file,
+# and the hash of its text after it (as in `edit`); `fixture_restore` removes it.
+add() {
+    fixture_mark "$FIXTURE" "$1" || fail_setup "add: the marker of $1 was not written"
+    mkdir -p "$(dirname "$FIXTURE/$1")"
+    printf '%s\n' "$2" > "$FIXTURE/$1"
+    fixture_record "$FIXTURE" "$1" || fail_setup "add: the hash of $1 was not recorded"
 }
 
 # built <file> <action>: the next `built` event of this platform that has <file> in `changed` has the action.
@@ -393,6 +430,7 @@ flow_end() {
     app_unwatch
     app_stop
     stream_server_stop
+    unreverse
     stream_close
     fixture_restore
     if [ "$FLOW_PASSED" = "$want" ]; then
@@ -568,7 +606,7 @@ flow_server() {
     reconnected
     maestro dev-server.yaml reloaded
     local url
-    url=$(jq -r 'select(.event == "ready") | .url' "$D/server.jsonl" | head -1)
+    url=$(jq -r '.url' <<< "$READY_LINE")
     if node "$HERE/lib/second-client.mjs" "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
         record ok "server: a second client wrote a note: $(cat "$D/second.json")"
     else
@@ -583,9 +621,58 @@ flow_server() {
     flow_end
 }
 
+flow_unused() {
+    flow_begin unused || return 0
+    # The lab first: app/dev.tsx is the module of a route that only a tap opens. Before that tap the module has not run,
+    # so a refresh of it changes nothing and the app reports `none` (rule 3 of spec 11).
+    maestro dev-error.yaml before
+    marker written
+    local from failed
+    from=$(wc -l < "$D/server.jsonl")
+    # A file that no module uses: the engine would scan it as an entry, and that build fails (G40).
+    add native-lab/notes.md '# Notes of the lab: no module imports this file.'
+    edit app/dev.tsx DEV_LAB_TEXT_A DEV_LAB_TEXT_B
+    built app/dev.tsx refresh
+    applied refresh
+    # The server's lines from the new file to the build of the edit: no `failed` event of this platform.
+    failed=$(tail -n +"$((from + 1))" "$D/server.jsonl" | jq -n --arg p "$PLATFORM" \
+        '[inputs | select(.platform == $p)]
+         | (map(.event == "built" and ((.changed // []) | index("app/dev.tsx")) != null) | index(true)) as $end
+         | .[:$end] | map(select(.event == "failed")) | length')
+    if [ "$failed" = 0 ]; then
+        record ok "unused: no failed event of $PLATFORM for native-lab/notes.md"
+    else
+        record FAIL "unused: $failed failed event(s) of $PLATFORM after native-lab/notes.md: $(tail -n +"$((from + 1))" "$D/server.jsonl" | jq -c 'select(.event == "failed")' | head -1 | cut -c1-600)"
+    fi
+    marker broken
+    # A side-effect import: the transform keeps it, so the resolve of the missing file fails.
+    edit app/dev.tsx "export default function DevLab" "import '../lib/fresh-value'
+
+export default function DevLab"
+    if wait_event ".event == \"failed\" and .platform == \"$PLATFORM\""; then
+        record ok "unused: the server gave a failed event for the import of a missing file"
+    else
+        record FAIL "unused: no failed event for the import of a missing file: $WAIT_FAILURE"
+    fi
+    marker fixed
+    # The repair: the file that the failed import names. The importer does not change.
+    add lib/fresh-value.ts "export const freshValue = 'fresh'"
+    built lib/fresh-value.ts refresh
+    applied refresh
+    maestro dev-error.yaml fixed 1
+    flow_dump
+    if [ "$DUMP_OK" = 1 ] && window begin broken before && window fixed end after; then
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "line:^\\[fixture\\] dev-lab mounted " "noline:$ERRORS"
+        # The repair is a Fast Refresh: no new start line, and the lab does not mount again.
+        checks after "line:^\\[fixture\\] mark 1$STACK\$" "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted "
+    fi
+    flow_end
+}
+
 echo "== flows: ${FLOWS[*]}"
 for flow in "${FLOWS[@]}"; do
     echo "== $flow"
+    # A call by name, not "flow_$flow": shellcheck sees each flow (and each helper that a flow calls) as used.
     case "$flow" in
         start) flow_start ;;
         refresh) flow_refresh ;;
@@ -595,6 +682,7 @@ for flow in "${FLOWS[@]}"; do
         route) flow_route ;;
         class) flow_class ;;
         server) flow_server ;;
+        unused) flow_unused ;;
     esac
 done
 

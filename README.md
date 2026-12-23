@@ -214,6 +214,8 @@ The commands go through the control socket when a server runs. With no server, t
 
 The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
 
+A new or changed file that no module of the app uses (a Markdown note, a script, a file that a native build writes) starts no build: the page and the phone stay as they are, with no error. A new file that a failed import names starts a build, so a missing file repairs the import when you create it, with no edit of the importing file. These repairs need an edit of the importing file (or a restart of `dev`): a new package below `node_modules` with no change of `package.json` or the lockfile (`node_modules` is not watched; an install that changes those files makes the engines new), a new file outside the app and its linked packages, and a new platform file that shadows a used module (for example `x.ios.ts` beside `x.ts`, or `x.web.ts` on web).
+
 ### Flags
 
 | Flag | Meaning |
@@ -301,6 +303,7 @@ The `ready` line has an `addresses` list. Each device uses the address of its ki
 - **The server certificate** is made at each start, in memory, for `localhost`, `127.0.0.1`, `::1`, `10.0.2.2` and the `--lan` address (90 days, at most to the end of the CA). Its key is never written to a file.
 - **The risk of the CA key.** A device that trusts the CA trusts each certificate that `ca.key` signs. So the CA has name constraints (critical): it is valid only for `localhost`, the names below `.local`, and the loopback, private and link-local ranges (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, `::1`, fc00::/7, fe80::/10). Its extended key usage is `serverAuth` only, so it cannot sign for e-mail or code. Even so, a person with `ca.key` can make a server that your devices trust on your local network. Keep the key private, and run `ferrobase dev trust --remove` when you no longer use it.
 - **The URL of the CA.** `GET /__ferrobase/dev/ca.pem` on each listener gives the CA certificate (never the key), as `application/x-pem-file`. Without `--tls` it is 404.
+- **The TLS port for an app.** `GET /__ferrobase/dev/tls-port` on each listener gives `{"port":<tls port>}` (`application/json`, `no-store`), so a debug app can read the TLS port from the dev server of its bundle when the server has `--tls-port 0`. Without `--tls` it is 404.
 - **Compare the fingerprint before you trust the CA.** A phone downloads the CA over plain HTTP, so another device on the network could give it a CA of its own. The `ready` line (`caFingerprint`), the log of `ferrobase dev --tls` and the output of `ferrobase dev trust` show the SHA-256 fingerprint of the CA. Before you turn on trust on a phone, compare it with the SHA-256 fingerprint that the phone shows for the profile or the certificate (iOS: Settings > General > VPN & Device Management > the profile > More Details; Android: Settings > Encryption & credentials > the certificate). If they are not the same, do not trust it. After the first trust, the phone can download `ca.pem` again over `https` from the TLS listener, where its browser verifies the server.
 - **iPhone:** open the `caUrl` (on the LAN: `http://<lan address>:<port>/__ferrobase/dev/ca.pem`) in Safari and allow the download. Install the profile in Settings > General > VPN & Device Management. Then turn on full trust in Settings > General > About > Certificate Trust Settings.
 - **Android phone:** download the same URL. Install it in Settings > Security > Encryption & credentials > Install a certificate > CA certificate. Android trusts a user CA only in an app whose network config trusts user CAs: the debug config of the fixture does (see "The network config of your debug binary").
@@ -478,7 +481,7 @@ The server bundle is the app's server code: for each package that has server cod
 | `--json` | Print the result as one JSON object. |
 | `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. With the flag and the key, the state is `off (option)`. Default: React Compiler runs. |
 | `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. A relative path starts at the current directory, not at `--app`. Default: no cache. See "The React Compiler cache" below. |
-| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
+| `--runtime-load-limit-ms <ms>` | The limit of the check load of the server code in one runtime, as the flag of `serve`: CPU time from the start of the entry module, with a wall backstop of two times the limit. Default 5000. The client test setup gives 60000, so that a loaded machine does not fail the build. |
 
 The command reads no environment variable for React Compiler or for its cache.
 
@@ -506,9 +509,13 @@ By default the build writes no source map of a web file, and no file has a `sour
 
 In a file that React Compiler changed, the map gives each part of the code the place in your source where you wrote it, also inside a compiled function and in a callback that the compiler moved out of it (`_temp`). The code that the compiler adds itself (the memo cache and its tests and stores) has no place in your source.
 
+### Reanimated worklets
+
+The web build (`build`, `serve` and `dev`) runs the Reanimated worklets transform of `build-native` (see "Build a native bundle"), with the same rule for the modules and the same version of `react-native-worklets`. One difference: the native build skips a Flow codegen spec, and the web build does not. On web, a worklet keeps its `__closure` (when the closure is not empty) and its `__workletHash`, but it has no `__initData` (the code text of the worklet): the web runtime does not read it. An app with no `react-native-worklets` gets no transform; a module of Reanimated or worklets in such an app stops the build with `web_transform`. Reanimated 3 does not use `react-native-worklets`. So the web build of an app on Reanimated 3 stops with `web_transform`, as `build-native` stops. Install `react-native-worklets` in such an app. The web build has no Flow strip: a file with Flow syntax that the transform takes stops the build with `web_transform`.
+
 ### React Compiler
 
-`build`, `build-native` and `serve` run React Compiler on your source. The compiler is `oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, in the crate `ferrobase-react-compiler`. It runs first, before the build removes TypeScript and JSX (web), and before the view-config codegen, the Flow strip and the worklets transform (native). No Node and no Babel runs.
+`build`, `build-native` and `serve` run React Compiler on your source. The compiler is `oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, in the crate `ferrobase-react-compiler`. It runs first. On web, it runs before the worklets transform and before the build removes TypeScript and JSX. On native, it runs before the view-config codegen, the Flow strip and the worklets transform. When the app has `react-native-worklets`, a pass runs before the compiler, on web and on native. It adds the `'worklet'` directive to each worklet callback of a module that the worklets transform takes. Thus a callback that the compiler moves out of a component stays a worklet. No Node and no Babel runs.
 
 - **The files.** The compiler reads each `.ts`, `.tsx`, `.js` and `.jsx` file of the app (with no `node_modules` component in its path) and of a package that the app links from outside `node_modules`. It does not read a file of `node_modules`, or a file with a `@flow` or `@noflow` pragma before its first code (`flowFiles` in the report).
 - **The directive.** A function with `"use no memo"` (or `"use no forget"`) as its first statement is not compiled. A file with the directive at its top is not given to the compiler at all. The mode of the compiler is `infer`: it compiles the components and hooks that it finds by their names. In a function body, `"use memo"` (or `"use forget"`) as the first statement makes the compiler compile that function, also when its name is not a component or hook name. One's comment `// disable-compiler` is not read.
@@ -673,6 +680,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
 | `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, the Hermes lowering of block scoping and async functions) cannot read a file. |
+| `web_transform` | `build`, `serve` and `dev` (web): an SWC step (the `'worklet'` directives before React Compiler, the worklets transform) cannot read a file, a module of Reanimated or worklets is in an app with no `react-native-worklets`, or the `package.json` of `react-native-worklets` is not JSON or has no `version`. The message names the file and the step. The web build has no Flow strip, so a file with Flow syntax that the worklets transform takes gives this error. |
 | `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
 | `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
 | `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
@@ -754,6 +762,7 @@ cargo build --release -p ferrobase
 `build-native` writes the React Native bundle of the app for iOS or Android to `--out`. The bundle is Hermes bytecode (version 99), from the Hermes compiler that the binary embeds. The output directory holds `bundle.hbc` (or `bundle.js` with `--plain-js`), the assets, and `native.json`. No Node runs.
 
 - When the app has `react-native-worklets`, the build runs the Reanimated worklets transform on app code and on each package script whose text has a worklet, the text `react-native-reanimated` or `react-native-worklets`, a Reanimated hook, a `Gesture.<Kind>()` callback or a layout animation's `withCallback`. React, React DOM, React Native, `@react-native/*` and `react-native-web` never get it. A Flow file gets the Flow strip first. A Flow codegen spec gets no worklets pass.
+- The web build (`build`, `serve` and `dev`) runs the same transform: see "Reanimated worklets" in "Build for production".
 
 | Flag | Meaning |
 |---|---|
@@ -774,6 +783,7 @@ cargo build --release -p ferrobase
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
 - An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. An `svg` import is not supported on native: React Native needs the size of an image, and the build cannot read the size of an SVG file. Such an import is the error `native_asset`. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
+- The Flow strip follows the Flow strip of Metro's Babel. A class field with no value and no decorator (`state: State;` or `x;`) is removed. Thus the class does not define it as `undefined`, and React Native's `FlatList` and `SectionList` work. A `declare` class field is the error `native_transform`, with the file, the line and the column. Metro refuses such a field too.
 - Hermes cannot compile an async generator. Thus the build lowers each async function and each async generator to generator code, as the React Native Babel preset of Metro does. The helpers of this code are in the bundle (in development, also in each patch that uses one), so the app does not need `@babel/runtime`. The build does not lower an async function for the web.
 - The Hermes compiler runs with `-w` and `-max-diagnostic-width=80`, as the Android build of React Native does. Thus a failed Hermes step shows its error, not many warnings. The flags do not change the bytecode.
 
@@ -875,8 +885,8 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the scripts give the tools, the environment variables and each step.
-- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
-- `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --tls` with a CA in a temporary directory, checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
+- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server on a free port (`--port 0`; the runner points the app at that port, so another process on 8081 does not stop a run: iOS `RCT_jsLocation`, Android `debug_http_host` and an `adb reverse` of that port, which the runner removes; the address setting stays in the fixture app after the run, and the next run installs the app again) and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component), `server` (a changed rule starts the backend again; a second client writes a row that the app shows) and `unused` (a new file that no module uses starts no build; a new file repairs a failed import). Its reads wait on the dev server's events and never on a time.
+- `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --port 0 --tls --tls-port 0` with a CA in a temporary directory (both ports are free ports of the OS, read from the `ready` line, so a program on 8081 or 8443 does not stop it; the app reads the TLS port from `GET /__ferrobase/dev/tls-port`; on Android it reverses both ports and removes the reverses at exit), checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
 - The flow `gesture` taps a tap gesture with `runOnJS(true)` (its callbacks run on the JS thread). Then it swipes a pan gesture with no `runOnJS(true)`: its callbacks run on the UI runtime. The swipe fails when a worklet of react-native-gesture-handler is not a worklet in the bundle (G43).
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
 - The flow `safe-area` proves One's `<Stack>` and `<Tabs>` with One's copy of `react-native-safe-area-context` (the fixture does not list the package): the two layouts show their screens, the app logs `[fixture] safe-area same=true` (the insets of the import of the package and of One's `useSafeAreaInsets` are the same object), and no log line names `RNCSafeArea`.
@@ -1009,14 +1019,14 @@ An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `
 | `current` (`updateId`) | The server names the running update. |
 | `staged` (`updateId`) | An update was downloaded at run time; it runs at the next start, or at `applyUpdate()`. |
 | `offline` (`code`, `usable`) | The check failed (no network, a slow server, a hash that failed). `usable` is true only when the server and the running update are the last pair that was `current`. |
-| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). |
+| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). `stale: true` with `bad_update`: the sync server refused the running update with 4005 and the update that it names failed on this device; the app waits until the operator withdraws that release (`checkAfterStale()`). |
 
 - Open the app's screens only for `current`, and for `offline` with `usable: true`. For each other state show a screen with the message and a way to change the server (`opensScreens(state)`). So a bundle of one server never works on the data of another server.
 - At start, call `startGate()`: it gives the state of the check, or after `CHECK_GATE_MS` (3000) the state `offline` with the code `E_UPDATES_GATE` (the check goes on). A check that gives a new update fetches it and reloads one time. The module reloads at most one time for one update id: when the launcher did not start it, the state is `offline` with `E_UPDATES_NOT_APPLIED`.
 - At run time, `watchForeground()` checks again when the app comes to the foreground and the last check is older than 15 minutes (a failed check: 60 seconds). A new update is fetched and `staged`; the module never reloads a running app by itself.
 - When the sync connection stops with `unsupported_protocol`, call `checkUpdates()` at once; it reloads when an update was fetched.
 - A change of server: delete the session and the local data of the old server first, then call `connectUpdates({ server, channel })`. A link gives only a pending request: `connectUpdates(confirmConnect(request))` after the user agreed (see "A change of the update server"). `confirmConnect` is a rule for the app's own code, not a security boundary.
-- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. See "Packages: operations" and `onStale` in `client/README.md`.
+- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. Pass `onStale: () => void checkAfterStale()`. With `usable: true` after `E_UPDATES_BAD_UPDATE` the app opens on the update that runs, but sync refuses it with 4005 until the operator withdraws the bad release; `checkAfterStale()` then gives `refused` with `stale: true` ("wait"), and later checks keep it while the server names the refused update. The stale connection does not connect again: when a check gives `current` (after the rollback), reload the app or call `connect` again. See "Packages: operations" and `onStale` in `client/README.md`.
 
 ### Limits
 
@@ -1172,13 +1182,38 @@ The `tsconfig.json` is the same for each package. The other two files of a packa
 
 A package that has `server/rpc.ts` gets a fourth file, `packages/<p>/ferrobase-rpc.ts`, at the package root (not in `server/`). It has the type `Rpc`, which maps each function name to its arguments and its result. The file imports the types of the exported handles of `server/rpc.ts` of the package, and of `server/rpc.ts` of each required peer that has one. A required peer that is a Rust package has no `server/rpc.ts`: its functions are written as a literal type from the TypeScript text that the package gives (`{ 'dav.listCalendars': { args: …; result: … } }`). An optional peer adds nothing. A package with no `server/rpc.ts` and no Rust peer function gets no file, and `ferrobase types` removes a stale file that has the generated first line. The file is a source file: commit it, and do not format or edit it. The client types its calls with it (see `client/README.md`, "Server functions: `call()`"). The handler code is never read: the types are a help, and the server does not check the arguments against them.
 
+**Client slots: `ferrobase-slots.ts`.** The command also writes the types of the client slots (see "Client slots"):
+
+- `packages/<p>/ferrobase-slots.ts`, at the package root, for each package that declares a slot or gives an entry to a slot of an installed package. The file adds to the interface `SlotTypes` of `ferrobase:packages` each slot of the package, of its required peers and of its installed optional peers. For each entry of the package to one of these slots, it imports the entry and checks it with `<entry> satisfies <Type>`. So `tsc` finds an entry whose default export does not fit the type of its slot.
+- `ferrobase-slots.ts` at the app root, when an installed package declares a slot. It adds each slot of each installed package to `SlotTypes`, and checks no entry.
+- The command finds the file of a slot type as an import does: `<path>`, `<path>.ts`, `<path>.tsx`, `<path>.d.ts`, `<path>/index.ts`, then `<path>/index.tsx`. The import in the generated file has the extension of the file that it found. When no file exists, the command stops with `slot_type_missing` and writes no file.
+- The command finds the file of an entry as `<path>`, `<path>.ts`, `<path>.tsx`, `<path>.js`, `<path>.jsx`, then `<path>/index` with each of these four extensions. When none of them exists, it uses the platform files: the first of `<path>.web.tsx` and `<path>.web.ts`, and the first of `<path>.native.tsx` and `<path>.native.ts`. It imports and checks each platform file that it finds. A `.js` or `.jsx` entry has no types: without `allowJs`, `tsc` gives it the type `any`, or the error TS7016 when `noImplicitAny` is on.
+- A package from npm gets no file.
+- When a file is no longer due, the command removes it if it has the generated first line.
+- The file is a `.ts` file, not a `.d.ts` file, because `skipLibCheck` skips the errors of a `.d.ts` file. It is a source file: commit it, and do not format or edit it.
+- `ferrobase serve` without `--prebuilt` writes the slot files at start. When it cannot write them, it logs one warning and starts. `ferrobase build` does not check them: no build reads them. An old file shows as a `tsc` error at worst.
+
+The file of the example package `drive`, which gives an entry to the slot `notes.cards` of its peer `notes`:
+
+```ts
+// generated by ferrobase types — do not edit
+import type { NoteCard as T0 } from '../notes/lib/slots.ts'
+import e0 from './slots/card.ts'
+declare module 'ferrobase:packages' {
+    interface SlotTypes {
+        'notes.cards': T0
+    }
+}
+e0 satisfies T0
+```
+
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
-Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load or a file cannot be written, `2` a usage error.
+Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load, a file cannot be written, or `slot_type_missing` (the file of a slot type does not exist), `2` a usage error.
 
 Commit the files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas and the peers: the same input gives the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
-Do not format the three files. Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*` and `packages/*/server/tsconfig.json` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*` and `!packages/*/server/tsconfig.json`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+Do not format the three files, or the files `ferrobase-slots.ts` (at the root of a package and of the app). Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts` and `ferrobase-slots.ts` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*`, `!packages/*/server/tsconfig.json`, `!packages/*/ferrobase-slots.ts` and `!ferrobase-slots.ts`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
 
 A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
 
@@ -1342,7 +1377,7 @@ A start marks an operation that a crash left `planned` or `running`: `done_with_
 
 ### Clients and protocol 7
 
-A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkUpdates()` (see "The client module"). The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
+A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkAfterStale()` (see "The client module"): when the update that the server names failed on the device, the state is `refused` with `stale: true`, and the app waits until the operator withdraws that release. The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
 
 With `--native`, an operation builds the native bundles in step 3 and imports them into the update store in step 4. In step 5, inside the writer hold and after the commit, it releases them. So the new update exists before a socket gets 4005, and a native client that gets 4005 can fetch it at once.
 
@@ -1572,6 +1607,10 @@ export default defineSeed(async (ctx) => {
 | Member | What it does |
 |---|---|
 | `ctx.env` | The name of the environment. |
+| `ctx.clock.day` | The anchor day of the run, `YYYY-MM-DD`. See "Seed dates". |
+| `ctx.clock.utcOffsetMinutes` | The setting `seed.utcOffsetMinutes` of the run, -840 to 840. |
+| `ctx.clock.at(interval, day?)` | The moment (ms, the value of a `date` field) that `interval` gives from midnight of the anchor day, as `'-1d'` or `'+1d10m'`. `day` (`YYYY-MM-DD`) replaces the anchor day; the offset stays. |
+| `ctx.clock.dayAt(spec)` | The day (`YYYY-MM-DD`) that `spec` gives from the anchor day: `{ days }`, `{ months, day? }` or `{ years, month?, day? }`. |
 | `ctx.id(key)` | A stable id for `key` in this package and this environment. The key is 1 to 200 bytes with no control character (`seed_id_key`). The order of the code does not change the id. |
 | `ctx.newId()` | A new id from the seed stream. It is the same at each run, but it depends on the order of the calls. |
 | `ctx.put(collection, row)` | The reentrant write. `row.id` is required. See "Reentrant seeding". |
@@ -1585,7 +1624,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -1597,9 +1636,63 @@ Core has no seed. The packages that have a seed run in dependency order: a packa
 
 ### The clock and the ids
 
-In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`); `startServer` gives it as `server.seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` only), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
+In a seed call, each read of `Date.now()`, `new Date()` or `newId()` adds 1 ms to the seed clock. With `seed.clock = fixed` (the default; the env `FERROBASE_SEED_CLOCK`, `[seed] clock`, or `ferrobase.seed.clock`), the clock starts at 2026-01-01T00:00:00.000Z, so each date is the same on each day. With `seed.clock = today`, the clock starts at 12:00:00.000 UTC of the UTC day of the run, so a seed can write dates relative to today. With a day, `seed.clock = 2026-03-15` (`YYYY-MM-DD`, from 1970-01-01 to 9999-12-31), the clock starts at 12:00:00.000 UTC of that day on each run, so a test of dates relative to "today" gets the same dates on each day. At UTC noon the local date is that day from UTC−11 to UTC+11. Another value stops the start with `invalid_config`, and the text names `seed.clock` and where it was set. The start of the clock is in the snapshot key, so each day gets a snapshot of its own. The ready line of `ferrobase test-server` of an app with a seed has `"seed": {"day": "2026-03-15", "startMs": 1773576000000, "utcOffsetMinutes": 0}`: the UTC day and the start of the seed clock (`2026-01-01` and its midnight for `fixed`), and the setting `seed.utcOffsetMinutes` (see "Seed dates"); `startServer` gives it as `server.seed`. Each start that seeds reads `seed.clock` the same way: `ferrobase seed`, `ferrobase dev --seed` and `ferrobase test-server`. When two inputs give it, the first of this list wins: `--set seed.clock=...` (`ferrobase dev` only), the process env `FERROBASE_SEED_CLOCK`, the `.env` file (`<data>/.env`, or `--env-file` of `dev`), the configuration file `[seed] clock` (`<data>/ferrobase.toml`; `ferrobase seed` only, as `dev` and `test-server` read no configuration file), then `ferrobase.seed.clock` in the app's `package.json`. `test-server` has a new data directory, so it reads the env and `package.json` only. A script of the app can give the local date of the developer, as `FERROBASE_SEED_CLOCK=$(date +%F)`: in the American evening, `today` is already the next UTC day. The time part of an id does not follow the clock: ids stay the same on each day.
+
+When a server holds the data directory, `ferrobase seed` sends the run to that server (`seed.run`, see "Commands"). The run then uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not those of the env of the command. With `seed.clock = today`, the day is the UTC day of the run. To seed with another clock or offset, stop the server, or restart it with the new settings.
 
 `newId()`, `Math.random()` and `crypto.getRandomValues()` read one random stream for each environment and package. The stream is fixed, so the values are the same at each run. Codes, tokens and the keys that the server makes are random from the OS, as they are in `serve`. In a fresh run, a timer of a hook or a job (a debounce) fires at once: the seed clock jumps to it.
+
+### Seed dates
+
+Write most dates of a seed relative to one anchor day, so the data stays fresh: a task that is due tomorrow is due tomorrow on each day that you seed. A fixed date is also permitted.
+
+- **The anchor day** is the UTC day of the start of the seed clock: the day of `seed.clock = today` or `seed.clock = YYYY-MM-DD`, and `2026-01-01` for `fixed`. It is the same for each package of a run. It does not move when `Date` moves.
+- **Midnight** of the anchor day is UTC midnight minus `seed.utcOffsetMinutes`. The setting is a whole number of minutes from -840 to 840; the default is 0 (UTC). For UTC+1 set `60`, for UTC−5 set `-300`. It has the inputs of `seed.clock`, in the same order: `--set seed.utcOffsetMinutes=...` (`ferrobase dev` only), the env `FERROBASE_SEED_UTC_OFFSET_MINUTES`, the `.env` file, `[seed] utcOffsetMinutes` in `<data>/ferrobase.toml` (`ferrobase seed` only), then `ferrobase.seed.utcOffsetMinutes` in `package.json` (a number or a string). Another value stops the start with `invalid_config`, and the text names the key and where it was set. The offset is in the snapshot key.
+- **A moment** is an interval from midnight: a sign, then `<n>d`, `<n>h`, `<n>m` in this order, each at most once, at least one of them, with at most 6 digits each. For example `-1d`, `+10m`, `+1d10m`, `+2h30m`. A day is 24 hours. Hours above 23 and minutes above 59 are permitted. The text has at most 32 characters and no space. `ctx.clock.at(interval)` gives the ms since the epoch, which is the value of a `date` field. The value is always a whole minute.
+- **A day** (`YYYY-MM-DD`, for a `text` field) comes from `ctx.clock.dayAt(spec)`. `spec` has one of three forms:
+  - `{ days }`: the anchor day plus `days`.
+  - `{ months, day? }`: the month that is `months` after the month of the anchor day. `day` is 1 to 31 or `'end'` (the last day of the month); the default is the day of the anchor.
+  - `{ years, month?, day? }`: the year that is `years` after the year of the anchor day. `month` is 1 to 12; the default is the month of the anchor. `day` is as above.
+
+  A day after the last day of its month becomes the last day: day 31 in April gives 30 April, and 29 February in a common year gives 28 February. A field of another form, a value that is not an integer, a value out of range, and a result year outside 1 to 9999 are errors.
+- `ctx.clock.at(interval, day)` starts from midnight of `day` in place of the anchor day. The offset stays.
+
+A bad interval or spec throws the error `invalid_seed_date`, and the seed fails as for any other error (see "Reentrant seeding").
+
+```ts
+import { defineSeed } from '@ferrobase/client/seed'
+
+export default defineSeed(async (ctx) => {
+    await ctx.put('tasks/tasks', {
+        id: ctx.id('call-the-bank'),
+        title: 'Call the bank',
+        // Tomorrow at 10:10.
+        due: ctx.clock.at('+1d10h10m'),
+        // The first day of the month, three months ago.
+        start: ctx.clock.dayAt({ months: -3, day: 1 }),
+        // 09:30 on the last day of last month.
+        paid: ctx.clock.at('+9h30m', ctx.clock.dayAt({ months: -1, day: 'end' })),
+        // A fixed date.
+        opened: Date.UTC(2024, 0, 15),
+    })
+})
+```
+
+A later run with a later clock gives new dates, and `ctx.put` writes them into the rows that the seed owns. A run with the same clock and offset changes nothing.
+
+A test in Node computes the same values with `at(interval, anchor)` and `dayAt(spec, anchor)` of `@ferrobase/client/seed`. The anchor is `{ day, utcOffsetMinutes }`: the `seed` of the ready line (`server.seed` of `startServer`) fits it. The engine runs the same file, so the two values are always equal when the app has the same version of `@ferrobase/client` as the binary. In Node, a bad value throws `RangeError` and a wrong type throws `TypeError`.
+
+```ts
+import { at, dayAt } from '@ferrobase/client/seed'
+import { startServer } from '@ferrobase/client/testing'
+
+const server = await startServer({ app: '.' })
+if (server.seed === undefined) throw new Error('the app has no seed')
+expect(task.due).toBe(at('+1d10h10m', server.seed))
+expect(task.start).toBe(dayAt({ months: -3, day: 1 }, server.seed))
+```
+
+A Rust package reads the anchor with `SeedContext::clock_day()` and `SeedContext::utc_offset_minutes()`. It has no `at` or `dayAt`.
 
 ### Seed assets
 
@@ -1629,7 +1722,7 @@ A database is empty when one of these is true:
 
 A restore replaces the `files/` directory and the `secret.key` of the data directory with those of the snapshot. When the database is empty and the environment or the `.env` file gives the master key (`FERROBASE_SECRET_KEY`), `ferrobase dev --seed` and `ferrobase test-server` refuse to start (`seed_key_from_env`). The reason: the snapshot holds secrets that its own key wraps, and a start with another key cannot open them. Remove the variable for a start that seeds.
 
-The key is the SHA-256 of: the executable, the environment, the start of the clock, the migrations, the schemas, the name, kind and version of each package, the server bundle, and each file of each `seed-assets/`. A change of one of these makes a new snapshot. A change of a file that no seed reads does not. Settings, secrets and the env of the process are not in the key: a seed that reads one of them can get an old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
+The key is the SHA-256 of: the executable, the environment, the start of the clock, `seed.utcOffsetMinutes`, the migrations, the schemas, the name, kind and version of each package, the server bundle, and each file of each `seed-assets/`. A change of one of these makes a new snapshot. A change of a file that no seed reads does not. Of the settings, only `seed.clock` (as the start of the clock) and `seed.utcOffsetMinutes` are in the key. Other settings, secrets and the env of the process are not in the key: a seed that reads one of them can get an old snapshot until you remove the cache. The cache keeps the 5 newest snapshots. Two processes that start together make one snapshot: the second waits and reuses it.
 
 ### Commands
 
@@ -1639,7 +1732,7 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 
 - A directory with no database (a new directory) gets the seeded rows, a new key (`secret.key`, unless the environment gives the master key) and its files. A run that fails leaves the directory with no database.
 - A directory with a database and no server gets a run in place.
-- When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
+- When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
 - A database with a migration that is not applied is refused (`seed_migrations_pending`). Start `ferrobase serve` once, then run the seed again.
 
@@ -1678,7 +1771,7 @@ export default defineSeed(async (ctx) => {
 })
 ```
 
-A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` (or to a day `YYYY-MM-DD` for the same dates on each run) and write them with `Date.now()`. To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
+A `ctx.db.find` with no `limit` fails with `too_many_rows` when more than 10,000 rows match: it does not give a part of them. Set a `limit` (1 to 10,000) and read in pages, as the example above does. To port a seed that uses dates, set `seed.clock` to `today` (or to a day `YYYY-MM-DD` for the same dates on each run) and write them with `ctx.clock.at` and `ctx.clock.dayAt` (see "Seed dates"). To port a seed that uploads files, put the files in `seed-assets/` and call `ctx.files.put`. To port a seed that makes users, call `ctx.users.create` with the same emails.
 
 The example app has a seed in `example/packages/notes/seed.ts`: the user `ann@example.test` and three notes, and ten more in the environment `dev`.
 
@@ -2149,10 +2242,10 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 
 **Shared state.** Each message has one `states` row, shared by the members of its mailbox: its folder, `seen`, `flagged`, `answered`, `deleted` and `keywords` (labels) are the same for each member. When one writer reads, moves or deletes a message, it is read, moved or deleted for all members. A delete frees the quota at once. A new member reads the existing messages at once, and a member who leaves loses them at once. `thread_states` has one summary for each thread. A group address does not share state: it stores one copy in the personal mailbox of each member of the group. (TinyCld keeps the state of a thread for each user; this package keeps it for each mailbox.)
 
-**Drafts are private.** A draft (`messages.direction = 'draft'`) is private to its author (`sent_by`) until it is sent: no other member reads its `messages` row, its `states` row (`user` = the author), its parts or its search words. A draft has no thread and is in no thread summary. It counts in the quota of its mailbox. At the start and at each hourly run, the reconciler deletes each draft whose author is no longer a writer of its mailbox (the author left, became a `reader` or a guest, or was deleted), and frees its quota.
+**Drafts are shared.** A draft (`messages.direction = 'draft'`) is shared by the members of its mailbox, as each other message: each member reads its `messages` row, its `states` row, its parts and its search words, and each writer changes its flags and `keywords`. `sent_by` keeps the user who wrote it. A draft has no thread (its `states.thread` is null) and is in no thread summary. It stays in `drafts` until it is sent. It counts in the quota of its mailbox. A draft stays when its author leaves the mailbox, becomes a `reader` or a guest, or is deleted (`sent_by` keeps the id of the deleted user). It also stays when a seed purges the user row (then `sent_by` is null). A deleted user reads and writes no draft.
 
 - A `reader` member reads the mailbox and writes nothing: no state, no folder.
-- A writer changes the folder, the flags and `keywords` of a shared `states` row (not into `drafts`, and only to a folder of the same mailbox), and makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted. The author of a draft changes its flags and `keywords`, not its folder.
+- A writer changes the flags and `keywords` of each `states` row, and the folder of a row that is not a draft (not into `drafts`, and only to a folder of the same mailbox). A writer makes, renames and deletes the folders that are not special. A folder that holds messages cannot be deleted.
 - A guest reads nothing of a mailbox, also with a `members` row, and writes nothing of it, also with an `owner` row.
 - An `owner` of a mailbox who is not a guest, or a manager, writes its `members` rows. An owner of a shared mailbox who is not a guest writes its addresses, but not the catch-all, `postmaster`, `abuse` or the `email_name` of a user: only a manager writes those.
 - **The last owner.** The `update` rule of `members` needs another owner row of the mailbox, and the `delete` rule refuses a row with the role `owner`. To remove an owner, change the role to `member` first (another owner must exist), then delete the row. Each refusal is the core `rule_denied` (403). A delete of a user can still remove the last owner by cascade. The reconciler then writes the `warn` line `mail_shared_no_owner` with the mailbox id. A guest's owner row still counts for the last-owner guard, so a mailbox can have only guest owners. The reconciler then also writes `mail_shared_no_owner`, and a manager must act. A group's owner row counts as an owner.
@@ -2193,13 +2286,13 @@ The secrets are `relay.password`, `postmark.serverToken`, `postmark.webhookSecre
 - On macOS (development only) the worker has no memory limit, no read limit and no seccomp filter. Deploy on Linux.
 - An app can add an extractor with the registry `mailproto.extract` (a function, 10 s). Its input is `{ type, name, size, bytes }` (`bytes` is base64 of the decoded part). A result `{ text }` wins over the built-in extractor; `undefined` passes the part on.
 
-**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses; a guest is not a writer, so the next start or hourly run deletes the drafts in that mailbox. The reconciler also makes the six special folders of each new mailbox.
+**Profiles and addresses: the reconciler.** The reconciler makes a profile and a personal mailbox for each user who is not a guest. `email_name` starts as the local part of the user's email in lower case, else the username, and a number makes it unique. It makes the `rule` addresses of each domain by its `coverage` (`everyone`, the groups of `domain_groups`, or `manual`), and removes the ones that the coverage no longer gives. A `manual` address is never removed. A user who becomes a guest keeps the profile and the mailbox and loses the `rule` addresses. The reconciler deletes no draft. The reconciler also makes the six special folders of each new mailbox.
 
 The reconciler runs at start, each hour, after a change of domains, addresses or core groups, and at `POST /api/mailproto/reconcile`. The core does not tell a package about a new user, so **a new user can wait up to one hour** for a profile and an address. Call the route after you add users to skip the wait.
 
 **Routing.** A recipient resolves by the exact address, then the address with no plus tag, then the catch-all `*` of the domain. `postmaster@` and `abuse@` with no row go to the personal mailbox of each manager. A group address goes to the personal mailbox of each member of the group.
 
-**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one private draft of the owner of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
+**The seed.** The package has a seed (see "Seed data"). For the users of the app it makes profiles, personal mailboxes and special folders; it makes the domain `example.test`, the shared mailbox `support` with an `owner`, a `member` and a `reader`, the addresses `support@` and `*@`, twelve messages from a corpus with their threads and shared states, and one draft of the owner of `support`, shared by the members of `support`. The seed cannot write a core row: when the app's seed made the group `team` first, `team` is the `member` of `support`, else a user is. A second seed run writes the same values.
 
 **Codes.**
 
@@ -2238,6 +2331,7 @@ nativeModules: ['react-native-mmkv'],
 - `client.routes` is the directory of the routes. The default is `routes`, when that directory exists.
 - `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
 - A path of `client` (`routes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- `client.slotTypes` declares the client slots of the package, and `client.slots` gives entries to slots. See "Client slots" below.
 - `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
 - A package from npm has client code too. The build reads an npm package of the base set through its link `node_modules/<npm>`, never through a store of the package manager. An operator package from npm is in the module tree of the data directory, usually outside the app: it is an operator package for these rules. Its bare imports resolve in the tree. `react` and the other one-copy packages (their scripts and their other files, such as CSS) resolve from the app, for the package and for each of its dependencies, also when the data directory is inside the app.
 
@@ -2253,7 +2347,7 @@ The routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/abou
 
 ### The module `ferrobase:packages`
 
-The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
+The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package that has only slots or slot entries is not in it: read its slots with `slots` and `slot()` (see "Client slots"). A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
 
 ```ts
 {
@@ -2281,6 +2375,74 @@ declare module 'ferrobase:packages' {
 }
 ```
 
+### Client slots
+
+A slot is a named list of client modules. One package (the definer) declares the slot and the type of an entry. The definer and the packages that name it as a peer give entries. The code that reads the slot (the definer, another package or the shell) names no package that gives an entry.
+
+```ts
+// packages/notes/manifest.ts: the definer declares the slot `notes.cards`.
+client: { slotTypes: { cards: 'lib/slots#NoteCard' } },
+
+// packages/drive/manifest.ts: drive has `notes` as a peer and gives one entry.
+client: { slots: { 'notes.cards': 'slots/card' } },
+```
+
+**Declare.** `client.slotTypes` maps a slot name to `<path>#<Type>`. The slot of the package `p` with the name `cards` is `p.cards`.
+
+- A slot name matches `^[a-z][a-zA-Z0-9]{0,63}$`, the name rule of server functions and registries.
+- `<path>` is a file of the package: 1 to 255 bytes of `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `-`, with no leading `/`, no empty part (`a//b` or `a/`), and no part that starts with `.` or is `node_modules`.
+- `<Type>` is a type that the file exports. It matches `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`.
+- A package declares at most 64 slots.
+
+**Give.** `client.slots` maps a slot `<definer>.<name>` to one entry or to a list of entries. An entry is a module path (`'slots/card'`) or an object `{ module: 'slots/card', order: 5 }`.
+
+- A package gives entries to at most 64 slots, and 1 to 16 entries to one slot. An empty list is refused.
+- A module path has the rule of `<path>` above. One module two times in one slot is refused.
+- `order` is an integer from −1 000 000 to 1 000 000. The default is 0.
+- A key that is not `<package>.<name>` is refused. Only packages declare slots, so a key `app.<name>` is refused.
+- A bad key or value is the error `manifest_client`.
+
+**Who can give an entry.** `<definer>` must be the package itself, a required peer or an optional peer. Each client build checks the entries over the whole set:
+
+- A definer that is not the package or one of its peers is `slot_not_a_peer`.
+- An installed definer that does not declare the slot is `slot_unknown`, also an installed package with no client part (a Rust package with no companion). A required definer that is not installed is `slot_unknown` too (the set solver usually refuses the missing peer first).
+- An optional definer that is not installed: the build leaves out the entries for its slots. None of their files is in the build.
+- The definer has no list of the packages that it accepts. An entry is trusted code: it runs in the screens of the definer, as other package code does.
+
+**Read.** `ferrobase:packages` exports `slots` and `slot(name)`:
+
+- `slots` has one key for each slot of an installed package. A slot with no entry has an empty list.
+- `slot(name)` gives the list of the slot. For a name that no installed package declares (also `__proto__` or `constructor`), it gives an empty list.
+- An entry is `{ slot, package, order, load }`. `load()` gives the module (`{ default }`), as for a settings screen.
+- The entries are in `order`, then in package name order, then in the order of the manifest.
+- `slots`, each list and each entry are frozen.
+
+```tsx
+import { slot } from 'ferrobase:packages'
+
+const cards = await Promise.all(slot('notes.cards').map(async (entry) => (await entry.load()).default))
+```
+
+**Lazy.** Each entry is a lazy import, as a settings screen is. On the web it is in its own chunk, not in the first chunk. The import uses the name `ferrobase:packages/file/<package>/<path>` too, and the build checks the file in the same way:
+
+- A module that resolves to no file of the package is `slot_entry_missing`. The error names the file that declares the entry.
+- A target in another package is `client_cross_package_import`. A target outside the package, a hidden file or a file that is not a script is `file_refused`.
+- When a path is both a settings component and a slot entry of one package, a missing file is `settings_component_missing`.
+
+**Types.** `ferrobase types` writes `ferrobase-slots.ts` files: see "Types of the server code". With them, `slot('notes.cards')` gives entries of the type `NoteCard`, and `tsc` checks the default export of each entry against the type of its slot. A slot that no file declares gives entries of the type `unknown`.
+
+**Server code.** Slots are client code only. Server code that imports `ferrobase:packages` (and so `slots` and `slot`) fails the server bundle. The server counterpart of a slot is a registry. A slot name and a registry name have the same rule, but they are separate: a slot and a registry can have the same name.
+
+### Collections by name: `ferrobase:packages/schemas`
+
+The build gives a second virtual module, `ferrobase:packages/schemas`. Its export `schemas` (also the default export) holds the default export of the `schema` module of each package by package name. Only a package with a client part is in it: routes, a navigation entry, a settings screen, help, a slot or a slot entry. So no client bundle holds the schema of a server-only package. A Rust package is not in it.
+
+- The module is a normal (not lazy) import. Only the chunks of the code that imports it hold the schemas.
+- A `schema` file that does not resolve is `file_refused`.
+- Server code that imports `ferrobase:packages/schemas` fails the server bundle.
+
+Give `schemas` to `createFerrobaseContext` for `collectionByName` (see "`@ferrobase/client/react`").
+
 ### `@ferrobase/client/packages`
 
 Pure helpers over the list. They import no React and no React Native, so the shell can call them in any renderer:
@@ -2296,7 +2458,9 @@ Pure helpers over the list. They import no React and no React Native, so the she
 
 The connection of the shell, for the code of packages:
 
-- `createFerrobaseContext(connection, userId)` makes the value. It holds the connection, the user id and one collection for each (package, collection).
+- `createFerrobaseContext(connection, userId, options?)` makes the value. It holds the connection, the user id and one collection for each (package, collection). The options are `schemas` (the `schemas` of `ferrobase:packages/schemas`; the default is none) and `builtins` (the core collections by name; the default is `ferrobaseSchema.collections`). An app with `users.ts` gives `builtins: { ...ferrobaseSchema.collections, users: appUsers.users }`.
+- `value.collectionByName(address)` gives the collection whose address is data. The address is `<package>/<collection>` (from `schemas`) or `<collection>` (a core collection, from `builtins`). The result is the same object that `collection({ package, collection })` gives for the handle. An unknown address gives `undefined`: also `__proto__` and `constructor` (as a package or a collection), a `ferrobase/…` address and an address with two or more `/`. The handle comes only from the `collections` of a schema, never from the schema object itself (a schema also has the keys `compiled` and `collections`). The function gives no rights: the rules of the collection decide.
+- `useCollectionByName(address)` is `useFerrobase().collectionByName(address)`.
 - `FerrobaseProvider` gives the value to the routes and screens below it. The shell mounts it in `app/_layout.tsx`.
 - `useFerrobase()` gives the value. Outside a provider, it throws `FerrobaseError` with the code `ferrobase_provider_missing`.
 - `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'ferrobase'` is refused.
@@ -2396,7 +2560,7 @@ A Rust package can have client parts. They are in a companion npm package, which
 
 ### Client code in `ferrobase dev`
 
-- A Create or a Delete of a route file under the routes directory of a package, each change under its help directory, and a Create or a Delete of a settings component make a full build of the routes.
+- A Create or a Delete of a route file under the routes directory of a package, each change under its help directory, and a Create or a Delete of a settings component or of a slot entry make a full build of the routes. An edit of a slot entry is a Fast Refresh, as for a settings component.
 - A package that you link under `packages/`, or a companion that you add through `package.json` during a session, is picked up with no restart. The watched roots follow: the app, each package that is a link to a place outside the app, and each companion that is a link to a directory outside `node_modules`. Each change of the roots writes one `info` line `linked_packages_changed`.
 - `dev` watches nothing under `node_modules`. A link that you make by hand in `node_modules`, with no change of `package.json` or of the lockfile, needs a restart of `dev`.
 - An edit of a help text makes a full build (a few seconds in a large app).
@@ -4664,11 +4828,12 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Idle runtimes kept on a shared thread | 0; 1 when a package of the app has the `listen` grant | `--shared-idle-runtimes` |
 | Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
-| Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
-| `before` hooks of one record | 100 ms | `--hook-limit-ms` |
-| `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
-| All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
-| Guards of one op | 100 ms | `--guard-limit-ms` |
+| Load of the bundle in one runtime: the CPU time of the runtime thread from the start of the entry module of the first package. A load also ends at a wall backstop of two times the limit, from the same point | 5 s | `--runtime-load-limit-ms` |
+| CPU time of the `before` hooks of one record | 100 ms | `--hook-limit-ms` |
+| CPU time of the `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
+| CPU time of all hooks of one transaction, and of all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
+| Wall time of the outermost hook calls of one transaction, together, and of all guards of one batch: the backstop of the CPU limits, so that a hook that blocks or waits still ends | The value of `--transaction-hook-limit-ms` (5 s by default). A given value must not be below it | `--hook-wall-limit-ms` |
+| CPU time of the guards of one op | 100 ms | `--guard-limit-ms` |
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
@@ -4694,7 +4859,7 @@ A call of a function (`rpc.define`, over the sync socket) takes a route place to
 
 A route is a function of server code that answers an HTTP request below `/api/<package>`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/<package>` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
-When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+When a hook passes its limit, the client write gets `hook_timeout`. The hook limits count CPU time: the CPU time of the runtime thread while the hook runs, and of the writer thread while it serves the database calls of the hook. The time in which a thread waits for the OS scheduler does not count, so the wait for the scheduler does not use the CPU limits of a fast hook. Under very high load, a hook can still pass the wall limit for hooks (5 s by default). The wall limit for hooks (`--hook-wall-limit-ms`) still ends a hook that blocks or waits. The `error` event names the limit in its field `limit` (`record`, `commit`, `transaction`, `db_transaction`, `guard`, `guard_batch` or `hook_wall`). Server code that catches the error of a database call in a hook gets the same name in `reason`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
 The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 

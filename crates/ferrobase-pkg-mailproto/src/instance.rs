@@ -234,7 +234,7 @@ impl MailInstance {
     /// The slim batches of the follow, from the time of the call. A batch holds only the changes of the collections that
     /// a task of the follow reads (`states`, `domains`, `domain_groups`, `addresses`, `user_groups`, `group_members` and
     /// `mailboxes`). Each change has its collection, id and sequence number, and its row (`None` for a delete) holds only
-    /// the fields `user`, `thread`, `mailbox` and `_version` that it has: never a body or other text. A batch with no such change is not sent,
+    /// the fields `thread`, `mailbox` and `_version` that it has: never a body or other text. A batch with no such change is not sent,
     /// so `through` can skip numbers. A receiver that falls behind more than [`crate::follower::EVENTS`] batches gets
     /// `Lagged`, and reads its state again from the rows. After a resync of the follower (`FollowCounts::resyncs` of
     /// [`MailInstance::follow_counts`]) a batch can be missing: a receiver that keeps a state reads it again.

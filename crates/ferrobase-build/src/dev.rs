@@ -78,7 +78,7 @@ pub struct FileChange {
 
 /// Removes from `resolved` the imports of each deleted file of `changes` (its module id is its path). A deleted module is
 /// never transformed again, so nothing else removes them.
-pub(crate) fn forget_deleted(resolved: &Mutex<Resolutions>, changes: &[FileChange]) {
+pub(crate) fn forget_deleted_edges(resolved: &Mutex<Resolutions>, changes: &[FileChange]) {
     let mut resolved = lock(resolved);
     for change in changes.iter().filter(|change| change.kind == ChangeKind::Delete) {
         resolved.remove(change.path.to_string_lossy().as_ref());
@@ -536,7 +536,9 @@ impl DevWeb {
     }
 
     /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
-    /// query. The session merges the changes of a batch with these (a `Delete` of a directory is a `Delete` of each).
+    /// query. The session merges the changes of a batch with these (a `Delete` of a directory is a `Delete` of each). It
+    /// gives the engine a changed path only when the path is one of these or is in [`DevWeb::missing`] (plan nb-g40, R1):
+    /// the engine scans each path that it gets as an entry, so a file that no module uses would fail the build.
     #[must_use]
     pub fn module_files(&self) -> BTreeSet<PathBuf> {
         self.core
@@ -549,6 +551,21 @@ impl DevWeb {
                 Path::new(file).is_absolute().then(|| PathBuf::from(file))
             })
             .collect()
+    }
+
+    /// What the failed imports of app code of the last tasks would read (plan nb-g40, R2, R3): the paths, and the roots
+    /// below which a new file can repair one. A pair leaves the record when its import resolves, when its importer is
+    /// read again or deleted, and at a full build. A library's own failed import is not in it: no change that the
+    /// session sees can repair it.
+    #[must_use]
+    pub fn missing(&self) -> crate::MissingSet {
+        lock(&self.core.state.missing).set()
+    }
+
+    /// Says that the session dropped a change that it did not give the engine: a `Create`, a `Delete`, or a change of a
+    /// file named `package.json` (plan nb-g40, R10). The next `change` or `full_build` clears the resolver cache first.
+    pub fn note_dropped(&self) {
+        self.core.base.note_dropped();
     }
 
     /// Whether the build prepares React Fast Refresh (the option of the start).
@@ -779,16 +796,18 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
+        forget_deleted(&self.state.missing, |path| lock(&self.state.routes).owners.canonical_forms(path), changes);
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
         // A deleted module is never transformed again, so its old imports would stay in the map and the import chain of a
         // later refusal could start at it.
-        forget_deleted(&self.state.resolved, changes);
+        forget_deleted_edges(&self.state.resolved, changes);
+        self.clear_resolver_cache_if_dropped().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
         if !deletes_a_module {
-            return self.take_task().await;
+            return self.finish_change().await;
         }
         // The HMR stage of the task starts the update of a deleted module from its importers, so its result is right.
         // The build after it scans each changed file again, as an entry, and a deleted file cannot be resolved
@@ -804,7 +823,7 @@ impl Core {
             // No full build runs: a full build that fails makes the engine run the next change as a full build with
             // no HMR stage, and the page would get nothing (review of Task 12, p1, p2, p4). After this failed task the
             // engine runs the HMR stage again for the next change, with the files that failed.
-            return self.take_task().await;
+            return self.finish_change().await;
         }
         // The updates are kept, and one full build reads the graph again from the entry: an importer of the deleted
         // module resolves the module that took its place, or fails as in production, and the deleted module leaves the
@@ -813,7 +832,31 @@ impl Core {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
-        self.take_task().await
+        self.finish_change().await
+    }
+
+    /// The task of a change. After a good task, the failed imports of each importer that left the graph leave the record
+    /// (plan nb-g40, R3), so that they do not count against its cap: a module of the graph that the task built has no
+    /// failed import, and a lazy route and each pair of its lazy compiles stay while its proxy is imported. After a failed task the graph can be
+    /// partial, so the record stays as it is.
+    async fn finish_change(&self) -> Task {
+        let task = self.take_task().await;
+        if task.build.is_ok() {
+            let imported = |id: &str| {
+                self.engine
+                    .get_module_info(id)
+                    .is_some_and(|info| info.is_entry || !info.importers.is_empty() || !info.dynamic_importers.is_empty())
+            };
+            // The engine is asked with no lock of the record held.
+            let ids = lock(&self.state.missing).importers();
+            let live: BTreeSet<String> =
+                ids.into_iter().filter(|id| imported(id) || imported(&format!("{id}{LAZY_PROXY_QUERY}"))).collect();
+            // A module that a failed lazy compile brought in has no importer in the graph (the compile's modules were
+            // reverted): its pair stays while the proxy of that compile's entry is imported.
+            lock(&self.state.missing)
+                .retain_importers(|importer, origin| live.contains(importer) || origin.is_some_and(|entry| live.contains(entry)));
+        }
+        task
     }
 
     /// The source can differ from that of an earlier visit: a new generation, and the kept chunks that no page holds go.
@@ -890,7 +933,10 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.new_generation();
+        // The full build resolves each import again: a failed one records itself again.
+        lock(&self.state.missing).clear();
         *lock(&self.state.routes) = state;
+        self.clear_resolver_cache_if_dropped().await;
         self.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
@@ -910,6 +956,10 @@ impl Core {
         }
         #[cfg(feature = "test-support")]
         self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _origin = LazyOrigin::start(&self.state.missing, id);
+        // A compile resolves the imports of the route: a change that the session dropped clears the cache first, as
+        // before a task (plan nb-g40, R10).
+        self.clear_resolver_cache_if_dropped().await;
         // The compile queues a rebuild before it returns, and the rebuild's `build_start` can empty the one-copy backstop
         // before the files of the compile are judged (below): the hold keeps them.
         let one_copy = self.state.one_copy.hold();
@@ -1397,6 +1447,46 @@ impl exports::Graph for EngineGraph<'_> {
 
     fn resolved(&self, importer: &str, specifier: &str) -> Option<String> {
         lock(self.resolved).get(importer).and_then(|imports| imports.get(specifier).cloned())
+    }
+}
+
+/// While it lives, each failed import that the record gets is marked with the lazy entry `id` whose compile runs (plan
+/// nb-g40, R3): `Core::finish_change` keeps such a pair while the entry's proxy is imported. The mark ends on each way
+/// out of the compile (a drop).
+struct LazyOrigin<'a> {
+    missing: &'a Mutex<crate::resolve::MissingImports>,
+}
+
+impl<'a> LazyOrigin<'a> {
+    fn start(missing: &'a Mutex<crate::resolve::MissingImports>, id: &str) -> Self {
+        lock(missing).set_origin(Some(id.to_string()));
+        Self { missing }
+    }
+}
+
+impl Drop for LazyOrigin<'_> {
+    fn drop(&mut self) {
+        lock(self.missing).set_origin(None);
+    }
+}
+
+/// Plan nb-g40, R3: the failed imports of each importer that `changes` delete, or that lies below a deleted directory,
+/// leave the record of the engine. A deleted link of a package (R5) also names the canonical paths below its target
+/// (`canonical_forms`: `ClientOwners::canonical_forms` of the build), where the ids of the package's modules are. It is
+/// called before the record is locked.
+pub(crate) fn forget_deleted(
+    missing: &Mutex<crate::resolve::MissingImports>,
+    canonical_forms: impl Fn(&Path) -> Vec<PathBuf>,
+    changes: &[FileChange],
+) {
+    let deleted: Vec<PathBuf> = changes
+        .iter()
+        .filter(|change| change.kind == ChangeKind::Delete)
+        .flat_map(|change| std::iter::once(change.path.clone()).chain(canonical_forms(&change.path)))
+        .collect();
+    let mut missing = lock(missing);
+    for path in &deleted {
+        missing.forget_below(path);
     }
 }
 
