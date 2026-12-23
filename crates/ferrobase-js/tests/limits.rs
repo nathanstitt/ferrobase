@@ -93,6 +93,29 @@ fn a_hook_that_fills_memory_gives_the_memory_error_and_a_recreated_runtime() {
     assert_eq!(pool.counts().write_recreations, 1);
 }
 
+/// A promise job that QuickJS drops at the memory limit leaves the call waiting with no job and no request. The call
+/// reached the memory limit, so it ends with the memory error, not as a call that never ends. The control case fills
+/// the memory the same way and resolves nothing: it never ends, so the memory error comes from the dropped job.
+#[test]
+fn a_promise_job_dropped_at_the_memory_limit_ends_the_call_with_the_memory_error() {
+    for resolve in [false, true] {
+        let settings = PoolSettings {
+            runtime: ferrobase_js::RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..ferrobase_js::RuntimeSettings::default() },
+            ..pool_settings(1)
+        };
+        let fill = support::dropped_job(resolve);
+        let pool = pool_with(&format!("{QUICK_GUARD}hooks.before('notes/notes', 'create', async () => {{\n{fill}}})\n"), settings);
+        let result = lease(&pool).call_until(before_at(1, note("n", "x")), &mut MemoryTx::default(), far());
+        if resolve {
+            assert_eq!(result, Err(HookError::OutOfMemory));
+        } else {
+            assert!(matches!(&result, Err(HookError::Failed(message)) if message.contains("nothing resolves")), "{result:?}");
+        }
+        let next = lease(&pool).call_until(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
+        assert_eq!(next, Ok(HookReply::Done), "resolve: {resolve}");
+    }
+}
+
 #[test]
 fn a_throw_does_not_recreate_the_runtime() {
     let pool = pool_with(
