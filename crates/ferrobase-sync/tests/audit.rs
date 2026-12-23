@@ -315,6 +315,36 @@ async fn an_uninstall_with_no_collection_but_audit_rows_raises() {
     assert_eq!(rows(&answer), Vec::new(), "the rows of the dropped collection are gone");
 }
 
+/// Plan Task 8b: a migration of `notes` that drops `loose` deletes its audit rows in the migration transaction, and the
+/// transaction raises. The superuser's sub that held a row closes with 1012, and its resumed `sub` with `since` gets a
+/// snapshot with none of the rows. The closure path of the writer also raises here; the data test `audit_drop` checks
+/// the raise of the migration transaction itself.
+#[tokio::test]
+async fn a_migration_that_drops_a_collection_takes_its_rows_from_a_client() {
+    let server = serve().await;
+    commit(&server, &user("bob"), json!([insert("notes/loose", "l1", json!({"title": "loose"}))]));
+    let mut held = Held::default();
+    let (mut dave, ready) = Client::connect_resuming(server.port, &test_id("dave"), None).await;
+    let session = ready["session"].as_str().unwrap().to_string();
+    let snapshot = subscribe(&mut dave, &mut held, "d", &of("notes/loose")).await;
+    assert_eq!(rows(&snapshot), [row("create", "l1")]);
+    let since = snapshot["seq"].as_u64().unwrap();
+
+    let file = ferrobase_migrate::MigrationFile::new("0001_drop.sql", "-- ferrobase migration, format 1\n-- up\nDROP TABLE notes_loose;\n");
+    let notes =
+        ferrobase_migrate::PackageMigrations { package: PackageName::parse("notes").unwrap(), files: vec![file], private_tables: None };
+    server.database.with_writer(move |conn| ferrobase_migrate::up(conn, &[notes]).map(drop)).unwrap().unwrap();
+
+    assert_eq!(dave.close_before_pong().await, Some(1012), "the delete of audit rows raises");
+    // The operation that runs such a migration installs the set of the new version, with no `loose`.
+    install(&server, registrations(false), 2);
+    let (mut dave, _) = Client::connect_resuming(server.port, &test_id("dave"), Some(&session)).await;
+    dave.send(json!({"t": "sub", "id": "d2", "collection": AUDIT, "where": of("notes/loose"), "since": since})).await;
+    let answer = dave.next().await;
+    assert_eq!(answer["t"], "snapshot", "a cursor from before the migration gets a snapshot: {answer}");
+    assert_eq!(rows(&answer), Vec::new(), "the rows of the dropped collection are gone");
+}
+
 /// A sub and an aggregate on `audit` need `collection` `_eq` a value in their `where`.
 #[tokio::test]
 async fn a_sub_or_an_aggregate_with_no_collection_is_refused() {

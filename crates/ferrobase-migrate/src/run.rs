@@ -34,6 +34,9 @@
 //!   bound values: a rename of a `file` field moves its references, a drop frees its files. Each step is checked first
 //!   ([`RunError::FileStep`]): its collections are of the package of the file, a free names no `file` column of the
 //!   tables after the SQL, and a move goes from no `file` column to a `file` column.
+//! - A package file that drops or renames the table of one of its collections deletes the audit rows of that collection
+//!   in the same transaction, and the transaction raises (plan Task 8b, ruling 15): a later version that adds a
+//!   collection with the same name must not show the old rows under its new read rule.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -1490,22 +1493,26 @@ fn run_files(
     let files: Vec<Applied> = work.iter().map(Work::applied).collect();
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
-        run_items(conn, work, core, run, steps)?;
-        // A file that runs down (`down`): the raise is inside the migration transaction, not after its commit.
-        raise_after_downs(conn, work.iter().any(|item| !item.up))?;
+        let audit_rows = run_items(conn, work, core, run, steps)?;
+        // A file that runs down (`down`), or audit rows of a dropped collection: the raise is inside the migration
+        // transaction, not after its commit.
+        raise_after_unstamped(conn, work.iter().any(|item| !item.up) || audit_rows > 0)?;
         replace_id_after_steps(conn, work.iter().any(|item| item.data_step.is_some()))
     })
 }
 
 /// Runs the files of `work` in order inside the open migration transaction: a file that runs up is recorded in the
-/// ledger, a file that runs down has its row deleted. The rules of [`run_files`] hold for each file.
+/// ledger, a file that runs down has its row deleted. The rules of [`run_files`] hold for each file. A package file that
+/// drops or renames the table of one of its collections deletes the audit rows of that collection
+/// ([`delete_dropped_audit`]). Gives the count of the deleted audit rows: the caller raises when it is not 0.
 fn run_items(
     conn: &Connection,
     work: &[Work],
     core_set: Option<&Core>,
     run: &BTreeSet<PackageName>,
     steps: &mut dyn DataStep,
-) -> Result<(), RunError> {
+) -> Result<u64, RunError> {
+    let mut audit_rows = 0;
     let applied_at = now_ms();
     let core: BTreeSet<String> = core_set.iter().flat_map(|core| &core.tables).map(|table| table.to_ascii_lowercase()).collect();
     let builtin_columns = core_set.map(|core| &core.users_columns);
@@ -1567,6 +1574,7 @@ fn run_items(
             if let Some(error) = first_violation((&item.package, &item.name), run, &core, item.private_tables.as_ref(), &changed) {
                 return Err(error);
             }
+            audit_rows += delete_dropped_audit(conn, &item.package, &changed, &after).map_err(failed)?;
             before = Some(after);
         }
         if item.up {
@@ -1592,7 +1600,38 @@ fn run_items(
                 .map_err(step("remove the migration from the ledger"))?;
         }
     }
-    Ok(())
+    Ok(audit_rows)
+}
+
+/// Deletes the audit rows of each collection of `package` whose table the file dropped or renamed (plan Task 8b, ruling
+/// 15): a later version that adds a collection with the same name would show the old rows under its new read rule. A
+/// rename is a drop of the old name: the rows are deleted, not moved, as the runner cannot tell a rename from a drop and
+/// an add. A rebuild keeps its table name, so it is no drop. `changed` and `after` are the snapshot diff and the snapshot
+/// after the file. A database with no table `audit` (a bare test database or a build copy) has no audit row. Gives the
+/// count of the deleted rows.
+fn delete_dropped_audit(
+    conn: &Connection,
+    package: &PackageName,
+    changed: &[(&SchemaRow, Change)],
+    after: &Snapshot,
+) -> rusqlite::Result<u64> {
+    if !after.contains_key(&("table".to_string(), ferrobase_data::audit::AUDIT_COLLECTION.to_string())) {
+        return Ok(0);
+    }
+    let mut count = 0;
+    let dropped = changed.iter().filter(|(row, change)| *change == Change::Removed && row.kind == "table" && !row.temp);
+    for collection in dropped.filter_map(|(row, _)| collection_of(package, &row.name)) {
+        count += ferrobase_data::uninstall::delete_audit_rows_on(conn, &collection)?;
+    }
+    Ok(count)
+}
+
+/// The collection of `package` whose table is `table` (`<package>_<short>`, any letter case), or `None` for a table of
+/// another form (a private `_` table, a search table).
+fn collection_of(package: &PackageName, table: &str) -> Option<CollectionName> {
+    let lower = plain_name(table);
+    let short = lower.strip_prefix(package.as_str())?.strip_prefix('_')?;
+    CollectionName::new(package, short).ok()
 }
 
 /// A data step writes rows with no `_seq` stamp, so no client can get them as a delta: the database id changes in the
@@ -1622,9 +1661,11 @@ fn replace_id_after_steps(conn: &Connection, ran_step: bool) -> Result<(), RunEr
 /// migration transaction, and each cursor from before the downs gets a full read. A connection with no `_meta` table is
 /// skipped, as in [`replace_id_after_steps`] (a bare test database or a build copy has no client). A database that the
 /// server opened always has `_horizons` too: a `_meta` with no `_horizons` is an error, and the migration rolls back
-/// (fail closed: a down never commits without its raise). `ran_down` is true when a down ran.
-fn raise_after_downs(conn: &Connection, ran_down: bool) -> Result<(), RunError> {
-    if !ran_down {
+/// (fail closed: a down never commits without its raise). The delete of the audit rows of a dropped collection
+/// ([`delete_dropped_audit`]) makes no change frame either, so it raises in the same way. `needed` is true when a down ran
+/// or an audit row was deleted.
+fn raise_after_unstamped(conn: &Connection, needed: bool) -> Result<(), RunError> {
+    if !needed {
         return Ok(());
     }
     let has_meta = conn
@@ -1635,8 +1676,8 @@ fn raise_after_downs(conn: &Connection, ran_down: bool) -> Result<(), RunError> 
     if !has_meta {
         return Ok(());
     }
-    let seq = ferrobase_data::raise_unstamped(conn).map_err(step("raise the number and the horizon after the downs"))?;
-    tracing::info!(event = "horizon_raised", seq, "a down ran: each cursor from before it reads in full");
+    let seq = ferrobase_data::raise_unstamped(conn).map_err(step("raise the number and the horizon after unstamped changes"))?;
+    tracing::info!(event = "horizon_raised", seq, "a down ran or audit rows went: each cursor from before it reads in full");
     Ok(())
 }
 
@@ -1921,8 +1962,8 @@ pub fn run_operation(
         let core = builtin_core(std::slice::from_ref(core))?;
         let planned = plan_operation(work, &current, core.as_ref())?;
         files = planned.downs.iter().chain(&planned.ups).map(Work::applied).collect();
-        run_items(conn, &planned.downs, core.as_ref(), &planned.run, steps)?;
-        raise_after_downs(conn, !planned.downs.is_empty())?;
+        let down_audit_rows = run_items(conn, &planned.downs, core.as_ref(), &planned.run, steps)?;
+        raise_after_unstamped(conn, !planned.downs.is_empty() || down_audit_rows > 0)?;
         for package in &work.uninstall {
             let names = leftover_objects(conn, package)?;
             if !names.is_empty() {
@@ -1930,7 +1971,8 @@ pub fn run_operation(
             }
         }
         also_before_ups(conn).map_err(RunError::Also)?;
-        run_items(conn, &planned.ups, core.as_ref(), &planned.run, steps)?;
+        let up_audit_rows = run_items(conn, &planned.ups, core.as_ref(), &planned.run, steps)?;
+        raise_after_unstamped(conn, up_audit_rows > 0)?;
         replace_id_after_steps(conn, planned.downs.iter().chain(&planned.ups).any(|item| item.data_step.is_some()))?;
         also_after_ups(conn).map_err(RunError::Also)?;
         Ok(OperationRun { downs: planned.downs.iter().map(Work::applied).collect(), ups: planned.ups.iter().map(Work::applied).collect() })

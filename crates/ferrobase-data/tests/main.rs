@@ -32,6 +32,7 @@ mod two_valued;
 mod aggregate;
 mod aggregate_differential;
 mod audit;
+mod audit_drop;
 mod audit_guard;
 mod audit_read;
 mod audit_registration;

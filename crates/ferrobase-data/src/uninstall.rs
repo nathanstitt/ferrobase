@@ -284,8 +284,7 @@ pub fn uninstall_on(
     // makes each client read again.
     let audit = {
         let (low, high) = address_range(package);
-        let _pass = crate::audit::AuditPass::enter();
-        deleted(conn, "DELETE FROM audit WHERE collection >= ?1 AND collection < ?2", params![low, high])?
+        audit_deleted(conn, "DELETE FROM audit WHERE collection >= ?1 AND collection < ?2", params![low, high])?
     };
     // A live watch of the package on a collection of another package or of the core ends and keeps its horizon, as a
     // watch that the package leaves out (plan dav-1b, ruling 16): no removed package keeps a retention floor, and the
@@ -330,4 +329,24 @@ fn counted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -
 
 fn deleted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -> rusqlite::Result<u64> {
     Ok(u64::try_from(conn.execute(sql, bound)?).unwrap_or(0))
+}
+
+/// Deletes the audit rows of `collection`, in the caller's transaction, and gives their count (plan Task 8b, ruling 15).
+/// A package migration that drops or renames the table of a collection calls it: a later version that adds a
+/// collection with the same name would show the old rows under its new read rule. The caller raises when the count is
+/// not 0 (a client can hold the rows, and the delete makes no change frame).
+///
+/// Precondition: the core collection `audit` exists.
+///
+/// # Errors
+/// The error of SQLite.
+pub fn delete_audit_rows_on(conn: &Connection, collection: &CollectionName) -> rusqlite::Result<u64> {
+    audit_deleted(conn, "DELETE FROM audit WHERE collection = ?1", params![collection.to_string()])
+}
+
+/// Runs the fixed delete `sql` of audit rows under an [`crate::audit::AuditPass`] that lives for this one statement.
+/// `deleted` does not cache the statement, so no other code finds it prepared with the pass.
+fn audit_deleted(conn: &Connection, sql: &'static str, bound: impl rusqlite::Params) -> rusqlite::Result<u64> {
+    let _pass = crate::audit::AuditPass::enter();
+    deleted(conn, sql, bound)
 }

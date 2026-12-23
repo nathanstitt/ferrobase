@@ -163,8 +163,9 @@ thread_local! {
 
 /// While it lives, the authorizer of each connection lets a statement that this thread prepares write `audit`. Only the
 /// core holds one, around fixed statements of its own: the audit writer ([`write_rows`]), the stamp of the audit rows of
-/// a commit, one step of the retention trim ([`trim_step`]), and the uninstall of a package (`uninstall::uninstall_on`),
-/// around its delete of the rows of the package. No statement of a caller (raw SQL, an `also` step, a package, a hook)
+/// a commit, one step of the retention trim ([`trim_step`]), the uninstall of a package (`uninstall::uninstall_on`),
+/// around its delete of the rows of the package, and the delete of the rows of a collection that a package migration
+/// dropped (`uninstall::delete_audit_rows_on`). No statement of a caller (raw SQL, an `also` step, a package, a hook)
 /// runs while one lives, so none of them can reach the table. A statement prepared while it lives keeps its pass, so no
 /// holder puts its statement in a statement cache: other code that prepared the same text would find it there.
 pub(crate) struct AuditPass {
