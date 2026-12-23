@@ -200,12 +200,8 @@ fn a_transaction_that_only_enqueues_commits_its_job() {
     assert_eq!(*wake.borrow_and_update(), start + 1);
 }
 
-/// A batch whose ops cancel out (an insert and its delete) and whose `before` hook only enqueues: the enqueue is the
-/// change, so the batch commits with a new number and the job stays.
-#[test]
-fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
-    let fx = open();
-    let before = fx.db.seq().unwrap();
+/// A session whose `before` hook of a create of a note enqueues one job, and the count of its calls.
+fn enqueue_on_create() -> (Box<dyn HookSession>, scripted::Seen) {
     let table = HookTable { before: [((notes(), Operation::Create), vec![0])].into(), ..HookTable::default() };
     let enqueue: Script = Arc::new(|call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _| {
         match tx.serve(TxRequest::Enqueue(job("j", None, 0)), session) {
@@ -216,13 +212,47 @@ fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
             other => panic!("expected Enqueued, got {other:?}"),
         }
     });
-    let (session, seen) = Scripted::boxed(table, vec![enqueue]);
+    Scripted::boxed(table, vec![enqueue])
+}
+
+/// A batch whose ops cancel out (an insert and its delete) and whose `before` hook only enqueues: the enqueue is the
+/// change, so the batch commits with a new number, the job stays and the commit wakes the job runner (g88, Task 3:
+/// with no commit listener, the wake is the only way the runner learns of the job). Mutation: `write_batch` does not
+/// count the job of its hook → the batch rolls back, and no row.
+#[test]
+fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let (session, seen) = enqueue_on_create();
     let row: Row = [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("t".into()))].into();
     let ops = vec![Op::Insert { collection: notes(), row }, Op::Delete { collection: notes(), id: test_id("n1").into() }];
     let written = fx.db.write_keyed_with(&Authority::Full, origin("batch"), None, ops, Some(session)).unwrap();
     assert_eq!(seen.count(), 1);
     assert_eq!(written.seq, before + 1);
     assert_eq!(rows(&fx).len(), 1);
+    assert_eq!(*wake.borrow_and_update(), start + 1, "the commit of the batch wakes the job runner");
+}
+
+/// The twin of the batch test on the path of a server transaction (`tx.rs`): a write in the transaction whose `before`
+/// hook enqueues a job, then the commit, wakes the job runner one time; the write alone does not (the job does not exist
+/// before the commit). Mutation: the transaction's commit does not read the jobs that its hooks added → no wake.
+#[test]
+fn a_transaction_whose_hook_enqueues_wakes_the_job_runner_at_its_commit() {
+    let fx = open();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let (session, seen) = enqueue_on_create();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("tx"), session).unwrap();
+    let row: Row = [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("t".into()))].into();
+    let written = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![Op::Insert { collection: notes(), row }] });
+    assert!(matches!(written, TxReply::Written(_)), "{written:?}");
+    assert_eq!(seen.count(), 1);
+    assert!(!wake.has_changed().unwrap(), "the write in the transaction woke the runner before its commit");
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(rows(&fx).len(), 1);
+    assert_eq!(*wake.borrow_and_update(), start + 1, "the commit of the transaction wakes the job runner");
 }
 
 #[test]
