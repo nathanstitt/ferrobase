@@ -8,7 +8,8 @@ pub const FERROBASE_DIR: &str = ".ferrobase";
 
 /// The names of the directories that no walk of an app enters, at any depth below a root: the packages that the
 /// package manager installs, the repository of git, and [`FERROBASE_DIR`]. A root itself is never skipped. The
-/// watcher of dev, the classification of a change, and the class scan of Tailwind use this one list.
+/// watcher of dev, the classification of a change, the class scan of Tailwind, and the fingerprint of the app tree
+/// (`fingerprint.rs`, `app_tree`) use this one list.
 pub const NEVER_WALKED: [&str; 3] = ["node_modules", ".git", FERROBASE_DIR];
 
 /// Whether `name` is one of [`NEVER_WALKED`].

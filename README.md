@@ -255,7 +255,7 @@ What the developer sees on the device (the rules of "What goes to the page" and 
 | A syntax error, then its fix | The red screen, then a hot update that removes it |
 | `--no-fast-refresh` | Each JavaScript change reloads the app |
 
-A change while the app starts (it loaded its bundle, and its JavaScript did not connect to the dev server yet) does not stop the start: the app reloads when it connects. If the JavaScript of a good bundle stops before it connects, start the app again.
+A change while the app starts (it asked for its bundle, and its JavaScript did not connect to the dev server yet) does not stop the start: the app reloads when it connects. If the JavaScript of a good bundle stops before it connects, start the app again. On iOS, the `/message` connection gives no app id. So one iOS app that stops before its hello holds each `/message` reload of iOS apps, until it asks for a bundle again. Start that app again.
 
 Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
@@ -1569,6 +1569,7 @@ The `resolved` URL of a row stays in the database as the registry gave it. It is
 A package from npm builds like a local one: its server code, its schema and its migrations are in the module tree. The server code that imports an npm library resolves it with these rules, because the server runtime has no Node built-ins:
 
 - The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `default`, and `import` for an import or `require` for a `require()`.
+- On the web, the same rule applies: `import` for an import, `require` for a `require()`. So a CommonJS file that `require`s a dual package (one copy of it) beside an ESM file that imports it now gives `client_package_two_copies` (the dual-package hazard). Before, the build used the import file for both.
 - The object form of `browser` is read: it remaps a file or a bare module to another path, or stubs it with `false` (an empty module).
 - A remap that leaves the package, or that goes to a file of another package, is refused.
 - A bare import resolves inside the module tree only. A name that the package does not list as a dependency or a peer never resolves to a file of the app, or to a directory above the data directory.
@@ -1740,7 +1741,7 @@ The command needs the setting `http.publicUrl`, as `serve` does. `seed` has no `
 - A directory with a database and no server gets a run in place.
 - When a server runs on the directory, the command sends the run to it through the control socket (`seed.run`) and waits for its end. Client writes go on during the run, and a connected client sees each change. This is the nightly reset of a demo, and the reset of a running `ferrobase dev`. The run uses the `seed.clock` and `seed.utcOffsetMinutes` of the server's start, not the env of the command. The server runs the seed code that it started with: after a reload of the server code, the run is refused (`seed_reload_pending`). Restart the server, then run the seed again. One run at a time: a second run is refused (`seed_running`).
 - A database that `ferrobase dev` or a seed run did not mark needs `--production-seed` (`production_seed_needed`). The run then logs one `production_seed` warning, and the directory stays a production directory.
-- A database with a migration that is not applied is refused (`seed_migrations_pending`). The message names the command that applies the migrations, with the paths of the seed: `ferrobase dev --app <app> --data <data>` for a database with the dev mark, else `ferrobase serve --app <app> --data <data>` (only a start of `serve` makes the pre-migration backup). Start it once, stop it, then run the seed again.
+- A database with a migration that is not applied is refused (`seed_migrations_pending`). The message names the command that applies the migrations, with the paths of the seed. For a database with the dev mark, it is `ferrobase dev --app <app> --data <data>`. For other databases, it is `ferrobase serve --app <app> --data <data>`. Only a start of `serve` makes the pre-migration backup. Start it once, stop it, then run the seed again.
 
 There is no `--dry-run`: a re-run of an environment is the check, because it changes only what the seed owns.
 

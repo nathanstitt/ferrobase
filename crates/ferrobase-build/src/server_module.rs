@@ -1191,8 +1191,9 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 ///
 /// The output is ES modules with code splitting and no minify. TypeScript types are removed (`import type` only: an unused
 /// value import stays, so a wrong path in it is an error). Bare imports resolve from `<app>/node_modules` with the
-/// conditions `browser`, `default`, and `import` for an import or `require` for a `require()`, and the main fields `module`, `browser` and `main` (the runtime has no
-/// Node built-ins, so a package's browser build is the one that can run) and the object form of the `browser` field (a
+/// conditions `browser`, `default`, and `import` for an import or `require` for a `require()`, and the main fields
+/// `module`, `browser` and `main` (the runtime has no Node built-ins, so a package's browser build is the one that can
+/// run) and the object form of the `browser` field (a
 /// path or a bare module remapped to a path, or stubbed with `false` as an empty module); `process.env.NODE_ENV` is
 /// `"production"`.
 /// The source maps have no `sourcesContent`, and their sources are relative to the app (`packages/<name>/…` for a file of a
