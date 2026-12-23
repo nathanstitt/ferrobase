@@ -245,7 +245,13 @@ describe('compiled schema', () => {
             users: collection({ fields: { title: text() } }),
             tasks: collection({ fields: { assignee: relation('ferrobase/users', { offboard: 'reassign' }) } }),
         })
-        expect(local.compiled.collections.tasks?.fields.assignee?.offboard).toBe('reassign')
+        expect(local.compiled.collections.tasks?.fields.assignee).toEqual({
+            type: 'relation',
+            target: 'ferrobase/users',
+            onDelete: 'restrict',
+            required: false,
+            offboard: 'reassign',
+        })
     })
 
     it('offboard on a relation to another collection throws offboard_field_invalid', () => {
