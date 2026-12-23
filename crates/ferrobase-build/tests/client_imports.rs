@@ -1477,7 +1477,7 @@ async fn the_dev_footer_makes_no_script_a_module() {
         Ok(_) => {
             dev.register_client("c1").await;
             match dev.lazy("app/index.tsx?rolldown-lazy=1", "c1").await {
-                Ok(chunk) => Ok(chunk.code.to_string()),
+                Ok(chunk) => Ok(chunk.code),
                 Err(LazyError::Failed(errors)) => Err(errors),
                 Err(LazyError::Unknown) => panic!("the id of the index route is unknown"),
             }
