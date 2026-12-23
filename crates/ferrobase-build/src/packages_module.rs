@@ -462,7 +462,7 @@ impl PackageIds {
         }
         if specifier.starts_with(FILE_PREFIX) {
             return Some(Step::Refused(
-                "only the module ferrobase:packages imports a file of a package by a ferrobase:packages/file/… id; import the file by its path".to_string(),
+                "only the modules of ferrobase:packages import a file of a package by a ferrobase:packages/file/… id; import the file by its path".to_string(),
             ));
         }
         specifier.strip_prefix(HELP_PREFIX).map(|key| self.help_step(key))

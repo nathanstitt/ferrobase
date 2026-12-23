@@ -181,9 +181,8 @@ fn the_list_imports_only_the_given_slot_entries() {
     }
     assert!(refused(ids.step("/app/app/index.tsx", "ferrobase:packages/file/drive/slots/a")));
     // A help module of `drive`, whose help directory holds the entry: the help module still may not import it.
-    if let Some(drive) = ids.packages.get_mut("drive") {
-        drive.help = Some("slots".into());
-    }
+    let Some(drive) = ids.packages.get_mut("drive") else { panic!("no drive") };
+    drive.help = Some("slots".into());
     ids.help.insert("drive/x".into());
     assert!(refused(ids.step("\0ferrobase:packages/help/drive/x", "ferrobase:packages/file/drive/slots/a")));
     assert!(matches!(
