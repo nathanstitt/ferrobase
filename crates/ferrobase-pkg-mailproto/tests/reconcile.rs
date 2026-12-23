@@ -588,7 +588,7 @@ async fn a_route_request_behind_a_run_repairs_the_counters() {
     assert_eq!(held.runs.load(Ordering::SeqCst), 2, "one more run for the two requests");
 }
 
-/// Drafts are shared by the members of a mailbox, so no run deletes a draft (the sweep of orphan drafts is gone). The
+/// Drafts are shared by the members of a mailbox, so no run deletes a draft, also a draft of an author who left. The
 /// draft of bob, who left the shared mailbox, stays with its state row after a `Start` run and an `Hourly` run, its bytes
 /// stay in the counters, and ann, a writer of the mailbox, reads the message and its state row. The twin: before bob
 /// leaves, the same reads give the same rows.

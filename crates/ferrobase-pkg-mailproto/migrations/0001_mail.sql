@@ -262,8 +262,8 @@ CREATE TABLE "_mailproto_queue_rcpts" (
 ) STRICT;
 CREATE INDEX "_mailproto_queue_rcpts_status_next_at" ON "_mailproto_queue_rcpts" ("status", "next_at");
 CREATE INDEX "_mailproto_queue_rcpts_domain" ON "_mailproto_queue_rcpts" ("domain");
--- The IMAP UID maps of each mailbox (spec 18.4). The map keys: `<folder id>` for each real folder except Drafts;
--- `all:<mailbox>` and `starred:<mailbox>` (no drafts); `drafts:<mailbox>:<user>` (one for each author).
+-- The IMAP UID maps of each mailbox (spec 18.4). The map keys: `<folder id>` for each real folder, Drafts too (the
+-- members share it); `all:<mailbox>` and `starred:<mailbox>` (no drafts).
 CREATE TABLE "_mailproto_imap_folders" (
     "map" TEXT NOT NULL PRIMARY KEY,
     "mailbox" TEXT NOT NULL,
