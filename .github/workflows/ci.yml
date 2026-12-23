@@ -190,6 +190,17 @@ jobs:
             - run: cargo clippy --workspace --lib --bins -- -D warnings
               env:
                   CARGO_BUILD_WARNINGS: deny
+            # A release build of the router has no `test-support`: its test seams (the gates of a copy, a restore and an
+            # open) must never exist in it. Only the normal edges: the self dev-dependency turns the feature on for the
+            # tests. The step fails when a crate of that tree (ferrobase-router, or ferrobase or another one) has it.
+            - name: No test-support in a release build of the router
+              run: |
+                  set -o pipefail
+                  cargo tree -p ferrobase-router -e normal --target all --prefix none -f '{p} [{f}]' > "$RUNNER_TEMP/router-features.txt"
+                  if grep -E '\[[^]]*test-support' "$RUNNER_TEMP/router-features.txt"; then
+                      echo "error: a crate of the release build of ferrobase-router has the feature test-support" >&2
+                      exit 1
+                  fi
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
