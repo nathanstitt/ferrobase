@@ -87,9 +87,9 @@ struct Slot {
 }
 
 impl Slot {
-    /// A free slot of `generation` with the thread `thread`, whose settle wakes `queue`.
-    fn new(thread: RuntimeThread, generation: &Arc<Generation>, queue: &Weak<Queue>) -> Slot {
-        thread.on_settle(settle_wake(queue));
+    /// A free slot `slot` of `generation` with the thread `thread`, whose settle wakes `queue`.
+    fn new(thread: RuntimeThread, generation: &Arc<Generation>, (queue, slot): (&Weak<Queue>, usize)) -> Slot {
+        thread.on_settle(settle_wake(queue, slot));
         Slot { thread: Some(Arc::new(Mutex::new(thread))), free: true, generation: generation.clone(), old: false }
     }
 
@@ -107,15 +107,15 @@ impl Slot {
     }
 }
 
-/// The wake of a thread of `queue` when it settles: it takes the lock of the queue before it wakes the sessions that
-/// wait, so a session that reads the state under the lock and then sleeps cannot miss the wake. The weak reference
-/// keeps no pool alive. The pool closes the queue (its threads leave it) before the queue drops, so the drop of a
-/// last reference on the engine thread drops no thread.
-fn settle_wake(queue: &Weak<Queue>) -> SettleWake {
+/// The wake of the thread of the slot `slot` of `queue` when it settles: it takes the lock of the queue before it wakes
+/// the sessions that wait, so a session that reads the state under the lock and then sleeps cannot miss the wake. The
+/// weak reference keeps no pool alive. The pool closes the queue (its threads leave it) before the queue drops, so the
+/// drop of a last reference on the engine thread drops no thread.
+fn settle_wake(queue: &Weak<Queue>, slot: usize) -> SettleWake {
     let queue = queue.clone();
     Box::new(move || {
         if let Some(queue) = queue.upgrade() {
-            queue.settled();
+            queue.settled(slot);
         }
     })
 }
@@ -361,7 +361,7 @@ impl Queue {
         watch: Arc<tokio::sync::Notify>,
     ) -> Queue {
         let next_slot = threads.len();
-        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation, me))).collect();
+        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation, (me, slot)))).collect();
         Queue {
             me: me.clone(),
             state: Mutex::new(State {
@@ -420,11 +420,15 @@ impl Queue {
         self.changes.bump();
     }
 
-    /// A thread of a slot settled (`Control::settle`, on the engine thread): the sessions that wait read the slots
-    /// again. The lock comes before the wake, so no wake is lost; the engine thread holds no other lock here.
-    fn settled(&self) {
-        let _state = self.state();
-        self.wake();
+    /// The thread of the slot `slot` settled (`Control::settle`, on the engine thread): when no session holds the slot
+    /// (a lease that ended at its wall end, or the new load after a call), the sessions that wait read the slots again.
+    /// The lock comes before the wake, so no wake is lost. A slot that a session holds needs no wake: its give back
+    /// wakes, and the state is stored before that. The engine thread holds no other lock here.
+    fn settled(&self, slot: usize) {
+        let state = self.state();
+        if state.slots.get(&slot).is_some_and(|entry| entry.free) {
+            self.wake();
+        }
     }
 
     /// Wakes the sessions that wait, so that each reads the held timer again (`HookTimer::held`).
@@ -674,7 +678,7 @@ impl Queue {
         for thread in threads {
             let slot = state.next_slot;
             state.next_slot += 1;
-            state.slots.insert(slot, Slot::new(thread, generation, &self.me));
+            state.slots.insert(slot, Slot::new(thread, generation, (&self.me, slot)));
         }
         self.wake();
         ended
@@ -687,7 +691,7 @@ impl Queue {
         if state.closed {
             return Err(thread);
         }
-        thread.on_settle(settle_wake(&self.me));
+        thread.on_settle(settle_wake(&self.me, slot));
         let thread = Arc::new(Mutex::new(thread));
         let weak = Arc::downgrade(&thread);
         if let Some(entry) = state.slots.get_mut(&slot) {

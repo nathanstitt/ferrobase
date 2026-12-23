@@ -644,11 +644,13 @@ impl Control {
         self.stop.load(Ordering::SeqCst)
     }
 
-    /// Sets the `Settle` state of the write thread; the engine thread calls it. A state that settles the thread
-    /// (`Ready`, `LoadFailed`) wakes the queue, which may give the slot now.
+    /// Sets the `Settle` state of the write thread; the engine thread calls it. A change to a state that settles the
+    /// thread (`Ready`, `LoadFailed`) wakes the queue, which may give the slot now. The state is stored before the wake,
+    /// so a session that the queue wakes later (a give back) reads it too.
     pub(crate) fn settle(&self, settle: Settle) {
-        self.settle.store(settle.code(), Ordering::SeqCst);
+        let before = self.settle.swap(settle.code(), Ordering::SeqCst);
         if settle != Settle::Busy
+            && before != settle.code()
             && let Some(wake) = self.settle_wake.get()
         {
             wake();

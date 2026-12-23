@@ -1513,6 +1513,9 @@ impl Engine {
         if self.start.kind != RuntimeKind::Write || !self.calls.is_empty() {
             return false;
         }
+        // The slot is not settled while the load runs: a take that stops its wait (past the wait for a load) frees a
+        // slot that no other session takes before the load ends.
+        self.control.settle(Settle::Busy);
         if self.write.is_none() {
             let _ = self.reload_write().await;
         }

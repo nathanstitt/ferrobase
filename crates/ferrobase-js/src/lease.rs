@@ -11,6 +11,12 @@ use ferrobase_data::DbError;
 /// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
 /// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
 const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The request of `__test.mark('lease-wall-end')` (feature `test-support`): on a held timer, the lease ends its wait at
+/// it as at its wall end on the real clock, while the engine still runs the call. A test reaches the wall end of a lease
+/// with it and with no real time.
+#[cfg(feature = "test-support")]
+const HELD_WALL_END: &str = "mark:lease-wall-end";
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
@@ -186,6 +192,8 @@ impl Lease {
                 events.recv_timeout(rest)
             };
             match event {
+                #[cfg(feature = "test-support")]
+                Ok(CallEvent::Request { text, .. }) if held && text == HELD_WALL_END => return Waited::Deadline,
                 Ok(CallEvent::Started) => {}
                 Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and

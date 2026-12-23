@@ -3,19 +3,20 @@
 //! takes no write until its new load ends. The wait is in the queue, before the writer and outside each hook limit.
 //!
 //! Test rules: no sleep and no bound of time except `HANG_GUARD`. A new load waits at a gate of its write thread
-//! (`__test.block` in the entry module, behind a flag of that thread), and the hook limits come from a held timer. The
-//! test of the wall end of a lease uses a timer that is not held, as only then does the lease end its wait by itself;
-//! the hook waits at a gate meanwhile, so the outcome does not depend on the speed of the machine.
+//! (`__test.block` in the entry module, behind a flag of that thread), and the hook limits come from a held timer. On a
+//! held timer the wall end of a lease comes at the mark `lease-wall-end` of the hook (a seam of the feature
+//! `test-support`). One test waits for the real wait of a take for a load; see its comment.
 use crate::support;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use ferrobase_data::{HookDeadline, HookError, HookReply, HookSession, HookTimer, TimeoutKind};
 use ferrobase_js::{Lease, Pool, PoolSettings};
 use support::{
-    CallUntil, MemoryTx, POOL_PRELUDE, TestTimer, before_at, bundle, far, note, on_thread, pool_schema, pool_settings, pool_timed, seen,
-    wait_for, wait_for_write_reloads, within_guard,
+    CallUntil, MemoryTx, TestTimer, before_at, far, note, on_thread, pool_settings, pool_timed, seen, wait_for, wait_for_write_reloads,
+    within_guard,
 };
 
 /// The bundle of the tests. With the flag `settle-slow` of a write thread, its loads wait at the gate `load`; with
@@ -24,22 +25,18 @@ const BODY: &str = "if (__test.flag('settle-slow')) __test.block('load')
 if (__test.flag('settle-fail')) throw new Error('the new load fails')
 hooks.before('notes/notes', 'create', () => { __test.mark('spin'); for (;;) {} })
 hooks.before('notes/notes', 'create', () => {})
-hooks.before('notes/notes', 'create', () => { __test.block('hook'); for (;;) {} })
+hooks.before('notes/notes', 'create', () => { __test.mark('lease-wall-end'); __test.block('hook'); for (;;) {} })
 ";
 
 /// The `before` hook that spins until its limit ends it.
 const SPIN: usize = 0;
 /// The `before` hook that ends at once.
 const QUICK: usize = 1;
-/// The `before` hook that waits at the gate `hook`, then spins.
+/// The `before` hook that ends the wait of its lease (the mark `lease-wall-end`), waits at the gate `hook`, then spins.
 const HELD: usize = 2;
 
 /// The wall end of the spinning hook, on the held timer.
 const WALL: Duration = Duration::from_millis(100);
-
-/// The wall end of a lease on the real clock, in the test of the wall end of a lease. The hook waits at a gate past it,
-/// so its length changes only the run time of the test.
-const LEASE_WALL: Duration = Duration::from_millis(200);
 
 fn lease(pool: &Arc<Pool>) -> Lease {
     pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"))
@@ -149,25 +146,45 @@ fn a_failed_new_load_runs_again_before_the_lease_is_given() {
     assert_eq!(pool.write_loads_for_tests(0), 3, "the hook call loaded the runtime again");
 }
 
+/// The take of a slot whose last load failed stops its wait for the new load (past the wait for a load) while that
+/// load still runs: the slot it gives back settles, and no other session takes it before the load ends.
+///
+/// The wait of the take for the load is on the real clock: two times the load limit plus `THREAD_GRACE` (2.2 s here).
+/// The load waits at its gate past that wait, so the outcome does not depend on the speed of the machine.
+#[test]
+fn a_take_that_stops_its_wait_for_a_new_load_leaves_the_slot_settling() {
+    let runtime = ferrobase_js::RuntimeSettings { load_limit: Duration::from_millis(100), ..ferrobase_js::RuntimeSettings::default() };
+    let (pool, timer) = pool_timed(BODY, PoolSettings { runtime, ..pool_settings(1) });
+    pool.set_write_flag_for_tests(0, "settle-fail", true);
+    let first = time_out(&pool, &timer, lease(&pool));
+    drop(first);
+    let watched = pool.clone();
+    wait_for(&pool, move |counts| counts.free_write == 1 && watched.settling_write_for_tests() == 0);
+    pool.set_write_flag_for_tests(0, "settle-fail", false);
+    pool.set_write_flag_for_tests(0, "settle-slow", true);
+    let load = pool.write_gate_for_tests(0, "load");
+    assert!(pool.lease().is_err(), "the take did not stop its wait for the load at its gate");
+    assert_eq!(pool.settling_write_for_tests(), 1, "the slot whose new load still runs reads as settled");
+    assert!(!pool.wait_idle(Duration::ZERO, &AtomicBool::new(false)), "the pool reads as idle while a new load runs");
+    let next = take_on_thread(&pool);
+    waits_for_the_settling_slot(&pool);
+    assert!(next.try_recv().is_err(), "the session got the slot while its runtime loads");
+    assert!(load.send(()).is_ok(), "the new load did not wait at its gate");
+    let Some(mut next) = within_guard(&next, "the grant after the new load") else { panic!("the session got no slot") };
+    assert_eq!(pool.write_loads_for_tests(0), 3, "the session loaded the runtime again: it was granted for a second load");
+    let reply = next.call_until(before_at(QUICK, note("n", "x")), &mut MemoryTx::default(), far());
+    ended_with_its_result(&reply);
+}
+
 #[test]
 fn a_lease_cut_at_its_wall_end_frees_a_slot_that_waits_for_the_engine() {
-    let timer = TestTimer::new();
-    let clock: Arc<dyn HookTimer> = timer.clone();
-    let settings = PoolSettings { queue_wait: Duration::from_secs(3600), ..pool_settings(1) };
-    let pool = match Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{BODY}")), Arc::new(pool_schema()), settings, clock) {
-        Ok(pool) => pool,
-        Err(error) => panic!("the pool did not start: {error}"),
-    };
+    let (pool, _timer) = pool_timed(BODY, pool_settings(1));
     let hook = pool.write_gate_for_tests(0, "hook");
-    let mut first = lease(&pool);
-    // The lease ends its wait at its wall end on the real clock and cuts the call. The hook waits at its gate, so the
-    // engine has not ended the call then.
-    let running = on_thread(move || {
-        let reply = first.call_until(before_at(HELD, note("n", "x")), &mut MemoryTx::default(), Instant::now() + LEASE_WALL);
-        (reply, first)
-    });
-    seen(&pool, "block:hook");
-    let (reply, first) = within_guard(&running, "the end of the lease at its wall end");
+    let first = lease(&pool);
+    // The mark `lease-wall-end` ends the wait of the lease as its wall end does, and the lease cuts the call. The hook
+    // waits at its gate after the mark, so the engine has not ended the call then.
+    let running = support::call_on_thread(first, before_at(HELD, note("n", "x")), MemoryTx::default(), far());
+    let (reply, first, _) = within_guard(&running, "the end of the lease at its wall end");
     assert_eq!(reply, Err(HookError::Timeout(TimeoutKind::Wall)));
     drop(first);
     let next = take_on_thread(&pool);
