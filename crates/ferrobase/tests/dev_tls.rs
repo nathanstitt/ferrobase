@@ -416,6 +416,7 @@ async fn the_tls_port_path_gives_the_port_of_the_https_listener() {
         assert!(head.contains("content-type: application/json"), "{head}");
         assert!(head.contains("cache-control: no-store"), "{head}");
         assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+        assert!(head.contains("cross-origin-resource-policy: same-origin"), "{head}");
         assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), serde_json::json!({ "port": tls_port }), "{body}");
     }
     // The guard covers the path as each other path: a Host with another port is refused.

@@ -11,7 +11,7 @@
 #                                        `debug_http_host` set to <host:port> (the app asks that address for its bundle)
 #   point_app <port>                     at its next start, the stopped app asks the dev server on <port> of the host
 #                                        for its bundle (iOS: RCT_jsLocation; Android: dev_reverse and debug_http_host)
-#   dev_reverse <port>                  `adb reverse tcp:<port> tcp:<port>` on the device of the run (adb_device of
+#   dev_reverse <port>                   `adb reverse tcp:<port> tcp:<port>` on the device of the run (adb_device of
 #                                        lib/android.sh); the port goes into REVERSED_PORTS before the call, so a signal
 #                                        between the two cannot leave a reverse that unreverse does not know
 #   unreverse                            removes each reverse of REVERSED_PORTS, on that device only
