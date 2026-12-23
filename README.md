@@ -1564,7 +1564,7 @@ The `resolved` URL of a row stays in the database as the registry gave it. It is
 
 A package from npm builds like a local one: its server code, its schema and its migrations are in the module tree. The server code that imports an npm library resolves it with these rules, because the server runtime has no Node built-ins:
 
-- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `import`, `default`.
+- The main fields are `module`, `browser`, `main`, in that order. The conditions are `browser`, `default`, and `import` for an import or `require` for a `require()`.
 - The object form of `browser` is read: it remaps a file or a bare module to another path, or stubs it with `false` (an empty module).
 - A remap that leaves the package, or that goes to a file of another package, is refused.
 - A bare import resolves inside the module tree only. A name that the package does not list as a dependency or a peer never resolves to a file of the app, or to a directory above the data directory.
