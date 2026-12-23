@@ -344,9 +344,7 @@ async fn checked(
     body: &mut Option<Body>,
     logged: &mut Logged,
 ) -> Result<Response, Refusal> {
-    if let Some(refusal) = admit_request(api.caller.as_ref(), &api.plain_http, &parts.headers, &parts.extensions, peer.ip()) {
-        return Err(Box::new(refusal));
-    }
+    admit_request(api.caller.as_ref(), &api.plain_http, &parts.headers, &parts.extensions, peer.ip())?;
     let identity = caller_of(api, &parts.headers, route.need(), request_id).await?;
     let credential = credential_of(&identity);
     logged.user = Some(identity.user.id.as_str().to_owned());

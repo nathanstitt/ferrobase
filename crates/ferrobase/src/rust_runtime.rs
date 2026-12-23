@@ -409,6 +409,8 @@ impl TopLevel {
 
     fn refusal(&self, request: &Request, peer: IpAddr) -> Option<Response> {
         routes_http::admit_request(self.caller.as_ref(), &self.plain_http, request.headers(), request.extensions(), peer)
+            .err()
+            .map(|refusal| *refusal)
     }
 }
 
@@ -1780,7 +1782,7 @@ mod tests {
     struct Throttled;
 
     impl RouteCaller for Throttled {
-        fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        fn admit(&self, _client: IpAddr) -> Result<(), CallerRefusal> {
             Err(CallerRefusal { code: "rate_limited", status: 429, message: "too many requests".to_string(), retry_after: Some(1) })
         }
 

@@ -95,13 +95,19 @@ impl CallerRefusal {
 
 /// Who the bearer of a route request is (ruling 8): the `Authenticator` of 1c, through [`AuthRouteCaller`].
 pub trait RouteCaller: Send + Sync {
-    /// Counts one request of the client in the limit of each route (ruling 28), before the bearer is read. The default
-    /// counts nothing.
+    /// The client address of a request from `peer` with the `X-Forwarded-For` value `forwarded_for`. The default reads
+    /// no header and gives the canonical form of the peer (an IPv4 address in IPv6 form is the IPv4 address).
+    fn client_address(&self, peer: IpAddr, _forwarded_for: Option<&str>) -> IpAddr {
+        peer.to_canonical()
+    }
+
+    /// Counts one request of the client address `client` in the limit of each route (ruling 28), before the bearer is
+    /// read. The default counts nothing.
     ///
     /// # Errors
     ///
     /// `rate_limited` (429) with the wait.
-    fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+    fn admit(&self, _client: IpAddr) -> Result<(), CallerRefusal> {
         Ok(())
     }
 
@@ -211,8 +217,12 @@ fn storage_refusal() -> CallerRefusal {
 }
 
 impl RouteCaller for AuthRouteCaller {
-    fn admit(&self, peer: IpAddr, forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
-        let client = client_address(peer, forwarded_for, &self.trusted_proxies);
+    /// The client of the request: behind a trusted proxy, the right-most entry of `X-Forwarded-For` that is not trusted.
+    fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        client_address(peer, forwarded_for, &self.trusted_proxies)
+    }
+
+    fn admit(&self, client: IpAddr) -> Result<(), CallerRefusal> {
         self.throttle.check(LimitClass::R, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
             code: error.code,
             status: error.status,
@@ -817,24 +827,35 @@ fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The refusal of a request before anything of it is read, or `None`: the limit of 1c counts it (also one that no route
-/// matches, ruling 28), and a bearer must not cross a plain HTTP link from a peer that the rule of the server does not
-/// allow (as `/api/auth`). The routes of packages and the top-level paths of Rust packages take the same two rules.
+/// The client address of a request from `peer`: the one place that reads `X-Forwarded-For`, through the rule of `caller`.
+pub(crate) fn request_client(caller: &dyn RouteCaller, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    caller.client_address(peer, forwarded_for(headers).as_deref())
+}
+
+/// The client address of a request, or its refusal before anything of it is read: the limit of 1c counts it (also one
+/// that no route matches, ruling 28), and a bearer must not cross a plain HTTP link from a peer that the rule of the
+/// server does not allow (as `/api/auth`). The routes of packages and the top-level paths of Rust packages take the same
+/// two rules.
+///
+/// # Errors
+///
+/// The answer of the refusal (boxed: an answer is large).
 pub(crate) fn admit_request(
     caller: &dyn RouteCaller,
     plain_http: &PlainHttpPeers,
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
     peer: IpAddr,
-) -> Option<Response> {
-    if let Err(refusal) = caller.admit(peer, forwarded_for(headers).as_deref()) {
-        return Some(refused(&refusal));
+) -> Result<IpAddr, Box<Response>> {
+    let client = request_client(caller, headers, peer);
+    if let Err(refusal) = caller.admit(client) {
+        return Err(Box::new(refused(&refusal)));
     }
     let tls = extensions.get::<TlsTransport>().is_some();
     if headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {
-        return Some(refuse(403, "insecure_transport", INSECURE_TRANSPORT));
+        return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
-    None
+    Ok(client)
 }
 
 /// `request` with the dot segments of its path below `/api/<package>` removed (Task 1b of dav-2), so that no route of a
@@ -864,11 +885,11 @@ async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): Con
         && let Some(route) = rust.package(&package)
     {
         let (parts, body) = request.into_parts();
-        let refusal = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
-        return match refusal {
+        let admitted = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer.ip());
+        return match admitted {
             // The package reads its body itself; a refusal leaves it unread, as a refusal of a JavaScript route does.
-            Some(refusal) => finish_unread_body(&service, Some(body), refusal),
-            None => RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await,
+            Err(refusal) => finish_unread_body(&service, Some(body), *refusal),
+            Ok(_) => RustRoutes::answer(route, &package, Request::from_parts(parts, body)).await,
         };
     }
     let (parts, body) = request.into_parts();
@@ -893,8 +914,8 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
     // before this layer either.
     let Some((package, path)) = package_and_path(parts.uri.path()) else { return not_found_json() };
-    if let Some(refusal) = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
-        return refusal;
+    if let Err(refusal) = admit_request(service.caller.as_ref(), &service.plain_http, &parts.headers, &parts.extensions, peer) {
+        return *refusal;
     }
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };
@@ -1281,6 +1302,13 @@ mod tests {
         assert_eq!(parses, ["match parse_bearer(headers) {"]);
         let (_, after) = code.split_once("pub(crate) fn bearer(headers: &HeaderMap)").unwrap();
         assert!(after.split_once("\n}\n").unwrap().0.contains("match parse_bearer(headers) {"), "the parse is not in `bearer`");
+    }
+
+    /// The default rule reads no header and gives the canonical peer.
+    #[test]
+    fn the_default_client_address_is_the_canonical_peer_and_reads_no_header() {
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(NoCallers.client_address(mapped, Some("203.0.113.9")), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
 
     fn service() -> Arc<RouteService> {

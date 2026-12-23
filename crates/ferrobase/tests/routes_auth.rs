@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ferrobase::routes_http::{AuthRouteCaller, RouteService, RouteSettings, router};
+use ferrobase::routes_http::{AuthRouteCaller, RouteCaller, RouteService, RouteSettings, router};
 use ferrobase_auth::http::address::limit_key;
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth, TestUser};
@@ -57,11 +57,22 @@ struct Scene {
 
 impl Scene {
     async fn start() -> Scene {
+        Scene::build(|patch| patch).await
+    }
+
+    /// As [`Scene::start`], with the trusted proxy range `range` (`http.trustedProxy`).
+    async fn start_trusting(range: &str) -> Scene {
+        Scene::build(|patch| patch.set("http.trustedProxy", range)).await
+    }
+
+    /// The scene, with the auth settings of `settings` on top of those of each scene.
+    async fn build(settings: impl FnOnce(SettingsPatch) -> SettingsPatch) -> Scene {
         let app = server_code::fixture_copy("routes_auth");
         let bundle = server_code::built_bundle(app.path()).await;
         let schema_json = compiled_schema(app.path()).await;
         // Roles of the tests: `admin` is a role that a role change gives.
-        let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member")).await;
+        let patch = settings(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member"));
+        let auth = TestAuth::start(patch).await;
         let mut schema = Schema::from_compiled(&PackageName::builtin(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
@@ -601,6 +612,35 @@ async fn a_forwarded_for_header_of_an_untrusted_peer_does_not_change_the_counted
     let forged = || scene.request(reqwest::Method::GET, "/nothing", None).header("x-forwarded-for", "10.9.9.9");
     assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 404, "the 3000th request passes");
     assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 429, "the forged address gives no new bucket");
+}
+
+/// R2: behind a trusted proxy the client is the right-most untrusted entry; an untrusted peer is itself, header or not.
+#[tokio::test]
+async fn the_client_address_of_a_trusted_proxy_peer_is_the_forwarded_client() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    let caller = AuthRouteCaller::of(scene.auth.auth());
+    let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    assert_eq!(caller.client_address(ip("127.0.0.1"), Some("198.51.100.1, 203.0.113.9")), ip("203.0.113.9"));
+    assert_eq!(caller.client_address(ip("127.0.0.1"), Some("::ffff:203.0.113.9")), ip("203.0.113.9"));
+    assert_eq!(caller.client_address(ip("127.0.0.1"), None), ip("127.0.0.1"));
+    assert_eq!(caller.client_address(ip("192.0.2.1"), Some("203.0.113.9")), ip("192.0.2.1"), "an untrusted peer");
+}
+
+/// R2: the class-R count of a request behind a trusted proxy is the count of the forwarded client.
+#[tokio::test]
+async fn a_request_behind_a_trusted_proxy_counts_for_the_forwarded_client() {
+    let scene = Scene::start_trusting("127.0.0.1/32").await;
+    let key = ThrottleKey::Address(limit_key("203.0.113.9".parse::<IpAddr>().unwrap()));
+    for _ in 0..2999 {
+        scene.auth.auth().throttle().check(LimitClass::R, &key).unwrap();
+    }
+    let from = |client: &str| scene.request(reqwest::Method::GET, "/nothing", None).header("x-forwarded-for", client);
+    let status = |builder: reqwest::RequestBuilder| async { json_of(guard("a request", builder.send()).await.unwrap()).await.0 };
+    assert_eq!(status(from("203.0.113.9")).await, 404, "the 3000th request of the forwarded client passes");
+    assert_eq!(status(from("203.0.113.9")).await, 429, "the forwarded client is over its limit");
+    assert_eq!(status(from("203.0.113.10")).await, 404, "another forwarded client has its own count");
+    let direct = scene.request(reqwest::Method::GET, "/nothing", None);
+    assert_eq!(status(direct).await, 404, "a request with no header counts for the proxy 127.0.0.1");
 }
 
 /// I2 of the final review: route requests and the sign-in of 1c have each their own budget for one address.

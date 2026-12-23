@@ -927,8 +927,12 @@ impl DevCallers {
 }
 
 impl routes_http::RouteCaller for DevCallers {
-    fn admit(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> Result<(), routes_http::CallerRefusal> {
-        self.current().map_or(Ok(()), |caller| caller.admit(peer, forwarded_for))
+    fn client_address(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> std::net::IpAddr {
+        self.current().map_or_else(|| peer.to_canonical(), |caller| caller.client_address(peer, forwarded_for))
+    }
+
+    fn admit(&self, client: std::net::IpAddr) -> Result<(), routes_http::CallerRefusal> {
+        self.current().map_or(Ok(()), |caller| caller.admit(client))
     }
 
     fn caller<'a>(
