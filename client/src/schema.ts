@@ -451,10 +451,10 @@ export interface RelationSpec<T extends string> {
     readonly [relationTarget]: T
 }
 
-/** The options of a relation field. `offboard: 'reassign'` is only for a relation to `users`. */
 /** The targets that name the core collection `users`: the short name, and the explicit core address. */
 type CoreUsers = 'users' | 'ferrobase/users'
 
+/** The options of a relation field. `offboard: 'reassign'` is only for a relation to `users`. */
 type RelationOptions<T extends string> = FieldOptions<string> & {
     onDelete?: OnDelete
     /** A user delete with a transfer writes the new user into the field of each row that names the deleted user. */
