@@ -58,6 +58,8 @@ pub(crate) mod assets;
 pub mod dev;
 pub(crate) mod dev_stubs;
 pub(crate) mod entry;
+#[expect(dead_code, reason = "the native plugin calls it from Task 2 of plan nb-nb5")]
+pub(crate) mod exports_fallback;
 pub(crate) mod hermes;
 pub(crate) mod link_set;
 pub(crate) mod maps;
