@@ -304,8 +304,15 @@ pub enum DropReason {
     /// A limit of class M (spec 14.2): the client address, or the target address in the last hour.
     Throttled,
     /// No user can take the mail at this address (none has it, or the user is disabled or has no way to sign in): R13 and
-    /// R22 then send none, and their answer does not show it (spec 14.1).
+    /// R22 then send none, and their answer does not show it (spec 14.1). Also a request that named no valid address,
+    /// and an R15 of a user with no address (`to` is `None`).
     UnknownTarget,
+    /// The mail queue was full ([`MAIL_QUEUE`]): the job was not queued.
+    QueueFull,
+    /// R22 got no task: the bound of the lookups ([`OTP_LOOKUPS`], [`OTP_LOOKUPS_PER_CLIENT`]) was reached.
+    LookupBound,
+    /// The templates did not render the mail.
+    RenderFailed,
 }
 
 /// The mailer of part 1c: it captures each mail and sends none.

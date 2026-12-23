@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     http::{HttpState, api_with},
-    mail::{CaptureMailer, Mail, MailError, Mailer},
+    mail::{CaptureMailer, DroppedMail, Mail, MailError, Mailer},
     names,
     secrets::{EnvValues, MasterKey},
     service::{Auth, AuthParts},
@@ -38,11 +38,12 @@ use crate::{
 type MailGate = (std::sync::mpsc::Sender<()>, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
 
 /// The mailer of a test server: the capture mailer, which refuses each mail while `failing` is true, and holds each
-/// mail while a test holds the mails.
+/// mail while a test holds the mails. It keeps each note of a mail that auth did not send.
 struct SwitchMailer {
     capture: Arc<CaptureMailer>,
     failing: Arc<AtomicBool>,
     gate: Arc<Mutex<Option<MailGate>>>,
+    dropped: Arc<Mutex<Vec<DroppedMail>>>,
 }
 
 impl Mailer for SwitchMailer {
@@ -56,6 +57,10 @@ impl Mailer for SwitchMailer {
             return Err(MailError("the test mailer refuses each mail".to_string()));
         }
         self.capture.send(mail)
+    }
+
+    fn dropped(&self, mail: DroppedMail) {
+        self.dropped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(mail);
     }
 }
 
@@ -290,6 +295,7 @@ pub struct TestAuth {
     mailer: Arc<CaptureMailer>,
     mail_fails: Arc<AtomicBool>,
     mail_gate: Arc<Mutex<Option<MailGate>>>,
+    dropped_mails: Arc<Mutex<Vec<DroppedMail>>>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
     cell: Arc<UserChanges>,
     users_made: AtomicUsize,
@@ -532,6 +538,7 @@ impl TestAuth {
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
         let mail_fails = Arc::new(AtomicBool::new(false));
         let mail_gate: Arc<Mutex<Option<MailGate>>> = Arc::default();
+        let dropped_mails: Arc<Mutex<Vec<DroppedMail>>> = Arc::default();
         let templates = match ferrobase_mail::templates::Templates::load(patch.mail_dir.as_deref(), crate::mail::AUTH_TEMPLATES) {
             Ok(templates) => Arc::new(templates),
             Err(error) => {
@@ -546,7 +553,12 @@ impl TestAuth {
             master,
             timer,
             mailer: mailer_override.unwrap_or_else(|| {
-                Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() })
+                Arc::new(SwitchMailer {
+                    capture: mailer.clone(),
+                    failing: mail_fails.clone(),
+                    gate: mail_gate.clone(),
+                    dropped: dropped_mails.clone(),
+                })
             }),
             templates,
             sockets: hub.sockets(),
@@ -617,6 +629,7 @@ impl TestAuth {
             mailer,
             mail_fails,
             mail_gate,
+            dropped_mails,
             user_changes,
             cell,
             users_made: AtomicUsize::new(0),
@@ -937,6 +950,12 @@ impl TestAuth {
     #[must_use]
     pub fn database(&self) -> &Arc<Database> {
         &self.database
+    }
+
+    /// Each note of a mail that auth did not send ([`Mailer::dropped`]), in order; none with a mailer of the test's own.
+    #[must_use]
+    pub fn dropped_mails(&self) -> Vec<DroppedMail> {
+        self.dropped_mails.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// A complete TOTP enrolment of `user` with a new secret, sealed on the writer with the current master key (plan

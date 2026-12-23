@@ -166,10 +166,14 @@ impl Auth {
         let issued = OtpIssued { otp_id: otp_id.clone(), expires_at: now.saturating_add(i64::from(self.settings.otp_minutes) * 60_000) };
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref(), crate::mail::MailKind::Otp).is_ok();
+        if allowed && normal.is_none() {
+            self.drop_mail(None, crate::mail::MailKind::Otp, crate::mail::DropReason::UnknownTarget);
+        }
         let mail_to = normal.filter(|_| allowed);
         let crate::sessions::SignInName { form, name_hash: name_key, .. } = self.sign_in_name(email);
         let expires_at = issued.expires_at;
-        let receiver = self.after_answer(request.ip, move |auth| {
+        let note_to = mail_to.clone();
+        let receiver = self.after_answer(request.ip, note_to.as_deref(), move |auth| {
             auth.otp_lookup_step();
             let row = OtpRow { otp_id: &otp_id, name_form: form.as_deref(), name_key, expires_at };
             if let Err(error) = auth.otp_for_address(mail_to.as_deref(), &row) {

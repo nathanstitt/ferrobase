@@ -599,6 +599,9 @@ impl Auth {
     pub fn password_reset_request(&self, email: &str, request: &Request<'_>) -> oneshot::Receiver<()> {
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref(), MailKind::Reset).is_ok();
+        if allowed && normal.is_none() {
+            self.drop_mail(None, MailKind::Reset, crate::mail::DropReason::UnknownTarget);
+        }
         // A request that class M stops, or an address that is not valid, puts no job in the mail queue, so a flood
         // takes no place there (review 23, item 2). The answer does not wait in either case.
         let Some(email) = normal.filter(|_| allowed) else {
@@ -607,7 +610,8 @@ impl Auth {
             return receiver;
         };
         let source = source_of(request);
-        self.after_commit(MailKind::Reset, move |auth| {
+        let to = email.clone();
+        self.after_commit(MailKind::Reset, Some(&to), move |auth| {
             auth.reset_lookup_step();
             if let Err(error) = auth.reset_for_address(&email, &source) {
                 tracing::warn!(code = error.code, "a reset request failed");
@@ -802,7 +806,10 @@ impl Auth {
     /// `session_ended`, `storage`.
     pub fn email_verify_request(&self, caller: &Caller) -> AuthResult<()> {
         let view = self.user_view(caller.user.as_str()).map_err(|_| session_ended())?;
-        let Some(to) = view.email else { return Ok(()) };
+        let Some(to) = view.email else {
+            self.drop_mail(None, MailKind::Verify, crate::mail::DropReason::UnknownTarget);
+            return Ok(());
+        };
         let actor = self.actor_of(&caller.session)?.ok_or_else(session_ended)?;
         let (now, settings, id, sent_to) = (self.timer.now_ms(), self.settings.clone(), caller.user.to_string(), to.clone());
         let (_, issued) = self

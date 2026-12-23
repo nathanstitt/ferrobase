@@ -7,7 +7,7 @@ use std::time::Duration;
 use ferrobase_auth::{
     Actor,
     links::Template,
-    mail::{MAIL_QUEUE, MAIL_WORKERS, Mail, MailKind},
+    mail::{DropReason, DroppedMail, MAIL_QUEUE, MAIL_WORKERS, Mail, MailKind},
     test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
 use ferrobase_data::{Clock as _, WriteError, test_id};
@@ -883,6 +883,73 @@ async fn a_hanging_mailer_fills_a_capped_queue() {
     let captured = std::fs::read_to_string(auth.data_dir().join(ferrobase_auth::mail::CAPTURE_FILE)).expect("the capture file");
     assert_eq!(captured.lines().count(), MAIL_WORKERS + MAIL_QUEUE, "each queued mail went");
     assert!(!captured.contains("over@example.test"), "the dropped mail did not go");
+}
+
+/// Plan test-e2e, Task 5c (fix round 1, item 1): with the queue full, the mailer gets a note of each mail that the queue
+/// refused, with its target and kind and the reason `queue_full`: a mail of `send_mail` and the job of R13. Below the
+/// cap there is no note (the control).
+#[tokio::test]
+async fn a_full_queue_notes_each_refused_mail_with_its_target() {
+    let auth = TestAuth::start(tinycld()).await;
+    let hold = auth.hold_mails();
+    for n in 0..MAIL_WORKERS {
+        auth.auth().send_test_mail(&format!("worker{n}@example.test"));
+    }
+    let reached = hold.reached;
+    let reached = ferrobase_spawn::spawn_blocking(move || {
+        for _ in 0..MAIL_WORKERS {
+            reached.recv().expect("a worker reached the mailer");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    for n in 0..MAIL_QUEUE {
+        auth.auth().send_test_mail(&format!("queued{n}@example.test"));
+    }
+    assert_eq!(auth.dropped_mails(), Vec::new(), "no note below the cap");
+    auth.auth().send_test_mail("over@example.test");
+    assert_eq!(reset_request(&auth, "Full@Example.test").await.status, 202);
+    let full = |to: &str, kind| DroppedMail { to: Some(to.to_string()), kind, reason: DropReason::QueueFull };
+    assert_eq!(
+        auth.dropped_mails(),
+        vec![full("over@example.test", MailKind::PasswordChanged), full("full@example.test", MailKind::Reset)]
+    );
+    drop(hold.release);
+    drop(reached);
+    auth.mails().await;
+    auth.mail_events_settled().await;
+}
+
+/// Plan test-e2e, Task 5c (fix round 1, item 3): R13 for text that is no address, and R15 of a user with no address,
+/// send no mail; each gives a note with no target and the reason `unknown_target`. The control: R15 of a user with an
+/// address sends its mail and gives no note.
+#[tokio::test]
+async fn a_request_with_no_valid_target_notes_a_dropped_mail() {
+    let auth = TestAuth::start(tinycld()).await;
+    assert_eq!(reset_request(&auth, "not an address").await.status, 202);
+    auth.mails().await;
+    let none = |kind| DroppedMail { to: None, kind, reason: DropReason::UnknownTarget };
+    assert_eq!(auth.dropped_mails(), vec![none(MailKind::Reset)]);
+    let user = auth.make_user("member").await;
+    let token = auth.sign_in(&user).await.access_token;
+    let verify = |token: String| {
+        let auth = &auth;
+        async move { auth.http().with_bearer(&token).post("/api/auth/email/verify/request", &json!({})).await.status }
+    };
+    assert_eq!(verify(token.clone()).await, 202);
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Verify).await.len(), 1, "the control: the mail went");
+    assert_eq!(auth.dropped_mails(), vec![none(MailKind::Reset)], "the control: no note");
+    let id = user.id.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET email = NULL WHERE id = ?1", [&id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the address is gone");
+    assert_eq!(verify(token).await, 202);
+    auth.mails().await;
+    assert_eq!(auth.dropped_mails(), vec![none(MailKind::Reset), none(MailKind::Verify)]);
 }
 
 /// Review 22, item 4: at shutdown each queued mail is logged as dropped, and a mail after it is dropped. The mails that
