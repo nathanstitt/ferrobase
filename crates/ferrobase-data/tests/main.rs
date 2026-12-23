@@ -112,6 +112,7 @@ mod text_keys;
 mod thread_cpu;
 mod transaction;
 mod uninstall;
+mod user_read;
 mod version_check;
 mod wal_ceiling;
 mod wire;

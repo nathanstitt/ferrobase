@@ -4837,6 +4837,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | An `after` hook, one run of a job, or one call of a function (`rpc.define`; the same limit as a route call) | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
 | One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
+| Longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot | 10 min | `--read-hold-max-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
 | Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |

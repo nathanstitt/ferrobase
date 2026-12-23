@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-        mpsc::{self, Sender},
+        mpsc::{self, Sender, SyncSender},
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -3741,19 +3741,64 @@ pub(crate) struct Reads {
 struct RunningRead {
     handle: rusqlite::InterruptHandle,
     stopped: Arc<AtomicBool>,
+    /// A read as a user (`Database::begin_user_read`): it is in the registry for its whole life, also between two
+    /// statements, and `shutdown` ends it first.
+    user: bool,
+    /// The waker of a read as a user: a stop round and `shutdown` end the read through it also when no statement runs.
+    on_stop: Option<SyncSender<crate::user_read::ReadMsg>>,
+    /// True while a statement of a read as a user works (a prepare or a batch of steps): only then does a cancel
+    /// interrupt the connection.
+    section: bool,
+    /// Set by a cancel that interrupted the work of a section (a read as a user).
+    cancelled: Arc<AtomicBool>,
+    /// Set by `shutdown` for a read as a user that it ends.
+    shutdown: bool,
+}
+
+impl RunningRead {
+    fn new(handle: rusqlite::InterruptHandle, stopped: Arc<AtomicBool>) -> RunningRead {
+        RunningRead { handle, stopped, user: false, on_stop: None, section: false, cancelled: Arc::default(), shutdown: false }
+    }
 }
 
 /// The registry of the reads that run, shared by the `Database` and its writer thread.
-type ReadRegistry = Arc<Mutex<Reads>>;
+pub(crate) type ReadRegistry = Arc<Mutex<Reads>>;
 
 impl Reads {
-    /// Sets `stopped` and interrupts each read that runs; returns how many there were.
+    /// Sets `stopped` and interrupts each read that runs, and wakes each read as a user; returns how many there were.
     fn stop_all(&self) -> usize {
         for read in self.running.values() {
             read.stopped.store(true, Ordering::SeqCst);
             read.handle.interrupt();
+            if let Some(on_stop) = &read.on_stop {
+                // A full queue has requests that the read serves next: it sees `stopped` at each one.
+                let _ = on_stop.try_send(crate::user_read::ReadMsg::Stop);
+            }
         }
         self.running.len()
+    }
+
+    /// Ends each read as a user (`shutdown`): it is marked, its statement is interrupted and it is woken.
+    fn end_user_reads(&mut self) {
+        for read in self.running.values_mut().filter(|read| read.user) {
+            read.shutdown = true;
+            read.stopped.store(true, Ordering::SeqCst);
+            read.handle.interrupt();
+            if let Some(on_stop) = &read.on_stop {
+                let _ = on_stop.try_send(crate::user_read::ReadMsg::Shutdown);
+            }
+        }
+    }
+
+    /// Interrupts the statement of the read `entry` when one works now (a cancel of server code). A cancel when no
+    /// statement works stops nothing and is not kept for the next statement.
+    pub(crate) fn cancel(&mut self, entry: u64) {
+        if let Some(read) = self.running.get_mut(&entry)
+            && read.section
+        {
+            read.cancelled.store(true, Ordering::SeqCst);
+            read.handle.interrupt();
+        }
     }
 }
 
@@ -3858,23 +3903,103 @@ struct ReaderUse {
     closing: bool,
 }
 
-/// One reader that a query holds, counted in `Database::use_state` on every way out (also a panic of the query).
-struct ReaderInUse<'a> {
-    database: &'a Database,
+/// One reader that a query holds, counted in `Database::use_state` on every way out (also a panic of the query). `D` is
+/// `&Database` for a read inside one call, and `Arc<Database>` for a read as a user, whose task owns it (ruling 8): the
+/// drop counts the reader out before the `Arc` goes.
+struct ReaderInUse<D: std::ops::Deref<Target = Database>> {
+    database: D,
 }
 
-impl<'a> ReaderInUse<'a> {
-    fn take(database: &'a Database) -> Self {
+impl<D: std::ops::Deref<Target = Database>> ReaderInUse<D> {
+    fn take(database: D) -> Self {
         database.lock_use().in_use += 1;
         ReaderInUse { database }
     }
 }
 
-impl Drop for ReaderInUse<'_> {
+impl<D: std::ops::Deref<Target = Database>> Drop for ReaderInUse<D> {
     fn drop(&mut self) {
         let mut state = self.database.lock_use();
         state.in_use -= 1;
         self.database.use_changed.notify_all();
+    }
+}
+
+/// The reader of a read as a user, for the life of the read: taken from the pool (or opened), in the registry of the
+/// reads that run from the start to the end, so that a stop round finds the read also between two statements. The drop
+/// takes the read out of the registry, rolls its transaction back, gives the reader back to the pool (a reader whose
+/// `ROLLBACK` failed is closed, not pooled), and then counts the reader out and lets the `Arc<Database>` go, in this
+/// order (ruling 8).
+pub(crate) struct ReaderLease {
+    reader: Option<Reader>,
+    entry: u64,
+    stopped: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    /// After `reader`: a field is dropped after the body of `drop`, in the order of the fields.
+    in_use: ReaderInUse<Arc<Database>>,
+}
+
+impl ReaderLease {
+    /// The connection of the read; `None` only after the drop began.
+    pub(crate) fn conn(&self) -> Option<&Connection> {
+        self.reader.as_ref().map(|reader| &reader.conn)
+    }
+
+    /// The flags that a stop round and a cancel set.
+    pub(crate) fn watch(&self) -> crate::user_read::Watch {
+        crate::user_read::Watch { stopped: self.stopped.clone(), cancelled: self.cancelled.clone() }
+    }
+
+    /// True after a stop round or `shutdown` stopped the read.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// The registry of the reads of the database: a cancel interrupts through it.
+    pub(crate) fn registry(&self) -> ReadRegistry {
+        self.in_use.database.reads.clone()
+    }
+
+    /// True when `shutdown` ended the read.
+    pub(crate) fn is_shutdown(&self) -> bool {
+        lock_or_inner(&self.in_use.database.reads).running.get(&self.entry).is_some_and(|read| read.shutdown)
+    }
+
+    /// Marks the start (`true`) or the end (`false`) of the work of a statement, under the lock of the registry: a cancel
+    /// interrupts only inside it. At the end, returns whether a cancel interrupted the work.
+    pub(crate) fn section(&self, on: bool) -> bool {
+        let mut reads = lock_or_inner(&self.in_use.database.reads);
+        if let Some(read) = reads.running.get_mut(&self.entry) {
+            read.section = on;
+        }
+        if on {
+            self.cancelled.store(false, Ordering::SeqCst);
+            false
+        } else {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+}
+
+impl Drop for ReaderLease {
+    fn drop(&mut self) {
+        let database = &self.in_use.database;
+        // Out of the registry before the end of the transaction: no round or cancel interrupts the `ROLLBACK`.
+        lock_or_inner(&database.reads).running.remove(&self.entry);
+        let Some(reader) = self.reader.take() else { return };
+        if !reader.conn.is_autocommit()
+            && let Err(error) = reader.conn.execute_batch("ROLLBACK")
+        {
+            tracing::error!(error = %chain_text(&error), "a read as a user cannot roll its transaction back; its reader is closed");
+        }
+        // A connection that failed to end its transaction is not safe to reuse; after `shutdown` began no reader is kept.
+        if !reader.conn.is_autocommit() || database.lock_use().closing {
+            return;
+        }
+        let mut readers = lock_or_inner(&database.readers);
+        if readers.len() < database.reader_sizes.max_idle {
+            readers.push(reader);
+        }
     }
 }
 
@@ -6960,16 +7085,22 @@ impl Database {
         let schema = self.schema();
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         self.with_watched_reader(|conn, stopped| {
+            let watch = crate::user_read::Watch { stopped: stopped.clone(), cancelled: Arc::default() };
+            let cap = crate::raw_sql::MAX_SQL_RESULT_BYTES;
+            let _limits = match crate::user_read::ReadLimits::install(conn, cap) {
+                Ok(limits) => limits,
+                Err(error) => return Ok(Err(error)),
+            };
             let mut ctx = crate::user_read::ReadContext::new(conn, schema, scope.clone(), user.clone());
             let statement = match crate::user_read::assemble(pieces, values, &mut ctx) {
                 Ok(statement) => statement,
                 Err(error) => return Ok(Err(error)),
             };
             let rows = if plan {
-                crate::user_read::explain(conn, &statement, end, &self.timer, stopped)
+                crate::user_read::explain(conn, &statement, end, &self.timer, &watch)
             } else {
-                crate::user_read::prepare_read(conn, &statement, end, &self.timer, stopped)
-                    .and_then(|prepared| crate::user_read::run_all(prepared, crate::raw_sql::MAX_SQL_RESULT_BYTES))
+                crate::user_read::prepare_read(conn, &statement, end, &self.timer, &watch)
+                    .and_then(|prepared| crate::user_read::run_all(conn, prepared, cap, end, &self.timer))
             };
             Ok(rows.map_err(RawFailure::into_db_error))
         })
@@ -6986,7 +7117,12 @@ impl Database {
     pub fn prepare_statement_for_tests(&self, statement: crate::user_read::Statement) -> Result<(), DbError> {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         self.with_watched_reader(|conn, stopped| {
-            Ok(crate::user_read::prepare_read(conn, &statement, end, &self.timer, stopped).map(drop).map_err(RawFailure::into_db_error))
+            let watch = crate::user_read::Watch { stopped: stopped.clone(), cancelled: Arc::default() };
+            let _limits = match crate::user_read::ReadLimits::install(conn, crate::raw_sql::MAX_SQL_RESULT_BYTES) {
+                Ok(limits) => limits,
+                Err(error) => return Ok(Err(error)),
+            };
+            Ok(crate::user_read::prepare_read(conn, &statement, end, &self.timer, &watch).map(drop).map_err(RawFailure::into_db_error))
         })
         .map_err(|error| DbError::from(&error))?
     }
@@ -7368,7 +7504,7 @@ impl Database {
             let mut reads = self.reads.lock().map_err(storage)?;
             let entry = reads.next;
             reads.next += 1;
-            reads.running.insert(entry, RunningRead { handle: conn.get_interrupt_handle(), stopped: stopped.clone() });
+            reads.running.insert(entry, RunningRead::new(conn.get_interrupt_handle(), stopped.clone()));
             entry
         };
         let result = (|| {
@@ -7415,6 +7551,98 @@ impl Database {
     pub fn open_connections(&self) -> usize {
         let writer = lock_or_inner(&self.writer_thread).as_ref().map_or(0, |thread| usize::from(!thread.is_finished()));
         writer + lock_or_inner(&self.readers).len() + self.lock_use().in_use
+    }
+
+    /// Waits until no read holds a reader, at most `guard` (the hang guard of a test); true when none does. A reader that
+    /// a read gives back is in the pool before its read stops counting.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn wait_readers_free_for_tests(&self, guard: Duration) -> bool {
+        let state = self.lock_use();
+        let (state, _) =
+            self.use_changed.wait_timeout_while(state, guard, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_use == 0
+    }
+
+    /// Begins a read with SQL as `user`, for code of the package of `scope` (design section 7 of plan user-sql-read). A
+    /// blocking task takes one reader for the life of the read and serves the requests of the handle in order, in one
+    /// snapshot (`BEGIN DEFERRED`: the snapshot starts at the first statement). The read is in the registry of the reads
+    /// that run for its whole life: a stop round of the WAL ceiling ends it, running or idle (`server_busy`), and so does
+    /// `shutdown`. It ends at [`UserRead::end`], at the drop of the handle, and at the end of `options.hold`
+    /// (`read_expired`); then it rolls back and gives its reader back to the pool.
+    ///
+    /// Call it inside a Tokio runtime: the task is a blocking task of it.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a hold of 0 or above `HookLimits::read_hold_max`; `server_busy` after `shutdown` began;
+    /// `storage` when no reader can be opened or no Tokio runtime runs.
+    pub fn begin_user_read(
+        self: &Arc<Database>,
+        user: User,
+        scope: SqlScope,
+        options: crate::user_read::ReadOptions,
+    ) -> Result<crate::user_read::UserRead, DbError> {
+        let most = self.limits.read_hold_max;
+        if options.hold.is_zero() || options.hold > most {
+            return Err(DbError {
+                code: "invalid_request",
+                message: format!("the hold of a read must be 1 to {} ms", most.as_millis()),
+                field: None,
+                reason: None,
+            });
+        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| DbError::from(&QueryError::Internal("a read as a user needs a Tokio runtime".into())))?;
+        let (tx, rx) = mpsc::sync_channel(crate::user_read::READ_QUEUE);
+        let lease = self.lease_reader(tx.clone())?;
+        // After the read is in the registry: `shutdown` sets `closing` before it ends the reads of the registry, so either
+        // it ends this read or this check sees it.
+        if self.lock_use().closing {
+            return Err(crate::user_read::shut_down());
+        }
+        let hold_end = later(self.timer.now(), options.hold);
+        let real_end = (!timer_is_held(self.timer.as_ref())).then(|| later(Instant::now(), options.hold));
+        let task = crate::user_read::ReadTask {
+            id: lease.entry,
+            wal: wal_path(&self.dir).display().to_string(),
+            schema: self.schema(),
+            timer: self.timer.clone(),
+            read_statement: self.limits.read_statement,
+            user,
+            scope,
+            cap: options.cap_bytes,
+            hold_end,
+            real_end,
+        };
+        Ok(crate::user_read::UserRead::start(&runtime, task, lease, tx, rx))
+    }
+
+    /// Takes a reader for a read as a user and puts the read in the registry, with `on_stop` as its waker.
+    fn lease_reader(self: &Arc<Database>, on_stop: SyncSender<crate::user_read::ReadMsg>) -> Result<ReaderLease, DbError> {
+        let in_use = ReaderInUse::take(self.clone());
+        let pooled = lock_or_inner(&self.readers).pop();
+        let mut reader = match pooled {
+            Some(reader) => reader,
+            None => open_reader(&self.dir).map_err(|error| DbError::from(&storage(chain_text(&error))))?,
+        };
+        if let (Some(guard), false) = (self.guard.get(), reader.guarded) {
+            crate::guard::install_chain(&reader.conn, Some(*guard), &reader.scope);
+            reader.guarded = true;
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let entry = {
+            let mut reads = lock_or_inner(&self.reads);
+            let entry = reads.next;
+            reads.next += 1;
+            let mut running = RunningRead::new(reader.conn.get_interrupt_handle(), stopped.clone());
+            running.user = true;
+            running.on_stop = Some(on_stop);
+            running.cancelled = cancelled.clone();
+            reads.running.insert(entry, running);
+            entry
+        };
+        Ok(ReaderLease { reader: Some(reader), entry, stopped, cancelled, in_use })
     }
 
     /// Waits until `shutdown` has begun (for a test).
@@ -8844,6 +9072,11 @@ impl Database {
         let mut state = self.lock_use();
         state.closing = true;
         self.use_changed.notify_all();
+        drop(state);
+        // A read as a user waits for its next request up to its hold (10 min at most): it ends first (ruling 9). Other
+        // reads end by themselves, as before.
+        lock_or_inner(&self.reads).end_user_reads();
+        let state = self.lock_use();
         drop(self.use_changed.wait_while(state, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
         lock_or_inner(&self.readers).clear();
         writer
