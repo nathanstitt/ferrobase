@@ -463,3 +463,7 @@ These tasks need the iOS simulator and the Android emulator of `spike/answers2/V
 ## Note: G47
 
 G47 (nb-g47): main fields are now Metro's `react-native`, `browser`, `main`; a tsconfig alias to a package directory resolves through `exports`, because the main fields gave a second copy of a dual package.
+
+## Note: NB-5
+
+NB-5 (nb-nb5): on native, an `exports` miss of a bare import falls back to the main fields with the warning `exports_fallback`, as Metro (`native/exports_fallback.rs`).

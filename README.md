@@ -775,6 +775,7 @@ Warning codes:
 | `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package with its development build (`react-native` brings it), so each JavaScript change reloads the page. Each new dev engine gives it once (at start, in the log). |
 | `fast_refresh_two_copies` | `dev --native`: the bundle has two copies of `react-refresh` (the message names the files), so each JavaScript change reloads the app. A package that has its own `react-refresh` makes the second copy. Each new native dev engine gives it once (at start). |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
+| `exports_fallback` | `build-native` and native `dev`: a package's `exports` give no file for a bare import, so the build resolved it without `exports` (the main fields `react-native`, `browser`, `main`, or the file itself for a subpath), as Metro does. Fix the import or ask the package to export the path. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
 
@@ -882,6 +883,8 @@ Not read: a package's own `react-native.config.js` (it is JavaScript, and the bu
 ### Styles on native
 
 A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
+
+When a package's `exports` give no file for a bare import, the build resolves the import without `exports` and gives the warning `exports_fallback`, as Metro does. The web build does not do this. The file must be in the package that Metro found: the first copy of the package on the lookup path. This also applies to the `uniwind` import that replaces a `react-native` import. An `imports` specifier (`#x`) whose target is a bare import also falls back when the `exports` of the target package do not give the path, as Metro does. It does not fall back when the target file of those `exports` does not exist. When a `package.json` with no `exports` is in a directory of the subpath (for example `sub/package.json` for `pkg/sub`), the build gives no warning, because Metro gives none.
 
 One absorbs `react-native-safe-area-context`: it has its own copy of the package. When the `dependencies` and the `devDependencies` of the app's `package.json` do not list `react-native-safe-area-context`, the build resolves an import of that name to One's copy, as One does. The native build uses `one/dist/esm/safe-area-context/index.native.js`, and the web build uses `one/dist/esm/safe-area-context/index.mjs`. This applies to every importer, but only to the exact name: an import of a subpath of the package is not changed. `peerDependencies` does not count. An app that lists the package keeps its own copy, and it must autolink the native code of that copy. When `one` does not resolve from the app, or One has no such copy, the build does not change the import.
 
