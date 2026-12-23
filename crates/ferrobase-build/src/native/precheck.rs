@@ -17,7 +17,7 @@ use std::cell::OnceCell;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        CallExpression, ExportSpecifier, Expression, ExpressionStatement, IdentifierReference, ImportDefaultSpecifier, ImportSpecifier,
+        CallExpression, ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportSpecifier, Expression, ExpressionStatement, IdentifierReference, ImportDefaultSpecifier, ImportSpecifier,
         ModuleExportName, PropertyDefinition, PropertyDefinitionType, PropertyKey,
     },
     ast_visit::{Visit, walk},
@@ -90,7 +90,8 @@ fn facts(code: &str) -> Option<Facts> {
 }
 
 /// The words that start a Flow declaration (`type`, `opaque`, `interface`, `declare`) or Flow's component and hook
-/// syntax: alone in an expression statement, the next line can make SWC read a declaration (A6, A7).
+/// syntax: alone in an expression statement or after `export default`, the next line can make SWC read a declaration
+/// (A6, A7).
 const FLOW_WORDS: [&str; 6] = ["type", "opaque", "interface", "declare", "component", "hook"];
 
 /// The visitor of [`facts`].
@@ -124,6 +125,17 @@ impl<'a> Visit<'a> for Found<'_> {
             self.facts.may_be_flow = true;
         }
         walk::walk_expression_statement(self, it);
+    }
+
+    // The same words after `export default`: SWC reads `export default component` then a line break and
+    // `Foo() renders Bar {}` as a component declaration with a type.
+    fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        if let ExportDefaultDeclarationKind::Identifier(name) = &it.declaration
+            && FLOW_WORDS.contains(&name.name.as_str())
+        {
+            self.facts.may_be_flow = true;
+        }
+        walk::walk_export_default_declaration(self, it);
     }
 
     // `x = a < b > as` then a line break: SWC reads an `as` cast of an instantiation (the known gap of `flow_finding`),
@@ -232,6 +244,38 @@ mod tests {
         ] {
             assert_eq!(facts(code), None, "{code}");
             assert!(!ScriptText::new(code).clears_flow(), "{code}");
+        }
+    }
+
+    /// `export default` before a word of Flow's declarations or of component and hook syntax: SWC's Flow parse reads a
+    /// component declaration with `renders` as Flow, the other records give no Flow node to SWC. The pre-check leaves
+    /// each to SWC. Other places of such a word (a block, a label, an `if` body) are expression statements, found by
+    /// the rule of [`FLOW_WORDS`]; an initializer or an argument is no declaration to SWC.
+    #[test]
+    fn export_default_of_a_flow_word_goes_to_swc() {
+        let flow = "var component = 1, renders = 2, Bar = 3;\nexport default component\nFoo()\nrenders\nBar\n{}\n";
+        assert_eq!(flow_finding("a.js", flow), FlowFinding::Flow);
+        assert!(!ScriptText::new(flow).clears_flow());
+        for code in [
+            "var component = 1;\nexport default component\nFoo()\n{}\n",
+            "var hook = 1;\nexport default hook\nuseFoo()\n{}\n",
+            "var type = 1, T;\nexport default type\nT = 1;\n",
+            "var declare = 1;\nexport default declare\nvar x = 2;\n",
+            "var opaque = 1;\nexport default opaque\n",
+        ] {
+            assert_eq!(flow_finding("a.js", code), FlowFinding::None, "{code}");
+            assert!(!ScriptText::new(code).clears_flow(), "{code}");
+        }
+        for code in [
+            "var component = 1, renders = 2, Bar = 3;\nx: component\nFoo()\nrenders\nBar\n{}\n",
+            "var component = 1, renders = 2, Bar = 3;\n{ component\nFoo()\nrenders\nBar\n{} }\n",
+            "var component = 1, renders = 2, Bar = 3, y = 1;\nif (y) component\nFoo()\nrenders\nBar\n{}\n",
+        ] {
+            assert!(!ScriptText::new(code).clears_flow(), "{code}");
+        }
+        for code in ["var component = 1;\nconst q = component\nFoo()\n{}\n", "var component = 1;\nf(component\n)\n"] {
+            assert_eq!(flow_finding("a.js", code), FlowFinding::None, "{code}");
+            assert!(ScriptText::new(code).clears_flow(), "{code}");
         }
     }
 
