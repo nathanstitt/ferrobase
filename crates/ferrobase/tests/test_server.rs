@@ -600,6 +600,8 @@ fn test_server_has_no_data_option() {
 #[derive(Default)]
 struct Stub {
     records: std::sync::atomic::AtomicUsize,
+    /// Set when a wait of `mails_settled` ran to its end: from then on `mails` gives one mail, as a queue that drained.
+    settled_mails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Control for Stub {
@@ -629,7 +631,16 @@ impl Control for Stub {
     }
 
     fn mails(&self) -> Vec<Value> {
-        Vec::new()
+        if self.settled_mails.load(std::sync::atomic::Ordering::SeqCst) {
+            vec![json!({"to": "a@example.test", "kind": "invite"})]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn mails_settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let settled = self.settled_mails.clone();
+        Box::pin(async move { settled.store(true, std::sync::atomic::Ordering::SeqCst) })
     }
 
     fn pushes(&self) -> Vec<Value> {
@@ -750,6 +761,21 @@ async fn each_control_path_refuses_a_request_that_fails_a_guard_check() {
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
     let (status, text) = through(&control, "127.0.0.1:4000", "/_test/clock", &overflow, &right).await;
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
+}
+
+/// Item G of the Task 5 review: `/_test/mail` with `settle: true` reads the mails only after the wait of `mails_settled`
+/// ended (the stub gives a mail only then, as a queue that drained); with no `settle` it reads at once. A route that did not
+/// await the wait would give no mail here.
+#[tokio::test]
+async fn the_mail_route_reads_after_the_settle_when_asked() {
+    let token = ControlToken::generate().unwrap();
+    let control = control_router(Arc::new(Stub::default()), GUARD_PORT, token.clone());
+    let right = right_headers(token.text());
+    let (status, text) = through(&control, "127.0.0.1:4000", "/_test/mail", "{}", &right).await;
+    assert_eq!((status, serde_json::from_str::<Value>(&text).unwrap()), (200, json!({"mails": []})), "no settle: read at once");
+    let (status, text) = through(&control, "127.0.0.1:4000", "/_test/mail", "{\"settle\":true}", &right).await;
+    let wanted = json!({"mails": [{"to": "a@example.test", "kind": "invite"}]});
+    assert_eq!((status, serde_json::from_str::<Value>(&text).unwrap()), (200, wanted), "settle: read after the wait");
 }
 
 /// The status and the body of an answer; a body that is not JSON is its text, so that an assertion shows it.
@@ -1399,8 +1425,8 @@ fn mails_of(server: &TestServer, filter: &Value) -> Vec<Value> {
 
 /// Task 5 of plan test-e2e (ruling 10): `/_test/mail` gives the captured mails, the oldest first, by `to` and by `kind`. A
 /// mail of server code is there when its route answered; an invite mail of auth goes through the mail queue, so the test
-/// reads until it is there (the only bound is `HANG_GUARD`), and its link is on the origin of the test server (the carry of
-/// Task 3). A reset empties the mails: the new instance has a new mail service.
+/// reads with `settle: true`, which waits until the queue drained (no poll), and its link is on the origin of the test
+/// server (the carry of Task 3). A reset empties the mails: the new instance has a new mail service.
 #[test]
 fn the_mail_route_gives_the_captured_mails_by_to_and_kind_and_a_reset_empties_it() {
     let harness = harness();
@@ -1434,14 +1460,8 @@ fn the_mail_route_gives_the_captured_mails_by_to_and_kind_and_a_reset_empties_it
             .send_string(&body.to_string()),
     );
     assert_eq!(status, 200, "{invited}");
-    let until = std::time::Instant::now() + HANG_GUARD;
-    let invites = loop {
-        let invites = mails_of(&server, &json!({"kind": "invite"}));
-        if !invites.is_empty() {
-            break invites;
-        }
-        assert!(std::time::Instant::now() < until, "no invite mail within the hang guard");
-    };
+    // Item G of the Task 5 review: the mail of auth goes through its queue; `settle` waits until the queue drained.
+    let invites = mails_of(&server, &json!({"kind": "invite", "settle": true}));
     assert_eq!(invites.len(), 1, "{invites:?}");
     assert_eq!(invites[0]["to"], "invited@example.test", "{invites:?}");
     let link = invites[0]["link"].as_str().unwrap_or_else(|| panic!("no link: {invites:?}"));
@@ -1584,6 +1604,7 @@ fn the_new_control_routes_refuse_a_bad_body_with_400_and_a_large_record_with_413
     let bad = [
         ("/_test/mail", "{\"to\":5}".to_string()),
         ("/_test/mail", "{\"extra\":1}".to_string()),
+        ("/_test/mail", "{\"settle\":\"yes\"}".to_string()),
         ("/_test/mail", json!({"to": long}).to_string()),
         ("/_test/mail", json!({"kind": long}).to_string()),
         ("/_test/push", "{\"extra\":1}".to_string()),

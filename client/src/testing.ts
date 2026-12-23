@@ -75,9 +75,11 @@ export interface TestServer {
     /**
      * The mails that the server captured (it sends none), the oldest first, only those to `to` and of `kind` when they are
      * given. The server keeps the last 1,000; `reset()` empties them. A mail of auth (an invite, a reset link) goes through a
-     * queue, so it can come a moment after the request that caused it.
+     * queue after the request that caused it: with `settle` (the default `true`) the server first waits until that queue
+     * is empty and no mail of it is in progress. The wait ends when the queue drains; it does not wait for a mail that no
+     * request queued. `settle: false` reads at once.
      */
-    mail(filter?: { to?: string; kind?: string }): Promise<CapturedMail[]>
+    mail(filter?: { to?: string; kind?: string; settle?: boolean }): Promise<CapturedMail[]>
     /** The pushes that the server captured (it sends none), the oldest first: the last 100. */
     push(): Promise<CapturedPush[]>
     /** Numbers of the server now: `openSockets` is the sync sockets that are open. */
@@ -386,6 +388,11 @@ function listOf(path: string, answer: unknown, key: string): unknown[] {
     return list
 }
 
+/** A text or `null`: the type of a field of a captured mail that the mail may not have. */
+function isTextOrNull(value: unknown): value is string | null {
+    return value === null || typeof value === 'string'
+}
+
 function isMail(value: unknown): value is CapturedMail {
     return (
         typeof value === 'object' &&
@@ -397,7 +404,13 @@ function isMail(value: unknown): value is CapturedMail {
         'subject' in value &&
         typeof value.subject === 'string' &&
         'text' in value &&
-        typeof value.text === 'string'
+        typeof value.text === 'string' &&
+        'html' in value &&
+        isTextOrNull(value.html) &&
+        'link' in value &&
+        isTextOrNull(value.link) &&
+        'replyTo' in value &&
+        isTextOrNull(value.replyTo)
     )
 }
 
@@ -410,7 +423,14 @@ function isPush(value: unknown): value is CapturedPush {
         'device' in value &&
         typeof value.device === 'string' &&
         'user' in value &&
-        typeof value.user === 'string'
+        typeof value.user === 'string' &&
+        'platform' in value &&
+        (value.platform === 'ios' || value.platform === 'android') &&
+        'environment' in value &&
+        (value.environment === 'production' || value.environment === 'sandbox') &&
+        'bundle' in value &&
+        typeof value.bundle === 'string' &&
+        'payload' in value
     )
 }
 
@@ -463,7 +483,7 @@ export async function startServer(options: {
     // The seed and the setup token of the current database: a reset replaces them.
     let current: ResetAnswer = { seed: launched.seed, setupToken: launched.setupToken }
     const advanceClock = async (ms: number) => {
-        const answer = await control(target,'/_test/clock', { advanceMs: ms })
+        const answer = await control(target, '/_test/clock', { advanceMs: ms })
         if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
             throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
         }
@@ -479,7 +499,7 @@ export async function startServer(options: {
             return current.setupToken
         },
         async reset() {
-            const answer = await control(target,'/_test/reset', {})
+            const answer = await control(target, '/_test/reset', {})
             if (typeof answer !== 'object' || answer === null) throw new Error(`/_test/reset answered ${JSON.stringify(answer)}`)
             current = { seed: seedOf(answer), setupToken: setupTokenOf(answer) }
             return current
@@ -487,12 +507,12 @@ export async function startServer(options: {
         fetch: (path, init) => fetch(new URL(path, url), init),
         jobs: {
             async idle() {
-                await control(target,'/_test/jobs-idle', {})
+                await control(target, '/_test/jobs-idle', {})
             },
         },
         hooks: {
             async settled() {
-                await control(target,'/_test/settled', {})
+                await control(target, '/_test/settled', {})
             },
         },
         clock: {
@@ -500,27 +520,27 @@ export async function startServer(options: {
             now: () => advanceClock(0),
         },
         async signIn(options) {
-            return signedIn(url, '/_test/user', await control(target,'/_test/user', { role: options?.role ?? 'member' }))
+            return signedIn(url, '/_test/user', await control(target, '/_test/user', { role: options?.role ?? 'member' }))
         },
         async signInAs(email) {
-            return signedIn(url, '/_test/session', await control(target,'/_test/session', { email }))
+            return signedIn(url, '/_test/session', await control(target, '/_test/session', { email }))
         },
         async session(email, options) {
-            const response = await post(target,'/_test/session', { email, cookie: options.cookie })
+            const response = await post(target, '/_test/session', { email, cookie: options.cookie })
             const setCookie = response.headers.get('set-cookie')
             const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response))
             if (setCookie === null) throw new Error('/_test/session answered no Set-Cookie')
             return { ...user, setCookie }
         },
         async mail(filter) {
-            const answer = await control(target,'/_test/mail', { to: filter?.to, kind: filter?.kind })
+            const answer = await control(target, '/_test/mail', { to: filter?.to, kind: filter?.kind, settle: filter?.settle ?? true })
             return itemsOf('/_test/mail', listOf('/_test/mail', answer, 'mails'), isMail)
         },
         async push() {
-            return itemsOf('/_test/push', listOf('/_test/push', await control(target,'/_test/push', {}), 'pushes'), isPush)
+            return itemsOf('/_test/push', listOf('/_test/push', await control(target, '/_test/push', {}), 'pushes'), isPush)
         },
         async stats() {
-            const answer = await control(target,'/_test/stats', {})
+            const answer = await control(target, '/_test/stats', {})
             if (typeof answer !== 'object' || answer === null || !('openSockets' in answer) || typeof answer.openSockets !== 'number') {
                 throw new Error(`/_test/stats answered ${JSON.stringify(answer)}`)
             }
@@ -528,7 +548,7 @@ export async function startServer(options: {
         },
         records: {
             async get(collection, id) {
-                const response = await post(target,'/_test/record', { op: 'get', collection, id })
+                const response = await post(target, '/_test/record', { op: 'get', collection, id })
                 if (response.status === 404) {
                     await response.body?.cancel()
                     return null
@@ -536,13 +556,13 @@ export async function startServer(options: {
                 return recordOf(await bodyOf('/_test/record', response))
             },
             async create(collection, data) {
-                return recordOf(await control(target,'/_test/record', { op: 'create', collection, data }))
+                return recordOf(await control(target, '/_test/record', { op: 'create', collection, data }))
             },
             async update(collection, id, data) {
-                return recordOf(await control(target,'/_test/record', { op: 'update', collection, id, data }))
+                return recordOf(await control(target, '/_test/record', { op: 'update', collection, id, data }))
             },
             async delete(collection, id) {
-                await control(target,'/_test/record', { op: 'delete', collection, id })
+                await control(target, '/_test/record', { op: 'delete', collection, id })
             },
         },
         async stop() {

@@ -720,8 +720,10 @@ pub(crate) fn start_backend_with(
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
     // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
-    // `dev` keeps no captured mail in memory (plan test-e2e, owner answer 1): the mails hold live links and tokens.
-    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, keep_mail: None };
+    // `dev` keeps no captured mail in memory (plan test-e2e, owner answer 1): the mails hold live links and tokens. A `dev`
+    // start has no harness, so `mail_kept` gives `None`: the one rule of `test_server::mail_kept` and its test cover it.
+    let keep_mail = crate::test_server::mail_kept(settings);
+    let with = ServiceSettings { files: &files, mail: &MailSettings::default(), push: &PushSettings::default(), convert, keep_mail };
     let backend = finish_backend(opened_backend, inputs, auth, &with, None)?;
     // A `call` frame of a dev socket runs a function of this backend, as on `serve`. A rebuild starts a new backend with its
     // own hub and pool, so the source is the pool of this one.

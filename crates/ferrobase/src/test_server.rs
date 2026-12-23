@@ -116,6 +116,9 @@ pub trait Control: Send + Sync {
     fn browser_session(&self, email: String) -> Pin<Box<dyn Future<Output = Result<BrowserSession, UserRefusal>> + Send>>;
     /// The captured mails that the server keeps (ruling 10), the oldest first, each as `/_test/mail` gives it.
     fn mails(&self) -> Vec<serde_json::Value>;
+    /// Resolves when the mail queue of auth is empty and no mail job of it runs (`Auth::mails_settled`: a signal on each
+    /// change of the counts, no poll). It waits only for jobs that are queued, so it ends when the queue drains.
+    fn mails_settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     /// The last captured pushes (`PushService::captured`), the oldest first.
     fn pushes(&self) -> Vec<serde_json::Value>;
     /// The sync sockets that are open now.
@@ -1101,9 +1104,24 @@ impl Control for Running {
         kept.into_iter().map(mail_json).collect()
     }
 
+    fn mails_settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let auth = self.auth.clone();
+        Box::pin(async move { auth.mails_settled().await })
+    }
+
     fn pushes(&self) -> Vec<serde_json::Value> {
         let captured = self.push.upgrade().map_or_default(|push| push.captured());
-        captured.iter().filter_map(|push| serde_json::to_value(push).ok()).collect()
+        captured
+            .iter()
+            .filter_map(|push| match serde_json::to_value(push) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    // Not silent: the log says that `/_test/push` left a push out, and why (no field of the push).
+                    tracing::warn!(error = %error, "/_test/push: a captured push does not serialize; it is left out of the answer");
+                    None
+                }
+            })
+            .collect()
     }
 
     fn open_sockets(&self) -> usize {
@@ -1511,15 +1529,23 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 struct MailBody {
     to: Option<String>,
     kind: Option<String>,
+    #[serde(default)]
+    settle: bool,
 }
 
-/// `{"to"?: address, "kind"?: kind}`: the captured mails that the test server keeps (ruling 10, the last [`MAIL_KEPT`]),
-/// the oldest first, as `{"mails": [{to, kind, subject, text, html, link, replyTo}]}`, only those to `to` (the address as
-/// the mail has it) and of `kind` when they are given. A reset empties them.
+/// `{"to"?: address, "kind"?: kind, "settle"?: bool}`: the captured mails that the test server keeps (ruling 10, the last
+/// [`MAIL_KEPT`]), the oldest first, as `{"mails": [{to, kind, subject, text, html, link, replyTo}]}`, only those to `to`
+/// (the address as the mail has it) and of `kind` when they are given. With `"settle": true` it first waits until the mail
+/// queue of auth is empty and no mail of it is in progress ([`Control::mails_settled`]; the queue drains, so the wait ends):
+/// a mail of auth that a request queued is then there. It does not wait for a mail that no request queued. A reset empties
+/// the mails.
 async fn mail(State(control): State<Arc<dyn Control>>, Body(body): Body<MailBody>) -> Response {
-    let MailBody { to, kind } = body;
+    let MailBody { to, kind, settle } = body;
     if [&to, &kind].into_iter().flatten().any(|filter| filter.len() > MAIL_FILTER_MAX) {
         return bad_request(format!("to and kind are at most {MAIL_FILTER_MAX} bytes"));
+    }
+    if settle {
+        control.mails_settled().await;
     }
     let matches = |mail: &serde_json::Value, key: &str, filter: &Option<String>| {
         filter.as_deref().is_none_or(|filter| mail.get(key).and_then(serde_json::Value::as_str) == Some(filter))
@@ -1640,8 +1666,8 @@ mod tests {
         }
     }
 
-    /// Owner answer 1 of plan test-e2e: only a start of the harness keeps captured mails in memory; a start of `serve` (no
-    /// harness) keeps none. (`dev` gives `None` at its own start, `backend::start_backend_with`.)
+    /// Owner answer 1 of plan test-e2e: only a start of the harness keeps captured mails in memory; a start of `serve` or
+    /// `dev` (no harness: each calls `mail_kept`, `dev` in `backend::start_backend_with`) keeps none.
     #[test]
     fn only_the_harness_keeps_mails_in_memory() {
         let serve = crate::Settings::default();

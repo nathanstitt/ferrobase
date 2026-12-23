@@ -343,6 +343,18 @@ it('mail, push, stats, records and a browser session', async () => {
     expect(browser.id).toBe(member.id)
     expect(browser.setCookie).toMatch(/^__Host-fb_refresh=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=\d+$/)
 
+    // A mail of auth goes through its queue after the answer: `mail()` settles that queue first (the default), so the reset
+    // mail of the request is there with no wait in the test.
+    const email = `${member.id.toLowerCase()}@example.test`
+    const requested = await server.fetch('/api/auth/password/reset/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+    })
+    expect(requested.status, await requested.clone().text()).toBe(202)
+    const resets = await server.mail({ to: email, kind: 'reset' })
+    expect(resets.map((mail) => mail.to)).toEqual([email])
+
     await server.reset()
     expect(await server.mail()).toEqual([])
 })
