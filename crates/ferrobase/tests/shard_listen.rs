@@ -170,7 +170,7 @@ async fn json_of(response: axum::response::Response) -> (u16, Value) {
 /// line with `-` gives a plain connection: `Conn::tls()` is `None` (the Task 8 ruling of concern 4), and STARTTLS is
 /// refused (a listener of a shard has no TLS of its own). The listener `fbtest.greet` writes the greeting of the org.
 /// The open connection counts in `listenerConns`, and the bytes of the client move `lastActivityMs` (ruling 21).
-/// Mutation: a `FrontTls` for `-` makes the plain connection answer `front -`.
+/// Mutation: a `FrontTls` for `-` makes the plain connection answer `started -`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preamble_reaches_the_listener_of_its_org() {
     let harness = Harness::new();
@@ -197,10 +197,11 @@ async fn a_preamble_reaches_the_listener_of_its_org() {
     harness.stop().await;
 }
 
-/// The Task 8 ruling I1: the line must fit the TLS kind that the package declares. A server name (TLS ended in front)
-/// on the plain listener `fbtest.greet` or on the STARTTLS listener `fbtest.secure`, and `-` (plain) on the implicit TLS
-/// listener `fbfrontprobe.imaps`, close with no byte. The twins: `-` on `greet` and `secure` and a name on `imaps` are
-/// served (also M1). Mutation: no check of the kind serves each of the three.
+/// The Task 8 ruling I1, with plan 9-3 ruling 33: the line must fit the TLS kind that the package declares. A server
+/// name (TLS ended in front) on the plain listener `fbtest.greet`, and `-` (plain) on the implicit TLS listener
+/// `fbfrontprobe.imaps`, close with no byte. The twins: `-` on `greet` and a name on `imaps` are served (also M1). The
+/// STARTTLS listener `fbtest.secure` takes both: a name (STARTTLS ran in front) and `-` (plain). Mutation: no check of
+/// the kind serves each of the two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
     let harness = Harness::new();
@@ -209,7 +210,7 @@ async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
     for (listener, name, expected) in [
         ("fbtest.greet", Some("mail.example.org"), ""),
         ("fbtest.greet", None, "from-acme\r\n"),
-        ("fbtest.secure", Some("mail.example.org"), ""),
+        ("fbtest.secure", Some("mail.example.org"), "started mail.example.org\r\n221 bye\r\n"),
         ("fbtest.secure", None, "plain\r\n221 bye\r\n"),
         ("fbfrontprobe.imaps", None, ""),
         ("fbfrontprobe.imaps", Some("mail.example.org"), "front mail.example.org\r\n221 bye\r\n"),
@@ -219,6 +220,68 @@ async fn a_line_that_does_not_fit_the_tls_kind_closes_with_no_byte() {
         let mut stream = harness.connect(format!("{}{commands}", line("acme", listener, name)).as_bytes()).await;
         assert_eq!(text_of(&mut stream).await, expected, "{listener} {name:?}");
     }
+    harness.stop().await;
+}
+
+/// The answer of one connection of `harness` to the listener `listener` of `acme`, with the server name `name`, that
+/// sends `commands` after its first line.
+async fn answer_of(harness: &Harness, listener: &str, name: Option<&str>, commands: &str) -> String {
+    let mut stream = harness.connect(format!("{}{commands}", line("acme", listener, name)).as_bytes()).await;
+    text_of(&mut stream).await
+}
+
+/// P20 (plan 9-3, ruling 33) [Security]: a name on the STARTTLS listener `fbtest.secure` means that STARTTLS ran in
+/// front. The package gets a `Conn` whose `tls()` has the name and `started_in_front` (`WHO` answers `started <name>`),
+/// and `can_start_tls()` is false (`STARTTLS` answers `502 no tls`). The listener writes no byte before the first command
+/// of the client. Mutation: `started: false` in `deliver` makes `WHO` answer `front mail.example.test`; the 9-1 `fits()`
+/// closes the connection with no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p20_starttls_listener_takes_a_name() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let answer = answer_of(&harness, "fbtest.secure", Some("mail.example.test"), "WHO\r\nSTARTTLS\r\nQUIT\r\n").await;
+    assert_eq!(answer, "started mail.example.test\r\n502 no tls\r\n221 bye\r\n");
+    harness.stop().await;
+}
+
+/// P21 (plan 9-3, ruling 23): `-` on the STARTTLS listener `fbtest.secure` stays plain, as in 9-1 (the MX relay of the
+/// router uses it): `tls()` is `None` (`WHO` answers `plain`), and STARTTLS is refused (the shard has no TLS of its own).
+/// Mutation: a `FrontTls` for `-` makes `WHO` answer `started -`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p21_starttls_listener_with_dash_stays_plain() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let answer = answer_of(&harness, "fbtest.secure", None, "WHO\r\nSTARTTLS\r\nQUIT\r\n").await;
+    assert_eq!(answer, "plain\r\n502 no tls\r\n221 bye\r\n");
+    harness.stop().await;
+}
+
+/// P22 (plan 9-3, ruling 33): a name on the implicit TLS listener `fbfrontprobe.imaps` is TLS that the front ended with
+/// no STARTTLS: `started_in_front` is false (`WHO` answers `front <name>`, not `started <name>`). Mutation: `started:
+/// true` for each kind makes `WHO` answer `started mail.example.test`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p22_implicit_listener_is_not_started() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    let answer = answer_of(&harness, "fbfrontprobe.imaps", Some("mail.example.test"), "WHO\r\nQUIT\r\n").await;
+    assert_eq!(answer, "front mail.example.test\r\n221 bye\r\n");
+    harness.stop().await;
+}
+
+/// P23 (plan 9-3, ruling 33) [Security]: a name on the plain listener `fbtest.greet` closes the connection with no
+/// byte, as in 9-1. The twin: `-` on `greet` is served with the greeting. Mutation: a `fits()` that takes a name for
+/// each kind but `Implicit` gives the greeting to the named line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p23_none_listener_refuses_a_name() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    harness.open(&acme).await;
+    // `greet` reads nothing: it gets no command, so that no byte waits unread when it closes.
+    assert_eq!(answer_of(&harness, "fbtest.greet", Some("mail.example.test"), "").await, "");
+    assert_eq!(answer_of(&harness, "fbtest.greet", None, "").await, "from-acme\r\n");
     harness.stop().await;
 }
 

@@ -600,3 +600,77 @@ async fn a_failed_handshake_is_one_debug_line() {
     assert!(lines.iter().any(|line| line.contains(" WARN ") && line.contains("sni!marker")), "{lines:#?}");
     assert!(seen.try_recv().is_err(), "a failed handshake reached the handler");
 }
+
+/// What [`FrontCheck`] tells the test: the TLS facts, `can_start_tls`, and the error of `start_tls`.
+#[derive(Debug)]
+struct FrontFacts {
+    tls: Option<ferrobase_listen::TlsInfo>,
+    can_start_tls: bool,
+    start_tls: Option<ListenError>,
+}
+
+/// A handler that tells the facts of its connection. On a connection with TLS facts it calls `start_tls` too.
+struct FrontCheck {
+    events: mpsc::UnboundedSender<FrontFacts>,
+}
+
+impl Handler for FrontCheck {
+    fn serve(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let events = self.events.clone();
+        Box::pin(async move {
+            let (tls, can_start_tls) = (conn.tls().cloned(), conn.can_start_tls());
+            // A plain connection does not start TLS: its handshake would wait for a client that sends no ClientHello.
+            let start_tls = match tls {
+                Some(_) => conn.start_tls(GO).await.err(),
+                None => None,
+            };
+            let _ = events.send(FrontFacts { tls, can_start_tls, start_tls });
+        })
+    }
+}
+
+/// C30 (plan 9-3, ruling 33) [Security]: a connection whose STARTTLS the front ran is TLS for the handler of a `StartTls`
+/// listener that has a TLS configuration: `tls()` has `terminated_in_front`, `started_in_front` and the name of the
+/// front, `can_start_tls()` is false, and `start_tls` is refused with `AlreadyTls` and writes no byte. The twins: implicit
+/// TLS of a front has `started_in_front: false`, and a plain connection of the same listener can start TLS. Mutations:
+/// `TlsInfo::in_front` that drops `started` fails the first case; `can_start_tls` with no check of the TLS facts fails
+/// it too.
+#[tokio::test]
+async fn c30_front_started_tls_is_tls_for_the_handler() {
+    let (tls, _client) = pki();
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let local: SocketAddr = "0.0.0.0:587".parse().unwrap();
+    let (connections, source) = ferrobase_listen::ChannelAccept::channel(local, 4);
+    let (_stop, watched) = watch::channel(false);
+    let _listener = Listener::serve_from(
+        vec![Box::new(source)],
+        TlsMode::StartTls,
+        Some(tls),
+        limits(8, HOUR),
+        Arc::new(AdmitAll),
+        Arc::new(FrontCheck { events }),
+        watched,
+    );
+    let peer: SocketAddr = "203.0.113.7:50123".parse().unwrap();
+    for (started, name) in [(true, Some("mail.example.test")), (false, Some("mail.example.test")), (true, None)] {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let front_tls = Some(ferrobase_listen::FrontTls { server_name: name.map(str::to_owned), started });
+        connections.send(ferrobase_listen::Accepted { stream: Box::new(server), peer, front_tls }).await.unwrap();
+        let facts = within(seen.recv()).await.flatten().expect("the facts of the connection");
+        let info = facts.tls.expect("TLS facts");
+        assert_eq!(info.server_name.as_deref(), name, "{started}");
+        assert!(info.terminated_in_front, "{info:?}");
+        assert_eq!(info.started_in_front, started, "{info:?}");
+        assert!(!facts.can_start_tls, "a front TLS connection offers STARTTLS: {info:?}");
+        assert_eq!(facts.start_tls, Some(ListenError::AlreadyTls));
+        let mut rest = Vec::new();
+        within(client.read_to_end(&mut rest)).await.unwrap().unwrap();
+        assert!(rest.is_empty(), "a refused STARTTLS wrote: {rest:?}");
+    }
+
+    let (_client, server) = tokio::io::duplex(1024);
+    connections.send(ferrobase_listen::Accepted { stream: Box::new(server), peer, front_tls: None }).await.unwrap();
+    let facts = within(seen.recv()).await.flatten().expect("the facts of the plain connection");
+    assert_eq!(facts.tls, None);
+    assert!(facts.can_start_tls, "a plain connection of a StartTls listener with TLS can start TLS");
+}

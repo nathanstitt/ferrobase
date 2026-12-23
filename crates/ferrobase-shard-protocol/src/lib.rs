@@ -123,6 +123,12 @@ pub fn is_org_name(text: &str) -> bool {
 
 /// The first line of a connection on the listener socket for the listener `listener` (`<package>.<name>`) of the org
 /// `org`, with the address of the client and the TLS server name that it sent (`None`: `-`).
+///
+/// The meaning of a name depends on the TLS kind of the listener (plan 9-3, ruling 33). `Implicit`: a name is required;
+/// the front ended the implicit TLS. `StartTls`: a name means that the front ran STARTTLS and ended the TLS; the front
+/// sent the greeting, so the handler of the shard sends no greeting, offers no STARTTLS and treats the session as TLS.
+/// `-` on a `StartTls` listener is a plain connection (the MX relay of the router, ruling 23). `None`: only `-`. Each
+/// other line closes the connection with no byte.
 #[must_use]
 pub fn preamble(org: &str, listener: &str, peer: SocketAddr, server_name: Option<&str>) -> String {
     format!("{PREAMBLE_WORD} {org} {listener} {peer} {}\r\n", server_name.unwrap_or("-"))

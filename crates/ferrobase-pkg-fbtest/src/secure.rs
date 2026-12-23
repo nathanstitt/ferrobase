@@ -4,7 +4,8 @@
 //! - `STARTTLS`: `220 go`, then the TLS handshake; `502 no tls` when the listener cannot start TLS (no TLS configuration,
 //!   or the connection is TLS already).
 //! - `WHO`: `tls <server name>` on a TLS connection (`tls -` when the client sent no server name), `front <server name>`
-//!   on a connection whose TLS a front ended (an org of a shard, plan 9-1, ruling 19), else `plain`.
+//!   on a connection whose implicit TLS a front ended (an org of a shard, plan 9-1, ruling 19), `started <server name>`
+//!   on a connection whose STARTTLS a front ran (plan 9-3, ruling 33), else `plain`.
 //! - `PEER`: the address of the client, as the listener gives it.
 //! - `QUIT`: `221 bye`, then the connection closes.
 //! - Any other line: `500 unknown`.
@@ -47,7 +48,11 @@ impl Handler for Secure {
 fn who(conn: &Conn) -> String {
     match conn.tls() {
         Some(info) => {
-            let kind = if info.terminated_in_front { "front" } else { "tls" };
+            let kind = match (info.terminated_in_front, info.started_in_front) {
+                (true, true) => "started",
+                (true, false) => "front",
+                (false, _) => "tls",
+            };
             format!("{kind} {}\r\n", info.server_name.as_deref().unwrap_or("-"))
         }
         None => "plain\r\n".to_owned(),
