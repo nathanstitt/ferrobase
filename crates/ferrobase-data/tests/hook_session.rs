@@ -837,10 +837,12 @@ fn the_deadline_of_a_hook_has_the_earliest_cpu_limit_and_the_earliest_wall_end()
     ] {
         let fx = open_with(limits);
         let (session, seen) = Scripted::boxed(table(), vec![keeps()]);
+        let before_write = std::time::Instant::now();
         write(&fx, vec![note("a", "a")], session).unwrap();
         let (_, deadline, called) = seen.calls()[0].clone();
         assert_eq!(deadline.cpu, Some(cpu), "{limits:?}");
         assert!(deadline.wall <= called + Duration::from_secs(60), "the wall end is the wall limit for hooks: {limits:?}");
+        assert!(deadline.wall >= before_write + Duration::from_secs(60), "the wall end is the wall limit for hooks: {limits:?}");
     }
 }
 
@@ -856,6 +858,67 @@ fn hooks_slow_counts_cpu_time_and_not_wall_time() {
     assert_eq!(seen.count(), 2);
     let slow = limit_events("slow-wall", "hooks_slow");
     assert!(slow.is_empty(), "{slow:?}");
+}
+
+/// Only the outermost hook calls of a batch add to its CPU sum and to its wall sum: the CPU time and the wall time of
+/// a nested call are in the time of the outer call already (ruling 2 of the plan of hook limits that count CPU time).
+#[test]
+fn a_nested_call_does_not_add_to_the_time_of_the_batch() {
+    let ms = Duration::from_millis;
+    let (fx, timer) =
+        open_timed(HookLimits { record: Duration::from_secs(3600), transaction: ms(1000), wall: ms(45), ..HookLimits::default() });
+    let made = Arc::new(AtomicUsize::new(0));
+    let mover = timer.clone();
+    // The outer hook uses 10 ms of CPU time and wall time, and its nested write's hook 20 ms more: the outer call reports
+    // 30 ms, the nested call 20 ms.
+    let outer = script(move |call, tx, session, _| {
+        mover.advance_writer(ms(10));
+        let id = format!("au{}", made.fetch_add(1, Ordering::SeqCst));
+        let reply = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author(&id)] }, session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let table = before(&[("notes", Operation::Create, &[0]), ("authors", Operation::Create, &[1])]);
+    let (session, seen) = Scripted::timed(table, vec![outer, spends(&timer, ms(20), ms(20))], timer.clone());
+    // A sum of all the calls would be 50 ms: past the wall limit of 45 ms before op 2, and 950 ms left of the CPU sum.
+    write(&fx, vec![note("a", "a"), note("b", "b")], session).unwrap();
+    let calls = seen.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[2].0.collection, name("notes"));
+    assert_eq!(calls[2].1.cpu, Some(ms(970)), "op 2 gets the transaction limit less the CPU time of the outer call of op 1");
+}
+
+/// A session that panicked reports no CPU time: its wall time counts as its CPU time (fail closed), so `hooks_slow`
+/// counts it.
+#[test]
+fn a_session_that_panics_is_charged_its_wall_time() {
+    let ms = Duration::from_millis;
+    let (fx, timer) = open_timed(cpu_limits(ms(100), ms(100)));
+    let mover = timer.clone();
+    let panics = script(move |_, _, _, _| {
+        mover.advance_wall(ms(50));
+        panic!("the session broke after 50 ms of wall time")
+    });
+    let (session, _) = Scripted::timed(before(&[("notes", Operation::Create, &[0])]), vec![panics], timer.clone());
+    let error = fx.db.write_keyed_with(&as_alice(), origin("panic-wall"), None, vec![note("a", "a")], Some(session)).unwrap_err();
+    assert_eq!(error.code(), "server_error");
+    let slow = limit_events("panic-wall", "hooks_slow");
+    assert_eq!(slow.len(), 1, "{slow:?}");
+    assert_eq!(slow[0].fields.get("duration_ms").map(String::as_str), Some("50"));
+}
+
+/// A session that ends a call at its wall end (`Timeout(Wall)`) fails the write with the wall limit for hooks, outside
+/// `db.transaction`.
+#[test]
+fn a_wall_time_out_of_a_session_is_the_wall_limit_for_hooks() {
+    let fx = open();
+    let start = state(&fx);
+    let ends = script(|_, _, _, _| Err(HookError::Timeout(ferrobase_data::TimeoutKind::Wall)));
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![ends]);
+    let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::HookWall });
+    assert_eq!(seen.count(), 1);
+    assert_eq!(state(&fx), start);
 }
 
 /// A test failure point on the writer connection: for a request that `matches`, it runs `ROLLBACK` when `roll_back`
