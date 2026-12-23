@@ -103,6 +103,7 @@ The commands below run while the server of the quick start runs; they go through
 - `events` prints the audit events, newest first.
 - `app-password list` prints the app passwords of a user (with no secret).
 - `app-password revoke` deletes one app password (`--id <id>`) or each one (`--all`) of a user.
+- `api-token create`, `api-token list` and `api-token revoke` make, list and revoke the API tokens of a user (see "Sign-in and sign-out").
 
 The control socket also has the op `user.password_reset_link` (args `{user}`). It gives a one-time password reset token of an active user as `{token, link, expiresAt}`, and sends no mail. `link` is `null` when `auth.urls.reset` is not set. An invited user gets `conflict`. No CLI command sends this op: the router uses it to give the first superuser of a new org a way to sign in (see "The router").
 
@@ -143,6 +144,13 @@ An API token has the scopes that it was made with: `read`, `write` and `admin` (
 | `GET /api/auth/me` (R6) | `read` |
 | `GET /api/auth/admin/users` (R39), `POST /api/auth/admin/users` (R40), `POST /api/auth/admin/users/{id}/invite` (R41), `PATCH /api/auth/admin/users/{id}` (R43), `GET /api/auth/admin/events` (R48), `GET /api/auth/admin/settings` (R49), `GET /api/auth/admin/providers` (R51) | `read` and `admin` (R40 and R41 answer an invite token, which is a credential) |
 | `DELETE /api/auth/admin/users/{id}/invite` (R42), `POST /api/auth/admin/users/{id}/sign-out` (R47) | `admin` (`204`) |
+| `GET /api/auth/tokens/current` (R55), `DELETE /api/auth/tokens/current` (R56, `204`) | each scope; an API token only (a session gets `not_allowed`) |
+| v1 `POST records/query`, `GET records/<address>/<id>`, `POST records/aggregate` (see "The v1 API") | `read` |
+| v1 `POST records/write` (`seq` and `ids`; `records` only with `read`) | `write` |
+| v1 `POST records/write` with `dryRun: true` (the answer is records) | `read` and `write` |
+| v1 `POST call/<name>` of a `read` function; of a `write` function | `read`; `read` and `write` |
+| v1 `POST files` (the receipt of the upload) | `write` |
+| v1 `GET files/<id>` | `read` |
 | Each other route of `/api/auth` | an API token is refused (`not_allowed`) |
 
 `ctx.admin.db` and `RustCall::admin()` have full authority and no scope check: the check at the entry point is what keeps a token from them. The `admin` scope works only while the user is a superuser. A write that needs no `read` still tells one bit: an admin-only token learns from the code of R42 or R47 (`204` or `not_found`) whether a user id exists, as a `writeResult` tells whether a rule passed.
@@ -1256,6 +1264,203 @@ The commands check the files:
 - `ferrobase build` writes nothing in the app. When a package has a `server/` directory and its `ferrobase-env.d.ts` is absent, cannot be read, or is not current, the build gives the warning `server_types_stale` and continues. When server code imports the `ferrobase-fields.ts` of its package and the file is absent or not current, the build fails with `server_fields_stale`. A file that is not current only because of a change by hand counts as not current. The message of each gives the command to run, with the `--app` value that you gave. The build does not check the `tsconfig.json`.
 - `ferrobase serve` without `--prebuilt` writes the files at start, before it builds, when their text changed. It writes nothing for a package with no `server/` directory: that package has no server code. When it cannot write the files (for example, the app directory is read-only) and the build needs the field module, the server does not start: run `ferrobase types --app <dir>` on a copy of the app that you can write, or serve a build with `--prebuilt`. When the build does not need the files, the server starts and logs one warning with the command to run. With `--prebuilt` it writes nothing in the app.
 - `ferrobase build-native` does not check them: the native bundle holds no server code.
+
+## Remote command line
+
+`ferrobase remote` uses a running server over the network, as one user. A script, a CI job or an agent can read and write records, call functions and routes, and upload and download files with it. It talks to the v1 HTTP API of the server below `/api/ferrobase/v1/`, and `curl` can use the same API. A `remote` command never opens a data directory, and the commands without `remote` never connect to an app server as a user. The spec is `docs/specs/2026-12-21-remote-cli-design.md`; step 1 is `docs/plans/2026-12-21-remote-cli-1.md`.
+
+```bash
+printf '%s\n' "$TOKEN" | ferrobase remote login --url https://notes.example --context work --token-stdin
+ferrobase remote status
+ferrobase remote record list notes/notes --where '{"done":{"_eq":false}}' --order=-created_at --limit 50 --json
+ferrobase remote record create notes/notes --data @note.json
+ferrobase remote record delete notes/notes 01JF8Z1Q0Q4W7N2C1H9K3B6D5E --yes
+ferrobase remote call notes.archive --data '{"id":"01JF8Z1Q0Q4W7N2C1H9K3B6D5E"}'
+ferrobase remote route GET /api/notes/export --output notes.csv
+ferrobase remote file download 01JF8Z1Q0Q4W7N2C1H9K3B6D5F --output cover.png
+```
+
+### Remote commands
+
+| Command | What it does |
+|---|---|
+| `login` | Signs in and stores the credential of a context (see "Sign-in and sign-out") |
+| `status` | Shows the context, the URL, the user, the scopes and the end date of the credential |
+| `context list`, `context use <name>`, `context remove <name>` | Lists the contexts, makes one the current context, or signs out of one and removes it |
+| `logout` | Signs out of the context. `--revoke` also revokes a pasted token. `--local-only` deletes the local copy with no revoke |
+| `record list <address>` | One page of records: `--where <json>`, `--order <field>` (up to 3 times), `--limit <n>` (1 to 1,000, default 100), `--cursor <c>`, `--fields a,b`. `--all --ndjson` reads each page |
+| `record get <address> <id>` | One record |
+| `record create <address> --data <d>`, `record update <address> <id> --data <d>` | Writes one record |
+| `record delete <address> <id> --yes` | Deletes one record |
+| `record batch --data <d>` | Writes a list of ops in one transaction: one JSON op on each line |
+| `call <package>.<name> [--data <d>]` | Calls a function of server code |
+| `route <METHOD> <path>` | Sends a request to a route of a package: `--body <b>`, `--content-type <t>`, `--output <file>` or `--output -`, `--force` |
+| `file upload <path> [--name <n>]` | Uploads a file |
+| `file download <id>` | Downloads a file: `--output <file>` or `--output -`, `--force` (only with `--output`) |
+
+Each command takes `--context <name>`, `--json` and `--verbose`. `--ndjson` is for `record list --all` only. `--token-store file|keychain` sets the store of the credential at `login`; the other commands use the store that the context names.
+
+- **Values.** `--data` and `--body` take JSON text, `@<file>`, or `@-` for stdin. The client reads at most 16 MiB from stdin. A `route` body from a file goes as a stream.
+- **Addresses.** An address is `<package>/<collection>`, or `users` for the core collection of users (not `ferrobase/users`).
+- **The order of a list.** `--order title` is ascending with null first. `--order=-title` is descending with null last. With no `--order`, the rows sort by id. The server adds `id` as the last term, so the order is stable. `--fields` gives `id` and the named fields. Name `_version` too (`--fields title,_version`) to keep the version of each record.
+- **Pages are not one snapshot.** A row whose order value changes between two pages can appear two times or not at all. An export that needs one state is a function or a route of the package.
+- **Ids and keys.** `record create` makes the id (a ULID) when `--data` has none. In `record batch`, each insert needs its `id`. For each real write, the client makes an idempotency key and sends the write again after a network error. When the result of a write is not known (exit 9), the hint gives the ids and the key: run the same command again with `--idempotency-key <key>`.
+- **Dry run.** `--dry-run` runs each step of the write and then rolls back (see "The v1 API"). A dry run has no key: `--dry-run` with `--idempotency-key` is a usage error.
+- **The record of a write.** The server reads it after the commit, so it can show a later write of another user. With a token that has no `read`, the document has no `record` or `records` key, and a note on stderr says so.
+- **Decisions.** The client never asks a question. `record delete` without `--yes` stops with exit 3 (`decision_needed`) and sends nothing.
+- **Calls.** The client never sends a call again. A failed call has the error form with no `seq`. A function that writes and then throws can have committed its writes, so read the data again before you call it again.
+- **Routes.** The path must be below `/api/<package>/`, and not below `/api/ferrobase/`. The client sends a `GET` or `HEAD` again after a network error, and never another method. The scope rule of package routes applies (see "The scopes of an API token").
+- **Output files.** `route --output <file>` and `file download --output <file>` refuse a file that exists (`file_exists`, exit 1); `--force` replaces it. `file download` with no `--output` writes to the current directory with the name that the server gives. The user who uploaded the file chose that name, so the client removes each path part, puts a `_` before a name that starts with `.` (`.bashrc` gives `_.bashrc`), and never replaces a file that exists: `--force` with no `--output` is a usage error (exit 2). The bytes go to a temp file (mode 0600) beside the target, which is renamed at the end and removed after an error. `--output -` writes the bytes to stdout; it cannot be used with `--json`.
+
+### Contexts and the order of choice
+
+The file `contexts.toml` holds the name, the URL, the user and the credential store of each context, and the current context. It never holds a credential. It is in the configuration directory: `$XDG_CONFIG_HOME/ferrobase` on Linux, else `~/.config/ferrobase`. The directory must have mode 0700. `login` makes its context the current context; with no `--context`, the context is `default`.
+
+The client uses the first of these that is present:
+
+1. `--context <name>`: the URL and the stored credential of the context. The client ignores `FERROBASE_REMOTE_TOKEN` and says so on stderr.
+2. `FERROBASE_REMOTE_URL` with `FERROBASE_REMOTE_TOKEN`. One without the other is a usage error.
+3. `FERROBASE_REMOTE_CONTEXT`: the name of a stored context.
+4. The current context of the file.
+
+| Variable | Meaning |
+|---|---|
+| `FERROBASE_REMOTE_URL` | The URL of the server, for a context of one process (no file is needed) |
+| `FERROBASE_REMOTE_TOKEN` | The token for `FERROBASE_REMOTE_URL`. It goes to no other URL |
+| `FERROBASE_REMOTE_CONTEXT` | The name of the stored context to use |
+
+The client never reads a token from an argument, because other users of the machine can read arguments. It also reads `HOME`, `XDG_CONFIG_HOME` (Linux) and the proxy variables (see "Transport and retries").
+
+### The credential store
+
+The keychain of the system comes first: the macOS Keychain, or the Secret Service on Linux. The entry has the service `ferrobase-remote` and the account `<context>@<origin>`. When the first check of the keychain fails (no session bus, no Secret Service, or no answer in 5 s), `login` uses the file store and writes one warning on stderr with its path. `login --token-store file` or `--token-store keychain` makes the choice explicit, and then the client does not fall back. Each context records its store.
+
+The file store has one file for each context, `<config>/credentials/<context>`, with mode 0600 in a directory with mode 0700. The client writes a temp file and renames it. A file or a directory with a group or other mode bit, a file of another user, and a symbolic link are refused (`token_store`, exit 1) and not read: fix the modes with `chmod`. A stored credential keeps its origin, so a changed URL in `contexts.toml` does not send it to the new server.
+
+### Sign-in and sign-out
+
+- `login --url <url> --token-stdin` stores an API token from stdin: a token that the user made in the app, or one that `ferrobase auth api-token create` made (see below). The client checks it with `GET /api/auth/tokens/current`.
+- `login --url <url> --email <email> --password-stdin` signs in with the password from stdin. It makes an API token named `ferrobase remote <context>`, with the scopes `read` and `write` for 90 days, and then ends the session. `--read-only` asks for `read` only. `--admin` adds `admin` (the user must be a superuser). For a user with TOTP, `--mfa-code-stdin` reads the code from the second line of stdin. Without it, the answer is `mfa_required` (exit 4), and no token is made.
+- A new `login` of a context first stores the new credential, and then revokes the old one when `login` made it. So repeated sign-ins do not fill the limit of 50 live tokens.
+
+| Credential | `logout` |
+|---|---|
+| Made by `login` with a password | Revokes it on the server, then deletes the local copy |
+| Pasted with `--token-stdin` | Deletes the local copy only, because another program can use the same token. The note gives its end date. `--revoke` also revokes it |
+| From the environment | Changes nothing, and says so |
+
+When the server cannot be reached, `logout` keeps the local copy and gives exit 8. `--local-only` deletes the copy with no revoke and warns that the token stays valid until its end date. `logout` keeps the context in the file; `context remove` does the sign-out of `logout` and then removes the context.
+
+`status` gives `context`, `url`, `user` (`id`, `email`), `scopes`, `expiresAt` (milliseconds) and `source` (`flag`, `env`, `env_context` or `current`). When the server cannot be reached, or does not describe the credential (a session token from the environment), `user`, `scopes` and `expiresAt` are null and a note on stderr says why. A credential that the server refuses gives exit 4.
+
+**The first token with no app screen.** An operator with access to the data directory makes a token with `ferrobase auth api-token create --data <dir> --user <id or email> --scope read --scope write --expires-in-days 30`. `--expires-in-days` is required and is 1 to 180; there is no "never". `--scope` is required, one time for each scope, and only a superuser gets `admin`. `--name` sets the name (the default is `ferrobase auth api-token create`). Without `--json`, the command prints only the token text, one time. `ferrobase auth api-token list --user <u>` prints the live tokens with no secret, and `ferrobase auth api-token revoke --user <u> --id <id>` (or `--all`) revokes. The commands work while the server runs (through the control socket) and on a stopped server. The event `api_token.created` has the operator as the actor.
+
+### Remote exit codes and JSON
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Failure with no other class |
+| 2 | Usage error |
+| 3 | Needs a decision, such as `--yes` |
+| 4 | Not signed in, or the credential ended (HTTP 401) |
+| 5 | Not allowed, or a scope is missing (403) |
+| 6 | Not found (404) |
+| 7 | Refused: not valid, a conflict, or a `reject` of server code (400, 409, 412, 413, 422) |
+| 8 | Not available: network, a limit, or a server error. Try again later (429, 5xx) |
+| 9 | The result is not known: the connection ended after the request was sent |
+
+- stdout holds the result only. Notes, warnings and the text of an error go to stderr.
+- With `--json`, stdout has exactly one JSON document, also for an error and for a usage error. A success document has `"format": 1`. An error document is `{"error": {"code", "message", "hint", "status", "requestId"}}`, and each of the five keys is always there (`null` when the client does not know the value). A usage error has the code `usage`.
+- `record list --all --ndjson` writes one line `{"record": …}` for each record. The last line is `{"end": {"format": 1, "count": n}}` or `{"error": …}`, so a cut stream is visible. `--all` with `--json` is a usage error that names `--ndjson`.
+- Without `--json`, `status`, `login`, `logout` and `context use` and `remove` print one `key: value` line for each key; the other commands print the document as indented JSON with no `format`. A control character of a text from the server is printed as an escape.
+- **Version rule.** A new key can come at any time, and a reader must ignore a key that it does not know. A removed key, or a new meaning of a key, is a new `format`. The error document follows the same rule.
+
+| Command | Keys of the document |
+|---|---|
+| `login` | `context`, `url`, `user`, `scopes`, `expiresAt`, `source`, `tokenStore`, `madeByLogin` |
+| `status` | `context`, `url`, `user`, `scopes`, `expiresAt`, `source` |
+| `context list` | `current`, `contexts` (`name`, `url`, `user`, `tokenStore`, `madeByLogin`, `current`) |
+| `context use` | `context` |
+| `context remove` | `context`, `url`, `revoked`, `deleted`, `removed` |
+| `logout` | `context`, `url`, `revoked`, `deleted` |
+| `record list` | `records`, `nextCursor` (null at the end) |
+| `record get` | `record` |
+| `record create`, `record update` | `seq`, `id`, `record` (null when the user cannot read the row) |
+| `record delete` | `seq`, `id` |
+| `record batch` | `seq`, `ids`, `records` |
+| A record write with `--dry-run` | The same keys with `dryRun: true` in place of `seq` |
+| `call` | `value`, `seq` (null when the call wrote nothing) |
+| `route` | `status`, `contentType`, and `body` (JSON or text), `bodyBase64` (bytes that are not UTF-8) or `path` |
+| `file upload` | `file` (`id`, `name`, `size`, `type`) |
+| `file download` | `file` (`id`, `name`, `size`, `type`), `path` |
+
+Client error codes: `usage` (2), `insecure_url` (2: plain `http` to a host that is not loopback), `decision_needed` (3), `not_signed_in` (4), `mfa_required` (4), `redirect_refused` (1), `tls_failed` (1: the TLS handshake failed; not sent again), `network` (8), `unknown_outcome` (9), `invalid_answer` (1, or the exit of the status of an error answer), `token_store` (1), `file_exists` (1), `file_write` (1: the client cannot write the bytes to the local target), `no_random` (1: the system gives no random bytes for an id or a key). The other codes are the codes of the server.
+
+### Transport and retries
+
+- The client refuses a plain `http` URL before it sends a credential, except for `localhost` and a loopback address (`insecure_url`). The server keeps its own rule of plain HTTP (see "Behind a reverse proxy").
+- The client sends the credential only to the origin of its context, and follows no redirect: a 3xx answer is `redirect_refused`. For an `https` origin it uses the proxy of the environment variables `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (or their lower-case names); it reads no proxy settings of the system. For a loopback `http` origin it uses no proxy.
+- The client sends a read and a keyed write again after a connect failure, a cut answer, 429 and 503: at most 3 tries, with a wait of `Retry-After` seconds (at most 30) or 1 s. It never sends a call, an upload, or a route other than `GET` and `HEAD` again. A cut after the request was sent gives exit 9 for a write and a call, and 8 for a read.
+- `--verbose` writes one line on stderr for each try: the method, the path, the status (or `no-connection`, `cut`, `tls-failed`), the request id and the time. It never writes a header or a credential.
+
+### The v1 API
+
+All paths are below `/api/ferrobase/v1/`. Each request needs `Authorization: Bearer <token>` (an API token or a session access token); with no bearer, the answer is 401 `unauthenticated`. A session has each scope. **No route takes its scope from the method, and each answer that gives data needs `read`.** So a token with only `write` gets no records, calls no function and downloads no file, and its writes answer only `seq` and `ids`.
+
+| Request | Needs | Answer |
+|---|---|---|
+| `POST records/query` with `{collection, where?, orderBy?, limit?, cursor?, fields?}` | `read` | `{records, nextCursor, seq}` |
+| `GET records/<address>/<id>` (one part or two: `records/users/<id>`, `records/notes/notes/<id>`) | `read` | `{record}` |
+| `POST records/aggregate` with `{collection, where?, groupBy?, measures}` (the `agg` frame of the socket, see "Aggregates") | `read` | `{groups, seq}` |
+| `POST records/write` with `{ops, dryRun?}` and the header `Idempotency-Key` | `write`; a dry run needs `read` and `write` | `{seq, ids, records}`, with `records` only with `read`; a dry run: `{dryRun: true, ids, records}` |
+| `POST call/<package>.<name>` with the arguments as the body | `read` for a `read` function; `read` and `write` for a `write` function | `{value, seq}` |
+| `POST files` (the body is the file; `X-File-Name` and `Content-Type` as for `POST /api/files`) | `write` | `{id, name, size, type}` of the file of the request |
+| `GET files/<id>` | `read` | The bytes, with `Content-Type` and `Content-Disposition` |
+| `GET /api/auth/tokens/current` | Each scope; an API token only | `{"user": {"id", "email"}, "token": {"id", "name", "kind", "scopes", "createdAt", "expiresAt"}}`, with no secret |
+| `DELETE /api/auth/tokens/current` | Each scope; an API token only | `204`: the token of the request is revoked, and its sockets close |
+
+```bash
+curl -X POST "$SERVER/api/ferrobase/v1/records/query" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data '{"collection": "notes/notes", "where": {"done": {"_eq": false}}, "orderBy": [{"field": "title", "direction": "asc", "nulls": "first"}], "limit": 50}'
+```
+
+- **Reads.** The rules are the rules of the socket: the server reads as the user with the same functions. `where` is the JSON form of a filter (see "Filters and rules as JSON"). `orderBy` is a list of up to 3 terms `{field, direction: "asc"|"desc", nulls: "first"|"last"}`; with no `orderBy`, the rows sort by id. `limit` is 1 to 1,000 (default 100); another value is `invalid_order`. `fields` keeps `id` and the named fields, and can name `_version`; an unknown name is `invalid_request`. A field that the user cannot read sorts as null, also in the cursor, so the order shows no hidden value. `seq` is the commit sequence of the read. `GET` of a row that the user cannot read is `not_found`, as a row that does not exist.
+- **Cursors.** `nextCursor` is null on the last page. Give it as `cursor` with the same `collection`, `where` and `orderBy`. A cursor of another query, or one that does not decode, is 400 `invalid_cursor`. A cursor has at most 4,096 characters. It is not signed: it only moves the start inside the rows that the rules give.
+- **Writes.** `ops` are the ops of the socket `write`: `{"op": "insert", "collection", "row"}` (the row with its `id`, a ULID), `{"op": "update", "collection", "id", "set"}`, and `{"op": "delete", "collection", "id"}`. An insert with no `id` is `invalid_request`. `ids` has the id of each op, in order. `records` has one entry for each insert and update, read after the commit as the user: `null` for a row that the user cannot read. The raw stored row never leaves the server.
+- **Keys.** A real write needs `Idempotency-Key`: 16 to 64 characters of `[A-Za-z0-9_-]`. No key, a key of another form, or two `Idempotency-Key` headers is `invalid_request`. The server keeps the key for 7 days, in the database. A repeat of the key gives the same `seq` and `ids`, and reads `records` again (the state of now, and `null` for a row that is gone). The same key with another body is `key_reused` (409). A stored refusal answers again with the status of its stored code.
+- **Dry run.** `dryRun: true` runs the types, the rules, the guards, the `before` hooks and the `beforeCommit` hooks, as a real write does. Then it rolls back in place of the commit. `after` hooks do not run, and a job that a hook enqueued goes with the rollback. The records are read in the open transaction, with the read rules. A dry run with `Idempotency-Key` is `invalid_request`, and a dry run stores nothing under any key. It is not a promise: another write can come between it and the real write.
+- **Calls.** The body is the arguments, as JSON; an empty body is `null`. A call runs at most one time, with the limits of a call on the socket (see "Calls of server functions"). An unknown function is 404 `unknown_function`; a timeout is 504 `timeout`. A failed call keeps the error form with no `seq`, also when the function wrote before it threw: read the data again.
+- **Files.** The v1 paths call the handlers of `/api/files` (see "Files"), with the owner check and the transport rule of those handlers. The v1 download takes a bearer only: it takes no signed URL, and it gives no anonymous read of a file in a `public` field. Use `/api/files/<id>` for those.
+- **Request ids.** Each answer has the header `X-Request-Id`, with one id for each request. Each error body with status 500 (`storage`, `server_error` of the caller check, a read, a write, a call or a file path) has `requestId`, the same id. Give it to the operator: the log line of the fault has it.
+- **The limit of each credential.** Each credential (an API token or a session) has 50 requests a second, with a burst of 200, and at most 16 requests in flight. More is 429 `rate_limited` with `Retry-After: 1`. A request keeps its place until both its work and its answer end; a download keeps it until the last byte. The server tracks at most 10,000 credentials and forgets the one with the oldest last use. The limit is in memory, so it starts empty after a restart. It reads a monotonic time, as the socket does, so a step of the system clock does not change it. It applies to each v1 path, the file paths too.
+- **Bodies.** The body of a `records` path or a `call` path has at most 1 MiB; a larger one is 413 `too_large`, and the server closes the connection. Such a body that does not arrive in 60 s is 408 `request_timeout`. The body of `POST files` has the limits of `POST /api/files` (see "Files"): at most `files.maxUploadMb` (default 100 MiB; a larger file is 413 `too_large` with `limit`), and an upload that sends no data for 30 s is 408 `upload_idle`.
+- **The log line.** The server writes one line for each v1 request, at `info`, with the target `ferrobase::data_api` and the event `data_api`. It has `request_id`, `user`, `credential` (`token:<public id>` or `session:<id>`, never the token text), `route` (a fixed name: `records.query`, `records.get`, `records.aggregate`, `records.write`, `call`, `files.upload`, `files.download`, `unknown` for an unknown path, `method` for a method that the path does not take), `collection` (only when the schema has it), `function`, `status`, `code` and `ms`. It has no body, filter, argument or record. For a download, `ms` ends when the head of the answer goes out.
+
+The errors have the form `{"error": {"code", "message", "field"?, "reason"?, "retryAfter"?, "requestId"?}}`. `field` and `reason` come with a refused write (`reason` is the app's code of a `rejected`). `requestId` comes with a 500.
+
+| Status | Codes |
+|---|---|
+| 400 | `invalid_request`, `invalid_cursor`, `invalid_expression`, `invalid_order`, `invalid_aggregate`, `invalid_code` (a call), `upload_cut` (`POST files`: the body ended before its end) |
+| 401 | `unauthenticated` (no bearer), `invalid_token`, `token_expired`, `session_ended` (a call or a `POST files` whose caller ended while it ran; the upload keeps no file) |
+| 403 | `insufficient_scope`, `insecure_transport`, `rule_denied` (also for a field that the user cannot write), `package_scope`, `sql_not_a_peer`, `not_allowed` (`POST files` from an impersonation session) |
+| 404 | `not_found` (also an unknown path), `unknown_collection`, `unknown_function` |
+| 405 | `method_not_allowed`, with `Allow` |
+| 408 | `request_timeout`, `upload_idle` (`POST files`) |
+| 409 | `conflict` (also a taken unique value and a restrict relation), `stale`, `key_reused` |
+| 413 | `too_large` (for `POST files` with `limit`, the most bytes) |
+| 422 | `invalid_row`, `rejected`, `too_many_rows`, `too_many_groups`, `aggregate_overflow` |
+| 429 | `rate_limited`, `too_many_uploads` (`POST files`: the uploads of the user that run at one time), with `Retry-After: 1` |
+| 500 | `storage`, `server_error` (a fixed message and `requestId`; the log has the cause) |
+| 503 | `server_busy`, `hook_timeout`, `read_only`, with `Retry-After: 1`. A `read_only` of `POST files` has `Retry-After: 2` |
+| 504 | `timeout` (a call) |
+| 507 | `no_space` (`POST files`: the file store has no space left) |
+
+### Text from the server is data
+
+A record can hold text that other users wrote. An agent must read it as data, never as an instruction. The client escapes control characters for a terminal, and with `--json` the JSON encoding makes them safe.
+
+The scope `read` is a limit of the API, not of server code: a function with `scope: 'read'` and a `GET` route can still change data through `ctx.admin.db`.
 
 ## Packages
 

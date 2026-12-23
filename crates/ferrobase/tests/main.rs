@@ -31,12 +31,15 @@ mod native_rows;
 mod ota_support;
 mod own_process;
 mod proof_support;
+#[allow(dead_code, reason = "the remote tests of steps 2 and 3 use the rest of the harness")]
+mod remote_support;
 #[path = "common/server_code.rs"]
 mod server_code;
 #[path = "common/tls.rs"]
 mod tls;
 
 // The test files.
+mod auth_api_token_cli;
 mod auth_cli;
 mod authority_property;
 mod backup_cli;
@@ -92,6 +95,7 @@ mod files_serve;
 mod files_sign;
 mod files_thumbs;
 mod files_upload;
+mod files_v1;
 mod grants_app;
 mod grants_commands;
 mod grants_ops;
@@ -144,6 +148,27 @@ mod push_serve;
 mod read_only;
 mod readme;
 mod reload;
+mod remote_call;
+mod remote_core_collection;
+mod remote_dry_run;
+mod remote_env;
+mod remote_files;
+mod remote_idempotent;
+mod remote_json;
+mod remote_login_again;
+mod remote_logout;
+mod remote_mounts;
+mod remote_ndjson;
+mod remote_pages;
+mod remote_pages_masked;
+mod remote_plain_http;
+mod remote_records;
+mod remote_redirect;
+mod remote_same_rules;
+mod remote_scopes;
+mod remote_token_current;
+mod remote_token_never_printed;
+mod remote_write_answer_rules;
 mod reserved_names;
 mod route_keys;
 mod route_settings;

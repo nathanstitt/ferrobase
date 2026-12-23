@@ -34,7 +34,7 @@ pub(crate) enum Written {
     /// The pid file is written (on Linux), or the system keeps no pid files (another system).
     File,
     /// The job ended before its pid file: nothing is left to kill, so no file is written.
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only the Linux write reads the start time of a job"))]
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only the Linux `write` reads the start time of a job"))]
     Ended,
 }
 

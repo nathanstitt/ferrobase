@@ -118,6 +118,8 @@ ferrobase-shard-protocol = { path = "../ferrobase-shard-protocol" }
 ferrobase-convert.workspace = true
 # `ferrobase logs` reads the log database.
 ferrobase-log = { path = "../ferrobase-log" }
+# `ferrobase remote`: the client of an app server over the network. The binary gives it the arguments after `remote`.
+ferrobase-remote = { path = "../ferrobase-remote" }
 # `shard` closes its inherited descriptors before its runtime (plan 9-2, ruling R-6-D1b).
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 rusqlite.workspace = true

@@ -547,6 +547,8 @@ async fn odd_inputs_get_a_code() {
         ("R37", "POST".to_string(), "/oauth/exchange", RouteAuth::None, LimitClass::T),
         ("R38", "DELETE".to_string(), "/identities/{id}", RouteAuth::Step, LimitClass::G),
         ("R54", "POST".to_string(), "/app-passwords", RouteAuth::Step, LimitClass::G),
+        ("R55", "GET".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
+        ("R56", "DELETE".to_string(), "/tokens/current", RouteAuth::Bearer, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -1301,8 +1303,9 @@ async fn impersonate_odd_inputs(auth: &TestAuth) {
     assert_eq!(started.status, 200, "the positive control: {started:?}");
 }
 
-/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32) and the create of an app password (R54,
-/// plan dav-1a), with a user's new session, and the positive controls.
+/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32), the create of an app password (R54,
+/// plan dav-1a) and the routes of the calling API token (R55, R56: a session is refused), with a user's new session,
+/// and the positive controls (R55 and R56 with a token: `tests/token_current.rs`).
 async fn token_odd_inputs(auth: &TestAuth) {
     let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
     let user = auth.make_user("member").await;
@@ -1350,6 +1353,10 @@ async fn token_odd_inputs(auth: &TestAuth) {
         app("R54: an unknown scope", json!({"name": "a", "scopes": ["hunter2"]}), 422, "invalid_scope"),
         app("R54: an unknown field", json!({"name": "a", "hunter2": 1}), 400, "invalid_request"),
         ("R54: no bearer", "POST", "/api/auth/app-passwords".into(), json_body(json!({"name": "a"})), false, (401, "invalid_token")),
+        ("R55: no bearer", "GET", "/api/auth/tokens/current".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R55: a session", "GET", "/api/auth/tokens/current".into(), Vec::new(), true, (403, "not_allowed")),
+        ("R56: no bearer", "DELETE", "/api/auth/tokens/current".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R56: a session", "DELETE", "/api/auth/tokens/current".into(), Vec::new(), true, (403, "not_allowed")),
     ];
     for (what, method, path, body, with_token, (status, expected)) in rows {
         let mut client = auth.http();
