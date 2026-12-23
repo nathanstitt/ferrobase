@@ -86,7 +86,7 @@ fn user(name: &str, role: &str) -> User {
 }
 
 fn identity(name: &str, role: &str) -> RouteIdentity {
-    RouteIdentity { user: user(name, role), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user(name, role), scopes: None, mark: None, session: None, recheck: None }
 }
 
 /// The rows of the tests: alice is in company c1 and bob in c2; mia is a manager in no company.

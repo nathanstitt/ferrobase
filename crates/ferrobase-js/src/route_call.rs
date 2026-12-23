@@ -30,6 +30,9 @@ pub struct RouteIdentity {
     pub scopes: Option<RouteScopes>,
     /// The impersonation mark of the caller's session (fact F38); `None` else. Each write of the call carries it.
     pub mark: Option<CommitMark>,
+    /// The id of the caller's session row; `None` for an API token and a caller of a test. A self-delete of server code
+    /// checks the step-up proof of this session (plan offboard, ruling C6).
+    pub session: Option<String>,
     /// Reads the caller again: before each write, each begin and each commit of the call. `None` for a caller that cannot
     /// change (a test).
     pub recheck: Option<Recheck>,

@@ -525,3 +525,69 @@ fn both_kinds_read_their_own() {
     let log = logged.stop();
     assert!(!log.contains("fb-key-two") && !log.contains("fb-key-three"), "{log}");
 }
+
+const OFFBOARD_PASSWORD: &str = "a long password of an offboard user";
+
+/// `ferrobase auth create-user` of `email` against the running server of `data`; the id of the new user.
+fn create_user(data: &Path, email: &str, superuser: bool) -> String {
+    use std::io::Write as _;
+    let mut command = ferrobase(&["auth", "create-user", "--email", email, "--role", "member", "--password-stdin", "--json"]);
+    command.args(["--data", data.to_str().unwrap(), "--public-url", PUBLIC_URL]);
+    if superuser {
+        command.arg("--superuser");
+    }
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(format!("{OFFBOARD_PASSWORD}\n").as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    answer["result"]["user"]["id"].as_str().unwrap().to_string()
+}
+
+/// R44 of a new member by a superuser who signed in just now, with the option that makes the steps of fbtest count:
+/// the status and the body.
+fn delete_a_member(server: &Server, data: &Path) -> (u16, Value) {
+    create_user(data, "root@example.test", true);
+    let leaver = create_user(data, "leaver@example.test", false);
+    let sign_in = json!({"name": "root@example.test", "password": OFFBOARD_PASSWORD}).to_string();
+    let signed = ureq::post(&format!("{}/api/auth/sign-in", server.url))
+        .set("Content-Type", "application/json")
+        .send_string(&sign_in)
+        .unwrap()
+        .into_string()
+        .unwrap();
+    let signed: Value = serde_json::from_str(&signed).unwrap();
+    let token = signed["accessToken"].as_str().unwrap();
+    // A Rust step that called back to the writer would hold the delete forever.
+    let agent = ureq::AgentBuilder::new().timeout(ferrobase_sync::test_support::HANG_GUARD).build();
+    let answer = agent
+        .request("DELETE", &format!("{}/api/auth/admin/users/{leaver}", server.url))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_string(&json!({"options": {"fbtestCounts": true}}).to_string());
+    let response = match answer {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("the delete: {error}"),
+    };
+    let status = response.status();
+    (status, serde_json::from_str(&response.into_string().unwrap()).unwrap())
+}
+
+/// Plan offboard, Task 4 (F6, F11): the server sets the offboard source of its auth service with the steps of the
+/// started Rust packages. An R44 delete runs both steps of the active fbtest, whose counts reach the answer. The twin:
+/// with no token fbtest is inactive and did not start, so the delete runs no step of it.
+#[test]
+fn the_server_sets_the_offboard_source() {
+    let cases = [("active", Some("t1"), json!({"fbtest": {"before": 1, "main": 1}})), ("inactive", None, json!({}))];
+    for (what, token, packages) in cases {
+        let app = app_naming(&["fbtest"]);
+        let data = ferrobase_testlog::private_tempdir();
+        let env: Vec<(&str, &str)> = token.map(|token| ("FERROBASE_PKG_FBTEST_TOKEN", token)).into_iter().collect();
+        let logged = start(app.path(), data.path(), &env, &[]);
+        let (status, body) = delete_a_member(&logged.server, data.path());
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(body, json!({"reassigned": {}, "packages": packages, "dryRun": false}), "{what}");
+        drop(logged.stop());
+    }
+}

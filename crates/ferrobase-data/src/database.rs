@@ -35,6 +35,7 @@ use crate::{
     guard::{AuthGuard, Denied, OwnerRole, ScopeFlag},
     keys::{KeyError, KeyField},
     names::{CollectionName, PackageName, RowId, UserId},
+    offboard::{OffboardParties, OffboardPlan, OffboardReport},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     package_scope::PackageScope,
     packages::PackageAccess,
@@ -1010,6 +1011,27 @@ pub enum WriteError {
     /// write key, so the same write can go again after the mode ends. Its code is `read_only`.
     #[error("{}", crate::read_only::READ_ONLY_MESSAGE)]
     ReadOnly,
+    /// An offboard step of a user delete ([`Database::offboard_write`]) refused or failed: the delete rolled back. Its code
+    /// is `offboard_refused` with the package's code and message, else `offboard_failed`. The text never holds the cause
+    /// of a failure: the log has it.
+    #[error("{}", offboard_text(package, refusal.as_ref()))]
+    Offboard {
+        /// The package of the step.
+        package: PackageName,
+        /// The package's code and message of a refusal; `None` for a failure.
+        refusal: Option<(String, String)>,
+    },
+    /// The core reassign of a user delete would give the new owner a value of a unique index that another row holds
+    /// (ruling C3). Its code is `conflict`; the fields are the detail of the error.
+    #[error("the user delete cannot reassign {field}: another row holds this value of the unique index {index}")]
+    ReassignConflict {
+        /// The declared field, `<collection>.<field>`.
+        field: String,
+        /// The SQL name of the unique index.
+        index: String,
+        /// The package that owns the field (`app` for an extra field of `users`).
+        package: String,
+    },
     /// Server code named an actor (`Origin::actor`) that is not an enabled, not-deleted user: `users` has no row with the
     /// id, or the row is disabled or deleted. The whole write rolls back. Its code is `unknown_actor`; the text is the id.
     #[error("the actor \"{0}\" of this write is not an enabled, not-deleted user")]
@@ -1032,6 +1054,14 @@ pub enum WriteError {
     SeatCheckFailed,
 }
 
+/// The text of [`WriteError::Offboard`].
+fn offboard_text(package: &PackageName, refusal: Option<&(String, String)>) -> String {
+    match refusal {
+        Some((_, message)) => format!("the package {package} refused the user delete: {message}"),
+        None => format!("the offboard of the package {package} failed; the user delete did not run"),
+    }
+}
+
 impl WriteError {
     /// The error code that a client sees.
     #[must_use]
@@ -1046,7 +1076,10 @@ impl WriteError {
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Stale { .. } => "stale",
-            WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
+            WriteError::Conflict { .. }
+            | WriteError::Referenced { .. }
+            | WriteError::Taken { .. }
+            | WriteError::ReassignConflict { .. } => "conflict",
             WriteError::NotAPeer(_) => "sql_not_a_peer",
             WriteError::PackageScope(_) => "package_scope",
             WriteError::SeedPut { code, .. } => code,
@@ -1054,6 +1087,8 @@ impl WriteError {
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
             WriteError::ReadOnly => "read_only",
+            WriteError::Offboard { refusal: Some(_), .. } => "offboard_refused",
+            WriteError::Offboard { refusal: None, .. } => "offboard_failed",
             WriteError::UnknownActor(_) => "unknown_actor",
             WriteError::AuditReadOnly => crate::audit::AUDIT_READ_ONLY,
             WriteError::SeatRefused { .. } => "seat_refused",
@@ -1074,11 +1109,12 @@ impl WriteError {
         }
     }
 
-    /// The app's code of a rejection (`rejected`, and a stored `rejected`).
+    /// The app's code of a rejection (`rejected`, and a stored `rejected`), and the package's code of `offboard_refused`.
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         match self {
             WriteError::Rejected { reason, .. } => Some(reason),
+            WriteError::Offboard { refusal: Some((code, _)), .. } => Some(code),
             WriteError::Stored { reason, .. } => reason.as_deref(),
             _ => None,
         }
@@ -1088,7 +1124,8 @@ impl WriteError {
     /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy`, `read_only` and
     /// `unknown_actor` (the user can be enabled) and `seat_check_failed` can pass on a retry, and `key_reused` and a
     /// stored answer are not new refusals, so none of them is stored. `seat_refused` is the app's decision, as `rejected`
-    /// is: it is stored, and a hook's write that gets it can catch it.
+    /// is: it is stored, and a hook's write that gets it can catch it. An offboard error is not a decision about a
+    /// payload: a package can decide otherwise on a retry.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -1100,6 +1137,7 @@ impl WriteError {
                 | WriteError::UnknownActor(_)
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
+                | WriteError::Offboard { .. }
                 | WriteError::SeatCheckFailed
         )
     }
@@ -2067,7 +2105,7 @@ fn least(first: (Duration, Limit), second: (Duration, Limit)) -> (Duration, Limi
 
 /// The wall end of the hooks of a transaction from now: the earliest of the rest of the wall limit for hooks and, in
 /// an explicit transaction, the end of `db.transaction`. On a tie the wall limit for hooks names it.
-fn hook_wall_end(w: &Writing<'_, '_>) -> Deadline {
+pub(crate) fn hook_wall_end(w: &Writing<'_, '_>) -> Deadline {
     Deadline::after(w.timer.as_ref(), w.limits.wall.saturating_sub(w.batch.clock.wall), Limit::HookWall).earliest(w.cap)
 }
 
@@ -2496,6 +2534,7 @@ fn run_before_hooks(
         let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
         time.cpu = time.cpu.saturating_add(cpu);
         match (operation, reply) {
+            (_, HookReply::Counts(_)) => return Err(wrong_reply(collection, operation, "a before hook returned counts")),
             (Operation::Delete, HookReply::Done) => {}
             (Operation::Delete, HookReply::Record(_)) => {
                 return Err(wrong_reply(collection, operation, "a delete hook returned a record; it can only reject"));
@@ -2537,7 +2576,7 @@ fn run_guards(
         let deadline = op_deadline(w, place, time);
         let (reply, cpu) = call_hook(w, session, call, deadline, place)?;
         time.cpu = time.cpu.saturating_add(cpu);
-        if let HookReply::Record(_) = reply {
+        if reply != HookReply::Done {
             return Err(wrong_reply(collection, operation, "a guard returned a value; it can only reject"));
         }
     }
@@ -2554,7 +2593,7 @@ fn wrong_reply(collection: &CollectionName, operation: Operation, what: &str) ->
 /// the session reports it) and its wall time count in the hook time of the transaction. After the call, an error
 /// that a nested write left in `Batch::fatal` fails the op, whatever the hook answered. Returns the reply and the CPU
 /// time of the call.
-fn call_hook(
+pub(crate) fn call_hook(
     w: &mut Writing<'_, '_>,
     session: &mut dyn HookSession,
     call: HookCall,
@@ -2625,6 +2664,13 @@ fn call_hook(
         Some(fatal) => Err(fatal.clone()),
         None => outcome,
     }
+}
+
+/// The deadline of the next offboard hook of a user delete (ruling F3): the CPU budget is the rest of the transaction
+/// limit for hooks; the wall end is the rest of the wall limit for hooks.
+pub(crate) fn offboard_deadline(w: &Writing<'_, '_>) -> Deadline {
+    let transaction = (w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    Deadline { cpu: Some(transaction), ..hook_wall_end(w) }
 }
 
 /// The deadline of the next `beforeCommit` hook of a collection whose hooks used `used` CPU time so far: the CPU budget
@@ -2702,7 +2748,7 @@ pub(crate) fn run_before_commit(
             let (reply, cpu) = call_hook(w, session, call, deadline, &place)?;
             let total = used.entry(collection.clone()).or_default();
             *total = total.saturating_add(cpu);
-            if let HookReply::Record(_) = reply {
+            if reply != HookReply::Done {
                 tracing::error!(collection = %collection, "a beforeCommit hook returned a value; it can only write through its transaction or reject");
                 return Err(WriteError::ServerError(format!("collection \"{collection}\", beforeCommit: a hook returned a value")));
             }
@@ -3328,6 +3374,81 @@ fn system_batch(
     Ok((seq, true))
 }
 
+/// The check of a user delete with an offboard, in the auth scope: it gives the parties of the offboard.
+type PartiesJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send>;
+
+/// The last step of a user delete with an offboard, in the auth scope, with the report of the reassign.
+type ReportJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<(), WriteError> + Send>;
+
+/// Runs a user delete with its offboard in one transaction (plan offboard, ruling F1). The caller sets the auth scope.
+/// `first` runs in the scope; then the writer leaves the scope for the offboard stage (`crate::offboard::run_stage`: the
+/// core reassign and the steps of the packages); then the ops (full authority, no session) and `also` run in the scope
+/// again, and `finish_batch` commits; a dry run rolls back after `also` (ruling C5). The statement cache is flushed at each
+/// change of the scope: the guard decides when a statement is prepared, so a statement that one side prepared must not
+/// run on the other side.
+fn offboard_batch(
+    conn: &mut Connection,
+    schema: &Schema,
+    feed: &Feed<'_>,
+    (tools, scope, actor): (Tools<'_>, &ScopeFlag, AuditActor),
+    (first, plan, ops, also, at): (PartiesJob, OffboardPlan, Vec<Op>, ReportJob, i64),
+) -> Result<OffboardEnd, WriteError> {
+    let (tx, seq) = match begin_batch(conn, None)? {
+        Begun::Open(tx, seq) => (tx, seq),
+        // A batch with no key is never a replay.
+        Begun::Replayed(_) => return Err(WriteError::Storage("an offboard write with no key was taken as a replay".into())),
+    };
+    let parties = first(&tx)?;
+    let dry_run = parties.dry_run;
+    // The actor of the audit rows is `actor`, not one of the origin: the origin has no caller, so the steps run as before.
+    let origin = plain_origin(None);
+    let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
+    let staged = {
+        tx.flush_prepared_statement_cache();
+        let _outside = scope.leave();
+        let staged = crate::offboard::run_stage(&mut w, &origin, parties, plan);
+        tx.flush_prepared_statement_cache();
+        staged
+    };
+    let report = staged?;
+    let place = Place { origin: &origin, outer: None, chain: &[], guards_in_tx: false, records: false };
+    for op in ops {
+        apply(&mut w, None, &Authority::Full, &place, op, None)?;
+    }
+    let Writing { batch, .. } = w;
+    if let Some(error) = batch.fatal.clone().or_else(|| transaction_gone(&tx)) {
+        return Err(error);
+    }
+    also(&tx, &report)?;
+    if dry_run {
+        // The drop rolls back each change of the write: rows, private tables and the jobs that it enqueued.
+        drop(tx);
+        return Ok(OffboardEnd::DryRun);
+    }
+    let changed_rows = feed.capture.recorded() > 0;
+    if !changed_rows && batch.jobs_added == 0 && batch.kv_written == 0 && batch.seeded_written == 0 {
+        audit_refused()?;
+        // Only private tables changed: they are not collections, so no new number and no commit event.
+        tx.commit().map_err(write_storage)?;
+        let current = u64::try_from(seq - 1).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
+        return Ok(OffboardEnd::Unchanged(current));
+    }
+    let seq = finish_batch(tx, feed, seq, at, None, StoredAnswer::default(), None, None, tools.audit(schema, &actor))?;
+    tools.wake_jobs(batch.jobs_added);
+    tracing::debug!(seq, "offboard commit");
+    Ok(OffboardEnd::Committed(seq))
+}
+
+/// How an offboard write ended.
+enum OffboardEnd {
+    /// It committed with this new number.
+    Committed(u64),
+    /// It changed no collection row: no new number; this is the current number.
+    Unchanged(u64),
+    /// A dry run: it rolled back.
+    DryRun,
+}
+
 /// Stores a decided refusal under its key, in its own small transaction: the batch's transaction is
 /// rolled back and holds nothing. A failure is logged and the refusal still goes to the caller; a retry
 /// then runs the batch again, which refuses again.
@@ -3657,6 +3778,18 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<u64, WriteError>>,
     },
+    /// A user delete with its offboard (`offboard_batch`): a system write whose middle stage runs outside the auth scope.
+    Offboard {
+        /// The actor of the audit rows of the write (`Database::offboard_write_as`).
+        actor: AuditActor,
+        first: PartiesJob,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: ReportJob,
+        span: crate::TraceContext,
+        /// The number of the commit; `None` for a dry run.
+        reply: Sender<Result<Option<u64>, WriteError>>,
+    },
     /// The guard of the auth tables (part 1c, spec 5.5), on the writer; then each row of the changes table goes out.
     Guard {
         guard: AuthGuard,
@@ -3742,6 +3875,7 @@ impl WriterCommand {
             | WriterCommand::Jobs { .. }
             | WriterCommand::StoreRefusal { .. }
             | WriterCommand::System { .. }
+            | WriterCommand::Offboard { .. }
             | WriterCommand::Enqueue { .. }
             | WriterCommand::Kv { .. }
             | WriterCommand::Code { .. }
@@ -3771,6 +3905,7 @@ impl WriterCommand {
             WriterCommand::Jobs { .. } => "jobs",
             WriterCommand::StoreRefusal { .. } => "store_refusal",
             WriterCommand::System { .. } => "system",
+            WriterCommand::Offboard { .. } => "offboard",
             WriterCommand::Enqueue { .. } => "enqueue",
             WriterCommand::Kv { .. } => "kv",
             WriterCommand::Code { .. } => "code",
@@ -3823,6 +3958,10 @@ impl WriterCommand {
                 let _ = reply.send(Err(WriteError::ReadOnly));
             }
             WriterCommand::System { reply, .. } => {
+                let _ = reply.send(Err(WriteError::ReadOnly));
+            }
+            WriterCommand::Offboard { plan, reply, .. } => {
+                drop(plan);
                 let _ = reply.send(Err(WriteError::ReadOnly));
             }
             WriterCommand::Enqueue { reply, .. } => {
@@ -5368,6 +5507,70 @@ fn writer_loop(
                         let message = panic_message(payload);
                         tracing::error!(panic = %message, "a system write panicked; it rolled back");
                         Err(WriteError::Storage(format!("the system write panicked: {message}")))
+                    }
+                };
+                changes_after(&conn, auth, changes_from, &*on_user_changes);
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Offboard { actor, first, plan, ops, also, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                capture.clear();
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                    access: packages.as_ref(),
+                    triggers: &triggers,
+                    watched: &watched,
+                    audit: schema.audit(),
+                };
+                let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
+                let changes_from = changes_before(&conn, auth);
+                // A statement that an earlier command prepared outside the scope must not run in it.
+                conn.flush_prepared_statement_cache();
+                let ran = {
+                    let _scope = scope.enter();
+                    std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        offboard_batch(&mut conn, &schema, &feed, (tools, &scope, actor), (first, plan, ops, also, now))
+                    }))
+                };
+                // A statement that the scope let pass must not be found again in the cache outside it.
+                conn.flush_prepared_statement_cache();
+                if let Err(problem) = close_open_transaction(&conn, "offboard") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after an offboard write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let answer = match ran {
+                    Ok(Ok(OffboardEnd::Committed(seq))) => {
+                        // No `after` hook runs for the commit: its origin has no generation (ruling F9). The delete
+                        // writes in the auth scope and through the offboard steps, with no rule of a user.
+                        let commit_of = (&plain_origin(None), HookAuthority::Full);
+                        publish(&capture, &feed, &schema, (&*on_commit, &commit_wake), (seq, None), commit_of);
+                        published = seq;
+                        wal.after_commit();
+                        Ok(Some(seq))
+                    }
+                    Ok(Ok(OffboardEnd::Unchanged(seq))) => {
+                        capture.clear();
+                        Ok(Some(seq.min(published)))
+                    }
+                    Ok(Ok(OffboardEnd::DryRun)) => {
+                        capture.clear();
+                        Ok(None)
+                    }
+                    Ok(Err(error)) => {
+                        capture.clear();
+                        Err(error)
+                    }
+                    Err(payload) => {
+                        capture.clear();
+                        let message = panic_message(payload);
+                        tracing::error!(panic = %message, "an offboard write panicked; it rolled back");
+                        Err(WriteError::Storage(format!("the offboard write panicked: {message}")))
                     }
                 };
                 changes_after(&conn, auth, changes_from, &*on_user_changes);
@@ -7877,6 +8080,70 @@ impl Database {
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
         self.system_write_job((true, false, kind), Some(Box::new(first)), ops, also)
+    }
+
+    /// A user delete with its offboard (plan offboard, D2, D3 and rulings F1, C2, C3, C5), in one transaction:
+    /// 1. `first` runs in the auth scope: the check of the delete, which gives the parties ([`OffboardParties`]).
+    /// 2. Outside the auth scope: the `before` steps of `plan`, in package-name order; then, with a new owner, core writes
+    ///    it into each declared reassign field (`Schema::offboard_fields`) of each row that points at the leaver (one
+    ///    validated update for each row, full authority, no rules, no hooks, change capture on); then the main steps, in
+    ///    package-name order. Core checks the counts that each step gives back.
+    /// 3. In the auth scope again: the ops (full authority, no session), then `also` with the report.
+    ///
+    /// The commit runs no `beforeCommit` hook and no `after` hook. A dry run (`OffboardParties::dry_run`) runs all of it
+    /// and then rolls back: nothing commits and nothing is published. Returns the commit's number (`None` for a dry run)
+    /// and the value of `also`.
+    ///
+    /// The commit writes the audit rows of each change of a registered collection: the reassign, the writes of the steps
+    /// and the ops. Their actor is `system`; [`Database::offboard_write_as`] gives another. A dry run writes none.
+    ///
+    /// # Errors
+    ///
+    /// The error of `first`, of an update of the reassign (a unique clash gives [`WriteError::ReassignConflict`]), of an op
+    /// or of `also`; [`WriteError::Offboard`] when a step refused or failed or gave bad counts; `storage` for a panic. Each
+    /// rolls the whole write back.
+    pub fn offboard_write<T: Send + 'static>(
+        &self,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
+        let system = AuditActor { kind: ActorKind::System, user: None, named: false };
+        self.offboard_write_as(system, first, plan, ops, also)
+    }
+
+    /// [`Database::offboard_write`] whose audit rows record `actor`: the kind `cli` for a delete of the control socket,
+    /// and a user for a delete that a user started. When `actor.named` is true, the commit checks the user against
+    /// `users` and refuses a disabled or deleted one (`unknown_actor`), as for `Origin::actor`. When it is false, the
+    /// commit records the user with no check, as it records the caller of a session.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::offboard_write`]; `unknown_actor` for a named actor that is not an enabled, not-deleted
+    /// user.
+    pub fn offboard_write_as<T: Send + 'static>(
+        &self,
+        actor: AuditActor,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<OffboardParties, WriteError> + Send + 'static,
+        plan: OffboardPlan,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &OffboardReport) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(Option<u64>, T), WriteError> {
+        self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
+        let (value_tx, value_rx) = mpsc::channel();
+        let also: ReportJob = Box::new(move |tx, report| {
+            let value = also(tx, report)?;
+            let _ = value_tx.send(value);
+            Ok(())
+        });
+        let (reply, answer) = mpsc::channel();
+        let span = crate::TraceContext::capture();
+        let command = WriterCommand::Offboard { actor, first: Box::new(first), plan, ops, also, span, reply };
+        self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
+        let value = value_rx.recv().map_err(|_| WriteError::Storage("the offboard write gave no value".into()))?;
+        Ok((seq, value))
     }
 
     /// [`Database::system_write_checked`] with the cause of the seat check (`crate::seat`): each insert of `users` of

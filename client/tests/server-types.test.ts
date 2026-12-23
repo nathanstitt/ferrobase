@@ -22,7 +22,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-read.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-offboard.ts', 'bad-read.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -144,6 +144,8 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-listener.ts', 'TS2322', `Type '"word"' is not assignable to type 'NextFrame | undefined'`],
         // A filter of `ctx.auth.events` whose event is no name of the audit log.
         ['bad-auth-event.ts', 'TS2322', `Type '"note.opened"' is not assignable to type 'AuthEventName | undefined'`],
+        // The new owner of an offboard hook is null in Keep mode.
+        ['bad-offboard.ts', 'TS18047', `'ctx.to' is possibly 'null'`],
         // `db.read` acts for a user outside a transaction: full authority (`db`), a transaction (`tx`, `tx.as(user)`) and
         // a guard have no `read`. Each of the four marked lines has this error.
         ['bad-read.ts', 'TS2339', `Property 'read' does not exist on type`],

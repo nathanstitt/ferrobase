@@ -10,27 +10,32 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ferrobase_auth::ops::{DeleteAnswer, DeleteRequest};
 use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TEST_PUBLIC_URL, TestAuth};
+use ferrobase_auth::{AuthResult, Caller};
 use ferrobase_convert::service::{BackgroundGate, Convert, ConvertSettings, WorkerCommand};
 use ferrobase_data::files::{FileLimits, FileUrlKey, Files};
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
 use ferrobase_data::seed::SeedSource;
 use ferrobase_data::{
-    Authority, CollectionName, Database, DbError, NoServerCode, Op, PackageAccess, PackageName, Peers, Row, ServerCode, User, UserId, Value,
+    Authority, Busy, CollectionName, Database, DbError, NoServerCode, OffboardPlan, OffboardSource, Op, PackageAccess, PackageName, Peers,
+    Row, ServerCode, User, UserId, Value,
 };
 use ferrobase_js::seed::{
     SeedClockInfo, SeedEnv, SeedFuture, SeedRunInfo, SeedServiceError, SeedServices, SeedUser, SeedUserArgs, SeedUserListed,
 };
 use ferrobase_js::{Bundle, Catalogue, PackageSecretError, PackageSecrets, Pool, PoolSettings};
+use ferrobase_packages::offboard::rust_offboard_steps;
 use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
 use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
 use ferrobase_packages::rust::audit_registrations;
-use ferrobase_packages::rust_package::{PackageContext, PoolSource, SeedContext, SeedEnd};
+use ferrobase_packages::rust_package::{PackageContext, PoolSource, RustPackage, RustPackages, SeedContext, SeedEnd};
+use ferrobase_sync::auth::SessionKind;
 use zeroize::Zeroizing;
 
-use crate::DECL;
+use crate::{DECL, Mail};
 
 /// The manager roles of a harness that [`MailHarness::start`] makes.
 pub const MANAGER_ROLES: &[&str] = &["owner", "admin"];
@@ -196,6 +201,7 @@ impl MailHarness {
             private_tables: DECL.private_tables.iter().map(|table| table.to_ascii_lowercase()).collect(),
             access: access.clone(),
         };
+        let offboard_scope = scope.clone();
         let service = auth.auth().clone();
         let js_pool = registry.map(|(code, one_place)| registry_pool(&database, code, one_place));
         let pool = js_pool.clone();
@@ -220,11 +226,12 @@ impl MailHarness {
             entries: Arc::new(|| None),
             files: Some(Arc::new(files)),
         });
-        let cx = match convert {
+        let cx = Arc::new(match convert {
             Some(convert) => cx.with_convert(convert),
             None => cx,
-        };
-        MailHarness { auth, _files_dir: files_dir, cx: Arc::new(cx), roles: Mutex::default(), js_pool }
+        });
+        register_offboard(&auth, &cx, offboard_scope);
+        MailHarness { auth, _files_dir: files_dir, cx, roles: Mutex::default(), js_pool }
     }
 
     /// The context of the package.
@@ -302,6 +309,51 @@ impl MailHarness {
             .await
             .expect("the task ends")
             .expect("the user delete");
+    }
+
+    /// The admin delete of the user `id` with `request` (plan offboard, D4, C1, C5), as the CLI: the offboard step of
+    /// the package runs in the transaction.
+    ///
+    /// # Errors
+    /// The error of the op (`ferrobase_auth::ops::user_delete_to`), for example `offboard_refused`.
+    ///
+    /// # Panics
+    /// When the task of the delete panics: this is a test helper.
+    pub async fn delete_user_to(&self, id: &str, request: DeleteRequest) -> AuthResult<DeleteAnswer> {
+        let (service, id) = (self.auth.auth().clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || {
+            ferrobase_auth::ops::user_delete_to(&service, &ferrobase_auth::Actor::Cli { uid: 0 }, &id, &request)
+        })
+        .await
+        .expect("the task ends")
+    }
+
+    /// A user with `role` and a password, signed in: its id and the caller of its session. A sign-in is a fresh proof,
+    /// so the caller can delete its own account at once ([`MailHarness::delete_own_account`]).
+    ///
+    /// # Panics
+    /// When the write or the sign-in fails: this is a test helper.
+    pub async fn signed_caller(&self, role: &str) -> (String, Caller) {
+        let new = NewTestUser { role: role.into(), password: Some(SIGN_IN_PASSWORD.into()), ..NewTestUser::default() };
+        let user = self.auth.make_user_with(new).await;
+        let signed = self.auth.sign_in(&user).await;
+        self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(user.id.clone(), role.into());
+        let caller = Caller { user: UserId::from(user.id.clone()), session: signed.session, kind: SessionKind::User, scopes: None };
+        (user.id, caller)
+    }
+
+    /// The self-delete of `caller` (plan offboard, C6) with `request`: Keep mode.
+    ///
+    /// # Errors
+    /// The error of the op (`ferrobase_auth::ops::account_delete`).
+    ///
+    /// # Panics
+    /// When the task of the delete panics: this is a test helper.
+    pub async fn delete_own_account(&self, caller: Caller, request: DeleteRequest) -> AuthResult<DeleteAnswer> {
+        let service = self.auth.auth().clone();
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::account_delete(&service, &caller, &request, &Default::default()))
+            .await
+            .expect("the task ends")
     }
 
     /// Removes the row of the user `id`, as the seeds do (core spec 6a): the state "deleted", then the purge of the row in
@@ -429,6 +481,40 @@ impl MailHarness {
     pub fn break_reads(&self) {
         self.database().script_reads_for_tests(&[true; BROKEN_READS]);
     }
+}
+
+impl Drop for MailHarness {
+    /// The offboard source holds the package, whose instance holds the context, which holds the auth service: without
+    /// the clear, the auth service and its database are never freed.
+    fn drop(&mut self) {
+        self.auth.auth().clear_offboard();
+    }
+}
+
+/// The offboard source of a harness: the steps of a started `mailproto` (plan offboard, Task 6), as the backend gives
+/// them, with no JS session.
+struct HarnessOffboard {
+    packages: RustPackages,
+    started: BTreeMap<PackageName, Arc<PackageScope>>,
+}
+
+impl OffboardSource for HarnessOffboard {
+    fn plan(&self) -> Result<OffboardPlan, Busy> {
+        Ok(OffboardPlan { session: None, rust: rust_offboard_steps(&self.packages, &self.started) })
+    }
+}
+
+/// Sets the offboard source of the harness on its auth service: a `Mail` with the instance of `cx` (the ids of its
+/// new rows come from that instance's clock), started with `scope`. A harness whose settings do not parse has no
+/// instance; its step then fails only when it makes a row.
+fn register_offboard(auth: &TestAuth, cx: &Arc<PackageContext>, scope: PackageScope) {
+    let mail = Arc::new(Mail::default());
+    if let Err(error) = mail.state_for(cx) {
+        tracing::debug!(event = "mail_harness_no_instance", code = error.code, "the offboard step of the harness has no instance");
+    }
+    let packages = RustPackages::new(vec![mail as Arc<dyn RustPackage>]).expect("the Rust packages of the harness");
+    let started = BTreeMap::from([(scope.package.clone(), Arc::new(scope))]);
+    auth.auth().set_offboard(Arc::new(HarnessOffboard { packages, started }));
 }
 
 /// The reads that [`MailHarness::break_reads`] makes fail: more than one test makes.

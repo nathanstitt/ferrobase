@@ -22,6 +22,7 @@ export const codes = api.codes
 export const db = api.db
 export const can = api.can
 export const authorize = api.authorize
+export const auth = api.auth
 export const reject = api.reject
 export const newId = api.newId
 export const log = api.log

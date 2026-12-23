@@ -843,7 +843,8 @@ async fn control_user_ops() {
     // 6a), and the address is free: `user.create` with it makes a new user.
     let last = auth.sign_in(&test_user).await;
     let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": id}})).await;
-    assert_eq!(result(&deleted), &json!({}));
+    // The counts of the offboard (plan offboard, ruling C2): the test app declares no reassign field and no step.
+    assert_eq!(result(&deleted), &json!({"reassigned": {}, "packages": {}, "dryRun": false}));
     let reply = auth.http().with_bearer(&last.access_token).get("/api/auth/me").await;
     assert_eq!(reply.json()["error"]["code"], "session_ended");
     let row_id = id.clone();

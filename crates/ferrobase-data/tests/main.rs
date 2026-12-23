@@ -81,6 +81,7 @@ mod key_facts;
 mod keys;
 mod kv;
 mod masked_query;
+mod offboard;
 mod operation_hold;
 mod optimize_plans;
 mod order;

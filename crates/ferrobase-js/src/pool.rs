@@ -723,6 +723,8 @@ pub struct Pool {
     convert: Mutex<Option<Arc<dyn AppConvert>>>,
     /// The read of the auth event log of `ctx.auth.events` (`attach_auth_events`).
     auth_events: Mutex<Option<Arc<dyn AppAuthEvents>>>,
+    /// The user delete of `auth.admin.remove` and `auth.removeSelf` (`attach_auth_delete`).
+    auth_delete: Mutex<Option<Arc<dyn crate::auth_delete::AppAuthDelete>>>,
     /// What the seed calls need from the binary (`attach_seed`).
     seed_services: Mutex<Option<Arc<dyn SeedServices>>>,
     /// The secrets of the packages (`attach_package_secrets`).
@@ -835,6 +837,7 @@ impl Pool {
             push: Mutex::new(None),
             convert: Mutex::new(None),
             auth_events: Mutex::new(None),
+            auth_delete: Mutex::new(None),
             seed_services: Mutex::new(None),
             package_secrets: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1407,6 +1410,17 @@ impl Pool {
     /// The attached read of the auth event log.
     pub(crate) fn auth_events(&self) -> Option<Arc<dyn AppAuthEvents>> {
         self.auth_events.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the pool the user delete of `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6). With
+    /// none attached, both throw `unavailable_here`.
+    pub fn attach_auth_delete(&self, delete: Arc<dyn crate::auth_delete::AppAuthDelete>) {
+        *self.auth_delete.lock().unwrap_or_else(PoisonError::into_inner) = Some(delete);
+    }
+
+    /// The attached user delete.
+    pub(crate) fn auth_delete(&self) -> Option<Arc<dyn crate::auth_delete::AppAuthDelete>> {
+        self.auth_delete.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Gives the pool the services of the seed calls (plan 4d): `ctx.users` and `ctx.assets`. With none attached, a seed
@@ -2048,6 +2062,21 @@ impl ServerCode for Pool {
         Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
     }
 
+    /// The session of the offboard hooks of a user delete (plan offboard, F2): a write runtime of the current generation.
+    /// `Ok(None)` with no runtime taken when no package has an offboard hook of either phase; `Busy` when the pool is
+    /// retired, or when no write runtime is free in `queue_wait`.
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        if self.is_retired() {
+            return Err(Busy);
+        }
+        let current = self.shared.current();
+        let hooks = &current.registrations.hooks;
+        if hooks.offboard.is_empty() && hooks.offboard_before.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
+    }
+
     /// Runs the guards of each op, in order, before the transaction (spec section 9.1). The guards of one op have
     /// `guard_limits.guard` together; the guards of the batch have `guard_limits.transaction` together, with their own
     /// count. A guard reads through the attached database as `user`, and cannot write.
@@ -2186,8 +2215,8 @@ impl Pool {
                 batch_wall = batch_wall.saturating_add(self.shared.timer.now().saturating_duration_since(started));
                 match outcome.reply {
                     Ok(HookReply::Done) => {}
-                    Ok(HookReply::Record(_)) => {
-                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a record");
+                    Ok(HookReply::Record(_) | HookReply::Counts(_)) => {
+                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a value");
                         return Err(WriteError::ServerError(format!(
                             "collection \"{collection}\", {}: a guard returned a value; it can only reject",
                             operation.as_str()

@@ -1,7 +1,7 @@
 //! The registration table of the load of a server bundle (spec 6.1 and 7.2).
 use std::collections::BTreeMap;
 
-use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageGrants, PackageName, Schema};
+use ferrobase_data::{CollectionName, HookTable, OffboardPhase, Operation, PackageAccess, PackageGrants, PackageName, Schema};
 use serde_json::Value;
 
 use crate::channels::{
@@ -52,6 +52,10 @@ pub enum RegistrationKind {
     /// `hooks.beforeSeat`: a seat rule of the app. The data layer calls it before a write of `users` that gives a row a
     /// seat. It has no collection and no operation.
     Seat,
+    /// `hooks.offboard` and `hooks.offboard.before`: the offboard hook of a package, which a user delete calls in its
+    /// transaction (plan offboard, D3 and ruling C3). `operation` is `main` or `before`; it has no collection. At most one
+    /// of each phase for each package.
+    Offboard,
     /// `hooks.after`.
     After,
     /// `jobs.define`.
@@ -95,6 +99,7 @@ impl RegistrationKind {
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
             "seat" => Some(RegistrationKind::Seat),
+            "offboard" => Some(RegistrationKind::Offboard),
             "after" => Some(RegistrationKind::After),
             "job" => Some(RegistrationKind::Job),
             "cron" => Some(RegistrationKind::Cron),
@@ -115,6 +120,7 @@ impl RegistrationKind {
             RegistrationKind::Before => "hooks.before",
             RegistrationKind::BeforeCommit => "hooks.beforeCommit",
             RegistrationKind::Seat => "hooks.beforeSeat",
+            RegistrationKind::Offboard => "hooks.offboard",
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
             RegistrationKind::Cron => "cron.schedule",
@@ -209,6 +215,8 @@ pub struct Registration {
     pub registry: Option<String>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
     pub step_down: bool,
+    /// The phase of an offboard hook; `None` for each other kind.
+    pub offboard_phase: Option<OffboardPhase>,
     /// The index of the function in the runtime: the order of the call in the load.
     pub index: usize,
     /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
@@ -492,6 +500,24 @@ impl Registrations {
             (RegistrationKind::BeforeCommit, Some(collection), _, _) => self.hooks.before_commit.push((index, collection.clone())),
             // The seat rules run in the order of their registrations, and the first refusal wins.
             (RegistrationKind::Seat, _, _, _) => self.hooks.seat.push(index),
+            (RegistrationKind::Offboard, _, _, _) => {
+                let (hooks, function) = match registration.offboard_phase {
+                    Some(OffboardPhase::Main) => (&mut self.hooks.offboard, "hooks.offboard"),
+                    Some(OffboardPhase::Before) => (&mut self.hooks.offboard_before, "hooks.offboard.before"),
+                    None => {
+                        return Err(refuse("hooks.offboard: the registration is not complete".to_string(), &registration.position));
+                    }
+                };
+                // One hook for each phase and package: the order of two hooks of one package would be the order of the
+                // calls, which a reader of the code does not see.
+                if hooks.insert(registration.package.clone(), index).is_some() {
+                    return Err(refuse_with(
+                        "offboard_twice",
+                        format!("the package {} calls {function} twice", registration.package),
+                        &registration.position,
+                    ));
+                }
+            }
             (RegistrationKind::Job, _, _, Some(job)) => {
                 if self.jobs.insert((registration.package.clone(), job.clone()), index).is_some() {
                     return Err(refuse(
@@ -691,6 +717,7 @@ fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>
         channel_rule: None,
         registry,
         step_down: false,
+        offboard_phase: None,
         index,
         position: raw.position.clone(),
     }
@@ -726,6 +753,7 @@ fn job_name_ok(name: &str) -> bool {
 fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &PackageAccess) -> Result<Registration, LoadError> {
     let function = match raw.method.as_deref() {
         Some(method) if raw.kind == RegistrationKind::Route => format!("routes.{}", method.to_ascii_lowercase()),
+        _ if raw.kind == RegistrationKind::Offboard && raw.operation.as_deref() == Some("before") => "hooks.offboard.before".to_string(),
         _ => raw.kind.function_name().to_string(),
     };
     let function = function.as_str();
@@ -744,6 +772,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         channel_rule: None,
         registry: None,
         step_down: false,
+        offboard_phase: None,
         index,
         position,
     };
@@ -806,6 +835,17 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
     if raw.kind == RegistrationKind::Seat {
         if !raw.function {
             return Err(refuse(format!("{function}: the seat rule is not a function"), &checked.position));
+        }
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Offboard {
+        checked.offboard_phase = match raw.operation.as_deref() {
+            Some("main") => Some(OffboardPhase::Main),
+            Some("before") => Some(OffboardPhase::Before),
+            _ => return Err(refuse(format!("{function}: the phase is not `main` or `before`"), &checked.position)),
+        };
+        if !raw.function {
+            return Err(refuse(format!("{function}: the offboard hook is not a function"), &checked.position));
         }
         return Ok(checked);
     }
