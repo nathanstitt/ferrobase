@@ -29,17 +29,25 @@
 #![cfg_attr(not(test), expect(dead_code, reason = "the client plugins call it from NB-2 Task 3"))]
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use oxc::{
+    allocator::Allocator,
     ast::ast::{
         ArrowFunctionExpression, AwaitExpression, BindingIdentifier, BlockStatement, Class, Declaration, ExportDefaultDeclarationKind,
         ForOfStatement, ForStatementInit, ForStatementLeft, Function, ImportDeclarationSpecifier, ImportMeta, Program, Statement,
         TSModuleReference, VariableDeclaration, VariableDeclarationKind,
     },
     ast_visit::{Visit, walk},
+    parser::Parser,
     span::Span,
     syntax::scope::ScopeFlags,
 };
+
+use crate::diagnostic::printable;
+use crate::env::position;
+use crate::error::BuildError;
+use crate::{sources, syntax};
 
 /// A name that a module declares twice: the spans of the two binding identifiers, in source order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +71,34 @@ pub(crate) fn find_duplicate(program: &Program<'_>) -> Option<Duplicate> {
         earliest = first_of(earliest, function);
     }
     earliest.map(|pair| Duplicate { name: pair.name.to_string(), first: pair.first, second: pair.second })
+}
+
+/// The error for the first duplicate declaration of `program`, the parse of `source` (the text of the module `id`
+/// as loaded). Each span becomes a line and column only with the text it came from.
+pub(crate) fn check(app: &Path, id: &str, program: &Program<'_>, source: &str) -> Option<BuildError> {
+    let found = find_duplicate(program)?;
+    let (line, column) = position(source, found.second.start as usize);
+    let (first_line, first_column) = position(source, found.first.start as usize);
+    Some(BuildError::DuplicateDeclaration {
+        file: printable(&sources::display(app, Path::new(id))),
+        line,
+        column,
+        name: printable(&found.name),
+        first_line,
+        first_column,
+    })
+}
+
+/// [`check`] on a parse of `source`, read as Rolldown reads a module (every `.ts`/`.tsx` file is a module there). A
+/// text that does not parse is not judged: Rolldown or the step that changed it reports the syntax error itself.
+pub(crate) fn check_text(app: &Path, id: &str, source: &str) -> Option<BuildError> {
+    let source_type = syntax::source_type(id)?.with_module(true);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    check(app, id, &parsed.program, source)
 }
 
 #[derive(Clone, Copy)]
@@ -450,10 +486,9 @@ impl<'a> Visit<'a> for Markers {
 
 #[cfg(test)]
 mod tests {
-    use oxc::{allocator::Allocator, parser::Parser, span::SourceType};
+    use oxc::span::SourceType;
 
     use super::*;
-    use crate::env::position;
 
     const X: &str = " from './x'";
 
@@ -473,7 +508,10 @@ mod tests {
         dup_as(src, SourceType::tsx().with_module(true))
     }
 
-    fn expect(rows: &[(String, &str, (usize, usize), (usize, usize))]) {
+    /// A source and its expected `(name, second, first)`.
+    type Row<'a> = (String, &'a str, (usize, usize), (usize, usize));
+
+    fn expect(rows: &[Row<'_>]) {
         for (src, name, second, first) in rows {
             assert_eq!(dup(src), Some(((*name).to_string(), *second, *first)), "{src}");
         }
@@ -666,5 +704,32 @@ mod tests {
     #[test]
     fn a_javascript_program_is_left_to_oxc() {
         assert_eq!(dup_as(&format!("import {{ a }}{X}\nconst a = 1"), SourceType::mjs()), None);
+    }
+
+    const APP: &str = "/srv/app";
+
+    #[test]
+    fn the_error_names_the_file_line_and_column() {
+        let id = format!("{APP}/lib/dup.ts");
+        let found = check_text(Path::new(APP), &id, "// one\n// two\nimport { a } from './x'\nconst a = 1\n");
+        let Some(BuildError::DuplicateDeclaration { file, line, column, name, first_line, first_column }) = found else {
+            panic!("no duplicate_declaration: {found:?}");
+        };
+        assert_eq!((file.as_str(), line, column, name.as_str(), first_line, first_column), ("lib/dup.ts", 4, 7, "a", 3, 10));
+    }
+
+    #[test]
+    fn a_virtual_id_is_printable() {
+        let found = check_text(Path::new(APP), "\0virtual.ts", "import { a } from './x'\nconst a = 1\n");
+        let Some(BuildError::DuplicateDeclaration { file, .. }) = found else {
+            panic!("no duplicate_declaration: {found:?}");
+        };
+        assert!(!file.contains('\0'), "{file:?}");
+        assert!(file.contains("\\u{0}virtual.ts"), "{file:?}");
+    }
+
+    #[test]
+    fn a_text_that_does_not_parse_is_not_judged() {
+        assert!(check_text(Path::new(APP), &format!("{APP}/lib/dup.ts"), "import { a").is_none());
     }
 }
