@@ -1812,15 +1812,26 @@ fn password_set_times(server: &TestServer, id: &str) -> Vec<i64> {
 
 /// Fix round 1 of Task 5b (one rule: the auth writes of a seed use the clock that auth reads in that process). The make of
 /// the snapshot is a fresh run, and its auth reads the seed clock: the user that the seed made has its password set at the
-/// start of the seed clock (`startMs`, plus the few ms that the run moves it), not at the real time of the make.
+/// start of the seed clock (`startMs`, plus the few ms that the run moves it), not at the real time of the make. The upper
+/// bound is the end of the run on the seed clock: `ended_at` of the run in `_seed_runs`, which the snapshot holds.
 #[test]
 fn the_auth_rows_of_a_fresh_seed_run_are_on_the_seed_clock() {
     let (app, tmp, logs) = (fixture_app(), ferrobase_testlog::private_tempdir(), ferrobase_testlog::private_tempdir());
     let server = start_seeded(app.path(), tmp.path(), &[], &logs.path().join("one.log"));
     let start = server.ready["seed"]["startMs"].as_i64().unwrap();
+    let file = data_of(tmp.path()).join("db/data.sqlite");
+    let database = ferrobase_data::connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let ended: i64 = database
+        .query_row("SELECT ended_at FROM _seed_runs WHERE env = 'test' AND state = 'done' ORDER BY run DESC LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    assert!(ended >= start, "the run ended at {ended}, before the seed start {start}");
     let times = password_set_times(&server, &seed_user_id("ann@example.test"));
     assert_eq!(times.len(), 1, "{times:?}");
-    assert!((start..start + 60_000).contains(&times[0]), "the seed set the password at {}, not at the seed start {start}", times[0]);
+    assert!(
+        (start..=ended).contains(&times[0]),
+        "the seed set the password at {}, not on the seed clock of the run {start}..={ended}",
+        times[0]
+    );
 }
 
 /// Fix round 1 of Task 5b: an in-place seed run (`ferrobase seed` through the control socket of a running test-server, the
