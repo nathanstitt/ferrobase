@@ -743,15 +743,16 @@ fn thread_ops_of_delete(
 /// and the files trim removes a blob that no row names (ruling 31). A `Stale` answer reads again, at most
 /// [`MAX_RETRIES`] times.
 ///
-/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). This function has no user-facing caller
-/// yet. Its one system caller is the sweep of orphan drafts, through its variant [`delete_draft`]. A later user-facing
-/// caller (an expunge, a draft replace) must check the user's right to the delete before the call, and must give the
-/// delete a real actor for the audit log (S5-S7 review, item 1).
+/// `data` is a `system()` handle: only the server deletes a message (spec 9.1). Each caller is a user's action (an
+/// expunge, a draft replace), so `actor` is the id of that user: each write of the delete records it in the audit log
+/// (`with_actor`), never `system`, and keeps the authority of `data`. The caller must check the user's right to the
+/// delete before the call (S5-S7 review, item 1). The sweep of orphan drafts has no user: it calls [`delete_draft`].
 ///
 /// # Errors
-/// `Data(NotFound)` for no row; `Data(Stale)` after the last retry; `Data` for each other read or write error.
-pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreError> {
-    delete_checked(data, message, None, &mut |_| Ok(()))
+/// `Data(NotFound)` for no row; `Data(Stale)` after the last retry; `Data(UnknownActor)` when `actor` is not an enabled
+/// user (nothing is deleted); `Data` for each other read or write error.
+pub fn delete_message(data: &PackageData, message: &str, actor: &str) -> Result<(), StoreError> {
+    delete_checked(&data.with_actor(actor), message, None, &mut |_| Ok(()))
 }
 
 /// [`delete_message`] with a test seam (feature `test-support`): `hook` gets the number of the try (0 for the first)
@@ -763,9 +764,10 @@ pub fn delete_message(data: &PackageData, message: &str) -> Result<(), StoreErro
 pub fn delete_message_with_hook(
     data: &PackageData,
     message: &str,
+    actor: &str,
     hook: &mut dyn FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    delete_checked(data, message, None, hook)
+    delete_checked(&data.with_actor(actor), message, None, hook)
 }
 
 /// Blocking. The delete of the sweep of orphan drafts: as [`delete_message`], but it deletes the row `message` only when

@@ -1,5 +1,6 @@
 //! The integration tests of ferrobase-pkg-mailproto, in one test binary: each module is one test file.
 
+mod audit;
 mod decl;
 mod deliver;
 mod dns;

@@ -483,7 +483,7 @@ async fn delete_gives_the_bytes_back() {
     let summary = fx.one(THREAD_STATES, eq("thread", &thread));
     assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total")), (1, 2), "one summary of the thread");
 
-    delete_message(&fx.system(), &test_id("x2")).expect("the delete");
+    delete_message(&fx.system(), &test_id("x2"), &fx.ann).expect("the delete");
     assert!(fx.get(MESSAGES, &test_id("x2")).is_none(), "the row is gone");
     assert!(fx.rows(STATES, eq("message", &test_id("x2"))).is_empty(), "its states are gone");
     assert!(!fx.attached(&second.id), "the delete frees the blob (ruling 31)");
@@ -494,12 +494,12 @@ async fn delete_gives_the_bytes_back() {
     let summary = fx.one(THREAD_STATES, eq("thread", &thread));
     assert_eq!((int_of(&summary, "unread"), int_of(&summary, "total"), int_of(&summary, "latest_at")), (1, 1, T0), "{summary:?}");
 
-    delete_message(&fx.system(), &test_id("x1")).expect("the last delete");
+    delete_message(&fx.system(), &test_id("x1"), &fx.ann).expect("the last delete");
     assert!(fx.get(THREADS, &thread).is_none(), "the last message deletes the thread");
     assert!(fx.rows(THREAD_STATES, eq("thread", &thread)).is_empty());
     let mailbox = fx.mailbox(&fx.ann_box);
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0));
-    let again = delete_message(&fx.system(), &test_id("x1"));
+    let again = delete_message(&fx.system(), &test_id("x1"), &fx.ann);
     assert!(matches!(again, Err(StoreError::Data(DataError::NotFound))), "{again:?}");
 }
 
@@ -532,7 +532,7 @@ async fn a_delete_keeps_a_state_change_made_during_it() {
         }
         Ok(())
     };
-    delete_message_with_hook(&fx.system(), &test_id("x2"), &mut mark_seen).expect("the delete");
+    delete_message_with_hook(&fx.system(), &test_id("x2"), &fx.ann, &mut mark_seen).expect("the delete");
     assert_eq!(tries, vec![0], "the seam ran for the one try");
     assert!(fx.get(MESSAGES, &test_id("x2")).is_none(), "the row is gone");
     let summary = fx.one(THREAD_STATES, eq("thread", &thread));
@@ -982,7 +982,7 @@ async fn a_delete_removes_the_message_for_each_member_and_frees_the_quota() {
     fx.h.as_user(&fx.bob).update(STATES, &state, row(&[("flagged", Value::Bool(true))]), None).expect("bob flags the first");
 
     // Bob expunges the second message; the caller checked his right, the store deletes it for each member.
-    delete_message(&fx.system(), &test_id("q2")).expect("the delete");
+    delete_message(&fx.system(), &test_id("q2"), &fx.bob).expect("the delete");
     for user in [&fx.ann, &fx.bob] {
         assert!(!reads(&fx, user, MESSAGES, &test_id("q2")), "the message is gone for each member");
     }
@@ -997,7 +997,7 @@ async fn a_delete_removes_the_message_for_each_member_and_frees_the_quota() {
     let drafts = target_in(&fx.ann_box, SpecialFolder::Drafts, true);
     fx.copy(&draft_raw, &drafts, &draft_meta("q3", &fx.bob, T0 + 2)).await.expect("bob's draft");
     assert!(int_of(&fx.mailbox(&fx.ann_box), "used_bytes") > size_i64(&first));
-    delete_message(&fx.system(), &test_id("q3")).expect("the draft delete");
+    delete_message(&fx.system(), &test_id("q3"), &fx.bob).expect("the draft delete");
     let mailbox = fx.mailbox(&fx.ann_box);
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size_i64(&first), 1), "the draft bytes are free");
     assert_eq!(fx.one(THREAD_STATES, eq("thread", &thread)), summary, "a draft delete changes no summary");

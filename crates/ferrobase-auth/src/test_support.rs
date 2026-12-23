@@ -131,6 +131,9 @@ pub struct SettingsPatch {
     /// The collections that the audit log records (design `docs/specs/2026-12-22-audit-core-design.md`), each with its
     /// fields: the server sets them from the registrations; this test server from the patch.
     pub audit: Vec<(String, Vec<String>)>,
+    /// The audit registrations of a package (a Rust decl), checked against the merged schema at start as the server
+    /// checks them (`AuditSet::add`): a refused one stops the start of the test server.
+    pub audit_registrations: Vec<ferrobase_data::AuditRegistration>,
 }
 
 impl SettingsPatch {
@@ -138,6 +141,14 @@ impl SettingsPatch {
     #[must_use]
     pub fn audit(mut self, collection: &str, fields: &[&str]) -> SettingsPatch {
         self.audit.push((collection.to_string(), fields.iter().map(ToString::to_string).collect()));
+        self
+    }
+
+    /// The patch with `registrations` added to the audit log, with their checks (see
+    /// [`SettingsPatch::audit_registrations`]).
+    #[must_use]
+    pub fn audit_registered(mut self, registrations: Vec<ferrobase_data::AuditRegistration>) -> SettingsPatch {
+        self.audit_registrations.extend(registrations);
         self
     }
 
@@ -1151,7 +1162,11 @@ fn open_database_with(
         let entry = ferrobase_data::AuditEntry { fields: fields.clone(), parent: None };
         (CollectionName::parse(collection).expect("an audit collection address"), entry)
     });
-    schema.set_audit(ferrobase_data::AuditSet::new(audit));
+    let mut audit = ferrobase_data::AuditSet::new(audit);
+    for registration in &patch.audit_registrations {
+        audit.add(&schema, registration, false).unwrap_or_else(|error| panic!("the audit registration of the patch: {}", error.reason));
+    }
+    schema.set_audit(audit);
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {
         Some((forward, on_commit)) => (Some(forward), on_commit),

@@ -534,7 +534,7 @@ async fn a_state_delete_needs_no_full_pass() {
     assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "total"), 2);
     let before = *started.inst.follow_counts().borrow();
 
-    delete_message(&fx.system(), &test_id("m2")).expect("the delete");
+    delete_message(&fx.system(), &test_id("m2"), &fx.bob).expect("the delete");
     let counts = started.wait_cursor(FollowTask::Threads, fx.marker("d-marker")).await;
     assert_eq!(int_of(&fx.bob_summary(&one.thread).expect("the summary"), "total"), 1, "the summary of the message that stays");
     assert_eq!(counts.threads.full_passes, before.threads.full_passes, "no full pass for a state delete: {counts:?}");

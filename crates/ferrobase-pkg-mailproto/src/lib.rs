@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::Router;
 use ferrobase_listen::{Conn, Handler, ListenLimits, Listener};
 use ferrobase_packages::manifest::ConfigType;
-use ferrobase_packages::rust::{CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
+use ferrobase_packages::rust::{AuditDecl, CapabilitiesDecl, EmbeddedMigration, KeyDecl, ListenerDecl, ListenerTls, PackageDecl};
 use ferrobase_packages::rust_package::{
     BoundListener, PackageContext, PackageError, PackageFuture, PackageHandle, RustPackage, SeedContext,
 };
@@ -185,7 +185,15 @@ pub const DECL: PackageDecl = PackageDecl {
     has_seed: true,
     client: None,
     wrapped_tables: &[],
-    audit: &[],
+    // The history of each message: who read, flagged, moved, labelled or expunged it. After an expunge the members of
+    // the mailbox read its rows (the parent). The read rule of `mailboxes` (a member) is implied by the read rule of
+    // `states` (a member, and the author of a draft), so a shared row's history reaches no new reader; a deleted
+    // draft's history reaches the members (design of the audit log, section 5.2, accepted).
+    audit: &[AuditDecl {
+        collection: "states",
+        fields: &["seen", "flagged", "answered", "deleted", "draft", "keywords", "folder"],
+        parent: Some("mailbox"),
+    }],
 };
 
 /// The mail package (spec 6.1, plan ruling 50).

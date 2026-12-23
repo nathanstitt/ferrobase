@@ -24,6 +24,7 @@ use ferrobase_packages::package_auth::PackageAuth;
 use ferrobase_packages::package_convert::PackageConvert;
 use ferrobase_packages::package_data::{DataParts, PackageData};
 use ferrobase_packages::package_handles::{PackageMac, PackageSeal, PackageUsers};
+use ferrobase_packages::rust::audit_registrations;
 use ferrobase_packages::rust_package::{PackageContext, PoolSource, SeedContext, SeedEnd};
 use zeroize::Zeroizing;
 
@@ -170,7 +171,12 @@ impl MailHarness {
         let roles: Vec<String> = managers.iter().map(|role| format!("\"{role}\"")).collect();
         // The server fills the marker at start (plan mail-2, Task 1c); the harness fills it the same way.
         let schema = compiled.replace(MARKER, &roles.join(","));
-        let mut patch = SettingsPatch::default().set("auth.roles", ROLES).app_package_schema(DECL.name, &schema);
+        let package = PackageName::parse(DECL.name).expect("the package name");
+        // The audit decls of the package, checked against the merged schema as the start of the server checks them.
+        let mut patch = SettingsPatch::default()
+            .set("auth.roles", ROLES)
+            .app_package_schema(DECL.name, &schema)
+            .audit_registered(audit_registrations(&package, &DECL));
         if !managers.is_empty() {
             patch = patch.set("auth.managerRoles", &managers.join(","));
         }
@@ -182,7 +188,6 @@ impl MailHarness {
             FileLimits { max_upload_bytes: MAX_UPLOAD_BYTES, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
         let files = Files::open(&files_dir.path().join("files"), database.clone(), Arc::new(FixedUrlKey), limits, TEST_PUBLIC_URL.into())
             .expect("the files service");
-        let package = PackageName::parse(DECL.name).expect("the package name");
         let access = Arc::new(PackageAccess::new(BTreeMap::from([(package.clone(), Peers::default())])));
         let scope = PackageScope {
             package: package.clone(),
@@ -295,6 +300,16 @@ impl MailHarness {
         let signed = self.auth.sign_in(&user).await;
         self.roles.lock().unwrap_or_else(PoisonError::into_inner).insert(user.id.clone(), role.into());
         (user.id, format!("Bearer {}", signed.access_token))
+    }
+
+    /// A sync client of the `/ws` endpoint of the harness's server, signed in with `bearer` (the `Authorization` value of
+    /// [`MailHarness::signed_user`]), and the answer to its `hello`.
+    ///
+    /// # Panics
+    /// When `bearer` is not a `Bearer` value: this is a test helper.
+    pub async fn socket(&self, bearer: &str) -> (ferrobase_sync::test_support::Client, serde_json::Value) {
+        let token = bearer.strip_prefix("Bearer ").expect("a Bearer value");
+        self.auth.socket(token).await
     }
 
     /// A data handle of `user` (an id of [`MailHarness::make_user`]), as server code that acts as the user: the rules,
