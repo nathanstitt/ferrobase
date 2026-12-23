@@ -347,3 +347,36 @@ async fn a_demotion_marks_its_own_transaction() {
     record_about(&auth, "user.renamed", Some(&demoted.id)).await;
     assert_eq!(marks(&auth, "user.renamed", Some(&demoted.id)), [0], "a row after the demotion and the drain");
 }
+
+/// Only a change row of the kind `superuser_removed` marks a row: a role change of a member leaves a change row of the
+/// kind `role` that is not drained yet (it is in the same transaction), and the event about the member has 0.
+#[tokio::test]
+async fn a_role_change_row_does_not_mark() {
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.roles", "member,guest")).await;
+    let member = auth.make_user("member").await;
+    let (db, id) = (auth.database().clone(), member.id.clone());
+    let pending: i64 = ferrobase_spawn::spawn_blocking(move || {
+        db.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET role = 'guest' WHERE id = ?1", [&id])?;
+            let pending: i64 =
+                tx.query_row("SELECT count(*) FROM _auth_changes WHERE user = ?1 AND kind = 'role'", [&id], |row| row.get(0))?;
+            let fields = EventFields {
+                at: 1,
+                user: Some(&id),
+                actor: Some(&CLI),
+                session: None,
+                api_token: None,
+                source: &Source::default(),
+                detail: json!({"old": "member", "new": "guest"}),
+            };
+            record(tx, "user.role_changed", fields).map_err(|error| WriteError::Storage(error.message))?;
+            Ok(pending)
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the write")
+    .1;
+    assert_eq!(pending, 1, "the change row of the role is there, not drained");
+    assert_eq!(marks(&auth, "user.role_changed", Some(&member.id)), [0]);
+}
