@@ -382,6 +382,8 @@ impl Pool {
             user: identity.user,
             scopes: identity.scopes,
             mark: identity.mark,
+            // The recheck gives the session: a self-delete reads the identity again first.
+            session: None,
             recheck: Some(identity.recheck),
         });
         let top = TopCall {

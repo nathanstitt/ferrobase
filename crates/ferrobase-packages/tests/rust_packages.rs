@@ -747,6 +747,7 @@ async fn a_write_only_caller_cannot_read_through_call_db() {
             user: test_user(test_id("alice"), "member"),
             scopes: Some(RouteScopes { read, write: true }),
             mark: None,
+            session: None,
             recheck: None,
         };
         RustCall::new(identity, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))

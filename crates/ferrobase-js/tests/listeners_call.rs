@@ -90,7 +90,7 @@ impl CallerCheck for Switch {
         if self.gone.load(Ordering::SeqCst) {
             return Err(CallerGone::Ended);
         }
-        Ok(RouteIdentity { user: self.user.clone(), scopes: self.scopes, mark: None, recheck: None })
+        Ok(RouteIdentity { user: self.user.clone(), scopes: self.scopes, mark: None, session: None, recheck: None })
     }
 }
 

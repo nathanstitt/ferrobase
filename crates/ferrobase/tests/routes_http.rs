@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 struct TestCaller;
 
 fn alice(scopes: Option<RouteScopes>) -> RouteIdentity {
-    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes, mark: None, recheck: None }
+    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes, mark: None, session: None, recheck: None }
 }
 
 impl RouteCaller for TestCaller {
