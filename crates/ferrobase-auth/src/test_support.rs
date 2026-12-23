@@ -594,8 +594,10 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
-        // As the start of `serve` sets the packages of its app: the packages of the tests have `sessions` in force.
-        let packages = TEST_SESSION_PACKAGES.iter().map(ToString::to_string).collect();
+        // As the start of `serve` sets the packages of its app: the packages of the tests have `sessions` in force. No
+        // session is live yet, so the grants end nothing: each test passes its own grant to each call.
+        let packages =
+            TEST_SESSION_PACKAGES.iter().map(|name| (name.to_string(), ferrobase_data::grants::SessionsGrant::default())).collect();
         auth.set_session_packages(&packages).expect("the packages of package sessions");
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
         // authenticator of the auth service.
@@ -950,6 +952,24 @@ impl TestAuth {
         .await
         .expect("the start ends")
         .unwrap_or_else(|error| panic!("the package session: {error:?}"))
+    }
+
+    /// The patch of R43 (`patch`, its JSON body) of the user `id` by `actor`, with no HTTP: how many sessions it ended.
+    ///
+    /// # Errors
+    ///
+    /// As R43.
+    ///
+    /// # Panics
+    ///
+    /// When `patch` is not a body of R43.
+    pub async fn patch_user(&self, actor: &crate::service::Actor, id: &str, patch: &Value) -> crate::AuthResult<usize> {
+        let patch: crate::ops::UserPatch = serde_json::from_value(patch.clone()).expect("a body of R43");
+        let (auth, actor, id) = (self.auth.clone(), actor.clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || auth.update_user(&actor, &id, &patch, &crate::events::Source::default()))
+            .await
+            .expect("the patch ends")
+            .map(|(_, ended)| ended)
     }
 
     /// The stored password text of `user`, if any.

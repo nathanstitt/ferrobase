@@ -1185,20 +1185,110 @@ async fn a_start_needs_the_grant_in_force() {
     let ghost = StartCall { package: "ghost", ..StartCall::proved(&user) }.on(&auth).await.expect_err("ghost is not in force");
     assert_eq!((ghost.code, ghost.status), ("capability_missing", 403), "{}", ghost.message);
 
-    let set = |in_force: bool| {
-        let service = auth.auth().clone();
-        ferrobase_spawn::spawn_blocking(move || service.set_session_grant("demo", in_force))
-    };
-    assert_eq!(set(false).await.expect("the call ends").expect("a revoke"), 1, "one session ended");
+    assert_eq!(set_grant(&auth, "demo", None).await.expect("a revoke"), 1, "one session ended");
     assert_eq!(package_rows(&auth, &user.id), [(live.clone(), Some("package_revoked".to_string()))]);
     let refused = StartCall::proved(&user).on(&auth).await.expect_err("a start after the revoke");
     assert_eq!(refused.code, "capability_missing");
     assert_eq!(package_rows(&auth, &user.id).len(), 1, "a refused start writes no row");
 
-    assert_eq!(set(true).await.expect("the call ends").expect("a grant"), 0);
+    assert_eq!(set_grant(&auth, "demo", Some(start_grant())).await.expect("a grant"), 0);
     let back = StartCall::proved(&user).on(&auth).await.expect("a start after the grant").session.id;
     let ids: BTreeSet<String> = package_rows(&auth, &user.id).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, BTreeSet::from([live, back]));
+}
+
+/// [`ferrobase_auth::service::Auth::set_session_grant`] of `package` to `grant`, on a blocking thread.
+async fn set_grant(auth: &TestAuth, package: &'static str, grant: Option<SessionsGrant>) -> AuthResult<usize> {
+    let service = auth.auth().clone();
+    ferrobase_spawn::spawn_blocking(move || service.set_session_grant(package, grant.as_ref())).await.expect("the call ends")
+}
+
+/// The reason of the end of each package session of the user `id`, by session id (`None`: live).
+fn reasons(auth: &TestAuth, id: &str) -> std::collections::BTreeMap<String, Option<String>> {
+    package_rows(auth, id).into_iter().collect()
+}
+
+/// R19, final review: a narrower grant ends, in one write and with the reason `package_revoked`, each live session of
+/// the package that it no longer covers: a demo session when the grant has no `demo`, and a session whose user has a
+/// role that is not in `start`. A session that the grant still covers stays live, and a session of another package is
+/// not touched. The twin: a grant that covers each session ends none.
+#[tokio::test]
+async fn a_narrower_grant_ends_the_sessions_it_does_not_cover() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let (guest, member) = (auth.make_user("guest").await, auth.make_user("member").await);
+    let by_email = auth.package_session(&guest, "demo", "r", Proof::Email).await.session.id;
+    let by_demo = auth.package_session(&guest, "demo", "r", Proof::Demo).await.session.id;
+    let of_member = auth.package_session(&member, "demo", "r", Proof::Email).await.session.id;
+    let other = auth.package_session(&member, "other", "r", Proof::Email).await.session.id;
+    let wide = SessionsGrant { start: vec!["guest".into(), "member".into()], ..start_grant() };
+    assert_eq!(set_grant(&auth, "demo", Some(wide.clone())).await.expect("a wide grant"), 0, "the twin");
+
+    let no_demo = SessionsGrant { demo: None, ..wide };
+    assert_eq!(set_grant(&auth, "demo", Some(no_demo)).await.expect("a grant with no demo"), 1);
+    let revoked = Some("package_revoked".to_string());
+    assert_eq!(reasons(&auth, &guest.id), [(by_email.clone(), None), (by_demo.clone(), revoked.clone())].into());
+
+    let guest_only = SessionsGrant { demo: None, ..start_grant() };
+    assert_eq!(set_grant(&auth, "demo", Some(guest_only)).await.expect("a grant of guest only"), 1);
+    assert_eq!(reasons(&auth, &member.id), [(of_member, revoked.clone()), (other, None)].into(), "other is not touched");
+    assert_eq!(reasons(&auth, &guest.id), [(by_email, None), (by_demo, revoked)].into(), "the covered session stays");
+}
+
+/// R19, final review: the grants in force of the app (a start of the server, a reload, an operation) end in one write
+/// each live package session that they do not cover: a package with no grant, a demo session of a grant with no `demo`,
+/// and a role out of `start`. A covered session stays live.
+#[tokio::test]
+async fn the_grants_of_the_app_end_the_sessions_they_do_not_cover() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let (guest, member) = (auth.make_user("guest").await, auth.make_user("member").await);
+    let kept = auth.package_session(&guest, "demo", "r", Proof::Email).await.session.id;
+    let by_demo = auth.package_session(&guest, "demo", "r", Proof::Demo).await.session.id;
+    let ghost = auth.package_session(&guest, "ghost", "r", Proof::Email).await.session.id;
+    let of_member = auth.package_session(&member, "other", "r", Proof::Email).await.session.id;
+    let grants = std::collections::BTreeMap::from([
+        ("demo".to_string(), SessionsGrant { demo: None, ..start_grant() }),
+        ("other".to_string(), start_grant()),
+    ]);
+    let service = auth.auth().clone();
+    let ended = ferrobase_spawn::spawn_blocking(move || service.set_session_packages(&grants)).await.expect("the call ends");
+    assert_eq!(ended.expect("the grants of the app"), 3);
+    let revoked = Some("package_revoked".to_string());
+    assert_eq!(reasons(&auth, &guest.id), [(kept, None), (by_demo, revoked.clone()), (ghost, revoked.clone())].into());
+    assert_eq!(reasons(&auth, &member.id), [(of_member, revoked)].into());
+}
+
+/// R19, final review: an ensure needs the grant in force, as a start does. After a revoke it is `capability_missing`
+/// (403): it makes no user, and it does not give a user that exists. A grant gives the ensure back.
+#[tokio::test]
+async fn an_ensure_needs_the_grant_in_force() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let made = EnsureCall::proved("first@example.test").on(&auth).await.expect("an ensure");
+    assert!(made.created);
+    set_grant(&auth, "demo", None).await.expect("a revoke");
+    for email in ["new@example.test", "first@example.test"] {
+        let refused = EnsureCall::proved(email).on(&auth).await.expect_err("an ensure after the revoke");
+        assert_eq!((refused.code, refused.status), ("capability_missing", 403), "{email}: {}", refused.message);
+    }
+    assert!(ids_of_email(&auth, "new@example.test").is_empty(), "no user row");
+    set_grant(&auth, "demo", Some(guest_grant())).await.expect("a grant");
+    let back = EnsureCall::proved("new@example.test").on(&auth).await.expect("an ensure after the grant");
+    assert!(back.created);
+}
+
+/// R43 `demoPackage`, final review: a clear of the marker gives how many demo sessions of the old package it ended (an
+/// email session stays); a patch that changes nothing gives 0.
+#[tokio::test]
+async fn a_clear_of_the_marker_counts_the_sessions_it_ends() {
+    let auth = TestAuth::start(demo_settings()).await;
+    let member = marked_member(&auth).await;
+    for _ in 0..2 {
+        auth.package_session(&member, "demo", "r", Proof::Demo).await;
+    }
+    let email = auth.package_session(&member, "demo", "r", Proof::Email).await.session.id;
+    let cli = Actor::Cli { uid: 0 };
+    assert_eq!(auth.patch_user(&cli, &member.id, &json!({"demoPackage": null})).await.expect("a clear"), 2);
+    assert_eq!(reasons(&auth, &member.id).get(&email), Some(&None), "the email session stays");
+    assert_eq!(auth.patch_user(&cli, &member.id, &json!({"demoPackage": null})).await.expect("no change"), 0);
 }
 
 /// Two threads that start for one user at once make two sessions: two rows, two ids.

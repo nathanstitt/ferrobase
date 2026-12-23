@@ -514,8 +514,12 @@ pub fn answer_of(error: &CallError) -> RouteResponse {
         "rejected" | "invalid_row" | "invalid_code" => app(400),
         "invalid_token" | "token_expired" | "session_ended" => app(401),
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
-        "insufficient_scope" | "origin_refused" => app(403),
+        // The refusals of `ctx.auth.users.ensure` and `ctx.auth.sessions.start` keep the status of the auth service.
+        "insufficient_scope" | "origin_refused" | "proof_required" | "user_disabled" | "mfa_enrolled" | "mfa_required"
+        | "capability_missing" | "insecure_transport" => app(403),
+        "seat_refused" => app(402),
         "not_found" => app(404),
+        "invalid_target" | "invalid_email" => app(422),
         "conflict" => app(409),
         "too_large" => app(413),
         "rate_limited" => with_retry_after(429, app(429)),
@@ -758,5 +762,27 @@ mod tests {
         assert_eq!(answer(&thrown("rate_limited")), (429, "rate_limited".to_string(), Some(1)));
         assert_eq!(answer(&thrown("not_found")), (404, "not_found".to_string(), None));
         assert_eq!(answer(&CallError::OutOfMemory), (500, "server_error".to_string(), None));
+    }
+
+    /// A refusal of `ctx.auth.users.ensure` or `ctx.auth.sessions.start` that the route does not catch answers with the
+    /// status of the code that the auth service gives it, not 500.
+    #[test]
+    fn an_uncaught_session_refusal_keeps_its_status() {
+        let cases = [
+            ("proof_required", 403),
+            ("invalid_target", 422),
+            ("user_disabled", 403),
+            ("mfa_enrolled", 403),
+            ("mfa_required", 403),
+            ("capability_missing", 403),
+            ("invalid_email", 422),
+            ("insecure_transport", 403),
+            ("origin_refused", 403),
+            ("seat_refused", 402),
+        ];
+        for (code, status) in cases {
+            assert_eq!(answer(&thrown(code)), (status, code.to_string(), None), "{code}");
+        }
+        assert_eq!(answer(&thrown("no_such_code")), (500, "server_error".to_string(), None), "the twin");
     }
 }

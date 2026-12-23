@@ -2,7 +2,7 @@
 //! The session has the kind `package`; in `/api/auth` it can only refresh (R3), sign out (R4), read itself (R6) and read
 //! its own row (R9). The demo marker `users.demo_package` (R10) names the one package that can start a session of the
 //! user with no proof.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -211,7 +211,7 @@ fn capability_missing(package: &str) -> AuthError {
     AuthError::new(
         "capability_missing",
         403,
-        format!("a start needs the capability sessions of the package {package}, and it is not in force"),
+        format!("a start or an ensure needs the capability sessions of the package {package}, and it is not in force"),
     )
 }
 
@@ -365,6 +365,11 @@ impl Auth {
             return Err(AuthError::new("invalid_target", 422, problem));
         }
         self.throttle.check(LimitClass::K, &ThrottleKey::Address(limit_key(args.ip)))?;
+        // R19: a package whose grant is not in force (revoked, or out of the app) gets no user, also not one that is
+        // found. The write checks it again, as a start does: a revoke between here and the write is refused there.
+        if !self.session_grant_in_force(args.package.as_str()) {
+            return Err(capability_missing(args.package.as_str()));
+        }
         let found = || -> AuthResult<Option<Ensured>> {
             let email = email.clone();
             self.db.auth_read(move |conn| ensured_in(conn, &email)).map_err(storage)
@@ -398,7 +403,12 @@ impl Auth {
         let refusal = Refusal::default();
         let first = {
             let (kept, taken) = (refusal.clone(), email.clone());
+            let (auth, package) = (self.arc()?, args.package.as_str().to_string());
             move |tx: &Transaction<'_>| {
+                // R19, in the write: a revoke sets the set before its own write, so an ensure after it is refused here.
+                if !auth.session_grant_in_force(&package) {
+                    return Err(kept.refuse(capability_missing(&package)));
+                }
                 let in_use: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1 AND deleted = 0) \
                      OR EXISTS (SELECT 1 FROM _credentials WHERE email = ?1)",
@@ -629,29 +639,29 @@ impl Auth {
     ///
     /// As [`Auth::set_demo_package`].
     pub fn clear_own_demo_package(&self, actor: &Actor, user: &str, package: &PackageName) -> AuthResult<bool> {
-        self.set_demo_marker(actor, user, None, &Source::default(), Some(package.as_str()))
+        self.set_demo_marker(actor, user, None, &Source::default(), Some(package.as_str())).map(|ended| ended.is_some())
     }
 
-    /// Sets whether the `sessions` grant of `package` is in force (R19: a live grant or revoke). A revoke takes the
-    /// package out of the set first and then ends each live session of it with the reason `package_revoked`, so a start
-    /// after the end is refused; a grant only adds it. Before the server set the packages
-    /// ([`Auth::set_session_packages`]) a grant adds nothing: each start stays refused. Returns how many sessions ended.
+    /// Sets the `sessions` grant of `package` in force to `grant` (R19: a live grant, change or revoke). A revoke
+    /// (`None`) takes the package out of the set first and then ends each live session of it with the reason
+    /// `package_revoked`, so a start after the end is refused. A grant puts the package in the set, and in one write ends
+    /// each live session of the package that the grant no longer covers (see [`Auth::set_session_packages`]): a narrower
+    /// grant leaves no session that it would refuse now. Before the server set the packages a grant adds nothing: each
+    /// start stays refused. Returns how many sessions ended.
     ///
     /// # Errors
     ///
-    /// `storage`; nothing ended then, and the package is out of the set.
-    pub fn set_session_grant(&self, package: &str, in_force: bool) -> AuthResult<usize> {
+    /// `storage`; nothing ended then, and the set is as `grant` says.
+    pub fn set_session_grant(&self, package: &str, grant: Option<&SessionsGrant>) -> AuthResult<usize> {
         if let Some(set) = self.session_packages.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            if in_force {
+            if grant.is_some() {
                 set.insert(package.to_string());
             } else {
                 set.remove(package);
             }
         }
-        if in_force {
-            return Ok(0);
-        }
-        self.end_sessions(Which::PackageSessionsOf(package), "package_revoked", &Actor::System, None)
+        let grants: BTreeMap<String, SessionsGrant> = grant.map(|grant| (package.to_string(), grant.clone())).into_iter().collect();
+        self.end_outside_grants(Some(package), grants)
     }
 
     /// True when the `sessions` grant of `package` is in force (see [`Auth::set_session_packages`]).
@@ -659,31 +669,52 @@ impl Auth {
         self.session_packages.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|set| set.contains(package))
     }
 
-    /// Sets the packages whose `sessions` grant is in force to `keep` (R19), then, in one write, ends with the reason
-    /// `package_revoked` each live package session of another package. The set comes first: a start whose write runs
-    /// after the end reads the new set in its write and is refused, and a start whose write ran before it is ended by
-    /// it. The start, an operation and a reload call it with the packages of their app. It covers a package that left
-    /// the app, a manifest that dropped `sessions`, and an uninstall or a revoke by the CLI with no server. Returns how
-    /// many sessions ended.
+    /// Sets the packages whose `sessions` grant is in force to the keys of `grants` (R19), then, in one write, ends with
+    /// the reason `package_revoked` each live package session that the grants in force do not cover: a session of
+    /// another package, a demo session (`method = 'demo'`) of a package whose grant has no `demo`, and a session whose
+    /// user has a role that is not in the `start` of the grant (or that has no user row). The set comes first: a start
+    /// whose write runs after the end reads the new set in its write and is refused, and a start whose write ran before
+    /// it is ended by it. The start, an operation and a reload call it with the grants of their app. It covers a package
+    /// that left the app, a manifest that dropped or narrowed `sessions`, and an uninstall or a revoke by the CLI with no
+    /// server. Returns how many sessions ended.
     ///
     /// # Errors
     ///
     /// `storage`; nothing ended then, and the new set is in force.
-    pub fn set_session_packages(&self, keep: &BTreeSet<String>) -> AuthResult<usize> {
-        *self.session_packages.lock().unwrap_or_else(PoisonError::into_inner) = Some(keep.clone());
-        let (auth, keep, now) = (self.arc()?, keep.clone(), self.timer.now_ms());
+    pub fn set_session_packages(&self, grants: &BTreeMap<String, SessionsGrant>) -> AuthResult<usize> {
+        let keep: BTreeSet<String> = grants.keys().cloned().collect();
+        *self.session_packages.lock().unwrap_or_else(PoisonError::into_inner) = Some(keep);
+        self.end_outside_grants(None, grants.clone())
+    }
+
+    /// In one write, ends with the reason `package_revoked` each live package session (of `only`, or of each package
+    /// for `None`) that `grants` does not cover; see [`Auth::set_session_packages`]. Returns how many sessions ended.
+    fn end_outside_grants(&self, only: Option<&str>, grants: BTreeMap<String, SessionsGrant>) -> AuthResult<usize> {
+        let (auth, only, now) = (self.arc()?, only.map(str::to_string), self.timer.now_ms());
         let (_, ended) = self
             .db
             .system_write(Vec::new(), move |tx| {
-                let live: Vec<String> = {
+                // The role is read in the write, so a role change that commits first is seen.
+                let live: Vec<(String, String, String, Option<String>)> = {
                     let mut statement = tx.prepare(
-                        "SELECT DISTINCT package FROM _sessions WHERE kind = 'package' AND package IS NOT NULL AND ended_at IS NULL",
+                        "SELECT s.id, s.package, s.method, u.role FROM _sessions s LEFT JOIN users u ON u.id = s.user \
+                         WHERE s.kind = 'package' AND s.package IS NOT NULL AND s.ended_at IS NULL \
+                         AND (?1 IS NULL OR s.package = ?1)",
                     )?;
-                    statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+                    statement
+                        .query_map([&only], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                };
+                let covered = |package: &str, method: &str, role: Option<&str>| {
+                    grants.get(package).is_some_and(|grant| {
+                        (method != "demo" || grant.demo.is_some()) && role.is_some_and(|role| grant.start.iter().any(|start| start == role))
+                    })
                 };
                 let mut ended = Vec::new();
-                for package in live.iter().filter(|package| !keep.contains(*package)) {
-                    ended.extend(auth.ended_in(tx, Which::PackageSessionsOf(package), "package_revoked", now)?);
+                for (id, package, method, role) in &live {
+                    if !covered(package, method, role.as_deref()) {
+                        ended.extend(auth.ended_in(tx, Which::One(id), "package_revoked", now)?);
+                    }
                 }
                 Ok::<_, WriteError>(ended)
             })
@@ -693,19 +724,20 @@ impl Auth {
         Ok(count)
     }
 
-    /// [`Auth::set_demo_package`] with the source of a request in the events; true when the marker changed.
+    /// [`Auth::set_demo_package`] with the source of a request in the events: as [`Auth::set_demo_marker`].
     pub(crate) fn set_demo_package_from(
         &self,
         actor: &Actor,
         user: &str,
         package: Option<&PackageName>,
         source: &Source,
-    ) -> AuthResult<bool> {
+    ) -> AuthResult<Option<usize>> {
         self.set_demo_marker(actor, user, package, source, None)
     }
 
     /// The write of the demo marker. With `only_from`, a marker that is not that package changes nothing; the check in
-    /// the write that the marker is unchanged keeps that true against a write between.
+    /// the write that the marker is unchanged keeps that true against a write between. `None` when the marker did not
+    /// change; else how many demo sessions of the old marker ended.
     fn set_demo_marker(
         &self,
         actor: &Actor,
@@ -713,7 +745,7 @@ impl Auth {
         package: Option<&PackageName>,
         source: &Source,
         only_from: Option<&str>,
-    ) -> AuthResult<bool> {
+    ) -> AuthResult<Option<usize>> {
         match actor {
             Actor::User { superuser: true, .. } | Actor::Cli { .. } | Actor::System => {}
             Actor::User { .. } | Actor::Package { .. } => {
@@ -726,7 +758,7 @@ impl Auth {
             self.db.auth_read(move |conn| Ok(demo_target_in(conn, &id))).map_err(storage)??
         };
         if old.marker == wanted || only_from.is_some_and(|from| old.marker.as_deref() != Some(from)) {
-            return Ok(false);
+            return Ok(None);
         }
         if wanted.is_some() && above_demo(&self.settings, &old.role, old.superuser) {
             return Err(not_a_demo_target());
@@ -780,7 +812,8 @@ impl Auth {
             })
             .map_err(|error| refusal.or(error, map_guard))?
             .1;
+        let count = ended.len();
         self.after_end(ended);
-        Ok(true)
+        Ok(Some(count))
     }
 }

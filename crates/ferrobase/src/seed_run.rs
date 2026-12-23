@@ -192,6 +192,15 @@ pub(crate) fn seed_pool_settings(base: PoolSettings, seed: Arc<SeedSource>, seri
 pub(crate) async fn run_seeds(run: SeedRun<'_>) -> anyhow::Result<SeedReport> {
     let SeedRun { inputs, kind, env, start_ms, utc_offset_minutes, limit, server_code, counts } = run;
     let terms = Terms { env, start_ms, utc_offset_minutes, limit };
+    // The role bounds of each `sessions` grant, before any write, as the start of `serve` checks them (fail closed): a
+    // seed may make users and demo markers for a package.
+    let auth_settings = match &kind {
+        RunKind::Fresh(fresh_run) => &fresh_run.auth,
+        RunKind::InPlace(handles) => handles.auth.settings(),
+    };
+    if let Err(message) = inputs.app.check_session_grants(auth_settings) {
+        bail!("grant_invalid: {message}");
+    }
     match kind {
         RunKind::Fresh(fresh_run) => {
             let FreshRun { dir, auth, env_values, secret_keys, files, mail, push } = *fresh_run;

@@ -447,7 +447,7 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
         Some(effective) => effective,
         None => crate::grants_command::effective_of_row(&old_row, &new).map_err(|error| failed(&format!("{error:#}")))?,
     };
-    let keeps_sessions = effective.sessions.is_some();
+    let sessions_grant = effective.sessions.clone();
     let package = PackageName::parse(&spec.package).map_err(|error| failed(&error))?;
     if !database.set_grants(&spec.package, &new).map_err(|error| failed(&error))? {
         return Err(crate::grants_command::not_installed(&spec.package).into());
@@ -487,9 +487,10 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     tracing::info!(event = "grant_changed", package = %spec.package, capability = spec.capability.name(), "grant_changed: the grant is in force for new calls");
     // R19: the grant in force after the swap decides. A revoke takes the package out of the set of the auth service
     // first, so a route call of the old pool that starts later is refused in its write, then ends the sessions that
-    // started before. A grant puts the package in the set. A failure of the end leaves the sessions for the sweep of the
-    // next start, and the answer says so.
-    if let Err(error) = auth.set_session_grant(&spec.package, keeps_sessions) {
+    // started before. A grant puts the package in the set and ends each live session that it does not cover (a demo
+    // session with no `demo`, a role out of `start`). A failure of the end leaves the sessions for the sweep of the next
+    // start, and the answer says so.
+    if let Err(error) = auth.set_session_grant(&spec.package, sessions_grant.as_ref()) {
         tracing::error!(event = "package_sessions_not_ended", package = %spec.package, error = %error.message, "package_sessions_not_ended: the grant is in force; the next start ends the sessions");
         return Err(GrantFailure::Failed(AuthError::new(
             "sessions_not_ended",
@@ -1197,7 +1198,7 @@ impl Operations {
             }
         };
         // R19: after the commit, only the packages of the new set with `sessions` in force keep their package sessions.
-        let session_packages = planned.new_app.session_packages();
+        let session_packages = planned.new_app.session_grants();
         let Planned { new_app, new_rows, operator, package_config, data_change, .. } = planned;
         let set = NewSet {
             app: new_app,

@@ -1057,7 +1057,7 @@ pub(crate) fn finish_backend(
         // package that left between two starts, a manifest that dropped `sessions`, and an uninstall or a revoke by the
         // CLI with no server, none of which had an `Auth`.
         let ended = service
-            .set_session_packages(&inputs.app.session_packages())
+            .set_session_packages(&inputs.app.session_grants())
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the package sessions were not checked: {}", error.message)))?;
         if ended > 0 {
             tracing::info!(

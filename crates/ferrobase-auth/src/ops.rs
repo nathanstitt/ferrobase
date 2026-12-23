@@ -493,8 +493,8 @@ impl Auth {
                 .map(ferrobase_data::PackageName::parse)
                 .transpose()
                 .map_err(|_| invalid_request("demoPackage is a package name or null"))?;
-            let changed = self.set_demo_package_from(actor, id, package.as_ref(), source)?;
-            return Ok((self.user_view(id)?, 0, changed));
+            let ended = self.set_demo_package_from(actor, id, package.as_ref(), source)?;
+            return Ok((self.user_view(id)?, ended.unwrap_or(0), ended.is_some()));
         }
         if !others {
             return Err(invalid_request("give at least one of name, role, disabled, superuser and demoPackage"));

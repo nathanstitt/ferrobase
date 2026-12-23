@@ -439,7 +439,7 @@ impl ServeTarget {
     /// shown and does not undo the reload; the next start ends the sessions.
     fn set_session_packages(&self, app: Option<&App>) {
         let (Some(app), Some(auth)) = (app, self.auth.upgrade()) else { return };
-        if let Err(error) = auth.set_session_packages(&app.session_packages()) {
+        if let Err(error) = auth.set_session_packages(&app.session_grants()) {
             tracing::error!(event = "package_sessions_not_ended", error = %error.message, "package_sessions_not_ended: the reload serves; the next start ends the sessions");
         }
     }

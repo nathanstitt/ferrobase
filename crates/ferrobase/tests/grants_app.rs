@@ -150,6 +150,30 @@ fn an_app_package_with_bad_roles_does_not_start() {
     assert_eq!(stored_grants(data.path(), "plain"), expected);
 }
 
+/// A seed run checks the role bounds of each `sessions` grant as the start of `serve` does (final review): a package that
+/// asks for a manager role stops the run with `grant_invalid`, and no database is made. The twin that asks for `member`
+/// has no such refusal.
+#[test]
+fn a_seed_with_bad_roles_does_not_run() {
+    let seed = |start: &str| {
+        let app = app();
+        let data = ferrobase_testlog::private_tempdir();
+        ask_sessions(app.path(), data.path(), start);
+        let (app_dir, data_dir) = (app.path().to_str().unwrap(), data.path().to_str().unwrap());
+        let mut command = ferrobase(&["seed", "--data", data_dir, "--app", app_dir, "--env", "test", "--json"]);
+        command.env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL);
+        let output = common::exit_output(&mut command);
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        (output.status.code(), text, data.path().join("db").exists())
+    };
+    let (code, text, made) = seed("'admin'");
+    assert_ne!(code, Some(0), "{text}");
+    assert!(text.contains("grant_invalid") && text.contains("plain") && text.contains("auth.managerRoles"), "{text}");
+    assert!(!made, "a refused seed run makes no database");
+    let (code, text, _) = seed("'member'");
+    assert!(!text.contains("grant_invalid"), "the twin: {code:?} {text}");
+}
+
 fn list(data: &Path) -> Vec<Value> {
     let output = ferrobase(&["package", "list", "--data", data.to_str().unwrap(), "--json"]).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));

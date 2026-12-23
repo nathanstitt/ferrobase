@@ -1096,14 +1096,14 @@ impl App {
         Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&self.schema))
     }
 
-    /// The names of the JS packages whose grant in force has `sessions`: only these keep their live package sessions
-    /// (R19). [`App::grants`] has the same grants.
+    /// The `sessions` grant in force of each JS package that has one: only these packages keep live package sessions,
+    /// and only the sessions that the grant covers (R19). [`App::grants`] has the same grants.
     #[must_use]
-    pub fn session_packages(&self) -> std::collections::BTreeSet<String> {
+    pub fn session_grants(&self) -> std::collections::BTreeMap<String, ferrobase_data::grants::SessionsGrant> {
         self.packages
             .iter()
-            .filter(|package| package.rust().is_none() && package.grants.sessions.is_some())
-            .map(|package| package.name.as_str().to_string())
+            .filter(|package| package.rust().is_none())
+            .filter_map(|package| Some((package.name.as_str().to_string(), package.grants.sessions.clone()?)))
             .collect()
     }
 
