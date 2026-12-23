@@ -688,8 +688,11 @@ impl Drive<'_> {
         let others = owners.iter().any(|(owner, owner_env)| owner != package || owner_env != env);
         let mut fate = if others { UserFate::Released } else { UserFate::Deleted };
         if !others {
+            // A true removal (core spec 6a): the state "deleted" first, then the purge of the row, in a second
+            // transaction, so a rerun can make the user again with the same id.
             let (auth, user) = (self.auth.clone(), id.to_string());
-            match blocking(move || ops::user_delete(&auth, &Actor::System, &user)).await? {
+            let removed = blocking(move || delete_and_purge(&auth, &user));
+            match removed.await? {
                 Ok(()) => {}
                 Err(error) if error.code == "not_found" => fate = UserFate::Gone,
                 Err(error) => {
@@ -853,6 +856,10 @@ async fn create_user_of(
     args: SeedUserArgs,
 ) -> Result<SeedUser, SeedServiceError> {
     let id = args.id.clone().unwrap_or_else(|| seed_user_id(&args.email));
+    let held = id.clone();
+    if auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
+        purge_deleted_before_create(auth, database, &package, &run, &id).await?;
+    }
     let found = match find_by_id(auth, &id).await? {
         Some(view) => Some(view),
         None => find_by_email(auth, &args.email).await?,
@@ -913,6 +920,49 @@ async fn create_user_of(
     Ok(seed_user(view))
 }
 
+/// `ctx.users.create` when a deleted row holds its id `id` (core spec 6a): a seed rerun after an admin delete makes the
+/// user again with the same id, so the row is purged first, and the mark of this pair goes, when this package and
+/// environment is one of the seeds that own it. The marks of the other owners stay: they point to the user that is made
+/// again, and their next create sets it back (all owners share the id, which has no env part). A row that only other
+/// pairs seeded is `seed_user_seeded_by_other`; a row that no seed made is `seed_user_deleted`. Both stay.
+///
+/// The purge comes before the email lookup of the create: when a person took the freed address, the create then fails
+/// with `seed_user_not_seeded`, and the seed's own deleted row and mark are gone, which is intended.
+async fn purge_deleted_before_create(
+    auth: &Arc<Auth>,
+    database: &Arc<Database>,
+    package: &ferrobase_data::PackageName,
+    run: &SeedRunInfo,
+    id: &str,
+) -> Result<(), SeedServiceError> {
+    let (db, owner_id) = (database.clone(), id.to_string());
+    let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    if owners.is_empty() {
+        return Err(SeedServiceError::new("seed_user_deleted", "a deleted user that no seed made holds this id; a seed never purges it"));
+    }
+    let (own_package, own_env) = (package.as_str(), run.env.as_str());
+    if !owners.iter().any(|(owner, env)| owner == own_package && env == own_env) {
+        return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
+    }
+    let to_purge = id.to_string();
+    // A purge that another writer did first is `not_found`: the id is free all the same.
+    auth_blocking(auth, move |auth| match ops::user_purge(auth, &to_purge) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code == "not_found" => Ok(()),
+        Err(error) => Err(refusal(&error)),
+    })
+    .await?;
+    let (db, package_name, env, id) = (database.clone(), own_package.to_string(), own_env.to_string(), id.to_string());
+    ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    Ok(())
+}
+
 async fn users_of(
     auth: &Arc<Auth>,
     database: &Arc<Database>,
@@ -925,7 +975,7 @@ async fn users_of(
     let mut out: Vec<SeedUserListed> = Vec::new();
     loop {
         let at = cursor.clone();
-        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit)).map_err(|error| refusal(&error))).await?;
+        let page = auth_blocking(auth, move |auth| auth.admin_users(at, u32::from(limit), false).map_err(|error| refusal(&error))).await?;
         for user in page.users {
             let id = user.id.clone();
             let database = database.clone();
@@ -959,6 +1009,67 @@ async fn users_of(
     }
 }
 
+/// A true removal of the user `id` (core spec 6a): the state "deleted", then the purge of the row in a second
+/// transaction. The delete of a row that an admin deleted already is `not_found` (ruling 5): the purge then takes that
+/// row. A row that is not there is `not_found` from the purge.
+fn delete_and_purge(auth: &Auth, id: &str) -> Result<(), AuthError> {
+    match ops::user_delete(auth, &Actor::System, id) {
+        Ok(()) => {}
+        Err(error) if error.code == "not_found" => {}
+        Err(error) => return Err(error),
+    }
+    ops::user_purge(auth, id)
+}
+
+/// `ctx.users.delete(email)` when no live user has `email` (core spec 6a): an admin delete freed the address of a seeded
+/// user, so the row is found by the id that the seed derives from the address, as `ctx.users.create` makes it. A row of
+/// that id that only this package and environment seeded is purged when it is deleted, and its mark goes: true. Another
+/// owner of a deleted row is `seed_user_seeded_by_other`. No row, a live row (its address changed), whoever marked it,
+/// or a deleted row that no seed made is false, and nothing changes.
+async fn purge_deleted_seed_user(
+    auth: &Arc<Auth>,
+    database: &Arc<Database>,
+    package: &ferrobase_data::PackageName,
+    run: &SeedRunInfo,
+    email: &str,
+) -> Result<bool, SeedServiceError> {
+    let id = seed_user_id(email);
+    let held = id.clone();
+    // Only a deleted row is a seeded user whose address the delete freed: else there is no user of `email` (README).
+    if !auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
+        return Ok(false);
+    }
+    let (db, owner_id) = (database.clone(), id.clone());
+    let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    let (own_package, own_env) = (package.as_str(), run.env.as_str());
+    if owners.is_empty() {
+        return Ok(false);
+    }
+    if owners.iter().any(|(owner, env)| owner != own_package || env != own_env) {
+        return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
+    }
+    let to_purge = id.clone();
+    // `user_purge` takes only a deleted row: a live row is `not_deleted` and stays.
+    let purged = auth_blocking(auth, move |auth| match ops::user_purge(auth, &to_purge) {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == "not_found" || error.code == "not_deleted" => Ok(false),
+        Err(error) => Err(refusal(&error)),
+    })
+    .await?;
+    if !purged {
+        return Ok(false);
+    }
+    let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
+    ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    Ok(true)
+}
+
 /// The roles of a person with power over the app: a seed never deletes the account of such a person that no seed owns.
 const POWER_ROLES: [&str; 2] = ["owner", "admin"];
 
@@ -969,7 +1080,9 @@ async fn delete_user_of(
     run: SeedRunInfo,
     email: String,
 ) -> Result<bool, SeedServiceError> {
-    let Some(view) = find_by_email(auth, &email).await? else { return Ok(false) };
+    let Some(view) = find_by_email(auth, &email).await? else {
+        return purge_deleted_seed_user(auth, database, &package, &run, &email).await;
+    };
     let id = view.id.clone();
     let (db, owner_id) = (database.clone(), id.clone());
     let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
@@ -990,7 +1103,8 @@ async fn delete_user_of(
         ));
     }
     let to_delete = id.clone();
-    auth_blocking(auth, move |auth| ops::user_delete(auth, &Actor::System, &to_delete).map_err(|error| refusal(&error))).await?;
+    // A true removal (core spec 6a): the state "deleted", then the purge of the row in a second transaction.
+    auth_blocking(auth, move |auth| delete_and_purge(auth, &to_delete).map_err(|error| refusal(&error))).await?;
     let (db, package_name, env) = (database.clone(), own_package.to_string(), own_env.to_string());
     ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
         .await

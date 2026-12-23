@@ -214,6 +214,8 @@ The commands go through the control socket when a server runs. With no server, t
 
 The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
 
+A new or changed file that no module of the app uses (a Markdown note, a script, a file that a native build writes) starts no build: the page and the phone stay as they are, with no error. A new file that a failed import names starts a build, so a missing file repairs the import when you create it, with no edit of the importing file. These repairs need an edit of the importing file (or a restart of `dev`): a new package below `node_modules` with no change of `package.json` or the lockfile (`node_modules` is not watched; an install that changes those files makes the engines new), a new file outside the app and its linked packages, and a new platform file that shadows a used module (for example `x.ios.ts` beside `x.ts`, or `x.web.ts` on web).
+
 ### Flags
 
 | Flag | Meaning |
@@ -882,7 +884,7 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the scripts give the tools, the environment variables and each step.
-- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
+- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server on a free port (`--port 0`; the runner points the app at that port, so another process on 8081 does not stop a run: iOS `RCT_jsLocation`, Android `debug_http_host` and an `adb reverse` of that port, which the runner removes; the address setting stays in the fixture app after the run, and the next run installs the app again) and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component), `server` (a changed rule starts the backend again; a second client writes a row that the app shows) and `unused` (a new file that no module uses starts no build; a new file repairs a failed import). Its reads wait on the dev server's events and never on a time.
 - `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --tls` with a CA in a temporary directory, checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
 - The flow `gesture` taps a tap gesture with `runOnJS(true)` (its callbacks run on the JS thread). Then it swipes a pan gesture with no `runOnJS(true)`: its callbacks run on the UI runtime. The swipe fails when a worklet of react-native-gesture-handler is not a worklet in the bundle (G43).
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
@@ -1016,14 +1018,14 @@ An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `
 | `current` (`updateId`) | The server names the running update. |
 | `staged` (`updateId`) | An update was downloaded at run time; it runs at the next start, or at `applyUpdate()`. |
 | `offline` (`code`, `usable`) | The check failed (no network, a slow server, a hash that failed). `usable` is true only when the server and the running update are the last pair that was `current`. |
-| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). |
+| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). `stale: true` with `bad_update`: the sync server refused the running update with 4005 and the update that it names failed on this device; the app waits until the operator withdraws that release (`checkAfterStale()`). |
 
 - Open the app's screens only for `current`, and for `offline` with `usable: true`. For each other state show a screen with the message and a way to change the server (`opensScreens(state)`). So a bundle of one server never works on the data of another server.
 - At start, call `startGate()`: it gives the state of the check, or after `CHECK_GATE_MS` (3000) the state `offline` with the code `E_UPDATES_GATE` (the check goes on). A check that gives a new update fetches it and reloads one time. The module reloads at most one time for one update id: when the launcher did not start it, the state is `offline` with `E_UPDATES_NOT_APPLIED`.
 - At run time, `watchForeground()` checks again when the app comes to the foreground and the last check is older than 15 minutes (a failed check: 60 seconds). A new update is fetched and `staged`; the module never reloads a running app by itself.
 - When the sync connection stops with `unsupported_protocol`, call `checkUpdates()` at once; it reloads when an update was fetched.
 - A change of server: delete the session and the local data of the old server first, then call `connectUpdates({ server, channel })`. A link gives only a pending request: `connectUpdates(confirmConnect(request))` after the user agreed (see "A change of the update server"). `confirmConnect` is a rule for the app's own code, not a security boundary.
-- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. See "Packages: operations" and `onStale` in `client/README.md`.
+- Give `build: running.updateId` and `platform` (`'ios'` or `'android'`) to `connect` of `@ferrobase/client`. The server compares the update id with the OTA store: a client whose update is older than the current release of its platform gets 4005. Pass `onStale: () => void checkAfterStale()`. With `usable: true` after `E_UPDATES_BAD_UPDATE` the app opens on the update that runs, but sync refuses it with 4005 until the operator withdraws the bad release; `checkAfterStale()` then gives `refused` with `stale: true` ("wait"), and later checks keep it while the server names the refused update. The stale connection does not connect again: when a check gives `current` (after the rollback), reload the app or call `connect` again. See "Packages: operations" and `onStale` in `client/README.md`.
 
 ### Limits
 
@@ -1179,13 +1181,38 @@ The `tsconfig.json` is the same for each package. The other two files of a packa
 
 A package that has `server/rpc.ts` gets a fourth file, `packages/<p>/ferrobase-rpc.ts`, at the package root (not in `server/`). It has the type `Rpc`, which maps each function name to its arguments and its result. The file imports the types of the exported handles of `server/rpc.ts` of the package, and of `server/rpc.ts` of each required peer that has one. A required peer that is a Rust package has no `server/rpc.ts`: its functions are written as a literal type from the TypeScript text that the package gives (`{ 'dav.listCalendars': { args: …; result: … } }`). An optional peer adds nothing. A package with no `server/rpc.ts` and no Rust peer function gets no file, and `ferrobase types` removes a stale file that has the generated first line. The file is a source file: commit it, and do not format or edit it. The client types its calls with it (see `client/README.md`, "Server functions: `call()`"). The handler code is never read: the types are a help, and the server does not check the arguments against them.
 
+**Client slots: `ferrobase-slots.ts`.** The command also writes the types of the client slots (see "Client slots"):
+
+- `packages/<p>/ferrobase-slots.ts`, at the package root, for each package that declares a slot or gives an entry to a slot of an installed package. The file adds to the interface `SlotTypes` of `ferrobase:packages` each slot of the package, of its required peers and of its installed optional peers. For each entry of the package to one of these slots, it imports the entry and checks it with `<entry> satisfies <Type>`. So `tsc` finds an entry whose default export does not fit the type of its slot.
+- `ferrobase-slots.ts` at the app root, when an installed package declares a slot. It adds each slot of each installed package to `SlotTypes`, and checks no entry.
+- The command finds the file of a slot type as an import does: `<path>`, `<path>.ts`, `<path>.tsx`, `<path>.d.ts`, `<path>/index.ts`, then `<path>/index.tsx`. The import in the generated file has the extension of the file that it found. When no file exists, the command stops with `slot_type_missing` and writes no file.
+- The command finds the file of an entry as `<path>`, `<path>.ts`, `<path>.tsx`, `<path>.js`, `<path>.jsx`, then `<path>/index` with each of these four extensions. When none of them exists, it uses the platform files: the first of `<path>.web.tsx` and `<path>.web.ts`, and the first of `<path>.native.tsx` and `<path>.native.ts`. It imports and checks each platform file that it finds. A `.js` or `.jsx` entry has no types: without `allowJs`, `tsc` gives it the type `any`, or the error TS7016 when `noImplicitAny` is on.
+- A package from npm gets no file.
+- When a file is no longer due, the command removes it if it has the generated first line.
+- The file is a `.ts` file, not a `.d.ts` file, because `skipLibCheck` skips the errors of a `.d.ts` file. It is a source file: commit it, and do not format or edit it.
+- `ferrobase serve` without `--prebuilt` writes the slot files at start. When it cannot write them, it logs one warning and starts. `ferrobase build` does not check them: no build reads them. An old file shows as a `tsc` error at worst.
+
+The file of the example package `drive`, which gives an entry to the slot `notes.cards` of its peer `notes`:
+
+```ts
+// generated by ferrobase types — do not edit
+import type { NoteCard as T0 } from '../notes/lib/slots.ts'
+import e0 from './slots/card.ts'
+declare module 'ferrobase:packages' {
+    interface SlotTypes {
+        'notes.cards': T0
+    }
+}
+e0 satisfies T0
+```
+
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
-Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load or a file cannot be written, `2` a usage error.
+Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load, a file cannot be written, or `slot_type_missing` (the file of a slot type does not exist), `2` a usage error.
 
 Commit the files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas and the peers: the same input gives the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
-Do not format the three files. Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*` and `packages/*/server/tsconfig.json` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*` and `!packages/*/server/tsconfig.json`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+Do not format the three files, or the files `ferrobase-slots.ts` (at the root of a package and of the app). Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*`, `packages/*/server/tsconfig.json`, `packages/*/ferrobase-slots.ts` and `ferrobase-slots.ts` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*`, `!packages/*/server/tsconfig.json`, `!packages/*/ferrobase-slots.ts` and `!ferrobase-slots.ts`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
 
 A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
 
@@ -1349,7 +1376,7 @@ A start marks an operation that a crash left `planned` or `running`: `done_with_
 
 ### Clients and protocol 7
 
-A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkUpdates()` (see "The client module"). The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
+A socket that gets 4005 is stale. The client stops with the state `stale`, calls `onStale` and does not connect again. On the web the default reloads the page, one time for each build. The server writes the build id into each HTML answer, as `<meta name="ferrobase-build">`. A native app calls `checkAfterStale()` (see "The client module"): when the update that the server names failed on the device, the state is `refused` with `stale: true`, and the app waits until the operator withdraws that release. The client build id covers the client files and the public env only, so a change of server code alone does not make a web client stale.
 
 With `--native`, an operation builds the native bundles in step 3 and imports them into the update store in step 4. In step 5, inside the writer hold and after the commit, it releases them. So the new update exists before a socket gets 4005, and a native client that gets 4005 can fetch it at once.
 
@@ -1596,7 +1623,7 @@ export default defineSeed(async (ctx) => {
 
 In a seed call `fetch`, the timers, `mail.send` and `push.send` throw `unavailable_here`. A hook that a seed sets off, and a job, are normal calls with each primitive. A job that fetches is not the same at each run. Await each `ctx.put`: puts run one at a time.
 
-`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
+`ctx.users.create({ email, role, password, name?, username?, superuser?, id? })` makes an account. Without `id`, the id comes from the email address, so it is the same at each run. A user that a seed made is set back at a re-run: email, name, role, `superuser`, enabled, no MFA. The password is set again only when it changed, and that ends the sessions of the user. A user that a person made is never changed: it is the error `seed_user_not_seeded`, also when the values are equal. A user that an admin deleted keeps its row in the state "deleted": a re-run of a seed that made it purges that row and makes the user again with the same id, also when other packages or environments seeded it too; their marks stay, and their next `create` sets the user back. A deleted row that only other packages or environments seeded is the error `seed_user_seeded_by_other`, and one that no seed made is `seed_user_deleted`. Both stop the run. To go on, give the user another `email` or `id`, or remove the `create`. `ctx.users.get(email)` gives the user or `null`. `ctx.users.list({ seeded?, after?, limit? })` gives a page of at most 1000 users in id order; `seeded: false` gives the users that no seed made. `ctx.users.delete(email)` deletes an account and gives `false` when there is none. A seeded user that an admin deleted has no address, so the delete finds it only by the id that comes from the address; a deleted user that a seed made with a given `id` goes at the clean-up of the run that no longer makes it. It refuses a user that another package or environment seeded (`seed_user_seeded_by_other`). It also refuses a user that no seed made and that has power (`seed_user_protected`): a superuser (also when other superusers exist), a user with the role `owner` or `admin`, and a user with a role of `auth.managerRoles`. Any seed can delete the account of a person who has no power, so guard a delete with `ctx.env`. The password of a user is never in a log or in an error.
 
 ### Environments
 
@@ -2303,6 +2330,7 @@ nativeModules: ['react-native-mmkv'],
 - `client.routes` is the directory of the routes. The default is `routes`, when that directory exists.
 - `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
 - A path of `client` (`routes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- `client.slotTypes` declares the client slots of the package, and `client.slots` gives entries to slots. See "Client slots" below.
 - `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
 - A package from npm has client code too. The build reads an npm package of the base set through its link `node_modules/<npm>`, never through a store of the package manager. An operator package from npm is in the module tree of the data directory, usually outside the app: it is an operator package for these rules. Its bare imports resolve in the tree. `react` and the other one-copy packages (their scripts and their other files, such as CSS) resolve from the app, for the package and for each of its dependencies, also when the data directory is inside the app.
 
@@ -2318,7 +2346,7 @@ The routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/abou
 
 ### The module `ferrobase:packages`
 
-The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
+The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package that has only slots or slot entries is not in it: read its slots with `slots` and `slot()` (see "Client slots"). A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
 
 ```ts
 {
@@ -2346,6 +2374,74 @@ declare module 'ferrobase:packages' {
 }
 ```
 
+### Client slots
+
+A slot is a named list of client modules. One package (the definer) declares the slot and the type of an entry. The definer and the packages that name it as a peer give entries. The code that reads the slot (the definer, another package or the shell) names no package that gives an entry.
+
+```ts
+// packages/notes/manifest.ts: the definer declares the slot `notes.cards`.
+client: { slotTypes: { cards: 'lib/slots#NoteCard' } },
+
+// packages/drive/manifest.ts: drive has `notes` as a peer and gives one entry.
+client: { slots: { 'notes.cards': 'slots/card' } },
+```
+
+**Declare.** `client.slotTypes` maps a slot name to `<path>#<Type>`. The slot of the package `p` with the name `cards` is `p.cards`.
+
+- A slot name matches `^[a-z][a-zA-Z0-9]{0,63}$`, the name rule of server functions and registries.
+- `<path>` is a file of the package: 1 to 255 bytes of `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `-`, with no leading `/`, no empty part (`a//b` or `a/`), and no part that starts with `.` or is `node_modules`.
+- `<Type>` is a type that the file exports. It matches `^[A-Za-z_$][A-Za-z0-9_$]{0,127}$`.
+- A package declares at most 64 slots.
+
+**Give.** `client.slots` maps a slot `<definer>.<name>` to one entry or to a list of entries. An entry is a module path (`'slots/card'`) or an object `{ module: 'slots/card', order: 5 }`.
+
+- A package gives entries to at most 64 slots, and 1 to 16 entries to one slot. An empty list is refused.
+- A module path has the rule of `<path>` above. One module two times in one slot is refused.
+- `order` is an integer from −1 000 000 to 1 000 000. The default is 0.
+- A key that is not `<package>.<name>` is refused. Only packages declare slots, so a key `app.<name>` is refused.
+- A bad key or value is the error `manifest_client`.
+
+**Who can give an entry.** `<definer>` must be the package itself, a required peer or an optional peer. Each client build checks the entries over the whole set:
+
+- A definer that is not the package or one of its peers is `slot_not_a_peer`.
+- An installed definer that does not declare the slot is `slot_unknown`, also an installed package with no client part (a Rust package with no companion). A required definer that is not installed is `slot_unknown` too (the set solver usually refuses the missing peer first).
+- An optional definer that is not installed: the build leaves out the entries for its slots. None of their files is in the build.
+- The definer has no list of the packages that it accepts. An entry is trusted code: it runs in the screens of the definer, as other package code does.
+
+**Read.** `ferrobase:packages` exports `slots` and `slot(name)`:
+
+- `slots` has one key for each slot of an installed package. A slot with no entry has an empty list.
+- `slot(name)` gives the list of the slot. For a name that no installed package declares (also `__proto__` or `constructor`), it gives an empty list.
+- An entry is `{ slot, package, order, load }`. `load()` gives the module (`{ default }`), as for a settings screen.
+- The entries are in `order`, then in package name order, then in the order of the manifest.
+- `slots`, each list and each entry are frozen.
+
+```tsx
+import { slot } from 'ferrobase:packages'
+
+const cards = await Promise.all(slot('notes.cards').map(async (entry) => (await entry.load()).default))
+```
+
+**Lazy.** Each entry is a lazy import, as a settings screen is. On the web it is in its own chunk, not in the first chunk. The import uses the name `ferrobase:packages/file/<package>/<path>` too, and the build checks the file in the same way:
+
+- A module that resolves to no file of the package is `slot_entry_missing`. The error names the file that declares the entry.
+- A target in another package is `client_cross_package_import`. A target outside the package, a hidden file or a file that is not a script is `file_refused`.
+- When a path is both a settings component and a slot entry of one package, a missing file is `settings_component_missing`.
+
+**Types.** `ferrobase types` writes `ferrobase-slots.ts` files: see "Types of the server code". With them, `slot('notes.cards')` gives entries of the type `NoteCard`, and `tsc` checks the default export of each entry against the type of its slot. A slot that no file declares gives entries of the type `unknown`.
+
+**Server code.** Slots are client code only. Server code that imports `ferrobase:packages` (and so `slots` and `slot`) fails the server bundle. The server counterpart of a slot is a registry. A slot name and a registry name have the same rule, but they are separate: a slot and a registry can have the same name.
+
+### Collections by name: `ferrobase:packages/schemas`
+
+The build gives a second virtual module, `ferrobase:packages/schemas`. Its export `schemas` (also the default export) holds the default export of the `schema` module of each package by package name. Only a package with a client part is in it: routes, a navigation entry, a settings screen, help, a slot or a slot entry. So no client bundle holds the schema of a server-only package. A Rust package is not in it.
+
+- The module is a normal (not lazy) import. Only the chunks of the code that imports it hold the schemas.
+- A `schema` file that does not resolve is `file_refused`.
+- Server code that imports `ferrobase:packages/schemas` fails the server bundle.
+
+Give `schemas` to `createFerrobaseContext` for `collectionByName` (see "`@ferrobase/client/react`").
+
 ### `@ferrobase/client/packages`
 
 Pure helpers over the list. They import no React and no React Native, so the shell can call them in any renderer:
@@ -2361,7 +2457,9 @@ Pure helpers over the list. They import no React and no React Native, so the she
 
 The connection of the shell, for the code of packages:
 
-- `createFerrobaseContext(connection, userId)` makes the value. It holds the connection, the user id and one collection for each (package, collection).
+- `createFerrobaseContext(connection, userId, options?)` makes the value. It holds the connection, the user id and one collection for each (package, collection). The options are `schemas` (the `schemas` of `ferrobase:packages/schemas`; the default is none) and `builtins` (the core collections by name; the default is `ferrobaseSchema.collections`). An app with `users.ts` gives `builtins: { ...ferrobaseSchema.collections, users: appUsers.users }`.
+- `value.collectionByName(address)` gives the collection whose address is data. The address is `<package>/<collection>` (from `schemas`) or `<collection>` (a core collection, from `builtins`). The result is the same object that `collection({ package, collection })` gives for the handle. An unknown address gives `undefined`: also `__proto__` and `constructor` (as a package or a collection), a `ferrobase/…` address and an address with two or more `/`. The handle comes only from the `collections` of a schema, never from the schema object itself (a schema also has the keys `compiled` and `collections`). The function gives no rights: the rules of the collection decide.
+- `useCollectionByName(address)` is `useFerrobase().collectionByName(address)`.
 - `FerrobaseProvider` gives the value to the routes and screens below it. The shell mounts it in `app/_layout.tsx`.
 - `useFerrobase()` gives the value. Outside a provider, it throws `FerrobaseError` with the code `ferrobase_provider_missing`.
 - `useFerrobaseCollection({ package, collection })` gives the collection `<package>/<name>`. With no `package`, it gives a core collection. `package: 'ferrobase'` is refused.
@@ -2461,7 +2559,7 @@ A Rust package can have client parts. They are in a companion npm package, which
 
 ### Client code in `ferrobase dev`
 
-- A Create or a Delete of a route file under the routes directory of a package, each change under its help directory, and a Create or a Delete of a settings component make a full build of the routes.
+- A Create or a Delete of a route file under the routes directory of a package, each change under its help directory, and a Create or a Delete of a settings component or of a slot entry make a full build of the routes. An edit of a slot entry is a Fast Refresh, as for a settings component.
 - A package that you link under `packages/`, or a companion that you add through `package.json` during a session, is picked up with no restart. The watched roots follow: the app, each package that is a link to a place outside the app, and each companion that is a link to a directory outside `node_modules`. Each change of the roots writes one `info` line `linked_packages_changed`.
 - `dev` watches nothing under `node_modules`. A link that you make by hand in `node_modules`, with no change of `package.json` or of the lockfile, needs a restart of `dev`.
 - An edit of a help text makes a full build (a few seconds in a large app).

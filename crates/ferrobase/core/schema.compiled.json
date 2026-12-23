@@ -155,6 +155,11 @@
               }
             ]
           }
+        },
+        "deleted": {
+          "type": "bool",
+          "required": true,
+          "default": false
         }
       },
       "indexes": [],

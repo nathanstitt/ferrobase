@@ -393,6 +393,246 @@ fn a_seed_lists_and_deletes_users() {
     assert_eq!(column(&table(&db, "users"), "email"), ["ann@example.test"]);
 }
 
+/// Core spec 6a: `ctx.users.delete` removes a seeded user that an admin deleted. The admin delete freed the address, so
+/// the seed finds the row by the id that it derives from the address: the row and the mark of this package go, and the
+/// answer is true. A deleted row that another package also seeded is `seed_user_seeded_by_other`; the clean-up of that
+/// package then purges it.
+#[test]
+fn a_seed_deletes_a_user_that_an_admin_deleted() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let (zoe, ann) = (seed_user_id("zoe@example.test"), seed_user_id("ann@example.test"));
+    let creating = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), creating).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    for id in [&zoe, &ann] {
+        let deleted = common::auth_json(dir.path(), &["delete-user", "--user", id], "");
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(row(&db, "users", id).unwrap()["deleted"], 1, "the admin delete keeps the row");
+    }
+    let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            out.push('zoe:' + (await ctx.users.delete('zoe@example.test')))\n\
+            try { out.push('ann:' + (await ctx.users.delete('ann@example.test'))) } catch (error) { out.push('ann:' + String((error as { code?: string }).code)) }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), deleting).unwrap();
+    // extra no longer seeds ann: its clean-up at the end of the run purges her deleted row.
+    std::fs::write(
+        app.path().join(EXTRA_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report["kept"].as_u64(), Some(0), "{report}");
+    assert_eq!(report_lines(&db), ["zoe:true", "ann:seed_user_seeded_by_other"]);
+    let marks: Vec<String> = column(&table(&db, "_seeded"), "id");
+    for (name, id) in [("zoe", &zoe), ("ann", &ann)] {
+        assert!(row(&db, "users", id).is_none(), "the row of {name} is purged");
+        assert!(!marks.contains(id), "no mark of {name}: {marks:?}");
+    }
+}
+
+/// A ULID that a seed gives as the id of a user (not the id that comes from the address).
+const GIVEN_ID: &str = "01J000000000000000000YAN01";
+
+/// The text of a seed that makes `zoe` (the id from the address) and `yan` (the id [`GIVEN_ID`]).
+fn zoe_and_yan_seed() -> String {
+    format!(
+        "import {{ defineSeed }} from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {{\n\
+            await ctx.users.create({{ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' }})\n\
+            await ctx.users.create({{ id: '{GIVEN_ID}', email: 'yan@example.test', role: 'member', name: 'Yan', password: 'seed-password' }})\n\
+        }})\n"
+    )
+}
+
+/// An admin delete of the user `id` (`ferrobase auth delete-user`); the row stays in the state "deleted".
+fn admin_delete(dir: &Path, db: &Path, id: &str) {
+    let deleted = common::auth_json(dir, &["delete-user", "--user", id], "");
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(row(db, "users", id).unwrap()["deleted"], 1, "the admin delete keeps the row");
+}
+
+/// Core spec 6a: a seed rerun after an admin delete makes the user again. `ctx.users.create` finds its id held by a deleted
+/// row that only this package and environment seeded, purges it and creates the user with the same id: for an id that
+/// comes from the address and for a given id.
+#[test]
+fn a_seed_rerun_makes_a_user_that_an_admin_deleted_again() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let zoe = seed_user_id("zoe@example.test");
+    std::fs::write(app.path().join(DEMO_SEED), zoe_and_yan_seed()).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    for id in [zoe.as_str(), GIVEN_ID] {
+        admin_delete(dir.path(), &db, id);
+    }
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report["state"], "done", "{report}");
+    for (id, email) in [(zoe.as_str(), "zoe@example.test"), (GIVEN_ID, "yan@example.test")] {
+        let user = row(&db, "users", id).unwrap();
+        assert_eq!((&user["deleted"], &user["disabled"], &user["email"]), (&json!(0), &json!(0), &json!(email)), "{user:?}");
+    }
+    let marks: Vec<String> = column(&table(&db, "_seeded"), "id");
+    assert!(marks.contains(&zoe) && marks.contains(&GIVEN_ID.to_string()), "{marks:?}");
+}
+
+/// Core spec 6a (fix ruling I1): a deleted user that two packages seed comes back. `ann` is seeded by `demo` and by
+/// `extra`: the create of `demo` (one of the owners) purges the deleted row and makes her again; the mark of `extra`
+/// stays, and the create of `extra` sets her back. The run succeeds.
+#[test]
+fn a_deleted_user_of_two_packages_comes_back() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let ann = seed_user_id("ann@example.test");
+    admin_delete(dir.path(), &db, &ann);
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report["state"], "done", "{report}");
+    let user = row(&db, "users", &ann).unwrap();
+    assert_eq!((&user["deleted"], &user["email"]), (&json!(0), &json!("ann@example.test")), "{user:?}");
+    let marks: std::collections::BTreeSet<(String, String)> = table(&db, "_seeded")
+        .iter()
+        .filter(|mark| mark["collection"] == "users" && mark["id"] == ann.as_str())
+        .map(|mark| (mark["package"].as_str().unwrap().to_string(), mark["env"].as_str().unwrap().to_string()))
+        .collect();
+    let both = [("demo", "test"), ("extra", "test")].map(|(package, env)| (package.to_string(), env.to_string()));
+    assert_eq!(marks, std::collections::BTreeSet::from(both));
+}
+
+/// Core spec 6a: `ctx.users.create` does not purge a deleted row that only another (package, env) seeded
+/// (`seed_user_seeded_by_other`). `zoe` is seeded by `demo` in the env `demo` only, and `xa` by `extra` in the env `test`
+/// only; in the env `test`, `demo` creates both. `zoe` tests the environment half of the guard, `xa` the package half.
+#[test]
+fn a_seed_does_not_make_again_a_deleted_user_of_another_pair() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let (zoe, xa) = (seed_user_id("zoe@example.test"), seed_user_id("xa@example.test"));
+    let zoe_in_demo = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            if (ctx.env === 'demo') {\n\
+                await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' })\n\
+            }\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), zoe_in_demo).unwrap();
+    let xa_seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            if (ctx.env === 'test') {\n\
+                await ctx.users.create({ email: 'xa@example.test', role: 'member', name: 'Xa', password: 'seed-password' })\n\
+            }\n\
+        })\n";
+    std::fs::write(app.path().join(EXTRA_SEED), xa_seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "demo"));
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    for id in [&zoe, &xa] {
+        admin_delete(dir.path(), &db, id);
+    }
+    let creating = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            for (const name of ['zoe', 'xa']) {\n\
+                try { await ctx.users.create({ email: name + '@example.test', role: 'member', name, password: 'seed-password' }); out.push(name + ':made') } catch (error) { out.push(name + ':' + String((error as { code?: string }).code)) }\n\
+            }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), creating).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["zoe:seed_user_seeded_by_other", "xa:seed_user_seeded_by_other"]);
+    assert_eq!(row(&db, "users", &zoe).unwrap()["deleted"], 1, "the row of zoe stays deleted");
+}
+
+/// Core spec 6a: a deleted row that no seed made is never purged by a seed. `ctx.users.delete` answers false and
+/// `ctx.users.create` is `seed_user_deleted`; the row stays. The marks of `zoe` are removed by a static write while no
+/// backend runs, so the row holds the id that the seed derives from the address and no seed owns it.
+#[test]
+fn a_seed_does_not_purge_a_deleted_user_that_no_seed_made() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let zoe = seed_user_id("zoe@example.test");
+    std::fs::write(app.path().join(DEMO_SEED), zoe_and_yan_seed()).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    {
+        let conn = ferrobase_data::connection::open(&db).unwrap();
+        assert_eq!(conn.execute("DELETE FROM _seeded WHERE collection = 'users' AND id = ?1", [&zoe]).unwrap(), 1);
+    }
+    admin_delete(dir.path(), &db, &zoe);
+    let seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            out.push('zoe:' + (await ctx.users.delete('zoe@example.test')))\n\
+            try { await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' }); out.push('create:made') } catch (error) { out.push('create:' + String((error as { code?: string }).code)) }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["zoe:false", "create:seed_user_deleted"]);
+    assert_eq!(row(&db, "users", &zoe).unwrap()["deleted"], 1, "the row stays deleted");
+}
+
+/// Ruling (Task 5): `ctx.users.delete(email)` does not find a deleted user that a seed made with a given id. The admin
+/// delete cleared the address, and only the id that comes from the address ties the address to a row; it answers false.
+/// The run no longer marks the user, so the clean-up at the end of the same run purges the row and its mark.
+#[test]
+fn a_seed_delete_leaves_a_deleted_user_of_a_given_id_to_the_clean_up() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    std::fs::write(app.path().join(DEMO_SEED), zoe_and_yan_seed()).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    admin_delete(dir.path(), &db, GIVEN_ID);
+    let seed = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: 'yan:' + (await ctx.users.delete('yan@example.test')) })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), seed).unwrap();
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report["kept"].as_u64(), Some(0), "{report}");
+    assert_eq!(report_lines(&db), ["yan:false"]);
+    assert!(row(&db, "users", GIVEN_ID).is_none(), "the clean-up purges the row");
+    assert!(!column(&table(&db, "_seeded"), "id").contains(&GIVEN_ID.to_string()), "no mark of yan");
+}
+
+/// README contract of `ctx.users.delete`: "`false` when there is none". The id that comes from the address holds no
+/// deleted row, so the answer is false, also when another (package, env) marked that id. `zoe` is seeded by `demo` in the
+/// env `demo` and her address then changed (a live row); `xa` has only a mark of `extra` in the env `demo` and no row.
+/// The marks and the row of zoe stay.
+#[test]
+fn a_seed_delete_of_a_live_or_absent_row_of_another_pair_is_false() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let (zoe, xa) = (seed_user_id("zoe@example.test"), seed_user_id("xa@example.test"));
+    let zoe_in_demo = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            if (ctx.env === 'demo') {\n\
+                await ctx.users.create({ email: 'zoe@example.test', role: 'member', name: 'Zoe', password: 'seed-password' })\n\
+            }\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), zoe_in_demo).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "demo"));
+    {
+        let conn = ferrobase_data::connection::open(&db).unwrap();
+        assert_eq!(conn.execute("UPDATE users SET email = 'zoe.new@example.test' WHERE id = ?1", [&zoe]).unwrap(), 1);
+        let mark = "INSERT INTO _seeded (package, env, collection, id, run) VALUES ('extra', 'demo', 'users', ?1, 1)";
+        assert_eq!(conn.execute(mark, [&xa]).unwrap(), 1);
+    }
+    let deleting = "import { defineSeed } from '@ferrobase/client/seed'\n\
+        export default defineSeed(async (ctx) => {\n\
+            const out: string[] = []\n\
+            for (const name of ['zoe', 'xa']) {\n\
+                try { out.push(name + ':' + (await ctx.users.delete(name + '@example.test'))) } catch (error) { out.push(name + ':' + String((error as { code?: string }).code)) }\n\
+            }\n\
+            await ctx.put('demo/notes', { id: ctx.id('r'), title: out.join('\\n') })\n\
+        })\n";
+    std::fs::write(app.path().join(DEMO_SEED), deleting).unwrap();
+    report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!(report_lines(&db), ["zoe:false", "xa:false"]);
+    assert_eq!(row(&db, "users", &zoe).unwrap()["email"], "zoe.new@example.test", "the live row of zoe stays");
+    let marks: Vec<String> = column(&table(&db, "_seeded"), "id");
+    assert!(marks.contains(&zoe) && marks.contains(&xa), "the marks of the other pairs stay: {marks:?}");
+}
+
 /// A person (`ferrobase auth create-user`): the id of the new account.
 fn person(dir: &Path, email: &str, role: &str, superuser: bool) -> String {
     let mut args = vec!["create-user", "--email", email, "--role", role, "--password-stdin"];
@@ -522,6 +762,32 @@ fn a_released_user_is_not_a_deleted_one() {
     assert_eq!(column(&table(&db_of(dir.path()), "users"), "email"), ["ann@example.test"], "extra still owns ann");
 }
 
+/// Core spec 6a: the clean-up purges a seeded user that an admin deleted. The delete op answers `not_found` for the
+/// deleted row (ruling 5), and the clean-up goes on to the purge: no row is left, and the user is not kept.
+#[test]
+fn the_clean_up_purges_a_user_that_an_admin_deleted() {
+    let (app, dir) = seeded();
+    let db = db_of(dir.path());
+    let ann = seed_user_id("ann@example.test");
+    let deleted = common::auth_json(dir.path(), &["delete-user", "--user", &ann], "");
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(row(&db, "users", &ann).unwrap()["deleted"], 1, "the admin delete keeps the row");
+    let seed = std::fs::read_to_string(app.path().join(DEMO_SEED)).unwrap();
+    let without_ann = seed
+        .replace("    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'member', name: 'Ann', password: 'seed-password' })\n", "")
+        .replace(", owner: ann.id", "");
+    assert_ne!(seed, without_ann);
+    std::fs::write(app.path().join(DEMO_SEED), without_ann).unwrap();
+    std::fs::write(
+        app.path().join(EXTRA_SEED),
+        "import { defineSeed } from '@ferrobase/client/seed'\n\nexport default defineSeed(async () => {})\n",
+    )
+    .unwrap();
+    let report = report_of(&in_place(app.path(), dir.path(), "test"));
+    assert_eq!((report["kept"].as_u64(), report["state"].as_str()), (Some(0), Some("done")), "{report}");
+    assert!(row(&db, "users", &ann).is_none(), "the row is purged: {:?}", table(&db, "users"));
+}
+
 /// Ruling 9 (fix round): the check of the jobs is in each drain, so the seeds after the failed job do not run, and the error
 /// names each failed job.
 #[test]
@@ -586,7 +852,8 @@ fn the_example_seeds() {
     let app = common::example_copy();
     let test_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
-    assert_eq!(report["seeded"], json!(["drive", "notes"]), "{report}");
+    // The load order: `drive` needs `notes`.
+    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
     let db = db_of(test_dir.path());
     let mut users = column(&table(&db, "users"), "id");
     users.sort();
@@ -599,7 +866,7 @@ fn the_example_seeds() {
 
     let dev_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
-    assert_eq!(report["seeded"], json!(["drive", "notes"]), "{report}");
+    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
 }
 

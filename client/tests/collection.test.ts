@@ -882,6 +882,7 @@ describe('ferrobaseCollection', () => {
             email_verified?: boolean
             disabled?: boolean
             superuser?: boolean
+            deleted: boolean
             readonly _version: number
         }>()
         const view = createLiveQueryCollection((q) => q.from({ user: users }))
@@ -900,11 +901,12 @@ describe('ferrobaseCollection', () => {
             email_verified: false,
             disabled: false,
             superuser: false,
+            deleted: false,
             _version: 1,
         })
-        // The example app has no manager roles: another user's private fields are not sent.
+        // The example app has no manager roles: another user's private fields are not sent; `deleted` is public.
         const other = fieldsOf(view.toArray.find((row) => row.id === testId('bob')))
-        expect(other).toEqual({ id: testId('bob'), name: 'bob', _version: 1 })
+        expect(other).toEqual({ id: testId('bob'), name: 'bob', deleted: false, _version: 1 })
     })
 })
 

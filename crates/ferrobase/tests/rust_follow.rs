@@ -150,9 +150,9 @@ fn deletes(seen: &Value) -> Vec<(String, String)> {
 }
 
 /// F12 (final wave of mail-1b, item 8, ruling R37): with the core migrations of the binary, the delete of a user (the
-/// command `auth delete-user`) and the delete of a group (a sync write) remove their memberships by the foreign key, and
-/// the follow of fbtest sees each membership go. The twin: a membership of a user and a group that stay is not in a
-/// batch.
+/// command `auth delete-user`, which keeps the row in the state "deleted" and deletes its memberships in its write; 1c
+/// spec 6a) and the delete of a group (a sync write, by the foreign key) remove their memberships, and the follow of
+/// fbtest sees each membership go. The twin: a membership of a user and a group that stay is not in a batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_package_follows_cascade_deletes_of_memberships() {
     let (app, data) = (fbtest_app(), ferrobase_testlog::private_tempdir());

@@ -16,6 +16,7 @@ mod config_secrets_table;
 mod control;
 mod control_extra;
 mod csrf;
+mod deleted_sign_in;
 mod events;
 mod groups;
 mod guard;

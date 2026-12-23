@@ -189,7 +189,7 @@ export interface AdminUserRow {
     superuser: boolean
     disabled: boolean
     emailVerified: boolean
-    state: 'invited' | 'active' | 'disabled'
+    state: 'invited' | 'active' | 'disabled' | 'deleted'
     mfaEnrolled: boolean
     lastSignInAt: number | null
 }

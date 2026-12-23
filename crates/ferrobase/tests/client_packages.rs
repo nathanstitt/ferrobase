@@ -94,6 +94,67 @@ async fn client_packages_reads_the_manifests() {
     assert!(!extra.has_client_parts());
 }
 
+/// `notes` declares slots and has no other client part; `extra` gives entries and has no other client part.
+const ONLY_SLOT_TYPES: &str = "export default {
+    name: 'notes',
+    version: '1.0.0',
+    description: 'Notes',
+    peerVersions: { ferrobase: '*' },
+    client: { slotTypes: { searchAdapters: 'lib/search#SearchAdapter', setupSteps: 'lib/setup#SetupStep' } },
+}
+";
+
+const ONLY_SLOTS: &str = "export default {
+    name: 'extra',
+    version: '1.0.0',
+    description: 'Slot entries',
+    peerVersions: { ferrobase: '*', notes: '^1', zeta: '*', alpha: '*' },
+    optionalPeers: ['zeta', 'notes', 'alpha'],
+    client: {
+        slots: {
+            'notes.setupSteps': ['setup/b', { module: 'setup/a', order: -5 }],
+            'notes.searchAdapters': { module: 'search/adapter', order: 3 },
+        },
+    },
+}
+";
+
+#[tokio::test]
+async fn the_slots_and_the_optional_peers_of_a_package_are_read() {
+    let dir = app(ONLY_SLOT_TYPES);
+    write(&dir.path().join("packages/extra/manifest.ts"), ONLY_SLOTS);
+    let packages = load(dir.path()).await.client_packages();
+    let (extra, notes) = (&packages[0], &packages[1]);
+
+    assert_eq!(
+        notes.slot_types,
+        BTreeMap::from([
+            ("searchAdapters".to_string(), "lib/search#SearchAdapter".to_string()),
+            ("setupSteps".to_string(), "lib/setup#SetupStep".to_string()),
+        ])
+    );
+    assert!(notes.slots.is_empty());
+    assert!(notes.optional_peers.is_empty());
+    assert!(notes.has_client_parts());
+
+    let entry =
+        |slot: &str, module: &str, order| ferrobase_build::ClientSlotEntry { slot: slot.to_string(), module: module.to_string(), order };
+    assert_eq!(
+        extra.slots,
+        [
+            entry("notes.searchAdapters", "search/adapter", 3),
+            entry("notes.setupSteps", "setup/b", 0),
+            entry("notes.setupSteps", "setup/a", -5),
+        ]
+    );
+    assert!(extra.slot_types.is_empty());
+    assert_eq!(extra.optional_peers, ["alpha", "notes", "zeta"]);
+    // The installed optional peer notes is not absent.
+    assert_eq!(extra.absent_optional_peers, ["alpha", "zeta"]);
+    assert!(notes.absent_optional_peers.is_empty());
+    assert!(extra.has_client_parts());
+}
+
 #[tokio::test]
 async fn the_help_tokens_and_the_bool_settings_of_a_package_have_their_full_keys() {
     let dir = app(WITH_TOKENS);

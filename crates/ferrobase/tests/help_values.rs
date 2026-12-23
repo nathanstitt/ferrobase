@@ -43,6 +43,7 @@ export default defineManifest({
     },
     client: {
         helpTokens: { 'notes-host': { setting: 'host' } },
+        slotTypes: { cards: 'lib/slots#NoteCard' },
     },
 })
 ";
@@ -261,6 +262,10 @@ fn package(name: &str, bools: &[&str], tokens: &[(&str, &str)], app: &Path) -> C
         native_modules: Vec::new(),
         schema: None,
         required_peers: Vec::new(),
+        optional_peers: Vec::new(),
+        absent_optional_peers: Vec::new(),
+        slot_types: BTreeMap::new(),
+        slots: Vec::new(),
         help_tokens: tokens.iter().map(|(token, key)| ((*token).to_string(), (*key).to_string())).collect(),
         config_bools: bools.iter().map(|key| (*key).to_string()).collect(),
     }

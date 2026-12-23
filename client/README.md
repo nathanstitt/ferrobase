@@ -11,8 +11,8 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
 | `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
 | `@ferrobase/client/manifest` | `defineManifest` and the types of a manifest: the `manifest.ts` of a package (see "The manifest" below) |
-| `@ferrobase/client/packages` | Pure helpers over the list of the module `ferrobase:packages` (the packages with client code): `navigation`, `helpTopics`, `findHelpTopic`, `findSettingsScreen`, `searchHelpTopics`, `helpLinkTarget`, `fetchHelpValues`, `helpValuesLoader`, `substituteHelpTokens`, `visibleHelpTopics`, `resolveHelpImage`, `translateShortcutGlyphs`, `isApplePlatform`. It also declares the module `ferrobase:packages` and its augmentation point `ClientTypes`. No React and no React Native |
-| `@ferrobase/client/react` | `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase`, `useFerrobaseCollection`, `usePackage`: the connection of the shell for the code of packages. React is an optional peer; this path needs it |
+| `@ferrobase/client/packages` | Pure helpers over the list of the module `ferrobase:packages` (the packages with client code): `navigation`, `helpTopics`, `findHelpTopic`, `findSettingsScreen`, `searchHelpTopics`, `helpLinkTarget`, `fetchHelpValues`, `helpValuesLoader`, `substituteHelpTokens`, `visibleHelpTopics`, `resolveHelpImage`, `translateShortcutGlyphs`, `isApplePlatform`. It also declares the module `ferrobase:packages` (with `slots`, `slot()` and the augmentation points `ClientTypes` and `SlotTypes`) and the module `ferrobase:packages/schemas`. No React and no React Native |
+| `@ferrobase/client/react` | `createFerrobaseContext`, `FerrobaseProvider`, `useFerrobase`, `useFerrobaseCollection`, `useCollectionByName`, `usePackage`: the connection of the shell for the code of packages. React is an optional peer; this path needs it |
 | `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `rpc`, `channels`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
 | `@ferrobase/client/rpc` | The types of server functions: `RpcFunction` (what `rpc.define` returns), `RpcMap` (the map of the functions of a module, which the generated `ferrobase-rpc.ts` uses) and `UnknownRpc` |
 
@@ -143,11 +143,11 @@ A write with no queue that was sent and has no answer may have run. The client k
 
 **Web.** With no `onStale`, the page reloads one time for each build. The key `ferrobase:reloaded-for` of `sessionStorage` holds the build, so an HTML answer from a cache cannot make a loop. A `ready` that proves the page current (the page sent its build or its schema version, and the server accepted it) removes the key, so a later change of the server reloads the page again. The build id is the content of `<meta name="ferrobase-build">`, which the server writes into each HTML answer.
 
-**Native.** Pass `build: running.updateId` and `platform` to `connect`, and an `onStale` that checks for an update. The server releases a new update with the operation, so `checkUpdates()` finds it and reloads the app:
+**Native.** Pass `build: running.updateId` and `platform` to `connect`, and an `onStale` that calls `checkAfterStale()`. The server releases a new update with the operation, so the check finds it and reloads the app. When the update that the server names failed on this device (the launcher rolled it back), no update can help: the state is `refused` with `reason: 'bad_update'` and `stale: true`, and the app shows "wait" until the operator runs `ferrobase ota rollback` or publishes a new release. A later check keeps that state while the server still names the refused update. The stale connection does not connect again: when a check gives `current` (after the rollback) or `staged`, the app reloads or calls `connect` again:
 
 ```ts
 import { connect } from '@ferrobase/client'
-import { checkUpdates, running } from '@ferrobase/client/updates'
+import { checkAfterStale, running } from '@ferrobase/client/updates'
 
 const connection = connect({
     url,
@@ -155,7 +155,7 @@ const connection = connect({
     build: running.updateId,
     platform: Platform.OS === 'ios' ? 'ios' : 'android',
     onStale: () => {
-        void checkUpdates()
+        void checkAfterStale()
     },
 })
 ```
@@ -188,6 +188,16 @@ const notes = useFerrobaseCollection({ package: 'notes', collection: schema.note
 - The core collections `user_groups` (`name`, `description`) and `group_members` (`group_id`, `user`) are in `ferrobaseSchema`. A user who is not a guest reads them. A user whose role is in `auth.managerRoles` writes them (the default of that setting is empty, so no user writes them). A `name` of 0 or more than 100 characters is `invalid_row`; a name that exists is `conflict`. They are not named `groups` and `group` because those are SQLite keywords. A package relates to them with `relation('user_groups', …)` and tests membership with `exists(ferrobaseTables.group_members, (m) => and(eq(m.group_id, row.group_id), eq(m.user, user.id)))`. See "Core collections: user groups" in the main README.
 - `app_passwords` holds the metadata of the app passwords of the signed-in user (`name`, `scopes`, `created`, `last_used`). The user reads and deletes the own rows; a delete revokes the app password at once. No client creates or updates a row: `POST /api/auth/app-passwords` makes one and shows its password one time.
 - A new `Connection` (a reconnect with a new object, a reload after 4005) needs a new value from `createFerrobaseContext`.
+- A collection whose address is data: give the schemas to the value, then call `useCollectionByName('<package>/<collection>')`, or `useCollectionByName('<collection>')` for a core collection. An unknown address gives `undefined`. The rules of the collection decide the access, as for `useFerrobaseCollection`. See "Collections by name" in the main README.
+
+```tsx
+import schemas from 'ferrobase:packages/schemas'
+
+const value = createFerrobaseContext(connection, userId, { schemas })
+// An app with `users.ts` also gives `builtins: { ...ferrobaseSchema.collections, users: appUsers.users }`.
+```
+
+- Client slots: `slot('<package>.<name>')` of `ferrobase:packages` gives the entries of a slot, each with a lazy `load()`. See "Client slots" in the main README.
 - `fetchHelpValues(baseUrl, auth)` reads `GET /api/packages/help-values`. With no token, an error status or a network error, `helpValuesLoader` gives empty values and asks again after `retry()`.
 - `translateShortcutGlyphs(markdown, apple)` changes `⌘`, `⇧` and `⌥` to `Ctrl+`, `Shift+` and `Alt+` outside code when `apple` is false.
 

@@ -37,8 +37,9 @@ function fieldOf(body: unknown, name: string): Record<string, unknown> {
 
 /** The admin helpers. */
 export interface AdminHelpers {
-    /** R39: a page of the users, in id order. */
-    users(page?: { after?: string; limit?: number }): Promise<AdminUserPage>
+    /** R39: a page of the users, in id order. The deleted users are left out; with `deleted: true` a superuser gets
+     * only them. */
+    users(page?: { after?: string; limit?: number; deleted?: boolean }): Promise<AdminUserPage>
     /** R40: a new user with an invite. */
     invite(args: InviteArgs): Promise<Invited>
     /** R41: a new invite token of an invited user; the older one ends. */
@@ -89,7 +90,8 @@ export function adminHelpers(authed: (request: RouteRequest) => Promise<unknown>
     }
     return {
         async users(page = {}) {
-            const answer = await authed({ method: 'GET', path: withQuery('/admin/users', { after: page.after, limit: page.limit }) })
+            const query = { after: page.after, limit: page.limit, deleted: page.deleted?.toString() }
+            const answer = await authed({ method: 'GET', path: withQuery('/admin/users', query) })
             if (!isObject(answer) || !Array.isArray(answer.users)) throw malformed('user list')
             return answer as unknown as AdminUserPage
         },

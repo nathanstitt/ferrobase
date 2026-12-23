@@ -427,8 +427,9 @@ async fn mail_token_replaced() {
     }
 }
 
-/// Review Focus 5, the invite parts: after R44, the invite token is refused with the normal code; R40 with the same
-/// email and a new id makes a new user; R40 with the same id makes a new user whose `_version` is above the old one.
+/// Review Focus 5, the invite parts (spec 6a): after R44, the invite token is refused with the normal code and gives
+/// the user no credential (Q2); R40 with the same email and a new id makes a new user; R40 with the same id is
+/// `conflict` (ruling 6), and the deleted row stays as it was.
 #[tokio::test]
 async fn deleted_user_leftovers() {
     let auth = TestAuth::start(tinycld()).await;
@@ -451,11 +452,21 @@ async fn deleted_user_leftovers() {
     for reply in [inspect(&auth, &invite_token).await, accept(&auth, &invite_token).await] {
         assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
     }
+    let credentials = || {
+        let id = id.clone();
+        auth.database()
+            .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _credentials WHERE user = ?1", [id], |row| row.get::<_, i64>(0)))
+            .expect("a read")
+    };
+    assert_eq!(credentials(), 0, "the accept gave the deleted user no credential");
     let same_email = invite(&auth, &token, &json!({"id": test_id("gone2"), "email": "gone@example.test", "role": "member"})).await;
     assert_eq!(same_email.status, 200, "{same_email:?}");
+    let kept = version(&auth, &id);
     let same_id = invite(&auth, &token, &json!({"id": id, "email": "gone3@example.test", "role": "member"})).await;
-    assert_eq!(same_id.status, 200, "{same_id:?}");
-    assert!(version(&auth, &id) > before, "the version of the id goes up: {} after {before}", version(&auth, &id));
+    assert_eq!((same_id.status, code(&same_id).as_str()), (409, "conflict"), "{same_id:?}");
+    assert_eq!(version(&auth, &id), kept, "the deleted row does not change");
+    assert!(kept > before, "the delete wrote the row: {kept} after {before}");
+    assert_eq!(credentials(), 0);
 }
 
 /// An invite op of a manager, as the routes R40, R41 and R42 run it, on the invited user `id` (R40 makes it).

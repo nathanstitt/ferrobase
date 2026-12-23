@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
@@ -32,6 +32,12 @@ beforeAll(() => {
     )
     // The example's help uses the token `notes-host`, which only the client part of its own manifest declares.
     rmSync(join(app, 'packages/notes/help'), { recursive: true })
+    // The slot `notes.cards` goes with that client part too, so `drive` gives no entry to it (`slot_unknown`).
+    const drive = join(app, 'packages/drive/manifest.ts')
+    const entry = "        slots: { 'notes.cards': 'slots/card' },\n"
+    const manifest = readFileSync(drive, 'utf8')
+    if (!manifest.includes(entry)) throw new Error(`the manifest of the example's drive changed: ${manifest}`)
+    writeFileSync(drive, manifest.replace(entry, ''))
     execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })

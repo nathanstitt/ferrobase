@@ -124,11 +124,13 @@ fn down_waits_for_the_packages_that_require_it() {
     let status = migrate("status", app.path(), &["--data", data_arg]);
     assert!(!status.stdout.contains("pending"), "{}", status.stdout);
 
-    // Dependant first, then the package.
+    // The dependants first (`crm`, and the example's `drive`, which also requires `notes`), then the package.
     let mut crm = vec!["--data", data_arg, "--package", "crm", "--to", "none"];
     let reversed = migrate("down", app.path(), &crm);
     reversed.assert_code(0);
     assert!(reversed.stdout.contains("reversed crm/0001_init.sql"), "{}", reversed.stdout);
+    crm[3] = "drive";
+    migrate("down", app.path(), &crm).assert_code(0);
     crm[3] = "notes";
     migrate("down", app.path(), &crm).assert_code(0);
 }
