@@ -489,7 +489,8 @@ pub(crate) fn flow_finding(id: &str, code: &str) -> FlowFinding {
 /// parameter declaration, type arguments other than those below, a type alias, interface, enum, `declare module`,
 /// a type cast, `import type`/`typeof`, a type-only specifier, `export type`, a `declare` declaration or class field,
 /// an optional binding, `implements`, a `this` parameter); `type_arguments` is the first place of the
-/// type arguments of a call, a `new`, a tagged template or a JSX element, which do not count.
+/// type arguments of a call (also an optional-chain call), a `new`, a tagged template, a JSX element or an
+/// instantiation, which do not count.
 #[derive(Default)]
 struct FlowNodes {
     flow: bool,
@@ -530,7 +531,6 @@ impl swc_ecma_visit::Visit for FlowNodes {
         visit_ts_type_assertion: TsTypeAssertion,
         visit_ts_const_assertion: TsConstAssertion,
         visit_ts_non_null_expr: TsNonNullExpr,
-        visit_ts_instantiation: TsInstantiation,
         visit_ts_param_prop: TsParamProp,
         visit_ts_import_equals_decl: TsImportEqualsDecl,
         visit_ts_export_assignment: TsExportAssignment,
@@ -592,6 +592,12 @@ impl swc_ecma_visit::Visit for FlowNodes {
         self.type_arguments(node.type_args.as_deref());
         node.callee.visit_with(self);
         node.args.visit_with(self);
+    }
+    // `x = a < b >` then a line break: the parser reads `a<b>` as an instantiation (Flow has none), plain JavaScript
+    // reads comparisons.
+    fn visit_ts_instantiation(&mut self, node: &swc_ecma_ast::TsInstantiation) {
+        self.type_arguments(Some(&node.type_args));
+        node.expr.visit_with(self);
     }
     fn visit_new_expr(&mut self, node: &swc_ecma_ast::NewExpr) {
         self.type_arguments(node.type_args.as_deref());
@@ -1388,6 +1394,7 @@ mod tests {
             "const r = a?.b<T>(x);\n",
             "const r = a?.b.c<T>(x);\n",
             "const r = a?.<T>(x);\n",
+            "var a = 1, b = 2, c = 3, x;\nx = a < b >\n c;\n",
             "const r = a ? (b) : c => c;\n",
             "const = ;\n",
             "type\nT = 1;\n",

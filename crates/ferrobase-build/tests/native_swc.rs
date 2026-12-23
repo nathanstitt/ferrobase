@@ -133,6 +133,7 @@ fn a_node_modules_script_with_no_flow_keeps_its_bytes() {
         ("async.js", "const async = 1, T = 2, x = 3;\nmodule.exports = async<T>(x);\n"),
         ("tag.js", "const tag = 1, T = 2;\nmodule.exports = tag<T>`s`;\n"),
         ("opt.js", "const a = { b: 1 }, T = 2, x = 3;\nmodule.exports = a?.b<T>(x);\n"),
+        ("lines.js", "var a = 1, b = 2, c = 3, x;\nx = a < b >\n c;\nmodule.exports = x;\n"),
         ("opt2.js", "const a = { b: { c: 1 } }, T = 2, x = 3;\nmodule.exports = a?.b.c<T>(x);\n"),
         ("cond.js", "const a = 1, b = 2;\nmodule.exports = a ? (b) : c => c;\n"),
         ("m.mjs", "export const a = { b: 1 };\n"),
