@@ -35,6 +35,7 @@ import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
+import { clockOffsetOf, sessionOfToken } from './token-claims.ts'
 
 export type {
     AdminUserPage,
@@ -287,22 +288,6 @@ function sessionAnswerOf(body: unknown): SessionAnswer {
     return body as unknown as SessionAnswer
 }
 
-/**
- * The session id (`sid`) in the payload of an access token, or null when the text is not a JWT with one. The client
- * does not verify the token (the server does); it only reads whose session the token is.
- */
-function sessionOfToken(token: string): string | null {
-    const payload = token.split('.')[1]
-    if (payload === undefined) return null
-    try {
-        const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
-        const claims: unknown = JSON.parse(atob(base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')))
-        return isObject(claims) && typeof claims.sid === 'string' ? claims.sid : null
-    } catch {
-        return null
-    }
-}
-
 /** True for a host name of the local machine: plain `http:` is allowed only there (`auth.fetch`). */
 function isLoopback(hostname: string): boolean {
     return hostname === 'localhost' || hostname === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
@@ -325,8 +310,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const store = createAuthStore()
     const keys = keysOf(base)
     const signOutListeners = new Set<() => void | Promise<void>>()
-    // The access token of the session, in memory only.
-    let access: { token: string; expiresAt: number } | null = null
+    // The access token of the session, in memory only. `expiresAt` is on the server clock; `offset` is the server time
+    // minus the local time when the token came (`clockOffsetOf`), so `liveToken` judges the end on the server clock.
+    let access: { token: string; expiresAt: number; offset: number } | null = null
     // The connection whose `token` frame `accessToken()` may use.
     let attached: Connection | null = null
     let starting: Promise<void> | null = null
@@ -400,7 +386,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
             // An impersonation is of the user before: its token must not go to a connection of the new user.
             acting.drop()
         }
-        access = { token: answer.accessToken, expiresAt: answer.expiresAt }
+        access = { token: answer.accessToken, expiresAt: answer.expiresAt, offset: clockOffsetOf(answer.accessToken, Date.now()) }
         store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
         return true
     }
@@ -459,7 +445,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 const answer = await connection.requestToken()
                 const session = store.fields.session
                 if (began === generation && session !== null && sessionOfToken(answer.token) === session.id) {
-                    access = answer
+                    access = { token: answer.token, expiresAt: answer.expiresAt, offset: clockOffsetOf(answer.token, Date.now()) }
                     return answer.token
                 }
             } catch {
@@ -504,9 +490,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
-    // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more, else null.
+    // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more on the server clock, else null.
     function liveToken(): string | null {
-        return access !== null && access.expiresAt - Date.now() >= ACCESS_TOKEN_MARGIN_MS ? access.token : null
+        return access !== null && access.expiresAt - (Date.now() + access.offset) >= ACCESS_TOKEN_MARGIN_MS ? access.token : null
     }
 
     // A call of a bearer route; after `token_expired`, one more with a new token.

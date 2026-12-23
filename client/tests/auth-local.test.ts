@@ -831,6 +831,79 @@ describe('a store write that lands late (review of Task 20)', () => {
     })
 })
 
+// Task 6 fix round 1: the client judges the end of an access token on the server clock. The offset is the `iat` of the
+// token (a second of the server clock) minus the local time when the token came. The browser clock here is one year
+// ahead of the server, or one year behind it.
+describe('access tokens on the server clock', () => {
+    const YEAR = 365 * 24 * HOUR
+
+    /** A JWT shape with `iat` (seconds of the server clock). */
+    function jwtAt(user: string, session: string, iatMs: number): string {
+        const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+        return `${part({ alg: 'EdDSA' })}.${part({ sub: user, sid: session, iat: Math.floor(iatMs / 1000) })}.c2ln`
+    }
+
+    /** A session answer of a server whose clock is at `serverNow`, for a token of `lifeMs`. */
+    function answerAt(serverNow: number, lifeMs: number) {
+        return { ...answer('A', 'sA', serverNow + lifeMs), accessToken: jwtAt('A', 'sA', serverNow) }
+    }
+
+    async function signedIn(serverNow: () => number, lifeMs: () => number) {
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answerAt(serverNow(), lifeMs())),
+            '/api/auth/refresh': () => json(answerAt(serverNow(), lifeMs())),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        return { auth, fake }
+    }
+
+    for (const [name, skew] of [
+        ['ahead', YEAR],
+        ['behind', -YEAR],
+    ] as const) {
+        it(`with the browser clock a year ${name}, a fresh token is live: no renewal for each call`, async () => {
+            const { auth, fake } = await signedIn(
+                () => Date.now() - skew,
+                () => HOUR
+            )
+            const token = await auth.accessToken()
+            expect(await auth.accessToken()).toBe(token)
+            expect(await auth.accessToken()).toBe(token)
+            expect(fake.count('/api/auth/refresh')).toBe(0)
+        })
+    }
+
+    it('with the browser clock a year behind, a token that ends within the margin on the server clock is renewed', async () => {
+        let life = 30_000
+        const { auth, fake } = await signedIn(
+            () => Date.now() + YEAR,
+            () => life
+        )
+        life = HOUR
+        await auth.accessToken()
+        expect(fake.count('/api/auth/refresh')).toBe(1)
+        await auth.accessToken()
+        expect(fake.count('/api/auth/refresh')).toBe(1)
+    })
+
+    it('with the browser clock a year ahead, the impersonation token is kept', async () => {
+        const serverNow = () => Date.now() - YEAR
+        const impersonation = jwtAt('X', 'sX', serverNow())
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answerAt(serverNow(), HOUR)),
+            '/api/auth/impersonate': () => json({ ...answer('X', 'sX', serverNow() + HOUR), accessToken: impersonation }),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        await auth.impersonate('X')
+        const link = authLinkOf(auth)
+        if (link === undefined) throw new Error('the auth has no link')
+        expect(await link.tokenFor('connect')).toBe(impersonation)
+        expect(auth.impersonating?.id).toBe('X')
+    })
+})
+
 // `webSessionKeys` of `@ferrobase/client/testing` names the keys that the start of a web client reads (a browser test puts
 // a session cookie into a context with no form, and the user id under `user`). The URL may end with a slash, as for
 // `createAuth`.
