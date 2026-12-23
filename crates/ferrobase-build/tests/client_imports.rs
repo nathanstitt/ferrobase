@@ -1132,7 +1132,8 @@ async fn an_exports_miss_falls_back_in_dev_and_follows_a_change() {
         let text = dev.bundle().await.unwrap().build_text.to_string();
         let first_counts = fallback_counts(&first.warnings, &["fx-fb-root", "fx-fb-req"]);
         // A miss to a miss: the `react-native` field names another file. Only the fallback resolver reads it, so the
-        // task takes the new file only when its cache was cleared (`watch_change`).
+        // task takes the new file only when its cache was cleared (`build_start` of the change task; `watch_change`
+        // clears it too, so this does not pin that call alone).
         let fb_root = root.join("node_modules/fx-fb-root");
         write(&fb_root, "rn2.js", "export const m = 'MARKER_FXFBROOT_RN2'\n");
         write(
