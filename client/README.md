@@ -348,6 +348,8 @@ const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
 
+The server is a child process of the test (`server.pid` is its process id). It stops when its stdin closes, so it stops also when the test process dies by SIGKILL.
+
 `server.signIn({ role })` makes a user with that role (default `member`; the role must be one of `auth.roles` of the app) and gives `{ id, token, fetch }`. `fetch` is `server.fetch` with `Authorization: Bearer <token>`, so a test calls a private route as a signed-in user:
 
 ```ts

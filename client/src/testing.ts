@@ -21,6 +21,11 @@ export interface TestServer {
     /** The base URL of the server, `http://127.0.0.1:<port>`. */
     readonly url: string
     /**
+     * The process id of the server, a child process of this process. A test of the harness checks with it that no server
+     * outlives the process that started it.
+     */
+    readonly pid: number
+    /**
      * The JS listeners of the app, by full name (`notes.hello`): `test-server` binds each one on `127.0.0.1` with a free
      * port, plain (no TLS). A test connects with `node:net`: `net.connect(server.listeners['notes.hello'])`.
      */
@@ -575,6 +580,9 @@ export async function startServer(options: {
     if (options.throttles !== undefined) args.push('--set', `test.throttles=${options.throttles ? 'on' : 'off'}`)
     const launched = await launch(binary, args)
     const { child, url, listeners, exited, stderr } = launched
+    // A child that printed its ready line was spawned, so it has a pid.
+    const pid = child.pid
+    if (pid === undefined) throw new Error('ferrobase test-server has no process id')
     // Each control call sends the control token of the ready line; a reset keeps it.
     const target: ControlTarget = { url, token: launched.controlToken }
     // The seed and the setup token of the current database: a reset replaces them.
@@ -588,6 +596,7 @@ export async function startServer(options: {
     }
     return {
         url,
+        pid,
         listeners,
         get seed() {
             return current.seed
