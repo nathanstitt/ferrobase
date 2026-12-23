@@ -769,6 +769,10 @@ async fn create_user_of(
     args: SeedUserArgs,
 ) -> Result<SeedUser, SeedServiceError> {
     let id = args.id.clone().unwrap_or_else(|| seed_user_id(&args.email));
+    let held = id.clone();
+    if auth_blocking(auth, move |auth| auth.user_is_deleted(&held).map_err(|error| refusal(&error))).await? {
+        purge_deleted_before_create(auth, database, &package, &run, &id).await?;
+    }
     let found = match find_by_id(auth, &id).await? {
         Some(view) => Some(view),
         None => find_by_email(auth, &args.email).await?,
@@ -827,6 +831,45 @@ async fn create_user_of(
     // Again: the mark of a user that existed gets the number of this run.
     mark_user(database, &package, &run, &view.id).await?;
     Ok(seed_user(view))
+}
+
+/// `ctx.users.create` when a deleted row holds its id `id` (core spec 6a): a seed rerun after an admin delete makes the
+/// user again with the same id, so the row is purged first, and its mark goes, when only this package and environment
+/// seeded it. A row that another package or environment also seeded is `seed_user_seeded_by_other`; a row that no seed
+/// made is `seed_user_deleted`. Both stay.
+async fn purge_deleted_before_create(
+    auth: &Arc<Auth>,
+    database: &Arc<Database>,
+    package: &ferrobase_data::PackageName,
+    run: &SeedRunInfo,
+    id: &str,
+) -> Result<(), SeedServiceError> {
+    let (db, owner_id) = (database.clone(), id.to_string());
+    let owners = ferrobase_log::spawn_blocking(move || db.seeded_owners("users", &owner_id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    if owners.is_empty() {
+        return Err(SeedServiceError::new("seed_user_deleted", "a deleted user that no seed made holds this id; a seed never purges it"));
+    }
+    let (own_package, own_env) = (package.as_str(), run.env.as_str());
+    if owners.iter().any(|(owner, env)| owner != own_package || env != own_env) {
+        return Err(SeedServiceError::new("seed_user_seeded_by_other", "another package or environment seeded this user"));
+    }
+    let to_purge = id.to_string();
+    // A purge that another writer did first is `not_found`: the id is free all the same.
+    auth_blocking(auth, move |auth| match ops::user_purge(auth, &to_purge) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code == "not_found" => Ok(()),
+        Err(error) => Err(refusal(&error)),
+    })
+    .await?;
+    let (db, package_name, env, id) = (database.clone(), own_package.to_string(), own_env.to_string(), id.to_string());
+    ferrobase_log::spawn_blocking(move || db.unmark_seeded(&package_name, &env, "users", &id))
+        .await
+        .map_err(|error| storage(&error))?
+        .map_err(|error| storage(&error))?;
+    Ok(())
 }
 
 async fn users_of(

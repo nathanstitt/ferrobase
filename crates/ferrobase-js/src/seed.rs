@@ -138,7 +138,9 @@ impl SeedServiceError {
 
 /// What the binary gives a seed call (rulings 11, 12).
 pub trait SeedServices: Send + Sync {
-    /// Creates or sets back the user, and marks it in `_seeded` for (`package`, `run.env`).
+    /// Creates or sets back the user, and marks it in `_seeded` for (`package`, `run.env`). A deleted row that holds the id
+    /// is purged first when only (`package`, `run.env`) seeded it; else `seed_user_seeded_by_other`, or `seed_user_deleted`
+    /// when no seed made it.
     fn create_user(&self, package: PackageName, run: SeedRunInfo, args: SeedUserArgs) -> SeedFuture<Result<SeedUser, SeedServiceError>>;
 
     /// The user with the email address `email`, or `None`.

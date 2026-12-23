@@ -348,6 +348,21 @@ impl Auth {
         found.map(|(view, _)| view).ok_or_else(not_found)
     }
 
+    /// True when the row `id` is there and in the state "deleted" (spec 6a): the seeds purge such a row before they make
+    /// the user again with its id. No row is false.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn user_is_deleted(&self, id: &str) -> AuthResult<bool> {
+        let id = id.to_string();
+        let deleted: Option<bool> = self
+            .db
+            .auth_read(move |conn| conn.query_row("SELECT deleted FROM users WHERE id = ?1", [id], |row| row.get(0)).optional())
+            .map_err(storage)?;
+        Ok(deleted == Some(true))
+    }
+
     /// Ends each session of `user` and each session that one of them started, and the user's pending steps, in `tx`.
     pub(crate) fn end_all_in(
         &self,
