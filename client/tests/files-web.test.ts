@@ -83,9 +83,9 @@ describe('downloadToFile on the web', () => {
         body.push('hello ')
         await reached(probe.started, done)
         const cache = dirOf(env.root, 'cache')
-        const names = [...cache.names()]
-        expect(names).toHaveLength(1)
-        expect(names[0]).toMatch(PART)
+        const part = [...cache.names()].find((name) => PART.test(name))
+        expect(part).toBeDefined()
+        expect(cache.names()).toStrictEqual(new Set([part]))
         body.push('world')
         body.end()
         expect(await done).toStrictEqual({ path: 'opfs:cache/report.txt', size: 11, mimeType: 'text/plain' })
@@ -98,9 +98,119 @@ describe('downloadToFile on the web', () => {
         expect(env.calls).toHaveLength(1)
         const init = env.calls[0]?.init
         expect(init?.credentials).toBe('omit')
-        expect(init?.redirect).toBe('follow')
+        // With headers of the caller, no redirect: the browser would send them on to another origin (S1).
+        expect(init?.redirect).toBe('error')
         expect(init?.signal).toBe(signal)
         expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer t')
+    })
+
+    it('follows redirects when the caller gives no header', async () => {
+        const body = fakeBody()
+        const env = install({ respond: answer(body) })
+        const done = downloadToFile({ url: URL_A, fileName: 'report.txt', headers: {} })
+        body.end()
+        await done
+        expect(env.calls[0]?.init.redirect).toBe('follow')
+    })
+
+    it('a redirect with headers of the caller gives Network and leaves no part file', async () => {
+        const env = install({
+            respond: ({ init }) => {
+                // As fetch with redirect 'error' does for a 3xx answer.
+                if (init.redirect === 'error') throw new TypeError('Failed to fetch: redirect mode is error')
+                return new Response('moved')
+            },
+        })
+        const error = await rejection(
+            downloadToFile({ url: URL_A, fileName: 'report.txt', headers: { Authorization: 'Bearer t' } })
+        )
+        expect(error.code).toBe('Network')
+        expect(dirOf(env.root, 'cache').names()).toStrictEqual(new Set())
+    })
+
+    it('an abort after the body ended and before the commit gives the file', async () => {
+        const body = fakeBody()
+        const env = install({ respond: answer(body) })
+        const controller = new AbortController()
+        // The body has its last chunk and its end before the first read, so the abort at the progress of the last
+        // chunk comes after the body ended.
+        body.push('abc')
+        body.end()
+        const result = await downloadToFile({
+            url: URL_A,
+            fileName: 'report.txt',
+            signal: controller.signal,
+            onProgress: () => controller.abort(),
+        })
+        expect(result).toStrictEqual({ path: 'opfs:cache/report.txt', size: 3 })
+        expect(dirOf(env.root, 'cache').names()).toStrictEqual(new Set(['report.txt']))
+    })
+
+    it('an empty Content-Encoding counts as identity', async () => {
+        const body = fakeBody()
+        install({ respond: answer(body, { headers: { 'Content-Encoding': '', 'Content-Length': '3' } }) })
+        const probe = progressProbe()
+        const done = downloadToFile({ url: URL_A, fileName: 'report.txt', onProgress: probe.onProgress })
+        body.push('abc')
+        body.end()
+        await done
+        expect(probe.seen).toStrictEqual([{ received: 3, total: 3 }])
+    })
+
+    it('overwrite with a move() that replaces: the old file is not removed first', async () => {
+        const body = fakeBody()
+        const env = install({ respond: answer(body) })
+        const cache = await env.root.getDirectoryHandle('cache', { create: true })
+        cache.put('report.txt', 'old')
+        const done = downloadToFile({ url: URL_A, fileName: 'report.txt', overwrite: true })
+        body.push('new')
+        body.end()
+        await done
+        expect(cache.log.filter((line) => line === 'remove report.txt')).toStrictEqual([])
+        expect(cache.text('report.txt')).toBe('new')
+    })
+
+    it('overwrite with a move() that refuses an existing name: remove, then move', async () => {
+        const body = fakeBody()
+        const env = install({ respond: answer(body) })
+        const cache = await env.root.getDirectoryHandle('cache', { create: true })
+        cache.moveMode = 'refuse-existing'
+        cache.put('report.txt', 'old')
+        const done = downloadToFile({ url: URL_A, fileName: 'report.txt', overwrite: true })
+        body.push('new')
+        body.end()
+        await done
+        expect(cache.names()).toStrictEqual(new Set(['report.txt']))
+        expect(cache.text('report.txt')).toBe('new')
+    })
+
+    it('overwrite with a move() that fails for another cause keeps the old file and deletes the part', async () => {
+        const body = fakeBody()
+        const env = install({ respond: answer(body) })
+        const cache = await env.root.getDirectoryHandle('cache', { create: true })
+        cache.moveMode = 'fail'
+        cache.put('report.txt', 'old')
+        const done = downloadToFile({ url: URL_A, fileName: 'report.txt', overwrite: true })
+        body.push('new')
+        body.end()
+        expect((await rejection(done)).code).toBe('Io')
+        expect(cache.names()).toStrictEqual(new Set(['report.txt']))
+        expect(cache.text('report.txt')).toBe('old')
+    })
+
+    it('in the copy path, a failed delete of the part after the copy still gives the file', async () => {
+        const body = fakeBody()
+        const env = install({ files: 'no-move', respond: answer(body) })
+        const cache = await env.root.getDirectoryHandle('cache', { create: true })
+        cache.refuseRemove = (name) => PART.test(name)
+        const done = downloadToFile({ url: URL_A, fileName: 'report.txt' })
+        body.push('abc')
+        body.end()
+        expect(await done).toStrictEqual({ path: 'opfs:cache/report.txt', size: 3 })
+        expect(cache.text('report.txt')).toBe('abc')
+        const part = [...cache.names()].find((name) => PART.test(name))
+        expect(part).toBeDefined()
+        expect(cache.names()).toStrictEqual(new Set(['report.txt', part]))
     })
 
     it('copies the part file to the name, then deletes the part, where move() is missing', async () => {
@@ -387,11 +497,9 @@ describe('saveFile on the web', () => {
         ['a .. step', 'opfs:cache/../report.txt'],
         ['a deeper path', 'opfs:cache/a/report.txt'],
         ['a part file', `opfs:cache/.report.txt.${'0'.repeat(32)}.ferrobase-part`],
-        ['a missing file', 'opfs:cache/missing.txt'],
-        ['a missing dir', 'opfs:documents/report.txt'],
     ]
     for (const [label, path] of badPaths) {
-        it(`${label} gives InvalidPath`, async () => {
+        it(`${label} gives InvalidPath before the picker`, async () => {
             const env = install({ picker: async () => expect.fail('the picker must not open') })
             await withFile(env)
             if (label === 'a part file') {
@@ -402,6 +510,33 @@ describe('saveFile on the web', () => {
             )
         })
     }
+
+    const missing: [string, string][] = [
+        ['a missing file', 'opfs:cache/missing.txt'],
+        ['a missing dir', 'opfs:documents/report.txt'],
+    ]
+    for (const [label, path] of missing) {
+        it(`${label} gives InvalidPath after the picker, and the picked file is removed`, async () => {
+            const target = new FakeDirectory('picked', (name, parent) => new FakeMovableFileHandle(name, parent, { left: 1e9 }))
+            const handle = await target.getFileHandle('r.txt', { create: true })
+            const env = install({ picker: async () => handle })
+            await withFile(env)
+            expect((await rejection(saveFile({ path, suggestedName: 'r.txt', mimeType: 'text/plain' }))).code).toBe(
+                'InvalidPath'
+            )
+            expect(target.names()).toStrictEqual(new Set())
+        })
+    }
+
+    it('shows the picker before any wait for OPFS, so that the user activation is still valid', async () => {
+        const target = new FakeDirectory('picked', (name, parent) => new FakeMovableFileHandle(name, parent, { left: 1e9 }))
+        const handle = await target.getFileHandle('r.txt', { create: true })
+        const env = install({ picker: async () => handle })
+        await withFile(env)
+        env.order.length = 0
+        await saveFile({ path: 'opfs:cache/report.txt', suggestedName: 'r.txt', mimeType: 'text/plain' })
+        expect(env.order).toStrictEqual(['picker', 'opfs'])
+    })
 
     const badRequests: [string, { suggestedName: string; mimeType: string }][] = [
         ['an empty suggested name', { suggestedName: '', mimeType: 'text/plain' }],

@@ -74,6 +74,11 @@ export class FakeBareFileHandle {
         if (this.parent.entries.get(this.name) !== this) throw domError('NotFoundError', 'the file was removed')
         return new File([this.data.slice()], this.name)
     }
+
+    /** FileSystemHandle.remove() of Chromium. */
+    async remove(): Promise<void> {
+        if (this.parent.entries.get(this.name) === this) this.parent.entries.delete(this.name)
+    }
 }
 
 /** A file handle with createWritable and no move (a browser before move()). */
@@ -91,6 +96,12 @@ export class FakeFileHandle extends FakeBareFileHandle {
 export class FakeMovableFileHandle extends FakeFileHandle {
     async move(newName: string): Promise<void> {
         if (this.parent.entries.get(this.name) !== this) throw domError('NotFoundError', 'the file was removed')
+        const mode = this.parent.moveMode
+        if (mode === 'fail') throw domError('UnknownError', 'the move failed')
+        if (mode === 'refuse-existing' && this.parent.entries.has(newName)) {
+            throw domError('InvalidModificationError', `${newName} exists`)
+        }
+        this.parent.log.push(`move ${this.name} ${newName}`)
         this.parent.entries.delete(this.name)
         this.parent.entries.set(newName, this)
         this.name = newName
@@ -102,6 +113,10 @@ export type FakeEntry = FakeBareFileHandle | FakeDirectory
 export class FakeDirectory {
     readonly kind = 'directory'
     readonly entries = new Map<string, FakeEntry>()
+    /** How move() of a file in this directory acts: it replaces a file at the new name (default), refuses one, or fails. */
+    moveMode: 'replace' | 'refuse-existing' | 'fail' = 'replace'
+    /** A name for which removeEntry fails. */
+    refuseRemove?: (name: string) => boolean
 
     constructor(
         readonly name: string,
@@ -136,6 +151,7 @@ export class FakeDirectory {
     async removeEntry(name: string): Promise<void> {
         const entry = this.entries.get(name)
         if (entry === undefined) throw domError('NotFoundError', `${name} does not exist`)
+        if (this.refuseRemove?.(name)) throw domError('UnknownError', `the remove of ${name} failed`)
         if (this.lockOpenFiles && !(entry instanceof FakeDirectory) && entry.writers > 0) {
             throw domError('NoModificationAllowedError', `${name} is open for write`)
         }
@@ -260,6 +276,8 @@ export function install(options: InstallOptions = {}) {
     const calls: FetchCall[] = []
     const clicks: { href: string; download: string }[] = []
     const urls = { created: [] as unknown[], revoked: [] as string[] }
+    // The order of the calls of getDirectory ('opfs') and showSaveFilePicker ('picker').
+    const order: string[] = []
 
     vi.stubGlobal('FileSystemFileHandle', fileClass)
     vi.stubGlobal('navigator', {
@@ -267,7 +285,10 @@ export function install(options: InstallOptions = {}) {
             ? {}
             : {
                   storage: {
-                      getDirectory: async () => root,
+                      getDirectory: async () => {
+                          order.push('opfs')
+                          return root
+                      },
                       ...(free === undefined ? {} : { estimate: async () => ({ quota: 1000 + free, usage: 1000 }) }),
                   },
               }),
@@ -289,7 +310,13 @@ export function install(options: InstallOptions = {}) {
         }
         return response
     })
-    if (options.picker !== undefined) vi.stubGlobal('showSaveFilePicker', options.picker)
+    const picker = options.picker
+    if (picker !== undefined) {
+        vi.stubGlobal('showSaveFilePicker', (pickerOptions: { suggestedName?: string }) => {
+            order.push('picker')
+            return picker(pickerOptions)
+        })
+    }
     vi.stubGlobal('document', {
         body: { appendChild: () => {}, removeChild: () => {} },
         createElement: (tag: string) => {
@@ -316,5 +343,5 @@ export function install(options: InstallOptions = {}) {
         }
     }
     vi.stubGlobal('URL', FakeURL)
-    return { root, locks, calls, clicks, urls, quota }
+    return { root, locks, calls, clicks, urls, quota, order }
 }

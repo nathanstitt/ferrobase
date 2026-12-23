@@ -237,6 +237,7 @@ describe('fromNativeError', () => {
             'InsecureRedirect',
             'InsecureRedirect: https to http',
         ],
+        ['java.io.IOException: Network: x', 'Network', 'Network: x'],
         // The first known code gives the code; a later one is part of the text.
         ['Network: a read failed (Io: b)', 'Network', 'Network: a read failed (Io: b)'],
         // A code inside a longer name is no code.

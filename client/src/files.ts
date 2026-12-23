@@ -6,10 +6,11 @@
 // removes.
 //
 // The differences from Android and iOS:
-// - The browser follows the redirects with its own rules (Fetch Standard), not with the S1 rule of the native code.
-//   On a redirect to another origin it drops the Authorization header, but it sends the other headers of the caller
-//   again. A request from an https page to http is blocked as mixed content; from an http page it is not. Callers that
-//   need S1 on the web give a signed URL and no header.
+// - S1 on the web: the page cannot see a redirect, and on a redirect to another origin the browser drops only the
+//   Authorization header and sends the other headers of the caller again. So a request with headers of the caller
+//   follows no redirect (`redirect: 'error'`): a redirect gives Network. A request with no header follows the
+//   redirects with the rules of the browser (Fetch Standard). A request from an https page to http is blocked as
+//   mixed content; from an http page it is not. To download through a redirect, give a signed URL and no header.
 // - A cross-origin request with headers other than the CORS-safelisted ones needs a CORS preflight that the server
 //   allows. No cookies are sent (`credentials: 'omit'`).
 // - onProgress comes once for each chunk of the body. With a Content-Encoding that the page can read, the total is
@@ -53,6 +54,8 @@ interface FileHandle {
     getFile(): Promise<File>
     createWritable(): Promise<Writable>
     move?(newName: string): Promise<void>
+    // Chromium only.
+    remove?(): Promise<void>
 }
 
 interface DirHandle {
@@ -299,10 +302,16 @@ async function copyTo(file: File, writable: Writable): Promise<void> {
 async function commitPart(directory: DirHandle, part: FileHandle, partName: string, fileName: string): Promise<void> {
     const there = await fileExists(directory, fileName)
     if (typeof part.move === 'function') {
-        // The File System Standard does not say that move() replaces a file in all browsers, so the old file goes
-        // first. Between the two steps the name has no file, never a half file.
-        if (there) await directory.removeEntry(fileName)
-        await part.move(fileName)
+        try {
+            await part.move(fileName)
+        } catch (error) {
+            // The File System Standard does not say that move() replaces a file in all browsers. Only when it refused
+            // an existing file does the old file go first; between the two steps the name has no file, never a half
+            // file. Each other failure keeps the old file.
+            if (!there || errorName(error) !== 'InvalidModificationError') throw error
+            await directory.removeEntry(fileName)
+            await part.move(fileName)
+        }
         return
     }
     const target = await directory.getFileHandle(fileName, { create: true })
@@ -315,7 +324,8 @@ async function commitPart(directory: DirHandle, part: FileHandle, partName: stri
         if (!there) await directory.removeEntry(fileName).catch(() => {})
         throw error
     }
-    await directory.removeEntry(partName)
+    // The file is complete. A part that stays is deleted by the sweep of a later start.
+    await directory.removeEntry(partName).catch(() => {})
 }
 
 /**
@@ -348,7 +358,10 @@ export async function downloadToFile(options: DownloadOptions): Promise<Download
     return withPartLock(dir, partName, async () => {
         let response: Response
         try {
-            response = await fetch(url, { headers, credentials: 'omit', redirect: 'follow', signal })
+            // With headers of the caller, a redirect fails (Network): the browser would send them on to the new
+            // origin, and S1 says that they must be dropped.
+            const redirect = Object.keys(options.headers ?? {}).length > 0 ? 'error' : 'follow'
+            response = await fetch(url, { headers, credentials: 'omit', redirect, signal })
         } catch (error) {
             throw readError(error, signal)
         }
@@ -359,7 +372,8 @@ export async function downloadToFile(options: DownloadOptions): Promise<Download
             throw filesError('HttpStatus', `${response.status} the server did not answer 2xx`, response.status)
         }
         const coding = response.headers.get('Content-Encoding')
-        const identity = coding === null || coding.trim().toLowerCase() === 'identity'
+        // An empty value is identity, as on native.
+        const identity = coding === null || ['', 'identity'].includes(coding.trim().toLowerCase())
         const total = identity ? contentLength(response.headers.get('Content-Length')) : undefined
         if (maxBytes !== undefined && total !== undefined && total > maxBytes) {
             await cancelBody()
@@ -456,8 +470,9 @@ async function openFile(root: DirHandle, dir: FilesDir, name: string): Promise<F
     }
 }
 
+// The picker is shown before any wait for OPFS: it needs the user activation of the click, which ends after a time.
 async function saveWithPicker(
-    file: File,
+    openSource: () => Promise<File>,
     suggestedName: string,
     picker: NonNullable<BrowserGlobals['showSaveFilePicker']>
 ): Promise<SaveResult> {
@@ -470,6 +485,14 @@ async function saveWithPicker(
         // No user activation, or a page that may not show the dialog.
         if (kind === 'SecurityError' || kind === 'NotAllowedError') throw filesError('Unsupported', errorText(error))
         throw filesError('Io', errorText(error))
+    }
+    let file: File
+    try {
+        file = await openSource()
+    } catch (error) {
+        // The picker can make an empty file at the selected place, which must not stay as if it were a copy.
+        await handle.remove?.().catch(() => {})
+        throw error
     }
     let writable: Writable | undefined
     try {
@@ -516,14 +539,14 @@ export async function saveFile(options: SaveOptions): Promise<SaveResult> {
     if (saving) throw filesError('Busy', 'a save is running')
     saving = true
     try {
-        const file = await openFile(await opfsRoot(false), dir, name)
+        const openSource = async () => openFile(await opfsRoot(false), dir, name)
         const picker = browser.showSaveFilePicker
         if (typeof picker === 'function') {
-            return await saveWithPicker(file, options.suggestedName, (pickerOptions) =>
+            return await saveWithPicker(openSource, options.suggestedName, (pickerOptions) =>
                 picker.call(globalThis, pickerOptions)
             )
         }
-        return saveWithAnchor(file, options.suggestedName)
+        return saveWithAnchor(await openSource(), options.suggestedName)
     } finally {
         saving = false
     }
