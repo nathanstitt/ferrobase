@@ -732,5 +732,28 @@ fn main() -> Res<()> {
     measure(&server, "long run: Balance Sheet (read.all)", "/bs", LONG_BAR, &[BALANCE_SHEET])?;
     measure(&server, "long run: Transaction Detail (read.stream)", "/td", LONG_BAR, &[TRANSACTION_DETAIL])?;
     measure(&server, "export: Transaction Detail as CSV (read.stream)", "/export", EXPORT_BAR, &[TRANSACTION_DETAIL])?;
+
+    // The package index variant: the same ledger with a covering index on lines, (company, account, date, amount), which
+    // the trial balance and the balance sheet can read with no read of the table. A package declares it in its schema;
+    // here the writer adds the same b-tree to the data that exists, with the name of the canonical DDL, and the
+    // statistics are made again.
+    let start = Instant::now();
+    server.db.with_writer(|conn| {
+        conn.execute_batch(
+            r#"CREATE INDEX "ix_books_lines:company,account,date,amount" ON "books_lines" ("company", "account", "date", "amount");"#,
+        )
+    })??;
+    println!("\npackage index variant: covering index (company, account, date, amount) made in {:.0} ms", ms(start));
+    let report = server.db.optimize_now()?;
+    println!("package index variant: optimize: {} tables analyzed, sqlite_stat1 rows {}", report.tables_analyzed, report.stat_rows_after);
+    measure(
+        &server,
+        "package index variant: report run: trial balance + balance sheet in one read",
+        "/report",
+        REPORT_BAR,
+        &[TRIAL_BALANCE, BALANCE_SHEET],
+    )?;
+    measure(&server, "package index variant: long run: Trial Balance (read.all)", "/tb", LONG_BAR, &[TRIAL_BALANCE])?;
+    measure(&server, "package index variant: long run: Balance Sheet (read.all)", "/bs", LONG_BAR, &[BALANCE_SHEET])?;
     Ok(())
 }
