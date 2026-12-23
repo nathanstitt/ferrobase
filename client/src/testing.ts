@@ -183,13 +183,14 @@ export interface DroppedMail {
  * Why auth did not send a mail:
  * - `throttled`: a limit of class M (spec 14.2); only when the throttles count.
  * - `unknown_target`: no user can take the mail. A password reset or a sign-in code for an address of no user, a request
- *   that named no valid address, or an email verification, a new invite or a manager's reset link (with `sendMail` and
+ *   that named no valid address, or an email verification, an invite sent again or a manager's reset link (with `sendMail` and
  *   no `sendTo`) of a user with no address (`to` is `null` for all but the first). The route sends no mail, and its
  *   answer does not show it.
  * - `queue_full`: the mail queue of auth was full.
  * - `lookup_bound`: a sign-in code request got no task, because too many lookups ran at one time.
  * - `render_failed`: the mail templates did not render the mail.
- * - `failed`: the lookup of a password reset or a sign-in code request failed after the answer (a storage error).
+ * - `failed`: the lookup of a password reset or a sign-in code request failed after the answer (a storage error or a failure of
+ *   the random source).
  */
 export const DROP_REASONS = ['throttled', 'unknown_target', 'queue_full', 'lookup_bound', 'render_failed', 'failed'] as const
 

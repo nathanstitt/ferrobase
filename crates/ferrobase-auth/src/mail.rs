@@ -316,7 +316,8 @@ pub enum DropReason {
     LookupBound,
     /// The templates did not render the mail.
     RenderFailed,
-    /// The lookup of R13 or R22, after the answer, failed (a storage error): no mail went.
+    /// The lookup of R13 or R22, after the answer, failed (a storage error or a failure of the random source): no mail
+    /// went.
     Failed,
 }
 

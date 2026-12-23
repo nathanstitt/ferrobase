@@ -616,13 +616,15 @@ async fn an_otp_request_with_no_valid_address_notes_a_dropped_mail() {
 }
 
 /// Plan test-e2e, Task 5c (fix round 2, item 4): a storage error in the task of R22 gives a note with the target and
-/// the reason `failed`. The control: before the fault there is no note.
+/// the reason `failed`. The control: before the fault the only note is the `unknown_target` of the first request, and
+/// after it the full list is that note and the `failed` one.
 #[tokio::test]
 async fn an_otp_request_that_fails_in_its_task_notes_a_failed_mail() {
     let auth = TestAuth::start(otp_on()).await;
     issued(&request(&auth, "nobody@example.test").await);
     auth.auth().otp_requests_settled().await;
-    assert_eq!(auth.dropped_mails().iter().filter(|mail| mail.reason == DropReason::Failed).count(), 0, "the control");
+    let control = DroppedMail { to: Some("nobody@example.test".to_string()), kind: MailKind::Otp, reason: DropReason::UnknownTarget };
+    assert_eq!(auth.dropped_mails(), vec![control.clone()], "the control");
     auth.database()
         .system_write(Vec::new(), |tx| {
             tx.execute_batch("CREATE TRIGGER test_no_otp BEFORE INSERT ON _otp BEGIN SELECT RAISE(ABORT, 'test'); END")
@@ -632,7 +634,7 @@ async fn an_otp_request_that_fails_in_its_task_notes_a_failed_mail() {
     issued(&request(&auth, "Broken@Example.test").await);
     auth.auth().otp_requests_settled().await;
     let failed = DroppedMail { to: Some("broken@example.test".to_string()), kind: MailKind::Otp, reason: DropReason::Failed };
-    assert_eq!(auth.dropped_mails().into_iter().filter(|mail| mail.reason == DropReason::Failed).collect::<Vec<_>>(), vec![failed]);
+    assert_eq!(auth.dropped_mails(), vec![control, failed]);
 }
 
 /// Review 30, item 4: a flood of refused R22 requests writes one log line for each window of class M, not one for each
