@@ -208,6 +208,26 @@ async fn a_flow_package_without_a_flow_comment_loads_in_dev() {
     dev.close().await.unwrap();
 }
 
+/// A package script with a class field with no value loses it in dev with maps on (the mapped path of the
+/// transforms), as in the production build.
+#[tokio::test]
+async fn a_package_field_with_no_value_is_removed_in_dev_with_maps() {
+    let app = App::new();
+    app.write("node_modules/fields-dev/package.json", "{\"name\": \"fields-dev\", \"version\": \"1.0.0\", \"main\": \"index.js\"}");
+    app.write("node_modules/fields-dev/index.js", "export class A { childOnlyField; marker = 'MARKER_FIELDS'; }\n");
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!("import {{ A }} from 'fields-dev'\n{index}\n(globalThis as Record<string, unknown>).fields = new A()\n"),
+    );
+    let (dev, task) = DevNative::start(&app.root, NativeDevOptions { maps: true, ..options(Platform::Ios) }).await.unwrap();
+    assert!(task.build.is_ok(), "{:#?}", task.build.as_ref().err());
+    let chunk = chunk(Platform::Ios, &task);
+    assert!(chunk.contains("MARKER_FIELDS"), "the package is not in the chunk");
+    assert!(!chunk.contains("childOnlyField"), "the field with no value is in the chunk");
+    dev.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_first_build_has_no_bundle() {
     let app = App::new();
