@@ -85,6 +85,9 @@ pub struct TestServerArgs {
     pub prebuilt: Option<PathBuf>,
     /// The seed environment (`--env`); `None`: the setting `seed.env`, else `test`.
     pub env: Option<String>,
+    /// The trusted proxies (`--trusted-proxy`, CIDR ranges): each one is a flag of the key `http.trustedProxy`, and the
+    /// layers check it as a value of that key.
+    pub trusted_proxy: Vec<String>,
     /// The limits of routes and of `fetch` (`--route-*` and `--fetch-*`). Each setting of server code that no flag gives
     /// comes from the layers, as for `serve` (the process env; the data directory is new, so it has no `.env`): a test
     /// can raise the limit of an `after` hook that waits for the test.
@@ -95,8 +98,8 @@ pub struct TestServerArgs {
     pub listeners: crate::listener_settings::ListenerFlags,
 }
 
-/// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
-/// the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
+/// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--trusted-proxy <CIDR>]…`: `serve` with a temporary data
+/// directory, the shifted clock and the control routes. It prints one ready line `{"event":"ready","url":...,"buildId":...}` (with `"listeners":
 /// {"<package>.<name>": port}` when a listener is bound, and
 /// `"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes}` when the app has a seed) and stops at the
 /// end of its stdin or at SIGTERM or SIGINT, then
@@ -134,6 +137,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let mut flags = vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())];
     // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
     flags.extend(args.listeners.flags());
+    flags.extend(args.trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
     let auth = crate::AuthStart { flags, no_config: true, ..crate::AuthStart::default() };
     // The environment of the seed (ruling 20): `--env`, else `seed.env`, else `test`. The start seeds only an app that a
     // package seeds; an app with no seed writes no cache. The layers are the start's own, read one time here.

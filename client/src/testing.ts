@@ -2,6 +2,7 @@
 // process of the test (the server is a Rust binary: no Node add-on is allowed), with a temporary data directory of its
 // own, a clock that the test moves and the control routes below `/_test/`.
 import { type ChildProcess, spawn } from 'node:child_process'
+import { isIP } from 'node:net'
 import { createInterface } from 'node:readline'
 
 /** A running `ferrobase test-server`. */
@@ -22,6 +23,14 @@ export interface TestServer {
     readonly seed?: SeedStart
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
+    /**
+     * `fetch` of `path` against `url`, as a request from the client `address` (an IPv4 or IPv6 address): it sends
+     * `X-Forwarded-For: <address>`. Only for a server of `startServer({ trustProxy: true })`: the loopback address is then
+     * the trusted proxy, so the server reads `X-Forwarded-For` of the test's own requests, and `ctx.client` is `address`.
+     * Rejects, and sends nothing, when the server has no trusted proxy (it would ignore the header) or when `address` is no
+     * IP address.
+     */
+    fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
         /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
         idle(): Promise<void>
@@ -75,6 +84,8 @@ export interface SignedIn {
     readonly token: string
     /** `fetch` of `path` against the server, as this user. */
     fetch(path: string, init?: RequestInit): Promise<Response>
+    /** `TestServer.fetchFrom` as this user: the request has the bearer and `X-Forwarded-For: <address>`. */
+    fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
 }
 
 // A test run must not leave a server behind. SIGTERM is its orderly stop: the server closes its database and removes its
@@ -214,8 +225,22 @@ function isUser(answer: unknown): answer is { id: string; token: string } {
     )
 }
 
+/**
+ * `fetch` of `path` against `url` with `X-Forwarded-For: <address>` (and the headers of `init`, then `more`). The server
+ * reads the header only from a trusted proxy: with `trustProxy` the loopback address of the test is that proxy. The
+ * address goes into a header value, so only an IP address is accepted (no line break, no host name).
+ */
+async function fetchFrom(url: string, trustProxy: boolean, address: string, path: string, init?: RequestInit, more?: Headers): Promise<Response> {
+    if (!trustProxy) throw new Error('fetchFrom needs startServer({ trustProxy: true }): without a trusted proxy the server ignores X-Forwarded-For')
+    if (isIP(address) === 0) throw new TypeError(`fetchFrom: the address must be an IPv4 or IPv6 address, not ${JSON.stringify(address)}`)
+    const headers = new Headers(init?.headers)
+    for (const [name, value] of more ?? []) headers.set(name, value)
+    headers.set('X-Forwarded-For', address)
+    return fetch(new URL(path, url), { ...init, headers })
+}
+
 /** The user that a control route `path` answered with, as a `SignedIn` of the server at `url`. */
-function signedIn(url: string, path: string, answer: unknown): SignedIn {
+function signedIn(url: string, path: string, answer: unknown, trustProxy: boolean): SignedIn {
     if (!isUser(answer)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
     const { id, token } = answer
     return {
@@ -226,6 +251,7 @@ function signedIn(url: string, path: string, answer: unknown): SignedIn {
             headers.set('Authorization', `Bearer ${token}`)
             return fetch(new URL(path, url), { ...init, headers })
         },
+        fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init, new Headers({ Authorization: `Bearer ${token}` })),
     }
 }
 
@@ -245,19 +271,23 @@ async function control(url: string, path: string, body: unknown): Promise<unknow
  * Starts `ferrobase test-server` for `app`. The binary is `binary`, else `FERROBASE_BIN`, else `ferrobase` on the PATH. A
  * test gives `binary`, so that it does not change the environment of its own process. `env` is the seed environment
  * (`--env`; left out: the setting `seed.env`, else `test`): an app that a package seeds starts with the seeded rows of that
- * environment.
+ * environment. `trustProxy` (`--trusted-proxy 127.0.0.1/32`) makes the loopback address a trusted proxy: the server then
+ * reads `X-Forwarded-For` of the test's own requests, so that `fetchFrom` can set the client address of a request.
  */
-export async function startServer(options: { app: string; prebuilt?: string; env?: string; binary?: string }): Promise<TestServer> {
+export async function startServer(options: { app: string; prebuilt?: string; env?: string; binary?: string; trustProxy?: boolean }): Promise<TestServer> {
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
+    const trustProxy = options.trustProxy === true
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
+    if (trustProxy) args.push('--trusted-proxy', '127.0.0.1/32')
     const { child, url, listeners, seed, exited, stderr } = await launch(binary, args)
     return {
         url,
         listeners,
         seed,
         fetch: (path, init) => fetch(new URL(path, url), init),
+        fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init),
         jobs: {
             async idle() {
                 await control(url, '/_test/jobs-idle', {})
@@ -278,10 +308,10 @@ export async function startServer(options: { app: string; prebuilt?: string; env
             },
         },
         async signIn(options) {
-            return signedIn(url, '/_test/user', await control(url, '/_test/user', { role: options?.role ?? 'member' }))
+            return signedIn(url, '/_test/user', await control(url, '/_test/user', { role: options?.role ?? 'member' }), trustProxy)
         },
         async signInAs(email) {
-            return signedIn(url, '/_test/session', await control(url, '/_test/session', { email }))
+            return signedIn(url, '/_test/session', await control(url, '/_test/session', { email }), trustProxy)
         },
         async stop() {
             child.stdin?.end()
