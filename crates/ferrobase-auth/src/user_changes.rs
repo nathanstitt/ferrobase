@@ -236,20 +236,25 @@ impl Auth {
                     Ok(ended)
                 })
             }
-            // A change of role and the loss of `superuser` change the trust in the account: each open mail token and
-            // the live OTP code of the user go (review 23, item 1), here for each path that wrote the change (final
-            // review of 1c, item 5), as the trigger does it for a disable. R43 and the CLI did it already in their own
-            // transaction, so that no token works after their answer.
-            "superuser_removed" => self.end_with_row(change, move |auth, tx, now, _| {
-                crate::mail_tokens::revoke_all(tx, user.as_str())?;
-                Ok(auth.ended_in(tx, Which::ImpersonationBy(&user), "superuser_removed", now)?)
-            }),
+            // A change of role and the loss of `superuser` change the trust in the account: their triggers deleted each
+            // open mail token and the live OTP code of the user in the commit of the change, on each path (review 23,
+            // item 1; final review of 1c, item 5), so that a caller reads the effect after its own write.
+            "superuser_removed" => {
+                #[cfg(feature = "test-support")]
+                if let Some(step) = self.take_user_change_hold() {
+                    step.wait();
+                }
+                self.end_with_row(change, move |auth, tx, now, _| {
+                    Ok(auth.ended_in(tx, Which::ImpersonationBy(&user), "superuser_removed", now)?)
+                })
+            }
             "role" => {
                 self.sockets.refresh_user(&user);
-                self.end_with_row(change, move |_, tx, _, _| {
-                    crate::mail_tokens::revoke_all(tx, user.as_str())?;
-                    Ok(Vec::new())
-                })
+                #[cfg(feature = "test-support")]
+                if let Some(step) = self.take_user_change_hold() {
+                    step.wait();
+                }
+                self.end_with_row(change, |_, _, _, _| Ok(Vec::new()))
             }
             // The trigger `app_passwords_revoke` marked the secret of a deleted row of `app_passwords` (plan dav-1a,
             // ruling 11): the secret is refused from the commit of the delete, and this run writes its time and the

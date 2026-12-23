@@ -801,8 +801,8 @@ impl Auth {
         (reached_rx, release_tx)
     }
 
-    /// Holds the next effect of a disable or a delete of a user between the close of the sockets and the write that
-    /// ends the sessions. The first value says that the effect reached that step; a send on the second releases it.
+    /// Holds the next effect of a user change (a disable, a delete, a role change, the loss of `superuser`, an app
+    /// password revoke) before its write; for a disable or a delete, after the close of the sockets. The first value says that the effect reached that step; a send on the second releases it.
     #[cfg(feature = "test-support")]
     pub fn hold_user_change_end(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (reached, reached_rx) = std::sync::mpsc::channel();
