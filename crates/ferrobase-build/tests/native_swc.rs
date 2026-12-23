@@ -95,7 +95,7 @@ fn flow_strip_error_names_the_file() {
 fn a_flow_enum_member_has_its_name_as_its_value() {
     let out = strip_flow_for_tests("node_modules/react-native/e.js", "// @flow\nenum E {A, B}\nexport const v = E.A\n").unwrap();
     assert!(!out.contains("= 0"), "{out}");
-    assert!(out.contains("v = \"A\"") || out.contains("E[\"A\"] = \"A\""), "{out}");
+    assert!(out.contains("v = \"A\""), "{out}");
     let out = strip_flow_for_tests("node_modules/react-native/e.js", "// @flow\nenum E {A, B}\nmodule.exports = [E.A, E.B];\n").unwrap();
     let runtime = rquickjs::Runtime::new().unwrap();
     let context = rquickjs::Context::full(&runtime).unwrap();
@@ -472,6 +472,28 @@ fn codegen_replaces_the_call_with_a_view_config() {
     assert!(!out.contains("codegenNativeComponent("), "{out}");
     // The output keeps its Flow types, and the Flow strip reads it.
     strip_flow_for_tests(id, &out).unwrap();
+}
+
+/// A Flow spec gets the codegen and the Flow strip in one pass (`codegen_and_strip_flow`), with Flow's enum rule: a
+/// member with no value has its name as its value, in the production form and in the form with a map.
+#[test]
+fn a_flow_enum_in_a_flow_spec_has_its_names_as_values() {
+    let id = "node_modules/example/src/specs/ExampleSwitchNativeComponent.js";
+    let code = format!("{FLOW_SPEC}enum Mode {{On, Off}}\nexport const mode = Mode.On;\n");
+    let (text, mapped) = native_step_texts_for_tests("codegen", id, &code, WORKLETS_VERSION).unwrap();
+    assert_eq!(text, mapped);
+    assert!(text.contains("NativeComponentRegistry.get"), "{text}");
+    assert!(text.contains("mode = \"On\""), "{text}");
+    assert!(!text.contains("= 0"), "{text}");
+}
+
+/// `flow_strip_sources` gives only the import and export-from sources after the strip, so it cannot carry an enum
+/// value; it reads an enum (the strip's syntax) and keeps the sources around it.
+#[test]
+fn the_sources_after_the_strip_read_a_flow_enum() {
+    let code = "// @flow\nimport type {T} from './t';\nimport {X} from './x';\nenum E {A, B}\nexport default ([X, E.A]: T);\n";
+    let sources = ferrobase_build::flow_strip_sources_for_tests("node_modules/react-native/e.js", code).unwrap();
+    assert_eq!(sources, ["./x"]);
 }
 
 #[test]
