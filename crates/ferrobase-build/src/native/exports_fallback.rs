@@ -119,6 +119,10 @@ impl ExportsFallback {
 /// package root (not included) and the directory of the subpath (included) is that file; it has no `exports` that
 /// oxc read, so Metro resolved the import with no `exports` and gave no warning (R5b of plan nb-nb5). The file is the
 /// same.
+///
+/// Two cases are not judged as Metro judges them; each changes only the warning, not the file. A nested `package.json`
+/// that has `exports` also gives no warning here (Metro would apply those `exports`, and warn when they miss). A
+/// package whose real path has no `node_modules/<name>` (a link out of the app) always gives the warning.
 pub(crate) fn metro_warns(specifier: &str, file: &Path) -> bool {
     let Some(name) = crate::sources::package_name(specifier) else { return true };
     let Some(subpath) = specifier.strip_prefix(name) else { return true };

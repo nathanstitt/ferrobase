@@ -1025,6 +1025,42 @@ async fn an_exports_fallback_to_a_refused_file_is_refused() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Plan nb-nb5 (R5, disclosure): the warning of a library that lives outside the app (a link out of the app, as a
+/// workspace whose `node_modules` is above the app has it) names its file with no path of the machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fallback_warning_of_a_library_outside_the_app_has_no_path_of_the_machine() {
+    let (_work, app) = app();
+    fallback_package(
+        &app,
+        "fx-fb-root4",
+        "\"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}",
+    );
+    let outside = ferrobase_testlog::private_tempdir();
+    let outside_root = outside.path().canonicalize().unwrap();
+    let lib = outside_root.join("fx-fb-lib3");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("package.json"), "{\"name\": \"fx-fb-lib3\", \"main\": \"./index.js\"}").unwrap();
+    std::fs::write(lib.join("index.js"), "export { m } from 'fx-fb-root4'\n").unwrap();
+    std::os::unix::fs::symlink(&lib, app.join("node_modules/fx-fb-lib3")).unwrap();
+    import_route(&app, "fblib3", "fx-fb-lib3");
+    let out = ferrobase_testlog::private_tempdir();
+    let dir = out.path().join("native");
+    let output = build_native(&app, &dir, &options(Platform::Ios))
+        .await
+        .unwrap_or_else(|error| panic!("the build failed: {:#?}", error.diagnostics()));
+    let code = std::fs::read_to_string(dir.join("bundle.js")).unwrap();
+    assert!(code.contains("MARKER_FXFBROOT4_RN"), "the bundle has not the main field's file");
+    let warnings = fallback_warnings(&output);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    let paths = [app.display().to_string(), outside_root.display().to_string(), outside.path().display().to_string()];
+    for (file, message) in &warnings {
+        let file = file.as_deref().unwrap_or_default();
+        let has_path = paths.iter().any(|path| file.contains(path.as_str()) || message.contains(path.as_str()));
+        assert!(!has_path && !Path::new(file).is_absolute() && file.ends_with("fx-fb-lib3/index.js"), "{file}: {message}");
+    }
+}
+
 /// The example's offline queue is on SQLite on native (`sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on
 /// op-sqlite): IndexedDB, the queue of the web build, is not there, and the queue would run in memory mode
 /// (`queue_unavailable`). `resolve.rs` checks that the web build has none of it.

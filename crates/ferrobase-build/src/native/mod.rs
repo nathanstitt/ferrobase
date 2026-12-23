@@ -440,11 +440,12 @@ impl NativePlugin {
         self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(importer, specifier, paths, roots);
     }
 
-    /// The importer as the app shows it in a diagnostic: `packages/<name>/…` for a file of a package outside the app,
-    /// else the path relative to the app.
+    /// The importer as the app shows it in a diagnostic, never absolute: `packages/<name>/…` for a file of a package
+    /// outside the app, else as `sources::display` names a path (a library outside the app, as in a workspace whose
+    /// `node_modules` is above the app, gets `node_modules/…` or a path from the app).
     fn shown_importer(&self, importer: &str) -> String {
         let named = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners.name_outside_app(Path::new(importer));
-        named.unwrap_or_else(|| crate::resolve::relative(&self.app, Path::new(importer)))
+        named.unwrap_or_else(|| display(&self.app, Path::new(importer)))
     }
 
     /// Metro's fallback (plan nb-nb5, R2-R5): the file of the bare import `specifier` of `importer`, resolved from

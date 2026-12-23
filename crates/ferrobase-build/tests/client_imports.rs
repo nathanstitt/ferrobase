@@ -1111,7 +1111,8 @@ fn fallback_counts<'a>(warnings: &[Diagnostic], specifiers: &[&'a str]) -> BTree
 
 /// Plan nb-nb5: an `exports` miss falls back to the main fields in a build and in a dev session, with one
 /// `exports_fallback` warning each. In the dev session, `fx-fb-root` then gets a `react-native` condition: the next
-/// task takes its `exports` file (the cache of the fallback resolver is cleared) and warns only for `fx-fb-req`.
+/// task takes its `exports` file and warns only for `fx-fb-req`. Before that, a change of its `react-native` field (still a
+/// miss) is taken: the cache of the fallback resolver is cleared on each change.
 #[tokio::test]
 async fn an_exports_miss_falls_back_in_dev_and_follows_a_change() {
     for mode in [Mode::Native, Mode::DevNative] {
@@ -1130,14 +1131,33 @@ async fn an_exports_miss_falls_back_in_dev_and_follows_a_change() {
         }
         let text = dev.bundle().await.unwrap().build_text.to_string();
         let first_counts = fallback_counts(&first.warnings, &["fx-fb-root", "fx-fb-req"]);
+        // A miss to a miss: the `react-native` field names another file. Only the fallback resolver reads it, so the
+        // task takes the new file only when its cache was cleared (`watch_change`).
+        let fb_root = root.join("node_modules/fx-fb-root");
+        write(&fb_root, "rn2.js", "export const m = 'MARKER_FXFBROOT_RN2'\n");
         write(
-            &root.join("node_modules/fx-fb-root"),
+            &fb_root,
             "package.json",
-            "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"react-native\": \"./exp.js\"}}}",
+            "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn2.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}",
         );
         fallback_app_route(root, 2);
         let changes = [
-            FileChange { path: root.join("node_modules/fx-fb-root/package.json"), kind: ChangeKind::Update },
+            FileChange { path: fb_root.join("rn2.js"), kind: ChangeKind::Create },
+            FileChange { path: fb_root.join("package.json"), kind: ChangeKind::Update },
+            FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
+        ];
+        let moved = dev.change(&changes).await;
+        let moved_result = moved.build.map(|_| ());
+        let moved_text = dev.bundle().await.unwrap().build_text.to_string();
+        // A miss to a hit.
+        write(
+            &fb_root,
+            "package.json",
+            "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn2.js\", \"exports\": {\".\": {\"react-native\": \"./exp.js\"}}}",
+        );
+        fallback_app_route(root, 3);
+        let changes = [
+            FileChange { path: fb_root.join("package.json"), kind: ChangeKind::Update },
             FileChange { path: root.join("app/index.tsx"), kind: ChangeKind::Update },
         ];
         let task = dev.change(&changes).await;
@@ -1146,6 +1166,10 @@ async fn an_exports_miss_falls_back_in_dev_and_follows_a_change() {
         dev.close().await.unwrap();
         assert!(text.contains("MARKER_FXFBROOT_RN") && text.contains("MARKER_FXFBREQ_MAIN"), "{mode:?}: no main field's file");
         assert_eq!(first_counts, BTreeMap::from([("fx-fb-req", 1), ("fx-fb-root", 1)]), "{mode:?}: {:#?}", first.warnings);
+        moved_result.unwrap_or_else(|errors| panic!("{mode:?}: the build after the main field change failed: {errors:#?}"));
+        assert!(moved_text.contains("MARKER_FXFBROOT_RN2"), "{mode:?}: the build after the main field change did not take the new file");
+        let moved_counts = fallback_counts(&moved.warnings, &["fx-fb-root", "fx-fb-req"]);
+        assert_eq!(moved_counts, BTreeMap::from([("fx-fb-req", 1), ("fx-fb-root", 1)]), "{mode:?}: {:#?}", moved.warnings);
         result.unwrap_or_else(|errors| panic!("{mode:?}: the build after the change failed: {errors:#?}"));
         assert!(next.contains("MARKER_FXFBROOT_EXP"), "{mode:?}: the build after the change did not take the exports file");
         let next_counts = fallback_counts(&task.warnings, &["fx-fb-root", "fx-fb-req"]);
@@ -1224,6 +1248,30 @@ async fn a_one_copy_package_that_falls_back_for_one_kind_stops_the_native_build(
             );
             let message = &errors[0].message;
             assert!(!message.contains(root.to_str().unwrap()), "{mode:?}: {message}");
+        }
+    }
+}
+
+/// Plan nb-nb5 (Review Focus 3): a fallback file that is server code is refused as server code. `node_modules/fx-fb-srv`
+/// is a link to the package `notes`, whose main field names its server file; the app imports it by that name. With an
+/// `exports` miss the fallback takes the main field's file and the guard of server code speaks
+/// (`server_code_imported`), as for the twin with no `exports`.
+#[tokio::test]
+async fn an_exports_fallback_to_server_code_is_refused_as_server_code() {
+    for mode in [Mode::Native, Mode::DevNative] {
+        for exports in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let packages = notes_and_extra(root, "export default function E() { return 'MARKER_EXTRA' }\n", false);
+            write(root, "packages/notes/server/util.ts", "export const m = 'MARKER_REFUSED'\n");
+            let fields = if exports { ", \"exports\": {\".\": {\"node\": \"./schema.ts\"}}" } else { "" };
+            write(root, "packages/notes/package.json", &format!("{{\"name\": \"fx-fb-srv\", \"main\": \"./server/util.ts\"{fields}}}"));
+            std::os::unix::fs::symlink(root.join("packages/notes"), root.join("node_modules/fx-fb-srv")).unwrap();
+            write(root, "app/index.tsx", "import { m } from 'fx-fb-srv'\nexport default function Page() { return m }\n");
+            let Err(errors) = run(mode, root, packages, "").await else { panic!("{mode:?} exports {exports}: the build took server code") };
+            assert!(!format!("{errors:?}").contains("MARKER_REFUSED"), "{mode:?} exports {exports}: {errors:#?}");
+            assert_first(mode, &errors, "server_code_imported", &["app/index.tsx"]);
+            assert!(!format!("{errors:?}").contains(root.to_str().unwrap()), "{mode:?} exports {exports}: {errors:#?}");
         }
     }
 }
