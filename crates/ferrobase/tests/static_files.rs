@@ -95,14 +95,14 @@ fn start_prebuilt(dir: &Path) -> Started {
     start_prebuilt_with(Path::new(EXAMPLE), dir)
 }
 
-struct Reply {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Reply {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
     fn text(&self) -> String {
@@ -111,12 +111,12 @@ impl Reply {
 }
 
 /// A raw HTTP request, because a client library cleans up `..` before it sends the path.
-fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
+pub(crate) fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
     request_with_body(server, method, path, headers, b"")
 }
 
 /// [`request`] with a body; a body that is not empty gets its `Content-Length`.
-fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+pub(crate) fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (name, value) in headers {
@@ -139,15 +139,15 @@ fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str
     Reply { status, headers, body: raw[split + 4..].to_vec() }
 }
 
-fn get(server: &Server, path: &str) -> Reply {
+pub(crate) fn get(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[])
 }
 
-fn navigate(server: &Server, path: &str) -> Reply {
+pub(crate) fn navigate(server: &Server, path: &str) -> Reply {
     request(server, "GET", path, &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")])
 }
 
-fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
+pub(crate) fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
     ferrobase_build::read_manifest(dir).unwrap()
 }
 
@@ -670,7 +670,7 @@ fn csp_hash(script: &str) -> String {
 }
 
 /// The sources of `directive` in a policy.
-fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
+pub(crate) fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
     policy
         .split(';')
         .map(str::trim)

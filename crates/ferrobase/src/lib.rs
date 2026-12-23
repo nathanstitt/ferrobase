@@ -58,6 +58,7 @@ mod outer_route;
 pub mod package_command;
 mod package_secrets;
 pub mod package_settings;
+pub mod page_frames;
 mod prebuilt_inputs;
 mod private_temp;
 pub mod push_command;
