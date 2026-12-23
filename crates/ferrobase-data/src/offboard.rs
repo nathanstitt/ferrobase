@@ -244,6 +244,10 @@ impl OffboardTx<'_> {
     /// Runs `work` on the transaction with the layer of the package: it reaches the package's private tables and the
     /// collections that the package can address. Use bound parameters for each value.
     ///
+    /// The layer does not stop a raw `INSERT`, `UPDATE` or `DELETE` on an addressable collection here, but such a write
+    /// skips the checks of the data layer (types, required fields, relations, versions). Use `read` to read, and write
+    /// collection rows with [`OffboardTx::write`] only; a raw write here is for the package's own private tables.
+    ///
     /// # Errors
     ///
     /// `package_scope` for a refused statement (also a refusal of the auth guard), and `storage` for a failure of SQLite.

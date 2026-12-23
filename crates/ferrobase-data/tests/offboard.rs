@@ -13,9 +13,9 @@ use std::{
 
 use ferrobase_data::{
     AuthGuard, Authority, CollectionName, Commit, Database, HookCall, HookDeadline, HookError, HookInput, HookKind, HookReply, HookSession,
-    HookTable, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput, OffboardParties, OffboardPhase, OffboardPlan, OffboardReport,
-    OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess, PackageName, Peers, Row, RustStep, Schema, TimeoutKind, TxReply,
-    TxRequest, TxServer, Value, WriteError, explain_denied, package_scope::PackageScope, test_id,
+    HookTable, KvAnswer, KvOp, MAX_COUNT, OffboardCounts, OffboardError, OffboardInput, OffboardParties, OffboardPhase, OffboardPlan,
+    OffboardReport, OffboardTarget, OffboardTx, OffboardUser, Op, Options, PackageAccess, PackageName, Peers, Row, RustStep, Schema,
+    TimeoutKind, TxReply, TxRequest, TxServer, Value, WriteError, explain_denied, package_scope::PackageScope, test_id,
 };
 
 /// The private tables of auth and the guarded `users` columns: `role` and `deleted` are guarded, as in the auth crate.
@@ -538,6 +538,84 @@ fn a_statement_prepared_outside_the_scope_is_not_used_in_it() {
     assert_eq!(outside.lock().unwrap().clone().unwrap(), Ok(1));
     let inside = inside.lock().unwrap().clone().unwrap();
     assert!(inside.as_ref().is_err_and(|error| error.contains("users")), "{inside:?}");
+}
+
+#[test]
+fn a_statement_that_the_offboard_prepared_in_the_scope_is_not_used_by_a_later_command() {
+    const SQL: &str = "UPDATE users SET role = ?1 WHERE id = ?2";
+    let fx = open();
+    // `also` runs in the scope, after the last flush in the batch: only the flush of the writer after the batch clears it.
+    let also = |tx: &rusqlite::Transaction<'_>, _: &OffboardReport| {
+        tx.prepare_cached(SQL)
+            .and_then(|mut statement| statement.execute(["member".to_string(), id("leaver")]))
+            .map_err(|e| WriteError::Storage(e.to_string()))?;
+        Ok(())
+    };
+    fx.db.offboard_write(|_| Ok(parties(None)), OffboardPlan::default(), Vec::new(), also).unwrap();
+    let later = fx
+        .db
+        .with_writer(|conn| {
+            conn.prepare_cached(SQL)
+                .and_then(|mut statement| statement.execute(["owner".to_string(), id("leaver")]))
+                .map_err(|error| explain_denied(error).to_string())
+        })
+        .unwrap();
+    assert!(later.as_ref().is_err_and(|error| error.contains("users.role")), "{later:?}");
+    assert_eq!(fx.user_state("leaver").0, "member");
+}
+
+#[test]
+fn a_statement_that_an_earlier_command_prepared_outside_the_scope_is_not_used_by_the_offboard() {
+    // The text of `KvOp::Delete`: the key-value arm of the writer prepares it outside the scope and caches it. That arm
+    // does not flush the cache and does not set the authorizer again after it (a `with_writer` closure sets it again,
+    // and that expires each statement). Only the flush of the offboard arm before it enters the scope clears it.
+    const SQL: &str = "DELETE FROM _kv WHERE package = ?1 AND key = ?2 RETURNING expires_at";
+    let fx = open();
+    // An app trigger may change `users` outside the scope, and never in it (`guard::decide`).
+    fx.db
+        .with_writer(|conn| {
+            conn.execute_batch("CREATE TRIGGER kv_user AFTER DELETE ON _kv BEGIN UPDATE users SET name = 'touched' WHERE id = OLD.key; END")
+        })
+        .unwrap()
+        .unwrap();
+    let earlier = fx.db.kv(KvOp::Delete { package: "app".into(), key: id("other") }, None);
+    assert_eq!(earlier.ok(), Some(KvAnswer::Deleted(false)));
+    let inside: Arc<Mutex<Option<Result<usize, String>>>> = Arc::default();
+    let keep = inside.clone();
+    let first = move |tx: &rusqlite::Transaction<'_>| {
+        let result = tx
+            .prepare_cached(SQL)
+            .and_then(|mut statement| {
+                let rows = statement.query_map(["app".to_string(), id("leaver")], |_| Ok(()))?.count();
+                Ok(rows)
+            })
+            .map_err(|error| explain_denied(error).to_string());
+        *keep.lock().unwrap() = Some(result);
+        Ok(parties(None))
+    };
+    fx.db.offboard_write(first, OffboardPlan::default(), Vec::new(), |_, _| Ok(())).unwrap();
+    let inside = inside.lock().unwrap().clone().unwrap();
+    assert!(inside.as_ref().is_err_and(|error| error.contains("users")), "{inside:?}");
+}
+
+#[test]
+fn a_failed_write_of_a_step_leaves_none_of_its_ops() {
+    let fx = open();
+    let seen: Arc<Mutex<Option<String>>> = Arc::default();
+    let keep = seen.clone();
+    // The second insert takes the id of `n1`: a decided error, which the step ignores.
+    let partial = step("a", move |tx, _| {
+        let error = tx.write(vec![insert("notes", "n9", "owner", "heir"), insert("notes", "n1", "owner", "heir")]).unwrap_err();
+        *keep.lock().unwrap() = Some(error.code().to_string());
+        Ok(OffboardCounts::new())
+    });
+    let (seq, _) = offboard(&fx, parties(Some("heir")), rust_plan(vec![partial]), Vec::new()).unwrap();
+    assert_eq!(seen.lock().unwrap().as_deref(), Some("conflict"));
+    assert_eq!(fx.count("SELECT count(*) FROM notes_notes"), 3);
+    let commit = fx.last_commit();
+    assert_eq!(Some(commit.seq), seq);
+    let n9 = text(&id("n9"));
+    assert!(commit.changes.iter().all(|change| change.new.as_ref().and_then(|new| new.get("id")) != Some(&n9)), "{commit:?}");
 }
 
 /// A write whose ops change the leaver, whose `also` writes `_credentials` and sets `ran`.
