@@ -65,6 +65,22 @@ fn a_packed_ref_is_read_when_no_loose_ref_exists() {
         &format!("# pack-refs with: peeled fully-peeled sorted\n{B64} refs/heads/other\n{A} refs/heads/main\n^{B64}\n"),
     );
     assert_eq!(git_head(&root), Some(A.into()));
+    // An annotated tag and its peeled line before the ref: the `^` line is skipped.
+    file(&root, ".git/packed-refs", &format!("{B64} refs/tags/v1\n^{B64}\n{A} refs/heads/main\n"));
+    assert_eq!(git_head(&root), Some(A.into()));
+}
+
+#[test]
+fn a_dir_with_no_git_has_the_commit_of_the_repository_above_or_none() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let case = dir.path().join("case");
+    std::fs::create_dir_all(&case).unwrap();
+    repo(dir.path(), B64);
+    assert_eq!(git_head(&case), Some(B64.into()));
+    // A `.git` link above stops the walk, so no directory outside the tempdir is read.
+    std::fs::rename(dir.path().join(".git"), dir.path().join("real-git")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real-git"), dir.path().join(".git")).unwrap();
+    assert_eq!(git_head(&case), None);
 }
 
 #[test]
@@ -118,7 +134,6 @@ fn bad_cases() -> Vec<(&'static str, Break)> {
         file(case, ".git/refs/heads/main", text);
     }
     vec![
-        ("no .git", |case| std::fs::remove_dir_all(case.join(".git")).unwrap()),
         ("a .git that is a link", |case| {
             std::fs::rename(case.join(".git"), case.join("real-git")).unwrap();
             std::os::unix::fs::symlink(case.join("real-git"), case.join(".git")).unwrap();
@@ -186,6 +201,8 @@ fn a_bad_repository_gives_no_commit() {
     assert_eq!(names.len(), bad_cases().len(), "two cases share a name");
     for (name, break_it) in bad_cases() {
         let dir = ferrobase_testlog::private_tempdir();
+        // A repository above the case: a bad `.git` of the case stops the walk, so its commit must never show.
+        repo(dir.path(), B64);
         let case: PathBuf = dir.path().join("case");
         good_repo(&case);
         assert_eq!(git_head(&case), Some(A.into()), "{name}: the good repository");

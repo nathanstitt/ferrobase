@@ -59,14 +59,33 @@ impl BuildIdentity {
     #[must_use]
     pub fn to_json(&self) -> String {
         // A struct of strings and numbers always serializes; the fallback only keeps the function free of a panic.
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            format!(r#"{{"app":{{"builtAt":null,"commit":null}},"packages":{{}},"server":{{"version":"{}"}}}}"#, env!("CARGO_PKG_VERSION"))
-        })
+        serde_json::to_string(self).unwrap_or_else(|_| unknown_json())
     }
+}
+
+/// The JSON text of [`BuildIdentity::unknown`], written by hand: the fallback of [`BuildIdentity::to_json`].
+fn unknown_json() -> String {
+    format!(r#"{{"app":{{"builtAt":null,"commit":null}},"packages":{{}},"server":{{"version":"{}"}}}}"#, env!("CARGO_PKG_VERSION"))
 }
 
 impl Default for BuildIdentity {
     fn default() -> Self {
         BuildIdentity::unknown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hand-written fallback text of `to_json`, and `to_json` itself, stay the JSON of `unknown()`.
+    #[test]
+    fn the_json_of_unknown_is_its_serde_value() {
+        let unknown = BuildIdentity::unknown();
+        let want = serde_json::to_value(&unknown).unwrap();
+        for text in [unknown_json(), unknown.to_json()] {
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed, want, "{text}");
+        }
     }
 }
