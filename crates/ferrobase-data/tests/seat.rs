@@ -396,6 +396,49 @@ fn a_write_with_its_own_session_checks_on_that_session() {
     assert_eq!(stored(&fx.db).len(), 2);
 }
 
+/// Server code whose `seat_session` counts its calls: the source of a test that a write with its own session asks for no
+/// second session.
+struct CountedSeat {
+    script: Arc<SeatScript>,
+    asked: AtomicUsize,
+}
+
+impl ferrobase_data::ServerCode for CountedSeat {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, ferrobase_data::Busy> {
+        Ok(None)
+    }
+
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+        Ok(())
+    }
+
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, ferrobase_data::Busy> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(self.script.session_box()))
+    }
+}
+
+#[test]
+fn a_write_with_its_own_session_takes_no_seat_session() {
+    let fx = with_two();
+    let script = SeatScript::cap(3);
+    let code = Arc::new(CountedSeat { script: script.clone(), asked: AtomicUsize::new(0) });
+    let source = code.clone();
+    fx.db.attach_seat_code(Arc::new(move || Some(source.clone() as Arc<dyn ferrobase_data::ServerCode>)));
+    // The write's own session has the seat hook: the check runs on it, and the attached source is never asked.
+    fx.db.write_keyed_with(&Authority::Full, origin(), None, vec![insert("c", "member", &[])], Some(script.session_box())).unwrap();
+    let error = fx
+        .db
+        .write_keyed_with(&Authority::Full, origin(), None, vec![insert("d", "member", &[])], Some(script.session_box()))
+        .expect_err("over the cap");
+    assert_eq!(error.code(), "seat_refused", "{error:?}");
+    assert_eq!(script.calls(), 2, "each write ran the seat hook on its own session");
+    assert_eq!(code.asked.load(Ordering::SeqCst), 0, "a write with its own session asks for no seat session");
+    // A write with no session of its own takes one from the source.
+    fx.db.write_as(&Authority::Full, vec![insert("g", "guest", &[])]).unwrap();
+    assert_eq!(code.asked.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_package_write_for_a_user_over_the_cap_is_refused() {
     let fx = with_two();

@@ -461,7 +461,9 @@ fn a_transaction_role_change_is_checked() {
 
 /// S11. With one free write runtime (the test holds the other) and no queue wait, a job's users write and a
 /// `db.transaction` users write pass under the cap: each is checked on the session that it holds. A second runtime for
-/// the seat (`seat_session`) would find none free and refuse the write with `seat_check_failed`.
+/// the seat (`seat_session`) would find none free and get `Busy`, but that is ignored: the check uses the write's own
+/// session, so it never gives `seat_check_failed` here. The data-layer test
+/// `a_write_with_its_own_session_takes_no_seat_session` proves that no second session is asked for.
 #[test]
 fn a_job_and_a_transaction_check_the_seat_on_their_own_runtime() {
     let sizes = PoolSettings { write_runtimes: 2, queue_wait: Duration::ZERO, ..PoolSettings::default() };
