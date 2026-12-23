@@ -282,7 +282,13 @@ struct TokenCheck {
 
 impl CallerCheck for TokenCheck {
     fn check(&self) -> Result<RouteIdentity, CallerGone> {
-        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(gone_of)
+        let identity = self.authenticator.authenticate(&self.token).map_err(gone_of)?;
+        // As in `authenticated`: no token has the session kind of server code.
+        if identity.user.session.kind == SessionKindValue::Server {
+            tracing::error!("the authenticator gave a caller with the session kind of server code at a recheck");
+            return Err(CallerGone::Fault);
+        }
+        Ok(route_identity(identity, None))
     }
 }
 
@@ -1165,6 +1171,16 @@ mod tests {
 
         assert_eq!(api_answer(&with_bearers(&["Bearer session"]), ScopeNeed::Read).await, Ok(Binding::Session("s-session".to_owned())));
         assert!(caller_with(&table_callers(), "session", ScopeNeed::Read).await.is_ok());
+    }
+
+    /// M4 (item b) of the final review: the recheck of a token before a write refuses a caller with the session kind of
+    /// server code, as [`authenticated`] does (a fault: the write is refused and no session ends). The twin: the
+    /// recheck of a session passes.
+    #[test]
+    fn the_recheck_refuses_a_server_code_caller() {
+        let check = |token: &str| recheck_of(Arc::new(ScopeTable), Zeroizing::new(token.to_owned())).0.check();
+        assert_eq!(check("server").err(), Some(CallerGone::Fault));
+        assert!(check("session").is_ok(), "a session passes the recheck");
     }
 
     /// The code lines of this file (before this test module) that name the `Authorization` header, in any case. Each
