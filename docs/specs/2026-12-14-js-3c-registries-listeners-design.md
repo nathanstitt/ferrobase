@@ -96,7 +96,7 @@ The master spec names five registries: search sources, quota, offboard, audit an
 
 - **Search sources.** Part 1d gives a live search of one collection, with the rules (1d spec, section 2 puts a search over many collections in sub-project 3). A client can run one search subscription for each collection. A list of the collections that join a global search is data for the client shell, so it belongs with the manifest of sub-project 4.
 - **Quota.** The core has no quota.
-- **Offboard.** Part 1c deletes and disables users. It has no successor that takes over the rows of a user. A `before` hook on `users` and `delete` covers a clean-up today.
+- **Offboard.** Part 1c deletes and disables users. It has no successor that takes over the rows of a user. No hook covers a clean-up: auth writes `users` with system writes, which run no hook, and a user delete keeps the row in the state "deleted" (1c spec, section 6a). A later part builds a core "user deleted" event and the offboard registry (owner, 2026-12-22).
 - **Audit.** Part 1c has the auth events. The core has no audit log of records.
 - **OAuth scopes.** The OAuth-provider role is "later" in the master spec, section 4.
 

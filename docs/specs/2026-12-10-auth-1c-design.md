@@ -550,7 +550,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 
 | # | Method and path | Auth | Body | Answer | Errors | Limit |
 |---|---|---|---|---|---|---|
-| R39 | GET `/admin/users?after=&limit=` | manager | | `{users: [{id, name, email, username, role, superuser, disabled, emailVerified, state, mfaEnrolled, lastSignInAt}], next}`. `state` is `invited`, `active` or `disabled` | `forbidden` | G |
+| R39 | GET `/admin/users?after=&limit=&deleted=` | manager; superuser for `deleted=true` | | `{users: [{id, name, email, username, role, superuser, disabled, emailVerified, state, mfaEnrolled, lastSignInAt}], next}`. `state` is `invited`, `active` or `disabled`. Deleted users are left out; `deleted=true` lists only them, with `state` `deleted` (section 6a) | `forbidden` | G |
 | R40 | POST `/admin/users` | manager | `{id, email, name?, username?, role, sendMail?}` | `{user, invite: {token, link, expiresAt}}` | `forbidden`, `conflict`, `invalid_email`, `invalid_username`, `invalid_role` | M |
 | R41 | POST `/admin/users/:id/invite` | manager | `{sendMail?, sendTo?}` | `{invite: {token, link, expiresAt}}`. The older invite token ends | `forbidden`, `not_found`, `conflict` (the user is active) | M |
 | R42 | DELETE `/admin/users/:id/invite` | manager | | 204. The user row stays | `forbidden`, `not_found` | G |
