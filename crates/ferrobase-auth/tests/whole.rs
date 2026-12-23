@@ -252,6 +252,24 @@ const REVOCATION: &[(&str, &[(&str, &str)])] = &[
     ("API token revoked or expired", &[("api_tokens.rs", "api_token_revoke"), ("api_tokens.rs", "revoke_api_token_at_expiry")]),
     ("Signing key rotated", &[("secrets.rs", "rotate_key")]),
     ("`reset-secrets`", &[("rotate_master.rs", "reset_secrets_offline")]),
+    (
+        "A package is removed, or loses its grant `sessions` (section 22b)",
+        &[
+            ("package_sessions.rs", "a_start_needs_the_grant_in_force"),
+            ("package_sessions.rs", "a_narrower_grant_ends_the_sessions_it_does_not_cover"),
+            ("package_sessions.rs", "the_grants_of_the_app_end_the_sessions_they_do_not_cover"),
+        ],
+    ),
+    ("The demo marker of a user is cleared or changed (section 22b)", &[("package_sessions.rs", "a_marker_clear_ends_demo_sessions")]),
+    ("A package start at the cap `auth.packageSessions.maxPerUser`", &[("package_sessions.rs", "the_cap_ends_the_oldest")]),
+    (
+        "A route that started a session fails, or its answer does not carry the session",
+        // The route calls are in the server crate: the auth crate has no JavaScript engine.
+        &[
+            ("../../ferrobase/tests/package_sessions.rs", "a_route_that_throws_after_start_ends_the_session"),
+            ("../../ferrobase/tests/package_sessions.rs", "a_start_that_finishes_after_the_answer_is_ended"),
+        ],
+    ),
 ];
 
 /// Spec 29a and plan Task 36 `revocation_table_is_covered`: each row of spec 29a has a row of `REVOCATION`, and each

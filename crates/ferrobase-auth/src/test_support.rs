@@ -594,10 +594,16 @@ impl TestAuth {
             }
         };
         cell.attach(&auth).expect("the user changes reach the auth service");
-        // As the start of `serve` sets the packages of its app: the packages of the tests have `sessions` in force. No
-        // session is live yet, so the grants end nothing: each test passes its own grant to each call.
-        let packages =
-            TEST_SESSION_PACKAGES.iter().map(|name| (name.to_string(), ferrobase_data::grants::SessionsGrant::default())).collect();
+        // As the start of `serve` sets the packages of its app: the packages of the tests have `sessions` in force, and
+        // each start passes its own grant. At a restart the sweep ends each live package session that these grants do
+        // not cover, as the start of `serve` does, so they cover the role `member` and the demo start: a session of a
+        // member stays live through a restart.
+        let grant = ferrobase_data::grants::SessionsGrant {
+            start: vec!["member".to_string()],
+            create: None,
+            demo: Some(ferrobase_data::grants::DemoGrant::default()),
+        };
+        let packages = TEST_SESSION_PACKAGES.iter().map(|name| (name.to_string(), grant.clone())).collect();
         auth.set_session_packages(&packages).expect("the packages of package sessions");
         // No package step: a user delete runs the core reassign only (plan offboard, F7). A test sets its own source.
         auth.set_offboard(Arc::new(NoOffboardSteps));
