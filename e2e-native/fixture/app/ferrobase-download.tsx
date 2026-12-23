@@ -1,13 +1,15 @@
-import { ferrobaseDownloadExample } from '@ferrobase/client/ferrobase-download'
+import { downloadToFile } from '@ferrobase/client/files'
 import { useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 
 // The lab page of FerrobaseDownload (maestro/ferrobase-download.yaml). It shows the result of each call as text that Maestro reads.
+// The example is a download with an empty file name, which rejects with InvalidName before any request on both
+// platforms. Task 8 gives the real steps.
 export default function FerrobaseDownloadPage() {
     const [result, setResult] = useState('')
     const run = async () => {
         try {
-            await ferrobaseDownloadExample()
+            await downloadToFile({ url: 'https://example.invalid/', fileName: '' })
             setResult('ok')
         } catch (error) {
             setResult(error instanceof Error ? error.message : String(error))

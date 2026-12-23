@@ -1,0 +1,18 @@
+{
+    // The native file of `@ferrobase/client/files` (client/src/files.native.ts) against the types of @ferrobase/native
+    // and of the Nitro modules that One bundles. The client has no @ferrobase/native, so its own tsc leaves the file out.
+    // The fixture has no dependency on @ferrobase/native yet, so a path gives its source (native/src/index.ts).
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "rootDir": "../..",
+        // The native build: the tsconfig of the fixture puts `.web` first, which gives the web stub of NitroModules.
+        "moduleSuffixes": [".native", ""],
+        "paths": {
+            "~/*": ["./*"],
+            "@ferrobase/native": ["../../native/src/index.ts"],
+            "react-native-nitro-modules": ["./node_modules/react-native-nitro-modules"]
+        }
+    },
+    "files": ["../../client/src/files.native.ts"],
+    "include": []
+}

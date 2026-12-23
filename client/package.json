@@ -31,13 +31,9 @@
             "default": "./src/updates.ts"
         },
         "./vite": "./src/vite.ts",
-        "./ferrobase-download": {
-            "react-native": "./src/ferrobase-download.native.ts",
-            "default": "./src/ferrobase-download.ts"
-        },
-        "./ferrobase-save": {
-            "react-native": "./src/ferrobase-save.native.ts",
-            "default": "./src/ferrobase-save.ts"
+        "./files": {
+            "react-native": "./src/files.native.ts",
+            "default": "./src/files.ts"
         }
     },
     "imports": {

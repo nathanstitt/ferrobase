@@ -1,13 +1,15 @@
-import { ferrobaseSaveExample } from '@ferrobase/client/ferrobase-save'
+import { saveFile } from '@ferrobase/client/files'
 import { useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 
 // The lab page of FerrobaseSave (maestro/ferrobase-save.yaml). It shows the result of each call as text that Maestro reads.
+// The example is a save with an empty path, which rejects with InvalidPath before any dialog. Task 8 gives the real
+// steps.
 export default function FerrobaseSavePage() {
     const [result, setResult] = useState('')
     const run = async () => {
         try {
-            await ferrobaseSaveExample()
+            await saveFile({ path: '', suggestedName: 'example.txt', mimeType: 'text/plain' })
             setResult('ok')
         } catch (error) {
             setResult(error instanceof Error ? error.message : String(error))

@@ -629,6 +629,10 @@ jobs:
               working-directory: e2e
             - run: pnpm exec tsc --noEmit
               working-directory: e2e-native/fixture
+            # The native file of the files module (client/src/files.native.ts) against the types of @ferrobase/native:
+            # the client has no @ferrobase/native, so its own tsc leaves the file out.
+            - run: pnpm exec tsc --noEmit -p tsconfig.files.json
+              working-directory: e2e-native/fixture
             # `vitest run` of the client includes tests/testing.test.ts (the harness `@ferrobase/client/testing`, with the
             # release binary of the `release` job).
             - run: pnpm exec vitest run
