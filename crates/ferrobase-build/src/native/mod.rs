@@ -1329,9 +1329,8 @@ pub(crate) fn compile_marked(
 /// class-field rule of Metro's Babel on a script of `node_modules` (`swc::strip_untyped_fields`); then the worklets
 /// transform for the web (`swc::web_worklets`) when `worklets_version` is given and the gate takes the module
 /// (`swc::needs_worklets`, as in the native build). With `maps`, the join of the maps of the steps. The web build has
-/// no codegen; a
-/// module of app source with types and no `@flow` comment that the gate takes fails, as SWC cannot read it. Each error
-/// of an SWC step is a [`BuildError::WebTransform`].
+/// no codegen; a module of app source with types and no `@flow` comment that the gate takes fails, as SWC cannot read
+/// it. Each error of an SWC step is a [`BuildError::WebTransform`].
 ///
 /// # Errors
 ///
