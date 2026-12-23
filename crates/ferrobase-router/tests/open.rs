@@ -1096,7 +1096,7 @@ async fn m1b_a_full_shard_of_its_own_stops() {
     assert_eq!(request.shard().generation, world.shard(2).await.handle.generation);
     let mut full_children = Vec::new();
     for i in 0..2 {
-        full_children.push((world.shard(i).await.handle.child.0, Sig::Term));
+        full_children.push((world.shard(i).await.handle.child.id, Sig::Term));
     }
     assert_eq!(world.signals(), full_children, "a SIGTERM to each full shard");
     world.clock.advance(KILL_AFTER);

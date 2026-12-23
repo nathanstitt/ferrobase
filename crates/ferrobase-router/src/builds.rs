@@ -65,7 +65,7 @@ impl Drop for KillOnCancel {
         let Some(privileged) = self.privileged.take() else { return };
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
         let id = self.id;
-        tracing::info!(child = id.0, "the run of a build is cancelled; the router kills the build");
+        tracing::info!(child = id.id, epoch = id.epoch, "the run of a build is cancelled; the router kills the build");
         ferrobase_spawn::spawn_on(&handle, async move {
             if let Err(error) = privileged.signal(id, Sig::Kill).await {
                 tracing::info!(error = %error, "the kill of a cancelled build did not go out: it ended");

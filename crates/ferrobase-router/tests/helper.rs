@@ -1881,7 +1881,10 @@ async fn h16_one_interface() {
     assert_eq!(from_helper, (want_lines, ChildExit { code: Some(3), signal: None }));
     assert_eq!(from_helper, from_direct);
     assert_eq!(direct.list_builds().await.unwrap(), helper.list_builds().await.unwrap());
-    assert_eq!(direct.signal(ferrobase_router::privileged::ChildId(77), Sig::Term).await, Err(PrivError::Code(Code::NotOwned)));
+    assert_eq!(
+        direct.signal(ferrobase_router::privileged::ChildId { epoch: 0, id: 77 }, Sig::Term).await,
+        Err(PrivError::Code(Code::NotOwned))
+    );
 }
 
 /// R-9-UTC: a shard and a build child run with `TZ=UTC`, through the helper and in `Direct` mode: the `ferrobase` main
@@ -2065,6 +2068,107 @@ async fn k2c_a_helper_that_never_answers_hello_does_not_hold_a_reconnect() {
     clock.advance(ferrobase_router::privileged::HELPER_WAIT);
     let answer = tokio::time::timeout(HANG_GUARD, reconnect).await.expect("the reconnect ended").unwrap();
     assert!(matches!(answer, Err(PrivError::Lost(_))), "{answer:?}");
+    fake.abort();
+}
+
+/// The `Hello` answer of a fake helper for `fields`, with the session 1.
+fn fake_hello(fields: &HelloFields) -> ferrobase_router::helper::wire::Answer {
+    ferrobase_router::helper::wire::Answer::Hello {
+        session: 1,
+        uid_base: fields.uid_base,
+        uid_range: fields.uid_range,
+        router_uid: fields.router_uid,
+        router_gid: fields.router_gid,
+        binary_sha256: fields.binary_sha256.clone(),
+        cgroup_root: None,
+        reaped: vec![],
+    }
+}
+
+/// A9 (final review, a): a helper that starts again gives sessions and child ids from 1 again, so the id of a child of
+/// an older epoch can name a child of the new session. `Privileged::signal` sends nothing for a child of another epoch
+/// and gives `not_owned`. The twin: the same id of the current epoch goes out. The fake helper answers each `Hello`
+/// with the session 1, as a new helper process does.
+#[tokio::test]
+async fn k2d_a_signal_of_an_older_epoch_goes_to_no_child() {
+    use ferrobase_router::helper::wire::{Answer, write_frame};
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = fake_hello(&fields);
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    // The fake helper: each connection gets the `Hello` of session 1; each later request is recorded and gets `Done`.
+    let fake = ferrobase_spawn::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+            write_frame(&mut stream, &hello, MAX_HELPER_FRAME).await.unwrap();
+            let seen_tx = seen_tx.clone();
+            ferrobase_spawn::spawn(async move {
+                while let Ok(body) = read_frame(&mut stream, MAX_ROUTER_FRAME, None).await {
+                    let _ = seen_tx.send(serde_json::from_slice(&body).unwrap());
+                    write_frame(&mut stream, &Answer::Done {}, MAX_HELPER_FRAME).await.unwrap();
+                }
+            });
+        }
+    });
+    let (uid, _) = own_ids();
+    let client = HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    let privileged = Privileged::Helper(client);
+    let Privileged::Helper(client) = &privileged else { panic!("a helper client") };
+    tokio::time::timeout(HANG_GUARD, client.reconnect()).await.expect("the reconnect ended").unwrap();
+    assert_eq!(client.epoch(), 2);
+    let old = ferrobase_router::privileged::ChildId { epoch: 1, id: 1 };
+    assert_eq!(privileged.signal(old, Sig::Kill).await, Err(PrivError::Code(Code::NotOwned)), "a child of the old epoch");
+    let current = ferrobase_router::privileged::ChildId { epoch: 2, id: 1 };
+    assert_eq!(tokio::time::timeout(HANG_GUARD, privileged.signal(current, Sig::Term)).await.expect("the signal ended"), Ok(()));
+    let first = seen.try_recv().unwrap();
+    assert_eq!((first["op"].as_str(), first["sig"].as_str()), (Some("signal"), Some("term")), "only the twin went out: {first}");
+    assert!(seen.try_recv().is_err(), "one request in all");
+    fake.abort();
+}
+
+/// A9 (final review, b): the rest of an answer of the helper after its first byte must come in `BODY_TIME` on the
+/// client's timer; a helper that stops in the middle of a frame is lost, and the request does not wait for ever.
+#[tokio::test]
+async fn k2e_an_answer_cut_after_its_first_byte_gives_lost() {
+    let parent = private_dir();
+    let root = parent.path().join("root");
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    let bin = parent.path().join("bin");
+    std::fs::write(&bin, "a binary").unwrap();
+    let fields = test_fields(&bin);
+    let listener = tokio::net::UnixListener::bind(root.join("helper/helper.sock")).unwrap();
+    let hello = fake_hello(&fields);
+    // The fake helper: the `Hello`, then two bytes of the answer of the next request, and nothing more.
+    let fake = ferrobase_spawn::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        ferrobase_router::helper::wire::write_frame(&mut stream, &hello, MAX_HELPER_FRAME).await.unwrap();
+        read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &[0, 0]).await.unwrap();
+        std::future::pending::<()>().await;
+        drop(stream);
+    });
+    let (uid, _) = own_ids();
+    let clock = TestClock::at(0);
+    let client =
+        HelperClient::connect_as(&root, &fields, Expect { dir_uid: uid, peer_uid: uid }).await.unwrap().with_timer(Arc::new(clock.clone()));
+    let privileged = Arc::new(Privileged::Helper(client));
+    let listing = {
+        let privileged = Arc::clone(&privileged);
+        ferrobase_spawn::spawn(async move { privileged.list_builds().await })
+    };
+    tokio::time::timeout(HANG_GUARD, clock.sleeping(1)).await.expect("the rest of the answer waits on the timer");
+    clock.advance(ferrobase_router::helper::wire::BODY_TIME);
+    let answer = tokio::time::timeout(HANG_GUARD, listing).await.expect("the request ended").unwrap();
+    assert!(matches!(answer, Err(PrivError::Lost(_))), "{answer:?}");
+    let Privileged::Helper(client) = &*privileged else { panic!("a helper client") };
+    assert!(client.is_lost(), "the helper is marked lost");
     fake.abort();
 }
 

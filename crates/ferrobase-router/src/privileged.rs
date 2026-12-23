@@ -93,10 +93,16 @@ pub enum PrivError {
     HelloMismatch(&'static str),
 }
 
-/// The id of a child that a [`Privileged`] gave: a number of its session, never a pid (ruling 38).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ChildId(pub u64);
+/// The id of a child that a [`Privileged`] gave: a number of its session, never a pid (ruling 38), with the
+/// [`Privileged::epoch`] of that session. A helper that starts again gives ids and sessions from 1 again, so the id
+/// alone can name a child of a new session; [`Privileged::signal`] sends nothing for an id of another epoch (A9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChildId {
+    /// The [`Privileged::epoch`] of the session that started the child (0 in `Direct` mode).
+    pub epoch: u64,
+    /// The number that the session gave the child.
+    pub id: u64,
+}
 
 /// A started child (ruling 41): its id, its pid, its lines and its end, in both modes. A drop of the handle stops the
 /// child (SIGTERM, then SIGKILL after 15 s).
@@ -212,11 +218,12 @@ impl Privileged {
     ///
     /// # Errors
     ///
-    /// `not_owned` for a child that this session did not start or that exited.
+    /// `not_owned` for a child that this session did not start or that exited, and for a child of an older session
+    /// (another epoch), to which nothing goes.
     pub async fn signal(&self, child: ChildId, sig: Sig) -> Result<(), PrivError> {
         match self {
-            Privileged::Direct(direct) => direct.engine.signal(0, child.0, sig).await,
-            Privileged::Helper(client) => match client.request(Request::Signal { child: child.0, sig }).await? {
+            Privileged::Direct(direct) => direct.engine.signal(0, child.id, sig).await,
+            Privileged::Helper(client) => match client.request_in(Request::Signal { child: child.id, sig }, Some(child.epoch)).await? {
                 Answer::Done {} => Ok(()),
                 other => Err(unexpected(&other)),
             },
@@ -461,7 +468,7 @@ impl Direct {
                 }
             }
         });
-        Ok(ChildHandle { id: ChildId(id), pid: started.pid, lines: started.lines, exit, epoch: 0 })
+        Ok(ChildHandle { id: ChildId { epoch: 0, id }, pid: started.pid, lines: started.lines, exit, epoch: 0 })
     }
 }
 
@@ -704,16 +711,31 @@ impl HelperClient {
     /// goes away does not cut a frame in two. An error of the connection marks the helper lost when the connection
     /// is still the current one.
     async fn request(&self, request: Request) -> Result<Answer, PrivError> {
+        self.request_in(request, None).await
+    }
+
+    /// [`HelperClient::request`] on the session of the epoch `only` (when it is set): when the current session has
+    /// another epoch, nothing goes out and the answer is `not_owned`. The epoch and the control connection come from
+    /// the same session, so a reconnect cannot come between the check and the send (A9).
+    ///
+    /// The rest of an answer after its first byte must come in [`wire::BODY_TIME`] on the client's timer, else the
+    /// helper is lost (A9). The wait for the first byte has no bound: a give or a seal of a large tree has no fixed
+    /// time, and a mark of a working helper as lost stops each of its children.
+    async fn request_in(&self, request: Request, only: Option<u64>) -> Result<Answer, PrivError> {
         let (control, epoch) = {
             let session = self.shared.current();
             (Arc::clone(&session.control), session.epoch)
         };
+        if only.is_some_and(|only| only != epoch) {
+            return Err(PrivError::Code(Code::NotOwned));
+        }
         #[cfg(feature = "test-support")]
         self.wait_request_gate().await;
+        let timer = Arc::clone(&self.timer);
         let exchange = ferrobase_spawn::spawn(async move {
             let mut stream = control.lock().await;
             wire::write_frame(&mut *stream, &request, MAX_ROUTER_FRAME).await.map_err(lost)?;
-            read_answer(&mut stream).await
+            read_answer_in(&mut stream, &*timer).await
         });
         let answer = exchange.await.unwrap_or_else(|error| Err(PrivError::Lost(error.to_string())));
         if let Err(PrivError::Lost(why)) = &answer {
@@ -751,7 +773,7 @@ impl HelperClient {
         let (lines_tx, lines) = mpsc::channel(crate::child::LINE_ROOM);
         let (exit_tx, exit) = oneshot::channel();
         ferrobase_spawn::spawn(relay_child(stream, lines_tx, exit_tx, Arc::clone(&self.shared), epoch));
-        Ok(ChildHandle { id: ChildId(child), pid, lines, exit, epoch })
+        Ok(ChildHandle { id: ChildId { epoch, id: child }, pid, lines, exit, epoch })
     }
 }
 
@@ -818,6 +840,12 @@ fn lost(error: io::Error) -> PrivError {
 /// Reads one answer of the helper.
 async fn read_answer(stream: &mut UnixStream) -> Result<Answer, PrivError> {
     let body = wire::read_frame(stream, MAX_HELPER_FRAME, None).await.map_err(|error| PrivError::Lost(error.to_string()))?;
+    serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
+}
+
+/// [`read_answer`] whose rest after the first byte must come in [`wire::BODY_TIME`] on `timer`.
+async fn read_answer_in(stream: &mut UnixStream, timer: &dyn Timer) -> Result<Answer, PrivError> {
+    let body = wire::read_frame(stream, MAX_HELPER_FRAME, Some(timer)).await.map_err(|error| PrivError::Lost(error.to_string()))?;
     serde_json::from_slice(&body).map_err(|error| PrivError::Lost(format!("an answer that is not valid: {error}")))
 }
 
