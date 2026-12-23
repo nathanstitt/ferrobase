@@ -17,8 +17,9 @@ use std::cell::OnceCell;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        CallExpression, ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportSpecifier, Expression, ExpressionStatement, IdentifierReference, ImportDefaultSpecifier, ImportSpecifier,
-        ModuleExportName, PropertyDefinition, PropertyDefinitionType, PropertyKey,
+        CallExpression, ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportSpecifier, Expression, ExpressionStatement,
+        IdentifierReference, ImportDefaultSpecifier, ImportSpecifier, ModuleExportName, PropertyDefinition, PropertyDefinitionType,
+        PropertyKey,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
