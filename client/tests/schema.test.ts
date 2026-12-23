@@ -119,9 +119,9 @@ const CORE_COMPILED = {
             indexes: [
                 { fields: ['collection', 'record', 'at'], unique: false },
                 { fields: ['collection', 'parent', 'at'], unique: false },
-                { fields: ['at', '_seq'], unique: false },
-                { fields: ['collection', 'at', '_seq'], unique: false },
-                { fields: ['actor', 'at', '_seq'], unique: false },
+                { fields: ['at', '_seq', 'collection', 'op'], unique: false },
+                { fields: ['collection', 'at', '_seq', 'id', 'op'], unique: false },
+                { fields: ['actor', 'at', '_seq', 'collection'], unique: false },
                 { fields: ['kind', 'at', '_seq'], unique: false },
             ],
             rules: { read: { _auditTarget: {} }, create: null, update: null, delete: null },

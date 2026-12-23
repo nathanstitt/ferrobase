@@ -745,13 +745,45 @@ fn a_plain_index_can_end_with_seq() {
     for index in [
         r#"{"fields":["_seq"],"unique":false}"#,
         r#"{"fields":["_seq","title"],"unique":false}"#,
-        r#"{"fields":["title","_seq","x"],"unique":false}"#,
         r#"{"fields":["title","_seq"],"unique":true}"#,
+        r#"{"fields":["title","_seq","x"],"unique":true}"#,
         r#"{"fields":["title","id","_seq"],"unique":false}"#,
-        r#"{"fields":["title","_seq","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","x","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":true}"#,
+        r#"{"fields":["title","_seq","_seq"],"unique":false}"#,
     ] {
         let error = refused(&one(fields, index, "null"));
-        assert!(error.contains("notes/things") && error.contains("only as the last field of a plain index"), "{index}: {error}");
+        assert!(error.contains("notes/things") && error.contains("a plain index"), "{index}: {error}");
+    }
+}
+
+/// A plain index can hold fields after `_seq`: they cover a term of a read (the read takes their values from the index,
+/// with no read of the row), and they are not a key of the order. Each is a field of the collection, by the rules of
+/// each field of an index. `id` can come right after `_seq` ((`_seq`, `id`) ends the full order), and fields can cover
+/// after it.
+#[test]
+fn a_plain_index_can_cover_fields_after_seq() {
+    let fields = r#""title":{"type":"text","required":false},"x":{"type":"text","required":false},"y":{"type":"text","required":false},"j":{"type":"json","required":false}"#;
+    for index in [
+        r#"{"fields":["title","_seq","x"],"unique":false}"#,
+        r#"{"fields":["title","x","_seq","y"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id"],"unique":false}"#,
+        r#"{"fields":["title","_seq","id","x"],"unique":false}"#,
+    ] {
+        let accepted = Schema::from_compiled(&package("notes"), &one(fields, index, "null"));
+        assert!(accepted.is_ok(), "{index}: {accepted:?}");
+    }
+    let schema =
+        Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","_seq","x"],"unique":false}"#, "null")).unwrap();
+    assert_eq!(schema.collections[&address("notes/things")].indexes[0].fields, ["title", "_seq", "x"]);
+    for (index, reason) in [
+        (r#"{"fields":["title","_seq","nope"],"unique":false}"#, "does not exist"),
+        (r#"{"fields":["title","_seq","j"],"unique":false}"#, "json"),
+        (r#"{"fields":["title","_seq","title"],"unique":false}"#, "more than once"),
+    ] {
+        let error = refused(&one(fields, index, "null"));
+        assert!(error.contains(reason), "{index}: {error}");
     }
 }
 

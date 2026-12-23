@@ -424,7 +424,9 @@
         {
           "fields": [
             "at",
-            "_seq"
+            "_seq",
+            "collection",
+            "op"
           ],
           "unique": false
         },
@@ -432,7 +434,9 @@
           "fields": [
             "collection",
             "at",
-            "_seq"
+            "_seq",
+            "id",
+            "op"
           ],
           "unique": false
         },
@@ -440,7 +444,8 @@
           "fields": [
             "actor",
             "at",
-            "_seq"
+            "_seq",
+            "collection"
           ],
           "unique": false
         },

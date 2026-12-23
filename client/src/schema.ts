@@ -490,7 +490,9 @@ declare const fieldsType: unique symbol
 export interface IndexDefinition {
     /**
      * The fields, in index order. A plain index of two or more fields can end with `id` or with `_seq` (the sequence
-     * number of the commit), so that the rows with equal values of the other fields read in that order.
+     * number of the commit), so that the rows with equal values of the other fields read in that order. Fields can come
+     * after `_seq`: they are not keys, but a read takes their values from the index, with no read of the row. `id` can
+     * come right after `_seq` (the full order), with such fields after it.
      */
     fields: string[]
     unique?: boolean
@@ -1584,13 +1586,17 @@ export const ferrobaseTables: {
         // The history of one record, the history under one parent, the newest rows first (also the trim by age), the
         // newest rows of one collection, the newest rows of one actor, and the newest events of one kind (a filter of a
         // kind that few rows have must not read each row). The pages read in (`at`, `_seq`, `id`) order: the ids of one
-        // ms have no order, and the rows of one commit share `_seq`.
+        // ms have no order, and the rows of one commit share `_seq`. The indexes of the time and of the actor also hold
+        // `collection`: a read of some collections through them takes the collection of each row from the index, with
+        // no read of the row (an actor with many rows and few in those collections; a long list of collections). The
+        // index of a collection has `id` after `_seq` (the full order and each column of the key of a page). The
+        // indexes of the time and of a collection also hold `op`: a filter of ops reads no row that it refuses.
         indexes: [
             { fields: ['collection', 'record', 'at'] },
             { fields: ['collection', 'parent', 'at'] },
-            { fields: ['at', '_seq'] },
-            { fields: ['collection', 'at', '_seq'] },
-            { fields: ['actor', 'at', '_seq'] },
+            { fields: ['at', '_seq', 'collection', 'op'] },
+            { fields: ['collection', 'at', '_seq', 'id', 'op'] },
+            { fields: ['actor', 'at', '_seq', 'collection'] },
             { fields: ['kind', 'at', '_seq'] },
         ],
     }),

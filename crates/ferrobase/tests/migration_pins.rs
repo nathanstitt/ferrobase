@@ -18,9 +18,11 @@ const CORE: [(&str, &str); 8] = [
     ("0007_users_deleted.sql", "dd74bf08ca92ef2140873b68588e257eaeaf9d0a8ef97feb42528786f075e14d"),
     // audit-core: the core collection audit. audit-read edited it in place (ruling R-S1: the op `event`, the columns
     // `kind`, `detail` and `package`, a null `collection`, `record` and `changes`, and the (`at`, `_seq`) indexes; then,
-    // in Task 3, the index (`kind`, `at`, `_seq`) of the read API). 0008 is not released yet, so this pin can change; a
-    // dev database that applied the old 0008 must be made again.
-    ("0008_audit.sql", "724dc552f6471a7740f6b93b0dc52d0563dfd81d265029a7bb8053c5a11f820a"),
+    // in Task 3, the index (`kind`, `at`, `_seq`) of the read API, `collection` after `_seq` in the indexes of the time
+    // and of the actor, `id` after `_seq` in the index of the collection, and `op` last in the indexes of the time and
+    // of the collection). 0008 is not released yet, so this pin can change; a dev database that applied the old 0008
+    // must be made again.
+    ("0008_audit.sql", "f793b59eebfca4b874ff3be73d54d2656be382266112d61621776304b455298b"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

@@ -1,7 +1,7 @@
 //! The query plan of each statement of the read API, on the table and the indexes of the core migration `0008_audit`.
 use rusqlite::Connection;
 
-use super::{AuditOp, AuditQuery, AuditReader, MERGE_MAX, Plan, page_on, plan};
+use super::{AuditOp, AuditQuery, AuditReader, MERGE_MAX, Plan, page_capped, plan};
 use crate::audit::{AuditEntry, AuditReaders, AuditSet};
 use crate::names::{CollectionName, PackageName};
 use crate::schema::Schema;
@@ -33,9 +33,9 @@ fn steps_of(conn: &Connection, explain: &str) -> Vec<String> {
 fn each_form_reads_audit_through_its_index() {
     let conn = audit_table();
     let forms = [
-        ("all", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_all!())), "ix_audit:at,_seq"),
-        ("actor", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_actor!())), "ix_audit:actor,at,_seq"),
-        ("collection", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_collection!())), "ix_audit:collection,at,_seq"),
+        ("all", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_all!())), "ix_audit:at,_seq,collection,op"),
+        ("actor", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_actor!())), "ix_audit:actor,at,_seq,collection"),
+        ("collection", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_collection!())), "ix_audit:collection,at,_seq,id,op"),
         ("record", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_record!())), "ix_audit:collection,record,at"),
         ("kind", steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_kind!())), "ix_audit:kind,at,_seq"),
     ];
@@ -51,6 +51,20 @@ fn each_form_reads_audit_through_its_index() {
             "{form}: the index term bounds the read (SEARCH, not SCAN): {steps:?}"
         );
     }
+}
+
+/// The count of a long list reads only the index of the time, in its order (no sort). The read of all the rows of the
+/// list seeks each collection of the list in `(collection, at, _seq, id, op)`.
+#[test]
+fn the_statements_of_a_long_list_read_only_their_index() {
+    let conn = audit_table();
+    let count = steps_of(&conn, &format!("EXPLAIN QUERY PLAN {}", super::COUNT_TOP));
+    assert!(count.iter().any(|step| step.contains("USING COVERING INDEX ix_audit:at,_seq,collection,op (at>? AND at<?)")), "{count:?}");
+    assert!(!count.iter().any(|step| step.contains("TEMP B-TREE")), "{count:?}");
+    let index = "ix_audit:collection,at,_seq,id,op (collection=?";
+    let read = steps_of(&conn, concat!("EXPLAIN QUERY PLAN ", read_in!()));
+    assert!(read.iter().any(|step| step.contains(&format!("SEARCH audit USING INDEX {index}"))), "{read:?}");
+    assert!(!read.iter().any(|step| step.starts_with("SCAN audit")), "{read:?}");
 }
 
 /// 600 rows over the collections `demo/c0` to `demo/c11` and the events with no collection, of 7 actors, with a few
@@ -81,10 +95,15 @@ fn seeded() -> Connection {
 
 /// Each page of `plan` for `query`, through the cursor of each page.
 fn pages(conn: &Connection, plan: &Plan, query: &AuditQuery) -> Vec<Vec<String>> {
+    capped_pages(conn, plan, query, super::WIDE_SCAN)
+}
+
+/// [`pages`], with `scan` for [`Plan::Wide`].
+fn capped_pages(conn: &Connection, plan: &Plan, query: &AuditQuery, scan: i64) -> Vec<Vec<String>> {
     let mut query = query.clone();
     let mut all = Vec::new();
     loop {
-        let page = page_on(conn, plan, &query).unwrap();
+        let page = page_capped(conn, plan, &query, scan).unwrap();
         all.push(page.rows.iter().map(|row| row.id.clone()).collect());
         match page.next {
             Some(next) => query.before = Some(next),
@@ -94,9 +113,11 @@ fn pages(conn: &Connection, plan: &Plan, query: &AuditQuery) -> Vec<Vec<String>>
 }
 
 /// The forms that let a list of collections pass give the same pages: one statement for each collection
-/// ([`Plan::Collections`]), one statement through the time ([`Plan::All`]), and, for an actor, one statement through
-/// the actor ([`Plan::Actor`]). This holds for lists with and with no events of no collection, for an empty list, with
-/// the other filters, and across pages that end inside a run of equal `at` and `_seq`.
+/// ([`Plan::Collections`]), a long list ([`Plan::Wide`]) with each of its two statements (a scan of 1 row finds no
+/// page and reads all the rows of the list, a scan of each row reads through the time when a page passes), and, for an
+/// actor, one statement through the actor ([`Plan::Actor`]). This holds for lists with and with no events of no
+/// collection, for an empty list, with the other filters, and across pages that end inside a run of equal `at` and
+/// `_seq`.
 #[test]
 fn the_forms_of_a_list_of_collections_give_the_same_pages() {
     let conn = seeded();
@@ -115,16 +136,20 @@ fn the_forms_of_a_list_of_collections_give_the_same_pages() {
             let merged = pages(&conn, &Plan::Collections(list.clone()), query);
             let rows: usize = merged.iter().map(Vec::len).sum();
             assert!(list.is_empty() || rows > 0, "{list:?} {query:?}: the case has rows");
-            assert_eq!(pages(&conn, &Plan::All(Some(list.clone())), query), merged, "all: {list:?} {query:?}");
             if query.actor.is_some() {
                 assert_eq!(pages(&conn, &Plan::Actor(Some(list.clone())), query), merged, "actor: {list:?} {query:?}");
+                continue;
+            }
+            let wide = Plan::Wide { collections: list.iter().flatten().cloned().collect(), nulls: list.contains(&None) };
+            for scan in [1, i64::MAX] {
+                assert_eq!(capped_pages(&conn, &wide, query, scan), merged, "wide, scan {scan}: {list:?} {query:?}");
             }
         }
     }
 }
 
 /// The plan of a query: an actor goes through the index of the actor, with the collections as a term, also for a
-/// manager; more than [`MERGE_MAX`] collections go through the time in one statement; fewer go in one statement each.
+/// manager; more than [`MERGE_MAX`] collections are a long list ([`Plan::Wide`]); fewer go in one statement each.
 #[test]
 fn an_actor_and_a_long_list_of_collections_have_one_statement() {
     let names: Vec<String> = (0..=MERGE_MAX).map(|n| format!("c{n}")).collect();
@@ -153,10 +178,11 @@ fn an_actor_and_a_long_list_of_collections_have_one_statement() {
     assert_eq!(plan(&schema, all, &actor).unwrap(), Plan::Actor(None));
     let two = AuditQuery { collections: vec![address(0), address(1)], ..actor.clone() };
     assert_eq!(plan(&schema, all, &two).unwrap(), Plan::Actor(Some(vec![Some("demo/c0".into()), Some("demo/c1".into())])));
-    assert_eq!(plan(&schema, managers, &AuditQuery::default()).unwrap(), Plan::All(Some(managed)));
+    let names = |list: Vec<Option<String>>| list.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(plan(&schema, managers, &AuditQuery::default()).unwrap(), Plan::Wide { collections: names(managed), nulls: true });
     let wide = AuditQuery { collections: (0..=MERGE_MAX).map(address).collect(), ..AuditQuery::default() };
-    assert_eq!(plan(&schema, all, &wide).unwrap(), Plan::All(Some(sorted(0..=MERGE_MAX))));
+    assert_eq!(plan(&schema, all, &wide).unwrap(), Plan::Wide { collections: names(sorted(0..=MERGE_MAX)), nulls: false });
     let narrow = AuditQuery { collections: (0..MERGE_MAX).map(address).collect(), ..AuditQuery::default() };
     assert!(matches!(plan(&schema, all, &narrow).unwrap(), Plan::Collections(list) if list.len() == MERGE_MAX));
-    assert_eq!(plan(&schema, all, &AuditQuery::default()).unwrap(), Plan::All(None));
+    assert_eq!(plan(&schema, all, &AuditQuery::default()).unwrap(), Plan::All);
 }

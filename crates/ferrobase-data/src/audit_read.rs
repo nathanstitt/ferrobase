@@ -332,26 +332,57 @@ macro_rules! in_collections {
     };
 }
 
-/// Each row (of the collections of `:collections`), through `(at, _seq)`.
+/// Each row (of the collections of `:collections`), through `(at, _seq, collection, op)`: the index holds the
+/// collection and the op, so a row of another collection or op costs a step of the index and no read of the row.
 macro_rules! read_all {
     () => {
-        concat!(select!(), "INDEXED BY \"ix_audit:at,_seq\" WHERE (:actor IS NULL OR \"actor\" = :actor)", in_collections!(), rest!())
+        concat!(
+            select!(),
+            "INDEXED BY \"ix_audit:at,_seq,collection,op\" WHERE (:actor IS NULL OR \"actor\" = :actor)",
+            in_collections!(),
+            rest!()
+        )
     };
 }
+
+/// Each row of the collections of the JSON list `:collections`, through `(collection, at, _seq, id, op)`. SQLite reads
+/// each row of the range of each collection and sorts them: [`Plan::Wide`] runs it only when the count [`COUNT_TOP`]
+/// says that few of the rows on top of the range pass. The index holds each column of the key and `op`, so SQLite
+/// reads the row only for the term of kinds.
+macro_rules! read_in {
+    () => {
+        concat!(
+            select!(),
+            "INDEXED BY \"ix_audit:collection,at,_seq,id,op\" WHERE \"collection\" IN (SELECT value FROM json_each(:collections))",
+            rest!()
+        )
+    };
+}
+
+/// The count of the rows that pass the collections of `:collections` (and the events with no collection when `:nulls`
+/// is 1) and the ops, in the `:scan` newest rows of the range, at most `:limit`. It reads only the index `(at, _seq,
+/// collection, op)`, in its order, and stops at `:limit` rows that pass, so it reads what [`READ_ALL`] reads for one
+/// page when the count is a page, and at most `:scan` entries.
+const COUNT_TOP: &str = "SELECT count(*) FROM (SELECT 1 FROM (SELECT \"collection\", \"op\" FROM \"audit\" \
+     INDEXED BY \"ix_audit:at,_seq,collection,op\" WHERE \"at\" >= :from AND \"at\" <= :upper \
+     ORDER BY \"at\" DESC, \"_seq\" DESC LIMIT :scan) \
+     WHERE (\"collection\" IN (SELECT value FROM json_each(:collections)) OR (:nulls = 1 AND \"collection\" IS NULL)) \
+     AND (:ops IS NULL OR \"op\" IN (SELECT value FROM json_each(:ops))) LIMIT :limit)";
 
 /// The rows of one actor (in the collections of `:collections`), through `(actor, at, _seq)`.
 macro_rules! read_actor {
     () => {
-        concat!(select!(), "INDEXED BY \"ix_audit:actor,at,_seq\" WHERE \"actor\" = :actor", in_collections!(), rest!())
+        concat!(select!(), "INDEXED BY \"ix_audit:actor,at,_seq,collection\" WHERE \"actor\" = :actor", in_collections!(), rest!())
     };
 }
 
-/// The rows of one collection (null: the events with no collection), through `(collection, at, _seq)`.
+/// The rows of one collection (null: the events with no collection), through `(collection, at, _seq, id, op)`: the
+/// index gives the full order, and a filter of ops reads no row that it refuses.
 macro_rules! read_collection {
     () => {
         concat!(
             select!(),
-            "INDEXED BY \"ix_audit:collection,at,_seq\" WHERE \"collection\" IS :collection AND (:actor IS NULL OR \"actor\" = :actor)",
+            "INDEXED BY \"ix_audit:collection,at,_seq,id,op\" WHERE \"collection\" IS :collection AND (:actor IS NULL OR \"actor\" = :actor)",
             rest!()
         )
     };
@@ -382,6 +413,7 @@ macro_rules! read_kind {
 }
 
 const READ_ALL: &str = read_all!();
+const READ_IN: &str = read_in!();
 const READ_ACTOR: &str = read_actor!();
 const READ_COLLECTION: &str = read_collection!();
 const READ_RECORD: &str = read_record!();
@@ -395,13 +427,17 @@ const NO_ID: &str = "~";
 enum Plan {
     /// No row can pass (a manager asked only collections that a manager does not read).
     Empty,
-    /// [`READ_ALL`], with the collections that may pass.
-    All(Passing),
+    /// [`READ_ALL`]: each row.
+    All,
     /// [`READ_ACTOR`], with the collections that may pass.
     Actor(Passing),
     /// [`READ_COLLECTION`] once for each collection (`None`: the events with no collection), at most
     /// [`MERGE_MAX`].
     Collections(Vec<Option<String>>),
+    /// More than [`MERGE_MAX`] collections: [`COUNT_TOP`] counts the rows that pass in the [`WIDE_SCAN`] newest rows.
+    /// A page or more: [`READ_ALL`] with the list; else [`READ_IN`] reads them all. `nulls`: the events with no
+    /// collection pass too (in [`READ_ALL`], or [`READ_COLLECTION`] with a null collection).
+    Wide { collections: Vec<String>, nulls: bool },
     /// [`READ_RECORD`].
     Record(String),
     /// [`READ_KIND`] once for each kind (no kind twice), with the collections that may pass.
@@ -412,15 +448,14 @@ enum Plan {
 /// collections that may pass (`None` in the list: an event with no collection). An empty list lets no row pass.
 type Passing = Option<Vec<Option<String>>>;
 
-/// The most collections that a read merges with one statement for each ([`READ_COLLECTION`]). In the bench
-/// `audit_read_bench` (1 000 000 rows, 3 runs) each statement costs about 0.2 ms: the merge of 16 collections took
-/// 3.5-3.6 ms a page, and the merge of 64 took 13.3-13.9 ms, above the target of 10 ms. Above this count, one statement
-/// through `(at, _seq)` lets the collections pass with `in_collections!` ([`READ_ALL`]): 20 collections 0.40-0.44 ms,
-/// 64 collections 0.44-0.53 ms, a manager of 64 collections 0.44-0.51 ms. That statement reads each row of the range
-/// until the page is full, so it is fast only when the collections are a large part of the rows; a long list is that
-/// more often than a short one. A short list keeps the merge: one rare collection costs it no more than the rows of
-/// that collection.
-const MERGE_MAX: usize = 16;
+/// The most collections that a read merges with one statement for each ([`READ_COLLECTION`]); more go to
+/// [`Plan::Wide`].
+const MERGE_MAX: usize = 2;
+
+/// The newest rows of the range in which [`Plan::Wide`] looks for a page ([`COUNT_TOP`]). A page in them: [`READ_ALL`]
+/// reads at most about these rows. No page in them: the rows that pass are fewer than a page in each `WIDE_SCAN` rows,
+/// and [`READ_IN`] reads only the rows of the list.
+const WIDE_SCAN: i64 = 5_000;
 
 fn query_error(message: impl Into<String>) -> AuditLogError {
     AuditLogError::Query(message.into())
@@ -498,8 +533,12 @@ fn plan(schema: &Schema, reader: AuditReader, query: &AuditQuery) -> Result<Plan
         return Ok(Plan::Actor(passing));
     }
     match passing {
+        None => Ok(Plan::All),
         Some(collections) if collections.len() <= MERGE_MAX => Ok(Plan::Collections(collections)),
-        passing => Ok(Plan::All(passing)),
+        Some(collections) => {
+            let nulls = collections.contains(&None);
+            Ok(Plan::Wide { collections: collections.into_iter().flatten().collect(), nulls })
+        }
     }
 }
 
@@ -603,9 +642,8 @@ struct Slot<'a> {
     nulls: i64,
 }
 
-/// The keys of `sql`, with the values of `slot`. Each name of [`Binds`] that the statement has is bound.
-fn read(conn: &Connection, sql: &str, binds: &Binds, slot: &Slot<'_>) -> rusqlite::Result<Vec<Key>> {
-    let mut statement = conn.prepare_cached(sql)?;
+/// Binds the values of `binds` and `slot` to `statement`: each name that the statement has.
+fn bind(statement: &mut rusqlite::Statement<'_>, binds: &Binds, slot: &Slot<'_>) -> rusqlite::Result<()> {
     let values: [(&str, &dyn rusqlite::ToSql); 14] = [
         (":collection", &slot.collection),
         (":kind", &slot.kind),
@@ -627,12 +665,44 @@ fn read(conn: &Connection, sql: &str, binds: &Binds, slot: &Slot<'_>) -> rusqlit
             statement.raw_bind_parameter(index, value)?;
         }
     }
+    Ok(())
+}
+
+/// The keys of `sql`, with the values of `binds` and `slot`.
+fn read(conn: &Connection, sql: &str, binds: &Binds, slot: &Slot<'_>) -> rusqlite::Result<Vec<Key>> {
+    let mut statement = conn.prepare_cached(sql)?;
+    bind(&mut statement, binds, slot)?;
     let mut rows = statement.raw_query();
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(Key { rowid: row.get(0)?, at: row.get(1)?, seq: row.get(2)?, id: row.get(3)? });
     }
     Ok(out)
+}
+
+/// The keys of [`Plan::Wide`]: the rows of `collections` (a JSON list), and the events with no collection when `nulls`.
+/// The count of the rows that pass in the `scan` newest rows of the range picks the statement. A page or more:
+/// [`READ_ALL`] finds the page in about those rows. Else the rows that pass are sparse on top of the range, and through
+/// the time a page could read each row of the range to find them (a list of rare collections, or ops that few of its
+/// rows have): [`READ_IN`] reads only the rows of the list.
+fn wide_keys(conn: &Connection, binds: &Binds, collections: &str, nulls: bool, scan: i64) -> rusqlite::Result<Vec<Key>> {
+    let count: i64 = conn.prepare_cached(COUNT_TOP)?.query_row(
+        rusqlite::named_params! {
+            ":collections": collections, ":nulls": i64::from(nulls), ":from": binds.from, ":upper": binds.upper,
+            ":ops": binds.ops, ":scan": scan, ":limit": binds.limit,
+        },
+        |row| row.get(0),
+    )?;
+    if count >= binds.limit {
+        // The events with no collection pass in the same statement: they make its rows only denser.
+        let slot = Slot { collections: Some(collections), nulls: i64::from(nulls), ..Slot::default() };
+        return read(conn, READ_ALL, binds, &slot);
+    }
+    let mut keys = read(conn, READ_IN, binds, &Slot { collections: Some(collections), ..Slot::default() })?;
+    if nulls {
+        keys.extend(read(conn, READ_COLLECTION, binds, &Slot::default())?);
+    }
+    Ok(keys)
 }
 
 /// The whole rows of `keys`, in their order.
@@ -659,25 +729,38 @@ fn rows_of(conn: &Connection, keys: &[Key]) -> Result<Vec<AuditRow>, AuditLogErr
 
 /// The page of `plan` on `conn`.
 fn page_on(conn: &Connection, plan: &Plan, query: &AuditQuery) -> Result<AuditPage, AuditLogError> {
+    page_capped(conn, plan, query, WIDE_SCAN)
+}
+
+/// [`page_on`], with `scan` in place of [`WIDE_SCAN`] (a test reads each statement of [`Plan::Wide`] with it).
+fn page_capped(conn: &Connection, plan: &Plan, query: &AuditQuery, scan: i64) -> Result<AuditPage, AuditLogError> {
     let binds = Binds::of(query)?;
     let failed = |error: rusqlite::Error| AuditLogError::Read(storage(error));
+    // A row with no collection is an event: the writer of a record row (`audit::INSERT`) always writes its collection.
+    // With ops that do not hold `event`, no such row passes, and a statement for them would read each of them to find
+    // that (each event of the range: 53 ms for a manager and the op `delete` in the bench `audit_read_bench`).
+    let events = query.ops.is_empty() || query.ops.contains(&AuditOp::Event);
     let mut keys = match plan {
         Plan::Empty => Vec::new(),
-        Plan::All(passing) | Plan::Actor(passing) => {
-            let sql = if matches!(plan, Plan::All(_)) { READ_ALL } else { READ_ACTOR };
+        Plan::All => read(conn, READ_ALL, &binds, &Slot::default()).map_err(failed)?,
+        Plan::Actor(passing) => {
             let (list, nulls) = passing_binds(passing)?;
-            read(conn, sql, &binds, &Slot { collections: list.as_deref(), nulls, ..Slot::default() }).map_err(failed)?
+            read(conn, READ_ACTOR, &binds, &Slot { collections: list.as_deref(), nulls, ..Slot::default() }).map_err(failed)?
         }
         Plan::Record(collection) => {
             read(conn, READ_RECORD, &binds, &Slot { collection: Some(collection), ..Slot::default() }).map_err(failed)?
         }
         Plan::Collections(collections) => {
             let mut all = Vec::new();
-            for collection in collections {
+            for collection in collections.iter().filter(|collection| events || collection.is_some()) {
                 let slot = Slot { collection: collection.as_deref(), ..Slot::default() };
                 all.extend(read(conn, READ_COLLECTION, &binds, &slot).map_err(failed)?);
             }
             all
+        }
+        Plan::Wide { collections, nulls } => {
+            let list = serde_json::to_string(collections).map_err(|error| AuditLogError::Read(QueryError::Internal(error.to_string())))?;
+            wide_keys(conn, &binds, &list, *nulls && events, scan).map_err(failed)?
         }
         Plan::Kinds { kinds, collections } => {
             let (list, nulls) = passing_binds(collections)?;
@@ -689,7 +772,7 @@ fn page_on(conn: &Connection, plan: &Plan, query: &AuditQuery) -> Result<AuditPa
             all
         }
     };
-    // The order of the statements, also across the reads of a merge: newest first by (at, _seq, id).
+    // The order of the page, also across the statements of a plan: newest first by (at, _seq, id).
     keys.sort_by(|a, b| (b.at, b.seq, &b.id).cmp(&(a.at, a.seq, &a.id)));
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
     let more = keys.len() > limit;
