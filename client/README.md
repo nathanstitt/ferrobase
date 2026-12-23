@@ -271,6 +271,8 @@ routes.post('/embeds', async (request, ctx) => {
 - Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time; a load past it gets `'none'`.
 - The page runs signed out in the frame: the browser does not send the session cookie to a frame of another site. Give the page a public route for its data, and limit that route with `ctx.limit`.
 - The policy holds only for the document that the server sent. A page that allows a frame must not link into the rest of the app and must not offer sign-in.
+- Show only the framable screen at each path that the pattern matches: do not put other client screens of the same shape under its prefix. A literal segment matches only its own bytes (`/p/%66orms/x` does not match `/p/forms/:token`).
+- An origin of the same site (another subdomain of the same registrable domain) gets the session cookie, so list only origins of other sites.
 - Post a message to the host only at its origin: `location.ancestorOrigins[0]`, else the origin of `document.referrer`, never `'*'` (see `example/app/p/forms/[token].tsx`). In Firefox, a host page that sends no referrer gets no messages.
 - In the example, the client picks the token, and the first user that sets it owns it. A real app keeps the owner on its form row, and the server issues the token.
 - `ferrobase dev` refuses a frame of another site (403). Test the frame with `ferrobase serve` or `ferrobase test-server`.
