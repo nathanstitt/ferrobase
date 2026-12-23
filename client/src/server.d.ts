@@ -459,20 +459,28 @@ declare module 'ferrobase:server' {
         readonly sessions: {
             /**
              * Starts a session of the kind `package` for the user `userId`, and answers the sign-in answer for the route to
-             * put in its body. The answer has `refreshToken` only for a request with no `Origin`. The route call must first
-             * redeem an email-proof code of this package for the user's email now (`codes.issue` with `proof: 'email'`),
-             * or the user must be a demo user of this package and the capability must have `demo`; else `proof_required`.
-             * The session never passes step-up. `reason` is 1 to 200 bytes with no control, format or line character.
-             * `ttlMs` is from 300000 (5 minutes) to `auth.sessionMaxDays`; with no `ttlMs` the normal limits hold. When the
-             * user has more live sessions of the package than `auth.packageSessions.maxPerUser`, the oldest ends.
+             * put in its body. A browser request (one with an `Origin`, a `Sec-Fetch-Site` or a `Sec-Fetch-Mode` header)
+             * gets no `refreshToken`: the server adds the refresh cookie `__Host-fb_refresh` to the answer of the route.
+             * Another request gets `refreshToken` in the answer. The route call must first redeem an email-proof code of
+             * this package for the user's email now (`codes.issue` with `proof: 'email'`), or the user must be a demo user
+             * of this package and the capability must have `demo`; else `proof_required`. The session never passes
+             * step-up. `reason` is 1 to 200 bytes with no control, format or line character. `ttlMs` is from 300000
+             * (5 minutes) to `auth.sessionMaxDays`; with no `ttlMs` the normal limits hold. When the user has
+             * `auth.packageSessions.maxPerUser` live sessions of the package (default 1000), the oldest ends.
              *
-             * It works only in a route call, outside a transaction, before the route answers, and one time for each call
-             * (else `unavailable_here`; a second start is `conflict`). Other codes: `capability_missing`,
-             * `invalid_request`, `not_found` (no such user, or a deleted one), `user_disabled`, `invalid_target` (a
-             * superuser, a manager role, the first role, or a role that is not in `sessions.start`), `mfa_enrolled` (the
-             * user has a second factor), `mfa_required` (the org requires a second factor), `insecure_transport` and
-             * `rate_limited`. A `userId` or a `reason` that is not a string, options that are not a plain object, and a
-             * `ttlMs` that is not a whole number throw a `TypeError` (no code).
+             * When the route answers with a status of 500 or more, throws, or answers before the start ends (a start that it
+             * did not await), the session ends and no cookie goes. The promise of a start that the route did not await
+             * never settles.
+             *
+             * It works only in a route call of the method `POST`, `PUT`, `PATCH` or `DELETE`, outside a transaction, before
+             * the route answers, and one time for each call (else `unavailable_here`; `invalid_request` for another method;
+             * a second start is `conflict`). Other codes: `capability_missing`, `invalid_request`, `origin_refused` (a
+             * browser request whose origin is not the app's own), `not_found` (no such user, or a deleted one),
+             * `user_disabled`, `invalid_target` (a superuser, a manager role, the first role, or a role that is not in
+             * `sessions.start`), `proof_required`, `mfa_enrolled` (the user has a second factor), `mfa_required` (the org
+             * requires a second factor), `insecure_transport` and `rate_limited`. A `userId` or a `reason` that is not a
+             * string, options that are not a plain object, and a `ttlMs` that is not a whole number throw a `TypeError`
+             * (no code).
              */
             start(
                 userId: string,
@@ -506,7 +514,11 @@ declare module 'ferrobase:server' {
         readonly session: Public extends true ? CallSession | null : CallSession
         readonly db: UserDb & ReadDb
         readonly admin: { readonly db: Db }
-        /** The read of the audit log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
+        /**
+         * The auth of the call: `events` reads the audit log for the caller (in a public route with no caller, a call throws
+         * `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (the capability `sessions`; a public
+         * route may call them).
+         */
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
@@ -548,7 +560,7 @@ declare module 'ferrobase:server' {
         readonly db: Db
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: Db }
-        /** The read of the audit log for the caller. */
+        /** The read of the audit log for the caller. `users.ensure` and `sessions.start` throw `unavailable_here` in a call. */
         readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }

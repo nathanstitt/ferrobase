@@ -67,8 +67,13 @@ export interface AdminHelpers {
     revokeInvite(id: string): Promise<void>
     /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. An enable, a role change or a superuser
      * grant runs the app's seat rule: `seat_refused` (402, with the app's message) or `seat_check_failed` (503) (see
-     * `SEAT_CODES`). */
-    update(id: string, patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean }): Promise<UserView>
+     * `SEAT_CODES`). `{ demoPackage }` alone sets the demo marker of the user to a package name, or clears it with `null`
+     * (a superuser and a fresh proof; `invalid_target` for a superuser, a manager or a user of the first role). A role change
+     * or a superuser grant of a user with the marker to one of those is `demo_user_role` (409). */
+    update(
+        id: string,
+        patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean } | { demoPackage: string | null },
+    ): Promise<UserView>
     /** R44: deletes a user, with a fresh proof. */
     remove(id: string): Promise<void>
     /** R45: a password reset token of a user, with a fresh proof. */

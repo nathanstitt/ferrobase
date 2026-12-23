@@ -514,5 +514,7 @@ Mutation check: none (docs); a reviewer checks that each binary value of the Glo
 
 Ruled by the controller (2026-12-23): `origin_refused` for a foreign Origin on a browser start; a seed `demo: true` may omit `password` (no password, not a pending invite, `package_made_at`); events `user.demo_set` / `user.demo_cleared` {package}; `user.created` {package, email}; the two D10 manager entries; D1, D2, D3, D4, D7, D8, D9.
 
-Not ruled yet:
-1. The manager view of `user.demo_set` / `user.demo_cleared`: the plan keeps them superuser-only (D10). A manager already reads `users.demo_package` itself (`userOrManager`), so `("user.demo_set", &["package"])` and `("user.demo_cleared", &["package"])` would show nothing new.
+Ruled later (2026-12-23, controller):
+1. The manager view of `user.demo_set` / `user.demo_cleared`: superuser only, as D10 has it (fail closed; a manager sees less). A manager already reads `users.demo_package` itself (`userOrManager`), so `("user.demo_set", &["package"])` and `("user.demo_cleared", &["package"])` would show nothing new.
+
+Not ruled yet: none.
