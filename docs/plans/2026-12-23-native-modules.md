@@ -122,7 +122,7 @@ class FilesError extends Error { code: 'InvalidName' | 'InvalidPath' | 'Exists' 
 - The exports map gets `"./files": { "react-native": "./src/files.native.ts", "default": "./src/files.ts" }`.
 
 ### Generator (`pnpm --dir native run new-module <Name> [--package <dir>]`)
-Runs `check-nitro` first; refuses a name that is not PascalCase ASCII, or that exists. Writes the spec, Kotlin and Swift stubs that compile and reject each call with `Unsupported`, the `nitro.json` autolinking entry, the getter in `src/index.ts`, a client stub pair, a fixture page and a Maestro flow stub; then runs nitrogen from `codegen/`. `--check` mode runs nitrogen into a private tempdir and compares with `nitrogen/generated` (CI).
+Runs `check-nitro` first; refuses a name that is not PascalCase ASCII, or that exists. Writes the spec, Kotlin and Swift stubs that compile and reject each call with `Unsupported`, the `nitro.json` autolinking entry, the getter in `src/index.ts` (the client's `files.native.ts` wraps the getters by hand; the generator writes no client file), a fixture page and a Maestro flow stub; then runs nitrogen from `codegen/`. `--check` mode runs nitrogen into a private tempdir and compares with `nitrogen/generated` (CI).
 
 ### e2e-native
 - Fixture: `@ferrobase/native: link:../../native`; pages `files` (download and save controls, results in text that Maestro reads).
