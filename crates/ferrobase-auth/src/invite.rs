@@ -283,8 +283,10 @@ impl Auth {
                 Ok(issued)
             })
             .map_err(|error| refusal.or(error, storage))?;
-        if let Some(to) = to {
-            self.send_invite(&to, Some(&view.name), &issued);
+        match to {
+            Some(to) => self.send_invite(&to, Some(&view.name), &issued),
+            None if send.send_mail => self.drop_mail(None, MailKind::Invite, crate::mail::DropReason::UnknownTarget),
+            None => {}
         }
         Ok(issued)
     }
@@ -432,13 +434,15 @@ impl Auth {
             self.throttle.check(LimitClass::M, &ThrottleKey::Name(key))
         });
         if limited.is_err() {
-            self.drop_mail(to.map(names::normal), kind, crate::mail::DropReason::Throttled);
+            self.drop_mail(to.map(str::to_string), kind, crate::mail::DropReason::Throttled);
         }
         limited
     }
 
-    /// Notes to the mailer a mail of `kind` to `to` that is not sent for `reason` (plan test-e2e, Task 5c).
+    /// Notes to the mailer a mail of `kind` to `to` that is not sent for `reason` (plan test-e2e, Task 5c). The note
+    /// holds the normal form of `to`, whatever the caller gives.
     pub(crate) fn drop_mail(&self, to: Option<String>, kind: crate::mail::MailKind, reason: crate::mail::DropReason) {
+        let to = to.as_deref().map(names::normal);
         self.mailer.dropped(crate::mail::DroppedMail { to, kind, reason });
     }
 

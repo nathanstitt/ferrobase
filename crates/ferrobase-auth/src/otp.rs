@@ -178,6 +178,10 @@ impl Auth {
             let row = OtpRow { otp_id: &otp_id, name_form: form.as_deref(), name_key, expires_at };
             if let Err(error) = auth.otp_for_address(mail_to.as_deref(), &row) {
                 tracing::warn!(code = error.code, "an OTP request failed");
+                // A request with no address that a mail may go to has its note already: class M or no valid address.
+                if let Some(to) = mail_to {
+                    auth.drop_mail(Some(to), crate::mail::MailKind::Otp, crate::mail::DropReason::Failed);
+                }
             }
         });
         Ok((issued, receiver))

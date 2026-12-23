@@ -615,6 +615,7 @@ impl Auth {
             auth.reset_lookup_step();
             if let Err(error) = auth.reset_for_address(&email, &source) {
                 tracing::warn!(code = error.code, "a reset request failed");
+                auth.drop_mail(Some(email), MailKind::Reset, crate::mail::DropReason::Failed);
             }
         })
     }
@@ -791,9 +792,13 @@ impl Auth {
                 Ok(issued)
             })
             .map_err(|error| refusal.or(error, storage))?;
-        if let Some(to) = to {
-            let name = self.name_of(user);
-            self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
+        match to {
+            Some(to) => {
+                let name = self.name_of(user);
+                self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
+            }
+            None if send.send_mail => self.drop_mail(None, MailKind::Reset, crate::mail::DropReason::UnknownTarget),
+            None => {}
         }
         Ok(issued)
     }
