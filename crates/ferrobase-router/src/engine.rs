@@ -81,7 +81,7 @@ fn lock(table: &Mutex<Table>) -> MutexGuard<'_, Table> {
 
 /// An error of a blocking step that did not end.
 fn joined<T>(result: Result<Result<T, PrivError>, tokio::task::JoinError>) -> Result<T, PrivError> {
-    result.unwrap_or(Err(PrivError::Code(Code::Io)))
+    result.unwrap_or(Err(PrivError::io_step("a blocking step that did not end")))
 }
 
 impl Engine {
@@ -220,7 +220,7 @@ impl Engine {
                     tracing::warn!(error = %error, "the cgroup of a child cannot be made");
                     on_free();
                     on_exit();
-                    return Err(PrivError::Code(Code::Io));
+                    return Err(PrivError::io("make the cgroup of a child", &error));
                 }
             },
             _ => None,
@@ -416,7 +416,7 @@ impl Engine {
 /// `io`, with one `warn` line that names the op and the error of the system.
 fn io_code(op: &'static str, error: &io::Error) -> PrivError {
     tracing::warn!(op, error = %error, "a step of the helper failed");
-    PrivError::Code(Code::Io)
+    PrivError::io(op, error)
 }
 
 /// The most names that [`moved_out`] tries.

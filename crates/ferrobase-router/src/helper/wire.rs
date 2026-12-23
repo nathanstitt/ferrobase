@@ -13,7 +13,7 @@ use crate::{
     child::Sig,
     forms::SpawnForm,
     lines::Stream,
-    privileged::Code,
+    privileged::{Code, IoCause},
     uids::{GivePlan, GiveTarget, Owner},
 };
 
@@ -172,6 +172,9 @@ pub enum Answer {
     Error {
         /// The code.
         code: Code,
+        /// The cause of an `io` refusal (the root-run fix): its step and its error number, never a path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<IoCause>,
     },
     /// The helper still works on the request of a control connection (ruling R-final-HB): it sends one every
     /// [`PROGRESS_EVERY`] until the answer. It is never the answer itself.

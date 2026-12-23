@@ -3,7 +3,7 @@
 //! Linux); [`Privileged::Helper`] sends each step to the root helper over `<root>/helper/helper.sock`. The logic of the
 //! router is the same in both modes.
 use std::{
-    io,
+    fmt, io,
     os::{fd::OwnedFd, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -73,12 +73,40 @@ impl Code {
     }
 }
 
+/// The cause of an `io` refusal: the fixed name of the step that failed and the error number of the system (root-run
+/// fix: a failure as root must explain itself). It holds no path and no value (checklist 67), so it can go to the router
+/// and into its logs. A helper that sends no cause gives an empty step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoCause {
+    /// The fixed name of the step.
+    pub step: String,
+    /// The error number of the system, when the step had one.
+    pub errno: Option<i32>,
+}
+
+impl fmt::Display for IoCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("io")?;
+        if !self.step.is_empty() {
+            write!(f, ": the step {} failed", self.step)?;
+        }
+        if let Some(errno) = self.errno {
+            write!(f, ": {}", std::io::Error::from_raw_os_error(errno))?;
+        }
+        Ok(())
+    }
+}
+
 /// An error of a privileged step. No variant holds a value of `set`, of the env or of a line.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PrivError {
-    /// A refusal with its fixed code.
+    /// A refusal with its fixed code (never `io`: that is [`PrivError::Io`]).
     #[error("{}", .0.as_str())]
     Code(Code),
+    /// An error of the system: the code `io`, with its cause.
+    #[error("{0}")]
+    Io(IoCause),
     /// The helper is not reachable, closed the connection, or sent a frame that is not valid.
     #[error("the root helper: {0}")]
     Lost(String),
@@ -91,6 +119,30 @@ pub enum PrivError {
     /// The `Hello` of the helper names another value of one of the six fields (ruling 37).
     #[error("the root helper has another {0} than the router")]
     HelloMismatch(&'static str),
+}
+
+impl PrivError {
+    /// An `io` error of the step `step` with the error number of `error` (never its text, which may name a path).
+    #[must_use]
+    pub fn io(step: &'static str, error: &io::Error) -> PrivError {
+        PrivError::Io(IoCause { step: step.to_string(), errno: error.raw_os_error() })
+    }
+
+    /// An `io` error of the step `step` that has no error of the system.
+    #[must_use]
+    pub fn io_step(step: &'static str) -> PrivError {
+        PrivError::Io(IoCause { step: step.to_string(), errno: None })
+    }
+
+    /// The fixed code of a refusal (`io` for [`PrivError::Io`]); `None` for an error of the connection or the hello.
+    #[must_use]
+    pub fn code(&self) -> Option<Code> {
+        match self {
+            PrivError::Code(code) => Some(*code),
+            PrivError::Io(_) => Some(Code::Io),
+            _ => None,
+        }
+    }
 }
 
 /// The id of a child that a [`Privileged`] gave: a number of its session, never a pid (ruling 38), with the
@@ -362,7 +414,8 @@ pub const HELPER_WAIT: Duration = Duration::from_secs(30);
 /// The error of an answer of another kind than the request needs.
 fn unexpected(answer: &Answer) -> PrivError {
     match answer {
-        Answer::Error { code } => PrivError::Code(*code),
+        Answer::Error { code: Code::Io, cause } => PrivError::Io(cause.clone().unwrap_or_default()),
+        Answer::Error { code, .. } => PrivError::Code(*code),
         other => PrivError::Lost(format!("an answer of another kind: {}", other.name())),
     }
 }

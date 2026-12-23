@@ -407,12 +407,33 @@ fn refused(op: &'static str, code: Code, name: &str) {
     tracing::warn!(op, code = code.as_str(), name = logged_name(name), "the helper refused a request");
 }
 
-/// The code of an error of the engine.
-fn code_of(error: &PrivError) -> Code {
+/// The code of an error of the engine, and its answer (an `io` answer carries its cause).
+fn error_answer(error: &PrivError) -> (Code, Answer) {
     match error {
-        PrivError::Code(code) => *code,
-        _ => Code::Io,
+        PrivError::Io(cause) => (Code::Io, Answer::Error { code: Code::Io, cause: Some(cause.clone()) }),
+        other => {
+            let code = other.code().unwrap_or(Code::Io);
+            (code, refusal(code))
+        }
     }
+}
+
+/// The `warn` line of a request that failed with `error` (with the cause of an `io` error: a step name and an error
+/// number, never a value), and its answer.
+fn refused_error(op: &'static str, error: &PrivError, name: &str) -> Answer {
+    let (code, reply) = error_answer(error);
+    match error {
+        PrivError::Io(cause) => {
+            tracing::warn!(op, code = code.as_str(), name = logged_name(name), cause = %cause, "the helper refused a request");
+        }
+        _ => refused(op, code, name),
+    }
+    reply
+}
+
+/// The answer of a refusal with the code `code` and no cause.
+fn refusal(code: Code) -> Answer {
+    Answer::Error { code, cause: None }
 }
 
 /// Runs the helper of `config` until the process ends: the start checks (with no test mode), the umask 077, the
@@ -607,7 +628,7 @@ async fn next_request(stream: &mut UnixStream, helper: &Helper) -> Option<Reques
         Ok(body) => body,
         Err(ReadError::TooLong(length)) => {
             tracing::warn!(op = "frame", code = "limit", length, "the helper closes a connection whose frame is over its limit");
-            let _ = answer(stream, &Answer::Error { code: Code::Limit }).await;
+            let _ = answer(stream, &refusal(Code::Limit)).await;
             return None;
         }
         Err(ReadError::Timeout) => {
@@ -627,7 +648,7 @@ async fn next_request(stream: &mut UnixStream, helper: &Helper) -> Option<Reques
         Err(_) => {
             // The text of the error of serde can quote a value of the frame: it is not logged.
             tracing::warn!(op = "frame", code = "refused", "the helper refuses a frame that is not a request and closes the connection");
-            let _ = answer(stream, &Answer::Error { code: Code::Refused }).await;
+            let _ = answer(stream, &refusal(Code::Refused)).await;
             None
         }
     }
@@ -650,7 +671,7 @@ async fn serve_connection(mut stream: UnixStream, helper: Arc<Helper>, _place: O
                 }
                 Err(code) => {
                     refused("hello", code, "");
-                    if !answer(&mut stream, &Answer::Error { code }).await {
+                    if !answer(&mut stream, &refusal(code)).await {
                         return;
                     }
                 }
@@ -660,16 +681,16 @@ async fn serve_connection(mut stream: UnixStream, helper: Arc<Helper>, _place: O
                     run_child(stream, &helper, child, started).await;
                     return;
                 }
-                Err(code) => {
-                    refused("spawn", code, form.name());
-                    if !answer(&mut stream, &Answer::Error { code }).await {
+                Err(error) => {
+                    let reply = refused_error("spawn", &error, form.name());
+                    if !answer(&mut stream, &reply).await {
                         return;
                     }
                 }
             },
             other => {
                 refused(other.name(), Code::Refused, "");
-                let _ = answer(&mut stream, &Answer::Error { code: Code::Refused }).await;
+                let _ = answer(&mut stream, &refusal(Code::Refused)).await;
                 return;
             }
         }
@@ -759,7 +780,7 @@ async fn serve_request(helper: &Helper, session: u64, request: Request) -> (Stri
             give_held(helper).await;
             let name = target.name().to_string();
             if give_faulted(helper, &target, to) {
-                (name, Err(PrivError::Code(Code::Io)))
+                (name, Err(PrivError::io_step("give (an injected fault)")))
             } else {
                 (name, helper.engine.give(target, to).await.map(|plan| Answer::Given { plan }))
             }
@@ -791,7 +812,7 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
         let op = request.name();
         if let Err(code) = admit(helper, session, false) {
             refused(op, code, "");
-            if !answer(stream, &Answer::Error { code }).await {
+            if !answer(stream, &refusal(code)).await {
                 return;
             }
             continue;
@@ -799,7 +820,7 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
         if matches!(request, Request::Spawn { .. }) {
             // A spawn goes on a connection of its own: on the control connection it is a protocol error.
             refused(op, Code::Refused, "");
-            let _ = answer(stream, &Answer::Error { code: Code::Refused }).await;
+            let _ = answer(stream, &refusal(Code::Refused)).await;
             return;
         }
         // R-final-HB: while the request runs, a progress frame goes out every `PROGRESS_EVERY`, so the router can tell
@@ -824,11 +845,7 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
                 tracing::info!(op, name = logged_name(&name), "the helper served a request");
                 reply
             }
-            Err(error) => {
-                let code = code_of(&error);
-                refused(op, code, &name);
-                Answer::Error { code }
-            }
+            Err(error) => refused_error(op, &error, &name),
         };
         if !answer(stream, &reply).await {
             return;
@@ -837,9 +854,9 @@ async fn control(stream: &mut UnixStream, helper: &Helper, session: u64) {
 }
 
 /// A `Spawn`: the session, its limits, then the start.
-fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), Code> {
-    admit(helper, session, true)?;
-    let (child, started) = helper.engine.spawn(session, form).map_err(|error| code_of(&error))?;
+fn spawn(helper: &Helper, session: u64, form: &SpawnForm) -> Result<(u64, Started), PrivError> {
+    admit(helper, session, true).map_err(PrivError::Code)?;
+    let (child, started) = helper.engine.spawn(session, form)?;
     tracing::info!(op = "spawn", kind = form.kind(), name = %form.name(), slot = ?form.slot(), child, pid = started.pid, "the helper started a child");
     Ok((child, started))
 }

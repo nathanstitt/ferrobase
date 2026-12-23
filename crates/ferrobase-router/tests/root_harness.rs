@@ -1,7 +1,108 @@
 //! The harness of the root tests of `tests/root_uid.rs`: a child that a root test starts with `Command::uid`, so that a
-//! client has another uid than the test. It is not a test: it is `#[ignore]` and outside the filter `root_uid::` of the
-//! owner's command, and it fails when it is started without its env variable.
-use tokio::net::UnixStream;
+//! client has another uid than the test. Each child is not a test: it is `#[ignore]` and outside the filter
+//! `root_uid::` of the owner's command, and it fails when it is started without its env variable. Two tests at the end
+//! run real children with the test's own uid (the twins of the harness).
+//!
+//! A child writes each line for its parent with [`harness_line`], and the parent reads them with
+//! [`HarnessChild::line`]. With `--test-threads 1` the test harness of the child writes `test <name> ... ` with no end
+//! of line before the test runs, so the first line of the child starts with that text: the tag finds the line in it.
+use std::{
+    fmt::Display,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use ferrobase_sync::test_support::HANG_GUARD;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines},
+    net::UnixStream,
+    process::ChildStdout,
+};
+
+/// The tag before each line that a child writes for its parent.
+pub const LINE_TAG: &str = "root-harness-line: ";
+
+/// Writes `line` for the parent, after [`LINE_TAG`].
+pub fn harness_line(line: impl Display) {
+    println!("{LINE_TAG}{line}");
+}
+
+/// A child of a root test (or of its twin): its process, its tagged lines and its stderr. A failure names the child's
+/// exit and its stderr, so that a root run that fails explains itself.
+pub struct HarnessChild {
+    /// The process.
+    pub child: tokio::process::Child,
+    lines: Lines<BufReader<ChildStdout>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_task: tokio::task::JoinHandle<()>,
+}
+
+impl HarnessChild {
+    /// Starts `command` with a pipe for its stdout and its stderr (a task keeps the stderr). The stdin is as the caller
+    /// set it.
+    ///
+    /// # Panics
+    ///
+    /// When the child cannot start.
+    pub fn spawn(mut command: std::process::Command) -> HarnessChild {
+        // The cwd of the test (a checkout of another user, or `/root`) is not one that the uid of the child may
+        // reach; the children need none.
+        command.current_dir("/").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn().expect("the harness child starts");
+        let lines = BufReader::new(child.stdout.take().expect("a stdout pipe")).lines();
+        let mut pipe = child.stderr.take().expect("a stderr pipe");
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&stderr);
+        let stderr_task = ferrobase_spawn::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
+                kept.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&chunk[..count]);
+            }
+        });
+        HarnessChild { child, lines, stderr, stderr_task }
+    }
+
+    /// The stderr of the child until now.
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+
+    /// The next line of the child that has [`LINE_TAG`] (the text after the tag). When the stdout of the child ends
+    /// first: an error with the exit of the child and its stderr.
+    ///
+    /// # Errors
+    ///
+    /// The text of the failure.
+    pub async fn try_line(&mut self) -> Result<String, String> {
+        loop {
+            match self.lines.next_line().await {
+                Ok(Some(line)) => {
+                    if let Some((_, text)) = line.split_once(LINE_TAG) {
+                        return Ok(text.to_string());
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => return Err(format!("the stdout of the child: {error}; its stderr:\n{}", self.stderr_text())),
+            }
+        }
+        // The stdout ended: the child ended, or closed it. Its stderr ends with it.
+        let _ = tokio::time::timeout(HANG_GUARD, &mut self.stderr_task).await;
+        let status = tokio::time::timeout(HANG_GUARD, self.child.wait()).await;
+        Err(format!("the child ended with no line ({status:?}); its stderr:\n{}", self.stderr_text()))
+    }
+
+    /// The next tagged line of the child, within [`HANG_GUARD`].
+    ///
+    /// # Panics
+    ///
+    /// With `what`, and the stderr of the child, when no line comes.
+    pub async fn line(&mut self, what: &str) -> String {
+        match tokio::time::timeout(HANG_GUARD, self.try_line()).await {
+            Ok(Ok(line)) => line,
+            Ok(Err(failure)) => panic!("{what}: {failure}"),
+            Err(_) => panic!("{what}: no line in {HANG_GUARD:?}; the stderr of the child until now:\n{}", self.stderr_text()),
+        }
+    }
+}
 
 /// The env variable of the proxy: `<listen path>\n<target path>`. The root tests set it on the `Command` of the child,
 /// never on their own process.
@@ -50,7 +151,7 @@ async fn shards_child() {
         "generation": handle.generation,
         "slot": handle.slot.map(|slot| slot.0),
     });
-    println!("{line}");
+    harness_line(line);
     std::future::pending::<()>().await;
 }
 
@@ -148,7 +249,7 @@ async fn lifecycle_child() {
             &["close", slug] => serde_json::json!({ "closed": lifecycle.close(slug).await.unwrap() }),
             other => panic!("an unknown command: {other:?}"),
         };
-        println!("{answer}");
+        harness_line(answer);
     }
 }
 
@@ -161,8 +262,54 @@ async fn proxy_child() {
     let spec = std::env::var(PROXY_ENV).expect("the proxy runs only as a child of a root test of tests/root_uid.rs");
     let (listen, target) = spec.split_once('\n').unwrap();
     let listener = tokio::net::UnixListener::bind(listen).unwrap();
-    println!("{PROXY_READY}");
+    harness_line(PROXY_READY);
     let (mut taken, _) = listener.accept().await.unwrap();
     let Ok(mut out) = UnixStream::connect(target).await else { return };
     let _ = tokio::io::copy_bidirectional(&mut taken, &mut out).await;
+}
+
+/// The twin of the proxy of the root tests, with the test's own uid (root-run fix): the parent reads the ready line of
+/// the real proxy child (whose first line starts with the text of its test harness) and its bytes reach the target and
+/// come back.
+#[tokio::test]
+async fn the_proxy_child_writes_its_ready_line_and_relays() {
+    let parent = crate::common::private_dir();
+    let listen = parent.path().join("proxy.sock");
+    let target = parent.path().join("target.sock");
+    let listener = tokio::net::UnixListener::bind(&target).unwrap();
+    let echo = ferrobase_spawn::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut asked = [0u8; 4];
+        stream.read_exact(&mut asked).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"pong").await.unwrap();
+        asked
+    });
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", PROXY_TEST, "--ignored", "--nocapture", "--test-threads", "1"])
+        .env(PROXY_ENV, format!("{}\n{}", listen.display(), target.display()))
+        .stdin(std::process::Stdio::null());
+    let mut child = HarnessChild::spawn(command);
+    assert_eq!(child.line("the proxy listens").await, PROXY_READY);
+    let mut conn = UnixStream::connect(&listen).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut conn, b"ping").await.unwrap();
+    let mut answer = [0u8; 4];
+    tokio::time::timeout(HANG_GUARD, conn.read_exact(&mut answer)).await.expect("the answer came").unwrap();
+    assert_eq!(&answer, b"pong");
+    assert_eq!(&tokio::time::timeout(HANG_GUARD, echo).await.expect("the target read").unwrap(), b"ping");
+}
+
+/// The twin of a failed child of the root tests (root-run fix): a child that ends with no line gives an error with its
+/// stderr, so a root run that fails shows why. The shards child with a `router.toml` that does not parse panics.
+#[tokio::test]
+async fn a_child_that_ends_with_no_line_shows_its_stderr() {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", SHARDS_TEST, "--ignored", "--nocapture", "--test-threads", "1"])
+        .env(SHARDS_ENV, "/nonexistent\nthis is not toml")
+        .stdin(std::process::Stdio::null());
+    let mut child = HarnessChild::spawn(command);
+    let failure = tokio::time::timeout(HANG_GUARD, child.try_line()).await.expect("the child ended").expect_err("no line");
+    assert!(failure.contains("the child ended with no line"), "{failure}");
+    assert!(failure.contains("panicked at") && failure.contains("root_harness.rs"), "the stderr of the child: {failure}");
 }

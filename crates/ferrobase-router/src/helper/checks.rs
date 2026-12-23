@@ -230,6 +230,12 @@ pub trait HelperSystem {
     ///
     /// The error of the lookup.
     fn group_members(&self, gid: u32) -> io::Result<Option<Vec<String>>>;
+    /// True when the file system of `path` is mounted with `noexec`: no program on it can start.
+    ///
+    /// # Errors
+    ///
+    /// The error of the read of the mount flags.
+    fn no_exec(&self, path: &Path) -> io::Result<bool>;
 }
 
 /// The real system.
@@ -280,6 +286,20 @@ impl HelperSystem for HostHelperSystem {
     fn group_members(&self, gid: u32) -> io::Result<Option<Vec<String>>> {
         nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(gid)).map(|group| group.map(|group| group.mem)).map_err(io::Error::from)
     }
+
+    fn no_exec(&self, path: &Path) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let flags = nix::sys::statvfs::statvfs(path).map_err(io::Error::from)?.flags();
+            Ok(flags.contains(nix::sys::statvfs::FsFlags::ST_NOEXEC))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // The helper runs on Linux only (the first start check).
+            let _ = path;
+            Ok(false)
+        }
+    }
 }
 
 /// A failed start check of the helper: the text names the check.
@@ -299,7 +319,7 @@ pub fn range_last(base: u32, count: u32) -> Option<u32> {
 /// `--router-uid` nor `--router-gid`; no uid of the range has a passwd entry; `fs.protected_hardlinks` is 1; `<root>`
 /// is a directory of root with the mode 0711 (or is absent, and its parent is a directory of root with no write bit for
 /// group or others); `--ferrobase-bin` is an absolute path to a regular file of root with no write bit for group or
-/// others, and so is each parent directory; `--cgroup-root` is given (ruling R-3b-1: without a cgroup a process can
+/// others, and so is each parent directory, on a mount with no `noexec`; `--cgroup-root` is given (ruling R-3b-1: without a cgroup a process can
 /// leave its process group with `setsid` and keep the uid of a slot that is given again) and is an absolute directory
 /// whose `cgroup.subtree_control` holds `memory pids cpu`; the group `--router-gid` lists no member.
 ///
@@ -419,7 +439,12 @@ fn check_binary(binary: &Path, system: &dyn HelperSystem) -> Result<(), StartErr
     for parent in binary.ancestors().skip(1) {
         of_root(parent, facts_of(parent, system)?, FileKind::Dir)?;
     }
-    Ok(())
+    // A binary on a `noexec` mount passes each check above, and then each spawn fails with `io`.
+    match system.no_exec(binary) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(StartError(format!("--ferrobase-bin {} is on a mount with noexec: no child can start", binary.display()))),
+        Err(error) => Err(StartError(format!("cannot read the mount flags of {}: {error}", binary.display()))),
+    }
 }
 
 /// The facts of an existing directory of the top of the root that the start compares (A6).

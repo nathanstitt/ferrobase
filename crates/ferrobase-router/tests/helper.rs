@@ -1601,6 +1601,7 @@ struct FakeSystem {
     files: BTreeMap<PathBuf, FileFacts>,
     subtree: String,
     members: Vec<String>,
+    no_exec: bool,
 }
 
 impl FakeSystem {
@@ -1624,6 +1625,7 @@ impl FakeSystem {
             files,
             subtree: "cpu memory pids io\n".into(),
             members: vec![],
+            no_exec: false,
         }
     }
 }
@@ -1650,6 +1652,10 @@ impl HelperSystem for FakeSystem {
     }
     fn group_members(&self, _gid: u32) -> std::io::Result<Option<Vec<String>>> {
         Ok(Some(self.members.clone()))
+    }
+    fn no_exec(&self, path: &Path) -> std::io::Result<bool> {
+        assert_eq!(path, Path::new("/usr/local/bin/ferrobase"), "the check reads the mount of the binary");
+        Ok(self.no_exec)
     }
 }
 
@@ -1715,6 +1721,9 @@ fn h15_the_start_checks_of_the_helper() {
             system.files.insert(PathBuf::from("/usr/local"), FileFacts { uid: 0, mode: 0o757, kind: FileKind::Dir });
         }),
         ("not an absolute path", |flags, _| flags.ferrobase_bin = PathBuf::from("bin/ferrobase")),
+        // The root-run fix: a binary on a `noexec` mount (`/run` on many hosts) cannot start; the start says so, and
+        // no spawn fails later with a bare `io`.
+        ("/usr/local/bin/ferrobase is on a mount with noexec", |_, system| system.no_exec = true),
         ("does not hold cpu", |_, system| system.subtree = "memory pids\n".into()),
         // A5: the cgroup root is of root, and group and others cannot write it (the rule of the root).
         ("/sys/fs/cgroup/router belongs to the uid 5000", |_, system| {
@@ -1938,6 +1947,36 @@ async fn h16_one_interface() {
     );
 }
 
+/// The root-run fix: an `io` refusal names its step and the error number of the system, through the helper and in
+/// `Direct` mode, so a failed spawn explains itself. The binary has no exec bit: the start of the child fails with
+/// EACCES. The cause holds no path.
+#[tokio::test]
+async fn an_io_refusal_names_its_step_and_errno() {
+    use ferrobase_router::privileged::IoCause;
+    let running = Running::start(Some("echo one"), |config, _| config).await;
+    std::fs::set_permissions(&running.bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (uid, _) = own_ids();
+    let client = HelperClient::connect_as(&running.root, &test_fields(&running.bin), Expect { dir_uid: uid, peer_uid: uid }).await.unwrap();
+    let helper = Privileged::Helper(client);
+    let parent = private_dir();
+    let direct_root = parent.path().join("root");
+    for root in [&running.root, &direct_root] {
+        std::fs::create_dir_all(root.join("orgs/a/data")).unwrap();
+        std::fs::create_dir_all(root.join("orgs/a/tmp")).unwrap();
+    }
+    std::fs::create_dir_all(direct_root.join("builds")).unwrap();
+    std::fs::set_permissions(&direct_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let direct = Privileged::Direct(Direct::with(&direct_root, &running.bin, None, Arc::new(running.clock.clone())).unwrap());
+    let want = PrivError::Io(IoCause { step: "spawn".into(), errno: Some(nix::libc::EACCES) });
+    for (mode, privileged) in [("the helper", &helper), ("Direct", &direct)] {
+        let error = privileged.spawn(build_form("a", Some(1))).await.map(|_| ()).expect_err(mode);
+        assert_eq!(error, want, "{mode}");
+        let text = error.to_string();
+        assert!(text.contains("spawn") && text.contains("Permission denied"), "{mode}: {text}");
+        assert!(!text.contains(&running.bin.display().to_string()), "{mode}: no path: {text}");
+    }
+}
+
 /// R-9-UTC: a shard and a build child run with `TZ=UTC`, through the helper and in `Direct` mode: the `ferrobase` main
 /// then skips its re-exec to UTC. The fake child prints its `TZ`.
 #[tokio::test]
@@ -2041,7 +2080,7 @@ async fn k2b_a_helper_that_never_closes_does_not_hold_a_reconnect() {
     // The fake helper: the first `Hello` gets a session and its connection never closes; the next gets `busy`.
     let fake = ferrobase_spawn::spawn(async move {
         let mut held = Vec::new();
-        for answer in [hello, Answer::Error { code: Code::Busy }] {
+        for answer in [hello, Answer::Error { code: Code::Busy, cause: None }] {
             let (mut stream, _) = listener.accept().await.unwrap();
             read_frame(&mut stream, MAX_ROUTER_FRAME, None).await.unwrap();
             write_frame(&mut stream, &answer, MAX_HELPER_FRAME).await.unwrap();

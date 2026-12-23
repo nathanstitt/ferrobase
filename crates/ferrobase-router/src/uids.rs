@@ -327,7 +327,7 @@ pub const MAX_UID_RANGE: u32 = 65_536;
 fn path_error(error: &io::Error) -> PrivError {
     match error.raw_os_error() {
         Some(code) if [nix::libc::ELOOP, nix::libc::ENOTDIR, nix::libc::ENOENT].contains(&code) => PrivError::Code(Code::BadPath),
-        _ => PrivError::Code(Code::Io),
+        _ => PrivError::io("open a directory on the path", error),
     }
 }
 
@@ -342,7 +342,7 @@ pub(crate) fn reach(root: &OwnedFd, components: &[(String, Holder)], ids: &UidMa
     for (name, holder) in components {
         let parent = current.as_ref().unwrap_or(root);
         let fd = fsat::open_dir(parent, OsStr::new(name)).map_err(|error| path_error(&error))?;
-        let found = fsat::facts_of(&fd).map_err(|_| PrivError::Code(Code::Io))?;
+        let found = fsat::facts_of(&fd).map_err(|error| PrivError::io("read a directory on the path", &error))?;
         let owner_ok = match holder {
             Holder::Root => found.uid == ids.root_uid,
             Holder::Router => found.uid == ids.router_uid,
@@ -391,11 +391,13 @@ fn walk(dir: &OwnedFd, prefix: &str, ids: &UidMap, depth: usize, step: &mut Step
     if depth >= MAX_DEPTH {
         return Err(PrivError::Code(Code::BadPath));
     }
-    let names = fsat::names(dir).map_err(|_| PrivError::Code(Code::Io))?;
+    let names = fsat::names(dir).map_err(|error| PrivError::io("list a directory of the walk", &error))?;
     for name in names {
         let os_name = fsat::os(&name);
         // An entry that went during the walk is not changed.
-        let Some(found) = fsat::facts_at(dir, os_name).map_err(|_| PrivError::Code(Code::Io))? else { continue };
+        let Some(found) = fsat::facts_at(dir, os_name).map_err(|error| PrivError::io("read an entry of the walk", &error))? else {
+            continue;
+        };
         let path = if prefix.is_empty() { fsat::text_of(&name) } else { format!("{prefix}/{}", fsat::text_of(&name)) };
         if !ids.may_hold(found.uid) {
             return Err(PrivError::Code(Code::BadPath));
@@ -409,7 +411,7 @@ fn walk(dir: &OwnedFd, prefix: &str, ids: &UidMap, depth: usize, step: &mut Step
         out.push(PlanEntry { path: path.clone(), kind });
         if kind == EntryKind::Dir {
             let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
-            let opened = fsat::facts_of(&child).map_err(|_| PrivError::Code(Code::Io))?;
+            let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory of the walk", &error))?;
             // The directory that was opened is the one that was checked, not one swapped in between.
             if opened.id != found.id || !ids.may_hold(opened.uid) {
                 return Err(PrivError::Code(Code::BadPath));
@@ -429,20 +431,22 @@ fn remove_sockets(dir: &OwnedFd, ids: &UidMap, depth: usize) -> Result<(), PrivE
     if depth >= MAX_DEPTH {
         return Err(PrivError::Code(Code::BadPath));
     }
-    for name in fsat::names(dir).map_err(|_| PrivError::Code(Code::Io))? {
+    for name in fsat::names(dir).map_err(|error| PrivError::io("list a directory for its sockets", &error))? {
         let os_name = fsat::os(&name);
-        let Some(found) = fsat::facts_at(dir, os_name).map_err(|_| PrivError::Code(Code::Io))? else { continue };
+        let Some(found) = fsat::facts_at(dir, os_name).map_err(|error| PrivError::io("read an entry for its sockets", &error))? else {
+            continue;
+        };
         if !ids.may_hold(found.uid) {
             return Err(PrivError::Code(Code::BadPath));
         }
         match found.kind {
             Kind::Socket => fsat::unlink_at(dir, os_name).map_err(|error| {
                 tracing::warn!(op = "give", error = %error, "the removal of a socket failed");
-                PrivError::Code(Code::Io)
+                PrivError::io("remove a socket", &error)
             })?,
             Kind::Dir => {
                 let child = fsat::open_dir(dir, os_name).map_err(|error| path_error(&error))?;
-                let opened = fsat::facts_of(&child).map_err(|_| PrivError::Code(Code::Io))?;
+                let opened = fsat::facts_of(&child).map_err(|error| PrivError::io("read a directory for its sockets", &error))?;
                 if opened.id != found.id || !ids.may_hold(opened.uid) {
                     return Err(PrivError::Code(Code::BadPath));
                 }
@@ -487,7 +491,7 @@ pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Res
     let mut change = |dir: &OwnedFd, name: &OsStr, found: &Facts| -> Result<(), PrivError> {
         let failed = |error: io::Error| {
             tracing::warn!(op = "give", target = %target.path(), error = %error, "a change of owner failed");
-            PrivError::Code(Code::Io)
+            PrivError::io("change the owner of an entry", &error)
         };
         match found.kind {
             Kind::Dir => {
@@ -503,7 +507,7 @@ pub fn give(root: &OwnedFd, target: &GiveTarget, to: Owner, ids: &UidMap) -> Res
     walk(&top, "", ids, 0, &mut change, &mut applied)?;
     let failed = |error: io::Error| {
         tracing::warn!(op = "give", target = %target.path(), error = %error, "the change of the target failed");
-        PrivError::Code(Code::Io)
+        PrivError::io("change the owner and the mode of the target", &error)
     };
     fsat::chown_fd(&top, uid, target_gid).map_err(failed)?;
     fsat::chmod_fd(&top, mode).map_err(failed)?;

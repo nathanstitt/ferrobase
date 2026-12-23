@@ -930,7 +930,7 @@ async fn u7_a_failed_cgroup_write_stops_the_start() {
     std::fs::set_permissions(cgroups.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let error = world.shards.start(&key("/srv/apps/one"), 1).await.unwrap_err();
     std::fs::set_permissions(cgroups.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(error, SuperviseError::Privileged { source: PrivError::Code(Code::Io), .. }), "{error}");
+    assert!(matches!(error, SuperviseError::Privileged { source: PrivError::Io(_), .. }), "{error}");
     assert_eq!(world.shards.live(), 0);
     assert_eq!(std::fs::read_dir(world.path("shards")).unwrap().count(), 0, "no shard directory is left");
 }

@@ -18,7 +18,7 @@ use crate::{
     cgroup::Cgroup,
     forms::ChildSpec,
     lines::{self, ChildLine},
-    privileged::{Code, PrivError},
+    privileged::PrivError,
 };
 
 /// The time between the SIGTERM of a stop and its SIGKILL (rulings 19 and 40).
@@ -500,7 +500,7 @@ pub(crate) fn start(
             }
             on_free();
             on_exit();
-            return Err(PrivError::Code(Code::Io));
+            return Err(PrivError::io("spawn", &error));
         }
     };
     let Some(pid) = child.id() else {
@@ -508,7 +508,7 @@ pub(crate) fn start(
         tracing::warn!("a child exited before its pid was read");
         on_free();
         on_exit();
-        return Err(PrivError::Code(Code::Io));
+        return Err(PrivError::io_step("read the pid of a child"));
     };
     let added = match &cgroup {
         Some(_) if fault == Some(StartFault::CgroupProcs) => Err(std::io::Error::other("an injected fault")),
@@ -521,11 +521,13 @@ pub(crate) fn start(
         _ => None,
     };
     let (Ok(()), Some((stdout, stderr))) = (&added, pipes) else {
-        if let Err(error) = &added {
+        let failed = if let Err(error) = &added {
             tracing::warn!(error = %error, "cgroup.procs of a child cannot be written; the child is killed");
+            PrivError::io("write cgroup.procs", error)
         } else {
             tracing::warn!(pid, "a child has no pipes; it is killed");
-        }
+            PrivError::io_step("take the pipes of a child")
+        };
         // The child and what it left end before its slot is released, as after an exit.
         signal_group(pid, Signal::SIGKILL);
         let end = End { pid, cgroup, relay: None, timer, events };
@@ -533,7 +535,7 @@ pub(crate) fn start(
             let _ = child.wait().await;
             finish(end, on_exit, on_free, || {}).await;
         });
-        return Err(PrivError::Code(Code::Io));
+        return Err(failed);
     };
     let (lines_tx, lines) = mpsc::channel(LINE_ROOM);
     let (exit_tx, exit) = oneshot::channel();
