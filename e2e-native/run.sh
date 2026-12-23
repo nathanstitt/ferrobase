@@ -106,6 +106,8 @@ fail_setup() {
 # shellcheck source=lib/ios.sh
 source "$HERE/lib/$PLATFORM.sh"
 ERRORS="$ERRORS|$APP_FATAL"
+# shellcheck source=lib/device-gate.sh
+source "$HERE/lib/device-gate.sh"
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
 
@@ -225,6 +227,7 @@ case "$JAVA_RELEASE" in
 esac
 export JAVA_HOME
 platform_tools
+load_max > /dev/null || fail_setup "the load gate has no limit (see the line above)"
 for tool in node bun deno npm npx pnpm; do
     if found=$(env -i PATH=/usr/bin:/bin /bin/sh -c "command -v $tool"); then
         fail_setup "$tool is on the build PATH /usr/bin:/bin ($found): the build must run with no Node"
@@ -531,10 +534,12 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+load_gate boot || fail_setup "the load gate before the boot failed (see the line above)"
 device_start
 echo "device $DEVICE (started by this run: $STARTED_DEVICE)"
 appearance light
 orientation_prepare
+device_gate install
 install_clean "$RUN/copy"
 # The app's log is read after each step. iOS: from the simulator's log store, by `log show`, which ends by itself (no
 # line can be lost to a stream that was not yet reading, and nothing waits). Android: Maestro clears the log
@@ -593,6 +598,7 @@ step() {
     fi
     MARK=$((MARK + 1))
     [ -z "$scheme" ] || appearance "$scheme"
+    device_gate "$name"
     local began
     began=$(date +%s)
     if (cd "$RUN" && maestro_on_device test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
@@ -601,6 +607,7 @@ step() {
     else
         status=$?
         record FAIL "$name: Maestro flow $flow, exit $status: $(grep -E 'FAILED|Assertion is false|not found' "$RUN/maestro-$name.log" | head -2 | tr '\n' ' ')"
+        device_dialog_check "$name"
     fi
     read_window "$name" || return 0
     check_lines "$name" "$RUN/steps/$name.log" "line:^\\[fixture\\] mark $MARK\$" "noline:$ERRORS" "$@"
@@ -676,6 +683,7 @@ memo_steps() {
     step memo memo 1 FIXED_FIRST=1 CHANGING_FIRST=4 FIXED_SECOND=1 CHANGING_SECOND=5 -- \
         'line:^\[fixture\] memo compiled fixed=1 changing=4$' 'line:^\[fixture\] memo compiled fixed=1 changing=5$' "${same[@]}"
     [ -z "$STOPPED" ] || return 0
+    device_gate memo-off-install
     if ! install_clean "$RUN/copy-off" > "$RUN/install-off.log" 2>&1; then
         record FAIL "memo-off: the install of the copy with the compiler off failed (see $RUN/install-off.log); the run stops"
         STOPPED=1
@@ -687,6 +695,7 @@ memo_steps() {
         'line:^\[fixture\] memo compiled fixed=4 changing=4$' 'line:^\[fixture\] memo compiled fixed=6 changing=6$' "${same[@]}"
     START_LINE=$(start_line "$UPDATE_ID")
     [ -z "$STOPPED" ] || return 0
+    device_gate memo-on-install
     if ! install_clean "$RUN/copy" > "$RUN/install-on.log" 2>&1; then
         record FAIL "memo-off: the install of the copy with the compiler on failed (see $RUN/install-on.log); the run stops"
         STOPPED=1
