@@ -322,6 +322,19 @@ fn memory_growth_at_load_gives_the_memory_error() {
     }
 }
 
+/// A promise job that QuickJS drops at the memory limit leaves the top-level await of the entry module pending with no
+/// job left. The load reached the memory limit, so it fails with the memory error, not as a module that never loads.
+/// The control case fills the memory the same way and resolves nothing: it never loads, so the memory error comes
+/// from the dropped job.
+#[test]
+fn a_promise_job_dropped_at_the_memory_limit_fails_the_load_with_the_memory_error() {
+    let settings = RuntimeSettings { memory_bytes: 16 * 1024 * 1024, ..untimed() };
+    let pending = load_error_with(&crate::support::dropped_job(false), &settings);
+    assert!(matches!(&pending, LoadError::Bundle(message) if message.contains("nothing resolves")), "{pending:?}");
+    let error = load_error_with(&crate::support::dropped_job(true), &settings);
+    assert!(matches!(error, LoadError::MemoryLimit { bytes } if bytes == 16 * 1024 * 1024), "{error:?}");
+}
+
 /// Runs `name` of this test binary in a child process with `FERROBASE_CHILD` set, and returns its output.
 /// A child that aborts fails the parent's assertion; it does not take the test binary down.
 fn in_child(name: &str) -> std::process::Output {

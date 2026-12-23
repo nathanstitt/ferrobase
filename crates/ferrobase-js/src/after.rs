@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, Commit, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue};
+use ferrobase_data::{
+    CollectionName, Commit, HookAuthority, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue, WriteSource,
+};
 use serde_json::{Map, Value, json};
 
 use tracing::Instrument;
@@ -46,8 +48,14 @@ pub(crate) struct AfterRun {
     pub seq: u64,
     /// The user of the commit: the `user` of the hook's context.
     pub user: Option<User>,
+    /// How the write of the commit ran (`Commit::authority`): the `authority` of the hook's context.
+    pub authority: HookAuthority,
+    /// Where the write at depth 0 of the commit came from (the source of `Commit::origin`): the `origin` of the hook's
+    /// context. Never `Hook`: a commit is of a write at depth 0.
+    pub source: WriteSource,
     /// The origin of the run: the commit's, one level deeper, with the collection of the change added to its chain,
     /// and no caller: the writes of an `after` hook have full authority, and their hooks get `user` = `null` (spec 9.2).
+    /// Its source is `Server`: the run is a new transaction of server code.
     pub origin: Origin,
 }
 
@@ -213,11 +221,13 @@ pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit:
         // The run's writes carry the impersonation mark of the commit (ruling 3 of the merge of 3a into 1c): an
         // impersonation write leaves a record of its actor on each commit that it causes.
         // No caller, the kind `system` and no named actor: an `after` run acts for no user (its code may name one with
-        // `db.withActor`).
+        // `db.withActor`). The source `Server`: the run is a new transaction of server code, not a write inside the
+        // transaction of the commit, though its depth is greater than 0.
         let run_origin = Origin {
             depth: origin.depth.saturating_add(1),
             chain,
             mark: origin.mark.clone(),
+            source: WriteSource::Server,
             ..Origin::new(origin.request_id.clone(), None)
         };
         for &index in indexes {
@@ -230,6 +240,8 @@ pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit:
                 old: old.clone(),
                 seq: commit.seq,
                 user: origin.caller.clone(),
+                authority: commit.authority,
+                source: origin.source,
                 origin: run_origin.clone(),
             });
         }
@@ -381,6 +393,8 @@ pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: C
         old: None,
         seq: 0,
         user: None,
+        authority: HookAuthority::Full,
+        source: WriteSource::Server,
         origin,
     };
     let number = run.generation.number;
@@ -538,8 +552,8 @@ pub(crate) fn stack_of(error: &CallError) -> &str {
     }
 }
 
-/// The context of the run as JSON text: `record`, `old` (for an update), `user` and `seq` (spec 9.4); the engine adds
-/// `db`.
+/// The context of the run as JSON text: `record`, `old` (for an update), `user`, `authority`, `origin` and `seq` (spec
+/// 9.4); the engine adds `db`.
 fn input_text(run: &AfterRun) -> Result<String, serde_json::Error> {
     let mut context = Map::new();
     context.insert("record".to_string(), serde_json::to_value(&run.record)?);
@@ -548,6 +562,8 @@ fn input_text(run: &AfterRun) -> Result<String, serde_json::Error> {
     }
     let user = run.user.as_ref().map_or(Value::Null, crate::lease::user_value);
     context.insert("user".to_string(), user);
+    context.insert("authority".to_string(), Value::String(crate::lease::authority_text(run.authority)?.to_string()));
+    context.insert("origin".to_string(), Value::String(crate::lease::source_text(run.source)?.to_string()));
     context.insert("seq".to_string(), json!(run.seq));
     serde_json::to_string(&Value::Object(context))
 }

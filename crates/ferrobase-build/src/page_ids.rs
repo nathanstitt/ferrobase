@@ -8,7 +8,7 @@
 //! names an existing file of the app, or is the name of another id. The page uses the ids only as keys of its module
 //! table and sends none back, so one consistent name for each id is enough. A [`PageNames`] table is shared by the
 //! engines of a session, so a patch names a module as the first build did.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -65,10 +65,18 @@ pub(crate) fn page_module_id(id: &str, app: &Path, names: &PageNames) -> String 
 /// (`require('../runtimes')`) names no file from the app. Spaces after a literal give it the length of the old one in
 /// UTF-16 units (the columns of a source map), so no column after it moves; a made-up name is never longer.
 pub(crate) fn page_module_ids(code: &str, app: &Path, names: &PageNames) -> String {
+    page_module_ids_with(code, app, names, &mut is_outside_file)
+}
+
+/// [`page_module_ids`] with `outside` as the check of an id (a test counts the checks).
+fn page_module_ids_with(code: &str, app: &Path, names: &PageNames, outside: &mut impl FnMut(&Path, &str) -> bool) -> String {
     if !code.contains("../") {
         return code.to_string();
     }
     let mut out = String::with_capacity(code.len());
+    // The code names each module several times (its graph entry, its factory, its region lines), and each check reads the
+    // file system: one check for each distinct id in the call. A sample of a native dev change under load found most of the task in those reads (Task 8c).
+    let mut checked: HashMap<&str, bool> = HashMap::new();
     // `code[..done]` is in `out`.
     let mut done = 0;
     let mut from = 0;
@@ -79,7 +87,7 @@ pub(crate) fn page_module_ids(code: &str, app: &Path, names: &PageNames) -> Stri
         let id = &code[start..end];
         // A lazy proxy id has a query (`?rolldown-lazy=1`): the file is named, and the query stays.
         let (file, query) = id.split_once('?').map_or((id, None), |(file, query)| (file, Some(query)));
-        if !is_outside_file(app, file) {
+        if !*checked.entry(file).or_insert_with(|| outside(app, file)) {
             continue;
         }
         let name = match query {
@@ -173,6 +181,32 @@ mod tests {
         let out = page_module_ids("[\"../node_modules/x/a.js\"]", &app, &names);
         assert!(out.starts_with("[\"@m/0\""), "{out}");
         assert_eq!(out.len(), "[\"../node_modules/x/a.js\"]".len());
+    }
+
+    /// Task 8c, round 2: the code of a build names each module several times (`registerGraph`, `registerFactory`, the
+    /// region lines), and each check of an id reads the file system. One call checks each distinct id once.
+    #[test]
+    fn one_call_checks_each_distinct_id_once() {
+        let root = ferrobase_testlog::private_tempdir();
+        let root = root.path().canonicalize().unwrap();
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a.ts"), "").unwrap();
+        let code = format!(
+            "{}//#region ../notes/a.ts\ny('../notes/a.ts?rolldown-lazy=1');\nz('../gone.ts', '../gone.ts');\n",
+            "r('../notes/a.ts');\n".repeat(5)
+        );
+        let mut checked: Vec<String> = Vec::new();
+        let names = PageNames::default();
+        let counted = page_module_ids_with(&code, &app, &names, &mut |app: &Path, id: &str| {
+            checked.push(id.to_string());
+            is_outside_file(app, id)
+        });
+        checked.sort();
+        assert_eq!(checked, ["../gone.ts", "../notes/a.ts"], "one check for each distinct id");
+        assert_eq!(counted, page_module_ids(&code, &app, &PageNames::default()), "the checks do not change the result");
+        assert!(!counted.contains("../notes") && counted.contains("'../gone.ts', '../gone.ts'"), "{counted}");
     }
 
     /// The plain `// <id>` line that heads a lazy proxy module, with its query, gets the page name and keeps the query.

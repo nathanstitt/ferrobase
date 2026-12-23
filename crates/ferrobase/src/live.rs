@@ -319,12 +319,12 @@ impl ServerCode for LiveCode {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        request_id: &str,
+        origin: &ferrobase_data::Origin,
         ops: &[Op],
         old: &[Option<Row>],
     ) -> Result<(), WriteError> {
         match self.0.upgrade() {
-            Some(live) => live.current().pool.guard(session, user, request_id, ops, old),
+            Some(live) => live.current().pool.guard(session, user, origin, ops, old),
             None => Err(WriteError::Busy),
         }
     }

@@ -1,5 +1,7 @@
-import { files, hooks, jobs, registries, reject, rpc, type Tx } from 'ferrobase:server'
+import { files, hooks, jobs, registries, reject, routes, rpc, type Tx } from 'ferrobase:server'
 import { and, eq, gt } from '@ferrobase/client/filter'
+// A pure module of the required peer `notes`, from the `exports` of its `package.json` (spec 14.4).
+import { normalizeEmoji } from '@ferrobase-example/notes/lib/emoji/normalize'
 import { fields } from './ferrobase-fields'
 
 const item = fields['drive/items']
@@ -122,6 +124,19 @@ hooks.beforeCommit('drive/items', async ({ changes }) => {
         await jobs.enqueue('drive-mark', { folder: record.id, from, after: null })
     }
 })
+
+// A public route that reads no data: the canonical form of an emoji by the rules of `notes`, so that a reaction to a file
+// and a reaction to a note have one form. `{"value": "❤"}` gives `{"emoji": "❤️"}`; text that is not an emoji of the
+// table gives `{"emoji": null}`.
+routes.post(
+    '/emoji',
+    async (request) => {
+        const body: unknown = await request.json().catch(() => null)
+        const value = typeof body === 'object' && body !== null && 'value' in body ? body.value : null
+        return Response.json({ emoji: typeof value === 'string' ? normalizeEmoji(value) : null })
+    },
+    { public: true }
+)
 
 // The sizes of the files of the rows `ids` that the caller reads, for the web screen: a row holds only the id of its
 // file. A row that the caller does not read, a folder and a row with no file are left out.

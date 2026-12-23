@@ -856,6 +856,25 @@ async fn a_claim_after_the_stop_of_the_writer_is_not_an_error() {
     assert!(stopped.iter().all(|event| event.level == tracing::Level::DEBUG), "{stopped:?}");
 }
 
+/// `Jobs::running` counts the runs of claimed jobs only: a claim that is in flight and finds no due job (the runner
+/// claims at each wake, here the enqueue of a job that is not due) is no run. `idle` still waits for that claim. The
+/// failure that this test pins: a wake of the runner after `idle` made `running` 1 with no job (main CI,
+/// `jobs_follow_the_current_pool`). Mutation: `running` reads the count of the claims → 1 while the claim is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_finds_no_due_job_is_no_run() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.idle().await;
+    let (held, go) = server.db.hold_next_write_for_tests("jobs");
+    server.enqueue_after("record", "{}", 60_000);
+    tokio::time::timeout(HANG_GUARD, held).await.unwrap_or_else(|_| panic!("the wake gave no claim")).unwrap();
+    assert_eq!(server.jobs.running(), 0, "a claim in flight is no run");
+    drop(go);
+    server.idle().await;
+    server.advance(ms(60_000));
+    server.idle().await;
+    assert_eq!((server.runs(), server.jobs.running()), (1, 0));
+}
+
 /// Q5 (review of Task 3): a job whose promise nothing can resolve is a failed attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn q5_never_ends_is_a_failed_attempt() {
