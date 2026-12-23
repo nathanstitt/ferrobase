@@ -38,6 +38,7 @@ mod tls;
 
 // The test files.
 mod auth_cli;
+mod auth_events_call;
 mod authority_property;
 mod backup_cli;
 mod backup_keys;
