@@ -494,14 +494,6 @@ impl Shared {
         generations.push(Arc::downgrade(generation));
     }
 
-    /// Counts a thread that the watchdog abandoned, then wakes each wait for the counts. The count is a change of the
-    /// pool of its own: a wait that woke at the take-out of the thread and read the count before it would wait for one
-    /// more change, which may never come.
-    pub(crate) fn count_abandoned(&self) {
-        self.threads.count_abandoned();
-        self.changes.bump();
-    }
-
     /// Counts one hold on `generation` (`Generation::holds`).
     pub(crate) fn hold(generation: &Generation) {
         generation.holds.fetch_add(1, Ordering::SeqCst);

@@ -676,10 +676,12 @@ impl Threads {
         self.state().slots.iter().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (slot, thread))).collect()
     }
 
-    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread). Call it through
-    /// `Shared::count_abandoned`, which also wakes the waits for the counts.
-    pub(crate) fn count_abandoned(&self) {
+    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread), then wakes each wait for the
+    /// counts through `changes`. The count is a change of the pool of its own: a wait that woke at the take-out of the
+    /// thread and read the count before it would wait for one more change, which may never come.
+    pub(crate) fn count_abandoned(&self, changes: &crate::queue::Changes) {
         self.state().abandoned += 1;
+        changes.bump();
     }
 
     /// Closes the shared threads at the drop of the pool: each wait for a place ends, and each thread is given back for
@@ -1075,7 +1077,7 @@ pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<Share
 /// The watchdog found the shared thread of `slot` stuck in a turn of the call `running`.
 pub(crate) fn abandon(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThread>, running: u64) {
     *thread.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(ThreadEnd::Abandoned { running });
-    shared.count_abandoned();
+    shared.threads.count_abandoned(&shared.changes);
     thread_ended(shared, slot, thread, "thread_abandoned");
 }
 

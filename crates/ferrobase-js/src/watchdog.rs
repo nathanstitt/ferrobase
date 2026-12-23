@@ -114,7 +114,7 @@ async fn watch(shared: &Arc<Shared>) {
                 if let Some(taken) = shared.queue.take_out(slot, &thread) {
                     #[cfg(feature = "test-support")]
                     pause_at(shared, "taken out");
-                    shared.count_abandoned();
+                    shared.threads.count_abandoned(&shared.changes);
                     #[cfg(feature = "test-support")]
                     pause_at(shared, "counted");
                     tracing::warn!(kind = "write", slot, "a write runtime is stuck in a turn past its end; the pool abandons its thread");
