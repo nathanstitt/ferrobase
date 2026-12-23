@@ -91,17 +91,25 @@ impl SessionsGrant {
     pub fn role_problem(&self, roles: &[String], manager_roles: &[String], first_role: &str) -> Option<String> {
         for role in &self.start {
             if !roles.contains(role) {
-                return Some(format!("the role {role} of sessions.start is not in auth.roles"));
+                return Some(format!(
+                    "the role {role} of sessions.start is not in auth.roles: add it to auth.roles, or change sessions.start in the manifest"
+                ));
             }
             if manager_roles.contains(role) {
-                return Some(format!("the role {role} of sessions.start is a manager role (auth.managerRoles)"));
+                return Some(format!(
+                    "the role {role} of sessions.start is a manager role: take it out of auth.managerRoles, or change sessions.start in the manifest"
+                ));
             }
             if role == first_role {
-                return Some(format!("the role {role} of sessions.start is the first role (auth.firstRole)"));
+                return Some(format!(
+                    "the role {role} of sessions.start is the role of the first user: set auth.firstRole to another role of auth.roles, or change sessions.start in the manifest"
+                ));
             }
         }
         match &self.create {
-            Some(create) if !self.start.contains(create) => Some(format!("the role {create} of sessions.create is not in sessions.start")),
+            Some(create) if !self.start.contains(create) => {
+                Some(format!("the role {create} of sessions.create is not in sessions.start: change the manifest"))
+            }
             _ => None,
         }
     }

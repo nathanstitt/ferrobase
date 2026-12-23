@@ -241,6 +241,12 @@ impl OpRefused {
         OpRefused { code: code.to_string(), message: message.into(), details: Vec::new() }
     }
 
+    /// The refusal `code` whose one detail is its message.
+    #[must_use]
+    pub fn with_detail(code: &str, message: String) -> OpRefused {
+        OpRefused { code: code.to_string(), details: vec![message.clone()], message }
+    }
+
     /// A refusal of a text that starts with its code (`code: message`), as the errors of a load give it; `fallback` when
     /// the text has no code.
     #[must_use]

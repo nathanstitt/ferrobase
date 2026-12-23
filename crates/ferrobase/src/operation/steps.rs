@@ -807,7 +807,7 @@ async fn plan_inner(
     // The bundle of the new set carries the grants after the operation (ruling 33 of plan 4f).
     new_app.set_grants(&plan.new_grants);
     // The grants in force of the whole new set, the packages of the app with them.
-    new_app.check_session_grants(&dir.auth).map_err(|message| OpRefused::new("grant_invalid", message))?;
+    new_app.check_session_grants(&dir.auth).map_err(|message| OpRefused::with_detail("grant_invalid", message))?;
     crate::rust_runtime::check_paths(&new_app).map_err(|error| OpRefused::of_text(&format!("{error:#}"), "path_conflict"))?;
     let package_settings = crate::package_settings::resolve_package_settings(&new_app, &dir.layers, &mut dir.registry)
         .map_err(|error| OpRefused::of_text(&format!("{error:#}"), "package_setting_invalid"))?;

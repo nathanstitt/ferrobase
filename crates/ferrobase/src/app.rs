@@ -918,10 +918,10 @@ impl App {
         })
     }
 
-    /// The text of [`App::session_grant_problem`] for a refusal: `<package>: <text>`.
+    /// [`App::session_grant_problem`] as a result. The caller makes the `grant_invalid` refusal of the text.
     ///
     /// # Errors
-    /// `grant_invalid` and that text, when a bound is broken.
+    /// The text `<package>: <text>`, when a bound is broken.
     pub fn check_session_grants(&self, auth: &ferrobase_auth::settings::AuthSettings) -> Result<(), String> {
         match self.session_grant_problem(auth) {
             Some((package, text)) => Err(format!("{package}: {text}")),

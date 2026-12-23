@@ -363,19 +363,98 @@ async fn check_grants(fixture: &Arc<Fixture>) {
     assert_eq!(fixture.grants_op_async(&["grants", "ghost"]).await.refused(), "package_not_installed");
 }
 
+/// `<data>/ferrobase.toml` with the roles `owner, admin, member, guest`, the first role `owner` and the manager roles
+/// `managers` (a TOML list body).
+fn write_roles(data: &Path, managers: &str) {
+    let settings = data.join("ferrobase.toml");
+    let text =
+        format!("[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [{managers}]\nfirstRole = \"owner\"\n");
+    std::fs::write(&settings, text).unwrap();
+    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// `package grant <pkg>:sessions` checks the role bounds of the settings, with no server and on a running server: after a
+/// revoke, `guest` becomes a manager role, and the grant of `start: [member, guest]` is `grant_invalid` and writes
+/// nothing. The start passes, because the revoked grant is not in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sessions_grant_checks_the_role_bounds() {
+    let fixture = Arc::new(Fixture::new());
+    copy_dir(&Path::new(FIXTURE).join("sessioner-1.0.0"), &fixture.root.path().join("sessioner-1.0.0"));
+    write_roles(fixture.data(), "\"admin\"");
+    drop(start_once(&fixture));
+    fixture.op(&["install", &fixture.spec("sessioner-1.0.0"), "--grant", "sessioner:sessions"]).done();
+    fixture.grants_op_async(&["revoke", "sessioner:sessions"]).await.ok();
+    write_roles(fixture.data(), "\"admin\", \"guest\"");
+    let before = fixture.rows();
+
+    let check = |run: Run| {
+        let value = run.json();
+        assert_eq!((run.code, value["code"].as_str()), (Some(1), Some("grant_invalid")), "{}\n{}", run.stdout, run.stderr);
+        let detail = value["details"][0].as_str().unwrap_or_default().to_owned();
+        assert!(detail.contains("sessioner") && detail.contains("guest") && detail.contains("auth.managerRoles"), "{value}");
+    };
+    check(fixture.grants_op_async(&["grant", "sessioner:sessions"]).await);
+    assert_eq!(fixture.rows(), before, "with no server: a refusal writes nothing");
+
+    let serving = fixture.serving(&[]);
+    check(fixture.grants_op_async(&["grant", "sessioner:sessions"]).await);
+    assert_eq!(fixture.rows(), before, "on a running server: a refusal writes nothing");
+    drop(serving);
+
+    // The twin: with the first settings the grant passes.
+    write_roles(fixture.data(), "\"admin\"");
+    fixture.grants_op_async(&["grant", "sessioner:sessions"]).await.ok();
+    assert_ne!(fixture.rows(), before);
+}
+
+/// A `SIGHUP` reload of a manifest whose `sessions` breaks a role bound is refused with `grant_invalid`; the running build
+/// serves.
+#[test]
+fn a_reload_refuses_a_bad_sessions_ask() {
+    let fixture = Fixture::new();
+    write_roles(fixture.data(), "\"admin\"");
+    let mut serving = fixture.serving(&[]);
+    let manifest = fixture.app().join("packages/plain/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed =
+        text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sessions: { start: ['admin'] } },");
+    assert_ne!(text, changed, "the manifest of the fixture changed");
+    std::fs::write(&manifest, changed).unwrap();
+    serving.sighup();
+    let line = serving.wait_line(reload_end);
+    assert!(line.contains("event=\"reload_failed\"") && line.contains("grant_invalid"), "{line}");
+    assert!(line.contains("plain") && line.contains("auth.managerRoles"), "{line}");
+    drop(serving);
+}
+
+/// A `dev` start whose app package asks for a manager role in `sessions` stops with `grant_invalid`.
+#[test]
+fn dev_refuses_a_bad_sessions_ask() {
+    let (dir, app, data) = dev_server::dev_copy();
+    copy_dir(&Path::new(FIXTURE).join("packages/plain"), &app.join("packages/plain"));
+    let manifest = app.join("packages/plain/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed =
+        text.replace("server: 'server/index.ts',", "server: 'server/index.ts',\n    capabilities: { sessions: { start: ['admin'] } },");
+    assert_ne!(text, changed, "the manifest of the fixture changed");
+    std::fs::write(&manifest, changed).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    write_roles(&data, "\"admin\"");
+    let refused = exit_output(&mut dev_server::dev_command(&app, &data));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_ne!(refused.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("grant_invalid") && stderr.contains("plain"), "{stderr}");
+    drop(dir);
+}
+
 /// The grant listing has a `sessions` line with its asked value, for a package of the app and for an operator package;
 /// the JSON has the same values.
 #[test]
 fn the_listing_shows_sessions() {
     let fixture = Fixture::new();
     copy_dir(&Path::new(FIXTURE).join("sessioner-1.0.0"), &fixture.root.path().join("sessioner-1.0.0"));
-    let settings = fixture.data().join("ferrobase.toml");
-    std::fs::write(
-        &settings,
-        "[auth]\nroles = [\"owner\", \"admin\", \"member\", \"guest\"]\nmanagerRoles = [\"admin\"]\nfirstRole = \"owner\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&settings, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    write_roles(fixture.data(), "\"admin\"");
     let manifest = fixture.app().join("packages/plain/manifest.ts");
     let text = std::fs::read_to_string(&manifest).unwrap();
     let changed =

@@ -89,6 +89,14 @@ fn role_problem_names_each_bound() {
     let create = problem(sessions(&["member"], Some("guest"), None)).expect("guest is not in start");
     assert!(create.contains("guest") && create.contains("sessions.create"), "{create}");
     assert_eq!(problem(sessions(&["member", "guest"], Some("guest"), None)), None);
+    // Each text names the settings that an operator can change.
+    assert!(first.contains("set auth.firstRole"), "{first}");
+    assert!(manager.contains("take it out of auth.managerRoles"), "{manager}");
+    assert!(unknown.contains("add it to auth.roles"), "{unknown}");
+    assert!(create.contains("sessions.start"), "{create}");
+    // The default settings (one role, `member`, which is also the first role): the text says what to set.
+    let default = sessions(&["member"], None, None).role_problem(&texts(&["member"]), &[], "member").expect("the first role");
+    assert!(default.contains("auth.roles") && default.contains("auth.firstRole"), "{default}");
 }
 
 /// G1: the column reads and writes one form.

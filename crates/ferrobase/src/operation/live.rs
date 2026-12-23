@@ -429,7 +429,13 @@ impl From<OpRefused> for GrantFailure {
 /// The blocking work of a grant change (ruling 28): the row is read, checked and written, the pool generation is swapped
 /// with the server bundle that the pool serves and the new grant of the package, and the generation of `live` takes the
 /// new row (ruling 27). When the swap fails the old grants are written back. The caller holds the one-run mutex.
-fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantChange) -> Result<Value, GrantFailure> {
+fn grant_work(
+    live: &Live,
+    database: &Database,
+    spec: &GrantSpec,
+    kind: GrantChange,
+    auth: &ferrobase_auth::settings::AuthSettings,
+) -> Result<Value, GrantFailure> {
     let failed = |error: &dyn std::fmt::Display| GrantFailure::Failed(AuthError::storage(error.to_string()));
     let read = |name: &str| -> Result<Option<ferrobase_data::PackageRow>, GrantFailure> {
         let rows = database.package_rows().map_err(|error| failed(&error))?;
@@ -437,7 +443,7 @@ fn grant_work(live: &Live, database: &Database, spec: &GrantSpec, kind: GrantCha
     };
     let old_row = read(&spec.package)?.ok_or_else(|| crate::grants_command::not_installed(&spec.package))?;
     // Each refusal of the rules comes before the write.
-    let new = grants_change(&old_row, spec.capability, kind)?;
+    let new = grants_change(&old_row, spec.capability, kind, Some(auth))?;
     let old = Grants::parse(&old_row.grants).map_err(|error| failed(&error))?;
     // The grant in force comes from the manifest that the app loaded (the directory), as `App::set_grants` has it, not from
     // the manifest of the stored row: after an edit of the directory and a reload they differ (M1 of the final review).
@@ -586,6 +592,8 @@ impl Operations {
         let _guard = self.parts.one_run.try_take(HOLDER_OPERATION)?;
         let live = self.parts.live.upgrade().ok_or_else(stopping)?;
         let database = self.parts.database.upgrade().ok_or_else(stopping)?;
+        // The settings of this start bound the roles of a `sessions` grant, as the start checked the grants in force.
+        let auth = self.parts.auth.upgrade().ok_or_else(stopping)?.settings().clone();
         #[cfg(feature = "test-support")]
         let gate = self.parts.data.join(TEST_GATE);
         let done = blocking(move || {
@@ -595,7 +603,7 @@ impl Operations {
             {
                 return Err(GrantFailure::Failed(AuthError::new("test_gate", 500, error.to_string())));
             }
-            grant_work(&live, &database, &spec, kind)
+            grant_work(&live, &database, &spec, kind, &auth)
         })
         .await?;
         match done {
