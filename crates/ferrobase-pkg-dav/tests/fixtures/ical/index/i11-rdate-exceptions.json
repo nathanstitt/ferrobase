@@ -1,0 +1,17 @@
+{
+  "uid": "i11@example.test",
+  "component": "VEVENT",
+  "summary": "Four dates, one taken out, one moved",
+  "description": null,
+  "location": null,
+  "start": 1780308000000,
+  "end": 1780311600000,
+  "allDay": false,
+  "tz": null,
+  "rrule": null,
+  "recurrenceEnd": 1780405200000,
+  "status": null,
+  "due": null,
+  "transp": null,
+  "organizer": null
+}

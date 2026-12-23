@@ -380,6 +380,24 @@ channels.define('notes.keyed', {{ subscribe: (ctx) => ctx.key === 'room-1', publ
     assert!(!server.decides("notes.room", RuleUse::Subscribe, Some("room-1"), "bob"));
 }
 
+/// `ctx.db.read` of a function rule (plan user-sql-read): a read with SQL as the user of the run, with the read rule of
+/// that user. The key is a note id: each user passes only for its own note.
+#[test]
+fn a_function_rule_reads_with_sql_as_its_user() {
+    let server = server(
+        "channels.define('notes.own', { subscribe: async (ctx) => {
+    const rows = await ctx.db.read(async (read) => read.all(read.sql`SELECT id FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
+    return rows.length === 1
+} })",
+    );
+    server.note("n1", "alice");
+    server.note("n2", "bob");
+    let (n1, n2) = (test_id("n1"), test_id("n2"));
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n1), "alice"));
+    assert!(!server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "alice"), "the rule of alice hides the note of bob");
+    assert!(server.decides("notes.own", RuleUse::Subscribe, Some(&n2), "bob"));
+}
+
 /// A rule that is not a function, a use with no rule and a name that the table does not have run nothing: the run fails
 /// with `unknown_channel`.
 #[test]
@@ -603,7 +621,7 @@ fn a_rule_call_whose_target_is_not_that_rule_fails_closed() {
         let pool = server.pool.clone();
         server.runtime.block_on(async move {
             let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Route)).await.expect("a place").expect("a place");
-            let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+            let origin = ferrobase_data::Origin::new(String::new(), None);
             let call = TopCall {
                 target: TopTarget::ChannelRule { index, of: ChannelRuleOf { channel: "notes.a".to_string(), rule: use_of } },
                 input: json!({ "user": { "id": test_id("alice"), "role": "member" }, "key": null }).to_string(),
@@ -673,6 +691,7 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
             call_id: "call-1".to_string(),
             request_id: "request-1".to_string(),
             identity: identity("alice"),
+            client: None,
         },
     );
     let answer = server.runtime.block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await });
@@ -681,9 +700,9 @@ rpc.define('notes.admin', async (args, ctx) => {{ const answer = JSON.parse(awai
 }
 
 /// A rule acts only for its user and is no route or rpc call: it has no `ctx.auth`, and the raw request `auth.events` is
-/// `unavailable_here` in it (the read of the audit log by managers, Task 4). The service is never called.
+/// `unavailable_here` in it (the read of the auth event log by managers, Task 4). The service is never called.
 #[test]
-fn a_rule_has_no_read_of_the_audit_log() {
+fn a_rule_has_no_read_of_the_auth_event_log() {
     let server = server(
         "channels.define('notes.audit', { subscribe: async (ctx) => {
     const answer = JSON.parse(await __test.request(JSON.stringify({ op: 'auth.events', h: 1 })))
@@ -793,7 +812,13 @@ impl Server {
     /// Starts the function `function` for alice with `args`, as a task.
     fn spawn_call(&self, function: &str, args: serde_json::Value) -> tokio::task::JoinHandle<serde_json::Value> {
         let found = self.pool.find_function(function).unwrap_or_else(|| panic!("no function {function}"));
-        let request = RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity: identity("alice") };
+        let request = RpcRequest {
+            args,
+            call_id: "call-1".to_string(),
+            request_id: "request-1".to_string(),
+            identity: identity("alice"),
+            client: None,
+        };
         let pool = self.pool.clone();
         ferrobase_log::spawn_on(self.runtime.handle(), async move {
             match pool.rpc(found, request, limits()).await {

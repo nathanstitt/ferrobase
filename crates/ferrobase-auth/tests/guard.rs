@@ -377,7 +377,7 @@ fn sqlite_sequence_holds_no_private_counter() {
 
 /// The origin of raw SQL of server code that acts for no user.
 fn server_origin() -> Origin {
-    Origin { request_id: "guard-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("guard-test".to_string(), None)
 }
 
 /// Raw SQL of server code (`db.sql`): on a reader when read-only, else on the writer. The error's message.

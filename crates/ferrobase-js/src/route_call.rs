@@ -5,11 +5,13 @@
 //! on a task that holds its place; the first `respond` of the call fills a `oneshot` with the head of the answer, and
 //! `Pool::route` returns it. A body that is a stream goes on after that, on the same task.
 use std::io;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ferrobase_data::{CommitMark, Origin, User};
+use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -147,6 +149,22 @@ pub enum BodyEnd {
     Cut,
 }
 
+/// The request headers that can carry a client address (lower case). An untrusted peer can write each of them, so a
+/// JavaScript route never sees one; it reads `ctx.client`, which the server computes by its rule.
+pub const ADDRESS_HEADERS: [&str; 5] = ["x-forwarded-for", "forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip"];
+
+/// The client address of a request, as the server computes it: `client_address` with the trusted proxies, one time for
+/// each request. A JavaScript route reads it as `ctx.client`. A Rust package route reads it as an extension of its
+/// request (`request.extensions().get::<ClientAddress>()`), which the server inserts before the route gets the request;
+/// a Rust package does not compute an address of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientAddress {
+    /// The address, in canonical form (an IPv4 address in IPv6 form is the IPv4 address).
+    pub address: IpAddr,
+    /// The network of the address for a limit: the address itself (`/32`) for IPv4, its `/64` for IPv6.
+    pub network: IpNet,
+}
+
 /// One route request.
 pub struct RouteRequest {
     /// The route that the request matched, its parameters, and the generation whose table gave the match (`Pool::find_route`):
@@ -156,10 +174,13 @@ pub struct RouteRequest {
     pub method: String,
     /// The URL of the request as the JS sees it: the origin of the server and the path and query of the request.
     pub url: String,
-    /// The request headers, in order, with their names in lower case; `authorization` and `cookie` are removed.
+    /// The request headers, in order, with their names in lower case; `authorization`, `cookie` and each name of
+    /// [`ADDRESS_HEADERS`] are removed.
     pub headers: Vec<(String, String)>,
     /// The caller; `None` for a public route with no caller.
     pub caller: Option<RouteIdentity>,
+    /// The client address of the request (`client_address` with the trusted proxies); `None` for a call with no socket peer.
+    pub client: Option<ClientAddress>,
     /// `None` for `GET` and `HEAD` and for a request with no body.
     pub body: Option<RouteBody>,
     /// The id of the request.
@@ -595,7 +616,7 @@ impl Pool {
     /// As [`Pool::route`]; `waiting` is dropped when the call has its place (or when the request is refused): the HTTP side
     /// keeps the bytes of the body that wait for a place in it.
     pub async fn route_holding(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits, waiting: impl Send) -> RouteResponse {
-        let RouteRequest { mut matched, method, url, headers, caller, body, request_id, session_slot } = request;
+        let RouteRequest { mut matched, method, url, headers, caller, client, body, request_id, session_slot } = request;
         let generation = matched.generation;
         let hold = matched.hold.take();
         let entry = &matched.entry;
@@ -614,10 +635,12 @@ impl Pool {
         // The place keeps the thread of the generation from here on.
         drop(hold);
         drop(waiting);
-        // Defense in depth: the HTTP layer drops these; app code never sees a bearer or a cookie.
+        // Defense in depth: the HTTP layer drops these; app code never sees a bearer, a cookie, or a header that can carry a
+        // client address (it reads `ctx.client`).
         let headers: Vec<(String, String)> = headers
             .into_iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie"))
+            .filter(|(name, _)| !ADDRESS_HEADERS.iter().any(|address| name.eq_ignore_ascii_case(address)))
             .collect();
         let user = caller.as_ref().map(|identity| identity.user.clone());
         // A write of an impersonation caller has its mark, also one of `ctx.admin.db` in the same call: it acts in the call
@@ -634,12 +657,13 @@ impl Pool {
             "route": entry.pattern.text(),
             "user": user.as_ref().map(|user| json!({ "id": user.id.as_str(), "role": user.role })),
             "session": user.as_ref().map(session_input),
+            "client": client.map(|client| json!({ "address": client.address.to_string(), "network": client.network.to_string() })),
         });
         let (sender, head) = oneshot::channel();
         let call = TopCall {
             target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
-            origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new(), mark },
+            origin: Origin { mark, ..Origin::new(request_id, user) },
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender, session_slot))),

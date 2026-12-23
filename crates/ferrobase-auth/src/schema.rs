@@ -218,10 +218,17 @@ WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL OR NE
  AND ferrobase_auth_scope() = 0
 BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
     ),
+    // A change of role and the loss of `superuser` change the trust in the account: on each path, in the commit of the
+    // change, each open mail token and the live OTP code of the user go (review 23, item 1; final review of 1c, item 5),
+    // so that a caller reads the effect after its own write. The change worker does the rest (sockets, impersonation).
     (
         "users_auth_change_role",
         r#"CREATE TRIGGER "users_auth_change_role" AFTER UPDATE OF "role" ON "users" WHEN OLD."role" IS NOT NEW."role"
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); END"#,
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role');
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+END"#,
     ),
     (
         // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
@@ -240,7 +247,11 @@ END"#,
     (
         "users_auth_change_superuser",
         r#"CREATE TRIGGER "users_auth_change_superuser" AFTER UPDATE OF "superuser" ON "users" WHEN OLD."superuser" = 1 AND NEW."superuser" = 0
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed'); END"#,
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed');
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+END"#,
     ),
     // The private rows of the user go too: the "cascade" of spec 5.2 (see the module documentation).
     (

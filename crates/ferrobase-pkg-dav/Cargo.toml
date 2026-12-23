@@ -24,6 +24,14 @@ ferrobase-auth = { path = "../ferrobase-auth" }
 # The spawns of tasks and blocking work, which keep the log span of the org (plan 9-1, ruling 16).
 ferrobase-spawn = { path = "../ferrobase-spawn" }
 axum.workspace = true
+# The vendored iCalendar crate: the VTIMEZONE of `calendar-timezone` and the zone of a MKCALENDAR body (dav-3 Task 3);
+# its gaps are in tests/calcard_gaps.rs.
+calcard.workspace = true
+# The local times of a series and the zone of a calendar (`caldav/series.rs`, `caldav/zones.rs`, `caldav/index.rs`).
+chrono.workspace = true
+chrono-tz.workspace = true
+# The index mark (`object/mark.rs`, ruling 6) and the hash of the vendored copy (tests/vendored.rs).
+sha2.workspace = true
 # The chunks of a PUT body on their way to `PackageFiles::put`.
 bytes.workspace = true
 # The frames of a request body and the chunks of a GET body (`methods/put_file.rs`, `methods/get.rs`).
@@ -47,8 +55,6 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# The hash of the vendored copy (tests/vendored.rs).
-sha2.workspace = true
 # A context of the package on a real database (tests/decl.rs).
 tempfile.workspace = true
 # The `TestClock` of the lock tests (tests/locks.rs; plan ruling 14).

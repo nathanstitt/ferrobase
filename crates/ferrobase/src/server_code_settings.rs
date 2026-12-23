@@ -1,4 +1,4 @@
-//! The settings of server code of `serve` (spec section 13): 26 flags, one for each line of the table, the 8
+//! The settings of server code of `serve` (spec section 13): 28 flags, one for each line of the table, the 8
 //! flags of routes and of `fetch` (`RouteFlags`, which `dev` and `test-server` have too), and the defaults that follow
 //! the flags that a command line gives. Each flag is a key too (`serverCode.*`, `routes.*`, `fetch.*`).
 //!
@@ -99,6 +99,8 @@ pub struct ServerCodeSettings {
     pub transaction_limit: Duration,
     /// `--migration-step-limit-ms`: one call of the data step of a migration, `up` or `down`, 10 min.
     pub migration_step_limit: Duration,
+    /// `--read-hold-max-ms`: the longest hold (`holdMs`) of a read with SQL as a user (`db.read`), 10 min.
+    pub read_hold_max: Duration,
     /// `--hook-depth`: the deepest hook chain, 8.
     pub hook_depth: u8,
     /// `--runtime-queue-limit`: the write sessions that can wait, 1,000.
@@ -169,7 +171,7 @@ const fn size_key(key: &'static str) -> KeySpec {
 }
 
 impl ServerCodeSettings {
-    /// The 27 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// The 28 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
     /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value. The five sizes of the pool are keys
     /// of the shard.
     pub const KEYS: &'static [KeySpec] = &[
@@ -191,6 +193,7 @@ impl ServerCodeSettings {
         code_key("serverCode.callLimitMs"),
         code_key("serverCode.transactionLimitMs"),
         code_key("serverCode.migrationStepLimitMs"),
+        code_key("serverCode.readHoldMaxMs"),
         code_key("serverCode.hookDepth"),
         code_key("serverCode.runtimeQueueLimit"),
         code_key("serverCode.runtimeQueueWaitMs"),
@@ -277,7 +280,8 @@ impl ServerCodeSettings {
             // The guards read `guard` (one op), and `transaction` and `wall` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
-            // A Rust package of the server adds its declarations here later; the core declares none.
+            // Set after the app loads: the core registry `ferrobase.audit`, then the declarations of the Rust packages
+            // (`App::catalogue`).
             registries: ferrobase_js::Catalogue::empty(),
             // The binary sets it from the settings of the packages after the app loads (Task 5).
             package_config: Arc::default(),
@@ -348,6 +352,9 @@ impl ServerCodeSettings {
             db_transaction: self.transaction_limit,
             guard: self.guard_limit,
             depth: self.hook_depth,
+            // The default `timeoutMs` of a statement of `db.read` (design section 7); server code gives 1 to 30,000 ms.
+            read_statement: ferrobase_data::MAX_READ_TIMEOUT,
+            read_hold_max: self.read_hold_max,
         }
     }
 
@@ -429,6 +436,10 @@ pub struct ServerCodeFlags {
     /// the start, and its migration rolls back.
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub migration_step_limit_ms: Option<u64>,
+    /// The longest hold of a read with SQL as a user (`db.read`, its `holdMs`): the time that it keeps its snapshot, in
+    /// ms (default 600000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub read_hold_max_ms: Option<u64>,
     /// The deepest chain of hooks that write (default 8).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
     pub hook_depth: Option<u8>,
@@ -696,6 +707,7 @@ impl ServerCodeFlags {
             1,
             size
         );
+        fill!(this, layers, registry, filled, read_hold_max_ms, "serverCode.readHoldMaxMs", "--read-hold-max-ms", 1, size);
         fill!(this, layers, registry, filled, hook_depth, "serverCode.hookDepth", "--hook-depth", 1, u64::from(u8::MAX));
         fill!(this, layers, registry, filled, runtime_queue_limit, "serverCode.runtimeQueueLimit", "--runtime-queue-limit", 1, size);
         fill!(this, layers, registry, filled, runtime_queue_wait_ms, "serverCode.runtimeQueueWaitMs", "--runtime-queue-wait-ms", 1, size);
@@ -751,6 +763,7 @@ impl ServerCodeFlags {
             (self.call_limit_ms.is_some(), "serverCode.callLimitMs"),
             (self.transaction_limit_ms.is_some(), "serverCode.transactionLimitMs"),
             (self.migration_step_limit_ms.is_some(), "serverCode.migrationStepLimitMs"),
+            (self.read_hold_max_ms.is_some(), "serverCode.readHoldMaxMs"),
             (self.hook_depth.is_some(), "serverCode.hookDepth"),
             (self.runtime_queue_limit.is_some(), "serverCode.runtimeQueueLimit"),
             (self.runtime_queue_wait_ms.is_some(), "serverCode.runtimeQueueWaitMs"),
@@ -899,6 +912,7 @@ impl ServerCodeFlags {
             call_limit: ms(self.call_limit_ms, 10_000),
             transaction_limit: ms(self.transaction_limit_ms, 1000),
             migration_step_limit: ms(self.migration_step_limit_ms, 600_000),
+            read_hold_max: ms(self.read_hold_max_ms, 600_000),
             hook_depth: self.hook_depth.unwrap_or(8),
             runtime_queue_limit: self.runtime_queue_limit.unwrap_or(1000),
             runtime_queue_wait: ms(self.runtime_queue_wait_ms, 5000),

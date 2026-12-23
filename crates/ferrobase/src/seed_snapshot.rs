@@ -291,13 +291,15 @@ pub(crate) fn snapshot_key(
 
 /// The cache of snapshots of one app: the directory `<cache>/seed`.
 pub(crate) struct SeedCache {
+    /// The cache directory (`<app>/.ferrobase/cache`), with a cache directory tag.
+    cache: PathBuf,
     root: PathBuf,
 }
 
 impl SeedCache {
     /// The cache in `<cache>/seed`. It makes no directory.
     pub(crate) fn new(cache: &Path) -> SeedCache {
-        SeedCache { root: cache.join("seed") }
+        SeedCache { cache: cache.to_path_buf(), root: cache.join("seed") }
     }
 
     /// The snapshot of `key`, made by `make` under the lock when it is missing. `make` gets the path that the snapshot
@@ -343,9 +345,12 @@ impl SeedCache {
         Ok(Held { path, made: true, _lock: lock })
     }
 
-    /// Takes the lock of the cache, exclusive or shared; a wait is logged first (ruling 41).
+    /// Takes the lock of the cache, exclusive or shared; a wait is logged first (ruling 41). The cache directory gets
+    /// its tag here, after `open_lock` made it, so that no scan of a build reads a snapshot (G83).
     async fn lock(&self, exclusive: bool) -> anyhow::Result<FileLock> {
         let file = open_lock(&self.root)?;
+        ferrobase_build::walk::tag_cache_dir(&self.cache)
+            .with_context(|| format!("cannot tag the cache directory {}", self.cache.display()))?;
         let tried = if exclusive { file.try_lock() } else { file.try_lock_shared() };
         match tried {
             Ok(()) => Ok(FileLock::held(file)),
@@ -859,6 +864,17 @@ mod tests {
         assert_eq!(again, Ok(()), "the copy of the descriptor in the child kept the lock of the seed cache after the drop");
     }
 
+    /// G83 (c): the seed cache directory gets a cache directory tag when it is made, so that no scan of a build reads it.
+    #[tokio::test]
+    async fn the_seed_cache_is_tagged_when_it_is_made() {
+        let dir = ferrobase_testlog::private_tempdir();
+        let cache_dir = dir.path().join(".ferrobase/cache");
+        let cache = SeedCache::new(&cache_dir);
+        drop(cache.lock(false).await.unwrap());
+        let tag = std::fs::read_to_string(cache_dir.join("CACHEDIR.TAG")).unwrap_or_default();
+        assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"), "the seed cache has no tag: {tag:?}");
+    }
+
     /// N2: each input of the key changes it; a file that no seed reads does not.
     #[tokio::test]
     async fn the_key_follows_its_inputs() {
@@ -1056,6 +1072,7 @@ mod tests {
         exact_paths: &[],
         has_seed: false,
         wrapped_tables: &[],
+        audit: &[],
         ..ferrobase_pkg_fbtest::DECL
     };
 

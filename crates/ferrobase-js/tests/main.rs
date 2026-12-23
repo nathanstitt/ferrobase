@@ -1,6 +1,8 @@
 //! The integration tests of `ferrobase-js`, in one test binary: each former file of `tests/` is a module, and the
 //! helper modules are declared once here.
 mod after;
+mod audit_actor;
+mod audit_registry;
 mod auth_events;
 mod capabilities;
 mod channels;
@@ -58,6 +60,7 @@ mod swap;
 mod test_timer;
 mod timers;
 mod tokens;
+mod user_read_api;
 mod web_bodies;
 mod web_globals;
 

@@ -254,6 +254,26 @@ fn peer_sources_name_npm_packages_of_peers() {
     assert!(ok(&base()).peer_sources.is_empty());
 }
 
+/// Final review I2: two keys of `peerSources` with one npm name are refused, and the message names both keys. The build
+/// takes the first optional peer that matches and `ferrobase types` the last, so a duplicate would give two answers.
+#[test]
+fn two_peer_sources_with_one_npm_name_are_refused() {
+    let peers = json!({"ferrobase": "*", "cal": "^1", "cal2": "^1"});
+    let optional = json!(["cal", "cal2"]);
+    let sources = json!({"cal": "@a/cal", "cal2": "@a/cal"});
+    let value = with(&[("peerVersions", peers.clone()), ("optionalPeers", optional.clone()), ("peerSources", sources)]);
+    let error = refused(&value, "manifest_peer_sources");
+    assert_eq!(error.field, "peerSources.cal2");
+    for text in ["\"cal\"", "\"cal2\"", "@a/cal"] {
+        assert!(error.message.contains(text), "{text} is not in {}", error.message);
+    }
+
+    // The twin: one npm name each.
+    let sources = json!({"cal": "@a/cal", "cal2": "@a/cal2"});
+    let value = with(&[("peerVersions", peers), ("optionalPeers", optional), ("peerSources", sources)]);
+    assert_eq!(ok(&value).peer_sources.len(), 2);
+}
+
 #[test]
 fn peer_sources_of_every_peer_compile() {
     // peerVersions holds at most 256 keys, one of them `ferrobase`, so 255 sources is the most that a manifest can reach.

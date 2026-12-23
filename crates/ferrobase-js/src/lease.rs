@@ -14,8 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation, PackageName, Row,
-    SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
+    HookAuthority, HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation,
+    PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue, WriteSource,
 };
 use serde_json::{Map, Value, json};
 
@@ -449,7 +449,7 @@ impl Lease {
         tx: &mut dyn TxServer,
         deadline: Instant,
     ) -> Result<String, HookError> {
-        let origin = ferrobase_data::Origin { request_id: "migration".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = ferrobase_data::Origin::new("migration".to_string(), None);
         let started = Instant::now();
         let package = self.generation.package_of(target).map(|package| package.as_str().to_string());
         let span = tracing::debug_span!("ferrobase.migration_step", package, build_id = self.generation.build_id());
@@ -592,10 +592,16 @@ fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {
 }
 
 /// The context object of a hook call as JSON text (spec sections 9.1 to 9.3; `client/src/server.d.ts`). `db` is added
-/// in the runtime.
+/// in the runtime. `user` is the caller of the write (null only for a write that no user caused), `authority` says
+/// how the write ran, and `origin` where it came from (the source of the origin of the call).
 fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
+    if let HookInput::Seat(input) = &call.input {
+        return seat_text(input);
+    }
     let caller = call.origin.caller.as_ref().map_or(Value::Null, user_value);
     let mut context = Map::new();
+    context.insert("authority".to_string(), Value::String(authority_text(call.authority)?.to_string()));
+    context.insert("origin".to_string(), Value::String(source_text(call.origin.source)?.to_string()));
     match &call.input {
         HookInput::Guard { user, values, old } => {
             context.insert("user".to_string(), user_value(user));
@@ -628,9 +634,30 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
-        HookInput::Seat(input) => return seat_text(input),
+        HookInput::Seat(_) => {}
     }
     serde_json::to_string(&Value::Object(context))
+}
+
+/// The `authority` of a hook context: `user` or `full`. An authority that this runtime does not know fails the call, and
+/// the write is refused (fail closed): a hook never gets a wrong claim of how its write ran.
+pub(crate) fn authority_text(authority: HookAuthority) -> Result<&'static str, serde_json::Error> {
+    match authority {
+        HookAuthority::User => Ok("user"),
+        HookAuthority::Full => Ok("full"),
+        _ => Err(serde::ser::Error::custom("the authority of the hook call has a kind that the runtime does not know")),
+    }
+}
+
+/// The `origin` of a hook context: `client`, `server` or `hook`. A source that this runtime does not know fails the
+/// call, and the write is refused (fail closed): a hook never gets a wrong claim of where its write came from.
+pub(crate) fn source_text(source: WriteSource) -> Result<&'static str, serde_json::Error> {
+    match source {
+        WriteSource::Client => Ok("client"),
+        WriteSource::Server => Ok("server"),
+        WriteSource::Hook => Ok("hook"),
+        _ => Err(serde::ser::Error::custom("the origin of the hook call has a source that the runtime does not know")),
+    }
 }
 
 /// The context of a seat rule as JSON text (`client/src/server.d.ts`, `SeatContext`): `kind`, `user`, `old`, `actor` and

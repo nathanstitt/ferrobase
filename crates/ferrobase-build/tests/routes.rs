@@ -437,7 +437,7 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
                 .await
                 .unwrap_err();
         assert!(
-            matches!(&error, BuildError::ServerCodeImported { importer: i, import: s } if i == importer && s == import),
+            matches!(&error, BuildError::ServerCodeImported { importer: i, import: s, .. } if i == importer && s == import),
             "{import}: {error}"
         );
         assert!(error.to_string().contains("server code cannot be imported by the app"), "{error}");
@@ -518,7 +518,7 @@ async fn a_library_that_imports_server_code_is_refused_whether_installed_or_link
                 .unwrap_err();
         let expected = if linked { "shared/index.ts" } else { "node_modules/shared/index.ts" };
         assert!(
-            matches!(&error, BuildError::ServerCodeImported { importer, import } if importer.ends_with(expected) && import.ends_with("server/index")),
+            matches!(&error, BuildError::ServerCodeImported { importer, import, .. } if importer.ends_with(expected) && import.ends_with("server/index")),
             "linked {linked}: {error}"
         );
         assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
@@ -558,7 +558,7 @@ async fn server_code_reached_through_a_link_is_refused() {
     // The server module refuses `server/`, a link out of the app, so the error has the two parts, the web part first.
     let BuildError::WebAndServer { web, server } = &error else { panic!("{error}") };
     assert!(
-        matches!(&**web, BuildError::ServerCodeImported { importer, import } if importer == "app/index.tsx" && import == "@acme/notes"),
+        matches!(&**web, BuildError::ServerCodeImported { importer, import, .. } if importer == "app/index.tsx" && import == "@acme/notes"),
         "{error}"
     );
     assert_eq!(server.code(), "file_refused", "{error}");
@@ -586,7 +586,7 @@ async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a
                 .await
                 .unwrap_err();
         assert!(
-            matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/index.tsx" && i == import),
+            matches!(&error, BuildError::ServerCodeImported { importer, import: i, .. } if importer == "app/index.tsx" && i == import),
             "{import}: {error}"
         );
     }

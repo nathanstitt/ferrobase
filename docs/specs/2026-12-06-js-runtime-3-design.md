@@ -247,6 +247,156 @@ const totals = await db.sql<{ account: string; total: number }>`
 - Each connection has one authorizer, a chain of layers (`ferrobase_data::authorizer`): the layers of the connection (the guard of the auth tables of part 1c is one) and, while a raw statement runs, its raw layer. An action is allowed only when each layer allows it. A raw statement pushes its layer and takes off only that layer, so the layers of the connection stay. The first refusal is kept on the thread (`take_last_refusal`), for the message of the error.
 - A raw statement inside the writer is stopped at the transaction's limit by SQLite's progress handler.
 
+### 6.5a Read SQL as a user
+
+Plan `user-sql-read` added this section. The design is `docs/specs/2026-12-22-user-sql-read-design.md` (its section 2a
+replaces older text of that file).
+
+```ts
+const rows = await ctx.db.read(async (read) => {
+    const l = read.alias('l')
+    const amount = read.field('books/lines', 'amount')
+    const q = read.sql`
+        SELECT a.code, sum(${l}.${amount}) AS total
+        FROM ${read.table('books/lines')} AS ${l} JOIN ${read.table('books/accounts')} AS a ON a.id = ${l}.account
+        WHERE ${l}.date <= ${asOf}
+        GROUP BY a.code ORDER BY natural(a.code)`
+    return read.all(q, { timeoutMs: 5000, signal })
+})
+```
+
+**Where.** `read` is on each view that acts for a user outside a transaction:
+
+- `ctx.db` of a route with a caller, of a function of `rpc.define` and of a function rule of a channel;
+- `ctx.db` of a listener, from the call after `ctx.authenticate`, while `ctx.user` is not null (in the call that
+  authenticates, `ctx.db` has no user yet, and `read` throws `unavailable_here`);
+- `db.as(user)` (in a job, an `after` hook, a registry function as `ctx.as`) and `ctx.admin.db.as(user)`.
+
+These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full authority has `db.sql`), a
+guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction (`tx.read` and
+`tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read throws
+`unavailable_here` too. The end of the read and the close of a stream still work.
+
+**Types** (`client/src/server.d.ts`). `UserReadDb extends UserDb` has `read<T>(fn: (read: Read) => Promise<T>, options?:
+{ holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `CallerDb extends
+UserReadDb` adds `transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>`: its `tx` acts
+for the caller. The `db` of `RouteContext`, `ListenerContext`, `RpcContext` and `ChannelRuleContext` is
+`CallerDb & ReadDb`: at run time each is the route view of the caller. `RegistryContext.as` is `UserReadDb | null`.
+`Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
+other types are `Read`, `Fragment` (a brand: only the functions of `read` make one), `ReadAllOptions`,
+`ReadStreamOptions` and `QueryPlanRow`.
+
+**The session.**
+
+- `db.read(fn, { holdMs })` opens one read snapshot on a reader connection of its own, calls `fn(read)`, and ends the
+  snapshot when the promise of `fn` settles, also on a throw. The result of `fn` is the result of `db.read`.
+- `holdMs` is the longest time that the read holds its snapshot: 1 to the operator setting `--read-hold-max-ms`
+  (`serverCode.readHoldMaxMs`, default 600,000 ms); the default is 120,000 ms, or the maximum when it is lower. Past it the read ends, and its next
+  request gets `read_expired`.
+- A call has at most 4 open reads. A fifth `db.read` is `invalid_request`. The end of the call ends each read of the
+  call.
+- A WAL-ceiling stop round (section 8.10) ends each read at once, also a read between two statements. Its next request
+  gets `server_busy`. Server code starts the read again.
+- A use of `read` after `fn` settled is `invalid_request`.
+
+**Fragments.**
+
+- `read.sql` is a tagged template. A text part is SQL text. A `${fragment}` is joined into the text. Each other
+  `${value}` is a bound value, as in `db.sql` (null, a boolean, a number, a string; an array or a plain object binds as
+  its JSON text).
+- `read.table('pkg/name')` is the rows of the collection that the read rule of the user allows. A field that a field
+  rule hides from the user is null (also `email` of `users` for a user who is not a manager). Its columns are `id` and
+  the fields of the collection; it has no `_version`. Only a collection that the package can address is accepted
+  (`collection_not_a_peer`). A row that the rule hides is never a row of the result. A fragment whose rule keeps a
+  correlated `exists` after the fold ends with `LIMIT -1`. Then an expression of the statement does not run on a hidden
+  row, and an outer filter on it does not use an index of its table. The other fragments (the column form, the
+  `json_each` form, a pure rule) have no barrier, and keep their index plans. This is a known limit: when the statement
+  reads the table through an index on a column that the rule does not read, an expression can run on a hidden row, and
+  its error (for example an integer overflow) can tell that the row exists. Server code has full authority, so this
+  limit does not give it more access than `db` gives.
+- `read.field('pkg/name', 'field')` is the quoted column name of a field of the collection. `read.alias(name)` is a quoted
+  alias: `name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`, is not the name of a table, and does not start with `_`, `sqlite_`
+  or `pragma_`.
+- `read.join(fragments, separator)` gives the fragments with the separator between each two. The separator is a
+  fragment or SQL text.
+- An unknown collection, field or alias throws `invalid_request` at once in JS. Rust checks each name and each peer
+  again.
+- A fragment is a frozen object with no prototype, no property and no `then`. A hand-made object is not a fragment
+  (`TypeError`).
+
+**Statements.**
+
+- `read.all(fragment, { timeoutMs, signal })` runs the statement and gives the rows (objects keyed by column name, with the
+  values of `db.sql`). It has no fixed row count. The JSON of its answer is at most the memory limit of the call (16 MiB
+  by default, `--shared-call-memory-mb`): Rust counts the bytes of the JSON text, with its escapes, before it copies a
+  value; the size of the rows in the JS heap is not counted and can be larger. A larger answer is `too_many_rows`, with a message that names `read.stream`.
+  One row that alone is larger than this bound is `too_many_rows` too.
+- `read.stream(fragment, { timeoutMs, signal, batch })`, and also `` read.stream`…` ``, is an async iterator of row
+  batches of one statement on one cursor, in the snapshot of the read. A batch has at most `batch` rows (1 to 1,000,
+  default 500) and at most 1 MiB; one row alone can pass 1 MiB. A stop of the loop (`break`, `return()`, a throw) closes
+  the statement. One stream at a time is open in a read: a second `open` is `invalid_request`.
+- `read.explain(fragment)` gives the rows of `EXPLAIN QUERY PLAN` (`{ id, parent, detail }`). The statement does not run.
+- `read.collections()` gives the collections that the statements of the read that ran (`all`, a stream) read so far:
+  each `read.table` collection, and each collection that their rules read. It is sorted, with no duplicates. `explain`
+  adds nothing.
+- `timeoutMs` is the work time of one statement: the prepare and the steps of all its batches, not the wait between
+  batches. It is 1 to 30,000 ms, default 30,000 ms (`HookLimits::read_statement`). Past it the statement stops with
+  `hook_timeout`, reason `read_statement`.
+- An abort of `signal` interrupts the statement (the side request `read.cancel`, which Rust serves at once and checks
+  against the package and the user of the read). The promise rejects with `signal.reason`, as `fetch` does. A read that
+  is dropped while its statement runs cancels the statement.
+- A range error of an option (`timeoutMs`, `batch`, `holdMs`) is `invalid_request` before any request.
+
+**How Rust makes a statement.** JS sends pieces and values, never one text. Rust scans each text piece, puts a fragment
+in place of each `read.table`, a quoted name in place of each `read.field` and `read.alias`, and a numbered parameter in
+place of each value. It puts one space between each two pieces, so no word, string, quoted name or comment spans two
+pieces: a fragment is never part of a longer token.
+
+- The scan (`crates/ferrobase-data/src/read_scan.rs`) is not a SQL parser. It knows strings, quoted names, blobs and
+  comments, and it skips comment content. A piece must end in plain text. It refuses, in this order:
+  - A write word outside strings, quoted names and comments, in any ASCII case: `INSERT`, `UPDATE`, `DELETE`, `REPLACE`
+    (not the function `replace(`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM`, `CREATE`, `DROP`, `ALTER`, `ANALYZE`,
+    `REINDEX`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`. The error is `forbidden_sql` with reason
+    `read_only`. A column with such a bare name is written with `read.field`.
+  - A NUL byte, a parameter mark outside a string (`?`, `:x`, `@x`, `$x`, `#x`), a word, a quoted name or a whole string
+    that equals, in ASCII case, the name of a table, a view or a virtual table module (`PRAGMA module_list`, except
+    `json_each` and `json_tree`), a word or a quoted name that starts with `_`, `sqlite_` or `pragma_`, and a string that
+    starts with `sqlite_` or `pragma_`. The error is `invalid_request`; its message names the word, the index of the piece
+    and the byte position. A CTE, an alias or a column with such a name is refused too.
+- So bind each literal value. A literal in the text can be a word that the scan refuses.
+- The read layer of the authorizer allows `SELECT`, `RECURSIVE`, a `READ` of a table that a fragment of the statement
+  holds, a `READ` of `json_each` and `json_tree` (over one bound JSON value, which can hold a long list, and also over a
+  column of a fragment), a `READ` with no column of
+  a name that is no table or view (a CTE of the statement: `SELECT count(*) FROM c`), and a function on the allow-list (`fold` and
+  `natural` are on it). It refuses each other action: a write (`forbidden_sql`, reason `read_only`), each `PRAGMA` (also
+  `pragma_*` and `dbstat`), `ATTACH`, `DETACH`, each schema change, the statements of a transaction and a savepoint, and
+  each other function (`forbidden_sql`). After the prepare the statement must be read-only (`sqlite3_stmt_readonly`) and
+  exactly one statement. A write is refused three times: by the scan, by the read layer and by the read-only check.
+- Sizes of one statement: the text pieces together at most 512 KiB, at most 65,536 pieces, the made statement at most
+  2 MiB, at most 32,766 bound values (the values of the fragments too), and a `LIKE` or `GLOB` pattern at most 1,000
+  bytes.
+- An error of SQLite holds the message of SQLite only, never the made text, so server code can forward an error.
+  `EXPLAIN` and `read.explain` show the structure of the fragments (tables, indexes, subqueries), never a row value.
+  An `EXPLAIN` statement in `read.all` gives the program of the made statement, so it shows the SQL of the rules, never a
+  bound value. This is accepted: server code is trusted and has full authority (`db.sql`).
+- A streamed route body: the `fn` of `db.read` stays pending while a `ReadableStream` pulls the batches of `read.stream`,
+  one batch for each pull, and it ends after the last batch or at the `cancel` of the stream (README, "Read SQL as a
+  user"; test `user_read_api::a_route_streams_its_body_from_read_stream`).
+
+**`fold` and `natural`.** Each connection has these SQL functions (`db.sql` too): `fold(text)` is the full Unicode case
+folding (statuses C and F, no locale; `ß` gives `ss`). `natural(text)` is `fold`, then each run of ASCII digits without
+its leading zeros, written as a two-digit count and the digits (a run of more than 99 digits keeps its first 99; a run of
+only zeros is `00`). So `A-2` gives `a-012` and `A-10` gives `a-0210`, and `ORDER BY natural(x)` puts `A-2` before
+`A-10`. NULL gives NULL, an integer is read as its decimal text, and a blob as UTF-8 text. A real number fails the
+statement, because Rust, SQLite and JS write a real as different text: `CAST` it to text first. The client exports the
+same two functions from `@ferrobase/client/text`; compare two keys by their UTF-8 bytes.
+
+**Statistics.** The server runs `PRAGMA optimize` (mask `0x10002`, `analysis_limit = 1000`) on the writer after the
+migrations at each open, and once a day before a write batch. A day with no write runs none. The run writes only
+`sqlite_stat1` (no change row, no commit) and logs `sql_optimize`. When the run analyzed a table, each reader takes the
+new statistics before its next plan. A read as a user that is open keeps the statistics of its start for its life: its
+reader goes back to the pool only at its end, and a pooled reader of older statistics is then closed.
+
 ### 6.6 Authority checks
 
 ```ts
@@ -335,10 +485,14 @@ interface Db extends Tx {
 }
 
 // The contexts of an 'update'. A 'create' has no `old`; a 'delete' has a read-only `record` and no `values`.
-interface GuardContext<A>        { user: User; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
-interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; db: Tx }
-interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; db: Tx }
-interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; seq: number; db: Db }
+// `user` is the user who caused the write; `authority` says how it ran (section 9, ruling 40 of section 22.1); `origin`
+// says where it came from (section 9, ruling 41 of section 22.1).
+type HookAuthority = 'user' | 'full'
+type HookOrigin = 'client' | 'server' | 'hook'
+interface GuardContext<A>        { user: User; authority: 'user'; origin: HookOrigin; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
+interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; authority: HookAuthority; origin: HookOrigin; db: Tx }
+interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; authority: HookAuthority; origin: Exclude<HookOrigin, 'hook'>; db: Tx }
+interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; authority: HookAuthority; origin: Exclude<HookOrigin, 'hook'>; seq: number; db: Db }
 interface JobContext<P>          { payload: P; job: { id: string; name: string; attempt: number }; db: Db }
 interface Change<A>              { operation: Operation; id: string; record: Readonly<Rec<A>> | null; old: Readonly<Rec<A>> | null }
 ```
@@ -727,7 +881,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 ### 9.1 `guard`
 
 - **When.** Before the transaction of the write starts, for each op of the batch whose collection and operation have a guard. For a client batch and for a write through `db.as(user)` outside a transaction.
-- **Context.** `user` (never null), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
+- **Context.** `user` (never null), `authority` (always `user`: a guard runs only for a user's op), `origin` (that of the write of the op: `client` for a client batch, `server` for a `db.as(user)` write of server code, `hook` for a `tx.as(user)` op that a hook makes; ruling 41 of section 22.1), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
 - **Result.** It returns nothing to allow. It throws `reject(…)` to reject. Any other return value and any other throw fail the batch as a server error: a guard fails closed.
 - **It cannot change the write.** `values` and `old` are frozen.
 - `old` is read on a reader connection before the transaction (`Database::stored_rows(user, ids)`). The read rule of the caller decides whether there is an `old`: for a record that the caller cannot read, `old` is null, as for a record that does not exist. A record that the caller can read is given with every field (full authority: no field read rule applies). The record can change before the transaction reads it again. So a guard is a check of the request against the caller (reject a forged sender); a rule of the data (the last owner) belongs in a `before` hook.
@@ -740,7 +894,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 ### 9.2 `before`
 
 - **When.** Inside the transaction, after the rules and the type check of the op, before its statement (section 8.4, step 5). For client writes, `db.as(user)` writes and full-authority record writes. Not for raw SQL, and not for a row that a foreign-key action deletes or sets to null (SQLite does those inside one statement).
-- **Context.** `record`, `old`, `user` (the caller, or null for a full-authority write of server code), and `db` (the transaction, full authority).
+- **Context.** `record`, `old`, `user`, `authority`, `origin`, and `db` (the transaction, full authority). `origin` is that of the write of the op: `client` for a client batch, `server` for a write of server code at depth 0 and for a write of an `after` run, `hook` for a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction, whatever the outer write was (ruling 41 of section 22.1). `user` is the user who caused the write: the caller of a client write, and the caller of a route or a function of `rpc.define` also for a write of `ctx.admin.db` and for the writes of the hooks of such a write. It is null only for a write that no user caused: a job, a cron run, the CLI, a seed, a migration, a public route with no caller, and the writes of an `after` hook. `authority` is how the op runs: `user` when the rules of a user ran for it (a client write, `ctx.db`, `db.as(user)`, `tx.as(user)`), `full` when no rule ran (a full-authority `db`, `ctx.admin.db`, and a write of a hook's own `db`, whose hooks keep the caller as `user`). For an op of `as(user)`, `user` stays the caller of the write, not the user of `as` (ruling 40 of section 22.1). So an op of `db.as(u)` in a job or an `after` hook has the authority `user` and `user` null: a hook must not assume that `user` is set when `authority` is `user`.
 - **Result.** A `create` or `update` hook changes `record` in place. It returns nothing. Any return value other than `undefined` is a server error, so that `return { ...record }` is found at the first run and not lost. A `delete` hook can only reject.
 - A change of `id` is refused, as today. The changed record passes the type check again. The field write rules do not apply to a hook's changes: a hook is full-trust code.
 - **Restrictions.** The writer scope (section 8.6).
@@ -762,7 +916,7 @@ hooks.before('boards/members', 'delete', async ({ record, db }) => {
 ### 9.3 `beforeCommit`
 
 - **When.** One time for each transaction, in `finish_batch`, after the last op and before `stamp`.
-- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` and `db` (the transaction).
+- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` (as for a `before` hook), `authority` and `db` (the transaction). `authority` is the authority of the transaction (of its depth-0 write), not of each record: the write or the `db.transaction` at depth 0 that began the transaction gives one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the transaction, so it is `client` or `server` and never `hook`.
 - **Result.** It can write through `db`. It can throw `reject(…)`: the whole transaction rolls back.
 - **Order.** The server walks the `beforeCommit` hooks one time, in registration order. At a hook's turn, the hook runs when its collection has changes so far, with all of them. A hook never runs twice in one transaction.
 - **Late changes.** When a hook changes a collection whose own `beforeCommit` hook had its turn already, that hook would miss the change. The transaction then fails with a server error that names both hooks ("register the hook of books/entries after the hook of books/lines"). A hook's writes to its own collection during its own run are not late. When a collection has two `beforeCommit` hooks, a write of the second hook to that collection is late: the first hook had its turn and would miss the change. The error is the same late-change error; the remedy is to register the hook that writes first, or to merge the two hooks.
@@ -784,7 +938,7 @@ hooks.beforeCommit('books/lines', async ({ changes, db }) => {
 
 - **When.** After the commit. The writer calls `on_commit`; a second listener beside the sync hub's puts one run in the pool's backlog for each change of the commit whose collection and operation have an `after` hook. The listener never waits (the rule of `Options::on_commit`). The client's `writeResult` does not wait for the runs.
 - The runs start at once, each one a top-level call on a shared thread with the 10 s limit. Runs can run at the same time, on one thread or on more. There is no order between the runs of one commit, and none between the runs of different commits; `seq` in the context tells the commit.
-- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user`, `seq` (the commit's number) and `db` (full authority, outside any transaction).
+- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user` and `authority` (those of the commit, as for `beforeCommit`: the authority of the transaction (of its depth-0 write), not of each record, so a record that a hook wrote with full authority in a client transaction still shows `user`), `origin` (that of the commit's depth-0 write: `client` or `server`, never `hook`), `seq` (the commit's number) and `db` (full authority, outside any transaction). The writes of an `after` run have no caller: their hooks get `user` null and, for a write of its `db`, `authority` `full`. An `after` run is a new transaction of server code: the hooks of its writes get `origin` `server`, also though the depth of the run is greater than 0.
 - A throw, a time-out, the memory limit of its runtime, or the end of its thread: the write stays, the error is logged with the hook's span (for a thread that started again and for an abandoned thread: the `error` event `after_hook_lost`, with the collection, the operation, `seq` and the reason), and there is no retry.
 - A record write of an `after` hook that has hooks takes a server session (section 8.4), and `db.transaction` works there (section 8.5).
 - The runs are in memory only. A run that the server did not start before it stops is lost. Work that must survive is a job, enqueued in a `before` or `beforeCommit` hook, so that the job exists exactly when the write commits.
@@ -1406,6 +1560,8 @@ Date: 2026-12-13. Plan: `docs/plans/2026-12-12-js-runtime-3b.md` (Tasks 1 to 10b
 37. **Ruling (3b plan, new on the pre-flight S20): each compare of a MAC goes through one function, `mac_eq`** (`subtle::ConstantTimeEq`, in `ferrobase-data`). No test can see a timing difference, so no test claims to. The security review of Task 14 checked with `rg` that no other compare of a MAC exists.
 38. **Ruling (owner, 2026-12-12, fact F48): the workspace has exactly one `unsafe`:** the function `js_bytes_to_vec` in `crates/ferrobase-js/src/bytes.rs`, with `#[allow(unsafe_code)]`. The lint `unsafe_code` is `deny` in `ferrobase-js` and `forbid` in the rest of the workspace. rquickjs 0.15 has no safe path to read the bytes of an `ArrayBuffer` or of a view. Any other `unsafe` needs a new approval of the owner. `tools/check-lint-table.sh` (a CI step) checks that the copy of `[workspace.lints]` in `crates/ferrobase-js/Cargo.toml` differs from the workspace table in this one lint only.
 39. **Ruling (owner, 2026-12-22, lane js-utc): server JS local time is UTC on every host** (section 6.7). Cause: in a zone with an offset, QuickJS (rquickjs-sys 0.15.0) gives wrong instants. `set_date_fields` in `quickjs.c` does `tv += getTimezoneOffset(ti) * 60000`, where `ti` is the local time taken as UTC, so it reads the offset at a time that is wrong by the offset itself. The `Date` constructor with fields, the parse of text with no zone and the local setters all use it; the local getters and `getTimezoneOffset()` of a known instant are right. Under Auckland, `new Date(2027, 8, 26, 0, 0)`, `setHours(0)` and `new Date('2027-09-26T00:00:00')` gave `2027-09-25T11:00:00.000Z`. *Built as:* `ferrobase::utc_zone::exec_on_utc`, called in both mains directly after the convert-worker check, before any thread starts and before any descriptor is opened. When `TZ` is not exactly `UTC`, it execs the running binary (`/proc/self/exe` on Linux, `current_exe()` elsewhere) with the same arguments (`arg0` kept), the inherited environment plus `TZ=UTC` and the inherited descriptors; the pid stays, so a `LISTEN_PID` check still names the process. An exec error (for example when `/proc` is not mounted) ends the process with code 1, with a message that says to set `TZ=UTC` in the environment to skip the step. On Linux the exec of `/proc/self/exe` names the process `exe`, so the new image sets its name again to the file name of its binary (`prctl(PR_SET_NAME)` through `nix`, cut to 15 bytes; a failure is ignored), and `ps`, `pgrep ferrobase` and the journal keep the name `ferrobase`. On a system other than unix there is no exec in place, so the binary does not start unless `TZ=UTC` is set. The convert worker runs no JS and keeps its empty environment, so it is not started again. No `unsafe` (`setenv`, `tzset`). Rejected: a JS override of `Date` (it cannot make `Date.parse` of local forms or `toString` exact). In-process tests run QuickJS with no exec, so `.cargo/config.toml` sets `TZ=UTC` for cargo. Cost: one exec at each start where `TZ` is not `UTC`.
+40. **Ruling (owner, 2026-12-23): a hook context carries `user`, the calling user, and `authority`, `'user' | 'full'`, which says how the write ran** (sections 6.9 and 9.1 to 9.4). Cause: the declarations said that `user` is null for a full-authority write, but a write of `ctx.admin.db` in a route or a function of `rpc.define` gave its hooks the caller as `user`, so a hook could not tell a write of the caller's rules from one of full authority. `user` is null only in a job, a cron run, the CLI, a seed, a migration and a public route with no caller, and for the writes of an `after` run. A guard has the authority `user` always. A `before` hook has the authority of its op. A `beforeCommit` and an `after` hook have the authority of the transaction (of its depth-0 write), not of each record: that of the write or the explicit transaction at depth 0 that began the transaction (`Commit::authority`), one value for each transaction. A record that a hook wrote with full authority in a client transaction still shows `user`. An op of `tx.as(user)` or `db.as(user)` is `user`, and `user` stays the caller of its origin. So an op of `db.as(u)` in a job or an `after` hook has the authority `user` and `user` null: a hook must not assume that `user` is set when `authority` is `user`. The seat context does not change. The JS runtime refuses a call whose authority it does not know (fail closed). The Rust packages have no hook with a user context, so the rule has no Rust side.
+41. **Ruling (owner, 2026-12-23): a hook context carries `origin`, `'client' | 'server' | 'hook'`, which says where the write came from** (sections 6.9 and 9.1 to 9.4). Cause: a package that computes a field (an invoice total) wants its hooks to know whether a client, server code or another hook made the write. `client` is a client batch at depth 0 (the sync write path, and `records/write` of the HTTP data API with its dry run, which a remote CLI `record write` uses). `server` is a write of server code at depth 0 (a route's `ctx.db` and `ctx.admin.db`, an RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and each write of an `after` run, which is a new transaction. `hook` is a write that a guard, a `before` or a `beforeCommit` hook makes inside the transaction (a nested write), whatever the outer write was. A guard and a `before` hook have the origin of the write of their op. A `beforeCommit` and an `after` hook have one value for each transaction, that of its depth-0 write (`Commit::origin`), so never `hook`. The origin of a write carries the value (`Origin::source`, the enum `WriteSource`); each place that makes an origin sets it, and it is not read from the depth, since an `after` run has a depth greater than 0 and is `server`. `client` is set only by the write path of a client batch (`Origin::client`). It changes no rule check and no audit row: a field that clients must not write stays protected by `fieldRules`, which do not check a hook's change to `record`, a write of full authority, or the writes of a hook's `db`. The JS runtime refuses a call whose origin it does not know (fail closed). The seat context does not change.
 
 ### 22.2 Rules that the build added for all code of the part
 
@@ -1429,3 +1585,51 @@ Not proved: a real public network for `fetch` (CI uses local servers); TLS of `f
 - **A public route refuses each `Authorization` header that is not a `Bearer`** (401, before the JS runs): a sender with HTTP Basic cannot call it.
 - **A `codes.issue` with no `proof` has no cap for one `subject`.** An app that issues codes on request limits that itself, for example with a counter in `kv`. An email-proof code (`proof: 'email'`, ruling 23) has the caps of class K: 5 for one email in `auth.throttle.windowMinutes`, and 30 for one client address in 15 minutes.
 - **A master key rotation makes each token and each code invalid** (`invalid_token`, `invalid_code`).
+
+## 23. The client address and the limit helper (TinyCld G19, 2026-12-23)
+
+Date: 2026-12-23. Design: `docs/plans/2026-12-23-client-addr-frames-design.md`, section "PR 1 — G19" (R1 to R11). Plan: `docs/plans/2026-12-23-client-addr-frames-1.md` (Tasks 1 to 7, rulings 1 to 13). Each item is in the form "what — why — cost if wrong". A line "Built as:" says where the build adds a detail.
+
+### 23.1 The rulings of the design, as built
+
+1. **R1. `ctx.client` of a route and of an RPC function is `{ address, network } | null`, frozen.** `address` is the canonical text of the address (an IPv4 address in IPv6 form is the IPv4 address). `network` is `limit_key(address)`: `a.b.c.d/32` for IPv4, the `/64` for IPv6. — TinyCld needs a key for an abuse limit that a client cannot change. — Cost if wrong: a package keys on the wrong unit. *Built as:* `route.js` `clientOf` makes `ObjectFreeze({ __proto__: null, address, network })`.
+2. **R2. One rule, one computation.** `RouteCaller::client_address(peer, forwarded_for)` computes the address one time for each request, in `admit_request`, with `client_address` and the trusted proxies of the auth guard. The same value goes to the class-R limit (`RouteCaller::admit(client)`) and to `ctx.client`. — Two computations can disagree, and a limit then counts another address than the one the code sees. — Cost if wrong: one more trait method. *Built as:* `request_client` in `routes_http.rs` is the one place that reads `X-Forwarded-For` for `admit`; the files, thumbnails, help values and push routes call it too.
+3. **R3. No socket peer gives `null`.** A request or a socket with no peer address gives `null`: mostly a direct pool call in a Rust test. A route and an RPC function start only from HTTP or the sync socket. The `ctx` of a job, a hook or a cron task has no `client` key. Every HTTP request has a peer. In shard mode the peer is `127.0.0.1:0`, the shard trusts `127.0.0.1/32`, and the supervisor writes one `X-Forwarded-For`: a shard route gets the real client. Without a trusted proxy, a server behind a proxy sees the proxy's address. — An invented address is worse than none. — Cost if wrong: code must check for `null`.
+4. **R4 (plan ruling 11). A JS route never sees the address headers.** `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip` and `cf-connecting-ip` are removed from the headers of a JS route, as `authorization` and `cookie` are: in `forwarded()` and again in `route_holding`. `X-Forwarded-Host` and `X-Forwarded-Proto` stay (no address). — An untrusted peer can write each of them; TinyCld's rule is that a package never reads `X-Forwarded-For` itself. — Cost if wrong: a package that wants the raw chain cannot get it (none is known).
+5. **R5. RPC.** The ferrobase crate computes the address of a sync socket at the upgrade, with `RouteCaller::client_address`, and gives it to `upgrade_on(hub, client, request)`; each `CallRequest` carries `client: Option<IpAddr>`. The data API call (`data_http/call.rs`) uses the value that `admit_request` gave. `RpcRequest` carries it to the JS input, and `RustCall` to a Rust function. — One rule for every entry. — Cost if wrong: one field through three structs. *Built as:* `ferrobase_sync::server::router` (the crate's own endpoint, for tests) passes `None`.
+6. **R6. `kv.limit({ key, max, windowMs })` gives `Promise<{ allowed, remaining, retryAfterMs }>`; `ctx.limit` of a route and of an RPC function is the same function object.** A fixed window: the first counted hit starts a window of `windowMs`; a hit counts while the count is below `max`; a refused hit does not count. Allowed: `remaining = max - count`, `retryAfterMs = 0`. Refused: `remaining = 0`, `retryAfterMs = window end - now`, at least 1. — A generic helper; the caller makes the key (`` `forms:${ctx.client.network}` ``). — Cost if wrong: a burst at the edge of two windows can pass `2 × max`.
+7. **R7. Atomic, one statement.** `KvOp::Limit { package, key, max, window_ms }` is one upsert with `RETURNING` under the single writer: its own `BEGIN IMMEDIATE` transaction outside a transaction, the open transaction of the writer inside one. In a transaction a hit is part of it, and a rollback takes the hit back. — No read-then-write race. — Cost if wrong: in a transaction, a failed write takes its hit back (the docs say: call an abuse limit outside `db.transaction`).
+8. **R8. Own table.** `_kv_limits (package, key, count, window_end, PRIMARY KEY (package, key)) STRICT, WITHOUT ROWID`, with an index on `window_end`. It is created where `_kv` is, and trimmed where `_kv` is: the trim deletes each row whose window ended. — A counter must not show in `kv.list` or be overwritten by `kv.set`. — Cost if wrong: one more internal table.
+9. **R9. Bounds.** `key`: 1 to 512 bytes of UTF-8. `max`: a whole number from 1 to 1,000,000. `windowMs`: a whole number from 1 ms to 30 days. A wrong value is a `TypeError` in JS before any request; Rust checks again and refuses with `invalid_row`. — Bounded rows and windows. — Cost if wrong: a caller with a larger need makes two keys.
+10. **R10. Concurrency.** N parallel hits on one key with max M give exactly M `allowed`: from Rust (threads on the data core) and from JS (parallel calls on the pool, and parallel route requests through the real binary).
+11. **R11. Testing.** `ferrobase test-server --trusted-proxy <CIDR>` repeats, as the key `http.trustedProxy` of `serve`. `startServer({ trustProxy: true })` passes `--trusted-proxy 127.0.0.1/32`. `TestServer.fetchFrom(address, path, init)` and `SignedIn.fetchFrom(...)` send `X-Forwarded-For: <address>`. Without `trustProxy` they throw an `Error` and send nothing; an `address` that is not an IP address is a `TypeError` (no header injection). An IPv6 zone has no meaning: the server drops it.
+
+### 23.2 The rulings of the plan
+
+1. **The hub gets the address from its caller.** `ferrobase-sync` cannot call `client_address`, because `ferrobase-auth` depends on `ferrobase-sync`. — The crate graph. — Cost if wrong: none; the hub stores no proxy list.
+2. **`ferrobase_js::ClientAddress { address: IpAddr, network: IpNet }`** is built only by the ferrobase crate (`routes_http::client_of`). — `ferrobase-js` does not depend on `ferrobase-auth`. — Cost if wrong: none.
+3. **`admit_request` gives back the client** (`Result<IpAddr, Box<Response>>`), and `request_client` is the one reader of the header. — One computation. — Cost if wrong: none.
+4. **A refused hit reads `window_end` with one `SELECT`** in the same writer transaction, because an upsert whose `DO UPDATE … WHERE` is false gives no row. — The write stays one statement. — Cost if wrong: one more read on a refusal.
+5. **`kv.limit` throws `TypeError` for a bad key too**, unlike `kv.set` (`invalid_row`). — R9. — Cost if wrong: two error kinds in one module.
+6. **`ctx.limit` is the same function object as `kv.limit`** (`P.kv = kvOf(P)` in `bind`). — One function, one set of checks. — Cost if wrong: none.
+7. **`_kv_limits` goes with the package.** An uninstall deletes the counters of the package (`BY_PACKAGE`). A counter is not data for the seed snapshot: a database with only counters counts as empty. — Counters are state of the package, not data. — Cost if wrong: none.
+8. **`app_router` takes `SyncSocket { hub, caller }`.** — An eighth parameter trips `too_many_arguments`. — Cost if wrong: none.
+9. **R10 from JS is proved twice:** parallel calls on the pool and parallel route requests through the real binary.
+10. **The header-lines test** (`the_bearer_is_parsed_in_one_place`) stays: the new filter is a separate `.filter(…)` line that does not name `authorization`. — The test pins the one parser of the bearer. — Cost if wrong: none.
+11. **R4 covers every address header** (see 23.1, item 4).
+12. **Rust package routes get the same address.** Before `RustRoutes::answer` and `TopLevel::serve` (top-level and shared paths), the server inserts `ClientAddress` from the value that `admit_request` gave into the request extensions. A Rust package reads `request.extensions().get::<ClientAddress>()` and must never read `X-Forwarded-For` or another address header itself. Its raw headers are not filtered, because a Rust package is compiled-in code. — One rule for all packages. — Cost if wrong: a Rust package that reads the header itself trusts a spoofed value; the docs forbid it. *Built as:* `outer_route::without_outer_route` keeps the `ClientAddress` extension.
+13. **`kv.limit` in a transaction.** `_kv_limits` has no quota: a row lives at most one window (30 days at most) and the trim deletes it; class R bounds the hits of one address. The docs say to call an abuse limit outside `db.transaction`, because a rollback takes the hit back. — Cost if wrong: the table can grow under a spray of IPv6 `/64` keys, for at most 30 days.
+
+### 23.3 What the tests prove
+
+- **One address for the limit and for `ctx.client`.** `routes_auth::a_spoofed_forwarded_for_from_an_untrusted_peer_changes_neither_ctx_client_nor_the_limit_key`: with no trusted proxy, one request from the loopback peer with `X-Forwarded-For: 203.0.113.9` gives `ctx.client` `127.0.0.1` with `127.0.0.1/32`, and counts in class R for `127.0.0.1` and not for `203.0.113.9`. Also `ctx_client_of_a_route_is_the_peer_and_a_spoofed_header_has_no_effect`, `a_forwarded_for_header_of_an_untrusted_peer_does_not_change_the_counted_address`, `a_request_behind_a_trusted_proxy_counts_for_the_forwarded_client` and `the_client_address_of_a_trusted_proxy_peer_is_the_forwarded_client`.
+- **The form of the address.** `ctx_client_behind_a_trusted_proxy_is_the_forwarded_client` (an IPv6 client gives its `/64`; a peer `::ffff:192.0.2.7` gives `192.0.2.7/32`), `ctx_client_has_the_address_and_the_network_and_is_frozen`, `ctx_client_is_null_for_a_request_with_no_client`.
+- **No address header reaches a JS route.** `the_forwarded_headers_never_reach_a_route`, `forwarded_drops_the_bearer_the_cookie_and_the_forwarded_chain`, `the_pool_drops_the_forwarded_chain_too`.
+- **Rust packages.** `a_rust_package_route_reads_the_client_address_behind_a_trusted_proxy`, `a_rust_call_gives_the_client_it_was_given`.
+- **RPC.** `the_client_of_a_call_is_the_peer_unless_a_trusted_proxy_forwards_it` (socket and data API), `an_rpc_call_gives_ctx_client_or_null`, `a_socket_call_with_no_peer_gives_ctx_client_null`, `ctx_has_the_route_fields_and_the_call_id`.
+- **The counter.** `a_limit_allows_max_hits_in_a_window_and_refuses_the_next_without_counting_it`, `a_limit_window_starts_again_at_its_end`, `a_lower_max_on_a_full_window_refuses_and_does_not_count`, `a_limit_hit_in_a_transaction_counts_only_when_it_commits`, `a_limit_is_not_a_kv_row`, `a_limit_survives_a_reopen`, `the_trim_deletes_ended_windows_and_keeps_live_ones`, `limits_of_two_packages_and_two_keys_are_apart`, `limit_values_out_of_range_are_invalid_row_and_the_bounds_pass`, `raw_sql_cannot_read_or_write_kv_limits`, `uninstall_removes_only_the_core_rows_of_the_package`.
+- **Concurrency.** `parallel_hits_on_one_key_allow_exactly_max` (Rust threads), `parallel_kv_limit_calls_allow_exactly_max` (the pool), and the client test `parallel requests from one address pass exactly max` (the real binary).
+- **Server code.** `kv_limit_counts_in_a_job_and_refuses_after_max`, `kv_limit_in_db_transaction_rolls_back_with_it`, `kv_limit_input_out_of_range_is_a_type_error_before_any_request`, `kv_limit_in_a_guard_is_unavailable_here`, `kv_limit_at_load_is_unavailable_here`, `kv_limit_of_a_gone_caller_is_refused_and_does_not_count`, `ctx_limit_is_kv_limit_in_a_route`, `ctx_limit_is_kv_limit_in_an_rpc_function`.
+- **The harness.** `test_server_takes_the_trusted_proxy_flag_as_the_key`, and the client tests `a limited route gives 200 five times then 429, and another address still passes`, `fetchFrom without trustProxy throws and sends nothing` and `fetchFrom rejects a text that is no IP address`.
+
+Not proved: a real reverse proxy in front of `serve` (the tests use the loopback address as the trusted proxy); a shard route with a real supervisor (the shard tests check the fixed peer and the trusted range).

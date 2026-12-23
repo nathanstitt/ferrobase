@@ -8,6 +8,7 @@ use ferrobase_data::{Direction, Expr, MAX_LIMIT, Nulls, OrderTerm, Row, Scalar, 
 use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
+use crate::caldav::home::CalendarRef;
 use crate::error::DavError;
 use crate::mapping::{FileEntry, Mapping};
 use crate::path::DavPath;
@@ -29,10 +30,20 @@ pub struct UserView {
 pub enum Resource {
     /// `/dav/`.
     Context,
+    /// The principal collection: its one member is the principal of the signed-in user.
+    Principals,
     /// The principal of the signed-in user.
     Principal(UserView),
-    /// The calendar home: empty until dav-3 serves the calendars.
+    /// The calendar home: the calendars of the user, the inbox and the outbox.
     CalHome,
+    /// A calendar of the home of the user (boxed: it is the largest kind).
+    Calendar(Box<CalendarRef>),
+    /// A live calendar object that the user reads: its calendar and its row (spec 10.1, 12; ruling P4).
+    CalObject(Box<CalendarRef>, Row),
+    /// The scheduling inbox of the user (its members come with dav-5).
+    Inbox,
+    /// The scheduling outbox of the user.
+    Outbox,
     /// The address-book home: empty until dav-4 serves the address books.
     CardHome,
     /// The file home: one folder for each file entry.
@@ -52,10 +63,10 @@ pub enum Resource {
 }
 
 impl Resource {
-    /// True for a resource that is a collection: each kind but a file and a missing resource.
+    /// True for a resource that is a collection: each kind but a file, a calendar object and a missing resource.
     #[must_use]
     pub fn is_collection(&self) -> bool {
-        !matches!(self, Resource::File(..) | Resource::Missing { .. })
+        !matches!(self, Resource::File(..) | Resource::CalObject(..) | Resource::Missing { .. })
     }
 }
 
@@ -107,6 +118,7 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
     let own = user.id.as_str();
     let of_user = match path {
         DavPath::Context => return Ok(Resource::Context),
+        DavPath::Principals => return Ok(Resource::Principals),
         DavPath::Principal { user }
         | DavPath::CalHome { user }
         | DavPath::CardHome { user }
@@ -144,15 +156,22 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
             let names = names.clone();
             blocking(move || walk.resource(&names)).await
         }
-        // The calendars, the address books and scheduling come in dav-3 to dav-5.
+        DavPath::Calendar { entry, parent, .. } => crate::caldav::home::resolve_calendar(state, user, mapping, entry, parent).await,
+        DavPath::CalObject { entry, parent, href, .. } => {
+            crate::caldav::home::resolve_object(state, user, mapping, entry, parent, href).await
+        }
+        DavPath::Inbox { .. } => Ok(Resource::Inbox),
+        DavPath::Outbox { .. } => Ok(Resource::Outbox),
+        // The address books and the items of the inbox come in dav-4 and dav-5.
         _ => Ok(Resource::Missing { parent: None }),
     }
 }
 
 /// The members of the collection `resource` at `path` for `user`, each with its path, in the order of a `Depth: 1`
-/// answer: the folder of each file entry (the file home), the roots and the shared roots of the user (the root folder of
-/// an entry), or the rows of a folder. A name that two rows have is shown with its id for the second and later rows (plan
-/// ruling 15). Each other resource has no members in dav-2.
+/// answer: the calendars of the user, then the inbox and the outbox (the calendar home), the folder of each file entry
+/// (the file home), the roots and the shared roots of the user (the root folder of an entry), the rows of a folder, or
+/// the objects of a calendar, each at its `href` or `<row id>.ics`. A name that two rows of a folder have is shown with
+/// its id for the second and later rows (plan ruling 15). Each other resource has no members.
 ///
 /// A list has at most `maxTreeItems` rows: a longer list is cut, with a `warn` line `dav_list_cut`.
 ///
@@ -167,6 +186,28 @@ pub async fn members(
 ) -> Result<Vec<(DavPath, Resource)>, DavError> {
     let own = user.id.as_str().to_string();
     let (entry, names, folder) = match (path, resource) {
+        // No other user's principal is listed (spec ruling 12).
+        (DavPath::Principals, Resource::Principals) => {
+            let view = user_view(state, user).await?;
+            return Ok(vec![(DavPath::Principal { user: own }, Resource::Principal(view))]);
+        }
+        (DavPath::CalHome { .. }, Resource::CalHome) => {
+            let calendars = crate::caldav::home::calendars_in(state, user, mapping).await?;
+            let mut members: Vec<(DavPath, Resource)> = calendars
+                .into_iter()
+                .map(|calendar| {
+                    let path =
+                        DavPath::Calendar { user: own.clone(), entry: calendar.entry.name.clone(), parent: calendar.parent_id.clone() };
+                    (path, Resource::Calendar(Box::new(calendar)))
+                })
+                .collect();
+            members.push((DavPath::Inbox { user: own.clone() }, Resource::Inbox));
+            members.push((DavPath::Outbox { user: own.clone() }, Resource::Outbox));
+            return Ok(members);
+        }
+        (DavPath::Calendar { .. }, Resource::Calendar(calendar)) => {
+            return crate::caldav::home::objects_in(state, user, calendar).await;
+        }
         (DavPath::FileHome { .. }, Resource::FileHome) => {
             let members = mapping.files.iter().map(|entry| {
                 let path = DavPath::Files { user: own.clone(), entry: entry.name.clone(), names: Vec::new() };

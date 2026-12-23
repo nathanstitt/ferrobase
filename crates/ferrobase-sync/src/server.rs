@@ -33,6 +33,7 @@
 //! `aggChange` when the groups changed, sent between two turns of the loop.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    net::IpAddr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -50,7 +51,7 @@ use axum::{
 use ferrobase_data::{
     AggregateQuery, AggregateSnapshot, Authority, CheckedSearch, Clock, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits,
     ExpandPlan, Expr, Extent, Json, KeyField, NoServerCode, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId,
-    SearchError, SearchSpec, ServerCode, Snapshot, SystemClock, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey,
+    RowRule, SearchError, SearchSpec, ServerCode, Snapshot, SystemClock, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey,
     effective_filter, is_ulid, new_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -294,6 +295,11 @@ struct Probe {
     decisions: Arc<tokio::sync::RwLock<()>>,
     /// The decisions that wait at that gate now.
     at_decision: AtomicUsize,
+    /// Each turn takes a read guard after it made its frames (with the channel messages it drained), before it sends
+    /// them; `Hub::hold_turn_sends` holds the write guard.
+    sends: Arc<tokio::sync::RwLock<()>>,
+    /// The turns that wait at that gate now.
+    at_send: AtomicUsize,
     /// The tasks that wait at the gate of `Hub::hold_closes` now.
     at_close: AtomicUsize,
     /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
@@ -325,6 +331,13 @@ async fn wait_at_frame(hub: &Hub) {
 async fn wait_at_decision(hub: &Hub) {
     let probe = &hub.slots.probe;
     wait_at_gate(hub, &probe.decisions, &probe.at_decision).await;
+}
+
+/// Waits while a test holds the gate of the turn sends (`Hub::hold_turn_sends`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_send(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    wait_at_gate(hub, &probe.sends, &probe.at_send).await;
 }
 
 /// Waits while a test holds `gate`, with one more in `count` for the time of the wait.
@@ -449,6 +462,10 @@ const GENERATION_CHANGED: HubClose = HubClose { code: CLOSE_GENERATION_CHANGED, 
 /// The close at a raise (`Hub::on_raise`): rows changed with no `_seq`. The client connects again and resumes; its number
 /// is below the new horizon, so each subscription takes a snapshot.
 const RAISED: HubClose = HubClose { code: CLOSE_SERVICE_RESTART, reason: "data_changed" };
+
+/// The reason of the close of `Hub::on_rules` (code 1012): a read rule changed with no operation. The client connects
+/// again and takes snapshots.
+pub const RULES_CHANGED: &str = "rules_changed";
 
 /// What the hub keeps for one connection.
 struct Feed {
@@ -592,6 +609,8 @@ pub struct Hub {
     generation_closes: watch::Sender<u64>,
     /// One more at each `recheck_channel_defs`. Each connection task watches it.
     channel_defs: watch::Sender<u64>,
+    /// One more at each read rule change with no operation (`Hub::on_rules`). Each connection task watches it.
+    rule_changes: Arc<watch::Sender<u64>>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -677,6 +696,10 @@ pub(crate) struct Counters {
     latest_commit: AtomicU64,
     /// The reads of the prefetch of `change` frames (`FeedCounts::prefetch_queries`).
     prefetch_queries: AtomicU64,
+    /// The full change-feed queries (`FeedCounts::full_queries`).
+    full_queries: AtomicU64,
+    /// The id change-feed queries (`FeedCounts::id_queries`).
+    id_queries: AtomicU64,
     /// The commits that wait for a feed permit (`FeedCounts::waiting`).
     feed_waiting: AtomicUsize,
     sub_waiting: AtomicUsize,
@@ -758,6 +781,11 @@ pub struct FeedCounts {
     /// `Database::expand_rows` for each subscription and set of nodes that a commit gave an `expanded` to. A
     /// delete, and an update that changed no forward link field, read none.
     pub prefetch_queries: u64,
+    /// The full queries of the change feed: a queried subscription read whole again because a table that its rule
+    /// reads changed.
+    pub full_queries: u64,
+    /// The id queries of the change feed: the rows of a queried subscription that a commit changed, read again.
+    pub id_queries: u64,
     /// The commits that wait now for a permit of the change-feed queries, one at most for each connection.
     pub waiting: usize,
 }
@@ -824,6 +852,7 @@ impl Hub {
             build_check: RwLock::new(None),
             generation_closes: watch::Sender::new(0),
             channel_defs: watch::Sender::new(0),
+            rule_changes: Arc::new(watch::Sender::new(0)),
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
@@ -1045,6 +1074,22 @@ impl Hub {
         self.slots.probe.at_join.load(Ordering::SeqCst)
     }
 
+    /// Makes each turn of each connection wait after it made its frames (with the channel messages it drained), before
+    /// it sends them, until the guard is dropped. The gate stops every turn (the `hello` turn too), not only the turn
+    /// that a test aims at. A test hook: a revoke in that gap must keep the data of the turn from the client (1c spec
+    /// section 9.4).
+    #[cfg(feature = "test-support")]
+    pub async fn hold_turn_sends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.sends.clone().write_owned().await
+    }
+
+    /// The turns that wait at the gate of [`Hub::hold_turn_sends`] now. A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn turns_at_send(&self) -> usize {
+        self.slots.probe.at_send.load(Ordering::SeqCst)
+    }
+
     /// Makes each client text or binary frame wait between its read (from the socket or from the queue of frames) and
     /// its handling, until the guard is dropped. A test hook: a revoke in that gap must still refuse the frame.
     #[cfg(feature = "test-support")]
@@ -1197,6 +1242,18 @@ impl Hub {
             }
             index.close(all, RAISED);
         })
+    }
+
+    /// For `ferrobase_data::Options::on_rules`: a read rule changed with no operation (an install of a new audit set
+    /// changes the `_auditTarget` rule of `audit`). Each connection that holds a subscription, an aggregate or a pending
+    /// query on a collection whose read rule follows the audit set closes with 1012 `rules_changed`: its client connects
+    /// again and takes snapshots under the new rule (a dependent collection never takes a delta). A schema rule change of an
+    /// operation closes the sockets in the same way (`Hub::close_generation`). It runs on the writer thread and never waits.
+    #[must_use = "the callback does nothing until it is put in the database options"]
+    pub fn on_rules(&self) -> Box<dyn Fn() + Send> {
+        let changes = self.rule_changes.clone();
+        // `send_modify` takes the value's own lock for the increment only, and works with no receiver.
+        Box::new(move || changes.send_modify(|count| *count += 1))
     }
 
     /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
@@ -1363,6 +1420,8 @@ impl Hub {
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
             prefetch_queries: self.counters.prefetch_queries.load(Ordering::Relaxed),
+            full_queries: self.counters.full_queries.load(Ordering::Relaxed),
+            id_queries: self.counters.id_queries.load(Ordering::Relaxed),
             waiting: self.counters.feed_waiting.load(Ordering::Relaxed),
         }
     }
@@ -1623,14 +1682,19 @@ fn keep_socket(_socket: &mut crate::head_timeout::HeadTimeoutIo<tokio::net::TcpS
 /// socket under it, so that after a frame over the limit it can send the close frame and then read and
 /// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
 /// the close frame on the client.
+///
+/// This endpoint has no address of the client: its calls get `None` (`ctx.client` is `null`).
 async fn upgrade(State(hub): State<Arc<Hub>>, request: Request) -> Response {
-    upgrade_on(hub, request).await
+    upgrade_on(hub, None, request).await
 }
 
 /// The upgrade of the sync socket for `hub`, for a router that chooses the hub for each request (a server that
 /// starts its backend again in the process serves a new hub on the same listener). The checks are those of the
 /// endpoint of [`router`]; a hub after [`Hub::close_all`] answers 503.
-pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
+///
+/// `client` is the address of the client, which the caller computes one time from the peer and its trusted proxies. The
+/// hub keeps it for the life of the socket and gives it to each call; no later frame changes it.
+pub async fn upgrade_on(hub: Arc<Hub>, client: Option<IpAddr>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -1672,7 +1736,7 @@ pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-                    serve(socket, hub, id, slot, generation_closes).await;
+                    serve(socket, hub, id, slot, client, generation_closes).await;
                 }
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
@@ -2361,6 +2425,8 @@ pub(crate) struct Connection {
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
     began: std::time::Instant,
+    /// The address of the client from the upgrade (`upgrade_on`); each call gets it. No frame changes it.
+    client: Option<IpAddr>,
 }
 
 /// The text of a `chpub` over the publish rate of its subscription: over its bucket, or over the wait list of its
@@ -3178,6 +3244,29 @@ impl Connection {
         self.pending_channels.remove(id);
     }
 
+    /// `Hub::on_rules`: a read rule that follows the audit set changed. A connection that holds a subscription, an aggregate
+    /// or a pending `sub` or `agg` on such a collection closes after this turn with 1012 `rules_changed`, so that its client
+    /// takes snapshots under the new rule. Another connection stays.
+    fn rules_changed(&mut self) {
+        let (Some(session), Some(database)) = (self.session.as_ref(), self.hub.database.get()) else { return };
+        let schema = database.schema();
+        let follows = |collection: &CollectionName| {
+            schema.collections.get(collection).and_then(|c| c.rules.read.as_ref()).is_some_and(RowRule::holds_audit_target)
+        };
+        let pending = match &self.pending {
+            Some(PendingQuery::Sub(pending)) => Some(&pending.collection),
+            Some(PendingQuery::Agg(pending)) => Some(&pending.collection),
+            Some(PendingQuery::Keys(_)) | None => None,
+        };
+        let holds = session.subscriptions.values().any(|subscription| follows(&subscription.collection))
+            || session.aggregates.values().any(|aggregate| follows(aggregate.collection()))
+            || pending.is_some_and(follows);
+        if holds {
+            tracing::debug!("a read rule changed; a connection that reads its collection closes and takes snapshots");
+            self.close_with = Some((CLOSE_SERVICE_RESTART, RULES_CHANGED));
+        }
+    }
+
     /// `Hub::recheck_channel_defs` (plan 2d-2, ruling AF): each channel subscription whose channel the service no longer
     /// has, or has with another definition, ends with `chclosed` and `channel_changed`; each `chsub` that waits for its
     /// function rule under such a definition ends with an `error` of that code (the drop of its `RuleRun` cancels the run).
@@ -3264,6 +3353,7 @@ impl Connection {
             scopes: session.scopes,
             mark: session.mark.clone(),
             binding: session.binding.clone(),
+            client: self.client,
         };
         // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
@@ -3776,6 +3866,10 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
+        if let Some(message) = audit_collection_refusal(definition, filter.as_ref()) {
+            record_failure(AUDIT_COLLECTION_REQUIRED, message);
+            return vec![error(AUDIT_COLLECTION_REQUIRED, message, Some(id))];
+        }
         let ordered = match order.extent() {
             Ok(ordered) => ordered,
             Err(message) => {
@@ -4071,6 +4165,10 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
+        if let Some(message) = audit_collection_refusal(definition, filter.as_ref()) {
+            record_failure(AUDIT_COLLECTION_REQUIRED, message);
+            return vec![error(AUDIT_COLLECTION_REQUIRED, message, Some(id))];
+        }
         if let Err(failure) = definition.check_aggregate(&query) {
             let failure = QueryError::InvalidAggregate(failure);
             let message = failure.to_string();
@@ -4269,7 +4367,7 @@ impl Connection {
     }
 
     /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
-    /// query and the waiting commit (and the permits they wait for), the re-run, the session (its
+    /// query and the waiting commit (and the permits they wait for), the re-run, the calls in flight, the session (its
     /// subscriptions and its registration in the hub), the channel of commits, and its places in the limits.
     /// A second call finds nothing left.
     fn release(&mut self) {
@@ -4279,6 +4377,10 @@ impl Connection {
         self.channel_subs.clear();
         self.pending_channels.clear();
         self.channel_rules.abort_all();
+        // A call that started before a revoke must not run on after the connection ended. The drop of the connection
+        // aborts them too (its `JoinSet`); this is earlier, before the close frame and its handshake.
+        self.calls.abort_all();
+        self.call_ids.clear();
         self.session = None;
         self.new_commits = None;
         self.commits = None;
@@ -4407,8 +4509,13 @@ impl Connection {
         if !session.subscriptions.values().any(|subscription| queried(&subscription)) {
             return false;
         }
-        let (touched, affected) = commit_scope(database, commit, true);
-        session.subscriptions.values().filter(queried).any(|subscription| requery_for(subscription, commit, &touched, &affected).is_some())
+        let schema = database.schema();
+        let (touched, affected) = commit_scope_in(&schema, commit);
+        session
+            .subscriptions
+            .values()
+            .filter(queried)
+            .any(|subscription| requery_for(&schema, subscription, commit, &touched, &affected).is_some())
     }
 
     async fn on_commit(&mut self, commit: &Commit, permit: Option<OwnedSemaphorePermit>) -> Vec<ServerMessage> {
@@ -4465,7 +4572,7 @@ impl Connection {
                     }
                 }
                 Tracking::Queried { .. } => {
-                    let requery = requery_for(subscription, commit, &touched, &affected);
+                    let requery = requery_for(&schema, subscription, commit, &touched, &affected);
                     if requery.is_none() {
                         // Nothing that the rows read changed: they are those of this commit too.
                         subscription.synced_seq = commit.seq;
@@ -4665,20 +4772,77 @@ fn commit_scope_in<'c>(schema: &ferrobase_data::Schema, commit: &'c Commit) -> (
     (touched, affected)
 }
 
+/// The code of a `sub` or an `agg` on a collection whose read rule follows the audit set (`audit`) with no `collection`
+/// `_eq` a text in its `where` (design of the audit log, section 5.3).
+pub const AUDIT_COLLECTION_REQUIRED: &str = "audit_collection_required";
+
+/// The text of `AUDIT_COLLECTION_REQUIRED`.
+const AUDIT_COLLECTION_MESSAGE: &str = "a sub or an agg on audit needs \"collection\": {\"_eq\": \"<package>/<collection>\"} in its where";
+
+/// The refusal of a `sub` or an `agg` on `definition` with `filter`: `Some` when the read rule of the collection follows the
+/// audit set and the filter names no collection address ([`audit_target_of`]).
+fn audit_collection_refusal(definition: &ferrobase_data::Collection, filter: Option<&Expr>) -> Option<&'static str> {
+    let follows = definition.rules.read.as_ref().is_some_and(RowRule::holds_audit_target);
+    (follows && audit_target_of(filter).is_none()).then_some(AUDIT_COLLECTION_MESSAGE)
+}
+
+/// The value of a `collection` `_eq` a text that the filter requires: the filter itself, or a part of an `_and` of it (at
+/// any depth). Each row of the filter has this collection address.
+fn audit_target_of(filter: Option<&Expr>) -> Option<&str> {
+    match filter? {
+        Expr::Eq(field, value) => match (&**field, &**value) {
+            (Expr::Field(name), Expr::Value(ferrobase_data::Scalar::Text(target))) if name == "collection" => Some(target.as_str()),
+            _ => None,
+        },
+        Expr::And(parts) => parts.iter().find_map(|part| audit_target_of(Some(part))),
+        _ => None,
+    }
+}
+
 /// The feed query that `commit` needs for a queried subscription: a full query when a dependency of its
 /// rule changed, an id query when only rows of its collection changed, else none.
+///
+/// A subscription whose read rule follows the audit set (`audit`) has `collection` `_eq` a target in its filter
+/// (`subscribe` refuses it otherwise): only its rows of that collection can change. It gets a full query only when the
+/// commit touched [`ferrobase_data::Schema::audit_scope`] of the target, and an id query only for the changed rows of
+/// `audit` of that target: a commit of another registered collection, which writes its own `audit` rows, queries nothing.
 fn requery_for(
+    schema: &ferrobase_data::Schema,
     subscription: &Subscription,
     commit: &Commit,
     touched: &BTreeSet<&CollectionName>,
     affected: &BTreeSet<CollectionName>,
 ) -> Option<Requery> {
+    let follows =
+        schema.collections.get(&subscription.collection).and_then(|c| c.rules.read.as_ref()).is_some_and(RowRule::holds_audit_target);
+    if let Some(target) = audit_target_of(subscription.filter.as_ref()).filter(|_| follows) {
+        if schema.audit_scope(target).iter().any(|collection| touched.contains(collection)) {
+            return Some(Requery::Full);
+        }
+        let ids: BTreeSet<RowId> = commit
+            .changes
+            .iter()
+            .filter(|change| change.collection == subscription.collection && audit_row_of(change, target))
+            .map(change_id)
+            .collect();
+        return (!ids.is_empty()).then_some(Requery::Ids(ids));
+    }
     if affected.contains(&subscription.collection) {
         Some(Requery::Full)
     } else if touched.contains(&subscription.collection) {
         Some(Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect()))
     } else {
         None
+    }
+}
+
+/// True when the changed `audit` row can be a row of `target`: its old or its new row has that `collection`, or neither
+/// is known (a value that does not convert): then the id query looks.
+fn audit_row_of(change: &ferrobase_data::Change, target: &str) -> bool {
+    let of = |row: &Row| matches!(row.get("collection"), Some(Value::Text(collection)) if collection == target);
+    match (change.old.row(), change.new.as_ref()) {
+        (None, None) => true,
+        (old, new) => old.is_some_and(of) || new.is_some_and(of),
     }
 }
 
@@ -4910,8 +5074,14 @@ async fn follow(
     let keys = query.keys.map(|set| (set.key().clone(), set.values()));
     let (search, search_ops) = (query.search.cloned(), query.search_ops);
     let (kind, scope) = match requery {
-        Requery::Full => ("full", None),
-        Requery::Ids(ids) => ("ids", Some(ids)),
+        Requery::Full => {
+            query.counters.full_queries.fetch_add(1, Ordering::Relaxed);
+            ("full", None)
+        }
+        Requery::Ids(ids) => {
+            query.counters.id_queries.fetch_add(1, Ordering::Relaxed);
+            ("ids", Some(ids))
+        }
     };
     let ids: Option<Vec<RowId>> = scope.as_ref().map(|ids| ids.iter().cloned().collect());
     // The permit moves into the blocking task, so it is held exactly while the query runs, also when
@@ -5030,6 +5200,18 @@ async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Opt
         Some(receiver) => receiver.await.ok(),
         None => std::future::pending().await,
     }
+}
+
+/// The frames of a turn after a hub close (fail closed): only the `error`s of an auth refusal with a frame id (a
+/// refused `token` frame, or a frame that the actor check refused), which tell the client why it closes. Commits,
+/// results, channel messages and all other frames, other errors too, are dropped: data that the turn made must not reach
+/// a revoked client.
+fn only_auth_refusals(mut outgoing: Vec<ServerMessage>) -> Vec<ServerMessage> {
+    let refusals = [AuthRefusal::SessionEnded, AuthRefusal::UserDisabled, AuthRefusal::InvalidToken, AuthRefusal::TokenExpired];
+    outgoing.retain(
+        |frame| matches!(frame, ServerMessage::Error { code, id: Some(_), .. } if refusals.iter().any(|refusal| refusal.code() == code)),
+    );
+    outgoing
 }
 
 /// The close of a connection that the hub dropped: the code of a revoke, or 1013 for one that fell behind.
@@ -5247,7 +5429,14 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
     matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut generation_closes: watch::Receiver<u64>) {
+async fn serve(
+    mut socket: Socket,
+    hub: Arc<Hub>,
+    id: u64,
+    slot: SocketSlot,
+    client: Option<IpAddr>,
+    mut generation_closes: watch::Receiver<u64>,
+) {
     #[cfg(feature = "test-support")]
     let task = LiveTask::start(hub.slots.clone());
     tracing::debug!("connection opened");
@@ -5282,12 +5471,15 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         expiry: None,
         bucket,
         began,
+        client,
     };
     let mut closed = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
     let mut stop = connection.hub.stop.subscribe();
     // `Hub::recheck_channel_defs`; a change before this point is not one for this connection (it has no subscription).
     let mut channel_defs = connection.hub.channel_defs.subscribe();
+    // `Hub::on_rules`; a change before this point is not one for this connection (it has no subscription).
+    let mut rule_changes = connection.hub.rule_changes.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -5375,6 +5567,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
             // `queued_frames` while the connection was busy is handled before the next turn.)
             Ok(()) = channel_defs.changed() => {
                 connection.recheck_channel_defs()
+            }
+            // Before the pending query: a `sub` whose query read the old rule must not become live after the change.
+            Ok(()) = rule_changes.changed() => {
+                connection.rules_changed();
+                Vec::new()
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
                 match (connection.pending.take(), result) {
@@ -5499,11 +5696,30 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         if connection.closing {
             break;
         }
-        let outgoing = connection.with_channel_frames_first(outgoing);
+        // The channel messages are drained first, then the check of a drop: a message published after a revoke can be in
+        // the queue (a channel subscription stays in the hub's table until `release`), and the select may have polled
+        // the hub close before the end. After the hub dropped the connection the turn fails closed: only the `error` of
+        // an auth refusal with a frame id goes out, before the close; no data that the turn made reaches the client. The
+        // feed of a `hello` that joined the hub in this turn is installed before the check, so an end after the join
+        // also drops its `ready`. A drop during the send is the filter of `send_all`.
         if let Some(feed) = connection.new_commits.take() {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
             connection.dropped = Some(feed.dropped);
+        }
+        let outgoing = connection.with_channel_frames_first(outgoing);
+        #[cfg(feature = "test-support")]
+        wait_at_send(&connection.hub).await;
+        let dropped = connection.dropped.as_deref().is_some_and(|dropped| dropped.load(Ordering::SeqCst));
+        if dropped
+            && let Some(end) =
+                HubEnd::now(&stop, &generation_closes, connection.dropped.as_deref(), &mut closed, &connection.hub.connections)
+        {
+            let outgoing = only_auth_refusals(outgoing);
+            if send_all(&mut socket, outgoing, limits.idle_timeout, connection.dropped.as_deref()).await {
+                end.close(&mut socket, &mut connection, commit_buffer).await;
+            }
+            break;
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes

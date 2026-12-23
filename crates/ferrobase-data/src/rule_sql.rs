@@ -25,8 +25,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
+    audit::is_audit,
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
-    names::{CollectionName, RowId},
+    names::{CollectionName, PackageName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
     scalar::{Row, Scalar, User},
     schema::{Collection, Field, FieldType, Schema},
@@ -107,6 +108,9 @@ impl RowRule {
             RowRule::Pure(expr) => expr.row_fields(),
             RowRule::WithExists(tree) => {
                 let mut names: BTreeSet<&str> = tree.conditions().into_iter().flat_map(Expr::row_fields).collect();
+                if tree.holds_audit_target() {
+                    names.extend(AUDIT_ROW_FIELDS);
+                }
                 for exists in tree.exists_nodes() {
                     names.extend(exists.operands().filter_map(|operand| match operand {
                         Operand::Field(name) => Some(name.as_str()),
@@ -126,16 +130,48 @@ impl RowRule {
         columns: &Columns<'_>,
         exclude: Option<&RowId>,
     ) -> (String, Vec<Scalar>) {
-        let Some(own) = schema.collections.get(collection) else { return fails_closed() };
-        let sql = match self {
-            RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(Some(user), columns),
+        match self.compiled(schema, collection, user, columns, exclude, &mut 0, "") {
+            Some(sql) => (sql.text, sql.params),
+            None => fails_closed(),
+        }
+    }
+
+    /// The condition of the rule of `collection` on the row of `columns`, inside a larger rule: its `exists` aliases are
+    /// numbered from `next`, which it moves past them, so that they never meet the aliases of the rule around it, and its
+    /// tables take the schema `prefix` of the rule around it. `None` when the rule does not compile (the caller fails
+    /// closed). The branches of `_auditTarget` use it.
+    pub(crate) fn sql_on(
+        &self,
+        schema: &Schema,
+        collection: &CollectionName,
+        user: &User,
+        columns: &Columns<'_>,
+        next: &mut usize,
+        prefix: &'static str,
+    ) -> Option<Sql> {
+        self.compiled(schema, collection, user, columns, None, next, prefix)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "each argument is one input of the rule; a struct would only rename them")]
+    fn compiled(
+        &self,
+        schema: &Schema,
+        collection: &CollectionName,
+        user: &User,
+        columns: &Columns<'_>,
+        exclude: Option<&RowId>,
+        next: &mut usize,
+        prefix: &'static str,
+    ) -> Option<Sql> {
+        let own = schema.collections.get(collection)?;
+        match self {
+            RowRule::Pure(expr) if expr.check_shape().is_ok() => Some(expr.condition_sql(Some(user), columns)),
             RowRule::WithExists(tree) if compiles(tree, schema, own, collection) => {
-                let context = Context { schema, own, own_name: collection, user, columns, exclude };
-                tree_sql(tree, &context, &mut 0)
+                let context = Context { schema, own, own_name: collection, user, columns, exclude, prefix };
+                Some(tree_sql(tree, &context, next))
             }
-            RowRule::Pure(_) | RowRule::WithExists(_) => return fails_closed(),
-        };
-        (sql.text, sql.params)
+            RowRule::Pure(_) | RowRule::WithExists(_) => None,
+        }
     }
 }
 
@@ -144,9 +180,16 @@ fn comparable(fields: &std::collections::BTreeMap<String, Field>, name: &str) ->
     fields.get(name).is_some_and(|field| field.field_type != FieldType::Json)
 }
 
+/// The fields of the audit row that `_auditTarget` reads.
+const AUDIT_ROW_FIELDS: [&str; 3] = ["collection", "record", "parent"];
+
 /// True when the tree has the shape that `RowRule::check` and `check_targets` accept against `schema`,
-/// for the collection `own` (named `own_name`).
-fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &CollectionName) -> bool {
+/// for the collection `own` (named `own_name`). An `_auditTarget` compiles only in a rule of the built-in `audit`, with the
+/// fields that it reads (the schema check allows it only in its read rule).
+pub(crate) fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &CollectionName) -> bool {
+    if tree.holds_audit_target() && !(is_audit(own_name) && AUDIT_ROW_FIELDS.iter().all(|field| comparable(&own.fields, field))) {
+        return false;
+    }
     let nodes = tree.exists_nodes();
     let operand_ok = |operand: &Operand| {
         !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
@@ -180,22 +223,25 @@ fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &Colle
 }
 
 /// What one rule's SQL is generated for.
-struct Context<'a> {
-    schema: &'a Schema,
+pub(crate) struct Context<'a> {
+    pub(crate) schema: &'a Schema,
     /// The rule's own collection.
-    own: &'a Collection,
+    pub(crate) own: &'a Collection,
     /// The name of the rule's own collection.
-    own_name: &'a CollectionName,
-    user: &'a User,
+    pub(crate) own_name: &'a CollectionName,
+    pub(crate) user: &'a User,
     /// Where a field of the rule's row is read.
-    columns: &'a Columns<'a>,
+    pub(crate) columns: &'a Columns<'a>,
     /// The id of a row that an `exists` on the rule's own collection leaves out (`to_candidate_sql`).
-    exclude: Option<&'a RowId>,
+    pub(crate) exclude: Option<&'a RowId>,
+    /// The schema before each table name of an `exists`: empty, or `main.` for the fragment of a read as a user
+    /// (`read_fragment`), where a name of the statement must not take the place of a table.
+    pub(crate) prefix: &'static str,
 }
 
 /// SQLite's storage class of a value in a `STRICT` table.
-#[derive(Clone, Copy, PartialEq)]
-enum Class {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
     Integer,
     Real,
     Text,
@@ -281,7 +327,7 @@ fn plain(other: &Sql, value: &Sql) -> Sql {
 }
 
 /// The class of the column `name` of `collection`; `None` when the schema lacks it or it is a `json` field.
-fn class_of(schema: &Schema, collection: &CollectionName, name: &str) -> Option<Class> {
+pub(crate) fn class_of(schema: &Schema, collection: &CollectionName, name: &str) -> Option<Class> {
     schema.collections.get(collection).and_then(|collection| collection.fields.get(name)).and_then(|field| column_class(&field.field_type))
 }
 
@@ -300,17 +346,38 @@ fn joined(parts: Vec<Sql>, glue: &str) -> Sql {
     Sql::new(text, parts.into_iter().flat_map(|part| part.params).collect())
 }
 
+/// The parts of the SQL of an `exists`: the alias of its table, the `FROM` text (the table and the join step) with the
+/// values of the join, and its other pairs joined by `AND` (empty text for none), with their values.
+pub(crate) struct ExistsParts {
+    /// The alias of the `exists` table, `o<N>`.
+    pub(crate) alias: String,
+    /// `<prefix>"<table>" AS o<N>`, with ` JOIN <prefix>"<join table>" AS o<N+1> ON <pairs with _other>` for a join step.
+    pub(crate) from: Sql,
+    /// The pairs of `_on` (without the pair `skip`) and the other pairs of the step, joined by ` AND `.
+    pub(crate) condition: Sql,
+}
+
 /// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> WHERE <pair> AND ...))`. With a join step:
 /// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> JOIN "<join table>" AS o<N+1> ON <pairs with _other> WHERE <pairs of _on>
 /// AND <other pairs of the step>))`. `next` is the number of the next alias.
-fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
+pub(crate) fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
+    let parts = exists_parts(exists, context, next, None);
+    let text = format!("(EXISTS (SELECT 1 FROM {} WHERE {}))", parts.from.text, parts.condition.text);
+    Sql::new(text, [parts.from.params, parts.condition.params].concat())
+}
+
+/// The parts of [`exists_sql`]; the pair of `_on` at the index `skip` is left out of the condition (the column form of
+/// `read_fragment` reads that pair's column instead).
+pub(crate) fn exists_parts(exists: &Exists, context: &Context<'_>, next: &mut usize, skip: Option<usize>) -> ExistsParts {
     let alias = format!("o{next}");
     *next += 1;
     let other = Columns::Alias(&alias);
     let mut pairs: Vec<Sql> = exists
         .pairs
         .iter()
-        .map(|(name, operand)| pair_sql(&other.field(name), class_of(context.schema, &exists.collection, name), operand, context))
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != skip)
+        .map(|(_, (name, operand))| pair_sql(&other.field(name), class_of(context.schema, &exists.collection, name), operand, context))
         .collect();
     if let Some(id) = context.exclude.filter(|_| exists.collection == *context.own_name) {
         let column = other.field("id");
@@ -335,13 +402,13 @@ fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
         }
         let on = joined(on, " AND ");
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-        join_text = format!(" JOIN \"{}\" AS {join_alias} ON {}", through.collection.table(), on.text);
+        join_text = format!(" JOIN {}\"{}\" AS {join_alias} ON {}", context.prefix, through.collection.table(), on.text);
         join_params = on.params;
     }
     let condition = joined(pairs, " AND ");
     // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-    let text = format!("(EXISTS (SELECT 1 FROM \"{}\" AS {alias}{join_text} WHERE {}))", exists.collection.table(), condition.text);
-    Sql::new(text, [join_params, condition.params].concat())
+    let from = format!("{}\"{}\" AS {alias}{join_text}", context.prefix, exists.collection.table());
+    ExistsParts { alias, from: Sql::new(from, join_params), condition }
 }
 
 fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
@@ -361,5 +428,108 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
             let inner = tree_sql(inner, context, next);
             Sql::new(format!("(NOT {})", inner.text), inner.params)
         }
+        RuleTree::AuditTarget => audit_target_sql(context, next),
+    }
+}
+
+/// The SQL of `_auditTarget` (design of the audit log, section 5.1): the `OR` of these branches, from the audit set of the
+/// schema, in address order.
+///
+/// - The superuser: `(EXISTS (SELECT 1 FROM "users" AS o<N> WHERE o<N>."id" IS ? AND o<N>."superuser" IS ?))`, the
+///   `exists` node of `users` with `id = _user.id` and `superuser = true`.
+/// - For each registered collection `c` with the read rule `R`:
+///   `(<collection> IS ? AND EXISTS (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record> AND <R on t>))`.
+/// - For each registered `c` with a parent field into `p`, whose read rule is `P`: `(<collection> IS ? AND NOT EXISTS
+///   (SELECT 1 FROM "<c>" AS t WHERE t."id" IS <record>) AND EXISTS (SELECT 1 FROM "<p>" AS t WHERE t."id" IS <parent> AND
+///   <P on t>))`.
+///
+/// The address of `c` is a bound value. Each table name comes from a validated collection name, as in `exists_sql`, and
+/// takes the schema prefix of the context (`main.` in a read as a user, `read_fragment`). The rules on `t` take their `exists` aliases from the same counter as the rest of the rule, so no alias appears twice. The
+/// branches fail closed: a collection that the schema lacks, or whose rule does not compile (its record branch and its
+/// parent branch both go: only a superuser reads its rows), and a parent whose collection or rule does not compile, give
+/// no branch. A collection with no read rule has none either. The rule of a collection other than `audit` never
+/// compiles here (`compiles`), so no rule reads itself.
+pub(crate) fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
+    let mut branches = Vec::new();
+    if let Some(superuser) = superuser_sql(context, next) {
+        branches.push(superuser);
+    }
+    for (collection, entry) in context.schema.audit().iter() {
+        // A package registers only its own collections, so `audit` is never in the set; if it were, its branch would
+        // compile this rule again without end. It gives no branch.
+        if is_audit(collection) {
+            continue;
+        }
+        let Some(own) = target_sql(context, collection, "record", next) else { continue };
+        // The address is a bound value, never text of the statement.
+        let same = || plain(&context.columns.field("collection"), &Sql::new("?", vec![Scalar::Text(collection.to_string())]));
+        branches.push(joined(vec![same(), own], " AND ").wrapped());
+        let Some(parent) = &entry.parent else { continue };
+        let target =
+            context.schema.collections.get(collection).and_then(|c| c.fields.get(parent)).and_then(|field| match &field.field_type {
+                FieldType::Relation { target, .. } => Some(target),
+                _ => None,
+            });
+        // The audit row keeps the value of the parent field in its column `parent`.
+        let Some(parent_rule) = target.filter(|target| !is_audit(target)).and_then(|target| target_sql(context, target, "parent", next))
+        else {
+            continue;
+        };
+        let record = context.columns.field("record");
+        // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+        let gone = Sql::new(
+            format!(
+                "(NOT EXISTS (SELECT 1 FROM {}\"{}\" AS {TARGET_ALIAS} WHERE {TARGET_ALIAS}.\"id\" COLLATE BINARY IS {}))",
+                context.prefix,
+                collection.table(),
+                record.text
+            ),
+            record.params,
+        );
+        branches.push(joined(vec![same(), gone, parent_rule], " AND ").wrapped());
+    }
+    if branches.is_empty() {
+        return Sql::new("(0)", vec![]);
+    }
+    joined(branches, " OR ").wrapped()
+}
+
+/// The branch of a superuser: the `exists` node on `users` with `id = _user.id` and `superuser = true`; `None` when the
+/// schema has no such collection or field.
+fn superuser_sql(context: &Context<'_>, next: &mut usize) -> Option<Sql> {
+    let users = CollectionName::new(&PackageName::builtin(), "users").ok()?;
+    let found = context.schema.collections.get(&users)?;
+    if !comparable(&found.fields, "superuser") || !comparable(&found.fields, "id") {
+        return None;
+    }
+    let pairs = vec![("id".to_string(), Operand::User(UserValue::Id)), ("superuser".to_string(), Operand::Value(Scalar::Bool(true)))];
+    Some(exists_sql(&Exists { collection: users, pairs, through: None }, context, next))
+}
+
+/// `EXISTS (SELECT 1 FROM "<collection>" AS t WHERE t."id" IS <the field key of the audit row> AND <the read rule of
+/// collection on t>)`; `None` when the schema lacks the collection, it has no read rule, or the rule does not compile.
+fn target_sql(context: &Context<'_>, collection: &CollectionName, key: &str, next: &mut usize) -> Option<Sql> {
+    let found = context.schema.collections.get(collection)?;
+    let rule = found.rules.read.as_ref()?;
+    let target = Columns::Alias(TARGET_ALIAS);
+    let condition = rule.sql_on(context.schema, collection, context.user, &target, next, context.prefix)?;
+    let key = context.columns.field(key);
+    let id = plain(&target.field("id"), &key);
+    let inner = joined(vec![id, condition], " AND ");
+    // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+    Some(Sql::new(
+        format!("(EXISTS (SELECT 1 FROM {}\"{}\" AS {TARGET_ALIAS} WHERE {}))", context.prefix, collection.table(), inner.text),
+        inner.params,
+    ))
+}
+
+/// The alias of the row of a registered collection (or of its parent) in a branch of `_auditTarget`. Each branch is its
+/// own subquery, so one alias serves all; the `exists` aliases inside are `o<N>`, and the audit row is [`ROW_ALIAS`].
+const TARGET_ALIAS: &str = "t";
+
+impl Sql {
+    /// The text in parentheses.
+    fn wrapped(self) -> Sql {
+        Sql::new(format!("({})", self.text), self.params)
     }
 }

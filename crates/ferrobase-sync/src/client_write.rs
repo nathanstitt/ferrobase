@@ -95,18 +95,19 @@ pub fn write_batch(
     let Ok(mut session) = code.session(&ops) else {
         return refused(database, (user, key), &ops, WriteError::Busy);
     };
+    // The one place that makes the origin of a client batch: its hooks see the origin `client`.
+    let origin = Origin::client(request_id, user.clone());
     if let Some(held) = session.as_mut() {
         let stored = database.stored_rows(user, &op_ids(&ops)).map_err(read_failure)?;
         // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
         // read, gets `None` from `stored_rows`.
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = code.guard(held.as_mut(), user, &request_id, &ops, &old) {
+        if let Err(refusal) = code.guard(held.as_mut(), user, &origin, &ops, &old) {
             drop(session);
             return refused(database, (user, key), &ops, refusal);
         }
     }
-    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
     match key {
         Some(key) => database
             .write_keyed_marked_stamped(&Authority::User(user.clone()), origin, Some(key), ops, session, mark, decided)

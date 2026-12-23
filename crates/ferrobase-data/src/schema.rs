@@ -8,13 +8,14 @@ use std::{
 use serde::{Deserialize, Deserializer};
 
 use crate::{
+    audit::{AUDIT_COLLECTION, AuditSet, is_audit},
     authority::Authority,
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
     expr::{Columns, Expr, ExprError, Sql},
     names::{BUILTIN_PACKAGE, CollectionName, NameError, PackageName, short_name_ok},
     order::{CheckedOrder, Direction, Nulls},
-    rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
+    rule::{AUDIT_TARGET_PLACE, ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
     search::{Analyzer, SearchIndex},
     wire::{Json, shown_key},
@@ -635,6 +636,8 @@ pub struct Schema {
     /// The extra fields of `users` that the app's `users.ts` declares (empty with no `users.ts`); the fields of `users`
     /// that are not built-in.
     app_user_fields: BTreeSet<String>,
+    /// The collections that the audit log records (empty: none). The loader of the app sets it after the merge.
+    audit: AuditSet,
 }
 
 /// Why a schema was refused.
@@ -1234,6 +1237,10 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
     }
     for (rule_name, rule) in collection.rules.named() {
         rule.check(&collection.fields).map_err(|e| invalid(None, format!("rule \"{rule_name}\": {e}")))?;
+        // A package schema never names the built-in `audit`, so this refuses the node in each package schema too.
+        if rule.holds_audit_target() && !(rule_name == "read" && is_audit(name)) {
+            return Err(invalid(None, format!("rule \"{rule_name}\": {AUDIT_TARGET_PLACE}")));
+        }
     }
     for (field_name, field) in &collection.fields {
         for (kind, rule) in [("read", &field.read), ("write", &field.write)] {
@@ -1386,7 +1393,12 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]), app_user_fields: BTreeSet::new() })
+        Ok(Schema {
+            collections,
+            peers: BTreeMap::from([(package.clone(), peers.clone())]),
+            app_user_fields: BTreeSet::new(),
+            audit: AuditSet::default(),
+        })
     }
 
     /// The extra fields of `users` that the app's `users.ts` declares; empty when the app has none.
@@ -1399,6 +1411,18 @@ impl Schema {
     /// merge of `users.ts`.
     pub fn set_app_user_fields(&mut self, fields: BTreeSet<String>) {
         self.app_user_fields = fields;
+    }
+
+    /// The collections that the audit log records.
+    #[must_use]
+    pub fn audit(&self) -> &AuditSet {
+        &self.audit
+    }
+
+    /// Records the collections that the audit log records; the loader of the app calls it after the merge. A merge keeps
+    /// the set of this schema.
+    pub fn set_audit(&mut self, audit: AuditSet) {
+        self.audit = audit;
     }
 
     /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this
@@ -1430,13 +1454,31 @@ impl Schema {
                 if let Some(refusal) = self.peer_refusal(name, target) {
                     return Err(refusal);
                 }
+                // An `expand` would reach `audit` through it, and the read rule of `audit` reads the registered
+                // collections (design 4.4).
+                if is_audit(target) {
+                    return Err(invalid(format!(
+                        "a relation cannot target the built-in collection {AUDIT_COLLECTION}: only the core reads and writes it"
+                    )));
+                }
                 if !self.collections.contains_key(target) {
                     return Err(invalid(format!("the relation target \"{target}\" does not exist")));
                 }
             }
-            for (_, rule) in collection.rules.named() {
+            for (rule_name, rule) in collection.rules.named() {
                 if let Some(refusal) = rule.dependencies().iter().find_map(|target| self.peer_refusal(name, target)) {
                     return Err(refusal);
+                }
+                // The compile of `_auditTarget` puts the read rule of each registered collection in the rule of `audit`:
+                // a rule that reads `audit` would make it recurse (design 4.4).
+                if rule.dependencies().iter().any(is_audit) {
+                    return Err(SchemaError::Invalid {
+                        collection: name.to_string(),
+                        field: None,
+                        message: format!(
+                            "rule \"{rule_name}\": an \"_exists\" or a \"_through\" cannot name the built-in collection {AUDIT_COLLECTION}"
+                        ),
+                    });
                 }
             }
             check_exists_targets(&self.collections, name, collection, |_| true)?;
@@ -1470,9 +1512,63 @@ impl Schema {
     pub fn dependents_of(&self, collection: &CollectionName) -> Vec<CollectionName> {
         self.collections
             .iter()
-            .filter(|(_, definition)| definition.rules.read.as_ref().is_some_and(|rule| rule.dependencies().contains(collection)))
+            .filter(|(_, definition)| definition.rules.read.as_ref().is_some_and(|rule| self.rule_dependencies(rule).contains(collection)))
             .map(|(name, _)| name.clone())
             .collect()
+    }
+
+    /// The collections that the read rule of `collection` reads: those of its `exists` nodes, and for an `_auditTarget`
+    /// those of [`Schema::audit_scope`] for each registered collection. Empty for a pure rule or an unknown collection.
+    #[must_use]
+    pub fn read_dependencies(&self, collection: &CollectionName) -> BTreeSet<CollectionName> {
+        self.collections.get(collection).and_then(|c| c.rules.read.as_ref()).map_or_default(|rule| self.rule_dependencies(rule))
+    }
+
+    fn rule_dependencies(&self, rule: &RowRule) -> BTreeSet<CollectionName> {
+        let mut dependencies = rule.dependencies();
+        if rule.holds_audit_target() {
+            dependencies.extend(Schema::users());
+            for (collection, _) in self.audit.iter() {
+                dependencies.extend(self.audit_scope_of(collection));
+            }
+        }
+        dependencies
+    }
+
+    /// The collections whose change can change which `audit` rows of the collection with the address `target` a user
+    /// reads: `users` (the superuser branch), and for a registered collection its own table, the table of its parent and
+    /// the tables that their read rules read. For an address that is not registered (or not an address): `users` only.
+    #[must_use]
+    pub fn audit_scope(&self, target: &str) -> BTreeSet<CollectionName> {
+        let mut scope: BTreeSet<CollectionName> = Schema::users().into_iter().collect();
+        if let Ok(collection) = CollectionName::parse(target) {
+            scope.extend(self.audit_scope_of(&collection));
+        }
+        scope
+    }
+
+    /// For a registered `collection`: itself, the target of its parent field, and the tables of the read rules of both
+    /// (the tables of their `exists` nodes). Empty when it is not registered.
+    fn audit_scope_of(&self, collection: &CollectionName) -> BTreeSet<CollectionName> {
+        let Some(entry) = self.audit.get(collection) else { return BTreeSet::new() };
+        let found = self.collections.get(collection);
+        let parent = entry.parent.as_ref().and_then(|parent| match found.and_then(|c| c.fields.get(parent)).map(|f| &f.field_type) {
+            Some(FieldType::Relation { target, .. }) => Some(target.clone()),
+            _ => None,
+        });
+        let mut scope = BTreeSet::new();
+        for name in std::iter::once(collection.clone()).chain(parent) {
+            if let Some(rule) = self.collections.get(&name).and_then(|c| c.rules.read.as_ref()) {
+                scope.extend(rule.dependencies());
+            }
+            scope.insert(name);
+        }
+        scope
+    }
+
+    /// The built-in collection `users`, which the superuser branch of `_auditTarget` reads.
+    fn users() -> Option<CollectionName> {
+        CollectionName::new(&PackageName::builtin(), "users").ok()
     }
 
     /// True when the read rule of `collection` has an `exists`: a dependent collection.

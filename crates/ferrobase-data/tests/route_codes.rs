@@ -49,7 +49,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "codes-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("codes-test".into(), None)
 }
 
 /// A MAC of 32 equal bytes: the tests name a code by this byte.
@@ -328,7 +328,7 @@ fn raw_sql_cannot_read_route_codes() {
     assert_eq!(fx.ids(), before, "nothing changed");
     assert_eq!(fx.stored("app", "code-1").unwrap().2, mac(1).to_vec());
     // In a transaction too, and the transaction stays usable.
-    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for text in statements {
         let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new(), scope: None }) else {
             panic!("{text} is not refused in a transaction")

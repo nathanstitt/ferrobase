@@ -85,8 +85,8 @@ export interface AdminHelpers {
     /** R47: each session of a user ends. */
     signOut(id: string): Promise<void>
     /**
-     * R48: a page of the events of the audit log, newest first. A superuser reads each event; a manager reads the manager
-     * view: the events about the own user and about the users below the own role that are not superusers, of the kinds
+     * R48: a page of the events of the auth event log, newest first. A superuser reads each event; a manager reads the
+     * manager view: the events about the own user and about the users below the own role that are not superusers, of the kinds
      * that a manager may read. Each other caller gets `forbidden`.
      */
     events(filter?: EventFilter): Promise<EventPage>

@@ -202,30 +202,143 @@ declare module 'ferrobase:server' {
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
         batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }
+
+    // A read with SQL as a user (`db.read`, spec section 6.5a).
+
+    /** The brand of a fragment: only `read.sql`, `read.table`, `read.field`, `read.alias` and `read.join` make one. */
+    const fragmentMark: unique symbol
+    /**
+     * A part of a statement of `db.read`. It is a frozen object with no property and no `then`: it is not a promise, and
+     * a hand-made object is not a fragment (a `TypeError`).
+     */
+    export interface Fragment {
+        readonly [fragmentMark]: true
+    }
+    /** The options of `read.all`. `timeoutMs` is the work time of the statement: 1 to 30,000 ms, 30,000 by default. */
+    export interface ReadAllOptions {
+        readonly timeoutMs?: number
+        /** An abort interrupts the statement, and the promise rejects with `signal.reason`. */
+        readonly signal?: AbortSignal | null
+    }
+    /** The options of `read.stream`. `batch` is the most rows of one batch: 1 to 1,000, 500 by default. */
+    export interface ReadStreamOptions extends ReadAllOptions {
+        readonly batch?: number
+    }
+    /** One row of `EXPLAIN QUERY PLAN` (`read.explain`). */
+    export interface QueryPlanRow {
+        readonly id: number
+        readonly parent: number
+        readonly detail: string
+    }
+    /**
+     * The object of one read of `db.read`: the statements of the read run in one snapshot, as the user of the view. A
+     * statement reads a table only through `read.table`. Each use after the function of `db.read` settles is
+     * `invalid_request`.
+     */
+    export interface Read {
+        /** A fragment: the text parts are SQL text; a `${fragment}` is joined; each other `${value}` is a bound value. */
+        sql(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): Fragment
+        /** The rows of the collection that the read rule of the user allows; a field that a field rule hides is null. */
+        table(collection: Address): Fragment
+        /** The quoted column of a field of the collection, or of its `id`. */
+        field<A extends Address>(collection: A, field: (keyof Specs<A> & string) | 'id'): Fragment
+        /** A quoted alias: `[A-Za-z_][A-Za-z0-9_]{0,63}`, not the name of a table, and not with `_`, `sqlite_` or `pragma_` first. */
+        alias(name: string): Fragment
+        /** The fragments with `separator` (a fragment or SQL text) between each two. */
+        join(fragments: readonly Fragment[], separator: Fragment | string): Fragment
+        /** Runs the statement and gives all its rows. The JSON of the rows is at most the memory limit of the call: else `too_many_rows`. */
+        all<R = Record<string, unknown>>(statement: Fragment, options?: ReadAllOptions): Promise<R[]>
+        /** The rows of one statement in batches, on one cursor. A stop of the loop closes the statement. One stream at a time. */
+        stream<R = Record<string, unknown>>(statement: Fragment, options?: ReadStreamOptions): AsyncIterableIterator<R[]>
+        stream<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: (SqlValue | Fragment)[]): AsyncIterableIterator<R[]>
+        /** The rows of `EXPLAIN QUERY PLAN` of the statement. The statement does not run. */
+        explain(statement: Fragment): Promise<QueryPlanRow[]>
+        /** The collections that the statements of this read that ran read so far (also through their rules), sorted. */
+        collections(): string[]
+    }
+    /** A view that acts for a user outside a transaction: it has `read`, a read with SQL as that user. */
+    export interface UserReadDb extends UserDb {
+        /**
+         * Opens one read snapshot, calls `fn`, and ends the snapshot when the promise of `fn` settles (also on a throw).
+         * `holdMs` is the longest time that the read holds its snapshot: 1 to `--read-hold-max-ms`, 120,000 by default (or
+         * `--read-hold-max-ms` when it is lower).
+         */
+        read<T>(fn: (read: Read) => Promise<T>, options?: { readonly holdMs?: number }): Promise<T>
+    }
+    /**
+     * `ctx.db` of a route, a function of `rpc.define`, a function rule of a channel and a listener: the view of the caller.
+     * Its transaction acts for the caller too: `tx` has the rules of the caller, and no `read`, `sql` or `as`.
+     */
+    export interface CallerDb extends UserReadDb {
+        transaction<T>(run: (tx: UserDb) => Promise<T>, options?: WriteOptions): Promise<T>
+    }
     export interface Tx extends UserDb {
         /** The same API with the rules of `user` on every read and write. It has no `sql`. */
         as(user: User): UserDb
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
     export interface Db extends Tx {
+        /** The same API with the rules of `user` on every read and write, and `read` outside a transaction. It has no `sql`. */
+        as(user: User): UserReadDb
         /**
          * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
          * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
          */
         transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
     }
+    /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
+    export interface AdminDb extends Db {
+        /**
+         * The same full authority, and the rules of full authority; the record audit log (the `audit` collection) records
+         * each write of it with `userId` as its actor (`actor_kind` `user`). Use it when server code does a user's action with full authority. A write
+         * fails with `unknown_actor` and rolls back unless `userId` is the id of an enabled, not-deleted user. It has no `as`.
+         */
+        withActor(userId: string): Omit<Db, 'as'>
+    }
 
     // The contexts of the hooks (spec section 9), one for each kind and operation.
+    //
+    // `user` is the user who caused the write: the caller of a client write, and the caller of a route or an RPC also
+    // for a write of `ctx.admin.db` and for the writes of its hooks. It is null only for a write that no user caused: a
+    // job, a cron run, the CLI, a seed, a migration, a public route with no caller, and the writes of an `after` hook.
+    // `authority` says how the write ran, so a hook does not read a write of full authority as a write of `user`'s rules.
+    // `authority` `user` does not mean that `user` is set: an op of `db.as(u)` in a job or an `after` hook has the
+    // authority `user` and `user` null. A hook must not assume that `user` is set when `authority` is `user`.
 
-    /** A guard of a `create`: `values` is the record as sent. */
+    /**
+     * How a write ran: `user` when the rules of a user ran for it (a client write, `ctx.db` of a route or an RPC,
+     * `db.as(user)` and `tx.as(user)`), `full` when no rule ran (`db`, `ctx.admin.db`, the `db` of a hook, a job, a seed).
+     * An op of `as(user)` is `user`, and `user` of its context stays the caller, not the user of `as`.
+     */
+    export type HookAuthority = 'user' | 'full'
+
+    /**
+     * Where a write came from: `client` for a batch of a client (the sync write path, and `records/write` of the HTTP
+     * data API with its dry run, which a remote CLI `record write` uses), `server` for a write of server code (a route, an
+     * RPC, a job, a cron run, a seed, a migration, the local CLI, a registry, a listener, a channel) and for
+     * each write of an `after` hook (a new transaction), and `hook` for a write that a guard, a `before` or a `beforeCommit`
+     * hook makes inside the transaction of another write, whatever that write was. `client` is set only for a real client
+     * batch. It says nothing of the rules: `authority` does. To keep a field that server code computes from clients, use
+     * `fieldRules`; `origin` is for a hook that must act differently for a client write.
+     */
+    export type HookOrigin = 'client' | 'server' | 'hook'
+
+    /**
+     * A guard of a `create`: `values` is the record as sent. A guard runs only for a user's op: `authority` is `user`.
+     * `origin` is that of the write of the op.
+     */
     export interface GuardCreateContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
     /** A guard of an `update`: `values` is the fields to set; `old` is null when the record does not exist yet. */
     export interface GuardUpdateContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
@@ -233,13 +346,21 @@ declare module 'ferrobase:server' {
     /** A guard of a `delete`: `old` is null when the record does not exist yet. */
     export interface GuardDeleteContext<A extends Address> {
         readonly user: Caller
+        readonly authority: 'user'
+        readonly origin: HookOrigin
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
-    /** A `before` hook of a `create`: it changes `record` in place. `user` is null for a full-authority write. */
+    /**
+     * A `before` hook of a `create`: it changes `record` in place. `authority` is that of the op: a write of the hook's
+     * own `db` is `full`, and its hooks keep the caller as `user`. `origin` is that of the write of the op: the hooks of a
+     * write of the hook's own `db` see `hook`.
+     */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
@@ -247,12 +368,16 @@ declare module 'ferrobase:server' {
         readonly record: Rec<A>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
     export interface BeforeDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: HookOrigin
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -262,35 +387,56 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>> | null
         readonly old: Readonly<Rec<A>> | null
     }
+    /**
+     * A `beforeCommit` hook. `authority` is the authority of the transaction (of its depth-0 write), not of each record:
+     * one value for the transaction, not one for each change. A record that a hook wrote with full authority in a client
+     * transaction still shows `user`. A transaction of `ctx.db` of a route is `user`; one of a full-authority `db` is
+     * `full`, also when its writes use `tx.as(user)`. `origin` is that of the depth-0 write too, one value for the
+     * transaction, so it is never `hook`: a record that a `before` hook wrote in a client transaction still shows `client`.
+     */
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly db: Tx
     }
+    /**
+     * An `after` hook of a `create`. `user`, `authority` and `origin` are those of the commit, as for `beforeCommit`:
+     * `authority` is the authority of the transaction (of its depth-0 write), not of each record. A record that a hook
+     * wrote with full authority in a client transaction still shows `user` and `client`. The writes of the hook's own `db`
+     * are a new transaction: their hooks see `server`.
+     */
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     export interface AfterUpdateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
     export interface AfterDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
+        readonly authority: HookAuthority
+        readonly origin: Exclude<HookOrigin, 'hook'>
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     export interface JobContext<P> {
         readonly payload: P
         readonly job: { readonly id: string; readonly name: string; readonly attempt: number }
-        readonly db: Db
+        readonly db: AdminDb
     }
 
     /**
@@ -414,13 +560,24 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * The client address of a request, as the server computes it. `address` is the address in canonical form (an IPv4
+     * address in IPv6 form is the IPv4 address). `network` is the range of the address for a limit: the address with `/32`
+     * for IPv4, its `/64` for IPv6 (as `2001:db8:1:2::/64`).
+     */
+    export interface ClientAddress {
+        readonly address: string
+        readonly network: string
+    }
+
+    /**
      * `ctx.auth` of a route and of a function of `rpc.define`. It acts for the caller: the server reads the caller's session
      * again at each call. Jobs, hooks, `after`, cron, seeds, data steps, listeners and channel rules have no `ctx.auth`, and
-     * `ctx.admin` has no read of the audit log.
+     * `ctx.admin` has no read of the auth event log. The auth event log (`_auth_events`) is not the record audit log
+     * (the `audit` collection).
      */
     export interface AuthContext {
         /**
-         * A page of the audit log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
+         * A page of the auth event log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
          * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
          * a manager may read). The answer is the JSON of R48.
          *
@@ -519,16 +676,24 @@ declare module 'ferrobase:server' {
         readonly user: Public extends true ? User | null : User
         /** The caller's session; `null` in a public route with no caller. */
         readonly session: Public extends true ? CallSession | null : CallSession
-        readonly db: UserDb & ReadDb
-        readonly admin: { readonly db: Db }
+        readonly db: CallerDb & ReadDb
+        readonly admin: { readonly db: AdminDb }
         /**
-         * The auth of the call: `events` reads the audit log for the caller (in a public route with no caller, a call throws
-         * `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (the capability `sessions`; a public
-         * route may call them).
+         * The auth of the call: `events` reads the auth event log for the caller (in a public route with no caller, a call
+         * throws `unavailable_here`); `users.ensure` and `sessions.start` sign a visitor in (the capability `sessions`; a
+         * public route may call them).
          */
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
+        /**
+         * The client address of the request; frozen. The server gives the client address by its rule: the socket peer, or,
+         * behind a trusted proxy, the forwarded client. A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
+         * `True-Client-IP` or `CF-Connecting-IP`. `null` for a request with no peer address (mostly in a test).
+         */
+        readonly client: ClientAddress | null
+        /** `kv.limit` of the package (the same function): for example, a limit for each `client.network`. */
+        readonly limit: typeof kv.limit
     }
     /** A route function: it answers with a WinterTC `Response`; any other result is a server error (500). */
     export type RouteFunction<Public extends boolean = false> = (request: Request, ctx: RouteContext<Public>) => Response | Promise<Response>
@@ -563,14 +728,26 @@ declare module 'ferrobase:server' {
         readonly user: User
         /** The caller's session. */
         readonly session: CallSession
-        /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
-        readonly db: Db
+        /**
+         * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
+         * write). `read` is a read with SQL as the caller.
+         */
+        readonly db: CallerDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
-        readonly admin: { readonly db: Db }
-        /** The read of the audit log for the caller. `users.ensure` and `sessions.start` throw `unavailable_here` in a call. */
+        readonly admin: { readonly db: AdminDb }
+        /** The read of the auth event log for the caller. `users.ensure` and `sessions.start` throw `unavailable_here` in a call. */
         readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
+        /**
+         * The client address of the call; frozen. The server computes it one time by its rule (the socket peer, or, behind a
+         * trusted proxy, the forwarded client): at the upgrade of the sync socket, or for the request of the data API. No
+         * later message changes it. `null` for a socket or a request with no peer address (mostly in a test). The `ctx` of
+         * a job, a hook or a cron task has no `client`.
+         */
+        readonly client: ClientAddress | null
+        /** `kv.limit` of the package (the same function). */
+        readonly limit: typeof kv.limit
     }
 
     /**
@@ -596,8 +773,8 @@ declare module 'ferrobase:server' {
         readonly user: User
         /** The key of the subscription (the text after the `:` of the channel), or null when it has none. */
         readonly key: string | null
-        /** The rules of the user: each read of it is one that the user may make. */
-        readonly db: Db
+        /** The rules of the user: each read of it is one that the user may make. `read` is a read with SQL as the user. */
+        readonly db: CallerDb & ReadDb
     }
 
     /**
@@ -668,9 +845,9 @@ declare module 'ferrobase:server' {
         /** The user of the connection, after `authenticate`. Null before. */
         readonly user: Caller | null
         /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
-        readonly db: UserDb & ReadDb
+        readonly db: CallerDb & ReadDb
         /** Full authority. */
-        readonly admin: { readonly db: Db }
+        readonly admin: { readonly db: AdminDb }
         /**
          * Checks a bearer (an API token or an access token of part 1c). On success the connection has this user for each
          * later call, and the promise gives the user. On failure it throws `invalid_token`. A valid token with no `read`
@@ -712,11 +889,39 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The registries of the server: a Rust package of the server adds each of its registries as a member, in its own
-     * declaration file (interface merging), with the type of the value of a data registry or the function type of a
-     * function registry (`RegistryFunction`). With no such package the interface is empty, and no name is valid.
+     * One entry of the core registry `ferrobase.audit`: a collection of this package that the audit log records. Each
+     * commit that changes a record of the collection writes one row of the core collection `audit`, in the same
+     * transaction, with the old and the new value of each field of `fields` that changed. A user reads the rows of a
+     * record while that user can read the record; a superuser reads all rows.
+     *
+     * The server refuses the bundle at load (`audit_registration`) when `collection` is not a collection of this
+     * package, when two entries name the same collection, when a field is not a field of the collection, is a system
+     * column or occurs two times, when a field has a field read rule, or when `parent` is not a required relation field
+     * of the collection. A bundle has at most 64 entries, for all its packages together.
      */
-    export interface Registries {}
+    export interface AuditDecl {
+        /** The short name of a collection of this package. */
+        readonly collection: string
+        /** The fields to record: at least 1, at most 64. */
+        readonly fields: readonly string[]
+        /**
+         * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
+         * can read the row that this field names. Name a parent only when each user who reads the parent row can also read
+         * the record: else the history of a deleted record goes to users who could not read the record. With no parent,
+         * only a superuser reads the rows of a deleted record.
+         */
+        readonly parent?: string
+    }
+
+    /**
+     * The registries of the server. The core declares `ferrobase.audit`. A Rust package of the server adds each of its
+     * registries as a member, in its own declaration file (interface merging), with the type of the value of a data
+     * registry or the function type of a function registry (`RegistryFunction`).
+     */
+    export interface Registries {
+        /** The audit log of records (`AuditDecl`). */
+        'ferrobase.audit': AuditDecl
+    }
 
     /** The context of a function entry of a registry. */
     export interface RegistryContext {
@@ -727,9 +932,9 @@ declare module 'ferrobase:server' {
         /** The user that the server acts for, or null. */
         readonly user: Caller | null
         /** Full authority, as in an `after` hook. */
-        readonly db: Db
+        readonly db: AdminDb
         /** `db.as(user)`: the rules of `user`. Null when `user` is null. */
-        readonly as: UserDb | null
+        readonly as: UserReadDb | null
     }
 
     /** A function entry of a registry. Its result must be JSON (own data properties only) that the registry accepts. */
@@ -746,7 +951,7 @@ declare module 'ferrobase:server' {
 
     /**
      * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
-     * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
+     * in `db.transaction` a set, a delete or a hit of `limit` is part of the transaction; outside, it is its own small write. A guard cannot
      * use it (`unavailable_here`).
      */
     export const kv: {
@@ -769,6 +974,26 @@ declare module 'ferrobase:server' {
             readonly after?: string
             readonly limit?: number
         }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
+        /**
+         * One hit on the fixed-window counter `key` of the package. `key` is 1 to 512 bytes of UTF-8, `max` a whole number
+         * from 1 to 1,000,000, `windowMs` a whole number of milliseconds from 1 to 30 days; a value out of its range is a
+         * `TypeError`. The first hit starts a window of `windowMs`; a hit counts only when the window has fewer than `max`
+         * hits, and a refused hit does not count. When the window ends, the next hit starts a new one. Parallel hits never
+         * count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it
+         * back: for an abuse limit, call it outside `db.transaction`. Also `ctx.limit` of a route and of an RPC function.
+         */
+        limit(options: { readonly key: string; readonly max: number; readonly windowMs: number }): Promise<LimitAnswer>
+    }
+
+    /**
+     * The answer of `kv.limit`. `allowed` is true when the hit counted. `remaining` is the hits that the window still
+     * allows (0 for a refusal). `retryAfterMs` is, for a refusal, the milliseconds until the window ends; 0 when the hit
+     * counted.
+     */
+    export interface LimitAnswer {
+        readonly allowed: boolean
+        readonly remaining: number
+        readonly retryAfterMs: number
     }
 
     /** A file that the files service of the server stores. */
@@ -1004,7 +1229,7 @@ declare module 'ferrobase:server' {
     }
 
     /** The database with full authority. */
-    export const db: Db
+    export const db: AdminDb
 
     /**
      * True when the rules let `user` do `operation` on `record`. For `'update'`, `set` is the changed fields.

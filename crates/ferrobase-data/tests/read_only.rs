@@ -45,7 +45,7 @@ fn kv_set(key: &str) -> KvOp {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "r1".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("r1".to_string(), None)
 }
 
 fn enter(db: &Database) -> u64 {

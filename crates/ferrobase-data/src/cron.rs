@@ -46,7 +46,7 @@ pub struct CronRow {
 #[derive(Debug, Clone)]
 pub(crate) enum CronOp {
     Sync { package: String, schedules: Vec<(CronRow, i64)> },
-    // The origin is boxed: it holds a user with its session values, much larger than the other variant.
+    // Boxed: the origin is much larger than a sync.
     Fire { package: String, name: String, due: i64, next: i64, origin: Box<Origin> },
 }
 

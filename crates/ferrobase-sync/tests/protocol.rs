@@ -1017,12 +1017,19 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
         new: Some(row(id, "New", 2)),
         by_record: true,
     };
-    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = || ferrobase_data::Origin::new(String::new(), None);
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
     // Above the number of the snapshot: the raw SQL of the start moved it with no commit.
     let base = base(&server);
-    on_commit(Arc::new(Commit { seq: base + 1, changes: vec![change(&test_id("bob"))], origin: origin(), generation: None }));
+    let commit = |seq, name: &str| Commit {
+        seq,
+        changes: vec![change(&test_id(name))],
+        origin: origin(),
+        authority: ferrobase_data::HookAuthority::Full,
+        generation: None,
+    };
+    on_commit(Arc::new(commit(base + 1, "bob")));
     let other = alice.next().await;
     assert_eq!(
         (other["t"].as_str(), &other["row"]),
@@ -1030,7 +1037,7 @@ async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields
         "{other}"
     );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": base + 1}));
-    on_commit(Arc::new(Commit { seq: base + 2, changes: vec![change(&test_id("alice"))], origin: origin(), generation: None }));
+    on_commit(Arc::new(commit(base + 2, "alice")));
     let own = alice.next().await;
     assert_eq!(
         (own["t"].as_str(), own["row"]["id"].as_str(), own["row"]["role"].as_str()),

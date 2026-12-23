@@ -151,8 +151,8 @@ impl Fx {
     }
 
     fn begin(&self) -> TxHandle {
-        let origin = Origin { request_id: "seed".into(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        self.db.transaction(origin, Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+        let origin = Origin::new("seed".into(), None);
+        crate::scripted::full_transaction(&self.db, origin, Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
     }
 }
 

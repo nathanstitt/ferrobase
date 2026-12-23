@@ -150,14 +150,38 @@ fn job_rows(built: &Built) -> i64 {
     built.server.database.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs", [], |row| row.get(0))).unwrap()
 }
 
+/// The wait of a helper of this module that runs now, for the line of the watchdog of the F11 child: without it, the
+/// line does not say which wait hung. A static, as in `crates/ferrobase-js/tests/support/mod.rs`: the child runs one
+/// test (`--test-threads 1`), so the label is the wait of that test. In the parent nothing reads it.
+static WAITING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The record of a wait in [`WAITING`]; its drop puts back the wait around it.
+#[must_use]
+struct Waiting {
+    around: Option<String>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        *WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.around.take();
+    }
+}
+
+/// Records the wait `what` until the drop of the value.
+fn waiting(what: String) -> Waiting {
+    Waiting { around: WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(what) }
+}
+
 /// Blocks on the blocking pool until `done` is true for the counts of `pool`.
 async fn counts(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let _waiting = waiting("counts (the counts of the pool)".to_string());
     let pool = pool.clone();
     ferrobase_log::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
 }
 
 /// Blocks on the blocking pool until a call made the request `text` `count` times in all.
 async fn requested(pool: &Arc<Pool>, text: &'static str, count: usize) {
+    let _waiting = waiting(format!("requested ({text} {count} times)"));
     let pool = pool.clone();
     ferrobase_log::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
 }
@@ -169,6 +193,7 @@ fn marks(pool: &Arc<Pool>, text: &str) -> usize {
 
 /// `Jobs::idle()`, with the hang guard as its failure path.
 async fn idle(built: &Built) {
+    let _waiting = waiting("idle (the jobs)".to_string());
     tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
 }
 
@@ -345,7 +370,7 @@ fn f3_a_reject_in_the_middle_of_a_batch() {
 }
 
 fn origin() -> ferrobase_data::Origin {
-    ferrobase_data::Origin { request_id: "faults".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    ferrobase_data::Origin::new("faults".to_string(), None)
 }
 
 /// Enqueues the job `work` of the fixture with the payload `spec`, outside any write.
@@ -768,7 +793,9 @@ fn f11_a_native_loop_in_a_job() {
         std::mem::forget(keep);
         ferrobase_log::spawn_thread(move || {
             if never.recv_timeout(WATCHDOG).is_err() {
-                println!("WATCHDOG: a step of the child did not return");
+                let wait = WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                let wait = wait.unwrap_or_else(|| "no wait of this module".to_string());
+                println!("WATCHDOG: a step of the child did not return; the wait in progress: {wait}");
                 std::process::exit(3);
             }
         });

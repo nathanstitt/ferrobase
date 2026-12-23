@@ -131,9 +131,30 @@ pub struct SettingsPatch {
     /// The wrapped tables of the Rust packages (ruling 5 of plan mail-1b): the key load, the key check and the rotation
     /// of the server see them.
     pub package_wrapped: Vec<crate::secrets::PackageWrapped>,
+    /// The collections that the audit log records (design `docs/specs/2026-12-22-audit-core-design.md`), each with its
+    /// fields: the server sets them from the registrations; this test server from the patch.
+    pub audit: Vec<(String, Vec<String>)>,
+    /// The audit registrations of a package (a Rust decl), checked against the merged schema at start as the server
+    /// checks them (`AuditSet::add`): a refused one stops the start of the test server.
+    pub audit_registrations: Vec<ferrobase_data::AuditRegistration>,
 }
 
 impl SettingsPatch {
+    /// The patch with the audit log on `collection` (an address), for its `fields`, with no parent.
+    #[must_use]
+    pub fn audit(mut self, collection: &str, fields: &[&str]) -> SettingsPatch {
+        self.audit.push((collection.to_string(), fields.iter().map(ToString::to_string).collect()));
+        self
+    }
+
+    /// The patch with `registrations` added to the audit log, with their checks (see
+    /// [`SettingsPatch::audit_registrations`]).
+    #[must_use]
+    pub fn audit_registered(mut self, registrations: Vec<ferrobase_data::AuditRegistration>) -> SettingsPatch {
+        self.audit_registrations.extend(registrations);
+        self
+    }
+
     /// The patch with `tables` as the wrapped tables of the Rust packages.
     #[must_use]
     pub fn package_wrapped(mut self, tables: Vec<crate::secrets::PackageWrapped>) -> SettingsPatch {
@@ -1177,6 +1198,15 @@ fn open_database_with(
     let package = PackageName::parse(patch.app_package.as_deref().unwrap_or("demo")).expect("a package name");
     let app = Schema::from_compiled(&package, app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
+    let audit = patch.audit.iter().map(|(collection, fields)| {
+        let entry = ferrobase_data::AuditEntry { fields: fields.clone(), parent: None };
+        (CollectionName::parse(collection).expect("an audit collection address"), entry)
+    });
+    let mut audit = ferrobase_data::AuditSet::new(audit);
+    for registration in &patch.audit_registrations {
+        audit.add(&schema, registration, false).unwrap_or_else(|error| panic!("the audit registration of the patch: {}", error.reason));
+    }
+    schema.set_audit(audit);
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {
         Some((forward, on_commit)) => (Some(forward), on_commit),

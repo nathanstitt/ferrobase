@@ -1,4 +1,4 @@
-//! The read of the audit log `_auth_events` by a superuser and by a manager (R48; the server call
+//! The read of the auth event log `_auth_events` by a superuser and by a manager (R48; the server call
 //! `ctx.auth.events`). A superuser reads each row. A manager reads the manager view: the kinds of [`MANAGER_EVENTS`]
 //! about the own user and about each user that the manager may act on (spec 6: no superuser, a role strictly below
 //! the own role), with no row of a superuser time, the request fields of another actor blank, and only the listed
@@ -62,7 +62,7 @@ pub const MANAGER_EVENTS: &[(&str, &[&str])] = &[
     ("user.created", &["package", "email"]),
 ];
 
-/// Who reads the audit log, read again from the caller's session at the call. Outside this module only
+/// Who reads the auth event log, read again from the caller's session at the call. Outside this module only
 /// [`EventReader::of`] makes a manager reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventReader {
@@ -72,7 +72,7 @@ pub enum EventReader {
     Manager(ManagerReader),
 }
 
-/// A manager that reads the audit log. Its fields are private: only [`EventReader::of`] makes one.
+/// A manager that reads the auth event log. Its fields are private: only [`EventReader::of`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerReader {
     id: String,
@@ -94,7 +94,7 @@ impl ManagerReader {
 }
 
 fn forbidden() -> AuthError {
-    AuthError::new("forbidden", 403, "only a superuser or a manager can read the audit log")
+    AuthError::new("forbidden", 403, "only a superuser or a manager can read the auth event log")
 }
 
 impl EventReader {
@@ -126,7 +126,7 @@ impl EventReader {
     }
 }
 
-/// The filters and the page of a read of the audit log.
+/// The filters and the page of a read of the auth event log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventQuery {
     /// Only the rows about this user.
@@ -195,7 +195,7 @@ impl EventFilter {
             return Err(invalid(format!("user must be a user id of 1 to {USER_BYTES} bytes")));
         }
         if event.as_deref().is_some_and(|event| !EVENTS.contains(&event)) {
-            return Err(invalid("event must be the name of an event of the audit log"));
+            return Err(invalid("event must be the name of an event of the auth event log"));
         }
         let since = in_range(since, "since", i64::MAX)?;
         let until = in_range(until, "until", i64::MAX)?;
@@ -282,8 +282,8 @@ impl Auth {
         Ok(EventReader::Manager(ManagerReader { id: user_id.to_string(), role }))
     }
 
-    /// A page of the audit log for `reader`, newest first by id: at most `query.limit` rows (1 to [`EVENTS_PAGE`])
-    /// that pass the filters. A superuser reads each row as stored; a manager reads the manager view (see the module).
+    /// A page of the auth event log for `reader`, newest first by id: at most `query.limit` rows (1 to
+    /// [`EVENTS_PAGE`]) that pass the filters. A superuser reads each row as stored; a manager reads the manager view (see the module).
     /// The filters are in the SQL, so a page is full when enough rows pass; a `user` outside the view is an empty page.
     /// The read is one statement in one read transaction. For a manager that statement reads the reader's users row
     /// again: when that row changed after the reader was made (another role, disabled, deleted, or now a superuser),

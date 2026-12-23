@@ -994,14 +994,14 @@ fn the_mark_of_a_user_comes_before_the_user() {
 }
 
 /// X1: the seed of the example app runs in the environment `test` (3 notes) and in `dev` (10 more). The seed of `notes`
-/// makes Ann; the seed of `drive` makes Ann with the same values, and Bob and Carl.
+/// makes Ann; the seeds of `drive` and `calendar` make Ann with the same values, and Bob; `drive` makes Carl too.
 #[test]
 fn the_example_seeds() {
     let app = common::example_copy();
     let test_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
     // The load order: `drive` needs `notes`.
-    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
+    assert_eq!(report["seeded"], json!(["calendar", "notes", "drive"]), "{report}");
     let db = db_of(test_dir.path());
     let mut users = column(&table(&db, "users"), "id");
     users.sort();
@@ -1014,7 +1014,7 @@ fn the_example_seeds() {
 
     let dev_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
-    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
+    assert_eq!(report["seeded"], json!(["calendar", "notes", "drive"]), "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
 }
 

@@ -70,7 +70,7 @@ pub(crate) enum SideKind {
     ListenerAuthenticate,
     /// The frame of a listener call: its bytes, once, before the handler runs. Served only in a listener call.
     ListenerFrame,
-    /// `ctx.auth.events` (the read of the audit log by managers, Task 4): a page of the audit log for the caller of the
+    /// `ctx.auth.events` (the read of the auth event log by managers, Task 4): a page of the auth event log for the caller of the
     /// call. Served only in a route call with a caller and in a call of `rpc.define`.
     AuthEvents,
     /// `ctx.auth.users.ensure` (the package-sessions design, R12): the user of an email that the call proved, or a new
@@ -79,6 +79,9 @@ pub(crate) enum SideKind {
     /// `ctx.auth.sessions.start` (the package-sessions design, R13): a session of the kind `package`. Served only in a
     /// route call, outside a transaction, before the answer, one time for each call.
     AuthSessionsStart,
+    /// The `signal` of a statement of `ctx.db.read` aborted (ruling 2 of plan user-sql-read): interrupts the statement of
+    /// that read of the call that works now. Served at once, also while a request of the read waits.
+    ReadCancel,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -133,6 +136,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "auth.events" => Some(SideKind::AuthEvents),
         "auth.users.ensure" => Some(SideKind::AuthUsersEnsure),
         "auth.sessions.start" => Some(SideKind::AuthSessionsStart),
+        "read.cancel" => Some(SideKind::ReadCancel),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -177,6 +181,7 @@ impl SideKind {
             SideKind::AuthEvents => "auth.events",
             SideKind::AuthUsersEnsure => "auth.users.ensure",
             SideKind::AuthSessionsStart => "auth.sessions.start",
+            SideKind::ReadCancel => "read.cancel",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -215,13 +220,14 @@ impl SideKind {
                 | SideKind::AuthEvents
                 | SideKind::AuthUsersEnsure
                 | SideKind::AuthSessionsStart
+                | SideKind::ReadCancel
         )
     }
 
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
     /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
-    /// while it waits for a place of the convert service. A read of the audit log takes one, so that one call cannot
+    /// while it waits for a place of the convert service. A read of the auth event log takes one, so that one call cannot
     /// park an unbounded number of reads on the blocking pool; so does an ensure.
     pub(crate) fn takes_permit(self) -> bool {
         matches!(
@@ -266,7 +272,8 @@ impl SideKind {
             // A conversion can take minutes (ruling 14 of plan 2d-4): a transaction must not hold the writer for it.
             SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText => true,
             // The frame is in Rust already; the JS half asks for it before the handler runs, so no transaction is open.
-            SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame => false,
+            // A read is refused in a transaction (`unavailable_here`), so no statement of it runs there to cancel.
+            SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame | SideKind::ReadCancel => false,
             // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
@@ -575,10 +582,33 @@ pub(crate) struct SideContext {
     /// The record of a call of `rpc.define`, of a function rule of a channel and of a listener call: a caller that a
     /// recheck found gone marks it. `None` for each other call.
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
-    /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
+    /// The read of the auth event log that `auth.events` uses; `None` when none is attached to the pool.
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
     /// The sessions service of `ctx.auth` (the package-sessions design); `None` when none is attached to the pool.
     pub(crate) sessions: Option<Arc<dyn crate::package_sessions::AppSessions>>,
+    /// The cancels of the open reads of the call (`read.cancel`, ruling 2 of plan user-sql-read): the reads of this call
+    /// only, never a read that a request names by another table.
+    pub(crate) reads: crate::user_reads::ReadCancels,
+}
+
+/// Serves `{ op: 'read.cancel', h, read, as: { id } }` of the package `package` (ruling 2 of plan user-sql-read): the
+/// read is a read of this call that `package` began as that user. A read that is not open, a read of another package or
+/// another user, and a read that runs no statement, are not an error: nothing stops. The answer is `{ done: true }`.
+/// The user comes from the text of the request, so it is a second guard only: the limits are the package of the asker
+/// (`package`, from the natives that sent the request) and the call (`context.reads` holds the reads of this call only).
+pub(crate) fn serve_read_cancel(text: &str, package: &ferrobase_data::PackageName, context: &SideContext) -> String {
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
+        return unavailable_here("a read.cancel request is a JSON object".to_string());
+    };
+    let read = message.get("read").and_then(serde_json::Value::as_u64);
+    let user = message.get("as").and_then(|user| user.get("id")).and_then(serde_json::Value::as_str);
+    match (read, user.map(ferrobase_data::UserId::from)) {
+        (Some(read), Some(user)) => {
+            context.reads.cancel(read, package, &user);
+            DONE.to_string()
+        }
+        _ => unavailable_here("a read.cancel request has an integer read and the user of the read".to_string()),
+    }
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -643,6 +673,10 @@ impl Side {
     pub(crate) fn start_taken(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         match side_kind(text) {
             Some(SideKind::Cancel) => self.cancel(request, text, context),
+            // The loop of the call serves `read.cancel` (`serve_read_cancel`): it knows the package of the request.
+            Some(SideKind::ReadCancel) => {
+                self.answer_now(request, unavailable_here("read.cancel is served by the loop of its call".to_string()));
+            }
             Some(SideKind::Timer) => self.timer(request, text, context),
             Some(SideKind::BodyRead) => self.body_read(request, text, context),
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
@@ -973,6 +1007,7 @@ mod tests {
             seq: None,
             auth_events: None,
             sessions: None,
+            reads: crate::user_reads::ReadCancels::default(),
         }
     }
 

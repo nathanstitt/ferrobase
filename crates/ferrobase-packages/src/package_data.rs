@@ -17,7 +17,7 @@ use ferrobase_data::files::{BlobStream, ByteRange, FileRecord, Files, PutError, 
 use ferrobase_data::package_scope::PackageDb;
 use ferrobase_data::{
     Authority, CheckOperation, CollectionName, CommitMark, Database, DbError, Expr, Op, OrderTerm, Origin, PackageAccess, PackageName,
-    QueryError, Row, RowId, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
+    QueryError, Row, RowId, RowsWithin, Schema, ServerCode, SessionKindValue, UserId, Value, WriteError,
 };
 use ferrobase_js::{RegistryDecl, RegistryError, RegistryForm, RegistryValue};
 
@@ -151,6 +151,14 @@ pub enum DataError {
     /// HTTP answer is 503 with `Retry-After: 2`.
     #[error("the app is read-only now")]
     ReadOnly,
+    /// The actor that [`PackageData::with_actor`] named is not an enabled, not-deleted user: the write did not run
+    /// (`unknown_actor`).
+    #[error("the actor of this write is not an enabled, not-deleted user")]
+    UnknownActor,
+    /// The write named the core collection `audit`, which only the core writes (`audit_read_only`): nothing was written.
+    /// An HTTP answer is 403.
+    #[error("only the core writes the audit log")]
+    AuditReadOnly,
     /// The handle of a route caller whose API token has no `write` scope refused a write (`insufficient_scope`); an HTTP
     /// answer is 403.
     #[error("the token of this caller may not write")]
@@ -174,6 +182,8 @@ impl DataError {
             DataError::Address { .. } => "collection_not_addressable",
             DataError::Storage(_) => "storage",
             DataError::ReadOnly => "read_only",
+            DataError::UnknownActor => "unknown_actor",
+            DataError::AuditReadOnly => "audit_read_only",
             DataError::Scope => "insufficient_scope",
         }
     }
@@ -194,6 +204,8 @@ fn write_error(error: WriteError) -> DataError {
         "not_found" => DataError::NotFound,
         "server_busy" => DataError::Busy,
         "read_only" => DataError::ReadOnly,
+        "unknown_actor" => DataError::UnknownActor,
+        "audit_read_only" => DataError::AuditReadOnly,
         _ => DataError::Storage(error.to_string()),
     }
 }
@@ -393,11 +405,22 @@ pub struct PackageData {
     may_write: bool,
     /// The database as the package sees it: the scope of the private statements of [`PackageData::batch_also`].
     db: PackageDb,
+    /// The user that [`PackageData::with_actor`] named: the actor of the audit rows of each write (`Origin::actor`).
+    actor: Option<UserId>,
 }
 
 impl PackageData {
     pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db }
+        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None }
+    }
+
+    /// The same handle, whose writes record `user` as their actor in the audit log (design 4.3): for a user's action that
+    /// the package does with system authority, as a write of derived rows in the same transaction. The authority and the
+    /// rule checks stay those of this handle, never those of `user`. Each write fails with `unknown_actor` (and rolls
+    /// back) unless `users` has an enabled, not-deleted row with the id `user`, read in the write transaction.
+    #[must_use]
+    pub fn with_actor(&self, user: &str) -> PackageData {
+        PackageData { actor: Some(UserId::from(user)), ..self.clone() }
     }
 
     /// The handle of a checked route caller: its impersonation mark goes into each write, and an API token with no `write`
@@ -496,6 +519,22 @@ impl PackageData {
         self.database().find_records(&self.authority, &collection, filter, order, limit).map_err(query_error)
     }
 
+    /// `find` with a byte bound (`Database::find_records_within`), with the address check of `find`.
+    ///
+    /// # Errors
+    /// `Address`, `Validation` (also a bad filter, order or limit), `Busy` (a stopped read), `Storage`.
+    pub fn find_within(
+        &self,
+        collection: &str,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: usize,
+        max_bytes: std::num::NonZeroU64,
+    ) -> Result<RowsWithin, DataError> {
+        let collection = self.reach.address(collection)?;
+        self.database().find_records_within(&self.authority, &collection, filter, order, limit, max_bytes).map_err(query_error)
+    }
+
     /// Inserts `row`, which holds its `id`; gives the stored row.
     ///
     /// # Errors
@@ -577,15 +616,17 @@ impl PackageData {
         let mut session = code.session(&ops).map_err(|_| DataError::Busy)?;
         let number = self.reach.cache.requests.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let request_id = format!("{}:{number}", self.reach.package);
+        // A write of server code (a Rust package): the source `Server`.
+        let origin =
+            Origin { mark: self.mark.clone(), actor: self.actor.clone(), ..Origin::new(request_id, self.authority.user().cloned()) };
         if let (Some(held), Authority::User(user)) = (session.as_mut(), &self.authority) {
             // The guards get the stored rows as the user knows them: `None` for no row and for a hidden row (no existence
             // oracle), and `None` for an insert.
             let stored = self.database().stored_rows(user, &op_ids(&ops)).map_err(query_error)?;
             let old: Vec<Option<Row>> =
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &request_id, &ops, &old).map_err(write_error)?;
+            code.guard(held.as_mut(), user, &origin, &ops, &old).map_err(write_error)?;
         }
-        let origin = Origin { request_id, caller: self.authority.user().cloned(), depth: 0, chain: Vec::new(), mark: self.mark.clone() };
         Ok(Ready { ops, expect, session, decided, origin })
     }
 

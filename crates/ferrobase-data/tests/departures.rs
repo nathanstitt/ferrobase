@@ -69,7 +69,7 @@ fn row(fields: &[(&str, Value)]) -> Row {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "departures".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("departures".into(), None)
 }
 
 fn watch(collection: &str, column: &str, retention: Duration) -> Watch {
@@ -310,7 +310,7 @@ fn each_write_path_makes_departures() {
 
     let record = fx.write(vec![delete("events", "e1")]);
 
-    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![delete("events", "e2")] }), TxReply::Written(_)));
     let TxReply::Committed(transaction) = tx.request(TxRequest::Commit { key: None }) else { panic!("the transaction does not commit") };
 

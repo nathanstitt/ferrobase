@@ -331,10 +331,19 @@ fn session_value(field: SessionField, user: &User) -> Scalar {
 
 /// The value of a condition: the three values of SQL. Only `True` lets a row match or a user pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Truth {
+pub(crate) enum Truth {
     True,
     False,
     Unknown,
+}
+
+/// The answer of [`Expr::fold_user`]: the value of a condition that reads no row field, or `Row` for one that reads the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Folded {
+    /// The condition reads no row field: its value for the user, the same for each row.
+    Known(Truth),
+    /// The condition reads a field of the row.
+    Row,
 }
 
 impl Truth {
@@ -342,7 +351,7 @@ impl Truth {
         if value { Truth::True } else { Truth::False }
     }
 
-    fn not(self) -> Truth {
+    pub(crate) fn not(self) -> Truth {
         match self {
             Truth::True => Truth::False,
             Truth::False => Truth::True,
@@ -706,6 +715,17 @@ impl Expr {
     #[must_use]
     pub fn eval(&self, row: &Row, user: &User) -> bool {
         self.check_shape().is_ok() && self.eval_condition(row, user) == Truth::True
+    }
+
+    /// The value of the condition for `user` when it reads no row field (three-valued: `Truth::Unknown` stays
+    /// unknown), else `Folded::Row`. A condition that `check_shape` refuses is `Row`: its caller keeps it whole, so
+    /// the rule fails closed as `to_sql` does.
+    pub(crate) fn fold_user(&self, user: &User) -> Folded {
+        if self.row_fields().is_empty() && self.check_shape().is_ok() {
+            Folded::Known(self.eval_condition(&Row::new(), user))
+        } else {
+            Folded::Row
+        }
     }
 
     fn eval_condition(&self, row: &Row, user: &User) -> Truth {

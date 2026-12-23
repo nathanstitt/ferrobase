@@ -70,6 +70,8 @@ fail_setup() {
 # shellcheck source=lib/ios.sh
 source "$HERE/lib/$PLATFORM.sh"
 ERRORS="$ERRORS|$APP_FATAL"
+# shellcheck source=lib/device-gate.sh
+source "$HERE/lib/device-gate.sh"
 # shellcheck source=lib/wait.sh
 source "$HERE/lib/wait.sh"
 # shellcheck source=lib/fixture.sh
@@ -78,6 +80,8 @@ source "$HERE/lib/fixture.sh"
 source "$HERE/lib/record.sh"
 # shellcheck source=lib/dev-port.sh
 source "$HERE/lib/dev-port.sh"
+# shellcheck source=lib/second-client.sh
+source "$HERE/lib/second-client.sh"
 
 # A run that was killed with `kill -9` left its edits in the fixture, and a marker for each: put those files back before
 # this run reads them. A fixture file that differs from HEAD with no marker is the edit of a developer: the run stops.
@@ -121,6 +125,7 @@ export JAVA_HOME
 command -v jq > /dev/null || fail_setup "jq not found"
 command -v node > /dev/null || fail_setup "node not found (the second client of the flow server)"
 platform_tools
+load_max > /dev/null || fail_setup "the load gate has no limit (see the line above)"
 
 echo "== the fixture"
 # Each file that a flow reads or changes. A missing file is a setup error before any device starts.
@@ -196,15 +201,18 @@ cleanup() {
 trap cleanup EXIT
 CHANGED_FILES=()
 D="$RUN"
+load_gate boot || fail_setup "the load gate before the boot failed (see the line above)"
 device_start
 echo "device $DEVICE (started by this run: $STARTED_DEVICE)"
 mkdir -p "$RUN/copy"
 if [ "$PLATFORM" = ios ]; then
     cp -R "$DEBUG_BINARY" "$RUN/copy/Fixture.app"
+    device_gate install
     install_clean "$RUN/copy"
 else
     # -g grants the runtime permissions at the install: on API 37 a connection to the dev server asks for
     # ACCESS_LOCAL_NETWORK, and the prompt pauses the app before its bundle request.
+    device_gate install
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
     adb_device install -g "$DEBUG_BINARY" > /dev/null
 fi
@@ -213,8 +221,10 @@ fi
 
 app_start() {
     if [ "$PLATFORM" = ios ]; then
+        device_gate "${FLOW:-dev} start"
         xcrun simctl launch "$DEVICE" "$APP_ID" > /dev/null
     else
+        device_gate "${FLOW:-dev} start"
         # -W returns when the activity has started (so app_pid finds the process).
         adb_device shell am start -W -n "$APP_ID/.MainActivity" > /dev/null
     fi
@@ -331,6 +341,7 @@ maestro() {
     # MAESTRO_DRIVER_STARTUP_TIMEOUT is the hang guard of Maestro's own wait for its XCTest driver, and nothing more: it
     # only fails a driver that hangs ("iOS driver not ready in time"). It is no tolerance for a loaded host, and no flow
     # waits on it.
+    device_gate "$FLOW $step"
     if (cd "$D" && MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 maestro_on_device test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
         -e STEP="$step" "$HERE/maestro/$file") > "$D/maestro-$step.log" 2>&1; then
         record ok "$label"
@@ -341,6 +352,7 @@ maestro() {
             adb_device logcat -d -t 300 > "$D/diag-$step-logcat.txt" 2>&1 || true
             adb_device shell dumpsys window windows 2>&1 | grep -E 'mCurrentFocus|mFocusedApp|Window #' > "$D/diag-$step-windows.txt" || true
         fi
+        device_dialog_check "$FLOW $step"
     fi
 }
 
@@ -607,7 +619,7 @@ flow_server() {
     maestro dev-server.yaml reloaded
     local url
     url=$(jq -r '.url' <<< "$READY_LINE")
-    if node "$HERE/lib/second-client.mjs" "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
+    if second_client "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
         record ok "server: a second client wrote a note: $(cat "$D/second.json")"
     else
         record FAIL "server: the second client failed: $(cat "$D/second.json")"

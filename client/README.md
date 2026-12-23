@@ -227,6 +227,16 @@ routes.get('/notes/:id/title', async (_request, ctx) => {
 - A route answer gets `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` when the `Response` has no `Cache-Control`. The server sends no CORS header.
 - A private route takes the caller from the bearer of 1c: a session token or an API token. A bearer that is not valid gets 401. An API token needs the scope `read` for `GET` and `HEAD`, and the scopes `read` and `write` for each other method, because each answer carries data (403 `insufficient_scope`). Its `ctx.db` refuses a read without the scope `read` and a write without the scope `write`. The table of each entry point is "The scopes of an API token" in the main README (`../README.md`). A request with a bearer over plain HTTP from a peer that is not loopback and not in `--lan` gets 403 `insecure_transport`. Each route request, public or private, counts in a rate limit of its own (class R of the throttle of 1c): 3,000 requests in 5 minutes for one client address (an IPv6 address counts by its /64). Past it, the answer is 429 with `Retry-After`. Sign-in and refresh of 1c have another budget (600 in 5 minutes), so route traffic never stops a sign-in. A sender that comes from few addresses and sends more than about 10 requests a second on average gets 429.
 - A public route refuses each `Authorization` header that is not a `Bearer` (401, before the route runs), so a sender that uses HTTP Basic cannot call it. The route never sees the header `Authorization` or `Cookie`.
+- `ctx.client` is the client address of the request, `{ address, network }` (frozen), or `null` for a request or a socket with no peer address (mostly in a test). The `ctx` of a job, a hook or a cron task has no `client`. `network` is the address with `/32` for IPv4 and its `/64` for IPv6. The server computes it one time for each request, with the rule of the class-R limit: the socket peer, or, behind a trusted proxy (`http.trustedProxy`, `FERROBASE_HTTP_TRUSTED_PROXY`, `--trusted-proxy`), the forwarded client. A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. A function of `rpc.define` has the same `ctx.client`. See "Behind a reverse proxy" in the main README.
+- `ctx.limit` is `kv.limit` of the package (see "KV and cron"). For example, a limit of 5 form posts a minute for each client network:
+
+```ts
+routes.post('/submit', async (_request, ctx) => {
+    if (ctx.client === null) return new Response(null, { status: 400 })
+    const hit = await ctx.limit({ key: `forms:${ctx.client.network}`, max: 5, windowMs: 60_000 })
+    return Response.json(hit, { status: hit.allowed ? 200 : 429 })
+}, { public: true })
+```
 - A route cannot set a cookie whose name starts with `__Host-fb_` (the cookies of 1c): the server drops that `Set-Cookie`. The buffer cap for waiting bodies is `--route-calls` times `--route-body-limit-mb`; with large values it is no cap.
 - A route call acts for its caller during the whole call: before each write, each `begin` and each commit, the server checks the session again. An ended session, a disabled user, or a role that changed gives `session_ended` (401). A call that outlives its access token (10 min) refuses later writes.
 
@@ -275,9 +285,10 @@ routes.get('/hello', async () => {
 ### KV and cron
 
 - `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` keep JSON values (at most 64 KiB) under keys of 1 to 512 bytes. In a hook or in `db.transaction`, a KV call is part of the transaction. A guard cannot use KV.
+- `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
-### The DAV package: `dav.files` and `dav.hooks`
+### The DAV package: `dav.files`, `dav.calendars` and `dav.hooks`
 
 The Rust package `dav` serves rows of the app to WebDAV clients (see "DAV" in the main README). A package that gives it entries names `dav` in `peerVersions`. Then `ferrobase types` adds the types of the four registries of `dav` to the declaration file of the package, so `registries.provide` checks each value.
 
@@ -303,7 +314,47 @@ registries.provide('dav.files', {
 })
 ```
 
-`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`) and before a DELETE (`beforeDelete`) of an entry of the package, as the signed-in user, with a limit of 5 s:
+One call of `registries.provide('dav.calendars', …)` gives one entry (`DavCalendarEntry`), an object. An app with two entries calls `provide` two times:
+
+```ts
+registries.provide('dav.calendars', {
+    name: 'calendar', // ^[a-z][a-z0-9-]{0,31}$, not `inbox` or `outbox`
+    aliases: ['/calendar'], // optional, at most 4
+    schedulingDefault: true, // optional
+    parent: {
+        collection: 'calendar/calendars', // the calendars: a collection of this package
+        owner: 'owner', // a relation to users
+        members: { collection: 'calendar/members', parent: 'calendar', user: 'user', color: 'color' }, // optional
+        name: 'name', description: 'description', color: 'color', timezone: 'timezone', order: 'sort', // optional
+        deletedAt: 'deleted_at', // optional date: a soft delete hides the calendar
+    },
+    objects: {
+        collection: 'calendar/events', // the events and the tasks
+        parent: 'calendar', // the relation to the calendar, the first field of an index
+        raw: 'ics', // text: the .ics bytes of the client
+        mark: 'ics_mark', // text: the index mark
+        href: 'dav_name', // text: the name that the client chose; unique index (parent, href)
+        deletedAt: 'deleted_at', // optional date
+        modified: 'updated', // optional date: the DTSTAMP of a text that dav builds from the index
+        index: {
+            uid: 'ical_uid', // text; index (parent, uid)
+            component: 'kind', // text, or an enum with VEVENT and VTODO
+            start: 'start', end: 'ends', recurrenceEnd: 'recurrence_end', // dates (ms UTC)
+            allDay: 'all_day', // bool
+            summary: 'title', description: 'description', location: 'location', tz: 'timezone', // optional text
+            rrule: 'recurrence', status: 'status', transp: 'busy_status', organizer: 'organizer_email', // optional text
+            due: 'due', // optional date
+        },
+    },
+    components: ['VEVENT', 'VTODO'],
+})
+```
+
+- `dav` fills the `index` columns, `raw`, `mark` and `href` at each DAV write. The web app reads the index columns and can write them: a GET then merges the changed columns into the stored text (the mark tells `dav` that they changed). A row that the web app makes with an empty `raw` gets a text that `dav` builds from the index.
+- A column cannot be named `end`, because the schema refuses SQL keywords. The example package `calendar` uses `ends`.
+- Give `objects.modified` a column that a `before` hook sets at each write (the example does this), so that a built text has a `DTSTAMP` that changes with the row.
+
+`dav.hooks` takes one function for each package, `RegistryFunction<DavHookInput, DavHookResult>`. `dav` calls it before a write (`beforeWrite`), before a DELETE (`beforeDelete`) and before it answers a calendar text that it builds from the index (`read`), for an entry of the package, as the signed-in user, with a limit of 5 s:
 
 ```ts
 interface DavHookInput {
@@ -326,12 +377,13 @@ type DavHookResult =
     | { refuse: { status: 403 | 409 | 507; reason: string } }
 ```
 
-- `{ ok: true, set }` adds columns to the write. A `set` key must be a column of the collection that the entry does not map. Only `beforeWrite` takes `set`.
+- `{ ok: true, set }` adds columns to the write. Only `beforeWrite` takes `set`. A `set` key must be a column of the collection that the write changes, and the entry must not map it. A write of an event, a task or a file row changes the object collection. A write of a calendar (MKCALENDAR, or a PROPPATCH of a mapped calendar property) changes the parent collection: then `index` is empty and `set` holds calendar columns. A hook that adds an event column to each `beforeWrite` thus fails at MKCALENDAR; look at `index` or at the columns in `set` first.
+- `read` gets `row` (the row as the user reads it) and `index` (its index values). `{ ok: true, index }` changes the values that the text is built from. Only `read` takes `index`. Each key must be an index key of the entry kind (`summary`, `start`, …), with a value of its type. The ETag is the hash of the built text, so a hook that gives other values at each call changes the ETag at each read.
 - `{ refuse }` answers the client with that status, the code `dav_hook_refused` and the reason.
-- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written.
-- In this version `kind` is `files`, and the events `read` and `delivered` do not come (they are for CalDAV and CardDAV).
+- A throw, a time-out or a wrong result answers 500 with an error id in the body, and the log line `dav_hook_failed` has the same id. Nothing is written, and a failed `read` gives no text.
+- In this version `kind` is `files` or `calendars`, and the event `delivered` does not come (it is for scheduling).
 
-The types `DavCalendarEntry` (`dav.calendars`) and `DavAddressbookEntry` (`dav.addressbooks`) are declared too. Their entries pass the check, but this version does not serve them.
+The type `DavAddressbookEntry` (`dav.addressbooks`) is declared too. Its entries pass the check, but this version does not serve them.
 
 ### Tests
 
@@ -353,6 +405,18 @@ await server.stop()
 ```ts
 const alice = await server.signIn({ role: 'member' })
 const answer = await alice.fetch('/api/notes/notes/n1/title')
+```
+
+`startServer({ trustProxy: true })` starts the server with `--trusted-proxy 127.0.0.1/32`: the loopback address of the test is then a trusted proxy. `server.fetchFrom(address, path, init)` and `user.fetchFrom(...)` send the request with `X-Forwarded-For: <address>`, so `ctx.client.address` of the route is `address`. `address` must be an IPv4 or IPv6 address, else `fetchFrom` throws a `TypeError`. An IPv6 zone (`fe80::1%eth0`) has no meaning to the server: it drops the zone. Without `trustProxy`, `fetchFrom` throws an `Error` and sends nothing, because the server would ignore the header. A test of the route `/submit` above:
+
+```ts
+const server = await startServer({ app, prebuilt, binary, trustProxy: true })
+const statuses: number[] = []
+for (let submit = 0; submit < 6; submit++) {
+    statuses.push((await server.fetchFrom('203.0.113.1', '/api/notes/submit', { method: 'POST' })).status)
+}
+expect(statuses).toEqual([200, 200, 200, 200, 200, 429])
+expect((await server.fetchFrom('203.0.113.2', '/api/notes/submit', { method: 'POST' })).status).toBe(200)
 ```
 
 `server.listeners` has the address of each JS listener that the app defines, by its full name. `test-server` binds each one on `127.0.0.1` with a free port, in plain mode (no TLS). An app with no JS listener gets an empty map. A test connects with `node:net`:

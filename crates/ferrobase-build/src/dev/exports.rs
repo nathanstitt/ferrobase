@@ -16,6 +16,11 @@
 //! - `export * as ns from m`: the walk goes on to the importers of `ns` of the re-exporter, and their members `n`.
 //! - A type-only import is removed before the link, so it has no shim.
 //!
+//! A member of an import by npm name whose exporter is a file of another package than the importer is the error of the
+//! member check, `package_export_missing`, not `IMPORT_IS_UNDEFINED` (ruling 12 of plan package-imports): a later edit of
+//! a peer's file that removes a member reaches its importer this way, as the dev build does not resolve the importer's
+//! imports again.
+//!
 //! Never a silent pass, by construction: each shim of Rolldown is a root of the walk, and a root from which the walk
 //! makes no diagnostic is itself a diagnostic (see [`Explained`]). So each shim gives one diagnostic or more.
 use std::{
@@ -40,6 +45,7 @@ use rolldown_utils::stabilize_id::stabilize_id;
 
 use crate::client_packages::ClientOwners;
 use crate::diagnostic::Diagnostic;
+use crate::package_imports::{PackageImports, optional::MemberUse};
 use crate::web::{is_app_code, split_query};
 
 /// What the search reads of the engine's graph.
@@ -242,6 +248,9 @@ pub(crate) struct Explained {
     pub(crate) unexplained: Vec<Diagnostic>,
     /// The shims of library code from which the walk made no diagnostic: they stay Rolldown's `SHIMMED_EXPORT`.
     pub(crate) shims: Vec<(String, String)>,
+    /// The members of an import by npm name that the entry of a peer no longer exports (ruling 12):
+    /// `package_export_missing`, an error of the build.
+    pub(crate) peer_missing: Vec<Diagnostic>,
 }
 
 /// One step of the walk.
@@ -253,8 +262,50 @@ enum Want {
     Member { module: String, export: String, member: String, target: String },
 }
 
-/// The diagnostics for `shims` (`(exporter id, name)`), from the graph of the app `app`.
-pub(crate) fn explain(shims: &[(String, String)], graph: &impl Graph, app: &Path, owners: &ClientOwners, cache: &mut Cache) -> Explained {
+/// A member of a namespace that the walk found: `name` at `span` of the module `importer` (whose text is `code`), of
+/// its import `specifier`.
+struct Member<'a> {
+    importer: &'a str,
+    code: &'a str,
+    span: Span,
+    name: &'a str,
+    specifier: &'a str,
+}
+
+impl Member<'_> {
+    /// Ruling 12: the error of the member check (`package_export_missing`) when the import is by the npm name of a
+    /// package of the map `imports` and the module `exporter`, which lacks the member, is a file of another package than
+    /// the importer. A later edit of a peer's file reaches its importer this way, as the dev build does not resolve the
+    /// importer's imports again. `None`: Rolldown's `IMPORT_IS_UNDEFINED`, as `ferrobase build` gives it.
+    fn of_peer(&self, exporter: &str, owners: &ClientOwners, imports: &PackageImports) -> Option<Diagnostic> {
+        let bare = self.specifier.strip_suffix(crate::package_imports::optional::QUERY).unwrap_or(self.specifier);
+        if !crate::sources::package_name(bare).is_some_and(|npm| imports.names_package(npm)) {
+            return None;
+        }
+        let canonical = |id: &str| Path::new(split_query(id).0).canonicalize().ok();
+        let exporter_package = imports.owner_of(&canonical(exporter)?)?.package();
+        let importer_file = canonical(self.importer)?;
+        if imports.owner_of(&importer_file).is_some_and(|package| package.package().name == exporter_package.name) {
+            return None;
+        }
+        let (line, column) = crate::env::position(self.code, self.span.start as usize);
+        let used = MemberUse { binding: String::new(), specifier: self.specifier.to_string(), member: self.name.to_string(), line, column };
+        let error =
+            crate::package_imports::member_missing(&owners.file_label(&importer_file), self.specifier, &exporter_package.name, &used);
+        error.diagnostics().into_iter().next()
+    }
+}
+
+/// The diagnostics for `shims` (`(exporter id, name)`), from the graph of the app `app`. `imports` is the map of the
+/// imports between packages of the build (ruling 12).
+pub(crate) fn explain(
+    shims: &[(String, String)],
+    graph: &impl Graph,
+    app: &Path,
+    owners: &ClientOwners,
+    imports: &PackageImports,
+    cache: &mut Cache,
+) -> Explained {
     let mut explained = Explained::default();
     let mut queue: Vec<(Want, usize)> = shims
         .iter()
@@ -299,7 +350,11 @@ pub(crate) fn explain(shims: &[(String, String)], graph: &impl Graph, app: &Path
                     (Want::Missing { name, .. }, Kind::Namespace(Some(binding))) => {
                         for (_, _, span) in facts.members.iter().filter(|(symbol, property, _)| symbol == binding && property == name) {
                             if places.insert((importer.clone(), span.start)) {
-                                explained.found.push(import_is_undefined(&importer, &code, *span, name, &module, app));
+                                let member = Member { importer: &importer, code: &code, span: *span, name, specifier: &import.specifier };
+                                match member.of_peer(&module, owners, imports) {
+                                    Some(error) => explained.peer_missing.push(error),
+                                    None => explained.found.push(import_is_undefined(&importer, &code, *span, name, &module, app)),
+                                }
                             }
                             found_roots.insert(root);
                         }
@@ -317,7 +372,12 @@ pub(crate) fn explain(shims: &[(String, String)], graph: &impl Graph, app: &Path
                     (Want::Member { export, member, target, .. }, Kind::Named { imported, local: Some(binding) }) if imported == export => {
                         for (_, _, span) in facts.members.iter().filter(|(symbol, property, _)| symbol == binding && property == member) {
                             if places.insert((importer.clone(), span.start)) {
-                                explained.found.push(import_is_undefined(&importer, &code, *span, member, target, app));
+                                let used =
+                                    Member { importer: &importer, code: &code, span: *span, name: member, specifier: &import.specifier };
+                                match used.of_peer(target, owners, imports) {
+                                    Some(error) => explained.peer_missing.push(error),
+                                    None => explained.found.push(import_is_undefined(&importer, &code, *span, member, target, app)),
+                                }
                             }
                             found_roots.insert(root);
                         }
@@ -440,7 +500,7 @@ mod tests {
     fn a_found_importer_gives_the_error_of_production() {
         let mut cache = Cache::default();
         let shims = [("/app/lib/y.ts".to_string(), "nope".to_string())];
-        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut cache);
+        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &PackageImports::default(), &mut cache);
         assert_eq!(
             found(&explained),
             [Diagnostic::new("missing_export", "\"nope\" is not exported by \"lib/y.ts\", imported by \"lib/x.ts\".")
@@ -449,7 +509,7 @@ mod tests {
         );
         assert!(explained.unexplained.is_empty() && explained.shims.is_empty());
         // The same text is not parsed again.
-        explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut cache);
+        explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &PackageImports::default(), &mut cache);
         assert_eq!(cache.parses, 1);
     }
 
@@ -458,10 +518,13 @@ mod tests {
         let mut cache = Cache::default();
         let graph = Fake::new();
         let shims = [("/app/lib/y.ts".to_string(), "nope".to_string())];
-        assert_eq!(found(&explain(&shims, &graph, Path::new("/app"), &ClientOwners::default(), &mut cache)).len(), 1);
+        assert_eq!(
+            found(&explain(&shims, &graph, Path::new("/app"), &ClientOwners::default(), &PackageImports::default(), &mut cache)).len(),
+            1
+        );
         // The import moved to the second line: the place must follow the new text, not the cached facts.
         *graph.x.borrow_mut() = "export const before = 1\nimport { nope } from './y'\nexport const x = nope\n".into();
-        let explained = explain(&shims, &graph, Path::new("/app"), &ClientOwners::default(), &mut cache);
+        let explained = explain(&shims, &graph, Path::new("/app"), &ClientOwners::default(), &PackageImports::default(), &mut cache);
         assert_eq!(found(&explained).iter().map(|d| (d.line, d.column)).collect::<Vec<_>>(), [(Some(2), Some(10))]);
         assert_eq!(cache.parses, 2);
     }
@@ -469,7 +532,8 @@ mod tests {
     #[test]
     fn a_shim_of_app_code_with_no_importer_found_is_an_error_that_names_the_exporter() {
         let shims = [("/app/lib/v.ts".to_string(), "gone".to_string()), ("/app/lib/none.ts".to_string(), "lost".to_string())];
-        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut Cache::default());
+        let explained =
+            explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &PackageImports::default(), &mut Cache::default());
         assert!(explained.found.is_empty());
         let files: Vec<(Option<&str>, &str)> = explained.unexplained.iter().map(|d| (d.file.as_deref(), d.code.as_str())).collect();
         assert_eq!(files, [(Some("lib/v.ts"), "missing_export"), (Some("lib/none.ts"), "missing_export")]);
@@ -478,7 +542,8 @@ mod tests {
     #[test]
     fn a_shim_of_library_code_with_no_importer_found_stays_a_shim() {
         let shims = [("/app/node_modules/p/index.js".to_string(), "gone".to_string())];
-        let explained = explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &mut Cache::default());
+        let explained =
+            explain(&shims, &Fake::new(), Path::new("/app"), &ClientOwners::default(), &PackageImports::default(), &mut Cache::default());
         assert!(explained.found.is_empty() && explained.unexplained.is_empty());
         assert_eq!(explained.shims, shims);
     }

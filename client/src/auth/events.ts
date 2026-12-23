@@ -1,10 +1,11 @@
-// The types of the audit log (spec 23): the event names, a row, a page and the filters of R11, R48 and `ctx.auth.events`.
+// The types of the auth event log (spec 23): the event names, a row, a page and the filters of R11, R48 and
+// `ctx.auth.events`.
 // This module has no imports: the declarations of server code (src/server.d.ts) read it through the package export
 // `@ferrobase/client/auth/events`, and an app's compiler options apply to each source that it pulls in.
 
 /**
- * The name of an event of the audit log (spec 23, and the app passwords of the DAV package). It is the list `EVENTS` of
- * `crates/ferrobase-auth/src/events.rs`; a Rust test compares the two sets.
+ * The name of an event of the auth event log (spec 23, and the app passwords of the DAV package). It is the list
+ * `EVENTS` of `crates/ferrobase-auth/src/events.rs`; a Rust test compares the two sets.
  */
 export type AuthEventName =
     | 'sign_in'

@@ -295,7 +295,7 @@ fn an_impersonation_write_through_a_before_hook_commits_with_its_mark() {
         Ok(ferrobase_data::HookReply::Record(record))
     });
     let (session, calls) = scripted::Scripted::boxed(table, vec![hook]);
-    let origin = ferrobase_data::Origin { request_id: "r1".into(), caller: Some(acting.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = ferrobase_data::Origin::new("r1".into(), Some(acting.clone()));
     let key = ferrobase_data::WriteKey::parse("0123456789abcde1").unwrap();
     let authority = ferrobase_data::Authority::User(acting);
     let written =
@@ -335,13 +335,8 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
     };
     let job =
         |name: &str| ferrobase_data::NewJob { package: "app".into(), name: name.into(), payload: "{}".into(), key: None, delay_ms: 0 };
-    let origin = |mark: Option<ferrobase_data::CommitMark>| ferrobase_data::Origin {
-        request_id: "r".into(),
-        caller: None,
-        depth: 0,
-        chain: Vec::new(),
-        mark,
-    };
+    let origin =
+        |mark: Option<ferrobase_data::CommitMark>| ferrobase_data::Origin { mark, ..ferrobase_data::Origin::new("r".into(), None) };
     // The client write: its `before` hook enqueues the job `follow`.
     let mut table = ferrobase_data::HookTable::default();
     table.before.insert((auth_fixture::notes(), ferrobase_data::Operation::Create), vec![0]);
@@ -380,7 +375,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
     // An `after` run of the client write: a transaction with the mark of the commit, and a raw statement.
     let after = ferrobase_data::Origin { depth: 1, ..origin(commit.origin.mark.clone()) };
     let (session, _) = scripted::Scripted::boxed(ferrobase_data::HookTable::default(), Vec::new());
-    let tx = db.transaction(after.clone(), session).expect("a transaction");
+    let tx = crate::scripted::full_transaction(&db, after.clone(), session).expect("a transaction");
     let write = ferrobase_data::TxRequest::Write { authority: ferrobase_data::Authority::Full, ops: vec![note("n4")] };
     assert!(matches!(tx.request(write), ferrobase_data::TxReply::Written(_)));
     let ferrobase_data::TxReply::Committed(in_tx) = tx.request(ferrobase_data::TxRequest::Commit { key: None }) else {

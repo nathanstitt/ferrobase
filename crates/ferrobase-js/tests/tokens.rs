@@ -184,6 +184,7 @@ impl Server {
             url: format!("https://app.test{path}"),
             headers: Vec::new(),
             caller: None,
+            client: None,
             body: None,
             request_id: "request-1".to_string(),
             session_slot: Some(RouteSessionSlot::new(RouteClient {
@@ -1171,6 +1172,7 @@ fn the_proof_does_not_cross() {
         call_id: "call-1".to_string(),
         request_id: "request-2".to_string(),
         identity,
+        client: None,
     };
     let pool = server.pool.clone();
     let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };

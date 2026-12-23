@@ -7,6 +7,7 @@
 //! by the tasks that follow.
 
 pub mod auth;
+pub mod caldav;
 pub mod copy;
 pub mod dead_props;
 pub mod error;
@@ -16,7 +17,9 @@ pub mod if_header;
 pub mod locks;
 pub mod mapping;
 pub mod methods;
+pub mod object;
 pub mod path;
+pub mod principal_reports;
 pub mod privileges;
 pub mod props;
 mod registries;
@@ -98,6 +101,12 @@ pub const DECL: PackageDecl = PackageDecl {
             description: "The most hrefs in one multiget",
         },
         KeyDecl {
+            key: "maxAnswerBytes",
+            key_type: ConfigType::Int,
+            default: Some("67108864"),
+            description: "The most bytes of the answer body of one REPORT",
+        },
+        KeyDecl {
             key: "maxTreeItems",
             key_type: ConfigType::Int,
             default: Some("10000"),
@@ -132,6 +141,7 @@ pub const DECL: PackageDecl = PackageDecl {
     has_seed: false,
     client: None,
     wrapped_tables: &[],
+    audit: &[],
 };
 
 /// The DAV package (spec 6.1).

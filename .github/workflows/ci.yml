@@ -120,6 +120,8 @@ jobs:
                   set -o pipefail
                   cargo nextest archive --workspace --archive-file nextest-archive.tar.zst 2>&1 | tee cargo-build.log
                   ls -l nextest-archive.tar.zst
+                  shasum -a 256 nextest-archive.tar.zst > nextest-archive.tar.zst.sha256
+                  cat nextest-archive.tar.zst.sha256
                   du -sh target
                   df -h .
             - name: No __eh_frame warning of the macOS linker
@@ -133,7 +135,9 @@ jobs:
             - uses: actions/upload-artifact@v4
               with:
                   name: nextest-archive-${{ matrix.os }}
-                  path: nextest-archive.tar.zst
+                  path: |
+                      nextest-archive.tar.zst
+                      nextest-archive.tar.zst.sha256
                   retention-days: 1
                   compression-level: 0
                   if-no-files-found: error
@@ -211,6 +215,14 @@ jobs:
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # The checks of the e2e-native harness need no device, simulator, emulator or build: the tests of
+            # e2e-native/lib, the self-tests of its tools and `shellcheck -x` (tools/check-e2e-native-harness.sh lists
+            # the macOS-only ones). The second client test needs the node of the step above.
+            - uses: taiki-e/install-action@v2.91.6
+              with:
+                  tool: shellcheck@0.11.0
+            - name: The e2e-native harness checks
+              run: tools/check-e2e-native-harness.sh
             # The output of the doc tests also goes to a log, for the __eh_frame check.
             - name: Doc tests
               run: |
@@ -254,9 +266,10 @@ jobs:
             # The tests of ferrobase-build and of the ferrobase crate run the compiler and the VM from target/hermesc.
             - uses: ./.github/actions/hermesc
               if: matrix.part != 'sync'
-            - uses: actions/download-artifact@v4
+            - uses: ./.github/actions/verified-download
               with:
                   name: nextest-archive-${{ matrix.os }}
+                  file: nextest-archive.tar.zst
             - uses: pnpm/action-setup@v4
               if: matrix.part != 'sync'
               with:
@@ -587,6 +600,16 @@ jobs:
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            # The server code of `notes` with only the schemas that it can address (its test files run in Node and are
+            # left out; the app's project checks them).
+            - run: pnpm exec tsc --noEmit -p packages/notes/server
+              working-directory: example
+            # `drive` is its own project, and so is its server code: each reads the paths of its peer `notes` from
+            # `packages/drive/tsconfig.ferrobase.json` (spec 14.4.6). The projects of `types_command`'s tsc tests.
+            - run: pnpm exec tsc --noEmit -p packages/drive
+              working-directory: example
+            - run: pnpm exec tsc --noEmit -p packages/drive/server
+              working-directory: example
             # The native file of the updates module (client/src/updates.native.ts) against One's and React Native's
             # types: the client has no `one`, so its own tsc leaves the file out.
             - run: pnpm exec tsc --noEmit -p tsconfig.updates.json
@@ -597,9 +620,11 @@ jobs:
             - run: pnpm exec tsc --noEmit
               working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The generated files of each package of the example app are current: `ferrobase types` writes nothing that
-            # changes them. The env file of `drive` also holds the registry types of its peer `dav`.
+            # changes them. The env files of `drive` and `calendar` also hold the registry types of their peer `dav`; the
+            # `tsconfig.ferrobase.json` of `drive` holds the paths of its peer `notes`, and `ferrobase-installed.json` is the
+            # list that the vite plugin reads.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server
+            - run: git diff --exit-code example/packages/notes/server example/packages/drive/server example/packages/calendar/server example/packages/drive/tsconfig.ferrobase.json example/ferrobase-installed.json
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit

@@ -1,4 +1,6 @@
 target/
+# A `target` link to an outside build folder (no trailing slash: `target/` matches only a directory).
+/target
 node_modules/
 # The npm base-set fixtures have a hand-made node_modules: the package that the app's package manager installed.
 !crates/ferrobase/tests/fixtures/npm/**/node_modules/

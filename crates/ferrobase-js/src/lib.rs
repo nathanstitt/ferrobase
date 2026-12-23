@@ -25,6 +25,7 @@
 //! separate process closes the class; the owner decides.
 
 mod after;
+pub mod audit;
 pub mod auth_events;
 mod bundle;
 mod bytes;
@@ -64,6 +65,7 @@ mod stack;
 mod table;
 mod tokens;
 mod trace;
+mod user_reads;
 mod watchdog;
 mod web;
 mod web_crypto;
@@ -98,8 +100,8 @@ pub use registries::{
     ValueCheck, ValueFault,
 };
 pub use route_call::{
-    BodyEnd, CallerCheck, CallerGone, READ_ONLY_RETRY_AFTER_SECONDS, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits,
-    RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
+    ADDRESS_HEADERS, BodyEnd, CallerCheck, CallerGone, ClientAddress, READ_ONLY_RETRY_AFTER_SECONDS, Recheck, RouteBody, RouteChannels,
+    RouteIdentity, RouteLimits, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes, ScopeNeed, answer_of,
 };
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{EngineCounts, LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE};
@@ -114,6 +116,8 @@ pub use table::{
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;
+#[cfg(feature = "test-support")]
+pub use watchdog::WatchdogPauses;
 
 use std::time::Duration;
 

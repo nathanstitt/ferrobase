@@ -119,11 +119,11 @@ impl Server {
         .into();
         let ops = vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row }];
         let mut session = self.pool.session(&ops).map_err(|_| ferrobase_data::WriteError::Busy)?;
+        let origin = Origin::client("timers-test".to_string(), user.clone());
         if let Some(session) = session.as_mut() {
             let old = vec![None];
-            self.pool.guard(session.as_mut(), &user, "timers-test", &ops, &old)?;
+            self.pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
         }
-        let origin = Origin { request_id: "timers-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
         self.db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
     }
 }

@@ -221,11 +221,11 @@ type Sent = Receiver<Result<Written, WriteError>>;
 fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Result<Written, WriteError> {
     let user = alice();
     let mut session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+    let origin = Origin::client(request_id.to_string(), user.clone());
     if let Some(session) = session.as_mut() {
         let old = vec![None; ops.len()];
-        pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
+        pool.guard(session.as_mut(), &user, &origin, &ops, &old)?;
     }
-    let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -238,7 +238,7 @@ impl Server {
     }
 
     fn enqueue(&self, name: &str, spec: serde_json::Value) -> String {
-        let origin = Origin { request_id: "pool-model".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("pool-model".to_string(), None);
         let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: spec.to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }

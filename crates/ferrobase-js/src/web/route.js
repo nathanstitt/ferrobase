@@ -1,11 +1,11 @@
 // Route calls (plan 3b, Task 12): the `Request` of a route, its `ctx`, and the answer of its `Response`.
 //
-// A route call gets `{ request, params, route, user }` from Rust. The body of the request is the incoming stream that
+// A route call gets `{ request, params, route, user, client }` from Rust. The body of the request is the incoming stream that
 // the input names (a number), or none. The `Response` that the route returns goes to Rust with one `respond` request:
 // the status, the headers, and the body (none, bytes, or a stream that this half then writes with `body.write`).
 
 /** The functions of the `db` of the context, which a call with no caller cannot use. */
-const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction'])
+const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'read', 'as', 'transaction'])
 
 const NO_CALLER_DB = 'a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db'
 
@@ -94,8 +94,16 @@ function sessionOf(input) {
 }
 
 /**
+ * `ctx.client` of a route and of an RPC function: the client address that the server computed by its rule (with its
+ * trusted proxies), frozen, so the code cannot change it; `null` when the call has no peer address.
+ */
+function clientOf(input) {
+    return input.client === null ? null : ObjectFreeze({ __proto__: null, address: input.client.address, network: input.client.network })
+}
+
+/**
  * The call of a function of `rpc.define`: `handler(args, ctx)`. The context has the caller, `ctx.db` (the caller's rights),
- * `ctx.admin.db` (full authority) and the id of the call; no `params` and no `route`. The result goes to Rust as JSON text
+ * `ctx.admin.db` (full authority), the id of the call, `ctx.client` and `ctx.limit` (`kv.limit`); no `params` and no `route`. The result goes to Rust as JSON text
  * (`undefined` is `null`); a value that JSON cannot write throws, which is a `server_error`.
  */
 async function runRpc(entry, input) {
@@ -107,6 +115,8 @@ async function runRpc(entry, input) {
         admin: base.admin,
         auth: authOf(entry.P),
         call: ObjectFreeze({ id: input.call.id }),
+        client: clientOf(input),
+        limit: entry.P.kv.limit,
     }
     const value = await entry.run(input.args, ctx)
     const result = JSONStringify(value === undefined ? null : value)
@@ -129,7 +139,10 @@ async function runChannelRule(entry, input) {
 /** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
 async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
-    // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
+    // The client address that the server computed by its rule; the route cannot change it.
+    const client = clientOf(input)
+    // `ctx.auth.events` reads the auth event log for the caller; Rust refuses it in a public route with no caller.
+    // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
     const ctx = {
         user: base.user,
         session: sessionOf(input),
@@ -138,6 +151,8 @@ async function runRoute(entry, input) {
         db: base.db,
         admin: base.admin,
         auth: authOf(entry.P),
+        client,
+        limit: entry.P.kv.limit,
     }
     const value = await entry.run(routeRequest(input.request), ctx)
     await routeRespond(value)

@@ -442,7 +442,8 @@ mod tests {
                 },
                 Change { collection: other, old: OldRow::Absent, new: Some(titled(&test_id("elsewhere"), "x", 1)), by_record: true },
             ],
-            origin: ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: ferrobase_data::Origin::new(String::new(), None),
+            authority: ferrobase_data::HookAuthority::Full,
             generation: None,
         };
         let ids = changed_ids(&commit, &CollectionName::parse("notes/notes").unwrap());

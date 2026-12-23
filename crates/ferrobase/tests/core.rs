@@ -125,7 +125,7 @@ fn the_core_schema_has_a_deleted_flag_that_each_user_reads() {
 }
 
 /// The package-sessions design, R10 and T3: `users.demo_package` is an optional text with the read rule of `role` (the
-/// user, or a manager). The core migration 0008 adds its column to the table.
+/// user, or a manager). The core migration 0009 adds its column to the table.
 #[test]
 fn the_core_schema_has_a_demo_package_that_the_user_or_a_manager_reads() {
     let schema = ferrobase::core_package::schema(&roles(&["owner", "admin"])).expect("valid");
@@ -137,7 +137,7 @@ fn the_core_schema_has_a_demo_package_that_the_user_or_a_manager_reads() {
     let made = shape_after(core_files().len());
     let columns: Vec<&str> = made.tables["users"].columns.iter().map(|column| column.name.as_str()).collect();
     assert!(columns.contains(&"demo_package"), "the core migrations make the column: {columns:?}");
-    let text = ferrobase::core_package::MIGRATIONS.iter().find(|(name, _)| *name == "0008_users_demo_package.sql").expect("0008").1;
+    let text = ferrobase::core_package::MIGRATIONS.iter().find(|(name, _)| *name == "0009_users_demo_package.sql").expect("0009").1;
     assert!(text.contains(r#"ALTER TABLE "users" ADD COLUMN "demo_package" "#), "{text}");
 }
 
@@ -368,12 +368,13 @@ fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it(
             "0005_groups.sql",
             "0006_app_passwords.sql",
             "0007_users_deleted.sql",
-            "0008_users_demo_package.sql"
+            "0008_audit.sql",
+            "0009_users_demo_package.sql"
         ]
     );
     let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::builtin());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0008_users_demo_package.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0009_users_demo_package.sql"), &text, refresh);
 }
 
 /// The lower-case name of the table at `at`, after an `IF [NOT] EXISTS` and a schema name.
@@ -426,10 +427,10 @@ fn no_builtin_up_part_rebuilds_or_drops_users() {
             }
         }
     }
-    // 0007 adds the column `deleted` (spec 1c, section 6a) and 0008 the column `demo_package` (the package-sessions design,
+    // 0007 adds the column `deleted` (spec 1c, section 6a) and 0009 the column `demo_package` (the package-sessions design,
     // R10), each with `ALTER TABLE ADD COLUMN`: no rebuild.
     let expected: BTreeSet<String> =
-        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0007_users_deleted.sql", "0008_users_demo_package.sql"]
+        ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0007_users_deleted.sql", "0009_users_demo_package.sql"]
             .into_iter()
             .map(String::from)
             .collect();

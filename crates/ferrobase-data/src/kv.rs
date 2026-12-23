@@ -9,6 +9,12 @@
 //! `jobs_added` does for an enqueue). Outside a transaction, a write is its own small write transaction with no
 //! sequence number and no `Commit`, and a read is on a reader connection. A row whose `expires_at` is not after the
 //! writer's clock is not live: a read does not see it, a set replaces it, and the trim deletes it.
+//!
+//! The fixed-window counters of `KvOp::Limit` are in a second table, `_kv_limits` (docs/plans/2026-12-23-client-addr-frames-1.md,
+//! Task 3). They are not KV rows: a get, a list or a set never sees a counter, and a set cannot reset one (R8). A hit is
+//! one statement on the writer, so parallel hits cannot pass `max`; a refused hit does not change the row. A counter
+//! lives until its window ends: then the next hit starts a new window, or the trim deletes it. An uninstall deletes the
+//! counters of the package.
 use rusqlite::{Connection, params};
 
 use crate::session::DbError;
@@ -24,6 +30,8 @@ pub const MAX_KV_LIST: usize = 1000;
 pub const MAX_KV_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// The longest time to live: 30 days.
 pub const MAX_KV_TTL_MS: i64 = 30 * 86_400_000;
+/// The most hits that one window of a limit allows. The longest window is [`MAX_KV_TTL_MS`].
+pub const MAX_KV_LIMIT_MAX: i64 = 1_000_000;
 
 /// The table of ruling 20.
 pub(crate) const KV_DDL: &str = "CREATE TABLE IF NOT EXISTS _kv (
@@ -34,7 +42,15 @@ pub(crate) const KV_DDL: &str = "CREATE TABLE IF NOT EXISTS _kv (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (package, key)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS _kv_expires ON _kv (expires_at) WHERE expires_at IS NOT NULL;";
+CREATE INDEX IF NOT EXISTS _kv_expires ON _kv (expires_at) WHERE expires_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS _kv_limits (
+    package TEXT NOT NULL,
+    key TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    window_end INTEGER NOT NULL,
+    PRIMARY KEY (package, key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _kv_limits_end ON _kv_limits (window_end);";
 
 /// One KV operation of the package `package` (ruling 21).
 #[derive(Debug, Clone, PartialEq)]
@@ -77,13 +93,24 @@ pub enum KvOp {
         /// The most keys: 1 to [`MAX_KV_LIST`].
         limit: usize,
     },
+    /// One hit on the fixed-window counter `key`: it counts only when the window has fewer than `max` hits.
+    Limit {
+        /// The package whose counters the operation sees.
+        package: String,
+        /// The key of the counter: 1 to [`MAX_KV_KEY_BYTES`] bytes.
+        key: String,
+        /// The most hits in one window: 1 to [`MAX_KV_LIMIT_MAX`].
+        max: i64,
+        /// The length of a window in milliseconds: 1 to [`MAX_KV_TTL_MS`].
+        window_ms: i64,
+    },
 }
 
 impl KvOp {
-    /// True for a set and a delete: the operations that write.
+    /// True for a set, a delete and a limit: the operations that write.
     #[must_use]
     pub fn writes(&self) -> bool {
-        matches!(self, KvOp::Set { .. } | KvOp::Delete { .. })
+        matches!(self, KvOp::Set { .. } | KvOp::Delete { .. } | KvOp::Limit { .. })
     }
 }
 
@@ -105,6 +132,15 @@ pub enum KvAnswer {
         /// starts after the last key.
         more: bool,
     },
+    /// The answer of `Limit`.
+    Limit {
+        /// True when the hit counted.
+        allowed: bool,
+        /// The hits that the window still allows after this one; 0 for a refusal.
+        remaining: i64,
+        /// For a refusal, the milliseconds until the window ends (at least 1); 0 when the hit counted.
+        retry_after_ms: i64,
+    },
 }
 
 fn refused(field: &str, message: String) -> DbError {
@@ -123,7 +159,8 @@ fn check_key(field: &str, key: &str, least: usize) -> Result<(), DbError> {
 }
 
 /// The checks of the operation (the JS half makes them first): a key of 1 to 512 bytes, a value of JSON text of at most 64
-/// KiB, a time to live of 1 ms to 30 days, a limit of 1 to 1,000, a prefix and an after of at most 512 bytes.
+/// KiB, a time to live of 1 ms to 30 days, a limit of 1 to 1,000, a prefix and an after of at most 512 bytes, a max of 1 to
+/// 1,000,000 and a window of 1 ms to 30 days.
 fn check(op: &KvOp) -> Result<(), DbError> {
     match op {
         KvOp::Get { key, .. } | KvOp::Delete { key, .. } => check_key("key", key, 1),
@@ -144,6 +181,16 @@ fn check(op: &KvOp) -> Result<(), DbError> {
             }
             if !(1..=MAX_KV_LIST).contains(limit) {
                 return Err(refused("limit", format!("a limit is 1 to {MAX_KV_LIST}")));
+            }
+            Ok(())
+        }
+        KvOp::Limit { key, max, window_ms, .. } => {
+            check_key("key", key, 1)?;
+            if !(1..=MAX_KV_LIMIT_MAX).contains(max) {
+                return Err(refused("max", format!("a max is 1 to {MAX_KV_LIMIT_MAX}")));
+            }
+            if !(1..=MAX_KV_TTL_MS).contains(window_ms) {
+                return Err(refused("window", format!("a window is 1 to {MAX_KV_TTL_MS} milliseconds")));
             }
             Ok(())
         }
@@ -173,8 +220,8 @@ fn upper_bound(prefix: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// `invalid_row` for a key, a value, a time to live, a limit, a prefix or an after that is out of its limit; `storage` for
-/// a failure of SQLite.
+/// `invalid_row` for a key, a value, a time to live, a limit, a prefix, an after, a max or a window that is out of its
+/// limit; `storage` for a failure of SQLite.
 pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAnswer, DbError> {
     check(op)?;
     match op {
@@ -240,7 +287,49 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
             }
             Ok(KvAnswer::Keys { rows, more })
         }
+        KvOp::Limit { package, key, max, window_ms } => {
+            // One statement counts the hit: a new counter, a counter whose window ended (a new window), or a counter below
+            // `max`. A full live window makes the `WHERE` of the update false, so the row stays as it is and no row returns.
+            let mut statement = conn
+                .prepare_cached(
+                    "INSERT INTO _kv_limits (package, key, count, window_end) VALUES (?1, ?2, 1, ?3 + ?4) \
+                     ON CONFLICT (package, key) DO UPDATE SET \
+                     count = CASE WHEN _kv_limits.window_end <= ?3 THEN 1 ELSE _kv_limits.count + 1 END, \
+                     window_end = CASE WHEN _kv_limits.window_end <= ?3 THEN excluded.window_end ELSE _kv_limits.window_end END \
+                     WHERE _kv_limits.window_end <= ?3 OR _kv_limits.count < ?5 \
+                     RETURNING count, window_end",
+                )
+                .map_err(|error| storage(&error))?;
+            let mut rows = statement.query(params![package, key, now_ms, window_ms, max]).map_err(|error| storage(&error))?;
+            let counted: Option<i64> =
+                rows.next().map_err(|error| storage(&error))?.map(|row| row.get(0)).transpose().map_err(|error| storage(&error))?;
+            drop(rows);
+            if let Some(count) = counted {
+                return Ok(KvAnswer::Limit { allowed: true, remaining: max.saturating_sub(count).max(0), retry_after_ms: 0 });
+            }
+            // A refusal (ruling 4): the window end of the full counter, read in the same transaction of the writer.
+            let mut statement = conn
+                .prepare_cached("SELECT window_end FROM _kv_limits WHERE package = ?1 AND key = ?2")
+                .map_err(|error| storage(&error))?;
+            let mut rows = statement.query(params![package, key]).map_err(|error| storage(&error))?;
+            let window_end: Option<i64> =
+                rows.next().map_err(|error| storage(&error))?.map(|row| row.get(0)).transpose().map_err(|error| storage(&error))?;
+            let Some(window_end) = window_end else {
+                return Err(DbError {
+                    code: "storage",
+                    message: "the counter of a refused limit hit is not in the key-value table".into(),
+                    field: None,
+                    reason: None,
+                });
+            };
+            Ok(KvAnswer::Limit { allowed: false, remaining: 0, retry_after_ms: window_end.saturating_sub(now_ms).max(1) })
+        }
     }
+}
+
+/// Deletes each counter whose window ended at `now_ms` (the trim). Returns the count.
+pub(crate) fn trim_ended_limits(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM _kv_limits WHERE window_end <= ?1", [now_ms])
 }
 
 /// Deletes each row that is not live at `now_ms` (the trim). Returns the count.

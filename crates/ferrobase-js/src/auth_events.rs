@@ -1,9 +1,12 @@
-//! `ctx.auth.events` of server code (the read of the audit log by managers, Task 4; ruling 7): the side request
-//! `auth.events`, which hands a read of the audit log to the auth service that the binary gives the pool.
+//! `ctx.auth.events` of server code (the read of the auth event log by managers, Task 4; ruling 7): the side request
+//! `auth.events`, which hands a read of the auth event log to the auth service that the binary gives the pool.
 //!
-//! It is served only where the call has a caller: a route call with a caller, and a call of `rpc.define`. A public route
-//! with no caller, a job, `after`, cron, a hook, a seed, a migration step, a listener call and a function rule of a
-//! channel get `unavailable_here`. The caller comes from the call (`SideContext::route`), never from the text of the
+//! It is served only where the call has a caller: a route call with a caller, and a call of `rpc.define`. The `ctx` of a
+//! job, `after`, cron, a hook, a seed, a migration step, a listener call and a function rule of a channel has no
+//! `ctx.auth`, so a call there is a JS `TypeError` (spec 1c, section 23.1). This half checks the call that sends the
+//! request, not the `ctx` that the function came from: a call from a public route with no caller, a call of a
+//! `ctx.auth` kept from a route or rpc call and made in a call with no caller, and each call when no service is
+//! attached get `unavailable_here`. The caller comes from the call (`SideContext::route`), never from the text of the
 //! request. The caller is read again first (its `Recheck`): a caller that is gone gets `session_ended`, a fault
 //! `server_busy`. An API token gets `forbidden`, and so does each kind of session that is not a sign-in session or an
 //! impersonation session (fail closed). The service then reads as that caller; it never reads with full authority.
@@ -50,9 +53,9 @@ pub struct AuthEventsRefusal {
 /// The work of one read: the page as JSON (`{ events, next }`, the answer of R48), or a refusal.
 pub type AuthEventsFuture = Pin<Box<dyn Future<Output = Result<Value, AuthEventsRefusal>> + Send + 'static>>;
 
-/// The read of the audit log for server code; the binary gives it (`AuthEventsService`).
+/// The read of the auth event log for server code; the binary gives it (`AuthEventsService`).
 pub trait AppAuthEvents: Send + Sync {
-    /// A page of the audit log for `caller`, with `filter`. The caller was read again just before, and is the caller of a
+    /// A page of the auth event log for `caller`, with `filter`. The caller was read again just before, and is the caller of a
     /// sign-in session or of an impersonation session (never an API token). The service counts the call in class G by
     /// the caller's user id, reads the reader from the users row of that id, checks the filter, and reads the page.
     fn events(&self, caller: RouteIdentity, filter: AuthEventsFilter) -> AuthEventsFuture;
@@ -68,7 +71,7 @@ fn invalid(message: &str) -> String {
     error_message("invalid_request", message)
 }
 
-/// The caller of the call when the call may read the audit log: a route call with a caller or a call of `rpc.define`
+/// The caller of the call when the call may read the auth event log: a route call with a caller or a call of `rpc.define`
 /// (`admin` true), and not a listener call or a seed. `None` for each other call.
 fn served_caller(context: &SideContext) -> Option<RouteIdentity> {
     let scope = context.route.as_ref()?;
@@ -87,7 +90,7 @@ fn string(json: &serde_json::Map<String, Value>, field: &str) -> Result<Option<S
     }
 }
 
-/// The largest `limit`: the page size of the audit log (`EVENTS_PAGE` of `ferrobase-auth`, which checks it again).
+/// The largest `limit`: the page size of the auth event log (`EVENTS_PAGE` of `ferrobase-auth`, which checks it again).
 const LIMIT_MAX: i64 = 100;
 
 /// The whole number `field`, of 1 to `max`: `None` when it is absent or null. A number that is not whole or that is
@@ -160,7 +163,7 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
     // A call has as many reads in flight as it has fetches (the same permits, taken when the JS made the request); one
     // past the cap is refused at once, as `mail.send` is.
     let permit = taken.ok_or_else(|| {
-        error_message("limit_exceeded", "a call has too many reads of the audit log or fetches in flight: wait for one to end")
+        error_message("limit_exceeded", "a call has too many reads of the auth event log or fetches in flight: wait for one to end")
     })?;
     let record = context.seq.clone();
     Ok(Box::pin(async move {
@@ -169,16 +172,16 @@ pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result
             Ok(caller) => caller,
             Err(answer) => return answer,
         };
-        // An API token never reads the audit log through server code (ruling 7), also when its user is a superuser.
+        // An API token never reads the auth event log through server code (ruling 7), also when its user is a superuser.
         if caller.scopes.is_some() || caller.user.session.kind == SessionKindValue::ApiToken {
-            return error_message("forbidden", "ctx.auth.events: an API token cannot read the audit log");
+            return error_message("forbidden", "ctx.auth.events: an API token cannot read the auth event log");
         }
         // Fail closed: only a sign-in session and an impersonation session read. Each other kind (`server`, and any kind
         // that comes later) is refused.
         if !matches!(caller.user.session.kind, SessionKindValue::User | SessionKindValue::Impersonation) {
             return error_message(
                 "forbidden",
-                "ctx.auth.events: only the caller of a sign-in session or of an impersonation session can read the audit log",
+                "ctx.auth.events: only the caller of a sign-in session or of an impersonation session can read the auth event log",
             );
         }
         match service.events(caller, filter).await {

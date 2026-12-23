@@ -677,9 +677,12 @@ impl Threads {
         self.state().slots.iter().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (slot, thread))).collect()
     }
 
-    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread).
-    pub(crate) fn count_abandoned(&self) {
+    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread), then wakes each wait for the
+    /// counts through `changes`. The count is a change of the pool of its own: a wait that woke at the take-out of the
+    /// thread and read the count before it would wait for one more change, which may never come.
+    pub(crate) fn count_abandoned(&self, changes: &crate::queue::Changes) {
         self.state().abandoned += 1;
+        changes.bump();
     }
 
     /// Closes the shared threads at the drop of the pool: each wait for a place ends, and each thread is given back for
@@ -1075,7 +1078,7 @@ pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<Share
 /// The watchdog found the shared thread of `slot` stuck in a turn of the call `running`.
 pub(crate) fn abandon(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThread>, running: u64) {
     *thread.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(ThreadEnd::Abandoned { running });
-    shared.threads.count_abandoned();
+    shared.threads.count_abandoned(&shared.changes);
     thread_ended(shared, slot, thread, "thread_abandoned");
 }
 
@@ -1500,7 +1503,11 @@ impl Place {
         // The email proof of this attempt (R7): the side requests and each database request of the attempt share it, and
         // no other attempt, call or `after()` run sees it.
         let proof = Arc::new(crate::package_sessions::ProofSlot::default());
-        let context = self.side_context(services, call, &call_package, &proof);
+        let cancels = crate::user_reads::ReadCancels::default();
+        let context = self.side_context(services, call, &call_package, (&proof, cancels.clone()));
+        // The reads as a user of this call (`ctx.db.read`, ruling 3 of plan user-sql-read), beside its writer scope. Their
+        // drop at the end of the attempt ends each read: it rolls back and gives its reader back to the pool.
+        let mut reads = crate::user_reads::UserReads::new(cancels);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1576,7 +1583,14 @@ impl Place {
                     // The scope for the side requests that come during the wait: the scope that the call had when it
                     // sent this request.
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone(), proof.clone()), package);
+                    let primitive = self.primitive(
+                        (&mut scope, &mut reads),
+                        call,
+                        deadline,
+                        &text,
+                        (claim.clone(), job.clone(), proof.clone()),
+                        package,
+                    );
                     let mut primitive = std::pin::pin!(primitive);
                     let mut closed = false;
                     let answer = loop {
@@ -1585,8 +1599,9 @@ impl Place {
                             // A side request (and a note of a test, which is no request) is served now: a database request
                             // that waits holds none of them. The other events wait their turn, in order.
                             event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes, .. }) if is_at_once(&text) => {
-                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                                Some(CallEvent::Request { request, text, bytes, package: asker }) if is_at_once(&text) => {
+                                    let asker = asker.unwrap_or_else(|| call_package.clone());
+                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &asker));
                                 }
                                 Some(event) => later.push_back(event),
                                 None => closed = true,
@@ -1612,9 +1627,10 @@ impl Place {
                         let _ = runtime.answer(id, request, answer);
                     }
                 }
-                Some(CallEvent::Request { request, text, bytes, .. }) => {
+                Some(CallEvent::Request { request, text, bytes, package }) => {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
-                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                    let package = package.unwrap_or_else(|| call_package.clone());
+                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes, &package));
                 }
                 // Only a call with a CPU budget sends it, and this call has none.
                 Some(CallEvent::Used { .. }) => {}
@@ -1666,7 +1682,7 @@ impl Place {
         side: &mut Side,
         context: &SideContext,
         in_transaction: bool,
-        (request, text, bytes): (u64, String, Option<bytes::Bytes>),
+        (request, text, bytes, package): (u64, String, Option<bytes::Bytes>, &PackageName),
     ) {
         // The test server records each side request (a `test.echo` is recorded by `serve`), but for the op of an
         // `authenticate`: its text holds a token, which no list of the server keeps.
@@ -1704,6 +1720,8 @@ impl Place {
                 side.answer_now(request, crate::seed::refused_in_a_seed(kind));
             }
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
+            // The package of the request, which the loop knows and the text does not say, must be the package of the read.
+            Some(SideKind::ReadCancel) => side.answer_now(request, crate::side::serve_read_cancel(&text, package, context)),
             Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
@@ -1717,7 +1735,7 @@ impl Place {
         services: AttachedServices,
         call: &TopCall,
         package: &PackageName,
-        proof: &Arc<crate::package_sessions::ProofSlot>,
+        (proof, reads): (&Arc<crate::package_sessions::ProofSlot>, crate::user_reads::ReadCancels),
     ) -> SideContext {
         let seed = match &call.target {
             TopTarget::Seed { package, run } => {
@@ -1746,6 +1764,7 @@ impl Place {
                 package: Some(package.clone()),
                 grants: self.generation.grants.of(package).cloned().unwrap_or_default(),
             }),
+            reads,
         }
     }
 
@@ -1794,7 +1813,7 @@ impl Place {
     /// with the claim of the request and the job run of the attempt.
     async fn primitive(
         &self,
-        scope: &mut CallScope,
+        (scope, reads): (&mut CallScope, &mut crate::user_reads::UserReads),
         call: &TopCall,
         ends: Instant,
         text: &str,
@@ -1837,7 +1856,7 @@ impl Place {
             seed,
             seq,
         };
-        let answer = serve_outside(scope, &outside, text).await;
+        let answer = serve_outside((scope, reads), &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
         let Outside { pool, .. } = outside;

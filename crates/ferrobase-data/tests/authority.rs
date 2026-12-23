@@ -424,6 +424,18 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
     ),
     (
+        "database::Database::system_write_as",
+        Bound::Unruled("`system_write` whose audit rows record the actor kind that it is given (`cli`, design 4.3); no row rule"),
+    ),
+    (
+        "database::Database::system_write_checked_as",
+        Bound::Unruled("`system_write_checked` whose audit rows record the actor kind that it is given (design 4.3); no row rule"),
+    ),
+    (
+        "database::Database::install_audit",
+        Bound::Unruled("installs the registrations of the audit log on the writer (design 3): it reads and writes no row of a collection"),
+    ),
+    (
         "database::Database::system_write_seated",
         Bound::Unruled(
             "`system_write_checked` with the cause of the seat check (the kind and the actor of a seat): a full-authority system write in the auth scope; no row rule, only the seat hooks",
@@ -488,10 +500,11 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::sql_unless_gone_with_seq",
         Bound::Unruled("`sql_unless_gone` that also gives the commit number: full authority only, under the authorizer"),
     ),
-    ("tx::Database::transaction", Bound::Requests),
+    ("tx::Database::transaction_for", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
+    ("server_read::Database::find_records_within", Bound::Authority),
     ("server_read::Database::find_records_expanded", Bound::Authority),
     ("server_read::Database::aggregate_records", Bound::Authority),
     ("server_read::Database::expand_records", Bound::Authority),
@@ -573,7 +586,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::ensure_backup_owner_id", Bound::Unruled("writes `_meta` only: the backup owner id, at the first backup")),
     ("database::replace_backup_owner_id", Bound::Unruled("writes `_meta` only: a new backup owner id, for a restored database")),
     ("raw_sql::run_unstamped", Bound::Unruled("raw SQL of a data step: no rule, under the raw layer of the authorizer, in a migration")),
-    ("database::Database::kv", Bound::Unruled("the `_kv` table of the server only: no row of a collection")),
+    ("database::Database::kv", Bound::Unruled("the `_kv` and `_kv_limits` tables of the server only: no row of a collection")),
     (
         "database::Database::files",
         Bound::Unruled(
@@ -640,6 +653,12 @@ const ENTRIES: &[(&str, Bound)] = &[
             "deletes the core rows of one package (not a row of a collection) in the migration transaction of an uninstall, in the system scope; its downs drop the tables",
         ),
     ),
+    (
+        "uninstall::delete_audit_rows_on",
+        Bound::Unruled(
+            "deletes the audit rows of one collection whose table a package migration dropped or renamed (ruling 15), in the migration transaction, in the system scope: a fixed delete of `audit` rows, no row of another collection",
+        ),
+    ),
     ("uninstall::count_rows_on", Bound::Unruled("counts the cells of a table that the package owns by `dbstat`: it returns no row")),
     ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     (
@@ -684,6 +703,24 @@ const ENTRIES: &[(&str, Bound)] = &[
     // Plan 9-1, Task 3: the sizes of the pool of readers, and its idle count for the tests; no row.
     ("database::Database::readers", Bound::NoRows),
     ("database::Database::idle_readers_for_tests", Bound::NoRows),
+    // Plan user-sql-read, Task 7: the statistics of the planner (`sqlite_stat1` only), the trace of the reads of a
+    // test, and the count of readers that the pool opened; no row of a collection.
+    ("database::Database::optimize_now", Bound::NoRows),
+    ("database::Database::trace_reads_for_tests", Bound::NoRows),
+    ("database::Database::readers_opened_for_tests", Bound::NoRows),
+    // Plan user-sql-read: a read with SQL as a user. Each entry takes the user and runs under the read layer and the
+    // fragments of that user's rules (design sections 2 to 9).
+    ("database::Database::begin_user_read", Bound::User),
+    ("database::Database::fragment_for_tests", Bound::User),
+    ("database::Database::fragments_for_tests", Bound::User),
+    ("database::Database::fragment_rows_for_tests", Bound::User),
+    ("database::Database::read_once_for_tests", Bound::User),
+    ("database::Database::explain_once_for_tests", Bound::User),
+    (
+        "database::Database::prepare_statement_for_tests",
+        Bound::Unruled("test support only (feature `test-support`): prepares a statement under the read layer and runs nothing"),
+    ),
+    ("database::Database::wait_readers_free_for_tests", Bound::NoRows),
     ("database::Database::leave_read_only", Bound::NoRows),
     ("database::Database::hold_next_write_for_tests", Bound::NoRows),
     (
@@ -701,6 +738,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     (
         "authorizer::install",
         Bound::Unruled("sets the layers of the authorizer chain of a connection: it reads and writes no row, it can only refuse more"),
+    ),
+    (
+        "audit::trim_step",
+        Bound::Unruled(
+            "one step of the retention trim of the audit log (design 6), in the `also` step of a system write: a fixed delete of old audit rows, no row of another collection",
+        ),
     ),
     ("search::indexed_tables", Bound::NoRows),
     (
@@ -726,7 +769,10 @@ fn each_public_row_access_takes_an_authority() {
         let signature = &entry.signature;
         match bound {
             Bound::Authority => assert!(signature.contains("authority: &Authority"), "{}: {signature}", entry.key),
-            Bound::User => assert!(signature.contains("user: &User"), "{}: {signature}", entry.key),
+            // A read session as a user (`begin_user_read`) keeps its user for the life of the read, so it takes it by value.
+            Bound::User => {
+                assert!(signature.contains("user: &User") || signature.contains("user: User"), "{}: {signature}", entry.key);
+            }
             Bound::Unruled(why) => assert!(!why.is_empty()),
             Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{}: {signature}", entry.key),
             Bound::Requests => {

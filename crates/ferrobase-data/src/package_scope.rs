@@ -53,10 +53,10 @@ impl PackageScope {
             return Ok(());
         }
         match context.action {
-            AuthAction::Read { table_name, .. }
-            | AuthAction::Insert { table_name }
-            | AuthAction::Update { table_name, .. }
-            | AuthAction::Delete { table_name } => self.judge_table(table_name, reach),
+            AuthAction::Read { table_name, .. } => self.judge_table(table_name, reach, false),
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name } => {
+                self.judge_table(table_name, reach, true)
+            }
             AuthAction::Pragma { pragma_name, pragma_value } if !read_only_pragma(pragma_name, pragma_value) => {
                 Err(format!("{CODE}: the package {} cannot run PRAGMA {pragma_name}", self.package))
             }
@@ -93,9 +93,14 @@ impl PackageScope {
         }
     }
 
-    /// The decision for a read or a write of `table`.
-    fn judge_table(&self, table: &str, reach: Reach) -> Result<(), String> {
+    /// The decision for a read or a write (`writes`) of `table`. The audit log is a table of core that a package reads and
+    /// never writes (design 4.4). Load-bearing second line: the layer of the connection (`audit::read_only_layer`)
+    /// refuses the same write, and this check holds if a later change of that layer misses a case. Keep both.
+    fn judge_table(&self, table: &str, reach: Reach, writes: bool) -> Result<(), String> {
         let lower = table.to_ascii_lowercase();
+        if writes && lower == crate::audit::AUDIT_COLLECTION {
+            return Err(crate::audit::READ_ONLY_MESSAGE.to_string());
+        }
         let private = lower.starts_with('_') && !lower.contains(':');
         let allowed = match (private, reach) {
             (true, _) => self.private_tables.contains(&lower),
@@ -317,7 +322,7 @@ impl PackageDb {
             // An insert has no `old` record; a row that the user cannot read is `None` too.
             let old: Vec<Option<Row>> =
                 ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-            code.guard(held.as_mut(), user, &origin.request_id, &ops, &old)?;
+            code.guard(held.as_mut(), user, &origin, &ops, &old)?;
         }
         self.database.write_unless_gone_marked(&Authority::User(user.clone()), origin, ops, session, (claim, mark, decided))
     }
@@ -371,6 +376,7 @@ impl PackageScope {
     ) -> Result<T, WriteError> {
         match self.run(tx, reach, || work(tx)) {
             Ok(value) => Ok(value),
+            Err(Scoped::Refused(message)) if crate::audit::is_read_only_refusal(&message) => Err(WriteError::AuditReadOnly),
             Err(Scoped::Refused(message)) => Err(WriteError::PackageScope(refusal_text(message))),
             Err(Scoped::Failed(error)) => Err(error),
         }

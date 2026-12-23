@@ -262,7 +262,7 @@ fn log_row() -> Op {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "r".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("r".into(), None)
 }
 
 /// The paths of a user's write.
@@ -316,7 +316,7 @@ fn run(path: Path, kind: Kind, target: Target) -> Result<Observed, String> {
         }
         Path::Transaction => {
             let session: Box<dyn HookSession> = Scripted::with_seen(table(false), vec![keeps(), never_ends()], &seen);
-            let tx = fx.db.transaction(origin(), session).map_err(|e| e.to_string())?;
+            let tx = crate::scripted::full_transaction(&fx.db, origin(), session).map_err(|e| e.to_string())?;
             let answer = tx.request(TxRequest::Write { authority: Authority::User(bob), ops: vec![op] });
             let TxReply::Committed(_) = tx.request(TxRequest::Commit { key: None }) else { return Err("the transaction commits".into()) };
             match answer {
@@ -397,7 +397,7 @@ fn a_row_that_the_user_can_read_and_may_write_is_written() {
         fx.db.write_as(&Authority::User(bob.clone()), vec![kind.op(Target::Shared)]).unwrap();
         let fx = open();
         let (session, seen) = Scripted::boxed(table(false), vec![keeps(), keeps()]);
-        let tx = fx.db.transaction(origin(), session).unwrap();
+        let tx = crate::scripted::full_transaction(&fx.db, origin(), session).unwrap();
         let TxReply::Written(_) =
             tx.request(TxRequest::Write { authority: Authority::User(bob.clone()), ops: vec![kind.op(Target::Shared)] })
         else {
@@ -415,7 +415,7 @@ fn check_says_no_for_a_row_that_the_user_cannot_read() {
     let fx = open();
     let bob = user("bob");
     let record = |target: Target| -> Row { [("id".to_string(), text(&target.id()))].into_iter().collect() };
-    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for kind in [Kind::Update, Kind::Delete] {
         for (target, expected) in
             [(Target::Gone, false), (Target::Secret, false), (Target::Private, false), (Target::Public, false), (Target::Shared, true)]
@@ -475,7 +475,7 @@ fn a_unique_conflict_names_no_row() {
     assert!(!message.contains("taken"), "the message names no value: {message}");
     assert_eq!(error.field(), Some("code"), "an index on one field names it as the field at fault");
     // Server code gets the field in its `DbError` (the JS `FerrobaseError.field`).
-    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![set_code(Target::Shared, "taken")] });
     let TxReply::Failed(failed) = reply else { panic!("the write fails: {reply:?}") };
     assert_eq!((failed.code, failed.field.as_deref()), ("conflict", Some("code")));

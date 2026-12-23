@@ -13,8 +13,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, HookLimits, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, User,
-    Value, WriteError, Written, is_ulid, test_id,
+    Authority, CollectionName, Database, Durability, HookLimits, Op, Options, PackageName, Row, RowId, Schema, ServerCode, User, Value,
+    WriteError, Written, is_ulid, test_id,
 };
 use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
 use support::{TestTimer, bundle, on_thread, seen, tokio_runtime, wait_for, within_guard};
@@ -264,9 +264,9 @@ fn write_of(pool: &Arc<Pool>, db: &Database, user: &User, ops: Vec<Op>) -> Resul
         let stored = db.stored_rows(user, &ids).unwrap();
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        pool.guard(session.as_mut(), user, "primitives-test", &ops, &old)?;
+        pool.guard(session.as_mut(), user, &support::client_origin("primitives-test", user), &ops, &old)?;
     }
-    let origin = Origin { request_id: "primitives-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let origin = support::client_origin("primitives-test", user);
     db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
 }
 

@@ -385,6 +385,7 @@ impl Scene {
             call_id: "call-1".to_string(),
             request_id: "request-rpc".to_string(),
             identity,
+            client: None,
         };
         let limits =
             ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
@@ -458,8 +459,13 @@ impl Scene {
             mark: None,
             recheck: None,
         };
-        let request =
-            ferrobase_js::rpc::RpcRequest { args, call_id: "call-1".to_string(), request_id: "request-rpc".to_string(), identity };
+        let request = ferrobase_js::rpc::RpcRequest {
+            args,
+            call_id: "call-1".to_string(),
+            request_id: "request-rpc".to_string(),
+            identity,
+            client: None,
+        };
         let limits =
             ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
         guard("an rpc call", self.pool.rpc(found, request, limits)).await.unwrap_or_else(|failure| panic!("{failure:?}")).value
@@ -749,6 +755,7 @@ impl Scene {
             call_id: "call-1".to_string(),
             request_id: "request-rpc".to_string(),
             identity,
+            client: None,
         };
         let limits =
             ferrobase_js::RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };

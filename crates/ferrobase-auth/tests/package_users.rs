@@ -310,7 +310,7 @@ async fn run_path(auth: &TestAuth, what: &str, id: &str, token: &str) -> Option<
 async fn raw(auth: &TestAuth, sql: &'static str, id: &str) -> Option<String> {
     let (database, id) = (auth.database().clone(), id.to_string());
     ferrobase_spawn::spawn_blocking(move || {
-        let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new("raw".to_string(), None);
         database.sql(origin, sql, &[SqlValue::Text(id)]).err().map(|error| format!("{} {}", error.code, error.message))
     })
     .await

@@ -1,5 +1,5 @@
-//! The read of the audit log by a superuser and by a manager (the plan of the read by managers, Task 2): the reader of
-//! an actor, the manager view (its kinds, its subjects, the request fields and the projection of the detail), the
+//! The read of the auth event log by a superuser and by a manager (the plan of the read by managers, Task 2): the
+//! reader of an actor, the manager view (its kinds, its subjects, the request fields and the projection of the detail), the
 //! filters and the pages. The tests use TinyCld's settings: `roles: owner, admin, member, guest`, `managerRoles: owner,
 //! admin`. No test waits on real time: the server's clock is a `TestClock`.
 use std::{

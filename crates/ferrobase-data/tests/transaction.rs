@@ -1,4 +1,4 @@
-//! The explicit transaction of server code (spec sections 6.4, 8.5 and 8.7): `Database::transaction` opens it on
+//! The explicit transaction of server code (spec sections 6.4, 8.5 and 8.7): `Database::transaction_for` opens it on
 //! the writer thread, `TxHandle::request` sends its requests, and a commit, a rollback, a dropped handle or the
 //! limit of `db.transaction` ends it. A scripted `HookSession` runs the hooks; no JS runs. Each test that has
 //! hooks asserts the number of hook calls. A test waits on events (a channel, a barrier, a thread's end); the
@@ -157,7 +157,7 @@ fn open() -> Fx {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), None)
 }
 
 /// A session with no hooks.
@@ -166,7 +166,7 @@ fn no_hooks() -> Box<dyn HookSession> {
 }
 
 fn begin(fx: &Fx, request_id: &str) -> TxHandle {
-    fx.db.transaction(origin(request_id), no_hooks()).unwrap()
+    crate::scripted::full_transaction(&fx.db, origin(request_id), no_hooks()).unwrap()
 }
 
 fn full_write(ops: Vec<Op>) -> TxRequest {
@@ -483,7 +483,7 @@ fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
     });
     let before = state(&fx);
     let (session, seen) = Scripted::boxed(notes_table(&[], &[0]), vec![never_ends()]);
-    let tx = fx.db.transaction(origin("tx-hook"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("tx-hook"), session).unwrap();
     timer.advance(Duration::from_secs(3540));
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "hook_timeout");
@@ -516,7 +516,7 @@ fn a_request_past_the_end_of_db_transaction_stops_before_its_next_op() {
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let (session, seen) = Scripted::boxed(notes_table(&[], &[0]), vec![passes_the_end]);
-    let tx = fx.db.transaction(origin("past-end-op"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("past-end-op"), session).unwrap();
     let error = failed(tx.request(full_write(vec![note("a", "one"), author("taken")])));
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "op 2 did not run");
     assert_eq!(seen.count(), 1);
@@ -646,7 +646,7 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
 
     db.write_as(&Authority::Full, vec![note("a", "one")]).unwrap();
-    let tx = db.transaction(origin("published"), no_hooks()).unwrap();
+    let tx = crate::scripted::full_transaction(&db, origin("published"), no_hooks()).unwrap();
     written(tx.request(full_write(vec![note("b", "two"), note("c", "three")])));
     committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(*seen.lock().unwrap(), vec![1, 3]);
@@ -661,7 +661,7 @@ fn a_guard_in_a_transaction_shares_the_cpu_budget_of_its_op() {
     let before = state(&fx);
     let scripts = vec![spends(&timer, ms(60), ms(60)), spends(&timer, ms(50), ms(50))];
     let (session, seen) = Scripted::timed(notes_table(&[0], &[1]), scripts, timer.clone());
-    let tx = fx.db.transaction(origin("guard-cpu"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("guard-cpu"), session).unwrap();
     let error = failed(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("record")));
     let budgets: Vec<(HookKind, Option<Duration>)> = seen.calls().iter().map(|(call, deadline, _)| (call.kind, deadline.cpu)).collect();
@@ -675,7 +675,7 @@ fn a_guard_in_a_transaction_shares_the_cpu_budget_of_its_op() {
 fn a_guard_runs_before_its_op_inside_a_transaction_for_a_user_write() {
     let fx = open();
     let (session, seen) = Scripted::boxed(notes_table(&[0], &[1]), vec![keeps(), keeps()]);
-    let tx = fx.db.transaction(origin("guard"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("guard"), session).unwrap();
     written(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
     let kinds: Vec<HookKind> = seen.calls().iter().map(|(call, _, _)| call.kind).collect();
     assert_eq!(kinds, vec![HookKind::Guard, HookKind::Before]);
@@ -733,7 +733,7 @@ fn a_hook_in_a_transaction_writes_and_cannot_end_the_transaction() {
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let (session, seen) = Scripted::boxed(notes_table(&[], &[0]), vec![hook]);
-    let tx = fx.db.transaction(origin("nested"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("nested"), session).unwrap();
     written(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(seen.count(), 1);
     assert_eq!(seen.calls()[0].0.origin.depth, 0, "a write of the transaction has the depth of its origin");
@@ -801,7 +801,7 @@ fn a_guard_in_a_transaction_cannot_write() {
         Ok(HookReply::Done)
     });
     let (session, seen) = Scripted::boxed(notes_table(&[0], &[]), vec![guard]);
-    let tx = fx.db.transaction(origin("guard-write"), session).unwrap();
+    let tx = crate::scripted::full_transaction(&fx.db, origin("guard-write"), session).unwrap();
     written(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
     assert_eq!(seen.count(), 1);
     let reply = reply.lock().unwrap().take();
@@ -814,8 +814,8 @@ fn a_guard_in_a_transaction_cannot_write() {
 fn a_fatal_error_ends_the_transaction_and_it_cannot_commit() {
     let fx = open();
     let before = state(&fx);
-    let deep = Origin { request_id: "deep".into(), caller: None, depth: HookLimits::default().depth + 1, chain: Vec::new(), mark: None };
-    let tx = fx.db.transaction(deep, no_hooks()).unwrap();
+    let deep = Origin { depth: HookLimits::default().depth + 1, ..Origin::new("deep".into(), None) };
+    let tx = crate::scripted::full_transaction(&fx.db, deep, no_hooks()).unwrap();
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "server_error");
     let closed = failed(tx.request(TxRequest::Commit { key: None }));

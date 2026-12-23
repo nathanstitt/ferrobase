@@ -59,10 +59,11 @@ fn harness() -> &'static Harness {
         }
         std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
         common::manifest::write_manifest(&app, "kinds", &[]);
-        // The example's seeds (of `notes` and of `drive`) are left out, as `client/tests/global-setup.ts` does: with one,
-        // each start makes or restores a seed snapshot.
+        // The example's seeds (of `notes`, `drive` and `calendar`) are left out, as `client/tests/global-setup.ts` does:
+        // with one, each start makes or restores a seed snapshot.
         std::fs::remove_file(app.join("packages/notes/seed.ts")).unwrap();
         std::fs::remove_file(app.join("packages/drive/seed.ts")).unwrap();
+        std::fs::remove_file(app.join("packages/calendar/seed.ts")).unwrap();
         std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
         std::fs::copy(client_fixtures().join("harness/packages/notes/server/index.ts"), app.join("packages/notes/server/index.ts"))
             .unwrap();
@@ -417,6 +418,30 @@ fn test_server_has_no_data_option() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// `--trusted-proxy` is a flag of the key `http.trustedProxy`: a value that is no range is refused with that key. The twin:
+/// a range starts the server.
+#[test]
+fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
+    let harness = harness();
+    let output = exit_output(&mut ferrobase(&[
+        "test-server",
+        "--app",
+        harness.app.to_str().unwrap(),
+        "--prebuilt",
+        harness.web.to_str().unwrap(),
+        "--trusted-proxy",
+        "not-a-range",
+    ]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("http.trustedProxy"), "{stderr}");
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut server =
+        start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &["--trusted-proxy", "127.0.0.1/32"], Stdio::inherit());
+    assert_eq!(server.ready["event"], "ready");
+    assert!(server.end_stdin().success());
 }
 
 struct Stub;

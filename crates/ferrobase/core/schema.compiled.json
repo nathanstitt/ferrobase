@@ -368,6 +368,85 @@
           }
         }
       }
+    },
+    "audit": {
+      "fields": {
+        "at": {
+          "type": "date",
+          "required": true
+        },
+        "op": {
+          "type": "enum",
+          "values": [
+            "create",
+            "update",
+            "delete"
+          ],
+          "required": true
+        },
+        "collection": {
+          "type": "text",
+          "required": true
+        },
+        "record": {
+          "type": "text",
+          "required": true
+        },
+        "parent": {
+          "type": "text",
+          "required": false
+        },
+        "actor_kind": {
+          "type": "enum",
+          "values": [
+            "user",
+            "system",
+            "cli",
+            "job"
+          ],
+          "required": true
+        },
+        "actor": {
+          "type": "text",
+          "required": false
+        },
+        "changes": {
+          "type": "json",
+          "required": true
+        }
+      },
+      "indexes": [
+        {
+          "fields": [
+            "collection",
+            "record",
+            "at"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "collection",
+            "parent",
+            "at"
+          ],
+          "unique": false
+        },
+        {
+          "fields": [
+            "at"
+          ],
+          "unique": false
+        }
+      ],
+      "rules": {
+        "read": {
+          "_auditTarget": {}
+        },
+        "create": null,
+        "update": null,
+        "delete": null
+      }
     }
   }
 }
