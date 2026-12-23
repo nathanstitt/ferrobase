@@ -1,6 +1,8 @@
-//! The error answers of the v1 data API: `{"error": {code, message, retryAfter?}}` with the status of each code.
+//! The error answers of the v1 data API: `{"error": {code, message, field?, reason?, retryAfter?}}` with the status of
+//! each code.
 use axum::response::Response;
-use ferrobase_data::QueryError;
+use ferrobase_data::{QueryError, WriteError};
+use ferrobase_sync::client_write::write_failure_body;
 use serde_json::json;
 
 use crate::routes_http::error_answer;
@@ -14,15 +16,19 @@ pub struct ApiError {
     pub code: String,
     /// The message for a person. It never holds a token, a filter value or a row value of another user.
     pub message: String,
+    /// The field at fault of a refused write, when one field is.
+    pub field: Option<String>,
+    /// The app's code of a `rejected` write.
+    pub reason: Option<String>,
     /// The seconds after which the client may send the request again (a 429 and a 503).
     pub retry_after: Option<u64>,
 }
 
 impl ApiError {
-    /// An error with no wait.
+    /// An error with no wait, no field and no reason.
     #[must_use]
     pub fn new(status: u16, code: &str, message: &str) -> ApiError {
-        ApiError { status, code: code.to_owned(), message: message.to_owned(), retry_after: None }
+        ApiError { status, code: code.to_owned(), message: message.to_owned(), field: None, reason: None, retry_after: None }
     }
 
     /// `400 invalid_request`: the request is not of the form.
@@ -47,6 +53,12 @@ impl ApiError {
     #[must_use]
     pub fn response(&self) -> Response {
         let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(field) = &self.field {
+            error["field"] = json!(field);
+        }
+        if let Some(reason) = &self.reason {
+            error["reason"] = json!(reason);
+        }
         if let Some(seconds) = self.retry_after {
             error["retryAfter"] = json!(seconds);
         }
@@ -73,6 +85,39 @@ pub fn of_query(error: &QueryError) -> ApiError {
     };
     let mut answer = ApiError::new(status, code, &error.to_string());
     if status == 503 {
+        answer.retry_after = Some(1);
+    }
+    answer
+}
+
+/// The status of the code of a refused write (Task 14). The data layer gives `rule_denied` also for a field that the user
+/// cannot write, `conflict` also for a taken unique value and a restrict relation, and `sql_not_a_peer` for a package that
+/// is not a peer; the names of the plan's list are kept too. A stored refusal has its stored code, so it gets the status
+/// of that code.
+#[must_use]
+pub fn write_status(code: &str) -> u16 {
+    match code {
+        "rule_denied" | "field_denied" | "forbidden" | "not_a_peer" | "sql_not_a_peer" | "package_scope" => 403,
+        "invalid_row" | "rejected" => 422,
+        "not_found" | "unknown_collection" => 404,
+        "conflict" | "taken" | "stale" | "referenced" | "key_reused" => 409,
+        "server_busy" | "hook_timeout" | "read_only" => 503,
+        // storage, server_error, and a code that a client write never gives.
+        _ => 500,
+    }
+}
+
+/// The answer of a refused or failed write: the body of `write_failure_body` (the socket's body, so a `storage` or
+/// `server_error` failure has a fixed message and its detail goes to the log) with the status of its code. A
+/// `server_busy` answer has `Retry-After: 1`.
+#[must_use]
+pub fn of_write(error: &WriteError, request_id: &str) -> ApiError {
+    let body = write_failure_body(error, request_id);
+    let status = write_status(&body.code);
+    let mut answer = ApiError::new(status, &body.code, &body.message);
+    answer.field = body.field;
+    answer.reason = body.reason;
+    if body.code == "server_busy" {
         answer.retry_after = Some(1);
     }
     answer
@@ -106,5 +151,52 @@ mod tests {
         let storage = of_query(&QueryError::Storage("disk I/O error in /secret/path".into()));
         assert!(!storage.message.contains("secret"), "the message of a fault is fixed");
         assert_eq!(of_query(&QueryError::Stopped).retry_after, Some(1));
+    }
+
+    /// The status of each code of a refused write; a stored refusal has the status of its stored code; a storage fault
+    /// has the fixed message.
+    #[test]
+    fn the_status_of_each_write_code() {
+        let items = CollectionName::parse("rmt/items").expect("an address");
+        let id = ferrobase_data::RowId::from("r1".to_owned());
+        let stored = |code: &'static str| WriteError::Stored { code, message: "stored".into(), field: None, reason: None };
+        let cases = [
+            (WriteError::RuleDenied { collection: items.clone(), op: "create" }, 403, "rule_denied"),
+            (WriteError::FieldDenied { collection: items.clone(), field: "secret".into() }, 403, "rule_denied"),
+            (WriteError::Forbidden, 403, "rule_denied"),
+            (WriteError::NotAPeer("no".into()), 403, "sql_not_a_peer"),
+            (WriteError::PackageScope("no".into()), 403, "package_scope"),
+            (WriteError::InvalidRow { collection: items.clone(), message: "bad".into(), field: Some("title".into()) }, 422, "invalid_row"),
+            (WriteError::Rejected { reason: "guard_no".into(), message: "no".into(), field: Some("title".into()) }, 422, "rejected"),
+            (WriteError::NotFound { collection: items.clone(), id: id.clone() }, 404, "not_found"),
+            (WriteError::UnknownCollection(items.clone()), 404, "unknown_collection"),
+            (WriteError::Conflict { collection: items.clone(), id: id.clone() }, 409, "conflict"),
+            (WriteError::Taken { collection: items.clone(), fields: vec!["title".into()] }, 409, "conflict"),
+            (WriteError::Referenced { collection: items.clone(), id: id.clone() }, 409, "conflict"),
+            (WriteError::Stale { collection: items.clone(), id }, 409, "stale"),
+            (WriteError::KeyReused, 409, "key_reused"),
+            (WriteError::Busy, 503, "server_busy"),
+            (WriteError::ReadOnly, 503, "read_only"),
+            (WriteError::Storage("disk I/O error in /secret/path".into()), 500, "storage"),
+            (WriteError::ServerError("panic in /secret/path".into()), 500, "server_error"),
+            (stored("rejected"), 422, "rejected"),
+            (stored("conflict"), 409, "conflict"),
+        ];
+        for (error, status, code) in cases {
+            let answer = of_write(&error, "api-1");
+            assert_eq!((answer.status, answer.code.as_str()), (status, code), "{error}");
+        }
+        for name in ["field_denied", "forbidden", "not_a_peer"] {
+            assert_eq!(write_status(name), 403, "{name}");
+        }
+        for name in ["taken", "referenced"] {
+            assert_eq!(write_status(name), 409, "{name}");
+        }
+        assert_eq!(write_status("hook_timeout"), 503);
+        let rejected =
+            of_write(&WriteError::Rejected { reason: "guard_no".into(), message: "no".into(), field: Some("title".into()) }, "api-1");
+        assert_eq!((rejected.field.as_deref(), rejected.reason.as_deref()), (Some("title"), Some("guard_no")));
+        assert!(!of_write(&WriteError::Storage("/secret/path".into()), "api-1").message.contains("secret"), "a fixed message");
+        assert_eq!(of_write(&WriteError::Busy, "api-1").retry_after, Some(1));
     }
 }

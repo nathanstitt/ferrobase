@@ -1,5 +1,5 @@
-//! The v1 data API below `/api/ferrobase/v1/` (plan remote-cli-1, Task 13; spec 2c): the record reads of the remote
-//! command line. The name `ferrobase` is reserved for packages, so no package loses a path.
+//! The v1 data API below `/api/ferrobase/v1/` (plan remote-cli-1, Tasks 13 and 14; spec 2c): the record reads and the
+//! record write of the remote command line. The name `ferrobase` is reserved for packages, so no package loses a path.
 //!
 //! Each request runs in this order (rulings 21, 23 and 30): the throttle of 1c and the rule of plain HTTP
 //! (`admit_request`); the caller check with the route's own scope need (`api_caller`; the method never sets it); the
@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod errors;
 pub mod limit;
 pub mod records;
+pub mod write;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use axum::routing::{any, get, post};
 use bytes::{Bytes, BytesMut};
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_data::{Clock, CollectionName, Database, ServerCode, User};
-use ferrobase_js::ScopeNeed;
+use ferrobase_js::{RouteScopes, ScopeNeed};
 use ferrobase_sync::auth::{Binding, Identity};
 use ferrobase_sync::calls::Calls;
 use futures_util::StreamExt;
@@ -123,6 +124,7 @@ pub fn router(api: Arc<DataApi>) -> Router {
     Router::new()
         .route(&format!("{PREFIX}/records/query"), post(query).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/aggregate"), post(aggregate).fallback(other_method_post))
+        .route(&format!("{PREFIX}/records/write"), post(write_records).fallback(other_method_post))
         .route(&format!("{PREFIX}/records/{{a}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(&format!("{PREFIX}/records/{{a}}/{{b}}/{{id}}"), get(get_record).fallback(other_method_get))
         .route(PREFIX, any(unknown))
@@ -138,6 +140,7 @@ enum Route {
     Query,
     Get,
     Aggregate,
+    Write,
     /// A path that the API does not have.
     Unknown,
     /// A path of the API with another method; the value is the `Allow` header.
@@ -150,16 +153,19 @@ impl Route {
             Route::Query => "records.query",
             Route::Get => "records.get",
             Route::Aggregate => "records.aggregate",
+            Route::Write => "records.write",
             Route::Unknown => "unknown",
             Route::Method(_) => "method",
         }
     }
 
-    /// The scope that the route needs (ruling 30): each answer that gives data needs `read`. An unknown path and a wrong
-    /// method give no data, so each credential gets their refusal; they still need a credential.
+    /// The scope that the route needs (ruling 30): each answer that gives data needs `read`. A write needs `write`; its
+    /// dry run needs `read` too, which the route checks after it reads the body. An unknown path and a wrong method give
+    /// no data, so each credential gets their refusal; they still need a credential.
     fn need(self) -> Option<ScopeNeed> {
         match self {
             Route::Query | Route::Get | Route::Aggregate => Some(ScopeNeed::Read),
+            Route::Write => Some(ScopeNeed::Write),
             Route::Unknown | Route::Method(_) => None,
         }
     }
@@ -185,8 +191,8 @@ struct Logged {
     collection: Option<String>,
 }
 
-/// The work of a route after the checks: it gets the database and the user, and runs on a blocking thread.
-type Work = Box<dyn FnOnce(&Database, &User) -> records::Read + Send>;
+/// The work of a route after the checks: it gets the backend and the user, and runs on a blocking thread.
+type Work = Box<dyn FnOnce(&ApiBackend, &User) -> records::Read + Send>;
 
 async fn query(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, Route::Query, peer, request).await
@@ -200,6 +206,10 @@ async fn aggregate(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectIn
 /// that does not decode is a JSON answer with a request id, as each other answer.
 async fn get_record(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     serve(&api, Route::Get, peer, request).await
+}
+
+async fn write_records(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    serve(&api, Route::Write, peer, request).await
 }
 
 async fn unknown(State(api): State<Arc<DataApi>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -250,7 +260,7 @@ async fn serve(api: &Arc<DataApi>, route: Route, peer: SocketAddr, request: Requ
     let mut logged = Logged::default();
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
-    let response = checked(api, route, &parts, peer, &mut body, &mut logged).await.unwrap_or_else(|refusal| *refusal);
+    let response = checked(api, (route, &request_id), &parts, peer, &mut body, &mut logged).await.unwrap_or_else(|refusal| *refusal);
     let mut response = finish_unread(api, body, response);
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert(REQUEST_ID, value);
@@ -277,7 +287,7 @@ type Refusal = Box<Response>;
 /// The checks of rulings 21, 23 and 30 in order, then the work.
 async fn checked(
     api: &Arc<DataApi>,
-    route: Route,
+    (route, request_id): (Route, &str),
     parts: &axum::http::request::Parts,
     peer: SocketAddr,
     body: &mut Option<Body>,
@@ -297,12 +307,28 @@ async fn checked(
             let named = records::collection_of(&bytes);
             let read: fn(&Database, &User, &Bytes) -> records::Read =
                 if matches!(route, Route::Query) { records::query } else { records::aggregate };
-            (Box::new(move |database, user| read(database, user, &bytes)), named)
+            (Box::new(move |backend, user| read(&backend.database, user, &bytes)), named)
         }
         Route::Get => {
             let (address, id) = record_target(parts.uri.path()).map_err(|error| Box::new(error.response()))?;
             let named = records::address_name(&address);
-            (Box::new(move |database, user| records::get(database, user, &address, &id)), named)
+            (Box::new(move |backend, user| records::get(&backend.database, user, &address, &id)), named)
+        }
+        Route::Write => {
+            let bytes = read_body(api, &parts.headers, body).await?;
+            let prepared = write::prepare(&bytes, &parts.headers).map_err(|error| Box::new(error.response()))?;
+            let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+            // A dry run gives records only, so it needs `read` as well as `write` (ruling 30).
+            if prepared.mode == write::Mode::DryRun
+                && let Some(scope) = RouteScopes::lacking(scopes, ScopeNeed::ReadWrite)
+            {
+                return Err(Box::new(refuse(403, "insufficient_scope", &format!("the token has no scope {scope}"))));
+            }
+            // The records of a real write are read only for a credential with `read`, or a session (ruling 30).
+            let reads = RouteScopes::lacking(scopes, ScopeNeed::Read).is_none();
+            let named = prepared.collection();
+            let (mark, request_id) = (identity.mark.clone(), request_id.to_owned());
+            (Box::new(move |backend, user| write::write(backend, (user, mark), prepared, reads, request_id)), named)
         }
         Route::Unknown | Route::Method(_) => return Err(Box::new(no_route(route))),
     };
@@ -311,7 +337,7 @@ async fn checked(
     // chooses it, so no other text of a request reaches the log (ruling 23).
     logged.collection = named.filter(|name| backend.database.schema().collections.contains_key(name)).map(|name| name.to_string());
     let user = identity.user;
-    let joined = run_held(place, move || work(&backend.database, &user)).await;
+    let joined = run_held(place, move || work(&backend, &user)).await;
     match joined {
         Ok(Ok(answer)) => Ok(json_answer(&answer)),
         Ok(Err(error)) => Ok(error.response()),

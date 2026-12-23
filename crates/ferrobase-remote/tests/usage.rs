@@ -108,16 +108,30 @@ async fn ndjson_is_only_for_a_stream() {
     assert!(doc["error"]["message"].as_str().is_some_and(|message| message.contains("only for `record list --all`")), "{doc}");
 }
 
-/// A dry run has no key, the twin: `--dry-run` alone, and a key alone, pass the parse.
+/// A dry run has no key, the twin: `--dry-run` alone, and a key alone, pass the parse (and then need a context).
 #[tokio::test]
 async fn a_dry_run_alone_passes_the_parse() {
     for flag in [&["--dry-run"][..], &["--idempotency-key", "abcdefghijklmnop"][..]] {
         let mut args = vec!["record", "create", "notes/notes", "--data", "{}", "--json"];
         args.extend_from_slice(flag);
         let ran = run(&args).await;
-        assert_eq!(ran.code, 1, "{flag:?}: {}", ran.stderr);
-        assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_implemented", "{flag:?}");
+        assert_eq!(ran.code, 4, "{flag:?}: {}", ran.stderr);
+        assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_signed_in", "{flag:?}");
     }
+}
+
+/// W5: `record delete` with no `--yes` is exit 3 `decision_needed` before a context is read, so nothing is sent. Twin:
+/// with `--yes` the command goes on and needs a context.
+#[tokio::test]
+async fn a_delete_needs_yes_before_a_context() {
+    let ran = run(&["record", "delete", "notes/notes", "abc", "--json"]).await;
+    assert_eq!(ran.code, 3, "stderr: {}", ran.stderr);
+    let doc = one_document(&ran.stdout);
+    assert_eq!(doc["error"]["code"], "decision_needed", "{doc}");
+    assert!(doc["error"]["hint"].as_str().is_some_and(|hint| hint.contains("--yes")), "{doc}");
+    let ran = run(&["record", "delete", "notes/notes", "abc", "--yes", "--json"]).await;
+    assert_eq!(ran.code, 4, "stderr: {}", ran.stderr);
+    assert_eq!(one_document(&ran.stdout)["error"]["code"], "not_signed_in");
 }
 
 /// A usage error with `--json` and a stderr that refuses the clap text still gives its one document.

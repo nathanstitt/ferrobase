@@ -304,6 +304,58 @@ pub fn request(url: &str, method: &str, path: &str, token: Option<&str>, body: O
     (status, body)
 }
 
+/// The status and the JSON body of `POST records/write` with the bearer `token`, the header `Idempotency-Key: key` when
+/// `key` is given, and the JSON `body`.
+pub fn write_request(url: &str, token: &str, key: Option<&str>, body: &Value) -> (u16, Value) {
+    let mut request = ureq::request("POST", &format!("{url}/api/ferrobase/v1/records/write"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json");
+    if let Some(key) = key {
+        request = request.set("Idempotency-Key", key);
+    }
+    let response = match request.send_string(&body.to_string()) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("POST records/write: {error}"),
+    };
+    let status = response.status();
+    let text = response.into_string().expect("a body");
+    (status, serde_json::from_str(&text).expect("a JSON body"))
+}
+
+/// A private home where the user `name` is signed in to `app` as the context `main` with `extra` login flags.
+pub fn signed_in_home(app: &RemoteApp, name: &str, extra: &[&str]) -> tempfile::TempDir {
+    let home = private_tempdir();
+    let login = app.login(home.path(), "main", name, extra);
+    assert_eq!(login.status.code(), Some(0), "login of {name}: {}", String::from_utf8_lossy(&login.stderr));
+    home
+}
+
+/// [`RemoteApp::remote`] with the pair of the environment: the URL of `app` and `token`.
+pub fn env_remote(app: &RemoteApp, home: &Path, token: &str, args: &[&str]) -> Command {
+    let mut command = app.remote(home, args);
+    command.env("FERROBASE_REMOTE_URL", app.url()).env("FERROBASE_REMOTE_TOKEN", token);
+    command
+}
+
+/// The log line of the guard of `rmt/items` in the fixture (`server/index.ts`).
+pub const GUARD_LINE: &str = "rmt_items_guard_ran";
+
+/// Reads the stderr lines of a server of [`RemoteApp::start_logged`] up to the next `data_api` line of `route` (such as
+/// `records.write`), and gives the number of lines of the guard of `rmt/items` before it, and that line. The guard of a
+/// write runs before the write ends, so its line comes before the `data_api` line of its request.
+pub fn guard_lines_until(lines: &Receiver<String>, route: &str) -> (usize, String) {
+    let mut guards = 0;
+    loop {
+        let line = lines.recv_timeout(HANG_GUARD).unwrap_or_else(|_| panic!("no data_api line of {route} came"));
+        if line.contains(GUARD_LINE) {
+            guards += 1;
+        } else if line.contains("data_api") && line.contains(route) {
+            return (guards, line);
+        }
+    }
+}
+
 /// The parts of 8 characters of `secret` that are in `text`.
 pub fn secret_parts_in(secret: &str, text: &str) -> usize {
     (0..=secret.len().saturating_sub(8)).filter(|start| text.contains(&secret[*start..(*start + 8).min(secret.len())])).count()

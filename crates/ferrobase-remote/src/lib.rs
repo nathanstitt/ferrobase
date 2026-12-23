@@ -97,6 +97,16 @@ async fn dispatch(command: RemoteCommand, run: &mut Run<'_>) -> Result<Done, Rem
         RemoteCommand::Logout(args) => commands::logout::logout(run, args).await,
         RemoteCommand::Record { command: RecordCommand::List(args) } => commands::record::list(run, args).await,
         RemoteCommand::Record { command: RecordCommand::Get { address, id } } => commands::record::get(run, &address, &id).await,
+        RemoteCommand::Record { command: RecordCommand::Create { address, data, write } } => {
+            commands::record::create(run, address, &data, write).await
+        }
+        RemoteCommand::Record { command: RecordCommand::Update { address, id, data, write } } => {
+            commands::record::update(run, address, id, &data, write).await
+        }
+        RemoteCommand::Record { command: RecordCommand::Delete { address, id, yes, write } } => {
+            commands::record::delete(run, address, id, yes, write).await
+        }
+        RemoteCommand::Record { command: RecordCommand::Batch { data, write } } => commands::record::batch(run, &data, write).await,
         other => Err(RemoteError::not_implemented(command_name(&other))),
     }
 }

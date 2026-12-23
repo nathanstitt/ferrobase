@@ -44,6 +44,35 @@ pub struct QueryAnswer {
     pub seq: u64,
 }
 
+/// The body of `POST records/write`: the ops (the socket's `WriteOp` JSON) and the mark of a dry run.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteRequest {
+    /// The ops, in order.
+    pub ops: Vec<Value>,
+    /// Do each step of the write, then roll back.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// The answer of `POST records/write`: `{seq, ids, records?}`, or `{dryRun: true, ids, records}`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteAnswer {
+    /// The sequence number of the commit; `None` for a dry run.
+    #[serde(default)]
+    pub seq: Option<u64>,
+    /// True for a dry run.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The id of each op, in op order.
+    pub ids: Vec<String>,
+    /// The record of each insert and update, in op order (`null`: the user cannot read it); `None` when the token has
+    /// no scope `read`.
+    #[serde(default)]
+    pub records: Option<Vec<Value>>,
+}
+
 /// The answer of `GET /api/auth/tokens/current` (ruling 17): the API token of the request and its user. It never holds
 /// the token text.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

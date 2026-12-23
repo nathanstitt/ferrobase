@@ -147,7 +147,8 @@ pub enum RecordCommand {
         /// The id of the record.
         id: String,
     },
-    /// Create a record. The client makes its id when --data has none.
+    /// Create a record. The client makes its id when --data has none. The record of the answer is read after the commit,
+    /// so it can show a later write of another user.
     Create {
         /// The collection.
         address: String,
@@ -158,7 +159,8 @@ pub enum RecordCommand {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// Update fields of a record.
+    /// Update fields of a record. The record of the answer is read after the commit, so it can show a later write of
+    /// another user.
     Update {
         /// The collection.
         address: String,
@@ -184,7 +186,8 @@ pub enum RecordCommand {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// Write a list of ops in one transaction.
+    /// Write a list of ops in one transaction. Each insert needs its `id`. The records of the answer are read after the
+    /// commit, so they can show a later write of another user.
     Batch {
         /// The ops, one JSON op on each line: text, `@file`, or `@-` for stdin.
         #[arg(long)]
