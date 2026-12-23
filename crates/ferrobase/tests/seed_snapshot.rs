@@ -117,6 +117,38 @@ fn a_snapshot_is_made_then_reused() {
     assert_eq!(std::fs::metadata(db_of(one.path())).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
+/// Plan test-e2e, ruling 9: the package settings that the seed run gets are in the key. Two values of a setting give two keys
+/// and two snapshots; the same value reuses its snapshot. A secret of a package is not in the key: a change of it reuses the
+/// snapshot.
+#[test]
+fn the_package_settings_are_in_the_key_and_a_secret_is_not() {
+    let app = fixture_app();
+    let manifest = app.path().join("packages/extra/manifest.ts");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let declared = "    seed: 'seed.ts',\n    config: { color: { type: 'string', default: 'blue', description: 'A color' } },\n    \
+                    secrets: { apiKey: { description: 'The key of the package' } },\n";
+    assert!(text.contains("    seed: 'seed.ts',\n"), "{text}");
+    std::fs::write(&manifest, text.replace("    seed: 'seed.ts',\n", declared)).unwrap();
+    let start = |color: &str, secret: &str| {
+        let data = ferrobase_testlog::private_tempdir();
+        let report = report_of(&run(snapshot_command(app.path(), data.path(), "test", &[])
+            .env("FERROBASE_PKG_EXTRA_COLOR", color)
+            .env("FERROBASE_PKG_EXTRA_API_KEY", secret)));
+        (report["key"].as_str().unwrap().to_string(), report["made"].clone())
+    };
+
+    let (red, red_made) = start("red", "secret-one");
+    let (green, green_made) = start("green", "secret-one");
+    let (red_again, red_again_made) = start("red", "secret-two");
+    assert_ne!(red, green, "two values of a setting give two keys");
+    assert_eq!((red_made, green_made), (Value::Bool(true), Value::Bool(true)), "each value makes its snapshot");
+    assert_eq!(red_again, red, "the same setting and another secret give the same key");
+    assert_eq!(red_again_made, Value::Bool(false), "the same setting reuses its snapshot");
+    let mut wanted = vec!["lock".to_string(), red, green];
+    wanted.sort();
+    assert_eq!(names(&cache_of(app.path())), wanted, "two snapshots");
+}
+
 /// The cache directory and each path below it.
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut found = vec![dir.to_path_buf()];

@@ -1242,4 +1242,13 @@ mod tests {
         let report = report.map_err(|error| format!("{error:#}"));
         assert_eq!(report.map(|report| report.seeded), Ok(vec!["demo".to_string(), "extra".to_string()]));
     }
+
+    /// The twin of [`a_fresh_run_keeps_the_held_timer_of_its_caller`]: on the real clock the record limit of 1 ns ends the
+    /// hook, so the held timer of the twin is what lets its run pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_run_on_the_real_clock_ends_at_the_record_limit() {
+        let report = fresh_run_with(Arc::new(ferrobase_data::SystemTimer)).await;
+        let error = report.map(|report| report.seeded).map_err(|error| format!("{error:#}"));
+        assert!(error.as_ref().is_err_and(|text| text.contains("hook_timeout")), "{error:?}");
+    }
 }

@@ -1648,7 +1648,7 @@ async fn start(
     let mut seed = None;
     if let Some(on) = seeded {
         let started = seed_snapshot::seed_at_start(&inputs, data, on, &auth_inputs, &settings.server_code, &counts, &timer).await?;
-        seed = Some(seed_snapshot::SeedReady { env: on.env.clone(), start_ms: on.start_ms, key: started.key });
+        seed = Some(seed_snapshot::SeedReady::of_start(on, started)?);
     }
     let schema_version = backend::schema_version_of(&inputs.app).context("the schema version was not computed")?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.

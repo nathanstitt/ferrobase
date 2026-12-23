@@ -52,26 +52,36 @@ pub struct SeedOnStart {
 
 /// The seed of a start that seeded, for the `seed` of its ready line (plan test-e2e, ruling 4): the environment, the start
 /// of the seed clock, and the key of the snapshot that the start restored. The key holds no secret: it is a hash of the
-/// bundle, the environment, the start and the binary.
+/// inputs of [`snapshot_key`], which leaves the secrets out.
 #[derive(Debug, Clone)]
 pub(crate) struct SeedReady {
     pub(crate) env: SeedEnv,
     pub(crate) start_ms: i64,
-    pub(crate) key: Option<String>,
+    pub(crate) key: String,
 }
 
 impl SeedReady {
-    /// `{"day": "YYYY-MM-DD", "startMs": ms, "env": name, "key": key}`; no `key` for a start that restored no snapshot.
+    /// The seed of a start that seeded on `on`. A start of the harness has a new data directory, so it always restores a
+    /// snapshot; a start that ran in place (no key) is refused, as `@ferrobase/client/testing` refuses a seed with no key.
+    ///
+    /// # Errors
+    ///
+    /// The start restored no snapshot.
+    pub(crate) fn of_start(on: &SeedOnStart, started: Started) -> anyhow::Result<SeedReady> {
+        let Some(key) = started.key else {
+            bail!("the seed of the test server ran in place: its data directory was not empty, so no snapshot was restored");
+        };
+        Ok(SeedReady { env: on.env.clone(), start_ms: on.start_ms, key })
+    }
+
+    /// `{"day": "YYYY-MM-DD", "startMs": ms, "env": name, "key": key}`.
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        let mut seed = serde_json::json!({
+        serde_json::json!({
             "day": ferrobase_data::seed::day_text(self.start_ms),
             "startMs": self.start_ms,
             "env": self.env.as_str(),
-        });
-        if let Some(key) = &self.key {
-            seed["key"] = serde_json::json!(key);
-        }
-        seed
+            "key": self.key,
+        })
     }
 }
 
@@ -103,7 +113,7 @@ fn now_ms() -> i64 {
 const KEEP: usize = 5;
 
 /// The format text in the key.
-const KEY_FORMAT: &str = "ferrobase-seed/1";
+const KEY_FORMAT: &str = "ferrobase-seed/2";
 
 /// A future that a make gives. It borrows the inputs of the start, so it is not `'static`.
 pub(crate) type MakeFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
@@ -252,6 +262,8 @@ struct KeyText<'a> {
     packages: Vec<(&'a str, &'static str, &'a str)>,
     bundle: String,
     assets: Vec<(String, String, String)>,
+    /// The hex SHA-256 of the canonical JSON of the package settings that the seed run gets (plan test-e2e, ruling 9).
+    settings: String,
 }
 
 /// The kind of a package as the key names it.
@@ -263,7 +275,9 @@ fn kind_name(kind: ferrobase_packages::manifest::PackageKind) -> &'static str {
 }
 
 /// The key of a snapshot: the hex SHA-256 of the JSON text of everything that a seed run reads from the app (ruling 14,
-/// with the executable of ruling 41). Settings, secrets and the environment of the process are not in it.
+/// with the executable of ruling 41), and of the package settings that the run gets (plan test-e2e, ruling 9). The secrets
+/// of the packages, the auth settings and the env values are not in it: a seed that reads a changed secret or auth setting
+/// reuses an old snapshot. No value derived from a secret is in a cache path.
 ///
 /// # Errors
 ///
@@ -298,6 +312,8 @@ pub(crate) fn snapshot_key(inputs: &BackendInputs, env: &SeedEnv, start_ms: i64,
             .collect(),
         bundle: data_encoding::HEXLOWER.encode(&bundle.finalize()),
         assets: seed_assets(&inputs.app)?,
+        settings: data_encoding::HEXLOWER
+            .encode(&Sha256::digest(inputs.package_config.canonical_json().context("cannot write the package settings of the key")?)),
     };
     let json = serde_json::to_vec(&text).context("cannot write the key text")?;
     Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(json)))
@@ -911,6 +927,27 @@ mod tests {
 
         std::fs::write(base_app.path().join("packages/demo/README.md"), "A text that no seed reads.\n").unwrap();
         assert_eq!(key_of(base_app.path(), "test", 1000, "binary-a").await, base, "a file that no seed reads is not in the key");
+    }
+
+    /// The seed of the ready line always has a key (`@ferrobase/client/testing` refuses a seed with none): a start that
+    /// restored a snapshot gives it; a start that ran in place is refused.
+    #[test]
+    fn the_seed_of_the_ready_line_always_has_a_key() {
+        let on = SeedOnStart {
+            env: SeedEnv::parse("test").unwrap(),
+            cache: PathBuf::from("/nowhere"),
+            start_ms: 1_773_576_000_000,
+            limit: Duration::from_secs(1),
+        };
+        let restored = Started { key: Some("k".repeat(64)), made: true, in_place: None };
+        let ready = SeedReady::of_start(&on, restored).unwrap();
+        assert_eq!(
+            ready.to_json(),
+            serde_json::json!({"day": "2026-03-15", "startMs": 1_773_576_000_000_i64, "env": "test", "key": "k".repeat(64)})
+        );
+        let in_place = Started { key: None, made: false, in_place: Some(on.env.clone()) };
+        let error = SeedReady::of_start(&on, in_place).map(|ready| ready.to_json()).map_err(|error| error.to_string());
+        assert!(error.as_ref().is_err_and(|text| text.contains("ran in place")), "{error:?}");
     }
 
     /// N2b: the day of `seed.clock` is in the key: two days give two keys, one day the same key at each start.
