@@ -430,6 +430,11 @@ export interface ConnectBase {
     pongTimeoutMs?: number
     /** A number from 0 (included) to 1 (not included) for the jitter of each back-off. `Math.random` when left out. A test seam. */
     random?: () => number
+    /**
+     * The waits of the back-off before each new attempt to connect ({@link RECONNECT_DELAYS_MS}): the last one repeats.
+     * A test seam, for a test against a real server whose waits would be real time.
+     */
+    reconnectDelaysMs?: readonly number[]
     /** The time in ms for the pacing of frames. `Date.now` when left out. A test seam. */
     now?: () => number
     /**
@@ -703,6 +708,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
         { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate } | KeyUnanswered
     >()
     const random = options.random ?? Math.random
+    const reconnectDelays = options.reconnectDelaysMs ?? RECONNECT_DELAYS_MS
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // An error with no id that came before `ready` on the current socket: the server's refusal of the `hello`
@@ -2481,7 +2487,7 @@ export function connect<R extends UnknownRpc = UnknownRpc>(options: ConnectOptio
     function retryLater(delay?: number) {
         let wait = delay
         if (wait === undefined) {
-            const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 0
+            const base = reconnectDelays[Math.min(attempt, reconnectDelays.length - 1)] ?? 0
             wait = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
             attempt += 1
         }

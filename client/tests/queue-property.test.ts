@@ -49,6 +49,11 @@ import { startServer, type TestServer } from './server.ts'
 const SEEDS = Array.from({ length: 40 }, (_, index) => 7000 + index)
 const STEPS = 30
 const POOL = 6
+// The back-off of a client of the run. The product's waits (250 ms, then 500 ms, 1 s, 2 s, ...) are real time against a
+// real server: each cut cost 250 ms, and a server restart (0.6 to 1 s under load) cost failed attempts and a wait of up
+// to 2 s after the server was up again. Over the file that was more than 70 s of a run of 170 s under load. The order of
+// the frames and the cases of a run do not depend on the length of a wait.
+const RECONNECT_DELAYS_MS = [20, 40, 80]
 const FAILURE_DIR = join(import.meta.dirname, '../.vitest')
 
 /** A small linear congruential generator: one seed gives one list of numbers in [0, 1). */
@@ -489,7 +494,7 @@ describe('the property of the offline queue against the real server', () => {
             const watch = watchAbove(failing)
             const gateOptions = { pass: () => client.passing, holdWrites: false }
             const gate = new FrameGate(gateOptions)
-            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
+            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, reconnectDelaysMs: RECONNECT_DELAYS_MS, queue: watch.storage })
             connections.push(connection)
             let notes: NotesLike
             let view: Changing
