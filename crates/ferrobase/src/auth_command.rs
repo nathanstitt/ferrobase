@@ -1026,6 +1026,12 @@ fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
 }
 
 async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobase_log::spawn::FileLock) -> anyhow::Result<Value> {
+    // The direct path has no JS pool, so no seat rule runs here (ruling R8 of the seat plan): the operator, who holds the
+    // data directory, is told. The mark is read before the open, with a read-only connection; a mark that cannot be read
+    // gives the line too.
+    if seat_granting(line) && crate::seat_code::marked(data).unwrap_or(true) {
+        eprintln!("{}", crate::seat_code::NOT_CHECKED);
+    }
     let (auth, user_changes) = match open_direct_parts(data, inputs).await? {
         Ok(opened) => opened,
         Err(answer) => return Ok(answer),
@@ -1041,6 +1047,16 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobas
     drop(auth);
     drop(lock);
     Ok(answer)
+}
+
+/// True for a request whose op can give a user a seat: `user.create` (also an invite), `user.set_role`, `user.enable`, and
+/// `user.set_superuser` with `on`. A superuser removal never runs the seat rule.
+fn seat_granting(line: &Value) -> bool {
+    match line["op"].as_str() {
+        Some("user.create" | "user.set_role" | "user.enable") => true,
+        Some("user.set_superuser") => line["args"]["on"] == true,
+        _ => false,
+    }
 }
 
 /// The database of `data` with the core schema, its pending core migrations run, and the auth tables and guard.
