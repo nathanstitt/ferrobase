@@ -1098,27 +1098,73 @@ impl HookTimer for ScriptedTimer {
     }
 }
 
+/// The load of `GOOD` under the limit of one hour, on the clock `offsets` of a `ScriptedTimer`. Gives the result and
+/// the reads of the clock. The reads: the end of the glue (`ferrobase:runtime` settled; a read of the test build only),
+/// the start of the limits (the entry module of the first package starts), the end of the evaluation, the end of the
+/// job drain. A check that is past ends the load, so the drain is not read then. The CPU time of a load at the start of
+/// a thread is on the real thread CPU clock: a few milliseconds here. The result is the length of the raw table, or
+/// the error as `Debug` gives it.
+fn scripted_load(offsets: &[Duration]) -> (Result<usize, String>, usize) {
+    let timer = ScriptedTimer::new(offsets);
+    let result = RuntimeThread::start_with_timer(&bundle(GOOD), &untimed(), timer.clone());
+    (result.map(|(_runtime, raw)| raw.len()).map_err(|error| format!("{error:?}")), timer.reads.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The error of a load past the limit of one hour, as `Debug` gives it.
+const TIMEOUT_OF_AN_HOUR: &str = "Timeout(3600s)";
+
+/// Ruling 14 (a) of the plan of hook limits that count CPU time: the load limit starts when the entry module of the
+/// first package starts. The scripted clock moves three hours (three times the limit, past the wall backstop of two
+/// hours) while the glue `ferrobase:runtime` loads; then the load runs in no time. The time of the glue does not count,
+/// so the bundle loads. Mutation: the start of the limits read before the glue → `Timeout`.
+#[test]
+fn a_load_whose_glue_is_slow_on_the_wall_clock_still_loads() {
+    let (zero, three) = (Duration::ZERO, Duration::from_secs(3 * 3600));
+    assert_eq!(scripted_load(&[zero, three, three, three]), (Ok(6), 4));
+}
+
+/// Ruling 14 (b): the load limit counts the CPU time of the runtime thread, and a wall backstop of two times the limit
+/// counts from the same point. A load that waits off the CPU for 1.5 hours (a long native call that waits, on the
+/// scripted clock) is past its limit of one hour on the wall clock but not on the CPU clock, and under the backstop: it
+/// loads, with the wait in the evaluation or in the job drain. Past the backstop it fails: see
+/// `a_native_call_that_ends_past_the_deadline_fails_the_load`.
+#[test]
+fn a_load_that_waits_off_the_cpu_past_its_limit_under_the_wall_backstop_loads() {
+    let zero = Duration::ZERO;
+    let over = Duration::from_secs(3 * 1800);
+    assert_eq!(scripted_load(&[zero, zero, over, over]), (Ok(6), 4));
+    assert_eq!(scripted_load(&[zero, zero, zero, over]), (Ok(6), 4));
+}
+
+/// Ruling 14 (b): a load that runs on the CPU (`for (;;) {}` in the entry module) ends `timeout` at its CPU limit, on
+/// the real clocks of the system: the interrupt handler reads the thread CPU clock. The result does not depend on the
+/// load of the machine: the loop uses the CPU. The handler reads the CPU clock at its first poll after one limit of
+/// wall time, before the wall backstop at two limits; a limit of 100 ms keeps that window large on a loaded machine.
+#[test]
+fn a_load_that_runs_on_the_cpu_ends_at_its_cpu_limit() {
+    let counts = ferrobase_js::EngineCounts::new();
+    let settings = RuntimeSettings { load_limit: Duration::from_millis(100), ..RuntimeSettings::default() };
+    let result = RuntimeThread::start_counted(
+        &bundle("for (;;) {}\n"),
+        &settings,
+        ferrobase_js::RuntimeKind::Write,
+        Arc::new(ferrobase_data::SystemTimer),
+        counts.clone(),
+    );
+    let error = result.err();
+    assert!(matches!(error, Some(LoadError::Timeout(limit)) if limit == Duration::from_millis(100)), "{error:?}");
+    assert!(counts.interrupt_cpu_reads() > 0, "the interrupt handler read no CPU clock");
+}
+
 #[test]
 fn a_native_call_that_ends_past_the_deadline_fails_the_load() {
-    let hour = Duration::from_secs(2 * 3600);
-    let zero = Duration::ZERO;
-    // The clock reads: the start of the load, the end of the evaluation, the end of the job drain. A check that is past
-    // ends the load, so the second case reads the clock two times.
-    for (offsets, loads, reads) in [(vec![zero, zero, zero], true, 3), (vec![zero, hour], false, 2), (vec![zero, zero, hour], false, 3)] {
-        let timer = ScriptedTimer::new(&offsets);
-        // The real limit is one hour; the scripted clock gives two hours.
-        let result = RuntimeThread::start_with_timer(&bundle(GOOD), &untimed(), timer.clone());
-        assert_eq!(timer.reads.load(std::sync::atomic::Ordering::SeqCst), reads, "{offsets:?}");
-        match result {
-            Ok((_runtime, raw)) => assert!(loads && raw.len() == 6, "{offsets:?}"),
-            Err(error) => {
-                assert!(
-                    !loads && matches!(error, LoadError::Timeout(limit) if limit == Duration::from_secs(3600)),
-                    "{offsets:?}: {error:?}"
-                );
-            }
-        }
-    }
+    // The real limit is one hour, so the wall backstop is two hours; the scripted clock gives two hours. The reads are
+    // those of `scripted_load`: a check that is past ends the load, so the second case reads the clock three times.
+    let (zero, backstop) = (Duration::ZERO, Duration::from_secs(2 * 3600));
+    let timeout = Err(TIMEOUT_OF_AN_HOUR.to_string());
+    assert_eq!(scripted_load(&[zero, zero, zero, zero]), (Ok(6), 4));
+    assert_eq!(scripted_load(&[zero, zero, backstop]), (timeout.clone(), 3));
+    assert_eq!(scripted_load(&[zero, zero, zero, backstop]), (timeout, 4));
 }
 
 /// The chain grows in jobs until the memory limit. When QuickJS has memory left for its error object, the error is the
@@ -1126,7 +1172,7 @@ fn a_native_call_that_ends_past_the_deadline_fails_the_load() {
 /// of the chain catches (facts file, section 13.5): the rejection then goes back through the chain while the heap is
 /// at the limit, and this can take longer than any limit of a load (more than 240 s on macOS after Task 12B). So the
 /// load fails by the memory limit or by its load limit; it never loads, and `RuntimeThread::start` waits at most the
-/// load limit plus `THREAD_GRACE`.
+/// wall backstop of the load limit (two times the limit) plus `THREAD_GRACE`.
 #[test]
 fn memory_growth_in_a_floating_promise_chain_fails_the_load() {
     let limit = Duration::from_secs(10);

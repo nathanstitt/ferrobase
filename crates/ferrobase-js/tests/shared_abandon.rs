@@ -75,7 +75,8 @@ const RELOAD: &str = "a_native_loop_in_the_reload_of_a_write_runtime_abandons_it
 /// set; a hook that reaches the memory limit makes the runtime again, and that load is stuck.
 ///
 /// The pool runs on a held timer. The hook ends by its memory limit; the test waits for the test event of the start of
-/// the reload (its end is set then), moves the timer past the load limit and the grace of the watchdog, and wakes it.
+/// the limits of the reload (they start with the entry module, and the end is set then), moves the timer past the wall
+/// backstop of the load and the grace of the watchdog, and wakes it.
 #[test]
 fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
     let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
@@ -104,7 +105,8 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
             println!("hook out of memory");
         }
         pool.wait_for_write_reloads_for_tests(0, 1);
-        timer.advance(load_limit + ferrobase_js::THREAD_GRACE);
+        // The end that the watchdog reads is the wall backstop of the load: two times the load limit.
+        timer.advance(2 * load_limit + ferrobase_js::THREAD_GRACE);
         pool.wake_limits_for_tests();
         support::wait_for(&pool, |counts| counts.abandoned == 1);
         println!("abandoned {}", pool.counts().abandoned);

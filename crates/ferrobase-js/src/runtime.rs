@@ -41,8 +41,8 @@ pub const MAX_LOG_TEXT_BYTES: usize = 8 * 1024;
 /// call are dropped, and one `warn` event `log_budget_spent` says so.
 pub const LOG_BUDGET_BYTES: usize = 1024 * 1024;
 
-/// The time that the host waits for a runtime thread past its own limit: for the reply of a load after the load
-/// limit, and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
+/// The time that the host waits for a runtime thread past its own limit: for the reply of a load after the wall
+/// backstop of the load limit (two times the limit), and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
 pub const THREAD_GRACE: Duration = Duration::from_secs(2);
 
 /// The most runtimes that one start of the server keeps aside at their drop (spec 7.4): the bound of one
@@ -193,7 +193,8 @@ pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
 pub struct RuntimeSettings {
     /// The memory limit of the runtime, in bytes: 128 MiB by default.
     pub memory_bytes: usize,
-    /// The time that the load of the bundle can take: 5 s by default.
+    /// The CPU time of the runtime thread that the load of the bundle can take, from the start of the entry module of
+    /// the first package: 5 s by default. A wall backstop of two times this limit counts from the same point.
     pub load_limit: Duration,
 }
 
@@ -275,8 +276,8 @@ pub(crate) struct Control {
     /// and then finds no event in its channel knows that nothing of the call is in flight (plan 4d, ruling 33).
     pending: tokio::sync::watch::Sender<usize>,
     state: Mutex<ControlState>,
-    /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
-    /// the clock past the load limit, as the end of the load is read at its start.
+    /// The reloads of the write runtime whose limits started (feature `test-support`): a test waits for one before it
+    /// moves the clock past the wall backstop of the load, as the end of the load is read at the start of its limits.
     #[cfg(feature = "test-support")]
     pub(crate) reload_starts: ReloadStarts,
     /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
@@ -629,12 +630,13 @@ thread_local! {
 ///
 /// The host never waits for the thread without a bound. The engine does not poll the interrupt handler in some of its
 /// native loops (`tests/native_loops.rs` lists the known ones: `join`, `sort`, a spread and others on a sparse array or
-/// an array-like with a length of 2^32 or more). When a load does not answer in its limit plus [`THREAD_GRACE`], or
+/// an array-like with a length of 2^32 or more). When a load does not answer in the wall backstop of its limit (two
+/// times the limit) plus [`THREAD_GRACE`], or
 /// the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the thread: it does not join it, it logs
 /// the `error` event `runtime_thread_abandoned`, and [`EngineCounts::abandoned`] counts it. The load ends with
 /// `LoadError::Timeout`; the events channel of each call of the thread disconnects.
 ///
-/// - A bounded native call that runs longer than the limit plus the grace is abandoned though it would end. Such a
+/// - A bounded native call that runs longer than the backstop plus the grace is abandoned though it would end. Such a
 ///   thread ends later by itself and frees its runtimes.
 /// - A call in an endless native loop holds one core and the memory of the runtimes of the thread until the process
 ///   ends.
@@ -661,8 +663,9 @@ impl RuntimeThread {
     /// # Errors
     ///
     /// The bundle does not parse, throws or rejects, leaves a rejection that it does not handle, or awaits a promise
-    /// that nothing resolves (`LoadError::Bundle`); it runs past `settings.load_limit` (`LoadError::Timeout`), also in
-    /// a native call that ends after the limit or that never ends (then the thread is abandoned); it runs past
+    /// that nothing resolves (`LoadError::Bundle`); it runs past `settings.load_limit` of CPU time or past its wall
+    /// backstop (`LoadError::Timeout`), also in a native call that ends after the limit or that never ends (then the
+    /// thread is abandoned); it runs past
     /// `settings.memory_bytes` (`LoadError::MemoryLimit`); it makes more than `MAX_REGISTRATIONS` registrations
     /// (`LoadError::Registration`); the module `ferrobase:server` fails (`LoadError::Glue`); QuickJS fails
     /// (`LoadError::Engine`); or the thread does not start or ends (`LoadError::Thread`).
@@ -671,9 +674,9 @@ impl RuntimeThread {
     }
 
     /// As `start`, with the clock of the thread: after the evaluation of the entry module and after the job drain, a
-    /// load that `timer` gives as past the load limit fails with `LoadError::Timeout` (a long native call does not stop
-    /// at the interrupt). The interrupt handler of the load uses the real clock; the interrupt handlers of the calls
-    /// use `timer`.
+    /// load that `timer` gives as past the wall backstop of the load limit fails with `LoadError::Timeout` (a long
+    /// native call does not stop at the interrupt). The CPU limit of the load, and the interrupt handler of the load,
+    /// use the real clocks; the interrupt handlers of the calls use `timer`.
     ///
     /// # Errors
     ///
@@ -769,7 +772,9 @@ impl RuntimeThread {
             #[cfg(feature = "test-support")]
             ended_for_tests: Mutex::new(Some(test_ended)),
         };
-        let answer = match settings.load_limit.checked_add(THREAD_GRACE) {
+        // The engine ends the load at its CPU limit or at its wall backstop, both from the start of the entry module; a
+        // native loop that never polls is abandoned at the backstop plus the grace, counted from here.
+        let answer = match crate::engine::load_backstop(settings.load_limit).and_then(|backstop| backstop.checked_add(THREAD_GRACE)) {
             Some(wait) => load_result.recv_timeout(wait),
             // A limit too large for a `Duration` is a limit that never comes.
             None => load_result.recv().map_err(|_| RecvTimeoutError::Disconnected),
