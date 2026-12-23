@@ -383,6 +383,8 @@ export type ServerErrorCode =
     | 'rule_denied'
     // A write of the built-in collection `audit`: only the server core writes the audit log.
     | 'audit_read_only'
+    // A subscription or an aggregate of the built-in collection `audit` with no `collection _eq` in its filter.
+    | 'audit_collection_required'
     | 'invalid_row'
     | 'rejected'
     | 'server_error'
