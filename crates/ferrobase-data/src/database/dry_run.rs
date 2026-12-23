@@ -187,7 +187,7 @@ mod tests {
     }
 
     fn origin() -> Origin {
-        Origin { request_id: "dry".into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+        Origin::new("dry".into(), Some(alice()))
     }
 
     fn retitle() -> Vec<Op> {

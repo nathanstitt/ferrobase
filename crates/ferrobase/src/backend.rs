@@ -928,6 +928,8 @@ pub(crate) fn open_backend_checking(
         }),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
+        // A new audit set changes the read rule of `audit`: each sync connection that reads it closes and takes snapshots.
+        on_rules: hub.on_rules(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
         failed_job_retention: jobs.failed_retention,
@@ -1021,6 +1023,12 @@ pub(crate) fn finish_backend(
         }
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
+        // The audit entries of the JS packages (registry `ferrobase.audit`), before the first write of a client or of server
+        // code. The load checked them against this schema, so a refusal here is a bug: the start stops. The stamp is 0, the
+        // number of the first live generation.
+        ferrobase_js::audit::install(&pool, &database, 0).map_err(|error| {
+            StartFailure::After(anyhow::anyhow!("the audit entries of the server code were not installed: {}", error.message))
+        })?;
         hub.attach_server_code(pool.clone());
         // The seat check of a write with no session of its own (an auth path, a seed): this pool, held weakly. `serve`
         // replaces it with its live code.

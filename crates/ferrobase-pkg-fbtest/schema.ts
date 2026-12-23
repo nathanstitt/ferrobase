@@ -2,7 +2,8 @@ import { and, collection, defineSchema, eq, exists, ferrobaseTables, ne, relatio
 
 // The collections of the test package. A signed-in user reads `items`. A user creates an item whose title is not `locked`:
 // the function `fbtest.addNote` writes with the rules of its caller, and the title `locked` is the write that the rule
-// refuses. No rule lets a client change or delete an item, or write `shared`.
+// refuses. A user changes an item to a title that is not `locked` (the audit log tests change the title through sync). No
+// rule lets a client delete an item, or write `shared`.
 export default defineSchema({
     items: collection({
         fields: {
@@ -11,6 +12,7 @@ export default defineSchema({
         rules: {
             read: () => and(),
             create: (item) => ne(item.title, 'locked'),
+            update: (item) => ne(item.title, 'locked'),
         },
     }),
     // A row of a group. Its read rule is the rule of a package that reads `group_members`: a member of the group reads it.

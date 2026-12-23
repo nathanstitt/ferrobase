@@ -205,7 +205,7 @@ async fn sign_in_with_username() {
 async fn server_code_cannot_move_a_username() {
     let auth = TestAuth::start(SettingsPatch::default().set("auth.signInWith", "username")).await;
     let a = auth.make_user_with(NewTestUser { username: Some("ann".into()), ..NewTestUser::default() }).await;
-    let origin = || Origin { request_id: "fix-b".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    let origin = || Origin::new("fix-b".to_string(), None);
     let rename = auth
         .database()
         .sql(origin(), "UPDATE users SET username = 'ann2' WHERE id = ?", &[SqlValue::Text(a.id.clone())])

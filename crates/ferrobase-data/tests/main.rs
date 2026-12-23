@@ -3,6 +3,8 @@
 
 #[path = "support/aggregate_model.rs"]
 mod aggregate_model;
+#[path = "support/audit_fixture.rs"]
+mod audit_fixture;
 #[path = "support/auth_fixture.rs"]
 mod auth_fixture;
 #[path = "support/before.rs"]
@@ -29,6 +31,12 @@ mod two_valued;
 
 mod aggregate;
 mod aggregate_differential;
+mod audit;
+mod audit_drop;
+mod audit_guard;
+mod audit_read;
+mod audit_registration;
+mod audit_uninstall;
 mod auth_scope;
 mod authority;
 mod before_commit;

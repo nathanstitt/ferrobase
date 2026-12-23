@@ -195,7 +195,7 @@ impl Server {
         let (pool, db) = (self.pool.clone(), self.db.clone());
         on_thread(move || {
             let session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
-            let origin = Origin { request_id: "job-keys-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None };
+            let origin = Origin::new("job-keys-test".to_string(), Some(alice()));
             db.write_keyed_with(&Authority::User(alice()), origin, None, ops, session)
         })
     }

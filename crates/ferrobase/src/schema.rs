@@ -6,7 +6,8 @@ use std::{
 };
 
 use anyhow::Context;
-use ferrobase_data::{PackageName, Peers, Schema};
+use ferrobase_data::{AuditRegistration, AuditSet, PackageName, Peers, Schema};
+use ferrobase_packages::rust::audit_registrations;
 
 use crate::app::{Origin, Package, base_set};
 
@@ -95,7 +96,21 @@ pub(crate) async fn compiled_schemas_with_files(
         texts.push((package.name.clone(), compiled));
     }
     schema.validate().context("the schema of the app is not valid")?;
+    let registrations: Vec<AuditRegistration> =
+        packages.iter().filter_map(|package| Some(audit_registrations(&package.name, package.rust()?.decl()))).flatten().collect();
+    let audit = audit_set(&schema, &registrations)?;
+    schema.set_audit(audit);
     Ok((schema, texts))
+}
+
+/// The collections that the audit log records: each `AuditDecl` of the Rust packages, checked against the merged schema
+/// `schema` (design of the audit log, section 3.3). `compile_rust` checked each decl against the schema of its package
+/// alone; only the merged schema has the read rule of a built-in target of a parent.
+///
+/// # Errors
+/// `audit_registration` with the reason: the start stops.
+fn audit_set(schema: &Schema, registrations: &[AuditRegistration]) -> anyhow::Result<AuditSet> {
+    Ok(AuditSet::checked(schema, registrations)?)
 }
 
 /// The peers that the manifest of `package` names.
@@ -170,4 +185,45 @@ async fn evaluate_bundle(bundle: String, span: tracing::Span, file: &str) -> any
     .await
     .context("the schema evaluation thread panicked")?;
     result.with_context(|| format!("the schema {file} failed to evaluate"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The built-in `users` (each signed-in user reads it) and `demo/notes`, read by its owner only.
+    fn merged() -> Schema {
+        let core = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+        let demo = r#"{"formatVersion":6,"collections":{"notes":{"fields":{
+            "title":{"type":"text","required":false},
+            "owner":{"type":"relation","target":"users","required":true,"onDelete":"cascade"}
+        },"indexes":[],"rules":{"read":{"owner":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+        let mut schema = Schema::from_compiled(&PackageName::builtin(), core).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), demo).unwrap()).unwrap();
+        schema.validate().unwrap();
+        schema
+    }
+
+    fn notes(parent: Option<&str>) -> AuditRegistration {
+        AuditRegistration {
+            package: PackageName::parse("demo").unwrap(),
+            collection: "notes".into(),
+            fields: vec!["title".into()],
+            parent: parent.map(str::to_string),
+        }
+    }
+
+    /// A2 (controller ruling R-P1): a parent into the built-in `users`, which each signed-in user reads, on a collection
+    /// that only its owner reads, stops the start: `compile_rust` sees the package schema alone, so this check is the one
+    /// that refuses it. The twin with no parent gives the set.
+    #[test]
+    fn a_rust_parent_into_a_wider_built_in_collection_stops_the_start() {
+        let error = audit_set(&merged(), &[notes(Some("owner"))]).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "audit_registration: the parent \"owner\" of demo/notes is wider than the record: each signed-in user reads users"
+        );
+        let set = audit_set(&merged(), &[notes(None)]).unwrap();
+        assert_eq!(set.iter().map(|(name, _)| name.to_string()).collect::<Vec<_>>(), ["demo/notes"]);
+    }
 }

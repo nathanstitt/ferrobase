@@ -22,7 +22,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts', 'users.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-offboard.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-user-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts', 'bad-audit.ts', 'bad-rpc.ts', 'bad-channel.ts', 'bad-convert.ts', 'bad-listener.ts', 'bad-auth-event.ts', 'bad-offboard.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -130,8 +130,10 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-aggregate.ts', 'TS2322', `Type '"median"' is not assignable to type 'AggregateFn'`],
         // A data step has `sql` only: `db` is not on its context.
         ['bad-step.ts', 'TS2339', `Property 'db' does not exist on type 'DataStepContext'`],
-        // A registry that no package of the server declares.
-        ['bad-registry.ts', 'TS2345', `Argument of type '"search.sources"' is not assignable to parameter of type 'never'`],
+        // A registry that the core and no package of the server declares: the core declares only `ferrobase.audit`.
+        ['bad-registry.ts', 'TS2345', `Argument of type '"search.sources"' is not assignable to parameter of type '"ferrobase.audit"'`],
+        // An entry of the audit log with a member that `AuditDecl` does not have.
+        ['bad-audit.ts', 'TS2353', `Object literal may only specify known properties, and 'owner' does not exist in type 'AuditDecl'`],
         // The context of a function of `rpc.define` has no `params`.
         ['bad-rpc.ts', 'TS2339', `Property 'params' does not exist on type 'RpcContext'`],
         // A row rule of a channel has only `read` and `update`.

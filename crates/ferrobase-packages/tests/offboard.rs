@@ -61,6 +61,7 @@ const QUIET_DECL: PackageDecl = PackageDecl {
     has_seed: false,
     client: None,
     wrapped_tables: &[],
+    audit: &[],
 };
 
 const DEMO_DECL: PackageDecl = PackageDecl { name: "demo", crate_name: "demo-crate", description: "A recorder", ..QUIET_DECL };

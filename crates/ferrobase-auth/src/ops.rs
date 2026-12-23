@@ -545,12 +545,9 @@ impl Auth {
             set.insert("superuser".into(), DataValue::Bool(on));
             notes.push(("user.superuser_changed", json!({"old": old.superuser, "new": on})));
         }
-        // A role change and a superuser removal change the trust in the account: each open mail token and the OTP code
-        // go (review 23, item 1), in this transaction, so no token works after the answer. The user-change worker does
-        // it again for each path (a system write, raw SQL), where it is a no-op for this one. A disable deletes them in
-        // its trigger.
+        // A role change, a superuser removal and a disable change the trust in the account: their triggers delete each
+        // open mail token and the OTP code (review 23, item 1) in this transaction, so no token works after the answer.
         let superuser_removed = patch.superuser == Some(false) && old.superuser;
-        let trust_changed = set.contains_key("role") || superuser_removed;
         let disable = patch.disabled.filter(|on| *on != old_disabled);
         if let Some(on) = disable {
             set.insert("disabled".into(), DataValue::Bool(on));
@@ -581,6 +578,7 @@ impl Auth {
                 Ok(())
             }
         };
+        // The seated write records the audit kind of the actor of its cause (`cli` for the control socket).
         let cause = update_cause(&actor);
         let ended = self
             .db
@@ -595,9 +593,6 @@ impl Auth {
                 if disable == Some(true) || superuser_removed {
                     let reason = if disable == Some(true) { "disabled" } else { "superuser_removed" };
                     ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&target_id), reason, now)?);
-                }
-                if trust_changed {
-                    crate::mail_tokens::revoke_all(tx, &target)?;
                 }
                 for (event, detail) in notes {
                     note_from(tx, event, Some(&target), &actor, now, detail, &source)?;
@@ -976,7 +971,7 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
             let kept = refusal.clone();
             let (_, ended) = auth
                 .db
-                .system_write_checked(first, Vec::new(), move |tx| {
+                .system_write_checked_as(actor.audit_kind(), first, Vec::new(), move |tx| {
                     // A deleted user never gains a credential (spec 6a, Q2). The check is in the write: a delete after
                     // the first read must not get the old address back into `_credentials`.
                     let deleted: Option<bool> =
@@ -1534,7 +1529,7 @@ pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, sourc
     let (refusal, first) = checked(auth, &actor, &id, Act::EndSessions);
     let (_, ended) = auth
         .db
-        .system_write_checked(first, Vec::new(), move |tx| {
+        .system_write_checked_as(actor.audit_kind(), first, Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
             // Each open mail token goes, as in R5 (review 23, item 1).
             crate::mail_tokens::revoke_all(tx, &id)?;
@@ -1611,7 +1606,7 @@ pub fn app_password_revoke(auth: &Auth, actor: &Actor, user: &str, id: Option<&s
     let source = cli_source();
     let (_, revoked) = auth
         .db
-        .system_write_checked(first, Vec::new(), move |tx| {
+        .system_write_checked_as(actor.audit_kind(), first, Vec::new(), move |tx| {
             let ids: Vec<String> = match &row {
                 Some(row) => tx
                     .prepare("SELECT id FROM app_passwords WHERE user = ?1 AND id = ?2 ORDER BY id")?
@@ -1723,7 +1718,7 @@ pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: 
     let (refusal, first) = checked(auth, &actor, &target, Act::ResetMfa);
     let (_, ended) = auth
         .db
-        .system_write_checked(first, Vec::new(), move |tx| {
+        .system_write_checked_as(actor.audit_kind(), first, Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "mfa_reset", now)?;
             // As in R14: the account is taken back, so the push devices go with the sessions.
             tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&target])?;
@@ -1773,8 +1768,8 @@ pub fn key_rotate(auth: &Auth, actor: &Actor) -> AuthResult<String> {
     // One key op at a time: a master key rotation must not run between the seal of the new key and its commit.
     let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
     let kid = auth.keys.rotate(&auth.db, &auth.master())?;
-    let (now, actor, detail) = (auth.timer.now_ms(), actor.clone(), json!({"kid": kid}));
-    auth.db.system_write(Vec::new(), move |tx| note(tx, "key.rotated", None, &actor, now, detail)).map_err(storage)?;
+    let (now, kind, actor, detail) = (auth.timer.now_ms(), actor.audit_kind(), actor.clone(), json!({"kid": kid}));
+    auth.db.system_write_as(kind, Vec::new(), move |tx| note(tx, "key.rotated", None, &actor, now, detail)).map_err(storage)?;
     Ok(kid)
 }
 
@@ -1833,7 +1828,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
     }
     let (service, now, actor) = (auth.arc()?, auth.timer.now_ms(), actor.clone());
     let (old, sealed_by) = (before.clone(), new.clone());
-    let committed = auth.db.system_write(Vec::new(), move |tx| {
+    let committed = auth.db.system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
         let failed = |error: AuthError| WriteError::Storage(error.message);
         if !Arc::ptr_eq(&service.master(), &old) {
             return Err(WriteError::Storage("the master key changed during the rotation".into()));
@@ -2019,7 +2014,7 @@ pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> Auth
     }
     let (now, actor, stored) = (auth.timer.now_ms(), actor.clone(), value.clone());
     auth.db
-        .system_write(Vec::new(), move |tx| {
+        .system_write_as(actor.audit_kind(), Vec::new(), move |tx| {
             OrgSettings::set(tx, "requireMfa", &stored, now).map_err(|error| WriteError::Storage(error.message))?;
             note(tx, "mfa.required_changed", None, &actor, now, json!({"value": stored}))
         })

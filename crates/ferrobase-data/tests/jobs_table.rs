@@ -77,7 +77,7 @@ fn open() -> Fx {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+    Origin::new(request_id.into(), None)
 }
 
 fn job(name: &str, key: Option<&str>, delay_ms: i64) -> NewJob {

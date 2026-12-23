@@ -97,7 +97,8 @@ pub struct PoolSettings {
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
     pub egress: EgressSettings,
-    /// The registries that the embedder declares (part 3c-1). Empty by default: the core declares none.
+    /// The registries that the embedder declares (part 3c-1): the binary gives the core registry `ferrobase.audit`
+    /// ([`crate::audit::AUDIT_DECL`]) and those of its Rust packages. Empty by default.
     pub registries: Catalogue,
     /// The resolved settings of each package (plan 4b, ruling 15). Empty by default.
     pub package_config: Arc<PackageConfig>,
@@ -1048,7 +1049,7 @@ impl Pool {
         let call = TopCall {
             target: crate::TopTarget::Job { package, name: job.to_string() },
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
-            origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: ferrobase_data::Origin::new("test".to_string(), None),
             limit: self.call_limit,
             job: id.map(str::to_string),
             route: None,
@@ -1417,7 +1418,7 @@ impl Pool {
         let call = TopCall {
             target: crate::TopTarget::Seed { package: package.clone(), run },
             input,
-            origin: Origin { request_id: "seed".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin::new("seed".to_string(), None),
             limit,
             job: None,
             route: None,
@@ -2121,7 +2122,7 @@ impl Pool {
         // The CPU time and the wall time of the guards of the batch so far.
         let (mut batch_cpu, mut batch_wall) = (Duration::ZERO, Duration::ZERO);
         let mut reader = Reader { database: self.database(), user };
-        let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+        let origin = Origin::new(request_id.to_string(), Some(user.clone()));
         for (place, op) in ops.iter().enumerate() {
             let collection = collection_of(op);
             let operation = Operation::of(op);

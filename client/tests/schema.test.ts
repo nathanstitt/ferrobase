@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
     and,
+    auditTarget,
     bool,
     collection,
     date,
@@ -100,6 +101,24 @@ const CORE_COMPILED = {
             },
             indexes: [{ fields: ['user'], unique: false }],
             rules: { read: OWNER, create: null, update: null, delete: OWNER },
+        },
+        audit: {
+            fields: {
+                at: { type: 'date', required: true },
+                op: { type: 'enum', values: ['create', 'update', 'delete'], required: true },
+                collection: { type: 'text', required: true },
+                record: { type: 'text', required: true },
+                parent: { type: 'text', required: false },
+                actor_kind: { type: 'enum', values: ['user', 'system', 'cli', 'job'], required: true },
+                actor: { type: 'text', required: false },
+                changes: { type: 'json', required: true },
+            },
+            indexes: [
+                { fields: ['collection', 'record', 'at'], unique: false },
+                { fields: ['collection', 'parent', 'at'], unique: false },
+                { fields: ['at'], unique: false },
+            ],
+            rules: { read: { _auditTarget: {} }, create: null, update: null, delete: null },
         },
     },
 }
@@ -1119,6 +1138,15 @@ describe('field rules', () => {
                 people: collection({ fields: { name: text() }, fieldRules: { name: { write: () => exists(members, (m) => eq(m.user, user.id)) } } }),
             })
         ).toThrow(/collection "people": the name.write rule uses exists; a field rule cannot/)
+    })
+
+    it('refuses auditTarget in a field rule, and writes it in a row rule', () => {
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { name: { read: () => auditTarget() } } }) })).toThrow(
+            /collection "people": the name.read rule uses auditTarget; a field rule cannot use auditTarget/
+        )
+        const { compiled } = defineSchema({ people: collection({ fields: { name: text() }, rules: { read: () => auditTarget() } }) })
+        // The builder writes the node; the server refuses it in any rule but the read rule of the core collection audit.
+        expect(compiled.collections.people?.rules.read).toEqual({ _auditTarget: {} })
     })
 
     it('refuses a json field in a field rule, and an ordering of a bool field', () => {

@@ -401,8 +401,8 @@ async fn sign_out_user(State(state): State<HttpState>, UlidId(id): UlidId, beare
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// R48: a page of the audit log, newest first, with the filters `user`, `event`, `since` and `until`. A superuser reads
-/// each row; a manager reads the manager view ([`EventReader`]). Another caller is `forbidden`.
+/// R48: a page of the auth event log, newest first, with the filters `user`, `event`, `since` and `until`. A superuser
+/// reads each row; a manager reads the manager view ([`EventReader`]). Another caller is `forbidden`.
 async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
     let (_, actor) = admin(&state, &bearer, "R48", false).await?;
     let reader = EventReader::of(&state.settings, &actor)?;

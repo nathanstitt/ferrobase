@@ -40,6 +40,24 @@ pub struct Origin {
     /// the jobs that it enqueued). Each commit with a mark writes one row of the marks table. `None` for every other
     /// write, also a later job that the system enqueued (ruling 3 of the merge of 3a into 1c).
     pub mark: Option<CommitMark>,
+    /// The kind of the actor of a write with no caller and no named actor, which its audit rows record in `actor_kind`:
+    /// `system` (the default), `job` (a job or a cron run) or `cli` (the control socket). A write with a caller or with
+    /// `actor` is `user`; `user` here, with neither, is recorded as `system`.
+    pub kind: crate::audit::ActorKind,
+    /// The user that server code names as the actor of the write (`PackageData::with_actor`, `db.withActor`): its audit
+    /// rows record this user in place of the caller. The commit fails with `unknown_actor` unless `users` has an enabled,
+    /// not-deleted row with this id. It changes no authority and no rule check. No client message sets it. `None` for every other
+    /// write.
+    pub actor: Option<crate::names::UserId>,
+}
+
+impl Origin {
+    /// The origin of a write of `caller` (`None`: server code that acts for no user) at depth 0: no chain, no mark, the
+    /// kind `system` and no named actor.
+    #[must_use]
+    pub fn new(request_id: String, caller: Option<User>) -> Origin {
+        Origin { request_id, caller, depth: 0, chain: Vec::new(), mark: None, kind: crate::audit::ActorKind::System, actor: None }
+    }
 }
 
 /// The operation of a record write, as a hook registration names it.

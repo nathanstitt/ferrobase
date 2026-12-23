@@ -132,6 +132,7 @@ pub const DECL: PackageDecl = PackageDecl {
     has_seed: false,
     client: None,
     wrapped_tables: &[],
+    audit: &[],
 };
 
 /// The DAV package (spec 6.1).

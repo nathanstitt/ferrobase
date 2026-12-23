@@ -198,6 +198,15 @@ declare module 'ferrobase:server' {
          */
         transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
     }
+    /** The `db` of full authority of server code: the module's `db`, `ctx.db` of a job, an `after` hook and a registry function, and `ctx.admin.db`. */
+    export interface AdminDb extends Db {
+        /**
+         * The same full authority, and the rules of full authority; the record audit log (the `audit` collection) records
+         * each write of it with `userId` as its actor (`actor_kind` `user`). Use it when server code does a user's action with full authority. A write
+         * fails with `unknown_actor` and rolls back unless `userId` is the id of an enabled, not-deleted user. It has no `as`.
+         */
+        withActor(userId: string): Omit<Db, 'as'>
+    }
 
     // The contexts of the hooks (spec section 9), one for each kind and operation.
 
@@ -255,26 +264,26 @@ declare module 'ferrobase:server' {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     export interface AfterUpdateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly old: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
     export interface AfterDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly user: Caller | null
         readonly seq: number
-        readonly db: Db
+        readonly db: AdminDb
     }
     export interface JobContext<P> {
         readonly payload: P
         readonly job: { readonly id: string; readonly name: string; readonly attempt: number }
-        readonly db: Db
+        readonly db: AdminDb
     }
 
     /**
@@ -476,11 +485,12 @@ declare module 'ferrobase:server' {
     /**
      * `ctx.auth` of a route and of a function of `rpc.define`. It acts for the caller: the server reads the caller's session
      * again at each call. Jobs, hooks, `after`, cron, seeds, data steps, listeners and channel rules have no `ctx.auth`, and
-     * `ctx.admin` has no read of the audit log.
+     * `ctx.admin` has no read of the auth event log. The auth event log (`_auth_events`) is not the record audit log
+     * (the `audit` collection).
      */
     export interface AuthContext {
         /**
-         * A page of the audit log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
+         * A page of the auth event log, newest first, with the filters of R48. A superuser reads each event; a manager reads the
          * manager view (the own events, and those of the users below the own role that are not superusers, of the kinds that
          * a manager may read). The answer is the JSON of R48.
          *
@@ -504,8 +514,8 @@ declare module 'ferrobase:server' {
     export interface RouteContext<Public extends boolean = false> {
         readonly user: Public extends true ? User | null : User
         readonly db: UserDb & ReadDb
-        readonly admin: { readonly db: Db }
-        /** The read of the audit log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
+        readonly admin: { readonly db: AdminDb }
+        /** The read of the auth event log for the caller. In a public route with no caller, a call throws `unavailable_here`. */
         readonly auth: AuthContext
         readonly params: Readonly<Record<string, string>>
         readonly route: string
@@ -544,8 +554,8 @@ declare module 'ferrobase:server' {
         /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
         readonly db: Db
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
-        readonly admin: { readonly db: Db }
-        /** The read of the audit log for the caller. */
+        readonly admin: { readonly db: AdminDb }
+        /** The read of the auth event log for the caller. */
         readonly auth: AuthContext
         /** The call: its id, the one that the client sent. */
         readonly call: { readonly id: string }
@@ -648,7 +658,7 @@ declare module 'ferrobase:server' {
         /** `db.as(user)`. It throws `unavailable_here` while `user` is null. */
         readonly db: UserDb & ReadDb
         /** Full authority. */
-        readonly admin: { readonly db: Db }
+        readonly admin: { readonly db: AdminDb }
         /**
          * Checks a bearer (an API token or an access token of part 1c). On success the connection has this user for each
          * later call, and the promise gives the user. On failure it throws `invalid_token`. A valid token with no `read`
@@ -690,11 +700,39 @@ declare module 'ferrobase:server' {
     }
 
     /**
-     * The registries of the server: a Rust package of the server adds each of its registries as a member, in its own
-     * declaration file (interface merging), with the type of the value of a data registry or the function type of a
-     * function registry (`RegistryFunction`). With no such package the interface is empty, and no name is valid.
+     * One entry of the core registry `ferrobase.audit`: a collection of this package that the audit log records. Each
+     * commit that changes a record of the collection writes one row of the core collection `audit`, in the same
+     * transaction, with the old and the new value of each field of `fields` that changed. A user reads the rows of a
+     * record while that user can read the record; a superuser reads all rows.
+     *
+     * The server refuses the bundle at load (`audit_registration`) when `collection` is not a collection of this
+     * package, when two entries name the same collection, when a field is not a field of the collection, is a system
+     * column or occurs two times, when a field has a field read rule, or when `parent` is not a required relation field
+     * of the collection. A bundle has at most 64 entries, for all its packages together.
      */
-    export interface Registries {}
+    export interface AuditDecl {
+        /** The short name of a collection of this package. */
+        readonly collection: string
+        /** The fields to record: at least 1, at most 64. */
+        readonly fields: readonly string[]
+        /**
+         * A required relation field of the collection. After the record is deleted, its rows are readable by each user who
+         * can read the row that this field names. Name a parent only when each user who reads the parent row can also read
+         * the record: else the history of a deleted record goes to users who could not read the record. With no parent,
+         * only a superuser reads the rows of a deleted record.
+         */
+        readonly parent?: string
+    }
+
+    /**
+     * The registries of the server. The core declares `ferrobase.audit`. A Rust package of the server adds each of its
+     * registries as a member, in its own declaration file (interface merging), with the type of the value of a data
+     * registry or the function type of a function registry (`RegistryFunction`).
+     */
+    export interface Registries {
+        /** The audit log of records (`AuditDecl`). */
+        'ferrobase.audit': AuditDecl
+    }
 
     /** The context of a function entry of a registry. */
     export interface RegistryContext {
@@ -705,7 +743,7 @@ declare module 'ferrobase:server' {
         /** The user that the server acts for, or null. */
         readonly user: Caller | null
         /** Full authority, as in an `after` hook. */
-        readonly db: Db
+        readonly db: AdminDb
         /** `db.as(user)`: the rules of `user`. Null when `user` is null. */
         readonly as: UserDb | null
     }
@@ -964,7 +1002,7 @@ declare module 'ferrobase:server' {
     }
 
     /** The database with full authority. */
-    export const db: Db
+    export const db: AdminDb
 
     /**
      * True when the rules let `user` do `operation` on `record`. For `'update'`, `set` is the changed fields.

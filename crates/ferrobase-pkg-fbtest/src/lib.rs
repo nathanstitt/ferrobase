@@ -39,8 +39,8 @@ use ferrobase_packages::offboard::OffboardContext;
 use ferrobase_packages::package_rpc::RustFunction;
 use ferrobase_packages::peer_handles::PackageHandles;
 use ferrobase_packages::rust::{
-    CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl, SettingsDecl,
-    WrappedTable,
+    AuditDecl, CapabilitiesDecl, ClientDecl, EmbeddedMigration, HelpTokenDecl, KeyDecl, ListenerDecl, ListenerTls, NavDecl, PackageDecl,
+    SettingsDecl, WrappedTable,
 };
 use ferrobase_packages::rust_package::{PackageContext, PackageError, PackageFuture, PackageHandle, PackagePool, RustPackage, SeedContext};
 use ferrobase_packages::shared_path::SharedPath;
@@ -126,6 +126,8 @@ pub const DECL: PackageDecl = PackageDecl {
     // The nine test files that install `fbtest` need no companion (ruling 40 of plan 4e): `fbclient` has the client part.
     client: None,
     wrapped_tables: &[SEALED],
+    // The audit log tests change the title of an item (`crates/ferrobase/tests/audit.rs`).
+    audit: &[AuditDecl { collection: "items", fields: &["title"], parent: None }],
 };
 
 /// The wrapped table `_fbtest_sealed` (ruling 17 of plan mail-1b): each value is sealed with the package label `sealed`
@@ -157,6 +159,8 @@ pub const PUT_PROBE_DECL: PackageDecl = PackageDecl {
     client: None,
     // A probe has no private table, so it has no wrapped table.
     wrapped_tables: &[],
+    // A probe has no collection, so it records none.
+    audit: &[],
     ..DECL
 };
 
@@ -371,6 +375,7 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/write", axum::routing::post(data::write))
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
+            .route("/api/fbtest/data/find", get(data::find))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .route("/api/fbtest/param/{name}", get(param))

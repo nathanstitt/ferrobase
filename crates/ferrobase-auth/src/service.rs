@@ -105,6 +105,18 @@ pub enum Actor {
     },
 }
 
+impl Actor {
+    /// The actor kind of the audit rows of an op of this actor (design 4.3): `cli` for the control socket; `system` for
+    /// each other actor, also a superuser's admin op over HTTP, which writes through the same system write.
+    #[must_use]
+    pub fn audit_kind(&self) -> ferrobase_data::ActorKind {
+        match self {
+            Actor::Cli { .. } => ferrobase_data::ActorKind::Cli,
+            Actor::User { .. } | Actor::System | Actor::Package { .. } => ferrobase_data::ActorKind::System,
+        }
+    }
+}
+
 /// What a route keeps of the client of a request.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
@@ -835,8 +847,8 @@ impl Auth {
         (reached_rx, release_tx)
     }
 
-    /// Holds the next effect of a disable or a delete of a user between the close of the sockets and the write that
-    /// ends the sessions. The first value says that the effect reached that step; a send on the second releases it.
+    /// Holds the next effect of a user change (a disable, a delete, a role change, the loss of `superuser`, an app
+    /// password revoke) before its write; for a disable or a delete, after the close of the sockets. The first value says that the effect reached that step; a send on the second releases it.
     #[cfg(feature = "test-support")]
     pub fn hold_user_change_end(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (reached, reached_rx) = std::sync::mpsc::channel();

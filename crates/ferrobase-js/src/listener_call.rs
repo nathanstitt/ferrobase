@@ -389,7 +389,7 @@ impl Pool {
         let top = TopCall {
             target: TopTarget::Listener { name: entry.name.clone(), index: entry.index },
             input: context.to_string(),
-            origin: Origin { request_id: connection, caller: user, depth: 0, chain: Vec::new(), mark },
+            origin: Origin { mark, ..Origin::new(connection, user) },
             limit,
             job: None,
             route: Some(Arc::new(RouteChannels::for_listener(caller))),
