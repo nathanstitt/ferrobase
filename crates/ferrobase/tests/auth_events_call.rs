@@ -106,7 +106,7 @@ fn subjects(page: &Value) -> Vec<String> {
 /// is `forbidden`; a superuser reads each row; a superuser's API token is `forbidden`; a `user` outside the view is an
 /// empty page; a filter value that R48 refuses is `invalid_request`.
 #[tokio::test]
-async fn a_route_reads_the_audit_log_for_its_caller() {
+async fn a_route_reads_the_auth_event_log_for_its_caller() {
     let scene = Scene::start().await;
     let root = scene.auth.make_superuser().await;
     let manager = scene.auth.make_user("admin").await;

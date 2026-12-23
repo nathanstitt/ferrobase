@@ -48,6 +48,9 @@ platform_tools() {
 adb_any() { "$ADB" "$@" 8>&-; }
 adb_device() { adb_any -s "$DEVICE" "$@"; }
 
+# The window list of the device, for the system dialog check of lib/device-gate.sh (system_dialog_parse reads it).
+system_dialog_windows() { adb_device shell dumpsys window windows; }
+
 # The binary's runtime version (the string resource one_updates_runtime_version), or nothing when it is missing.
 binary_runtime_version() {
     [ -f "$BINARY" ] || return 0

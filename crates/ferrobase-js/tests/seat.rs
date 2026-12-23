@@ -522,7 +522,7 @@ fn a_session_with_no_runtime_keeps_the_seat_rules_and_fails_closed() {
     let session = server.pool.no_hooks_session();
     assert!(!session.table().seat.is_empty(), "the session keeps the seat rules");
     let origin = Origin::new("swap-race".to_string(), None);
-    let tx = server.db.transaction(origin, session).unwrap();
+    let tx = server.db.transaction_for(origin, ferrobase_data::HookAuthority::Full, session).unwrap();
     let set: Row = [("role".to_string(), text("member"))].into_iter().collect();
     let grant = Op::Update { collection: users(), id: ferrobase_data::RowId::from(test_id("g1")), set };
     match tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![grant] }) {

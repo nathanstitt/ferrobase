@@ -5,11 +5,11 @@
       Reads the lines of a `ferrobase serve` log (stderr, with RUST_LOG=info,ota=debug) from byte <from byte> on
       (the bytes that the server wrote since the step began; a part line at the offset is not read). An `ota` line is
       the debug line of each request below /ota/v1 (design 5c, Task 14):
-          <time> DEBUG ota: ota request path=<path> status=<status> length=<n>
+          <time> DEBUG ota: ota request path="<path>" status=<status> length=<n>
       Prints one line for each check (`  ok   <step>: ...` or `  FAIL <step>: ...`); exit 0 when all pass, 3 when
       one fails. Any other exit (a Python error exits 1, bad arguments 2) means that the checks were not all evaluated.
   ota-server-log.py --self-test
-      Checks a 6-line log text with each check kind, also failing ones. Prints `self-test ok`.
+      Checks an 8-line log text with each check kind, also failing ones. Prints `self-test ok`.
 
 Checks (a path regex is searched in the request path):
   count:<n>:<status>:<path regex>   exactly n `ota` lines have that status and a path that matches
@@ -22,7 +22,9 @@ import re
 import sys
 import tempfile
 
-OTA_LINE = re.compile(r' DEBUG ota: ota request path=(\S*) status=(\d{3}) length=\d+\s*$')
+# The server writes the path as one quoted field with `\\` and `\"` escapes (crates/ferrobase/src/log_format.rs).
+OTA_LINE = re.compile(r' DEBUG ota: ota request path="((?:[^"\\]|\\.)*)" status=(\d{3}) length=\d+\s*$')
+ESCAPE = re.compile(r'\\([\\"])')
 
 
 def read_lines(path, offset):
@@ -42,7 +44,7 @@ def ota_requests(lines):
     for line in lines:
         match = OTA_LINE.search(line)
         if match:
-            found.append((match.group(1), int(match.group(2))))
+            found.append((ESCAPE.sub(r'\1', match.group(1)), int(match.group(2))))
     return found
 
 
@@ -79,15 +81,20 @@ def run_checks(step, lines, checks, out):
 
 SAMPLE = (
     'old line before the step\n'
-    '2026-12-11T10:11:15.351574Z DEBUG ota: ota request path=/ota/v1/production/hbc-99/ios/0123/manifest.json'
+    '2026-12-11T10:11:15.351574Z DEBUG ota: ota request path="/ota/v1/production/hbc-99/ios/0123/manifest.json"'
     ' status=200 length=1745\n'
-    '2026-12-11T10:11:15.360000Z DEBUG ota: ota request path=/ota/v1/production/hbc-99/ios/0123/assets/AbC'
+    '2026-12-11T10:11:15.360000Z DEBUG ota: ota request path="/ota/v1/production/hbc-99/ios/0123/assets/AbC"'
     ' status=200 length=9\n'
     '2026-12-11T10:11:15.368816Z  WARN ferrobase::ota::http: a binary that does not fit code="update_app"\n'
-    '2026-12-11T10:11:15.368875Z DEBUG ota: ota request path=/ota/v1/production/hbc-99/ios/0123/manifest.json'
+    '2026-12-11T10:11:15.368875Z DEBUG ota: ota request path="/ota/v1/production/hbc-99/ios/0123/manifest.json"'
     ' status=426 length=234\n'
-    '2026-12-11T10:11:15.394972Z DEBUG ota: ota request path=/ota/v1/staging/hbc-99/ios/0123/manifest.json'
+    '2026-12-11T10:11:15.394972Z DEBUG ota: ota request path="/ota/v1/staging/hbc-99/ios/0123/manifest.json"'
     ' status=404 length=73\n'
+    '2026-12-11T10:11:15.395000Z DEBUG ota: ota request path="/ota/v1/production/hbc-99/ios/0123/assets/q\\"x"'
+    ' status=404 length=0\n'
+    # The old unquoted form: the server no longer writes it, so it is no `ota` line.
+    '2026-12-11T10:11:15.396000Z DEBUG ota: ota request path=/ota/v1/production/hbc-99/ios/0123/manifest.json'
+    ' status=418 length=0\n'
 )
 
 
@@ -102,7 +109,7 @@ def self_test():
             handle.write(SAMPLE)
         first = len(SAMPLE.split('\n', 1)[0]) + 1
         lines = read_lines(path, first)
-        if len(lines) != 5 or lines[0].find('manifest.json status=200') < 0:
+        if len(lines) != 7 or lines[0].find('manifest.json" status=200') < 0:
             fail(f'the lines after byte {first} are {lines!r}')
         # An offset inside the first line reads from the next line.
         if read_lines(path, 3) != lines:
@@ -120,6 +127,8 @@ def self_test():
             ('lines:1: WARN .*update_app', True),
             ('lines:1:old line', False),
             ('lines:0:old line', True),
+            ('some:404:/assets/q"x$', True),
+            ('some:418:', False),
         ]
         for check, want in cases:
             out = []

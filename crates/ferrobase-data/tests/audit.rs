@@ -320,7 +320,8 @@ fn a_raw_sql_update_writes_a_row() {
 #[test]
 fn a_transaction_of_server_code_writes_its_rows_at_its_commit() {
     let fx = open();
-    let tx = fx.db.transaction(alice_origin("audit-tx"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let tx =
+        crate::scripted::full_transaction(&fx.db, alice_origin("audit-tx"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
     for ops in [vec![insert("t1", "one")], vec![set("t1", "title", "two")]] {
         assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops }), TxReply::Written(_)));
     }

@@ -38,6 +38,9 @@ struct State {
     server_entries: Mutex<crate::ServerEntries>,
     /// The client parts of each package (ruling 2), set by the caller beside the server entries.
     client_packages: Mutex<crate::ClientPackages>,
+    /// The map of the imports between packages by npm name (plan package-imports), set by the caller beside the
+    /// client packages.
+    package_imports: Mutex<crate::PackageImports>,
 }
 
 impl Default for CompileWatch {
@@ -62,6 +65,7 @@ impl CompileWatch {
             slow: Mutex::default(),
             server_entries: Mutex::default(),
             client_packages: Mutex::default(),
+            package_imports: Mutex::default(),
         }))
     }
 
@@ -101,6 +105,25 @@ impl CompileWatch {
     #[must_use]
     pub fn client_packages(&self) -> crate::ClientPackages {
         self.0.client_packages.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// This watch, with the map of the imports between packages `imports` (see [`CompileWatch::set_package_imports`]).
+    #[must_use]
+    pub fn with_package_imports(self, imports: crate::PackageImports) -> Self {
+        self.set_package_imports(imports);
+        self
+    }
+
+    /// Replaces the map of the imports between packages. A build whose caller gives none knows no package by its npm
+    /// name. Every clone of the watch sees it; a build reads it when it starts.
+    pub fn set_package_imports(&self, imports: crate::PackageImports) {
+        *self.0.package_imports.lock().unwrap_or_else(PoisonError::into_inner) = imports;
+    }
+
+    /// The map of the imports between packages (see [`CompileWatch::set_package_imports`]).
+    #[must_use]
+    pub fn package_imports(&self) -> crate::PackageImports {
+        self.0.package_imports.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The time after which a compile is reported.

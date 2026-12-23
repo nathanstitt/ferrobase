@@ -952,6 +952,7 @@ fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    // The reversed list of the build starts with `drive`; the list of the app with `crm`.
     assert!(stderr.contains("[drive@") && stderr.contains("[crm@") && stderr.contains("build the app again"), "{stderr}");
 }
 

@@ -123,7 +123,7 @@ async function runRoute(entry, input) {
     const base = callerContext(entry.P, input.user)
     // The client address that the server computed by its rule; the route cannot change it.
     const client = clientOf(input)
-    // `ctx.auth.events` reads the audit log for the caller; Rust refuses it in a public route with no caller.
+    // `ctx.auth.events` reads the auth event log for the caller; Rust refuses it in a public route with no caller.
     // `ctx.limit` is `kv.limit` of the package (the same function object, ruling 6).
     const ctx = {
         user: base.user,

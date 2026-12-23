@@ -20,6 +20,11 @@ routes.get(
     { public: true }
 )
 
+// The value of the request header `x-test`, sent back in the answer header `x-echo`.
+routes.get('/echo', async (request) => new Response('echo', { headers: { 'x-echo': request.headers.get('x-test') ?? '' } }), {
+    public: true,
+})
+
 routes.get('/plain', async () => new Response('plain'), { public: true })
 
 routes.get('/cached', async () => new Response('cached', { headers: { 'cache-control': 'max-age=60' } }), { public: true })
