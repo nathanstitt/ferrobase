@@ -44,8 +44,13 @@ pub const MAX_IDLE_READERS_KEY: &str = "storage.maxIdleReaders";
 /// The most database readers that [`READERS_KEY`] and [`MAX_IDLE_READERS_KEY`] take.
 pub const MAX_READERS: u64 = 256;
 
+/// The name that the DNS proof of a custom name of the org points to (plan 9-3, Q9): only the supervisor of a shard sets
+/// it, in the `set` of the open, and a Rust package reads it with `PackageContext::verify_name`.
+pub const VERIFY_NAME_KEY: &str = "supervisor.verifyName";
+
 /// The keys of `serve` that are not server code and not auth, each one a deployment value (env, flag or file).
 pub const SERVE_KEYS: &[KeySpec] = &[
+    key(VERIFY_NAME_KEY),
     shard_key("http.port"),
     key("http.sourceMaps"),
     KeySpec { key: "http.allowOrigin", place: Place::Deployment, repeat: true, level: Level::Org },

@@ -80,15 +80,19 @@ impl Org {
     }
 
     fn request(&self) -> OpenRequest {
-        let body = json!({
+        OpenRequest::from_body(serde_json::from_value(self.request_body()).unwrap()).unwrap()
+    }
+
+    /// The JSON body of the open of the org.
+    fn request_body(&self) -> Value {
+        json!({
             "org": self.name,
             "appDir": shared().app.path(),
             "data": self.data.path(),
             "prebuilt": shared().prebuilt.path(),
             "set": {"http.publicUrl": PUBLIC_URL, "pkg.fbtest.greeting": self.greeting},
             "envFile": self.supervisor.path().join("supervisor.env"),
-        });
-        OpenRequest::from_body(serde_json::from_value(body).unwrap()).unwrap()
+        })
     }
 }
 
@@ -538,5 +542,28 @@ async fn events_reach_the_long_poll_once() {
     assert_eq!(answer_of(guarded("the second poll of acme", again).await.unwrap()), none, "acme gets no event of beta, none again");
     let of_beta = answer_of(guarded("the poll of beta", waiting(beta.org())).await.unwrap());
     assert_eq!(of_beta, json!({"events": [event("beta.example")], "dropped": false}));
+    harness.stop().await;
+}
+
+/// Plan 9-3, Q9: the router sets the core key `supervisor.verifyName` in the `set` of an open, and a Rust package of the
+/// org reads it with `PackageContext::verify_name` (the value that the DNS records of a custom name must hold). The twin:
+/// an org whose open has no such key gives no value. Mutation: a context that does not take the value gives `null` for
+/// `acme`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_name_reaches_the_package() {
+    let harness = Harness::new();
+    let acme = Org::new("acme", true);
+    let mut body = acme.request_body();
+    body["set"]["supervisor.verifyName"] = json!("acme.example.test");
+    let request = OpenRequest::from_body(serde_json::from_value(body).unwrap()).unwrap();
+    let opened = guarded("the open", harness.shard.open(request)).await;
+    assert!(opened.is_ok(), "an open with supervisor.verifyName in its set: {opened:?}");
+    let acme_app = harness.shard.app(&acme.org()).unwrap();
+    let beta = Org::new("beta", true);
+    let beta_app = harness.open(&beta).await;
+    for (app, expected) in [(acme_app, json!("acme.example.test")), (beta_app, Value::Null)] {
+        let (status, answer) = json_of(app.serve(json_request("GET", "/api/fbtest/verify-name", &[], None)).await).await;
+        assert_eq!((status, answer), (200, json!({ "verifyName": expected })));
+    }
     harness.stop().await;
 }

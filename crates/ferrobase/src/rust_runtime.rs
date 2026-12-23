@@ -12,7 +12,7 @@ use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::service::Auth;
-use ferrobase_config::{Layers, Registry};
+use ferrobase_config::{Layers, Raw, Registry};
 use ferrobase_convert::service::{BackgroundGate, Convert};
 use ferrobase_data::files::Files;
 use ferrobase_data::package_scope::{PackageDb, PackageScope};
@@ -885,6 +885,11 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
     } = start;
     let mut doors = BTreeMap::new();
     let access = Arc::new(app.access()?);
+    // Plan 9-3, Q9: the name that the DNS proof of a custom name points to, which only the supervisor sets.
+    let verify_name = match layers.raw(registry, crate::serve_settings::VERIFY_NAME_KEY) {
+        Some((Raw::Texts(texts), _)) => texts.into_iter().next(),
+        _ => None,
+    };
     // The names of the functions and the channels are checked before any package starts (rulings 17 and 20 of plan 2d-2),
     // for each installed package, active or not: a wrong name or option stops the start with nothing to stop.
     let mut declared: BTreeMap<PackageName, Vec<RustFunction>> = BTreeMap::new();
@@ -981,7 +986,8 @@ pub async fn start_rust_packages(start: RustStart<'_>) -> anyhow::Result<RustRun
             })
             .with_bound(bound)
             .with_channels(PackageChannels::new(package.name.clone(), publisher.clone(), &own_channels))
-            .with_convert(PackageConvert::new(convert.clone(), convert_background.clone()));
+            .with_convert(PackageConvert::new(convert.clone(), convert_background.clone()))
+            .with_verify_name(verify_name.clone());
             let context = match &tls {
                 Some(tls) => context.with_tls(PackageTls::new(package.name.clone(), Arc::clone(tls))),
                 None => context,
