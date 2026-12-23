@@ -12,8 +12,8 @@ const fixture = join(import.meta.dirname, 'fixture')
 // `reset-never` have one worker each, so that their two files run in order on one server. `trace-check` reads the trace
 // that `trace-probe`, its dependency, records of a failing spec: the trace holds no control token.
 // Flashwright's default order `longest-first` starts the files that took longest in the previous run first, so the second
-// file of `reset-file` or `reset-never` can run before the first one, on another server (seen: reset-file/2.spec.ts
-// before 1.spec.ts). `file` is Playwright's order, which these projects need. Stock Playwright has no `testOrder` and
+// file of `reset-file` or `reset-never` can run before the first one (seen: reset-file/2.spec.ts ran before 1.spec.ts, so
+// its mark was not set). `file` is Playwright's order, which these projects need. Stock Playwright has no `testOrder` and
 // ignores it; a spread, so that the types of stock Playwright (e2e/stock) accept the config.
 const fileOrder = { testOrder: 'file' as const }
 

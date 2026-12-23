@@ -56,7 +56,7 @@ test('Ann sees her notes', async ({ page, signInPage }) => {
 | `app` | `FERROBASE_APP` | The app directory. Use an absolute path. |
 | `env` | the setting `seed.env`, else `test` | The seed environment (`--env`). |
 | `settings` | none | Settings of the server, each one as `--set <key>=<value>`. A link template can start with `{origin}`. |
-| `reset` | `test` | `test`: the server goes back to its seed before each test. `file`: before the first test of each file. `never`: no reset. |
+| `reset` | `test` | `test`: the server goes back to its seed before each test. `file`: before the first test of each file. `never`: no reset. Under Flashwright with more than one worker, the default `testOrder: 'longest-first'` can run files out of order. Do not rely on file order with `reset: 'file'` or `'never'`, or set `testOrder: 'file'`. |
 | `binary` | `FERROBASE_BIN`, else `ferrobase` on the PATH | The `ferrobase` binary. |
 | `browserClock` | `server` | `server`: `signInPage` and `newContext` set the browser clock of their context to the time of the server. `real`: they leave it. See "The clocks". |
 
@@ -102,7 +102,12 @@ A run builds one app: the global setup refuses projects with two apps or two bin
 
 `newContext()` always makes a new context and closes it at the end of the test. The built-in `page` is the page of your Playwright, with its isolation.
 
-Flashwright's default `isolation: 'recycled'` (Chromium only) keeps one browser context for each worker and gives each test a new tab in it, after a reset. `e2e/fixture/isolation.spec.ts` proves that the next test of the worker gets none of these states of the earlier test: cookie, localStorage, sessionStorage, IndexedDB, Cache Storage, service worker, permission, viewport, context route, init script, extra HTTP header, offline and the Playwright fake clock. It runs under Flashwright and under stock Playwright. No state of this list needs `isolation: 'strict'`. A state that is not in the list is not proven. Under 'recycled', the tabs of a context share one renderer process (`--renderer-process-limit=1`), so a crash of one tab ends the others too.
+Flashwright's default `isolation: 'recycled'` (Chromium only) keeps one browser context for each worker and gives each test a new tab in it, after a reset. `e2e/fixture/isolation.spec.ts` proves that the next test of the worker gets none of these states of the earlier test: cookie, localStorage, sessionStorage, IndexedDB, Cache Storage, service worker, permission, viewport, context route, init script, extra HTTP header, offline and the Playwright fake clock (a fixed time, and a clock installed with no time). It runs under Flashwright and under stock Playwright. No state of this list needs `isolation: 'strict'`. A state that is not in the list is not proven. Known gaps:
+
+- Flashwright resets these states, but no guard proves it: the HTTP cache, the geolocation value, network throttling and HTTP credentials.
+- Flashwright does not reset these states: the storage of an origin that no frame of the test visited, the state of the whole renderer process (for example the memory cache of Blink), and a SharedWorker until its last page closes.
+
+Under 'recycled', the tabs of a context share one renderer process (`--renderer-process-limit=1`), so a crash of one tab ends the others too.
 
 ## No orphans
 
