@@ -268,8 +268,9 @@ impl WatchControl for Roots {
 
 impl WatcherSource {
     /// Watches `roots.app`, each `roots.linked` directory and each `roots.companions` directory with everything below.
-    /// Not watched: `node_modules`, `.git`, `.ferrobase`, `ios`, `android` and `.expo` directly below each root, each
-    /// directory of `roots.ignored`, and each directory that holds a `CACHEDIR.TAG`. The control that goes with the source adds and removes roots later (ruling 17).
+    /// Not watched: at any depth, `node_modules`, `.git` and `.ferrobase`; directly below each root, `ios`, `android`
+    /// and `.expo`; each directory of `roots.ignored`; and each directory that holds a `CACHEDIR.TAG`. The control that
+    /// goes with the source adds and removes roots later (ruling 17).
     ///
     /// `poll` uses polling in place of the events of the operating system (for a file system that gives no events).
     ///
@@ -1230,7 +1231,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_burst_of_new_files_is_near_linear() {
-        const FILES: usize = 20_000;
+        // 2,500 known and 2,500 new files: a pass over all the known files for each new file reads more than 6 million
+        // paths, far above the bound of 10,000.
+        const FILES: usize = 2_500;
         let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         write_many(&root, "src", FILES);
@@ -1250,8 +1253,10 @@ mod tests {
     /// files below it, not every known file, for each such event (G40).
     #[test]
     fn deletes_of_paths_that_exist_again_visit_only_the_files_below_them() {
-        const FILES: usize = 20_000;
-        const AGAIN: usize = 2_000;
+        // 5,000 known files and 1,000 deletes: a pass over all the known files for each delete reads 5 million paths, far
+        // above the bound of 4,000.
+        const FILES: usize = 4_000;
+        const AGAIN: usize = 1_000;
         let dir = ferrobase_testlog::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         write_many(&root, "src", FILES);

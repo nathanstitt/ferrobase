@@ -531,7 +531,9 @@ fn a_second_signal_exits_at_once_and_the_stop_closes_the_listener_first() {
 /// G40 (ruling 6 of the plan dev-fixes): a long turn of the loop does not stop new connections. The hook
 /// `FERROBASE_TEST_DEV_HOLD_BATCH_ON_STDIN` holds the batch turn of a write on the thread of the loop with a blocking
 /// wait, as a long synchronous merge does. A GET on a new connection must get its answer while the turn is held. The
-/// release (a line on stdin, then the end of stdin, so that no later batch is held) gives the `built` event.
+/// release (a line on stdin, then the end of stdin, so that no later batch is held) gives the `built` event. The test
+/// needs the multi-thread runtime with 2 or more workers (a machine with 2 or more CPUs): the hold blocks one worker,
+/// as a long synchronous turn does, and a listener task must run on another.
 #[test]
 fn the_server_answers_while_a_batch_turn_is_held() {
     let (_dir, app, data) = dev_copy();

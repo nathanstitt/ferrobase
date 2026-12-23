@@ -182,6 +182,14 @@ mod tests {
         // A known file keeps its own `Delete`; a path with nothing known below it stays as it is.
         assert_eq!(merge(vec![vec![change("/app/main.ts", Delete)]], &known), [change("/app/main.ts", Delete)]);
         assert_eq!(merge(vec![vec![change("/app/gen", Delete)]], &known), [change("/app/gen", Delete)]);
+        // A sibling whose name starts with the directory's name is not below it: `lib.d` and `lib-x.ts` sort between
+        // `lib` and `lib/` as strings, but `Path` sorts by component, so the range below `lib` stops before them.
+        let siblings: BTreeSet<PathBuf> =
+            ["/app/lib.d/x.ts", "/app/lib-x.ts", "/app/lib/a.ts", "/app/lib/b/c.ts"].map(PathBuf::from).into();
+        assert_eq!(
+            merge(vec![vec![change("/app/lib", Delete)]], &siblings),
+            [change("/app/lib/a.ts", Delete), change("/app/lib/b/c.ts", Delete)]
+        );
     }
 
     /// A native build deletes and writes tens of thousands of files in one batch (G40). The merge reads each path below a

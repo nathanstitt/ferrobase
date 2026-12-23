@@ -300,6 +300,8 @@ pub(crate) fn dev_hold_write_on_stdin() -> Option<std::sync::mpsc::Sender<Backen
 /// With the variable set: the batch turn of the loop of `ferrobase dev` waits for a line on stdin (or the end of stdin).
 /// The wait is a blocking read on the thread of the loop, as a long synchronous step of a turn is. The hook logs
 /// `test hook: the batch turn is held` first. After the end of stdin, no batch waits. Without the variable: nothing.
+/// The hold blocks one worker of the runtime, as a long synchronous turn does. So a test of it needs the multi-thread
+/// runtime with 2 or more workers (`Runtime::new` gives one for each CPU): with one worker, no listener can run.
 pub(crate) fn hold_batch_on_stdin() {
     if std::env::var_os(DEV_HOLD_BATCH_ON_STDIN).is_none() {
         return;
