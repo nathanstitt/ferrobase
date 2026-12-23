@@ -161,6 +161,9 @@ pub(crate) fn check_actor(conn: &Connection, actor: &AuditActor) -> Result<(), W
 /// The short name of the built-in collection of the audit log.
 pub const AUDIT_COLLECTION: &str = "audit";
 
+/// The `op` of an event row of a package (the other ops are those of a record row: `create`, `update`, `delete`).
+pub const AUDIT_EVENT_OP: &str = "event";
+
 /// True when `name` is the built-in collection `audit`.
 #[must_use]
 pub fn is_audit(name: &CollectionName) -> bool {
@@ -269,24 +272,26 @@ pub(crate) fn read_only_layer() -> crate::authorizer::Layer {
 }
 
 /// The statement of one step of the age cut of the retention trim (design 6): at most `?2` rows older than `?1` (ms),
-/// oldest first, found through the index on `at`. The table is a constant.
+/// oldest first, found through the index on (`at`, `_seq`), which gives that order with no sort. An event row (no
+/// record) goes by age as a record row does. The table is a constant.
 const TRIM_AGE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
-    SELECT \"id\" FROM \"audit\" WHERE \"at\" < ?1 ORDER BY \"at\" LIMIT ?2
+    SELECT \"id\" FROM \"audit\" WHERE \"at\" < ?1 ORDER BY \"at\", \"_seq\" LIMIT ?2
 )";
 
 /// The page of the per-record cap (design 6): at most `?3` rows after the watermark (`?1`, `?2`), in the order of
-/// (`_seq`, rowid), through the index on `_seq`. Only the (collection, record) of a row is read. The table is a constant.
+/// (`_seq`, rowid), through the index on `_seq`. Only the (collection, record) of a row is read; an event row can have
+/// null in either, and the cap skips it (it is not a row of a record). The table is a constant.
 const CAP_PAGE: &str = "SELECT \"_seq\", rowid, \"collection\", \"record\" FROM \"audit\"
     WHERE \"_seq\" > ?1 OR (\"_seq\" = ?1 AND rowid > ?2) ORDER BY \"_seq\", rowid LIMIT ?3";
 
 /// The rows of one record, through the index range on (collection, record, at). The table is a constant.
 const CAP_COUNT: &str = "SELECT count(*) FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2";
 
-/// At most `?3` rows of one record past its newest `?4`, newest by `at` and then `id`, newest of them first. The table is
-/// a constant.
+/// At most `?3` rows of one record past its newest `?4`, newest by `at`, then `_seq` (the ids of one ms have no order),
+/// then `id`, newest of them first. The table is a constant.
 const CAP_DELETE: &str = "DELETE FROM \"audit\" WHERE \"id\" IN (
     SELECT \"id\" FROM \"audit\" WHERE \"collection\" = ?1 AND \"record\" = ?2
-    ORDER BY \"at\" DESC, \"id\" DESC LIMIT ?3 OFFSET ?4
+    ORDER BY \"at\" DESC, \"_seq\" DESC, \"id\" DESC LIMIT ?3 OFFSET ?4
 )";
 
 /// The place in the order of (`_seq`, rowid) of `audit` up to which the per-record cap has checked each record. The
@@ -359,7 +364,7 @@ fn cap_step(tx: &rusqlite::Transaction<'_>, after: Watermark, keep: u32, limit: 
     let mut page = tx.prepare(CAP_PAGE)?;
     let rows = page
         .query_map(rusqlite::params![after.seq, after.rowid, limit], |row| {
-            Ok((Watermark { seq: row.get(0)?, rowid: row.get(1)? }, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            Ok((Watermark { seq: row.get(0)?, rowid: row.get(1)? }, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(page);
@@ -368,6 +373,9 @@ fn cap_step(tx: &rusqlite::Transaction<'_>, after: Watermark, keep: u32, limit: 
     let mut seen = BTreeSet::new();
     let mut count = tx.prepare(CAP_COUNT)?;
     for (_, collection, record) in &rows {
+        // An event row with no collection or no record is not a row of a record: no cap counts it. It still moves the
+        // watermark (the page is read in full), and the age cut removes it.
+        let (Some(collection), Some(record)) = (collection, record) else { continue };
         if !seen.insert((collection.as_str(), record.as_str())) {
             continue;
         }
@@ -722,3 +730,7 @@ fn recorded(value: &Value) -> Result<serde_json::Value, WriteError> {
     let bytes = json.to_string().len();
     Ok(if bytes > MAX_VALUE_BYTES { serde_json::json!({ "_truncated": bytes }) } else { json })
 }
+
+#[cfg(test)]
+#[path = "audit_tests.rs"]
+mod tests;

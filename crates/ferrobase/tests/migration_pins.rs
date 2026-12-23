@@ -16,8 +16,10 @@ const CORE: [(&str, &str); 8] = [
     ("0006_app_passwords.sql", "ee3b894c3cd02bd24bae4a3ba7806b53c3b0c8f603d65d082e2660532de47f70"),
     // user-deleted-state: the column users.deleted (spec 1c, section 6a).
     ("0007_users_deleted.sql", "dd74bf08ca92ef2140873b68588e257eaeaf9d0a8ef97feb42528786f075e14d"),
-    // audit-core: the core collection audit.
-    ("0008_audit.sql", "cbc88dc1601e6a6a30e58b6f0fa8fead77c012e070fef5ab4ab7d6b18f28ab9e"),
+    // audit-core: the core collection audit. audit-read edited it in place (ruling R-S1: the op `event`, the columns
+    // `kind`, `detail` and `package`, a null `collection`, `record` and `changes`, and the (`at`, `_seq`) indexes). 0008
+    // is not released yet, so this pin can change; a dev database that applied the old 0008 must be made again.
+    ("0008_audit.sql", "32a7f4f56bf41fff7918b4b0089a6f117a4ef912441a8cd146ec1e21b31972a8"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

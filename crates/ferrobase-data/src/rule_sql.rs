@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    audit::{AuditReaders, is_audit},
+    audit::{AUDIT_EVENT_OP, AuditReaders, is_audit},
     expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, PackageName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, ThroughOperand, UserValue, cannot_be_null},
@@ -419,6 +419,10 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
 ///   of the user and the JSON list of the roles bound. It reads no record, so it covers a deleted record with no parent.
 ///   An empty list gives no such branch.
 ///
+/// The record branch and the parent branch also have `(<op> COLLATE BINARY IS NOT ?)` with `event` bound
+/// ([`not_event`]): the readers of a record do not read an event that names it. The superuser branch and the manager
+/// branch read events too.
+///
 /// The address of `c` is a bound value. Each table name comes from a validated collection name, as in `exists_sql`. The
 /// rules on `t` take their `exists` aliases from the same counter as the rest of the rule, so no alias appears twice. The
 /// branches fail closed: a collection that the schema lacks, or whose rule does not compile (its record branch and its
@@ -449,7 +453,7 @@ fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
             branches.push(joined(vec![same(), manager_sql(context.user, list)], " AND ").wrapped());
         }
         let Some(own) = target_sql(context, collection, "record", next) else { continue };
-        branches.push(joined(vec![same(), own], " AND ").wrapped());
+        branches.push(joined(vec![same(), not_event(context.columns), own], " AND ").wrapped());
         let Some(parent) = &entry.parent else { continue };
         let target =
             context.schema.collections.get(collection).and_then(|c| c.fields.get(parent)).and_then(|field| match &field.field_type {
@@ -471,12 +475,19 @@ fn audit_target_sql(context: &Context<'_>, next: &mut usize) -> Sql {
             ),
             record.params,
         );
-        branches.push(joined(vec![same(), gone, parent_rule], " AND ").wrapped());
+        branches.push(joined(vec![same(), not_event(context.columns), gone, parent_rule], " AND ").wrapped());
     }
     if branches.is_empty() {
         return Sql::new("(0)", vec![]);
     }
     joined(branches, " OR ").wrapped()
+}
+
+/// `(<op> COLLATE BINARY IS NOT ?)` with `event` bound: the row is a record row, not an event. An event of a package
+/// can name a record, but the record's readers do not read it; only a superuser and a manager branch do.
+fn not_event(columns: &Columns<'_>) -> Sql {
+    let op = columns.field("op");
+    Sql::new(format!("({} COLLATE BINARY IS NOT ?)", op.text), [op.params, vec![Scalar::Text(AUDIT_EVENT_OP.to_string())]].concat())
 }
 
 /// The roles of a manager as one JSON list for a bound `json_each`; `None` for no role (no manager branch).

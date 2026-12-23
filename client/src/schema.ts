@@ -488,6 +488,10 @@ export function file<O extends FileOptions = {}>(options?: O): FieldSpec<string,
 declare const fieldsType: unique symbol
 
 export interface IndexDefinition {
+    /**
+     * The fields, in index order. A plain index of two or more fields can end with `id` or with `_seq` (the sequence
+     * number of the commit), so that the rows with equal values of the other fields read in that order.
+     */
     fields: string[]
     unique?: boolean
 }
@@ -1434,9 +1438,10 @@ function managersOnly(): RuleExpr {
  * `audit` is the record audit log: one row for each change of a record of a collection that a package registers, with
  * the time of the commit (`at`), the operation, the collection address, the record id, the value of the registered
  * parent field, the actor (`actor_kind`, and the user id for `user`) and the old and the new value of each registered
- * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. Its read rule is `auditTarget()`:
- * a user reads the rows of each record that the user reads, and a superuser reads each row. A `sub` or an aggregate on it
- * needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
+ * field that changed (`changes`: `{ "<field>": [old, new] }`). A row with the op `event` is an event of a package: it
+ * has `kind`, `detail` and `package`, and no `changes`; its `collection` and `record` can be null. Only the server
+ * writes it. Its read rule is `auditTarget()`: a user reads the record rows (not the events) of each record that the user reads, and a
+ * superuser reads each row. A `sub` or an aggregate on it needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
  */
 export const ferrobaseTables: {
     readonly users: CollectionDefinition<
@@ -1479,13 +1484,16 @@ export const ferrobaseTables: {
     readonly audit: CollectionDefinition<
         {
             at: FieldSpec<number, true, false, 'ordered'>
-            op: FieldSpec<'create' | 'update' | 'delete', true, false, 'equality'>
-            collection: TextSpec<true, false>
-            record: TextSpec<true, false>
+            op: FieldSpec<'create' | 'update' | 'delete' | 'event', true, false, 'equality'>
+            collection: TextSpec<false, false>
+            record: TextSpec<false, false>
             parent: TextSpec<false, false>
             actor_kind: FieldSpec<'user' | 'system' | 'cli' | 'job', true, false, 'equality'>
             actor: TextSpec<false, false>
-            changes: FieldSpec<Record<string, [unknown, unknown]>, true, false, 'json'>
+            changes: FieldSpec<Record<string, [unknown, unknown]>, false, false, 'json'>
+            kind: TextSpec<false, false>
+            detail: FieldSpec<unknown, false, false, 'json'>
+            package: TextSpec<false, false>
         },
         never,
         never,
@@ -1557,19 +1565,32 @@ export const ferrobaseTables: {
     audit: collection({
         fields: {
             at: date({ required: true }),
-            op: enumOf(['create', 'update', 'delete'], { required: true }),
-            collection: text({ required: true }),
-            record: text({ required: true }),
+            op: enumOf(['create', 'update', 'delete', 'event'], { required: true }),
+            // Null for an event of no collection, and for the record of an event.
+            collection: text(),
+            record: text(),
             parent: text(),
             actor_kind: enumOf(['user', 'system', 'cli', 'job'], { required: true }),
             actor: text(),
-            changes: json<Record<string, [unknown, unknown]>>({ required: true }),
+            // A record row has `changes`; an event has `kind`, `detail` and `package` in its place.
+            changes: json<Record<string, [unknown, unknown]>>(),
+            kind: text(),
+            detail: json(),
+            package: text(),
         },
         // A user reads the rows of each record that the user reads (a superuser: each row). No client writes a row: the
         // server does.
         rules: { read: () => auditTarget() },
-        // The history of one record, the history under one parent, and the trim by age.
-        indexes: [{ fields: ['collection', 'record', 'at'] }, { fields: ['collection', 'parent', 'at'] }, { fields: ['at'] }],
+        // The history of one record, the history under one parent, the newest rows first (also the trim by age), the
+        // newest rows of one collection, and the newest rows of one actor. The pages read in (`at`, `_seq`, `id`) order:
+        // the ids of one ms have no order, and the rows of one commit share `_seq`.
+        indexes: [
+            { fields: ['collection', 'record', 'at'] },
+            { fields: ['collection', 'parent', 'at'] },
+            { fields: ['at', '_seq'] },
+            { fields: ['collection', 'at', '_seq'] },
+            { fields: ['actor', 'at', '_seq'] },
+        ],
     }),
 })
 
