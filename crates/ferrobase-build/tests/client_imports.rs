@@ -1177,6 +1177,20 @@ async fn a_plain_import_of_an_absent_optional_peer_is_refused() {
     }
 }
 
+/// Spec 14.4.3 and 14.4.5: the shell imports a package of `optionalPackages` with `?optional` only, also when it is
+/// installed, so the shell never depends on it in silence.
+#[tokio::test]
+async fn a_plain_shell_import_of_an_installed_optional_package_is_refused() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "app/index.tsx", "import { used } from '@t/cal/api'\nexport default function Page() { return used() }\n");
+        let (client, imports) = optional_cal(root, "export default function E() { return 'E' }\n", true, true, &[("cal", "@t/cal")]);
+        let Err(errors) = run_with(mode, root, client, imports, "").await else { panic!("{mode:?}: the shell took the import") };
+        assert_first(mode, &errors, "package_import_optional", &["app/index.tsx", "@t/cal/api"]);
+    }
+}
+
 /// Review item 4: a `?optional` import of a package that is no peer, of a required peer, and from a package file that
 /// the map does not know is `package_import_unknown`; a relative path or a link with `?optional` stays refused.
 #[tokio::test]

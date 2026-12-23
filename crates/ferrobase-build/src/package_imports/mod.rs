@@ -658,6 +658,11 @@ mod tests {
         check(&with_shell, shell, "@t/gone/x?optional", Side::Client, &Want::Absent);
         check(&with_shell, shell, "@t/lone/x?optional", Side::Client, &Want::Code("package_import_unknown"));
         check(&with_shell, shell, "@t/notes/forms", Side::Client, &Want::No);
+        // A package of `optionalPackages` is imported with `?optional` only, also when it is installed.
+        for side in [Side::Client, Side::Server] {
+            check(&with_shell, shell, "@t/cal/api", side, &Want::Code("package_import_optional"));
+            check(&with_shell, shell, "@t/gone/x", side, &Want::Code("package_import_optional"));
+        }
 
         // Review Focus 4: an installed optional peer with no `peerSources` entry is unknown.
         let twin = PackageImports::new(the_set(&[("gone", "@t/gone")]), BTreeMap::new()).unwrap();
