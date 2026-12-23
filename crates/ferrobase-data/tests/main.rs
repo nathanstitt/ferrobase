@@ -30,6 +30,7 @@ mod two_valued;
 mod aggregate;
 mod aggregate_differential;
 mod audit;
+mod audit_read;
 mod audit_registration;
 mod auth_scope;
 mod authority;

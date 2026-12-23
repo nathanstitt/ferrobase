@@ -325,6 +325,16 @@ export function exists<F extends FieldMap, J extends FieldMap>(
     return node
 }
 
+/**
+ * The read rule of the built-in collection `audit` (`{"_auditTarget": {}}`): a superuser reads each row, and another user
+ * reads the rows of a record that the user reads now, under the read rule of its collection; for a deleted record with a
+ * registered parent, the parent row under the read rule of the parent's collection. The server compiles it from the
+ * registrations of the audit log, and refuses it in any other rule.
+ */
+export function auditTarget(): Filter {
+    return made({ auditTarget: {} })
+}
+
 /** A proxy over the fields of `fields` whose references have the owner `owner`; an unknown name throws. */
 function otherProxy(fields: FieldMap, owner: object, condition: string, collection: string): object {
     const names = new Set(['id', ...Object.keys(fields)])
@@ -679,6 +689,12 @@ function finishRule(walk: RuleWalk, expr: RuleTree): RuleTree {
         }
         return { in: [finishRule(walk, field), each(list)] }
     }
+    if ('auditTarget' in expr) {
+        if (walk.fieldRule) {
+            fail('uses auditTarget; a field rule cannot use auditTarget')
+        }
+        return { auditTarget: {} }
+    }
     if ('exists' in expr) {
         if (walk.fieldRule) {
             fail('uses exists; a field rule cannot use exists')
@@ -843,6 +859,9 @@ function ruleFields(expr: RuleTree): string[] {
     }
     if ('exists' in expr) {
         return [...expr.exists.where, ...(expr.exists.through?.where ?? [])].flatMap(([, value]) => ruleFields(value))
+    }
+    if ('auditTarget' in expr) {
+        return []
     }
     const [, operands] = Object.entries(expr)[0] as [string, RuleTree[]]
     return operands.flatMap(ruleFields)
@@ -1208,6 +1227,9 @@ function filterCondition(handle: CollectionHandle, expr: RuleTree, negated = fal
     if ('exists' in expr) {
         throw unsupportedInFilter('exists')
     }
+    if ('auditTarget' in expr) {
+        throw unsupportedInFilter('auditTarget')
+    }
     if ('and' in expr) {
         return { and: Array.from(expr.and, (item) => filterCondition(handle, item, negated)) }
     }
@@ -1408,7 +1430,9 @@ function managersOnly(): RuleExpr {
  * `audit` is the record audit log: one row for each change of a record of a collection that a package registers, with
  * the time of the commit (`at`), the operation, the collection address, the record id, the value of the registered
  * parent field, the actor (`actor_kind`, and the user id for `user`) and the old and the new value of each registered
- * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. No client reads it yet.
+ * field that changed (`changes`: `{ "<field>": [old, new] }`). Only the server writes it. Its read rule is `auditTarget()`:
+ * a user reads the rows of each record that the user reads, and a superuser reads each row. A `sub` or an aggregate on it
+ * needs `collection` `eq` a collection address in its `where` (`audit_collection_required`).
  */
 export const ferrobaseTables: {
     readonly users: CollectionDefinition<
@@ -1535,8 +1559,9 @@ export const ferrobaseTables: {
             actor: text(),
             changes: json<Record<string, [unknown, unknown]>>({ required: true }),
         },
-        // No client reads a row yet: an `or` of no parts is false. No client writes a row: the server does.
-        rules: { read: () => or() },
+        // A user reads the rows of each record that the user reads (a superuser: each row). No client writes a row: the
+        // server does.
+        rules: { read: () => auditTarget() },
         // The history of one record, the history under one parent, and the trim by age.
         indexes: [{ fields: ['collection', 'record', 'at'] }, { fields: ['collection', 'parent', 'at'] }, { fields: ['at'] }],
     }),

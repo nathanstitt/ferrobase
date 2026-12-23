@@ -1190,7 +1190,7 @@ pub const PACKAGE: &str = "notes";
 /// `user_groups` and `group_members`, `app_passwords`, and `audit`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them. The private fields' rules and the group write rules keep the marker
 /// `$managerRoles` (no role equals it), so the test server has no manager roles and no group writer.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_or":[]},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},"user_groups":{"fields":{"name":{"type":"text","required":true},"description":{"type":"text","required":false}},"indexes":[{"fields":["name"],"unique":true}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"group_members":{"fields":{"group_id":{"type":"relation","target":"user_groups","onDelete":"cascade","required":true},"user":{"type":"relation","target":"users","onDelete":"cascade","required":true}},"indexes":[{"fields":["group_id","user"],"unique":true},{"fields":["user"],"unique":false}],"rules":{"read":{"_user":{"role":{"_neq":"guest"}}},"create":{"_user":{"role":{"_in":["$managerRoles"]}}},"update":{"_user":{"role":{"_in":["$managerRoles"]}}},"delete":{"_user":{"role":{"_in":["$managerRoles"]}}}}},"app_passwords":{"fields":{"user":{"type":"relation","target":"users","onDelete":"cascade","required":true},"name":{"type":"text","required":true},"scopes":{"type":"text","required":true},"created":{"type":"date","required":true},"last_used":{"type":"date","required":false}},"indexes":[{"fields":["user"],"unique":false}],"rules":{"read":{"user":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":{"user":{"_eq":{"_user":"id"}}}}},"audit":{"fields":{"at":{"type":"date","required":true},"op":{"type":"enum","values":["create","update","delete"],"required":true},"collection":{"type":"text","required":true},"record":{"type":"text","required":true},"parent":{"type":"text","required":false},"actor_kind":{"type":"enum","values":["user","system","cli","job"],"required":true},"actor":{"type":"text","required":false},"changes":{"type":"json","required":true}},"indexes":[{"fields":["collection","record","at"],"unique":false},{"fields":["collection","parent","at"],"unique":false},{"fields":["at"],"unique":false}],"rules":{"read":{"_auditTarget":{}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
@@ -1748,6 +1748,7 @@ async fn start_with_options(
     let options = Options {
         on_commit: on_commit(&hub, pool),
         on_raise: hub.on_raise(),
+        on_rules: hub.on_rules(),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
@@ -1830,6 +1831,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,
@@ -1929,6 +1931,7 @@ impl TestServer {
         let options = Options {
             on_commit: on_commit(&hub, Some(&pool)),
             on_raise: hub.on_raise(),
+            on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             hook_timer: timer,
@@ -1961,6 +1964,7 @@ impl TestServer {
         let options = Options {
             on_commit: hub.on_commit(),
             on_raise: hub.on_raise(),
+            on_rules: hub.on_rules(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
             durability: ferrobase_data::Durability::Off,

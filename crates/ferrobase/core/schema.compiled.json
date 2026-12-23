@@ -412,7 +412,7 @@
       ],
       "rules": {
         "read": {
-          "_or": []
+          "_auditTarget": {}
         },
         "create": null,
         "update": null,

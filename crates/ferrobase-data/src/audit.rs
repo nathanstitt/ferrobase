@@ -127,6 +127,15 @@ pub(crate) fn check_actor(conn: &Connection, actor: &AuditActor) -> Result<(), W
     }
 }
 
+/// The short name of the built-in collection of the audit log.
+pub const AUDIT_COLLECTION: &str = "audit";
+
+/// True when `name` is the built-in collection `audit`.
+#[must_use]
+pub fn is_audit(name: &CollectionName) -> bool {
+    name.package().is_none() && name.short() == AUDIT_COLLECTION
+}
+
 /// The most bytes of the JSON text of one recorded value. A longer value is stored as `{"_truncated": <bytes>}`.
 pub const MAX_VALUE_BYTES: usize = 1024;
 
@@ -222,6 +231,13 @@ impl AuditSet {
     #[must_use]
     pub fn get(&self, collection: &CollectionName) -> Option<&AuditEntry> {
         self.entries.get(collection)
+    }
+
+    /// True when both sets record the same collections with the same entries (the stamp and the parts do not count): the
+    /// read rule of `audit` allows the same rows under both.
+    #[must_use]
+    pub fn same_entries(&self, other: &AuditSet) -> bool {
+        self.entries == other.entries
     }
 
     /// True when the audit log records no collection.

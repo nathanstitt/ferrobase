@@ -270,6 +270,12 @@ pub struct Options {
     /// its number past the new horizon, and the rows that the raise changed (with their old `_seq`) would never come. It
     /// must not block. A panic in it is logged.
     pub on_raise: Box<dyn Fn(u64) + Send>,
+    /// Called on the writer thread when a read rule changed with no operation: an install of an audit set whose entries
+    /// differ from the old ones (`Database::install_audit`) changes which rows the `_auditTarget` read rule of `audit`
+    /// allows. It runs after the new schema is served, so a query after it reads the new rule. A live feed that holds
+    /// rows of such a rule must end here, so that its client takes snapshots under the new rule. It must not block. A
+    /// panic in it is logged.
+    pub on_rules: Box<dyn Fn() + Send>,
     /// How long the trim keeps a tombstone ([`DEFAULT_TOMBSTONE_RETENTION`]).
     pub tombstone_retention: Duration,
     /// How long the trim keeps a write key ([`DEFAULT_WRITE_KEY_RETENTION`]).
@@ -425,6 +431,7 @@ impl Default for Options {
             request_fault: None,
             on_commit: Box::new(|_| {}),
             on_raise: Box::new(|_| {}),
+            on_rules: Box::new(|| {}),
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
             failed_job_retention: DEFAULT_FAILED_JOB_RETENTION,
@@ -4296,6 +4303,7 @@ fn writer_loop(
     let Options {
         on_commit,
         on_raise,
+        on_rules,
         tombstone_retention,
         write_key_retention,
         failed_job_retention,
@@ -4316,6 +4324,7 @@ fn writer_loop(
         Options {
             on_commit,
             on_raise,
+            on_rules,
             tombstone_retention,
             write_key_retention,
             failed_job_retention,
@@ -4593,10 +4602,15 @@ fn writer_loop(
                     Ok(false)
                 } else {
                     schema.audit_with(&provided, stamp).map(|audit| {
+                        let changed = !audit.same_entries(schema.audit());
                         let mut next = (*schema).clone();
                         next.set_audit(audit);
                         schema = Arc::new(next);
                         served.install((schema.clone(), packages.clone()));
+                        // After the install: a feed that its client opens again reads the new rule of `audit`.
+                        if changed && let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(&on_rules)) {
+                            tracing::error!(panic = %panic_message(payload), "the on_rules callback panicked");
+                        }
                         true
                     })
                 };

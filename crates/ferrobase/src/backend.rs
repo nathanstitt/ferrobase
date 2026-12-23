@@ -915,6 +915,8 @@ pub(crate) fn open_backend_checking(
         }),
         // A raise (rows changed with no `_seq`) closes each sync connection, so that each client takes snapshots.
         on_raise: hub.on_raise(),
+        // A new audit set changes the read rule of `audit`: each sync connection that reads it closes and takes snapshots.
+        on_rules: hub.on_rules(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
         failed_job_retention: jobs.failed_retention,

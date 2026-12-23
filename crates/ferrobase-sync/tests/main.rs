@@ -11,6 +11,7 @@ mod notes_strategies;
 
 mod aggregates;
 mod aggregates_property;
+mod audit;
 mod auth;
 mod calls;
 mod channels;

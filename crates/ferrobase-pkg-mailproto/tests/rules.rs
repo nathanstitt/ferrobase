@@ -994,7 +994,7 @@ fn package_rules(h: &MailHarness) -> (Arc<ferrobase_data::Schema>, Vec<(Collecti
 /// Each `exists` node of a tree.
 fn exists_nodes(tree: &RuleTree) -> Vec<&ferrobase_data::Exists> {
     match tree {
-        RuleTree::Condition(_) => Vec::new(),
+        RuleTree::Condition(_) | RuleTree::AuditTarget => Vec::new(),
         RuleTree::Exists(exists) => vec![exists],
         RuleTree::And(items) | RuleTree::Or(items) => items.iter().flat_map(exists_nodes).collect(),
         RuleTree::Not(inner) => exists_nodes(inner),
