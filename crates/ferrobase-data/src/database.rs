@@ -7033,8 +7033,8 @@ impl Database {
         }
     }
 
-    /// The package, the name, the attempts and the error text of each `failed` job (read on a reader connection): a fresh
-    /// seed run reports them (plan 4d, ruling 9).
+    /// The package, the name, the attempts and the error text of each `failed` row of either kind, a job or an `after`
+    /// run (read on a reader connection): a fresh seed run reports them (plan 4d, ruling 9; ruling 11 of g88).
     ///
     /// # Errors
     ///

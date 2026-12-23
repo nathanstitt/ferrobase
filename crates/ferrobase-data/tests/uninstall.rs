@@ -159,6 +159,12 @@ fn fill(conn: &Connection) -> rusqlite::Result<()> {
                 params![id, package, state],
             )?;
         }
+        // A queued run of an `after` hook of the package: it goes with the package's jobs.
+        conn.execute(
+            "INSERT INTO _jobs (id, kind, package, name, payload, state, attempts, run_at, created_at, updated_at) \
+             VALUES (?1, 'after', ?2, 'notes:create:0', '{}', 'waiting', 0, 0, 0, 0)",
+            params![format!("{package}-after"), package],
+        )?;
         conn.execute(
             "INSERT INTO _seeded (package, env, collection, id, run) VALUES (?1, 'dev', ?2, 'own', 1)",
             params![package, format!("{package}/own")],
@@ -296,7 +302,7 @@ fn owned_lists_each_object_and_count() {
     for table in ["_kv", "_kv_limits", "_cron", "_route_codes", "_jobs", "_tombstones", "_seeded", "_secrets", "_packages", "_file_refs"] {
         assert!(owned.core_rows.get(table).is_some_and(|rows| *rows > 0), "{table}: {:?}", owned.core_rows);
     }
-    assert_eq!(owned.core_rows["_jobs"], 4, "a job in each state");
+    assert_eq!(owned.core_rows["_jobs"], 5, "a job in each state, and an after row");
     assert_eq!(owned.core_rows["_tombstones"], 2);
     assert_eq!(owned.core_rows["_seeded"], 1 + 1, "its own row, and the row of `demo` in its collection");
     assert_eq!(owned.core_rows["_secrets"], 1, "`pkg.extras.key` is another package's");
@@ -321,7 +327,7 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
     assert_eq!(report.files_freed, 1);
     assert_eq!(report.deleted["_files"], 1, "the files freed have their own key");
     assert_eq!(report.deleted["_file_refs"], 2, "M4: each ref of the package, the ref of a missing file included");
-    assert_eq!(report.deleted["_jobs"], 4);
+    assert_eq!(report.deleted["_jobs"], 5, "a job in each state, and an after row");
     fx.db
         .with_writer(move |conn| {
             for sql in [
@@ -342,6 +348,12 @@ fn uninstall_removes_only_the_core_rows_of_the_package() {
             assert_eq!(count(conn, "SELECT count(*) FROM _secrets WHERE key = 'pkg.extras.key'"), 1, "a longer name is another package");
             assert_eq!(count(conn, "SELECT count(*) FROM _kv WHERE package = 'extras'"), 1);
             assert_eq!(count(conn, "SELECT count(*) FROM _kv_limits WHERE package = 'extras'"), 1);
+            assert_eq!(count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extra' AND kind = 'after'"), 0, "the after row of `extra`");
+            assert_eq!(
+                count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extras' AND kind = 'after'"),
+                1,
+                "another package's after row"
+            );
             let trashed: i64 = conn.query_row("SELECT count(*) FROM _file_trash WHERE hash = ?1", [hash('1')], |row| row.get(0)).unwrap();
             assert_eq!(trashed, 1, "the hash of the freed file");
             assert_eq!(schema_rows(conn), schema_before, "no DDL");
@@ -403,7 +415,7 @@ fn a_package_that_is_a_prefix_is_not_touched() {
             tx.commit().unwrap();
             assert_eq!(schema_rows(conn), schema_before);
             assert_eq!(count(conn, "SELECT count(*) FROM _kv WHERE package IN ('extra', 'extras')"), kv_before);
-            assert_eq!(count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extra'"), 4);
+            assert_eq!(count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extra'"), 5);
             assert_eq!(count(conn, "SELECT count(*) FROM _secrets WHERE key LIKE 'pkg.extra%'"), 2);
             assert_eq!(count(conn, "SELECT count(*) FROM _packages WHERE name = 'extra'"), 1);
             assert_eq!(count(conn, "SELECT count(*) FROM _packages WHERE name = 'ex'"), 0, "the twin: its own row goes");
@@ -485,7 +497,7 @@ fn a_collection_of_another_package_is_refused() {
         .with_writer(move |conn| {
             assert_eq!(schema_rows(conn), schema_before);
             assert_eq!(demo_dump(conn), dump_before, "nothing of `demo` was deleted");
-            assert_eq!(count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extra'"), 4, "nothing of `extra` was deleted");
+            assert_eq!(count(conn, "SELECT count(*) FROM _jobs WHERE package = 'extra'"), 5, "nothing of `extra` was deleted");
             assert_eq!(count(conn, "SELECT count(*) FROM _tombstones WHERE collection = 'extra/items'"), 2);
             assert_eq!(count(conn, "SELECT count(*) FROM _file_refs"), 4);
         })

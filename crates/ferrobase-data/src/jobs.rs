@@ -15,6 +15,7 @@ pub const MAX_JOB_PAYLOAD: usize = 256 * 1024;
 /// The table of spec 11.1, with the impersonation mark of the write that enqueued the job (`mark_session`,
 /// `mark_actor`, `mark_user`: all three or none; ruling 3 of the merge of 3a into 1c). `kind` is `job` for a job and
 /// `after` for a run of an `after` hook (ruling 1 of g88): each insert names it, and each runner claims only its own kind.
+/// Only a job row has a key, so an after row never takes part in the dedupe of a job key.
 pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('job', 'after')),
@@ -32,7 +33,8 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     mark_session TEXT,
     mark_actor TEXT,
     mark_user TEXT,
-    CHECK ((mark_session IS NULL) = (mark_actor IS NULL) AND (mark_actor IS NULL) = (mark_user IS NULL))
+    CHECK ((mark_session IS NULL) = (mark_actor IS NULL) AND (mark_actor IS NULL) = (mark_user IS NULL)),
+    CHECK (kind = 'job' OR key IS NULL)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (kind, state, run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';";
@@ -354,11 +356,13 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
 }
 
 /// The id of the waiting twin of the row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
-/// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it.
+/// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it. A twin is
+/// always of the kind of the row.
 fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
-         ON twin.package = row.package AND twin.name = row.name AND twin.key = row.key AND twin.state = 'waiting' AND twin.id <> row.id \
+         ON twin.kind = row.kind AND twin.package = row.package AND twin.name = row.name AND twin.key = row.key \
+         AND twin.state = 'waiting' AND twin.id <> row.id \
          WHERE row.id = ?1 AND row.key IS NOT NULL",
         [id],
         |row| row.get(0),
@@ -471,13 +475,14 @@ pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>, fa
 }
 
 /// The id of the `after` row of the run `index` of the commit `seq` (ruling 9 of g88): `<seq as 16 lowercase hex
-/// digits>-<index as 4 hex digits>-<8 random lowercase hex digits>`. The ids sort by commit, then by the place of the run
-/// in its commit, so the first attempts start in commit order. The random part comes from the same source as
-/// [`new_job_id`]: a database with a seed takes it from the seed, so a seed run makes the same ids at each run.
+/// digits>-<index as 8 lowercase hex digits>-<8 random lowercase hex digits>`. The ids sort by commit, then by the place
+/// of the run in its commit, so the first attempts start in commit order. A commit cannot have more than `u32::MAX`
+/// changes, so an index never wraps. The random part comes from the same source as [`new_job_id`]: a database with a
+/// seed takes it from the seed, so a seed run makes the same ids at each run.
 #[cfg_attr(not(test), expect(dead_code, reason = "the commit writes the after rows in task 2 of g88"))]
 pub(crate) fn new_after_id(
     seq: u64,
-    index: u16,
+    index: u32,
     seed: Option<&crate::seed::SeedSource>,
     fallback: &std::sync::atomic::AtomicU64,
 ) -> String {
@@ -492,7 +497,7 @@ pub(crate) fn new_after_id(
             }
         }
     }
-    format!("{seq:016x}-{index:04x}-{:08x}", u32::from_be_bytes(random))
+    format!("{seq:016x}-{index:08x}-{:08x}", u32::from_be_bytes(random))
 }
 
 /// The random part of an id when the system gives no random bytes: the count of `fallback` in the last 8 bytes. With
@@ -510,13 +515,13 @@ mod tests {
     use super::{fallback_random, new_after_id};
     use crate::seed::SeedSource;
 
-    /// The id of an after row: 16 hex digits of the seq, 4 of the index, 8 random, all lowercase.
+    /// The id of an after row: 16 hex digits of the seq, 8 of the index, 8 random, all lowercase.
     #[test]
     fn an_after_id_has_the_form_of_ruling_9() {
         let id = new_after_id(0xAB, 0xC, None, &AtomicU64::new(1));
         let parts: Vec<&str> = id.split('-').collect();
         assert_eq!(parts.len(), 3, "{id}");
-        assert_eq!((parts[0], parts[1]), ("00000000000000ab", "000c"));
+        assert_eq!((parts[0], parts[1]), ("00000000000000ab", "0000000c"));
         assert_eq!(parts[2].len(), 8);
         assert!(parts[2].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{id}");
     }
@@ -527,10 +532,11 @@ mod tests {
         let fallback = AtomicU64::new(1);
         let id = |seq, index| new_after_id(seq, index, None, &fallback);
         for _ in 0..32 {
-            assert!(id(9, 0xffff) < id(10, 0), "the id of a later seq does not sort later");
+            assert!(id(9, u32::MAX) < id(10, 0), "the id of a later seq does not sort later");
             assert!(id(0xff, 0) < id(0x100, 0), "the seq is not padded to a fixed width");
             assert!(id(10, 1) < id(10, 2), "the id of a higher index does not sort later");
             assert!(id(10, 0xf) < id(10, 0x10), "the index is not padded to a fixed width");
+            assert!(id(10, 0xffff) < id(10, 0x1_0000), "an index above 16 bits does not sort later");
         }
     }
 

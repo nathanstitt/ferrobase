@@ -400,6 +400,50 @@ fn the_next_due_time_of_jobs_ignores_a_due_after_row() {
     assert_eq!(fx.db.next_job_at(JobKind::After).unwrap(), Some(7));
 }
 
+/// The table refuses a row of an unknown kind, a row with no kind, and an after row with a key (an after row never takes
+/// part in the dedupe of a job key). Each is refused with a constraint error. The twin: a job row with a key passes.
+#[test]
+fn the_table_refuses_an_unknown_kind_no_kind_and_an_after_row_with_a_key() {
+    let fx = open();
+    let insert = |sql: &'static str| {
+        fx.db.with_writer(move |conn| conn.execute(sql, [])).unwrap().map(|_| ()).map_err(|error| error.sqlite_error_code())
+    };
+    let constraint = Err(Some(rusqlite::ErrorCode::ConstraintViolation));
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('other', 'other', 'app', 'n', '{}', NULL, 'waiting', 0, 0, 0, 0)"
+        ),
+        constraint,
+        "an unknown kind"
+    );
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('none', 'app', 'n', '{}', NULL, 'waiting', 0, 0, 0, 0)"
+        ),
+        constraint,
+        "no kind"
+    );
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('keyed-after', 'after', 'app', 'n', '{}', 'k', 'waiting', 0, 0, 0, 0)"
+        ),
+        constraint,
+        "an after row with a key"
+    );
+    assert_eq!(
+        insert(
+            "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, created_at, updated_at) \
+             VALUES ('keyed-job', 'job', 'app', 'n', '{}', 'k', 'waiting', 0, 0, 0, 0)"
+        ),
+        Ok(()),
+        "a job row with a key"
+    );
+    assert_eq!(kinds(&fx), [triple("keyed-job", "job", "waiting")].into());
+}
+
 /// The trim deletes a `failed` after row older than the retention, and keeps a newer one.
 #[test]
 fn the_trim_deletes_failed_after_rows_after_the_retention() {
