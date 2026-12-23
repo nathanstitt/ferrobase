@@ -224,6 +224,7 @@ impl Lease {
             HookKind::Guard => hook_span!("ferrobase.guard", "guard"),
             HookKind::Before => hook_span!("ferrobase.before", "before"),
             HookKind::BeforeCommit => hook_span!("ferrobase.before_commit", "before_commit"),
+            HookKind::Seat => hook_span!("ferrobase.seat", "seat"),
         }
     }
 
@@ -250,6 +251,10 @@ impl Lease {
     /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
     /// thread that ended).
     fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
+        // The runtime does not serve a seat hook yet: the call fails, and the write is refused (fail closed).
+        if call.kind == HookKind::Seat {
+            return (Err(HookError::Failed("the runtime does not serve a seat hook".to_string())), None);
+        }
         let input = match input_text(&call) {
             Ok(input) => input,
             Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
@@ -460,7 +465,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
                 Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
                 None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             },
-            HookKind::Guard | HookKind::Before | HookKind::BeforeCommit => Ok(HookReply::Done),
+            HookKind::Guard | HookKind::Before | HookKind::BeforeCommit | HookKind::Seat => Ok(HookReply::Done),
         },
         CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
             (Some("rejected"), Some(reason)) => Err(HookError::Rejected { reason, message, field }),
@@ -537,6 +542,8 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
+        // Not sent: `Lease::call_now` refuses a seat call before it makes the input.
+        HookInput::Seat(_) => {}
     }
     serde_json::to_string(&Value::Object(context))
 }

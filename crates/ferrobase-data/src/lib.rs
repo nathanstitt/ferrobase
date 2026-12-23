@@ -36,6 +36,7 @@ mod rule_sql;
 pub mod scalar;
 pub mod schema;
 pub mod search;
+mod seat;
 pub mod seed;
 pub mod seeded;
 mod server_read;
@@ -105,6 +106,9 @@ pub use search::{
     MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,
     SearchSpec, SearchSql, SnippetSpec, Term, engine, index_is_intact, indexed_tables, read_text, rebuild_index,
 };
+pub use seat::{SeatActor, SeatCause, SeatCodeSource, SeatCounts, SeatInput, SeatKind, SeatUser};
+#[cfg(any(test, feature = "test-support"))]
+pub use seat::{SeatHook, SeatScript};
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
