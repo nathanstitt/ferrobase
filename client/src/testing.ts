@@ -37,8 +37,12 @@ export interface TestServer {
         idle(): Promise<void>
     }
     readonly hooks: {
-        /** Resolves when no `after` hook is queued or running. */
-        settled(): Promise<void>
+        /**
+         * Resolves when no `after` run is running or due. A run that waits for a later retry does not hold it. The counts are
+         * of the server's start: `afterFailed`, the runs that failed at their last attempt, and `afterAttemptsFailed`, all the
+         * failed attempts (the last attempts included).
+         */
+        settled(): Promise<HooksSettled>
     }
     readonly clock: {
         /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
@@ -256,6 +260,21 @@ function signedIn(url: string, path: string, answer: unknown, trustProxy: boolea
     }
 }
 
+/** The answer of `server.hooks.settled()`: the failed `after` runs and the failed attempts since the server's start. */
+export interface HooksSettled {
+    afterFailed: number
+    afterAttemptsFailed: number
+}
+
+/** The counts of an answer of `/_test/settled`; any other answer is an error. */
+function hooksSettled(answer: unknown): HooksSettled {
+    if (typeof answer === 'object' && answer !== null && 'afterFailed' in answer && 'afterAttemptsFailed' in answer) {
+        const { afterFailed, afterAttemptsFailed } = answer
+        if (typeof afterFailed === 'number' && typeof afterAttemptsFailed === 'number') return { afterFailed, afterAttemptsFailed }
+    }
+    throw new Error(`/_test/settled answered ${JSON.stringify(answer)}`)
+}
+
 async function control(url: string, path: string, body: unknown): Promise<unknown> {
     // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
     const response = await fetch(new URL(path, url), {
@@ -296,7 +315,7 @@ export async function startServer(options: { app: string; prebuilt?: string; env
         },
         hooks: {
             async settled() {
-                await control(url, '/_test/settled', {})
+                return hooksSettled(await control(url, '/_test/settled', {}))
             },
         },
         clock: {

@@ -354,7 +354,7 @@ import { startServer } from '@ferrobase/client/testing'
 const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build', binary: '/path/to/ferrobase' })
 await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
 await server.jobs.idle() // no schedule is due and no job runs
-await server.hooks.settled() // no `after` hook is queued or running
+const { afterFailed, afterAttemptsFailed } = await server.hooks.settled() // no `after` run is running or due
 const answer = await server.fetch('/api/notes/hello')
 await server.stop()
 ```
