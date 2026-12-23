@@ -349,6 +349,10 @@ pub struct Fbtest {
     probes: Arc<Probes>,
     /// The receiver that the package gives as its typed handle `dyn ItipReceiver` (plan mail-1b, Task 7).
     itip: Arc<itip::Recorder>,
+    /// The seam that ends the `GET /api/fbtest/hang` requests that wait: each connection to the listener `greet` of this
+    /// value. A test of `test-server` whose reset holds the slot cannot end a hang through HTTP (each request waits behind
+    /// the reset), and `greet` is a listener of the package, outside the slot.
+    hang_end: Arc<tokio::sync::Notify>,
 }
 
 impl Fbtest {
@@ -373,6 +377,7 @@ impl RustPackage for Fbtest {
     }
 
     fn router(&self, cx: &Arc<PackageContext>) -> Router {
+        let hang_end = self.hang_end.clone();
         Router::new()
             .route("/api/fbtest/state", get(state))
             .route("/api/fbtest/tokens", axum::routing::post(add_token))
@@ -384,7 +389,7 @@ impl RustPackage for Fbtest {
             .route("/api/fbtest/data/can", axum::routing::post(data::can))
             .route("/api/fbtest/data/get", get(data::get))
             .route("/api/fbtest/data/find", get(data::find))
-            .route("/api/fbtest/hang", get(hang))
+            .route("/api/fbtest/hang", get(move || hang(hang_end)))
             .route("/.well-known/fbtest", get(well_known))
             .route("/.well-known/fbtest/{*rest}", get(well_known))
             .route("/api/fbtest/param/{name}", get(param))
@@ -418,6 +423,7 @@ impl RustPackage for Fbtest {
     }
 
     fn start(&self, cx: Arc<PackageContext>) -> PackageFuture<'static, Result<PackageHandle, PackageError>> {
+        let hang_end = self.hang_end.clone();
         Box::pin(async move {
             let greeting = cx.setting("greeting").and_then(Value::as_str).unwrap_or_default().to_string();
             let listen_fault = |error: ferrobase_listen::ListenError| PackageError { code: "fbtest_listener", message: error.to_string() };
@@ -426,7 +432,7 @@ impl RustPackage for Fbtest {
                     let fault = |error: std::io::Error| PackageError { code: "fbtest_listener", message: error.to_string() };
                     socket.set_nonblocking(true).map_err(fault)?;
                     let listener = tokio::net::TcpListener::from_std(socket).map_err(fault)?;
-                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting.clone()).instrument(cx.span()))))
+                    Some(AbortOnDrop(ferrobase_spawn::spawn(greet(listener, greeting.clone(), hang_end).instrument(cx.span()))))
                 }
                 None => None,
             };
@@ -729,8 +735,8 @@ impl Drop for AbortOnDrop {
 }
 
 /// Writes the greeting to each connection and closes it. Each connection first ends the `hang` requests that wait
-/// ([`HANG_END`]), so a client that read the greeting knows that they were told to end.
-async fn greet(listener: tokio::net::TcpListener, greeting: String) {
+/// (`hang_end`), so a client that read the greeting knows that they were told to end.
+async fn greet(listener: tokio::net::TcpListener, greeting: String, hang_end: Arc<tokio::sync::Notify>) {
     let line = format!("{greeting}\r\n");
     loop {
         let (mut stream, _) = match listener.accept().await {
@@ -740,7 +746,7 @@ async fn greet(listener: tokio::net::TcpListener, greeting: String) {
                 return;
             }
         };
-        HANG_END.notify_waiters();
+        hang_end.notify_waiters();
         if let Err(error) = stream.write_all(line.as_bytes()).await {
             tracing::debug!(%error, "a greeting was not written");
             continue;
@@ -794,17 +800,12 @@ fn storage_failure(message: &str) -> Response {
     failure(StatusCode::INTERNAL_SERVER_ERROR, "fbtest_storage", "the database call failed")
 }
 
-/// The seam that ends the `GET /api/fbtest/hang` requests that wait: each connection to the listener `greet`. A test of
-/// `test-server` whose reset holds the slot cannot end a hang through HTTP (each request waits behind the reset), and
-/// `greet` is a listener of the package, outside the slot.
-static HANG_END: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
 /// `GET /api/fbtest/hang`: a request that does not end on its own, also after the close of its instance and after its
 /// client went away, to test a stop and a reset while a request cannot end. It logs `fbtest_hang_begun` first, so a test
-/// knows when it runs. A connection to `greet` ends it ([`HANG_END`]): it logs `fbtest_hang_ended` and answers
-/// `{"ended": true}`. A hang whose future is dropped before that logs `fbtest_hang_dropped`.
-async fn hang() -> Response {
-    let ended = HANG_END.notified();
+/// knows when it runs. A connection to `greet` of the same package value ends it (`end`): it logs `fbtest_hang_ended`
+/// and answers `{"ended": true}`. A hang whose future is dropped before that logs `fbtest_hang_dropped`.
+async fn hang(end: Arc<tokio::sync::Notify>) -> Response {
+    let ended = end.notified();
     tokio::pin!(ended);
     // Registered before the line, so that a connection to `greet` after the test saw the line is not lost.
     ended.as_mut().enable();
