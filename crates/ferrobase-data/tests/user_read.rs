@@ -602,6 +602,21 @@ fn read_all_over_the_byte_cap_is_too_many_rows() {
     assert_eq!(fx.run(read.all(pieces, values, long())).unwrap().len(), 3, "the twin: a small answer");
 }
 
+/// The byte cap counts the JSON text of the answer: a text of 600 quotes is 600 bytes in SQLite and 1,202 in JSON, so
+/// with a cap of 1,024 it is `too_many_rows`, in `all` and in a stream; 600 plain bytes pass.
+#[test]
+fn the_byte_cap_counts_the_escaped_json() {
+    let fx = open();
+    let read = fx.begin_with(ReadOptions { hold: HOLD, cap_bytes: 1024 });
+    let one = |body: &str| (vec![text("SELECT"), Piece::Value(0), text("AS v")], vec![SqlValue::Text(body.to_string())]);
+    let (pieces, values) = one(&"\"".repeat(600));
+    assert_eq!(fx.run(read.all(pieces.clone(), values.clone(), long())).unwrap_err().code, "too_many_rows", "all");
+    fx.run(read.open(pieces, values, long())).unwrap();
+    assert_eq!(fx.run(read.next(10)).unwrap_err().code, "too_many_rows", "a stream");
+    let (pieces, values) = one(&"x".repeat(600));
+    assert_eq!(fx.run(read.all(pieces, values, long())).unwrap().len(), 1, "the twin: 600 plain bytes");
+}
+
 #[test]
 fn read_all_has_no_row_count() {
     let fx = open();

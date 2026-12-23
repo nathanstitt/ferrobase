@@ -69,6 +69,7 @@ use rusqlite::{
     Batch, Connection, ErrorCode,
     hooks::{AuthAction, AuthContext},
     limits::Limit as SqlLimit,
+    types::ValueRef,
 };
 
 use crate::{
@@ -77,7 +78,7 @@ use crate::{
     names::CollectionName,
     raw_sql::{
         ALLOWED_SQL_FUNCTIONS, Fence, MAX_SQL_RESULT_BYTES, RawFailure, SqlRow, SqlScope, SqlValue, check_text, first_statement, forbidden,
-        json_value, message_detail, one_statement, refused, step_error, stopped_read, value_size,
+        json_value, message_detail, one_statement, refused, step_error, stopped_read,
     },
     read_fragment::{ReadScope, fragment},
     read_scan::{ScanRefusal, TableNames, name_check, scan_pieces},
@@ -605,7 +606,7 @@ pub(crate) fn run_all(
         let mut object = SqlRow::new();
         for (index, name) in names.iter().enumerate() {
             let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-            bytes = bytes.saturating_add(name.len() + 4 + value_size(value));
+            bytes = bytes.saturating_add(member_size(name, value));
             if bytes > cap {
                 return Err(refused(
                     "too_many_rows",
@@ -618,6 +619,34 @@ pub(crate) fn run_all(
         out.push(object);
     }
     Ok(out)
+}
+
+/// The bytes of a JSON string of `bytes` (UTF-8 text): the quotes, and each byte as `serde_json` writes it (`"` and `\`
+/// as two bytes, a control byte as two or six, each other byte as itself).
+fn json_text_size(bytes: &[u8]) -> usize {
+    bytes.iter().fold(2_usize, |size, byte| {
+        size.saturating_add(match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+    })
+}
+
+/// The bytes of one member `"name":value,` of a row in the JSON of an answer, read from SQLite's value before any copy:
+/// the escaped text of a string, the digits of an integer, at most 24 bytes for a real, 4 for null. A blob is refused
+/// later (`json_value`); its bytes count as a string.
+fn member_size(name: &str, value: ValueRef<'_>) -> usize {
+    let value = match value {
+        ValueRef::Null => 4,
+        ValueRef::Integer(int) => {
+            let digits = int.unsigned_abs().checked_ilog10().map_or(1, |log| usize::try_from(log).map_or(20, |log| log + 1));
+            digits + usize::from(int < 0)
+        }
+        ValueRef::Real(_) => 24,
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => json_text_size(bytes),
+    };
+    json_text_size(name.as_bytes()).saturating_add(2).saturating_add(value)
 }
 
 /// The error of a failed step of a read statement: the time limit and SQLite's length limit as for raw SQL
@@ -1359,7 +1388,7 @@ impl Step<'_, '_> {
             let mut size = 0_usize;
             for (index, name) in names.iter().enumerate() {
                 let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-                size = size.saturating_add(name.len() + 4 + value_size(value));
+                size = size.saturating_add(member_size(name, value));
                 if size > self.cap {
                     return Err(refused("too_many_rows", format!("a row of the stream is larger than {} bytes", self.cap), None));
                 }
@@ -1393,6 +1422,27 @@ mod tests {
 
     fn timer() -> Arc<dyn HookTimer> {
         Arc::new(SystemTimer)
+    }
+
+    /// The size of a member is the length of `"name":value,` as `serde_json` writes it: exact for a text and an
+    /// integer, at least the length for a real.
+    #[test]
+    fn member_size_is_the_json_length() {
+        let texts = ["", "plain", "a\"b\\c", "line\nfeed\ttab\r", "\u{1}\u{1f}\u{8}\u{c}", "é ß 日本", "\u{7f}"];
+        for text in texts {
+            let written = serde_json::to_string(&serde_json::json!({ text: text })).unwrap();
+            // The object of one member: `{` and `}` in place of the one comma of a member.
+            assert_eq!(member_size(text, ValueRef::Text(text.as_bytes())), written.len() - 1, "{text:?}");
+        }
+        for int in [0_i64, 7, -7, 10, 99, 100, -100, i64::MAX, i64::MIN] {
+            let written = serde_json::to_string(&serde_json::json!({ "n": int })).unwrap();
+            assert_eq!(member_size("n", ValueRef::Integer(int)), written.len() - 1, "{int}");
+        }
+        for real in [0.1_f64, -1.797_693_134_862_315_7e308, 5e-324, 123_456.789] {
+            let written = serde_json::to_string(&serde_json::json!({ "r": real })).unwrap();
+            assert!(member_size("r", ValueRef::Real(real)) >= written.len() - 1, "{real}");
+        }
+        assert_eq!(member_size("z", ValueRef::Null), r#"{"z":null}"#.len() - 1);
     }
 
     fn statement(text: &str) -> Statement {
