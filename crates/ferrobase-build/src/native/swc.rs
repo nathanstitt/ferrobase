@@ -462,12 +462,18 @@ pub(crate) fn needs_flow_strip_on_web(id: &str, code: &str, file: impl FnOnce() 
     flow_parse_decision(id, code, file)
 }
 
+/// Whether the module `id` is a plain script of `node_modules`, the scope of the Flow parse
+/// ([`needs_flow_strip_by_parse`]) and of the class-field rule ([`strip_untyped_fields`]): a `/node_modules/` part (the
+/// query left out) and the extension `.js .jsx .mjs .cjs`.
+fn is_node_modules_script(id: &str) -> bool {
+    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
+    path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext))
+}
+
 /// The decision of [`needs_flow_strip_by_parse`] after the test of the path and comment: the scope, then
 /// [`flow_finding`].
 fn flow_parse_decision(id: &str, code: &str, file: impl FnOnce() -> String) -> Result<bool, BuildError> {
-    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
-    let in_scope = path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext));
-    if !in_scope {
+    if !is_node_modules_script(id) {
         return Ok(false);
     }
     match flow_finding(id, code) {
@@ -816,9 +822,7 @@ impl swc_ecma_visit::Visit for UntypedFields {
 ///
 /// A [`BuildError::NativeTransform`] with the step `class-fields` when the pass fails.
 pub(crate) fn strip_untyped_fields(id: &str, file: &str, code: &str, maps: bool) -> Result<Option<Stepped>, BuildError> {
-    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
-    let in_scope = path.contains("/node_modules/") && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| path.ends_with(ext));
-    if !in_scope || !code.contains("class") || !has_untyped_field(id, code) {
+    if !is_node_modules_script(id) || !code.contains("class") || !has_untyped_field(id, code) {
         return Ok(None);
     }
     let syntax = Syntax::Es(EsSyntax { jsx: true, ..Default::default() });
