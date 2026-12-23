@@ -6863,6 +6863,58 @@ impl Database {
         self.with_reader(|conn| work(conn).map_err(storage))
     }
 
+    /// The fragment of `collection` for `user` (`read_fragment::fragment`, made on a reader in one read): its text and
+    /// its values (`?1` first).
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fragment_for_tests(&self, user: &User, collection: &CollectionName) -> Result<(String, Vec<SqlValue>), DbError> {
+        let (mut sqls, values, _) = self.fragments_for_tests(user, std::slice::from_ref(collection))?;
+        Ok((sqls.pop().unwrap_or_default(), values))
+    }
+
+    /// The fragments of `collections`, in order, made in ONE read with one set of values and one cache: their texts,
+    /// the values (`?1` first), and the count of the statements that the fragments ran on the reader (grant reads and
+    /// folded `exists`).
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fragments_for_tests(&self, user: &User, collections: &[CollectionName]) -> Result<(Vec<String>, Vec<SqlValue>, usize), DbError> {
+        let schema = self.schema();
+        self.with_reader(|conn| {
+            let mut params = crate::read_fragment::Params::default();
+            let mut cache = crate::read_fragment::FragmentCache::default();
+            let mut sqls = Vec::with_capacity(collections.len());
+            for collection in collections {
+                sqls.push(crate::read_fragment::fragment(conn, &schema, collection, user, &mut params, &mut cache)?.sql);
+            }
+            Ok((sqls, params.values().to_vec(), cache.reads))
+        })
+        .map_err(|error| DbError::from(&error))
+    }
+
+    /// The rows of `SELECT * FROM <fragment>` for `user`, in one read (one reader, one `BEGIN`): each column as the JSON
+    /// value of `db.sql` (a hidden field is null).
+    ///
+    /// # Errors
+    ///
+    /// As `fragment`, or a failed statement, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fragment_rows_for_tests(&self, user: &User, collection: &CollectionName) -> Result<Vec<SqlRow>, DbError> {
+        let schema = self.schema();
+        self.with_reader(|conn| {
+            let mut params = crate::read_fragment::Params::default();
+            let mut cache = crate::read_fragment::FragmentCache::default();
+            let made = crate::read_fragment::fragment(conn, &schema, collection, user, &mut params, &mut cache)?;
+            crate::read_fragment::rows_for_tests(conn, &format!("SELECT * FROM {}", made.sql), params.values())
+        })
+        .map_err(|error| DbError::from(&error))
+    }
+
     /// One raw statement of server code, outside a transaction (spec section 6.5), with full authority and under
     /// the authorizer (`crate::raw_sql`). The text is prepared on a reader first: a read-only statement
     /// (`sqlite3_stmt_readonly`) runs there, in the reader's transaction; any other statement runs on the writer as

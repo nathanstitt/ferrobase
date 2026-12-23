@@ -28,6 +28,8 @@ pub mod package_ops;
 pub mod package_scope;
 pub mod packages;
 mod raw_sql;
+#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "no caller outside the test entries until the assembly of a read"))]
+mod read_fragment;
 pub mod read_only;
 pub mod read_scan;
 pub mod restore_marker;

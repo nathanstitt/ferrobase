@@ -130,7 +130,7 @@ impl RowRule {
         let sql = match self {
             RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(Some(user), columns),
             RowRule::WithExists(tree) if compiles(tree, schema, own, collection) => {
-                let context = Context { schema, own, own_name: collection, user, columns, exclude };
+                let context = Context { schema, own, own_name: collection, user, columns, exclude, prefix: "" };
                 tree_sql(tree, &context, &mut 0)
             }
             RowRule::Pure(_) | RowRule::WithExists(_) => return fails_closed(),
@@ -146,7 +146,7 @@ fn comparable(fields: &std::collections::BTreeMap<String, Field>, name: &str) ->
 
 /// True when the tree has the shape that `RowRule::check` and `check_targets` accept against `schema`,
 /// for the collection `own` (named `own_name`).
-fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &CollectionName) -> bool {
+pub(crate) fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &CollectionName) -> bool {
     let nodes = tree.exists_nodes();
     let operand_ok = |operand: &Operand| {
         !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
@@ -180,22 +180,25 @@ fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection, own_name: &Colle
 }
 
 /// What one rule's SQL is generated for.
-struct Context<'a> {
-    schema: &'a Schema,
+pub(crate) struct Context<'a> {
+    pub(crate) schema: &'a Schema,
     /// The rule's own collection.
-    own: &'a Collection,
+    pub(crate) own: &'a Collection,
     /// The name of the rule's own collection.
-    own_name: &'a CollectionName,
-    user: &'a User,
+    pub(crate) own_name: &'a CollectionName,
+    pub(crate) user: &'a User,
     /// Where a field of the rule's row is read.
-    columns: &'a Columns<'a>,
+    pub(crate) columns: &'a Columns<'a>,
     /// The id of a row that an `exists` on the rule's own collection leaves out (`to_candidate_sql`).
-    exclude: Option<&'a RowId>,
+    pub(crate) exclude: Option<&'a RowId>,
+    /// The schema before each table name of an `exists`: empty, or `main.` for the fragment of a read as a user
+    /// (`read_fragment`), where a name of the statement must not take the place of a table.
+    pub(crate) prefix: &'static str,
 }
 
 /// SQLite's storage class of a value in a `STRICT` table.
-#[derive(Clone, Copy, PartialEq)]
-enum Class {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
     Integer,
     Real,
     Text,
@@ -281,7 +284,7 @@ fn plain(other: &Sql, value: &Sql) -> Sql {
 }
 
 /// The class of the column `name` of `collection`; `None` when the schema lacks it or it is a `json` field.
-fn class_of(schema: &Schema, collection: &CollectionName, name: &str) -> Option<Class> {
+pub(crate) fn class_of(schema: &Schema, collection: &CollectionName, name: &str) -> Option<Class> {
     schema.collections.get(collection).and_then(|collection| collection.fields.get(name)).and_then(|field| column_class(&field.field_type))
 }
 
@@ -300,17 +303,42 @@ fn joined(parts: Vec<Sql>, glue: &str) -> Sql {
     Sql::new(text, parts.into_iter().flat_map(|part| part.params).collect())
 }
 
+/// The parts of the SQL of an `exists`: the alias of its table, the `FROM` text (the table and the join step) with the
+/// values of the join, and its other pairs joined by `AND` (empty text for none), with their values.
+pub(crate) struct ExistsParts {
+    /// The alias of the `exists` table, `o<N>`.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "no reader outside the test entries until the assembly of a read")
+    )]
+    pub(crate) alias: String,
+    /// `<prefix>"<table>" AS o<N>`, with ` JOIN <prefix>"<join table>" AS o<N+1> ON <pairs with _other>` for a join step.
+    pub(crate) from: Sql,
+    /// The pairs of `_on` (without the pair `skip`) and the other pairs of the step, joined by ` AND `.
+    pub(crate) condition: Sql,
+}
+
 /// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> WHERE <pair> AND ...))`. With a join step:
 /// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> JOIN "<join table>" AS o<N+1> ON <pairs with _other> WHERE <pairs of _on>
 /// AND <other pairs of the step>))`. `next` is the number of the next alias.
-fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
+pub(crate) fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
+    let parts = exists_parts(exists, context, next, None);
+    let text = format!("(EXISTS (SELECT 1 FROM {} WHERE {}))", parts.from.text, parts.condition.text);
+    Sql::new(text, [parts.from.params, parts.condition.params].concat())
+}
+
+/// The parts of [`exists_sql`]; the pair of `_on` at the index `skip` is left out of the condition (the column form of
+/// `read_fragment` reads that pair's column instead).
+pub(crate) fn exists_parts(exists: &Exists, context: &Context<'_>, next: &mut usize, skip: Option<usize>) -> ExistsParts {
     let alias = format!("o{next}");
     *next += 1;
     let other = Columns::Alias(&alias);
     let mut pairs: Vec<Sql> = exists
         .pairs
         .iter()
-        .map(|(name, operand)| pair_sql(&other.field(name), class_of(context.schema, &exists.collection, name), operand, context))
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != skip)
+        .map(|(_, (name, operand))| pair_sql(&other.field(name), class_of(context.schema, &exists.collection, name), operand, context))
         .collect();
     if let Some(id) = context.exclude.filter(|_| exists.collection == *context.own_name) {
         let column = other.field("id");
@@ -335,13 +363,13 @@ fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
         }
         let on = joined(on, " AND ");
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-        join_text = format!(" JOIN \"{}\" AS {join_alias} ON {}", through.collection.table(), on.text);
+        join_text = format!(" JOIN {}\"{}\" AS {join_alias} ON {}", context.prefix, through.collection.table(), on.text);
         join_params = on.params;
     }
     let condition = joined(pairs, " AND ");
     // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-    let text = format!("(EXISTS (SELECT 1 FROM \"{}\" AS {alias}{join_text} WHERE {}))", exists.collection.table(), condition.text);
-    Sql::new(text, [join_params, condition.params].concat())
+    let from = format!("{}\"{}\" AS {alias}{join_text}", context.prefix, exists.collection.table());
+    ExistsParts { alias, from: Sql::new(from, join_params), condition }
 }
 
 fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {

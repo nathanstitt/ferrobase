@@ -1,0 +1,779 @@
+//! The fragment of a collection for a read as a user (design 4 of plan user-sql-read): a parenthesized `SELECT` of the
+//! collection's table that holds the user's read rule and the field rules, so that a statement of server code reads
+//! exactly the rows and the values that the rule path (`Database::condition`, `Collection::project`) gives.
+//!
+//! ```sql
+//! (SELECT r."id" AS "id", r."f1" AS "f1", CASE WHEN <field rule> THEN r."f2" END AS "f2", …
+//!  FROM main."<table>" AS r WHERE <read rule>)
+//! ```
+//!
+//! The rule parts are the SQL of the rule compiler (`rule_sql.rs`, `Expr::condition_sql`), with two changes, both
+//! answered on the connection of the read (one snapshot) and kept in the [`FragmentCache`] of that read only:
+//!
+//! - (i) A part that reads no row is answered one time: a pure condition by `Expr` evaluation (three-valued), an
+//!   `exists` with no row operand by one `SELECT EXISTS(…)`. The part becomes `(1)`, `(0)` or `(NULL)`, and `AND`,
+//!   `OR` and `NOT` are simplified by SQLite's three-valued rules only (ruling 23): unknown is never folded to false,
+//!   which `NOT` would turn into true.
+//! - (ii) An `exists` whose pairs hold exactly one row field, against a field of the same storage class (text or
+//!   integer), becomes one filter on that column: the grant is read one time (`SELECT DISTINCT o0."g" …`) and the part
+//!   is `(+r."f" IN (?N, …))`. The unary `+` keeps the term out of the choice of the index.
+//!
+//! The text holds only validated schema names (quoted) and numbered parameters `?N`; every value is bound.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
+};
+
+use rusqlite::{Connection, params_from_iter, types::Value as SqliteValue};
+
+use crate::{
+    database::{QueryError, storage},
+    expr::{Columns, Expr, Folded, Sql, Truth},
+    names::CollectionName,
+    raw_sql::SqlValue,
+    rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, cannot_be_null},
+    rule_sql::{Class, Context, class_of, compiles, exists_parts, exists_sql},
+    scalar::{Scalar, User},
+    schema::Schema,
+};
+
+/// The most grant values that the column form lists as parameters; above it, one JSON value read with `json_each`.
+pub(crate) const MAX_LISTED_VALUES: usize = 64;
+
+/// A bound value as a key: two values with one key bind the same SQLite value (a bool binds as the integer 0 or 1).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ValueKey {
+    Null,
+    Int(i64),
+    /// The bits of the real.
+    Real(u64),
+    Text(String),
+}
+
+impl ValueKey {
+    fn of(value: &SqlValue) -> ValueKey {
+        match value {
+            SqlValue::Null => ValueKey::Null,
+            SqlValue::Bool(flag) => ValueKey::Int(i64::from(*flag)),
+            SqlValue::Int(int) => ValueKey::Int(*int),
+            SqlValue::Real(real) => ValueKey::Real(real.to_bits()),
+            SqlValue::Text(text) => ValueKey::Text(text.clone()),
+        }
+    }
+
+    fn of_scalar(value: &Scalar) -> ValueKey {
+        match value {
+            Scalar::Null => ValueKey::Null,
+            Scalar::Bool(flag) => ValueKey::Int(i64::from(*flag)),
+            Scalar::Int(int) => ValueKey::Int(*int),
+            Scalar::Real(real) => ValueKey::Real(real.to_bits()),
+            Scalar::Text(text) => ValueKey::Text(text.clone()),
+        }
+    }
+}
+
+fn sql_value(value: Scalar) -> SqlValue {
+    match value {
+        Scalar::Null => SqlValue::Null,
+        Scalar::Bool(flag) => SqlValue::Bool(flag),
+        Scalar::Int(int) => SqlValue::Int(int),
+        Scalar::Real(real) => SqlValue::Real(real),
+        Scalar::Text(text) => SqlValue::Text(text),
+    }
+}
+
+/// The values of one statement, numbered from 1: one number for each distinct value, so a collection used many times
+/// binds its values (the user id, a grant list) one time.
+#[derive(Debug, Default)]
+pub(crate) struct Params {
+    values: Vec<SqlValue>,
+    index: HashMap<ValueKey, usize>,
+}
+
+impl Params {
+    /// The number of `value`: the number it has, or the next one.
+    pub(crate) fn number(&mut self, value: SqlValue) -> usize {
+        let key = ValueKey::of(&value);
+        if let Some(number) = self.index.get(&key) {
+            return *number;
+        }
+        self.values.push(value);
+        let number = self.values.len();
+        self.index.insert(key, number);
+        number
+    }
+
+    /// The values, in the order of their numbers (`?1` first).
+    pub(crate) fn values(&self) -> &[SqlValue] {
+        &self.values
+    }
+}
+
+/// The key of a statement that the fragment runs on the reader (a grant read, a folded `exists`): its text and its
+/// values. The cache belongs to one read, so to one user: the text and the values name the answer.
+pub(crate) type ReadKey = (String, Vec<ValueKey>);
+/// The key of a grant read.
+pub(crate) type GrantKey = ReadKey;
+/// The key of a folded `exists`.
+pub(crate) type ExistsKey = ReadKey;
+
+/// What the fragments of ONE read have answered: the fragment of each collection, each grant list and each folded
+/// `exists`. It belongs to one read (one user, one snapshot); it is never shared across reads, users or readers.
+#[derive(Debug, Default)]
+pub(crate) struct FragmentCache {
+    by_collection: BTreeMap<CollectionName, Fragment>,
+    grants: BTreeMap<GrantKey, Vec<Scalar>>,
+    folded_exists: BTreeMap<ExistsKey, bool>,
+    /// The statements that the fragments ran on the reader (grant reads and folded `exists`).
+    pub(crate) reads: usize,
+}
+
+/// The fragment of a collection: its text (numbers of a [`Params`]), the tables that the text names, and the
+/// collections that it reads (the collection and each collection that its read rule reads).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Fragment {
+    pub(crate) sql: String,
+    pub(crate) tables: BTreeSet<String>,
+    pub(crate) collections: BTreeSet<CollectionName>,
+}
+
+/// The fragment of `collection` for `user`, with its values numbered in `params`. The parts that read no row and the
+/// grant lists are read on `conn`, in the snapshot of the read, and kept in `cache`; a second use of a collection in
+/// the same read gives the same fragment.
+///
+/// # Errors
+///
+/// [`QueryError::UnknownCollection`]; a failed grant read or folded `exists` read (`storage`): the read fails, it never
+/// runs without the rule.
+pub(crate) fn fragment(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    user: &User,
+    params: &mut Params,
+    cache: &mut FragmentCache,
+) -> Result<Fragment, QueryError> {
+    if let Some(found) = cache.by_collection.get(collection) {
+        return Ok(found.clone());
+    }
+    let own = schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
+    let columns = Columns::Alias(ROW_ALIAS);
+    let context = Context { schema, own, own_name: collection, user, columns: &columns, exclude: None, prefix: "main." };
+    let table = collection.table();
+    let mut fold = Fold { conn, context, cache, tables: BTreeSet::from([table.clone()]), next: 0 };
+    let mut select = Vec::with_capacity(own.fields.len());
+    for (name, field) in &own.fields {
+        let rule = field.read.as_ref().filter(|_| name != "id");
+        // A validated schema name: safe as a quoted identifier.
+        select.push(format!("{} AS \"{name}\"", fold.field(name, rule, params)?));
+    }
+    let condition = numbered(fold.row_rule(own.rules.read.as_ref())?.into_sql(), params)?;
+    let sql = format!("(SELECT {} FROM main.\"{table}\" AS {ROW_ALIAS} WHERE {condition})", select.join(", "));
+    let mut collections = BTreeSet::from([collection.clone()]);
+    if let Some(read) = &own.rules.read {
+        collections.extend(read.dependencies());
+    }
+    let made = Fragment { sql, tables: fold.tables, collections };
+    cache.by_collection.insert(collection.clone(), made.clone());
+    Ok(made)
+}
+
+/// A part of a rule after folding: its exact value, or SQL that reads the row, with a `?` for each of its values. The
+/// marks are numbered only in the text that stays (`numbered`), so a part that the simplifier drops binds nothing.
+enum Part {
+    Known(Truth),
+    Sql(Sql),
+}
+
+impl Part {
+    fn into_sql(self) -> Sql {
+        match self {
+            Part::Known(truth) => Sql::new(known_text(truth), vec![]),
+            Part::Sql(sql) => sql,
+        }
+    }
+
+    fn not(self) -> Part {
+        match self {
+            Part::Known(truth) => Part::Known(truth.not()),
+            Part::Sql(sql) => Part::Sql(Sql::new(format!("(NOT {})", sql.text), sql.params)),
+        }
+    }
+}
+
+fn known_text(truth: Truth) -> &'static str {
+    match truth {
+        Truth::True => "(1)",
+        Truth::False => "(0)",
+        Truth::Unknown => "(NULL)",
+    }
+}
+
+/// `AND` (when `and`) or `OR` of the parts by SQLite's rules: the absorbing value (0 for `AND`, 1 for `OR`) gives
+/// itself; the neutral value is dropped; unknown stays as `(NULL)` beside the SQL parts, or is the value when no SQL part
+/// is left; no part left gives the neutral value.
+fn combine(parts: Vec<Part>, and: bool) -> Part {
+    let (absorbing, neutral, glue) = if and { (Truth::False, Truth::True, " AND ") } else { (Truth::True, Truth::False, " OR ") };
+    let mut kept: Vec<Sql> = Vec::new();
+    let mut unknown = false;
+    for part in parts {
+        match part {
+            Part::Known(truth) if truth == absorbing => return Part::Known(absorbing),
+            Part::Known(Truth::Unknown) => unknown = true,
+            Part::Known(_) => {}
+            Part::Sql(sql) => kept.push(sql),
+        }
+    }
+    if kept.is_empty() {
+        return Part::Known(if unknown { Truth::Unknown } else { neutral });
+    }
+    if unknown {
+        kept.push(Sql::new(known_text(Truth::Unknown), vec![]));
+    }
+    if kept.len() == 1 {
+        return Part::Sql(kept.remove(0));
+    }
+    let text = kept.iter().map(|sql| sql.text.as_str()).collect::<Vec<_>>().join(glue);
+    Part::Sql(Sql::new(format!("({text})"), kept.into_iter().flat_map(|sql| sql.params).collect()))
+}
+
+/// The text of `sql` with each `?` replaced by its number in `params`. The text of the rule compiler holds a `?` only as
+/// a parameter: its strings are fixed type names and its quoted names are validated schema names.
+fn numbered(sql: Sql, params: &mut Params) -> Result<String, QueryError> {
+    let mut out = String::with_capacity(sql.text.len() + 8);
+    let mut values = sql.params.into_iter();
+    let mut quote: Option<char> = None;
+    for ch in sql.text.chars() {
+        match quote {
+            Some(open) => {
+                out.push(ch);
+                // A doubled quote closes and opens again: the same text.
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            None if ch == '?' => {
+                let value = values.next().ok_or_else(|| QueryError::Internal("a rule's SQL has more marks than values".into()))?;
+                let _ = write!(out, "?{}", params.number(sql_value(value)));
+            }
+            None => out.push(ch),
+        }
+    }
+    if values.next().is_some() {
+        return Err(QueryError::Internal("a rule's SQL has more values than marks".into()));
+    }
+    Ok(out)
+}
+
+/// The folding of the rules of one fragment.
+struct Fold<'a, 'c> {
+    conn: &'c Connection,
+    context: Context<'a>,
+    cache: &'a mut FragmentCache,
+    /// The tables that the fragment's text names.
+    tables: BTreeSet<String>,
+    /// The number of the next alias of a correlated `exists`.
+    next: usize,
+}
+
+impl Fold<'_, '_> {
+    /// The value of the field `name` under its read rule: the column when the rule folds to true (or there is none),
+    /// `NULL` when it folds to false or unknown or does not compile, else `CASE WHEN <rule> THEN r."name" END`.
+    fn field(&self, name: &str, rule: Option<&Expr>, params: &mut Params) -> Result<String, QueryError> {
+        // A validated schema name: safe as a quoted identifier.
+        let column = format!("{ROW_ALIAS}.\"{name}\"");
+        let part = match rule {
+            None => Part::Known(Truth::True),
+            Some(rule) if rule.check_shape().is_ok() => self.expr(rule),
+            Some(_) => Part::Known(Truth::False),
+        };
+        Ok(match part {
+            Part::Known(Truth::True) => column,
+            Part::Known(Truth::False | Truth::Unknown) => "NULL".to_string(),
+            Part::Sql(condition) => format!("CASE WHEN {} THEN {column} END", numbered(condition, params)?),
+        })
+    }
+
+    /// The read rule: `(0)` for none and for a rule that does not compile (fail closed, as `rule_sql`).
+    fn row_rule(&mut self, rule: Option<&RowRule>) -> Result<Part, QueryError> {
+        match rule {
+            Some(RowRule::Pure(expr)) if expr.check_shape().is_ok() => Ok(self.expr(expr)),
+            Some(RowRule::WithExists(tree)) if compiles(tree, self.context.schema, self.context.own, self.context.own_name) => {
+                self.tree(tree)
+            }
+            None | Some(RowRule::Pure(_) | RowRule::WithExists(_)) => Ok(Part::Known(Truth::False)),
+        }
+    }
+
+    /// A pure condition that passed `check_shape`.
+    fn expr(&self, expr: &Expr) -> Part {
+        match expr {
+            Expr::And(items) => combine(items.iter().map(|item| self.expr(item)).collect(), true),
+            Expr::Or(items) => combine(items.iter().map(|item| self.expr(item)).collect(), false),
+            Expr::Not(inner) => self.expr(inner).not(),
+            leaf => match leaf.fold_user(self.context.user) {
+                Folded::Known(truth) => Part::Known(truth),
+                Folded::Row => Part::Sql(leaf.condition_sql(Some(self.context.user), self.context.columns)),
+            },
+        }
+    }
+
+    fn tree(&mut self, tree: &RuleTree) -> Result<Part, QueryError> {
+        Ok(match tree {
+            RuleTree::Condition(expr) => self.expr(expr),
+            RuleTree::Exists(exists) => self.exists(exists)?,
+            RuleTree::And(items) => combine(items.iter().map(|item| self.tree(item)).collect::<Result<_, _>>()?, true),
+            RuleTree::Or(items) => combine(items.iter().map(|item| self.tree(item)).collect::<Result<_, _>>()?, false),
+            RuleTree::Not(inner) => self.tree(inner)?.not(),
+        })
+    }
+
+    fn exists(&mut self, exists: &Exists) -> Result<Part, QueryError> {
+        let row_operands = exists.operands().filter(|operand| matches!(operand, Operand::Field(_))).count();
+        if row_operands == 0 {
+            return self.folded_exists(exists);
+        }
+        let row_pair = exists.pairs.iter().enumerate().find_map(|(index, (other, operand))| match operand {
+            Operand::Field(own) => Some((index, other.as_str(), own.as_str())),
+            Operand::User(_) | Operand::Value(_) => None,
+        });
+        if let (1, Some((index, other, own))) = (row_operands, row_pair) {
+            let own_class = class_of(self.context.schema, self.context.own_name, own);
+            if own_class == class_of(self.context.schema, &exists.collection, other)
+                && matches!(own_class, Some(Class::Text | Class::Integer))
+            {
+                return self.column_form(exists, index, other, own);
+            }
+        }
+        let sql = exists_sql(exists, &self.context, &mut self.next);
+        self.tables.insert(exists.collection.table());
+        if let Some(through) = &exists.through {
+            self.tables.insert(through.collection.table());
+        }
+        Ok(Part::Sql(sql))
+    }
+
+    /// An `exists` with no row operand: one `SELECT EXISTS(…)` for the read.
+    fn folded_exists(&mut self, exists: &Exists) -> Result<Part, QueryError> {
+        let sql = exists_sql(exists, &self.context, &mut 0);
+        let key = (sql.text.clone(), sql.params.iter().map(ValueKey::of_scalar).collect());
+        let found = match self.cache.folded_exists.get(&key) {
+            Some(found) => *found,
+            None => {
+                let found: i64 = self
+                    .conn
+                    .query_row(&format!("SELECT {}", sql.text), params_from_iter(sql.params.iter()), |row| row.get(0))
+                    .map_err(storage)?;
+                self.cache.reads += 1;
+                self.cache.folded_exists.insert(key, found != 0);
+                found != 0
+            }
+        };
+        Ok(Part::Known(if found { Truth::True } else { Truth::False }))
+    }
+
+    /// The column form of an `exists` whose one row operand is the pair `index` (`other` of the `exists` collection
+    /// against the row field `own`, one storage class): the distinct values of `other` among the rows that match the
+    /// other pairs, read one time, as a filter on `r."own"`. The pairs are null-safe, so a null in the set matches a
+    /// null field; the part is never unknown, as an `exists` is never unknown.
+    fn column_form(&mut self, exists: &Exists, index: usize, other: &str, own: &str) -> Result<Part, QueryError> {
+        let values = self.grant(exists, index, other)?;
+        let has_null = values.iter().any(|value| matches!(value, Scalar::Null));
+        let listed: Vec<Scalar> = values.into_iter().filter(|value| !matches!(value, Scalar::Null)).collect();
+        // A validated schema name: safe as a quoted identifier.
+        let column = format!("{ROW_ALIAS}.\"{own}\"");
+        let list = match listed.len() {
+            0 => None,
+            count if count <= MAX_LISTED_VALUES => Some(Sql::new(format!("+{column} IN ({})", vec!["?"; count].join(", ")), listed)),
+            _ => {
+                let json: Vec<serde_json::Value> = listed.into_iter().map(json_of).collect();
+                let list = Scalar::Text(serde_json::Value::Array(json).to_string());
+                Some(Sql::new(format!("+{column} IN (SELECT value FROM json_each(?))"), vec![list]))
+            }
+        };
+        Ok(match (list, has_null) {
+            (None, false) => Part::Known(Truth::False),
+            (None, true) => Part::Sql(Sql::new(format!("({column} IS NULL)"), vec![])),
+            (Some(list), true) => Part::Sql(Sql::new(format!("({} OR {column} IS NULL)", list.text), list.params)),
+            (Some(list), false) if cannot_be_null(&self.context.own.fields, own) => {
+                Part::Sql(Sql::new(format!("({})", list.text), list.params))
+            }
+            // A null field is not in the set: `IN` would be unknown, and `NOT` of it would not pass the row as the
+            // correlated form does.
+            (Some(list), false) => Part::Sql(Sql::new(format!("(({}) IS 1)", list.text), list.params)),
+        })
+    }
+
+    /// The distinct values of `other` of the `exists` collection among the rows that match the pairs other than
+    /// `index` (and the join step), read on the reader one time for the read; sorted.
+    fn grant(&mut self, exists: &Exists, index: usize, other: &str) -> Result<Vec<Scalar>, QueryError> {
+        let parts = exists_parts(exists, &self.context, &mut 0, Some(index));
+        // A validated schema name: safe as a quoted identifier.
+        let mut text = format!("SELECT DISTINCT {}.\"{other}\" FROM {}", parts.alias, parts.from.text);
+        if !parts.condition.text.is_empty() {
+            let _ = write!(text, " WHERE {}", parts.condition.text);
+        }
+        let values = [parts.from.params, parts.condition.params].concat();
+        let key = (text, values.iter().map(ValueKey::of_scalar).collect::<Vec<_>>());
+        if let Some(found) = self.cache.grants.get(&key) {
+            return Ok(found.clone());
+        }
+        let mut statement = self.conn.prepare(&key.0).map_err(storage)?;
+        let rows = statement.query_map(params_from_iter(values.iter()), |row| row.get::<_, SqliteValue>(0)).map_err(storage)?;
+        let mut found = Vec::new();
+        for row in rows {
+            found.push(match row.map_err(storage)? {
+                SqliteValue::Null => Scalar::Null,
+                SqliteValue::Integer(int) => Scalar::Int(int),
+                SqliteValue::Real(real) => Scalar::Real(real),
+                SqliteValue::Text(text) => Scalar::Text(text),
+                SqliteValue::Blob(_) => return Err(QueryError::Internal("a grant read gave a blob".into())),
+            });
+        }
+        drop(statement);
+        found.sort_by_key(ValueKey::of_scalar);
+        found.dedup_by_key(|value| ValueKey::of_scalar(value));
+        self.cache.reads += 1;
+        self.cache.grants.insert(key, found.clone());
+        Ok(found)
+    }
+}
+
+fn json_of(value: Scalar) -> serde_json::Value {
+    match value {
+        Scalar::Null => serde_json::Value::Null,
+        Scalar::Bool(flag) => serde_json::Value::from(i64::from(flag)),
+        Scalar::Int(int) => serde_json::Value::from(int),
+        Scalar::Real(real) => serde_json::Value::from(real),
+        Scalar::Text(text) => serde_json::Value::from(text),
+    }
+}
+
+/// The rows of `text` with `values` (`?1` first), each column as the JSON value that `db.sql` gives: for the test entries
+/// of `Database`.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn rows_for_tests(conn: &Connection, text: &str, values: &[SqlValue]) -> Result<Vec<crate::raw_sql::SqlRow>, QueryError> {
+    use rusqlite::types::ValueRef;
+    let mut statement = conn.prepare(text).map_err(storage)?;
+    let names: Vec<String> = statement.column_names().into_iter().map(str::to_string).collect();
+    let mut rows = statement.query(params_from_iter(values.iter())).map_err(storage)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(storage)? {
+        let mut object = crate::raw_sql::SqlRow::new();
+        for (index, name) in names.iter().enumerate() {
+            let value = match row.get_ref(index).map_err(storage)? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(int) => serde_json::Value::from(int),
+                ValueRef::Real(real) => serde_json::Value::from(real),
+                ValueRef::Text(bytes) => serde_json::Value::from(String::from_utf8_lossy(bytes).into_owned()),
+                ValueRef::Blob(_) => return Err(QueryError::Internal(format!("the column \"{name}\" is a blob"))),
+            };
+            object.insert(name.clone(), value);
+        }
+        out.push(object);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The folding against the current rule path, on trees built in Rust (no `Schema::validate`, so a null literal can
+    //! appear): for each row, the folded condition has the value (1, 0 or NULL) of `RowRule::to_sql`, and a folded field
+    //! rule gives the value of `Expr::Masked`.
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+    use rusqlite::types::Value as Cell;
+
+    use super::*;
+    use crate::{
+        expr::SessionField,
+        names::PackageName,
+        scalar::{SessionKindValue, SessionValues},
+    };
+
+    const SCHEMA: &str = r#"{
+        "formatVersion": 6,
+        "collections": {
+            "items": {
+                "fields": { "f": { "type": "int", "required": false }, "g": { "type": "text", "required": false } },
+                "indexes": [], "rules": {}
+            },
+            "extras": {
+                "fields": {
+                    "h": { "type": "int", "required": false },
+                    "owner": { "type": "text", "required": false },
+                    "k": { "type": "text", "required": false }
+                },
+                "indexes": [], "rules": {}
+            }
+        }
+    }"#;
+
+    /// Test DDL: a library test cannot use the canonical DDL of `ferrobase-migrate` (another build of this crate).
+    const DDL: &str = r#"
+        CREATE TABLE "t_items" ("id" TEXT PRIMARY KEY NOT NULL, "f" INTEGER, "g" TEXT) STRICT;
+        CREATE TABLE "t_extras" ("id" TEXT PRIMARY KEY NOT NULL, "h" INTEGER, "owner" TEXT, "k" TEXT) STRICT;
+        INSERT INTO "t_items" VALUES ('i0', 1, 'x'), ('i1', NULL, 'y'), ('i2', 2, NULL), ('i3', NULL, NULL), ('i4', 3, 'x');
+    "#;
+
+    const ME: &str = "01000000000000000000000000";
+
+    fn items() -> CollectionName {
+        CollectionName::parse("t/items").unwrap()
+    }
+
+    fn others() -> CollectionName {
+        CollectionName::parse("t/extras").unwrap()
+    }
+
+    fn schema() -> Schema {
+        Schema::from_compiled(&PackageName::parse("t").unwrap(), SCHEMA).unwrap()
+    }
+
+    /// A row of `extras`: `(id, h, owner, k)`.
+    type Extra = (&'static str, Option<i64>, Option<&'static str>, Option<&'static str>);
+
+    /// The rows of `extras`; a row is in the table when its flag is set.
+    const OTHERS: [Extra; 5] = [
+        ("o0", Some(1), Some(ME), Some("x")),
+        ("o1", None, Some(ME), None),
+        ("o2", Some(3), Some("someone"), Some("y")),
+        ("o3", Some(2), None, Some("x")),
+        ("o4", None, Some("someone"), None),
+    ];
+
+    fn open(present: &[bool]) -> Connection {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(DDL).unwrap();
+        for ((id, h, owner, k), _) in OTHERS.iter().zip(present).filter(|(_, present)| **present) {
+            conn.execute(r#"INSERT INTO "t_extras" VALUES (?1, ?2, ?3, ?4)"#, rusqlite::params![id, h, owner, k]).unwrap();
+        }
+        conn
+    }
+
+    fn user(role: &str, kind: SessionKindValue, mfa: bool) -> User {
+        User { id: ME.to_string().into(), role: role.to_string(), session: SessionValues { kind, mfa } }
+    }
+
+    fn eq(a: Expr, b: Expr) -> Expr {
+        Expr::Eq(Box::new(a), Box::new(b))
+    }
+
+    fn role() -> Expr {
+        Expr::User("role".into())
+    }
+
+    fn null_part() -> Expr {
+        eq(role(), Expr::Value(Scalar::Null))
+    }
+
+    fn field(name: &str) -> Expr {
+        Expr::Field(name.into())
+    }
+
+    fn value(scalar: Scalar) -> Expr {
+        Expr::Value(scalar)
+    }
+
+    fn text(value: &str) -> Scalar {
+        Scalar::Text(value.into())
+    }
+
+    fn exists(pairs: Vec<(&str, Operand)>) -> RuleTree {
+        RuleTree::Exists(Exists {
+            collection: others(),
+            pairs: pairs.into_iter().map(|(name, operand)| (name.to_string(), operand)).collect(),
+            through: None,
+        })
+    }
+
+    /// The parts of the trees: user-only parts, `exists` with no row operand, row parts, and `exists` with row operands
+    /// (the column form of each class, a grant of another class, and two row operands).
+    fn leaves() -> Vec<RuleTree> {
+        let condition = RuleTree::Condition;
+        let me = || Operand::User(crate::rule::UserValue::Id);
+        vec![
+            condition(null_part()),
+            condition(eq(role(), value(text("admin")))),
+            condition(eq(Expr::Session(SessionField::Kind), value(text("server")))),
+            condition(eq(Expr::Session(SessionField::Mfa), value(Scalar::Bool(true)))),
+            condition(eq(field("f"), value(Scalar::Int(1)))),
+            condition(eq(field("f"), value(Scalar::Null))),
+            condition(Expr::IsNull(Box::new(field("g")))),
+            condition(eq(field("g"), value(text("x")))),
+            exists(vec![("owner", me())]),
+            exists(vec![("k", Operand::Value(text("none")))]),
+            exists(vec![("h", Operand::Field("f".into()))]),
+            exists(vec![("k", Operand::Field("g".into())), ("owner", me())]),
+            exists(vec![("h", Operand::Field("g".into()))]),
+            exists(vec![("h", Operand::Field("f".into())), ("k", Operand::Field("g".into()))]),
+        ]
+    }
+
+    fn tree() -> impl Strategy<Value = RuleTree> {
+        let leaf = proptest::sample::select(leaves());
+        leaf.prop_recursive(4, 24, 3, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(RuleTree::And),
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(RuleTree::Or),
+                inner.prop_map(|item| RuleTree::Not(Box::new(item))),
+            ]
+        })
+    }
+
+    /// A pure condition over the same parts, for a field rule.
+    fn pure() -> impl Strategy<Value = Expr> {
+        let leaf = proptest::sample::select(leaves().into_iter().filter_map(|leaf| leaf.to_expr()).collect::<Vec<_>>());
+        leaf.prop_recursive(4, 24, 3, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(Expr::And),
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(Expr::Or),
+                inner.prop_map(|item| Expr::Not(Box::new(item))),
+            ]
+        })
+    }
+
+    fn users() -> impl Strategy<Value = User> {
+        let kind = prop_oneof![Just(SessionKindValue::User), Just(SessionKindValue::Server), Just(SessionKindValue::ApiToken)];
+        (prop_oneof![Just("admin"), Just("member")], kind, any::<bool>()).prop_map(|(role, kind, mfa)| user(role, kind, mfa))
+    }
+
+    /// The value of `condition` (with `values`, numbered or positional) for each row of `items`.
+    fn values_by_row<P: rusqlite::ToSql>(conn: &Connection, condition: &str, values: &[P]) -> BTreeMap<String, Cell> {
+        let sql = format!(r#"SELECT r."id", {condition} FROM main."t_items" AS r"#);
+        let mut statement = conn.prepare(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let rows =
+            statement.query_map(params_from_iter(values.iter()), |row| Ok((row.get::<_, String>(0)?, row.get::<_, Cell>(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// The folding of the rules of `items` (named `name`).
+    fn fold<'a>(
+        conn: &'a Connection,
+        (schema, name): (&'a Schema, &'a CollectionName),
+        user: &'a User,
+        columns: &'a Columns<'a>,
+        cache: &'a mut FragmentCache,
+    ) -> Fold<'a, 'a> {
+        let own = &schema.collections[name];
+        let context = Context { schema, own, own_name: name, user, columns, exclude: None, prefix: "main." };
+        Fold { conn, context, cache, tables: BTreeSet::new(), next: 0 }
+    }
+
+    /// The folded condition of `rule` and the condition of the rule path, each for every row.
+    fn both(conn: &Connection, rule: &RowRule, user: &User) -> (BTreeMap<String, Cell>, BTreeMap<String, Cell>, String) {
+        let schema = schema();
+        let name = items();
+        let columns = Columns::Alias(ROW_ALIAS);
+        let mut cache = FragmentCache::default();
+        let mut params = Params::default();
+        let part = fold(conn, (&schema, &name), user, &columns, &mut cache).row_rule(Some(rule)).unwrap();
+        let folded = numbered(part.into_sql(), &mut params).unwrap();
+        let (path, path_values) = rule.to_sql(&schema, &items(), user);
+        (values_by_row(conn, &folded, params.values()), values_by_row(conn, &path, &path_values), folded)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        #[test]
+        fn folded_parts_keep_three_valued_logic(tree in tree(), user in users(), present in proptest::array::uniform5(any::<bool>())) {
+            let conn = open(&present);
+            let rule = RowRule::new(tree);
+            let (folded, path, text) = both(&conn, &rule, &user);
+            prop_assert_eq!(folded, path, "{:?} folded to {}", rule, text);
+        }
+
+        #[test]
+        fn a_folded_field_rule_is_the_masked_value(rule in pure(), user in users()) {
+            let conn = open(&[true; 5]);
+            let schema = schema();
+            let name = items();
+            let columns = Columns::Alias(ROW_ALIAS);
+            let mut cache = FragmentCache::default();
+            let mut params = Params::default();
+            let column = fold(&conn, (&schema, &name), &user, &columns, &mut cache).field("g", Some(&rule), &mut params).unwrap();
+            let masked = Expr::Masked { field: "g".into(), rule: Box::new(rule.clone()) }.operand_sql(Some(&user), &columns);
+            prop_assert_eq!(
+                values_by_row(&conn, &column, params.values()),
+                values_by_row(&conn, &masked.text, &masked.params),
+                "{:?} gave {}", rule, column
+            );
+        }
+    }
+
+    /// Fixed cases of ruling 23: an unknown part stays unknown under `NOT`.
+    #[test]
+    fn unknown_is_never_folded_to_false() {
+        let conn = open(&[true; 5]);
+        let member = user("member", SessionKindValue::User, false);
+        let not_null = RowRule::Pure(Expr::Not(Box::new(null_part())));
+        let (folded, path, sql) = both(&conn, &not_null, &member);
+        assert_eq!(sql, "(NULL)");
+        assert_eq!(folded, path);
+        assert!(folded.values().all(|value| *value == Cell::Null), "{folded:?}");
+
+        let not_and = RowRule::Pure(Expr::Not(Box::new(Expr::And(vec![null_part(), eq(field("f"), value(Scalar::Int(1)))]))));
+        let (folded, path, sql) = both(&conn, &not_and, &member);
+        assert_eq!(folded, path, "{sql}");
+        // f = 1: NOT (NULL AND 1) is NULL; f = 2: NOT (NULL AND 0) is 1; f null: NULL
+        assert_eq!(folded["i0"], Cell::Null);
+        assert_eq!(folded["i2"], Cell::Integer(1));
+
+        let or = RowRule::Pure(Expr::Or(vec![null_part(), eq(field("g"), value(text("x")))]));
+        let (folded, path, sql) = both(&conn, &or, &member);
+        assert_eq!(folded, path, "{sql}");
+        assert_eq!(folded["i0"], Cell::Integer(1));
+        assert_eq!(folded["i1"], Cell::Null);
+    }
+
+    /// A rule that `Schema::validate` would refuse gives `(0)`, and a field rule that does not compile hides the field.
+    #[test]
+    fn a_rule_that_does_not_compile_fails_closed() {
+        let conn = open(&[true; 5]);
+        let member = user("admin", SessionKindValue::User, false);
+        let broken_exists = RuleTree::Or(vec![
+            RuleTree::Condition(eq(role(), value(text("admin")))),
+            RuleTree::Exists(Exists {
+                collection: CollectionName::parse("t/nowhere").unwrap(),
+                pairs: vec![("x".into(), Operand::Field("f".into()))],
+                through: None,
+            }),
+        ]);
+        let not_a_condition = RowRule::Pure(eq(Expr::And(vec![]), value(Scalar::Int(1))));
+        for rule in [RowRule::new(broken_exists), not_a_condition] {
+            let mut schema = schema();
+            if let Some(own) = schema.collections.get_mut(&items()) {
+                own.rules.read = Some(rule);
+                if let Some(g) = own.fields.get_mut("g") {
+                    g.read = Some(eq(Expr::Or(vec![]), value(Scalar::Int(1))));
+                }
+            }
+            let mut params = Params::default();
+            let made = fragment(&conn, &schema, &items(), &member, &mut params, &mut FragmentCache::default()).unwrap();
+            assert!(made.sql.ends_with(r#" WHERE (0))"#), "{}", made.sql);
+            assert!(made.sql.contains(r#"NULL AS "g""#), "{}", made.sql);
+        }
+    }
+
+    #[test]
+    fn a_fragment_is_qualified_and_parenthesized() {
+        let conn = open(&[true; 5]);
+        let mut schema = schema();
+        if let Some(own) = schema.collections.get_mut(&items()) {
+            own.rules.read = Some(RowRule::new(exists(vec![("h", Operand::Field("g".into()))])));
+        }
+        let member = user("member", SessionKindValue::User, false);
+        let made = fragment(&conn, &schema, &items(), &member, &mut Params::default(), &mut FragmentCache::default()).unwrap();
+        assert!(made.sql.starts_with("(SELECT ") && made.sql.ends_with(')'), "{}", made.sql);
+        assert!(made.sql.contains(r#" FROM main."t_items" AS r WHERE "#), "{}", made.sql);
+        assert!(made.sql.contains(r#"FROM main."t_extras" AS o0"#), "{}", made.sql);
+        assert_eq!(made.tables, BTreeSet::from(["t_items".to_string(), "t_extras".to_string()]));
+        assert_eq!(made.collections, BTreeSet::from([items(), others()]));
+    }
+}
