@@ -415,6 +415,12 @@ pub fn in_child(name: &str) -> bool {
 
 /// As `in_child`, with the environment variable `variable`.
 pub fn in_child_of(variable: &str, name: &str) -> bool {
+    in_child_guarded(variable, name, HANG_GUARD)
+}
+
+/// As `in_child_of`, with the watchdog `guard` in place of `HANG_GUARD`: for a child whose step waits longer than
+/// `HANG_GUARD` by design (the wait of the host for a load is the wall backstop of its limit plus `THREAD_GRACE`).
+pub fn in_child_guarded(variable: &str, name: &str, guard: Duration) -> bool {
     if std::env::var(variable).ok().as_deref() != Some(name) {
         return false;
     }
@@ -423,7 +429,7 @@ pub fn in_child_of(variable: &str, name: &str) -> bool {
     let (keep, never) = std::sync::mpsc::channel::<()>();
     std::mem::forget(keep);
     ferrobase_log::spawn_thread(move || {
-        if never.recv_timeout(HANG_GUARD).is_err() {
+        if never.recv_timeout(guard).is_err() {
             let wait = WAITING.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let wait = wait.unwrap_or_else(|| "no wait of the support module".to_string());
             println!("WATCHDOG: a step of the child did not return; the wait in progress: {wait}");

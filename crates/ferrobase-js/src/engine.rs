@@ -48,8 +48,9 @@ pub(crate) const LOAD_CALL: u64 = 0;
 const LOAD_BACKSTOP_LIMITS: u32 = 2;
 
 /// The wall backstop of a load under `limit`: `None` when it is too large for a `Duration` (a backstop that never
-/// comes; the CPU limit stays).
-pub(crate) fn load_backstop(limit: Duration) -> Option<Duration> {
+/// comes; the CPU limit stays). Public for the tests whose watchdog must outlast the wait of the host for a load.
+#[must_use]
+pub fn load_backstop(limit: Duration) -> Option<Duration> {
     limit.checked_mul(LOAD_BACKSTOP_LIMITS)
 }
 
