@@ -2029,6 +2029,23 @@ mod tests {
         assert_eq!(inputs.bundle.route_memory.get(&notes), Some(&(300 * 1024 * 1024)));
     }
 
+    /// The twin of the test above for the pool of the data steps of `migrate down` (`migrate::steps_pool`): it runs no
+    /// route call, so it cuts no route memory and logs no `route_memory_cut`.
+    #[tokio::test]
+    async fn the_data_step_pool_of_migrate_down_cuts_no_route_memory() {
+        let (_dir, app) = example_app();
+        replace(
+            &app.join("packages/notes/manifest.ts"),
+            "server: 'server/index.ts',",
+            "server: 'server/index.ts',\n    routeMemoryMb: 300,",
+        );
+        let data = ferrobase_testlog::private_tempdir();
+        let log = ferrobase_testlog::Capturing::start();
+        let pool = crate::migrate::steps_pool(&app, data.path()).await.unwrap();
+        ferrobase_log::spawn_blocking(move || drop(pool)).await.unwrap();
+        assert_eq!(log.named("route_memory_cut"), Vec::new());
+    }
+
     /// Part 3a in the backend that `dev` starts again in the process (spec 15 of part 5d): a client write runs the hooks
     /// of the server code on the pool of the backend (the `before` hook of `notes/authors` enqueues the job
     /// `note-digest`), and after a restart the job waits in `_jobs` for the runner of the new backend. The copy delays the
