@@ -963,6 +963,14 @@ impl Plugin for OneEntryPlugin {
                 return Err(anyhow::anyhow!(message));
             }
         };
+        // The `?optional` step of app code (ruling 10). The patches above are for files of `node_modules` only, so at most
+        // one of the two changes a module.
+        let with =
+            |answer: &mut dyn FnMut(&ClientOwners)| answer(&self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owners);
+        let patched = match crate::client_packages::optional_step(&with, args.id, patched.as_deref().unwrap_or(args.code)) {
+            Ok(optional) => optional.or(patched),
+            Err((key, error)) => return Err(self.record_error(key, error)),
+        };
         let code = patched.as_deref().unwrap_or(args.code);
         if code.contains("env") && self.is_client_code(args.id) {
             let uses = scan_env_uses(args.id, code);

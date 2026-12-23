@@ -804,6 +804,211 @@ async fn a_relative_path_to_an_entry_stays_refused() {
     }
 }
 
+/// The entry `./api` of the optional peer `cal`: `used`, `unused` and `Picker`, each with its marker.
+const CAL_API: &str =
+    "export const used = () => 'MARKER_USED'\nexport const unused = () => 'MARKER_UNUSED'\nexport const Picker = () => 'MARKER_PICKER'\n";
+
+/// The route of `extra` that imports `cal` with `?optional`.
+const OPTIONAL_ROUTE: &str =
+    "import cal from '@t/cal/api?optional'\nexport default function E() { return cal ? cal.used() : 'MARKER_NONE' }\n";
+
+/// `extra` (`@t/extra`) with the route `route` and the optional peer `cal`, with the source `@t/cal` when `source`;
+/// `cal` (`@t/cal`, the entry `./api`) is installed when `installed`. `shell` is the shell's `optionalPackages`.
+fn optional_cal(root: &Path, route: &str, installed: bool, source: bool, shell: &[(&str, &str)]) -> (Vec<ClientPackage>, PackageImports) {
+    write(root, "packages/extra/routes/index.tsx", route);
+    let sources: &[(&str, &str)] = if source { &[("cal", "@t/cal")] } else { &[] };
+    let mut client = vec![package(root, "extra", false, &[])];
+    let mut map = vec![importing(root, "extra", "@t/extra", json!(null), &[], &["cal"], sources)];
+    if installed {
+        write(root, "packages/cal/routes/index.tsx", "export default function Index() { return 'MARKER_CAL_INDEX' }\n");
+        write(root, "packages/cal/api.ts", CAL_API);
+        client.push(package(root, "cal", false, &[]));
+        map.push(importing(root, "cal", "@t/cal", json!({"./api": "./api"}), &[], &[], &[]));
+    }
+    let shell = shell.iter().map(|(name, npm)| ((*name).to_string(), (*npm).to_string())).collect();
+    (client, PackageImports::new(map, shell).unwrap())
+}
+
+/// Spec 14.4.4: an absent optional peer is `undefined`, and nothing of it is in the output.
+#[tokio::test]
+async fn an_absent_optional_peer_is_undefined() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, false, true, &[]);
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_NONE"), "{mode:?}: no MARKER_NONE");
+        assert!(!text.contains("MARKER_USED"), "{mode:?}: the absent peer is in the output");
+    }
+}
+
+/// Spec 14.4.4: an installed optional peer is the namespace of its entry; the presence test is constant, so tree shaking
+/// keeps only the members in use (web and native; dev keeps whole modules).
+#[tokio::test]
+async fn an_installed_optional_peer_is_its_namespace() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, true, true, &[]);
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_USED"), "{mode:?}: no MARKER_USED");
+        if matches!(mode, Mode::Web | Mode::Native) {
+            assert!(!text.contains("MARKER_UNUSED"), "{mode:?}: a member that no code uses is in the output");
+        }
+    }
+}
+
+/// Review Focus 5: a package in `node_modules` with the npm name of an absent optional peer (a dev dependency) is absent.
+#[tokio::test]
+async fn a_dev_dependency_is_absent() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "node_modules/@t/cal/package.json", "{\"name\": \"@t/cal\", \"exports\": {\"./api\": \"./api.js\"}}");
+        write(root, "node_modules/@t/cal/api.js", "export const used = () => 'MARKER_USED'\n");
+        let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, false, true, &[]);
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_NONE"), "{mode:?}: no MARKER_NONE");
+        assert!(!text.contains("MARKER_USED"), "{mode:?}: the dev dependency is in the output");
+    }
+}
+
+/// Review Focus 4: an optional peer with no `peerSources` entry is unknown, also when it is installed.
+#[tokio::test]
+async fn an_optional_peer_with_no_source_is_unknown() {
+    for mode in WITH_DEV {
+        for installed in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, installed, false, &[]);
+            let errors = refused_with(mode, root, client, imports, "MARKER_USED").await;
+            assert_first(mode, &errors, "package_import_unknown", &["packages/extra/routes/index.tsx", "@t/cal/api?optional"]);
+        }
+    }
+}
+
+/// Spec 14.4.4: a use of the binding outside the permitted list stops the build, at the line of the use.
+#[tokio::test]
+async fn a_wrong_use_stops_the_build() {
+    let route = "import cal from '@t/cal/api?optional'\nconst { used } = cal\nexport default function E() { return used() }\n";
+    for mode in WITH_DEV {
+        for installed in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let (client, imports) = optional_cal(root, route, installed, true, &[]);
+            let errors = refused_with(mode, root, client, imports, "MARKER_USED").await;
+            assert_first(mode, &errors, "package_import_optional_use", &["cal", "@t/cal/api?optional"]);
+            assert_eq!(errors[0].file.as_deref(), Some("packages/extra/routes/index.tsx"), "{mode:?}");
+            assert_eq!(errors[0].line, Some(2), "{mode:?}: {errors:#?}");
+        }
+    }
+}
+
+/// Ruling 10: a JSX member of an optional binding is a member use.
+#[tokio::test]
+async fn a_jsx_member_of_an_optional_peer() {
+    let route = "import cal from '@t/cal/api?optional'\nexport default function E() { return cal ? <cal.Picker /> : null }\n";
+    for mode in WITH_DEV {
+        for installed in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            if matches!(mode, Mode::Web | Mode::DevWeb) {
+                // The JSX runtimes: the web fixture has no React of its own.
+                fake_react(root, "APP");
+                write(
+                    root,
+                    "node_modules/react/package.json",
+                    "{\"name\": \"react\", \"version\": \"19.3.0\", \"exports\": {\".\": \"./index.js\", \"./jsx-runtime\": \"./jsx-runtime.js\", \"./jsx-dev-runtime\": \"./jsx-dev-runtime.js\", \"./compiler-runtime\": \"./compiler-runtime.js\"}}",
+                );
+                write(root, "node_modules/react/jsx-dev-runtime.js", "export const jsxDEV = 'MARKER_APP_JSX'\n");
+            }
+            let (client, imports) = optional_cal(root, route, installed, true, &[]);
+            let text = built_with(mode, root, client, imports).await;
+            assert_eq!(text.contains("MARKER_PICKER"), installed, "{mode:?}, installed {installed}");
+        }
+    }
+}
+
+/// Ruling 18: a type-only import of an absent optional peer needs no `?optional`, and leaves nothing of the peer.
+#[tokio::test]
+async fn a_type_only_import_needs_no_optional() {
+    let route = "import type { Ev } from '@t/cal/api'\nimport { type Ev2 } from '@t/cal/api'\nexport default function E(): string {\n    const a: Ev | undefined = undefined\n    const b: Ev2 | undefined = undefined\n    return String(a) + String(b) + 'MARKER_TYPES'\n}\n";
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        let (client, imports) = optional_cal(root, route, false, true, &[]);
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_TYPES"), "{mode:?}: no MARKER_TYPES");
+        assert!(!text.contains("@t/cal") && !text.contains("MARKER_USED"), "{mode:?}: the peer is in the output");
+    }
+}
+
+/// Ruling 20: no app key is needed for the `?optional` imports of packages.
+#[tokio::test]
+async fn no_app_key_is_needed_for_package_optional_imports() {
+    for mode in WITH_DEV {
+        for installed in [true, false] {
+            let fixture = app(mode);
+            let root = &fixture.root;
+            let mut package_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+            package_json.as_object_mut().unwrap().remove("ferrobase");
+            write(root, "package.json", &package_json.to_string());
+            let (client, imports) = optional_cal(root, OPTIONAL_ROUTE, installed, true, &[]);
+            assert!(imports.shell_optional().is_empty());
+            let text = built_with(mode, root, client, imports).await;
+            assert_eq!(text.contains("MARKER_USED"), installed, "{mode:?}, installed {installed}");
+        }
+    }
+}
+
+/// The shell's home with a `?optional` import of `cal`.
+const SHELL_OPTIONAL: &str =
+    "import cal from '@t/cal/api?optional'\nexport default function Page() { return cal ? cal.used() : 'MARKER_NONE' }\n";
+
+/// Spec 14.4.5: a package that `optionalPackages` names and that is not installed is `undefined` for the shell.
+#[tokio::test]
+async fn the_shell_gets_undefined_for_a_declared_absent_package() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "app/index.tsx", SHELL_OPTIONAL);
+        let (client, imports) = optional_cal(root, "export default function E() { return 'E' }\n", false, true, &[("cal", "@t/cal")]);
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_NONE"), "{mode:?}: no MARKER_NONE");
+        assert!(!text.contains("MARKER_USED"), "{mode:?}");
+    }
+}
+
+/// Spec 14.4.5: a package that `optionalPackages` names and that is installed is the namespace of its entry.
+#[tokio::test]
+async fn the_shell_gets_an_installed_declared_package() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "app/index.tsx", SHELL_OPTIONAL);
+        let (client, imports) = optional_cal(root, "export default function E() { return 'E' }\n", true, true, &[("cal", "@t/cal")]);
+        let text = built_with(mode, root, client, imports).await;
+        assert!(text.contains("MARKER_USED"), "{mode:?}: no MARKER_USED");
+    }
+}
+
+/// Spec 14.4.5: a `?optional` import in the shell of a package that `optionalPackages` does not name is unknown, also
+/// when the package is installed.
+#[tokio::test]
+async fn an_undeclared_package_is_unknown_for_the_shell() {
+    for mode in WITH_DEV {
+        let fixture = app(mode);
+        let root = &fixture.root;
+        write(root, "app/index.tsx", SHELL_OPTIONAL);
+        let (client, imports) = optional_cal(root, "export default function E() { return 'E' }\n", true, true, &[]);
+        // No good build first: the shell's own home needs the map.
+        let Err(errors) = run_with(mode, root, client, imports, "").await else { panic!("{mode:?}: the build took the import") };
+        assert!(!format!("{errors:?}").contains("MARKER_USED"), "{mode:?}: {errors:#?}");
+        assert_first(mode, &errors, "package_import_unknown", &["app/index.tsx", "@t/cal/api?optional"]);
+    }
+}
+
 /// The guard of server code speaks first: the server code of another package is `server_code_imported`, not a cross
 /// package import (ruling 7: after the server-code guard).
 #[tokio::test]

@@ -8,7 +8,10 @@ use std::{
 
 use crate::{
     error::{BuildError, CrossPackageImport, NativeModuleReason, PackageImportFacts, io},
-    package_imports::{Importer, Judged, PackageImports, Side},
+    package_imports::{
+        Importer, Judged, PackageImports, Side,
+        optional::{self, OptionalJudge},
+    },
     sources::{
         Refusal, check_package_file, display, in_installed_package, in_package_source, node_package_link, node_package_root, normalize,
         path_from,
@@ -492,6 +495,23 @@ impl ClientOwners {
         Some(BuildError::PackageNotAPeer(facts(&peer.name)))
     }
 
+    /// The presence of the package of the `?optional` import `specifier` of the client file `importer`
+    /// ([`crate::package_imports::optional::OptionalJudge::presence`]), by [`ClientOwners::by_name`].
+    fn optional_presence(&self, importer: &str, specifier: &str) -> Option<Result<bool, BuildError>> {
+        let judged = self.by_name(importer, specifier)?.judged;
+        Some(judged.map(|judged| matches!(judged, Judged::Entry { .. })))
+    }
+
+    /// The label of the client file `id` in an error of the `?optional` step, when the step is for it: a script of the
+    /// app or of a package (no npm file, no virtual module) whose text `code` may need the step.
+    fn optional_label(&self, id: &str, code: &str) -> Option<String> {
+        if id.starts_with('\0') || !self.is_client_code(id) || !self.imports.wants_optional_step(code) {
+            return None;
+        }
+        let canonical = Path::new(crate::web::split_query(id).0).canonicalize().ok()?;
+        Some(self.owner_of(&canonical).map_or_else(|| display(&self.app, &canonical), |index| self.label(index, &canonical)))
+    }
+
     /// Whether `id` is app code: under the app (no `node_modules` part) or under a package directory (no `node_modules`
     /// part below it).
     pub(crate) fn is_client_code(&self, id: &str) -> bool {
@@ -509,6 +529,47 @@ impl ClientOwners {
         let rest = canonical.strip_prefix(dir).unwrap_or(canonical);
         let base = self.labels.get(name).cloned().unwrap_or_else(|| format!("packages/{name}"));
         format!("{base}/{}", rest.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+/// The owners of a client build, lent by `with` for one answer at a time: the build's lock is held only for each
+/// question of the `?optional` step, not for its parse (transform hooks run in parallel).
+struct LentOwners<'a, W> {
+    with: &'a W,
+    importer: &'a str,
+}
+
+impl<W: Fn(&mut dyn FnMut(&ClientOwners))> OptionalJudge for LentOwners<'_, W> {
+    fn presence(&self, specifier: &str) -> Option<Result<bool, BuildError>> {
+        let mut answer = None;
+        (self.with)(&mut |owners| answer = owners.optional_presence(self.importer, specifier));
+        answer
+    }
+
+    fn names_package(&self, npm: &str) -> bool {
+        let mut answer = false;
+        (self.with)(&mut |owners| answer = owners.imports.names_package(npm));
+        answer
+    }
+}
+
+/// The `?optional` step of the `transform` hook of a client build (ruling 10) on the module text `code` of `id`, with the
+/// owners of the build that `with` lends. `Ok(None)`: the module stays as it is. The step is for app code only.
+///
+/// # Errors
+///
+/// The refusal, with the key that sorts it among the refusals of the build (the importer as the error names it).
+pub(crate) fn optional_step(
+    with: &impl Fn(&mut dyn FnMut(&ClientOwners)),
+    id: &str,
+    code: &str,
+) -> Result<Option<String>, (String, BuildError)> {
+    let mut label = None;
+    with(&mut |owners| label = owners.optional_label(id, code));
+    let Some(label) = label else { return Ok(None) };
+    match optional::rewrite(id, &label, code, &LentOwners { with, importer: id }) {
+        Ok(rewritten) => Ok(rewritten.map(|rewritten| rewritten.code)),
+        Err(error) => Err((label, error)),
     }
 }
 

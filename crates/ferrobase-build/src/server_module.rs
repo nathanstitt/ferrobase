@@ -34,7 +34,8 @@ use rolldown::{
     SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, PluginHookMeta, PluginOrder, SharedLoadPluginContext,
+        HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext,
+        PluginContextResolveOptions, PluginHookMeta, PluginOrder, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{Output, ResolvedExternal, TsConfig, side_effects::HookSideEffects};
@@ -44,7 +45,10 @@ use tracing::Instrument;
 use crate::{
     diagnostic::Diagnostic,
     error::{BuildError, CrossPackageImport, PackageImportFacts, io},
-    package_imports::{Importer, Judged, PackageImports, Side},
+    package_imports::{
+        Importer, Judged, PackageImports, Side,
+        optional::{self, OptionalJudge},
+    },
     resolve::Tsconfig,
     schema_bundle::Reads,
     server_npm::{NODE_BUILTINS, Package, is_node_builtin, package_root},
@@ -641,6 +645,18 @@ impl ServerModulePlugin {
         importer_package: Option<usize>,
         specifier: &str,
     ) -> Option<HookResolveIdReturn> {
+        let (label, query, judged) = self.judged(importer, importer_package, specifier)?;
+        Some(self.entry_of(ctx, importer, importer_package, specifier, query, &label, judged).await)
+    }
+
+    /// The judgement of [`Self::entry_step`], before the resolve: the importer as an error names it, the query of the
+    /// import (none for `?optional`), and the judgement. `None`: the map does not judge the import.
+    fn judged<'s>(
+        &self,
+        importer: &str,
+        importer_package: Option<usize>,
+        specifier: &'s str,
+    ) -> Option<(String, &'s str, Result<Judged, BuildError>)> {
         let optional = specifier.ends_with("?optional");
         let (bare, query) = if optional { (specifier, "") } else { split_query(specifier) };
         let npm = crate::sources::package_name(bare)?;
@@ -656,7 +672,7 @@ impl ServerModulePlugin {
             Some(package) => self.imports.judge(Importer::Package { package, label: &label }, bare, Side::Server)?,
             None => Err(self.unknown_importer(index, &label, bare)?),
         };
-        Some(self.entry_of(ctx, importer, importer_package, specifier, query, &label, judged).await)
+        Some((label, query, judged))
     }
 
     /// The refusal of an import by npm name in a file of the package at `index`, which the map does not know: `None` when
@@ -738,6 +754,24 @@ impl ServerModulePlugin {
                 Err(self.refuse_with(&name, SERVER_MODULE, error))
             }
         }
+    }
+}
+
+/// The questions of the `?optional` step about the imports of one server file of a package.
+struct ServerJudge<'a> {
+    plugin: &'a ServerModulePlugin,
+    importer: &'a str,
+    importer_package: Option<usize>,
+}
+
+impl OptionalJudge for ServerJudge<'_> {
+    fn presence(&self, specifier: &str) -> Option<Result<bool, BuildError>> {
+        let (_, _, judged) = self.plugin.judged(self.importer, self.importer_package, specifier)?;
+        Some(judged.map(|judged| matches!(judged, Judged::Entry { .. })))
+    }
+
+    fn names_package(&self, npm: &str) -> bool {
+        self.plugin.imports.names_package(npm)
     }
 }
 
@@ -900,8 +934,30 @@ impl Plugin for ServerModulePlugin {
         Some(PluginHookMeta { order: Some(PluginOrder::Pre) })
     }
 
+    /// The `?optional` step (ruling 10) on a file of a package, before TypeScript is removed: the import becomes the
+    /// namespace of the entry or `undefined`, and a type-only import of a package of the map is blanked, which the
+    /// option `only_remove_type_imports` would keep as a bare import (ruling 18). The lines stay where they are, so the
+    /// map of the module is kept.
+    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        if args.id.starts_with('\0') || !self.imports.wants_optional_step(args.code) {
+            return Ok(None);
+        }
+        let Some(index) = self.package_of(args.id) else { return Ok(None) };
+        let file = Path::new(split_query(args.id).0);
+        let label = self.owners.name(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf()));
+        let judge = ServerJudge { plugin: self, importer: args.id, importer_package: Some(index) };
+        match optional::rewrite(args.id, &label, args.code, &judge) {
+            Ok(rewritten) => Ok(rewritten.map(|rewritten| HookTransformOutput {
+                code: Some(rewritten.code),
+                map: HookTransformOutputMap::Null,
+                ..Default::default()
+            })),
+            Err(error) => Err(self.refuse_with(&label, "?optional", error)),
+        }
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
     }
 }
 

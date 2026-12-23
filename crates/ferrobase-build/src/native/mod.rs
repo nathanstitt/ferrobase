@@ -35,7 +35,7 @@ use rolldown_error::BuildDiagnostic;
 
 use crate::absorbed::{AbsorbedAliases, Side};
 use crate::assets::extension;
-use crate::client_packages::{ByName, ClientRefusal, check_client_packages};
+use crate::client_packages::{ByName, ClientOwners, ClientRefusal, check_client_packages};
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
@@ -999,6 +999,13 @@ impl Plugin for NativePlugin {
         let patched = match depfix::apply(depfix::Target::Native, args.id, source) {
             Ok(patched) => patched,
             Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+        };
+        // The `?optional` step of app code (ruling 10). One's rewrite and patches are for files of `node_modules` only, so
+        // at most one of them changes a module.
+        let with = |answer: &mut dyn FnMut(&ClientOwners)| answer(&self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).owners);
+        let patched = match crate::client_packages::optional_step(&with, args.id, patched.as_deref().unwrap_or(source)) {
+            Ok(optional) => optional.or(patched),
+            Err((key, error)) => return Err(self.fail(key, error)),
         };
         let code = patched.as_deref().unwrap_or(source);
         if code.contains("env") && self.is_client_code(args.id) {

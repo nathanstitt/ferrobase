@@ -47,6 +47,38 @@ pub struct ExportMissing {
     pub member: Option<String>,
 }
 
+/// The facts of `BuildError::PackageImportOptionalForm` (boxed there).
+#[derive(Debug)]
+pub struct OptionalForm {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The line of the import, from 1.
+    pub line: usize,
+    /// The column of the import, from 1.
+    pub column: usize,
+    /// The form, in words: `a named import`, `import * as`, `export *`, `import()`, ….
+    pub form: String,
+}
+
+/// The facts of `BuildError::PackageImportOptionalUse` (boxed there).
+#[derive(Debug)]
+pub struct OptionalUse {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written.
+    pub import: String,
+    /// The default binding of the import.
+    pub binding: String,
+    /// The line of the use, from 1.
+    pub line: usize,
+    /// The column of the use, from 1.
+    pub column: usize,
+    /// The text of the expression that uses the binding, shortened.
+    pub form: String,
+}
+
 /// Why a native module of a package is missing (`BuildError::NativeModuleMissing`, ruling 13 of plan 4e).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeModuleReason {
@@ -383,6 +415,20 @@ pub enum BuildError {
         .0.importer, .0.import, .0.peer, .0.entry, member_words(.0.member.as_deref())
     )]
     PackageExportMissing(Box<ExportMissing>),
+    /// A `?optional` import that is not one default import: a named import, `import * as`, a re-export or `import()`
+    /// (spec 14.4.4).
+    #[error(
+        "package_import_optional_form: {}:{}:{}: {} is {}; a ?optional import is only a default import (import x from '{}')",
+        .0.importer, .0.line, .0.column, .0.import, .0.form, .0.import
+    )]
+    PackageImportOptionalForm(Box<OptionalForm>),
+    /// A use of the binding of a `?optional` import that is neither a member with a fixed name nor a presence test
+    /// (spec 14.4.4).
+    #[error(
+        "package_import_optional_use: {}:{}:{}: `{}` uses {}, the binding of {}; use only a member with a fixed name ({b}.name, {b}?.name, <{b}.Name />) or a presence test ({b} ? … : …, if ({b}), !{b}, {b} && …, {b} || …, {b} ?? …, {b} === undefined, {b} != null)",
+        .0.importer, .0.line, .0.column, .0.form, .0.binding, .0.import, b = .0.binding
+    )]
+    PackageImportOptionalUse(Box<OptionalUse>),
     /// Two installed packages have one npm name, or the shell's `ferrobase.optionalPackages` gives an installed package
     /// another npm name than it has (spec 14.4.2, 14.4.5).
     #[error("package_npm_name_taken: {npm}: {first}, and {second}; one npm name names one package, and a package has one npm name")]
@@ -893,6 +939,8 @@ impl BuildError {
             BuildError::PackageImportOptional(_) => "package_import_optional",
             BuildError::PackageImportUnknown(_) => "package_import_unknown",
             BuildError::PackageExportMissing(_) => "package_export_missing",
+            BuildError::PackageImportOptionalForm(_) => "package_import_optional_form",
+            BuildError::PackageImportOptionalUse(_) => "package_import_optional_use",
             BuildError::PackageNpmNameTaken { .. } => "package_npm_name_taken",
             BuildError::PackageImportNotPure { .. } => "package_import_not_pure",
             BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
@@ -1041,6 +1089,8 @@ impl BuildError {
                 vec![whole(Some(&found.importer))]
             }
             BuildError::PackageExportMissing(found) => vec![whole(Some(&found.importer))],
+            BuildError::PackageImportOptionalForm(found) => vec![whole(Some(&found.importer)).at(found.line, found.column)],
+            BuildError::PackageImportOptionalUse(found) => vec![whole(Some(&found.importer)).at(found.line, found.column)],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
             BuildError::ServerFieldsStale { file, .. } => vec![whole(Some(file))],
             BuildError::ServerDirRemoved => vec![whole(Some("server"))],
@@ -1192,6 +1242,21 @@ mod tests {
             })),
             BuildError::PackageNpmNameTaken { npm: text(), first: text(), second: text() },
             BuildError::PackageImportNotPure { entry: text(), path: vec![text()] },
+            BuildError::PackageImportOptionalForm(Box::new(OptionalForm {
+                importer: text(),
+                import: text(),
+                line: 1,
+                column: 1,
+                form: text(),
+            })),
+            BuildError::PackageImportOptionalUse(Box::new(OptionalUse {
+                importer: text(),
+                import: text(),
+                binding: text(),
+                line: 1,
+                column: 1,
+                form: text(),
+            })),
             BuildError::ServerImportOutsidePackage { importer: text() },
             BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
@@ -1279,6 +1344,8 @@ mod tests {
                 | BuildError::PackageImportOptional(_)
                 | BuildError::PackageImportUnknown(_)
                 | BuildError::PackageExportMissing(_)
+                | BuildError::PackageImportOptionalForm(_)
+                | BuildError::PackageImportOptionalUse(_)
                 | BuildError::PackageNpmNameTaken { .. }
                 | BuildError::PackageImportNotPure { .. }
                 | BuildError::ServerImportOutsidePackage { .. }

@@ -2,6 +2,7 @@
 //! name, the `exports` of its `package.json`, its peers and `peerSources`) and the shell's `optionalPackages`, and the
 //! rule that judges one import by it before the `node_modules` resolution.
 mod exports_map;
+pub(crate) mod optional;
 
 use std::{
     collections::BTreeMap,
@@ -165,6 +166,28 @@ impl PackageImports {
     /// The package whose npm name is `npm`.
     pub(crate) fn by_npm(&self, npm: &str) -> Option<&ImportingPackage> {
         self.packages.iter().find(|package| package.npm.as_deref() == Some(npm))
+    }
+
+    /// Whether `npm` names a package of the map: an installed package, a `peerSources` entry of one, or an entry of the
+    /// shell's `optionalPackages` (an absent optional peer has only the last two). The type-only drop of ruling 18
+    /// blanks an import of such a name.
+    pub(crate) fn names_package(&self, npm: &str) -> bool {
+        self.by_npm(npm).is_some()
+            || self.packages.iter().any(|package| package.peer_sources.values().any(|source| source == npm))
+            || self.shell_optional.values().any(|listed| listed == npm)
+    }
+
+    /// Whether the module text `code` may need the `?optional` step (ruling 10): it has a `?optional` import, or it names
+    /// a package of the map (a type-only import of it is dropped, ruling 18). A cheap test before the parse.
+    pub(crate) fn wants_optional_step(&self, code: &str) -> bool {
+        if code.contains(optional::QUERY) {
+            return true;
+        }
+        let named = |npm: &str| code.contains(npm);
+        self.packages
+            .iter()
+            .any(|package| package.npm.as_deref().is_some_and(named) || package.peer_sources.values().any(|source| named(source)))
+            || self.shell_optional.values().any(|listed| named(listed))
     }
 
     /// The judgement of the import `specifier` of `importer` (spec 14.4.3, rulings 6-8). `None`: the import names no
