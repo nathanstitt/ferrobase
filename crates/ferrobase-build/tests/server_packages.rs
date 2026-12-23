@@ -868,7 +868,7 @@ async fn a_missing_member_on_the_server() {
         let error = refused_imports(dir.path(), &["b"], &imports).await;
         assert_eq!(error.code(), "package_export_missing", "{error}");
         let message = error.to_string();
-        for word in ["packages/b/server/index.ts", "@t/c/api?optional", "gone"] {
+        for word in ["packages/b/server/index.ts", "@t/c/api?optional", "and c does not export ./api with a member gone"] {
             assert!(message.contains(word), "{word}: {message}");
         }
         assert_eq!(error.diagnostics()[0].line, Some(3), "{error}");

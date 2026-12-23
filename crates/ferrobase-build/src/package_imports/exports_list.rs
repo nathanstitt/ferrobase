@@ -37,11 +37,33 @@ pub(crate) enum ExportList {
     Unknown,
 }
 
-/// The export list of an entry, and the canonical files that the walk read for it.
+/// The export list of an entry, the canonical files that the walk read for it, and how each `export *` resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Walked {
     pub(crate) list: ExportList,
     pub(crate) files: BTreeSet<PathBuf>,
+    pub(crate) stars: Vec<Star>,
+}
+
+/// One `export * from 'specifier'` of the file `from`, and the file that it resolved to (`None`: none in the package).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Star {
+    from: PathBuf,
+    specifier: String,
+    to: Option<PathBuf>,
+}
+
+impl Walked {
+    /// Whether each `export *` of the walk still resolves to the same file. A new file (a platform file beside the old
+    /// target, or a target that did not exist) changes the list although no file of the walk changed, and no `transform`
+    /// hook reads the new file before the check.
+    fn resolves_the_same(&self, package_dir: &Path, extensions: &[String]) -> bool {
+        if self.stars.is_empty() {
+            return true;
+        }
+        let resolver = star_resolver(extensions);
+        self.stars.iter().all(|star| resolve_star(&resolver, &star.from, &star.specifier, package_dir) == star.to)
+    }
 }
 
 /// The member check of one build plugin: the members that each module uses of its imports by npm name (from the
@@ -72,7 +94,9 @@ impl MemberCheck {
     }
 
     /// The `transform` hook read the module `id` (again): `members` are its member uses now, and each export list that
-    /// read its file is dropped, so that a dev build reads a changed file again.
+    /// read its file is dropped, so that a dev build reads a changed file again. A new file that changes how an
+    /// `export *` of a cached walk resolves is found at the next check ([`Walked::resolves_the_same`]); a new platform
+    /// file of the entry itself is another entry file, so another key.
     pub(crate) fn transformed(&self, id: &str, members: Vec<MemberUse>) {
         {
             let mut uses = lock(&self.uses);
@@ -113,7 +137,7 @@ impl MemberCheck {
             return Ok(());
         }
         used.sort_by_key(|used| (used.line, used.column));
-        let cached = lock(&self.lists).get(entry).cloned();
+        let cached = lock(&self.lists).get(entry).cloned().filter(|walked| walked.resolves_the_same(package_dir, &self.extensions));
         let walked = match cached {
             Some(walked) => walked,
             None => {
@@ -135,14 +159,11 @@ impl MemberCheck {
 /// relative `export *` resolves with `extensions` (the resolve extensions of the build, platform files first) and must
 /// lead to a file inside the package.
 pub(crate) fn export_list(entry: &Path, package_dir: &Path, extensions: &[String]) -> Walked {
-    let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
-        extensions: extensions.to_vec(),
-        // `tsc` maps `./x.js` to `./x.ts`, as the server build's own walk does.
-        extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
-        ..oxc_resolver::ResolveOptions::default()
-    });
+    let resolver = star_resolver(extensions);
     let mut names = BTreeSet::new();
     let mut files = BTreeSet::new();
+    let mut stars = Vec::new();
+    let unknown = |files, stars| Walked { list: ExportList::Unknown, files, stars };
     // `(file, whether it is the entry)`: `default` comes only from the entry.
     let mut pending = vec![(entry.to_path_buf(), true)];
     while let Some((file, is_entry)) = pending.pop() {
@@ -150,24 +171,41 @@ pub(crate) fn export_list(entry: &Path, package_dir: &Path, extensions: &[String
             continue;
         }
         if files.len() > MAX_FILES {
-            return Walked { list: ExportList::Unknown, files };
+            return unknown(files, stars);
         }
-        let Some(stars) = file_exports(&file, is_entry, &mut names) else {
-            return Walked { list: ExportList::Unknown, files };
+        let Some(specifiers) = file_exports(&file, is_entry, &mut names) else {
+            return unknown(files, stars);
         };
-        for specifier in stars {
-            let next = (specifier.starts_with("./") || specifier.starts_with("../"))
-                .then(|| file.parent().and_then(|dir| resolver.resolve(dir, &specifier).ok()))
-                .flatten()
-                .map(oxc_resolver::Resolution::into_path_buf)
-                .filter(|next| in_package_source(package_dir, next));
+        for specifier in specifiers {
+            let next = resolve_star(&resolver, &file, &specifier, package_dir);
+            stars.push(Star { from: file.clone(), specifier, to: next.clone() });
             let Some(next) = next else {
-                return Walked { list: ExportList::Unknown, files };
+                return unknown(files, stars);
             };
             pending.push((next, false));
         }
     }
-    Walked { list: ExportList::Known(names), files }
+    Walked { list: ExportList::Known(names), files, stars }
+}
+
+/// The resolver of a relative `export *`, with the resolve `extensions` of the build.
+fn star_resolver(extensions: &[String]) -> oxc_resolver::Resolver {
+    oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+        extensions: extensions.to_vec(),
+        // `tsc` maps `./x.js` to `./x.ts`, as the server build's own walk does.
+        extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
+        ..oxc_resolver::ResolveOptions::default()
+    })
+}
+
+/// The canonical file of the `export * from 'specifier'` of `file`: a relative specifier that resolves to a file inside
+/// the package. `None`: a bare specifier, no file, or a file outside the package.
+fn resolve_star(resolver: &oxc_resolver::Resolver, file: &Path, specifier: &str, package_dir: &Path) -> Option<PathBuf> {
+    (specifier.starts_with("./") || specifier.starts_with("../"))
+        .then(|| file.parent().and_then(|dir| resolver.resolve(dir, specifier).ok()))
+        .flatten()
+        .map(oxc_resolver::Resolution::into_path_buf)
+        .filter(|next| in_package_source(package_dir, next))
 }
 
 /// Adds the export names of the module `file` to `names` (`default` only for the entry), and returns the specifiers of
@@ -335,6 +373,66 @@ mod tests {
         }
         let pkg = dir.join("pkg");
         assert_eq!(export_list(&pkg.join("out.ts"), &pkg, &extensions()).list, ExportList::Unknown, "out.ts");
+    }
+
+    const IMPORTER: &str = "/app/packages/b/routes/index.tsx";
+    const SPECIFIER: &str = "@t/c/api";
+
+    /// A check whose importer uses the member `member` of `@t/c/api`.
+    fn using(extensions: &[&str], member: &str) -> MemberCheck {
+        let check = MemberCheck::new(extensions);
+        let used = MemberUse { binding: "c".into(), specifier: SPECIFIER.into(), member: member.into(), line: 2, column: 1 };
+        check.transformed(IMPORTER, vec![used]);
+        check
+    }
+
+    fn checked(check: &MemberCheck, entry: &Path, dir: &Path) -> Result<(), String> {
+        check.check(IMPORTER, SPECIFIER, "packages/b/routes/index.tsx", "c", entry, dir).map_err(|error| error.code().to_string())
+    }
+
+    /// Review item 1: a cached list is dropped when the `transform` hook reads one of its files again (a dev edit), so a
+    /// member that the peer adds is then found.
+    #[test]
+    fn a_changed_file_is_read_again_after_its_transform() {
+        let temp = ferrobase_testlog::private_tempdir();
+        let dir = temp.path().canonicalize().unwrap();
+        write(&dir, "api.ts", "export * from './more'\n");
+        write(&dir, "more.ts", "export const a = 1\n");
+        let check = using(&SOURCE, "b");
+        let api = dir.join("api.ts");
+        assert_eq!(checked(&check, &api, &dir), Err("package_export_missing".to_string()));
+        write(&dir, "more.ts", "export const a = 1\nexport const b = 2\n");
+        // The file of the walk changed, but the build has not read it again yet.
+        assert_eq!(checked(&check, &api, &dir), Err("package_export_missing".to_string()));
+        check.transformed(&dir.join("more.ts").display().to_string(), Vec::new());
+        assert_eq!(checked(&check, &api, &dir), Ok(()));
+    }
+
+    /// Review item 2: a cached list whose relative `export *` now resolves to another file (a new platform file) or to a
+    /// file at all (a new file) is read again, although no file of the walk was transformed.
+    #[test]
+    fn a_new_file_that_changes_a_star_is_seen() {
+        let temp = ferrobase_testlog::private_tempdir();
+        let dir = temp.path().canonicalize().unwrap();
+        let web = [".web.ts", ".ts"];
+        write(&dir, "index.ts", "export * from './impl'\n");
+        write(&dir, "impl.ts", "export const plain = 1\n");
+        let check = using(&web, "web");
+        assert_eq!(checked(&check, &dir.join("index.ts"), &dir), Err("package_export_missing".to_string()));
+        write(&dir, "impl.web.ts", "export const web = 1\n");
+        assert_eq!(checked(&check, &dir.join("index.ts"), &dir), Ok(()));
+
+        // A star with no file is unknown (not checked); once the file exists, the list is known.
+        write(&dir, "later/index.ts", "export * from './later'\n");
+        assert_eq!(checked(&check, &dir.join("later/index.ts"), &dir), Ok(()));
+        write(&dir, "later/later.ts", "export const other = 1\n");
+        assert_eq!(checked(&check, &dir.join("later/index.ts"), &dir), Err("package_export_missing".to_string()));
+
+        // A new platform file of the entry itself is another entry file, so another key: its own list.
+        write(&dir, "api.ts", "export const web = 1\n");
+        write(&dir, "api.web.ts", "export const other = 1\n");
+        assert_eq!(checked(&check, &dir.join("api.ts"), &dir), Ok(()));
+        assert_eq!(checked(&check, &dir.join("api.web.ts"), &dir), Err("package_export_missing".to_string()));
     }
 
     /// The relative path from the directory `from` to `to`, with `./` or `../` first.

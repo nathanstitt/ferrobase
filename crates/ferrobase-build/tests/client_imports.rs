@@ -1027,7 +1027,8 @@ async fn a_missing_member_of_an_optional_import_stops_the_build() {
         let (client, imports) = optional_cal(root, route, true, true, &[]);
         let errors = refused_with(mode, root, client, imports, "MARKER_USED").await;
         assert_member_missing(mode, &errors, "@t/cal/api?optional", "gone", 2);
-        assert!(errors[0].message.contains("cal"), "{mode:?}: {}", errors[0].message);
+        // The peer by its package name: only the error has these words (the import text is `@t/cal/api?optional`).
+        assert!(errors[0].message.contains("and cal does not export ./api with a member gone"), "{mode:?}: {}", errors[0].message);
     }
 }
 
@@ -1054,8 +1055,10 @@ async fn a_missing_member_of_a_required_namespace_stops_the_build() {
     }
 }
 
-/// The spike: in the second run with shims (a library with a missing export makes it, web.rs) Rolldown gives no
-/// diagnostic for the member, so the check must hold there too. The control, with a member that exists, builds.
+/// The spike: in a run with shims Rolldown gives no diagnostic for the member, so the check is the build's own. A library
+/// with a missing export makes Web and Native run a second time with shims (web.rs); only the control (`used`, a member
+/// that exists) reaches that run, and builds. The `gone` case stops in the first run, which runs the same check. The dev
+/// modes always shim, so there the `gone` case tests the check inside a run with shims.
 #[tokio::test]
 async fn the_check_holds_in_the_run_with_shims() {
     for mode in WITH_DEV {
