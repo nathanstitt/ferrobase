@@ -45,6 +45,12 @@ fn notes_status(status: &Value) -> &Value {
     packages.iter().find(|entry| entry["package"] == "notes").unwrap_or_else(|| panic!("no notes: {status}"))
 }
 
+/// Reverses the migrations of `drive` in `data`. `drive` requires `notes` (it imports the emoji normalizer of `notes`),
+/// so a `down` of `notes` needs `drive` reversed first (`package_required_by`).
+fn reverse_drive(app: &Path, data: &Path) {
+    migrate("down", app, &["--data", text(data), "--package", "drive", "--to", "none"]).assert_code(0);
+}
+
 /// `migrate <command> --app <app>` and the other arguments.
 fn migrate(command: &str, app: &Path, args: &[&str]) -> Run {
     let mut all = vec!["migrate", command, "--app", text(app)];
@@ -529,6 +535,7 @@ fn down_refuses_a_down_step_that_copies_a_missing_column() {
     let file = data.path().join("db/data.sqlite");
     // The down step of 0004_search.sql copies `_version`: the table loses it after the migration ran.
     ferrobase_data::connection::open(&file).unwrap().execute_batch(r#"ALTER TABLE "notes_notes" DROP COLUMN "_version""#).unwrap();
+    reverse_drive(app.path(), data.path());
     let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0003_authors"]);
     refused.assert_code(1);
     assert!(refused.stderr.contains(r#"no such column: "_version""#), "{}", refused.stderr);
@@ -583,9 +590,9 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
         core_applied,
         ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql", "0005_groups.sql", "0006_app_passwords.sql"]
     );
-    // The example also has `drive` and its peer `dav`, which come before `notes` in the order.
+    // The example also has `drive` and its peer `dav`. `dav` comes first; `drive` needs `notes` too, so it comes last.
     let listed: Vec<&str> = json["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["ferrobase", "dav", "drive", "notes"]);
+    assert_eq!(listed, ["ferrobase", "dav", "notes", "drive"]);
     let notes = notes_status(&json);
     assert_eq!(notes["applied"][0]["checksum"], "ok");
     assert_eq!(notes["pending"], json!([]));
@@ -615,13 +622,14 @@ fn status_shows_the_order() {
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     json.assert_code(0);
     let value = json.json();
-    // `drive` and its peer `dav` are packages of the example too; `crm` still comes after `notes`.
-    assert_eq!(value["order"], json!(["ferrobase", "dav", "drive", "notes", "crm"]), "{value}");
+    // `drive` and its peer `dav` are packages of the example too; `crm` still comes after `notes`, and so does `drive`
+    // (it needs `notes`), after `crm` by name.
+    assert_eq!(value["order"], json!(["ferrobase", "dav", "notes", "crm", "drive"]), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
-    assert_eq!(listed, ["ferrobase", "dav", "drive", "notes", "crm"]);
+    assert_eq!(listed, ["ferrobase", "dav", "notes", "crm", "drive"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout.lines().next(), Some("order: ferrobase, dav, drive, notes, crm"), "{}", plain.stdout);
+    assert_eq!(plain.stdout.lines().next(), Some("order: ferrobase, dav, notes, crm, drive"), "{}", plain.stdout);
 }
 
 /// A set that fails its check does not stop `status`: it names each failure and still lists the migrations.
@@ -654,6 +662,7 @@ fn down_works_when_an_unrelated_package_fails_its_set_check() {
     let app = example_copy();
     let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
+    reverse_drive(app.path(), data.path());
     write_manifest(app.path(), "crm", &[("ghost", "*")]);
     let refused = migrate("generate", app.path(), &["--package", "notes", "--name", "x"]);
     refused.assert_code(1);
@@ -698,6 +707,7 @@ fn the_connection_of_down_has_recursive_triggers_on() {
     let app = example_copy();
     let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
+    reverse_drive(app.path(), data.path());
     let file = data.path().join("db/data.sqlite");
     let probe = |sql: &str| ferrobase_data::connection::open(&file).unwrap().execute_batch(sql).unwrap();
     probe(
@@ -723,6 +733,7 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     let core = migrate("down", app.path(), &["--data", text(data.path()), "--package", "ferrobase", "--to", "none"]);
     core.assert_code(1);
     assert!(core.stderr.contains("the built-in package ferrobase"), "{}", core.stderr);
+    reverse_drive(app.path(), data.path());
     let unknown = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0007_nothing", "--json"]);
     unknown.assert_code(1);
     assert_eq!(unknown.json()["status"], "error");
@@ -775,6 +786,7 @@ fn down_reads_the_peers_of_an_applied_rust_package_from_its_decl() {
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
     let dav = status["packages"].as_array().unwrap().iter().find(|entry| entry["package"] == "dav").unwrap_or_else(|| panic!("{status}"));
     assert!(!dav["applied"].as_array().unwrap().is_empty(), "dav has applied migrations: {status}");
+    reverse_drive(app.path(), data.path());
     let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none", "--json"]);
     down.assert_code(0);
     assert_eq!(down.json()["status"], "reversed");
@@ -788,6 +800,7 @@ fn down_takes_the_target_with_or_without_the_sql_suffix() {
     for target in [format!("{LAST}.sql"), LAST.to_string()] {
         let data = ferrobase_testlog::private_tempdir();
         drop(start_app(app.path(), data.path()));
+        reverse_drive(app.path(), data.path());
         let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", &target, "--json"]);
         reversed.assert_code(0);
         assert_eq!(
@@ -846,6 +859,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
         );
     }
 
+    reverse_drive(app.path(), data.path());
     let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", LAST]);
     down.assert_code(0);
     assert_eq!(down.stdout, "reversed notes/0006_add_pinned.sql\n");
@@ -1317,14 +1331,14 @@ fn status_lists_app_only_when_it_has_files_or_rows() {
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     status.assert_code(0);
     let value = status.json();
-    assert_eq!(value["order"], json!(["ferrobase", "dav", "drive", "notes"]), "{value}");
-    assert_eq!(listed_packages(&value), ["ferrobase", "dav", "drive", "notes"]);
+    assert_eq!(value["order"], json!(["ferrobase", "dav", "notes", "drive"]), "{value}");
+    assert_eq!(listed_packages(&value), ["ferrobase", "dav", "notes", "drive"]);
 
     write_users_ts(app.path(), NICKNAME);
     migrate("generate", app.path(), &["--package", "app", "--name", "nickname"]).assert_code(0);
     let value = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(value["order"], json!(["ferrobase", "app", "dav", "drive", "notes"]), "{value}");
-    assert_eq!(listed_packages(&value), ["ferrobase", "app", "dav", "drive", "notes"]);
+    assert_eq!(value["order"], json!(["ferrobase", "app", "dav", "notes", "drive"]), "{value}");
+    assert_eq!(listed_packages(&value), ["ferrobase", "app", "dav", "notes", "drive"]);
 }
 
 /// An app with no `users.ts` (and an empty `migrations/`) has the schema version of the unchanged example and no ledger
@@ -1373,6 +1387,7 @@ fn down_of_a_package_with_app_rows_is_not_refused_as_required() {
     let app = app_with_nickname();
     let data = ferrobase_testlog::private_tempdir();
     drop(start_app(app.path(), data.path()));
+    reverse_drive(app.path(), data.path());
     let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
     down.assert_code(0);
     assert!(down.stdout.contains("reversed notes/0001_init.sql"), "{}", down.stdout);

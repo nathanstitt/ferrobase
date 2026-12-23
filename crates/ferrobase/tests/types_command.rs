@@ -152,9 +152,26 @@ fn warning_codes(result: &Value) -> Vec<String> {
 /// them into that shared `node_modules`, which writes the `link:../client` of the copy (a link to a path beside the
 /// temporary directory) over the example's link, and each later test that needs `@ferrobase/client` fails.
 fn tsc(app: &Path) -> Output {
+    tsc_project(app, ".")
+}
+
+/// As [`tsc`], for the project `project` (`tsc -p`), relative to `app`.
+fn tsc_project(app: &Path, project: &str) -> Output {
     let binary = Path::new(EXAMPLE).join("node_modules/.bin/tsc");
     assert!(binary.is_file(), "example/node_modules has no tsc: run `pnpm install` in example/ (this test does not skip)");
-    std::process::Command::new(binary).args(["--noEmit", "--pretty", "false"]).current_dir(app).output().unwrap()
+    std::process::Command::new(binary).args(["--noEmit", "--pretty", "false", "-p", project]).current_dir(app).output().unwrap()
+}
+
+/// The projects that check the example: the app (with `notes`), and `drive` with its server code. `drive` is its own
+/// project, because it reads the paths of its peer `notes` from its `tsconfig.ferrobase.json` (spec 14.4.6).
+const EXAMPLE_PROJECTS: [&str; 3] = [".", "packages/drive", "packages/drive/server"];
+
+/// `tsc` of each project of [`EXAMPLE_PROJECTS`] in `app` exits 0.
+fn assert_tsc_passes(app: &Path, note: &str) {
+    for project in EXAMPLE_PROJECTS {
+        let output = tsc_project(app, project);
+        assert_eq!(output.status.code(), Some(0), "{project}: {note}\nstdout:\n{}\nstderr:\n{}", stdout(&output), stderr(&output));
+    }
 }
 
 #[test]
@@ -186,6 +203,20 @@ fn types_writes_the_two_files_of_the_spec() {
     // written again when it is gone.
     assert_eq!(read(Path::new(EXAMPLE), TSCONFIG_FILE), EXAMPLE_TSCONFIG);
     std::fs::remove_file(app.path().join(TSCONFIG_FILE)).unwrap();
+    assert_eq!(written(&types(app.path())), [app.path().join(TSCONFIG_FILE).display().to_string()]);
+    assert_eq!(read(app.path(), TSCONFIG_FILE), EXAMPLE_TSCONFIG);
+}
+
+/// Plan package-imports, Task 8: a package with its own `tsconfig.json` (which extends its `tsconfig.ferrobase.json`, spec
+/// 14.4.6) gets a server `tsconfig.json` that extends that file, so that `tsc -p packages/<name>/server` reads the paths
+/// of its peers. Without its own file, the server `tsconfig.json` extends the app's, as before.
+#[test]
+fn the_server_tsconfig_extends_the_tsconfig_of_its_package() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/tsconfig.json", "{ \"extends\": \"../../tsconfig.json\", \"include\": [\".\"] }\n");
+    assert_eq!(written(&types(app.path())), [app.path().join(TSCONFIG_FILE).display().to_string()]);
+    assert_eq!(read(app.path(), TSCONFIG_FILE), EXAMPLE_TSCONFIG.replace("../../../tsconfig.json", "../tsconfig.json"));
+    std::fs::remove_file(app.path().join("packages/notes/tsconfig.json")).unwrap();
     assert_eq!(written(&types(app.path())), [app.path().join(TSCONFIG_FILE).display().to_string()]);
     assert_eq!(read(app.path(), TSCONFIG_FILE), EXAMPLE_TSCONFIG);
 }
@@ -271,8 +302,19 @@ fn tsc_accepts_the_generated_files() {
     let app = example_copy();
     write(app.path(), "packages/notes/server/index.ts", INDEX_WITH_FIELDS);
     types(app.path());
-    let output = tsc(app.path());
-    assert_eq!(output.status.code(), Some(0), "stdout:\n{}\nstderr:\n{}", stdout(&output), stderr(&output));
+    assert_tsc_passes(app.path(), "the generated files");
+    // The project of `drive` reads its code and the entry of its peer: a name that the entry does not export is an
+    // error in the route and in the server code.
+    for (project, file) in
+        [("packages/drive", "packages/drive/routes/index.tsx"), ("packages/drive/server", "packages/drive/server/index.ts")]
+    {
+        let code = read(app.path(), file);
+        write(app.path(), file, &code.replace("import { normalizeEmoji }", "import { normalizeEmoji, gone }"));
+        let output = tsc_project(app.path(), project);
+        assert_ne!(output.status.code(), Some(0), "{project}: {}", stdout(&output));
+        assert!(stdout(&output).contains(file) && stdout(&output).contains("gone"), "{project}: {}", stdout(&output));
+        write(app.path(), file, &code);
+    }
     // tsc reads the server code: a field that the collection does not have is an error there.
     write(app.path(), "packages/notes/server/index.ts", &INDEX_WITH_FIELDS.replace("note.owner", "note.colour"));
     let output = tsc(app.path());
@@ -307,8 +349,7 @@ fn tsc_accepts_the_generated_files_for_package_names_that_are_reserved_words() {
     for name in names {
         assert!(env.contains(&format!("{name}: typeof ")), "{env}");
     }
-    let output = tsc(app.path());
-    assert_eq!(output.status.code(), Some(0), "{env}\nstdout:\n{}\nstderr:\n{}", stdout(&output), stderr(&output));
+    assert_tsc_passes(app.path(), &env);
 }
 
 const RPC_STUB: &str = "packages/notes/ferrobase-rpc.ts";

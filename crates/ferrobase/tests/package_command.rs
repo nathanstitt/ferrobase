@@ -156,12 +156,13 @@ fn check_prints_the_order() {
     ok.assert_code(0);
     assert_eq!(
         ok.json(),
-        // The package `drive` of the example needs the Rust package `dav`, so the order has `dav` first.
-        json!({"status": "ok", "order": ["dav", "drive", "notes", "crm"], "packages": [
+        // The package `drive` of the example needs the Rust package `dav` and the package `notes`, so the order has `dav`
+        // first and `drive` after `notes` (and after `crm`, by name).
+        json!({"status": "ok", "order": ["dav", "notes", "crm", "drive"], "packages": [
             {"name": "dav", "kind": "rust", "source": {"builtin": "ferrobase-pkg-dav"}},
-            {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
             {"name": "notes", "kind": "js", "source": {"local": "packages/notes"}},
             {"name": "crm", "kind": "js", "source": {"local": "packages/crm"}},
+            {"name": "drive", "kind": "js", "source": {"local": "packages/drive"}},
         ]})
     );
     // A Rust package of the binary has the kind `rust` and its crate as the source.
@@ -181,7 +182,7 @@ fn check_prints_the_order() {
     plain.assert_code(0);
     assert_eq!(
         plain.stdout,
-        "order: dav, drive, notes, crm\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\ndrive  js  {\"local\":\"packages/drive\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\n"
+        "order: dav, notes, crm, drive\ndav  rust  {\"builtin\":\"ferrobase-pkg-dav\"}\nnotes  js  {\"local\":\"packages/notes\"}\ncrm  js  {\"local\":\"packages/crm\"}\ndrive  js  {\"local\":\"packages/drive\"}\n"
     );
 
     write_manifest(app.path(), "crm", &[("mail", "^1")]);

@@ -586,7 +586,8 @@ fn the_example_seeds() {
     let app = common::example_copy();
     let test_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), test_dir.path(), "test"));
-    assert_eq!(report["seeded"], json!(["drive", "notes"]), "{report}");
+    // `notes` is a peer of `drive`, so its seed runs first.
+    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
     let db = db_of(test_dir.path());
     let mut users = column(&table(&db, "users"), "id");
     users.sort();
@@ -599,7 +600,7 @@ fn the_example_seeds() {
 
     let dev_dir = ferrobase_testlog::private_tempdir();
     let report = report_of(&fresh(app.path(), dev_dir.path(), "dev"));
-    assert_eq!(report["seeded"], json!(["drive", "notes"]), "{report}");
+    assert_eq!(report["seeded"], json!(["notes", "drive"]), "{report}");
     assert_eq!(table(&db_of(dev_dir.path()), "notes_notes").len(), 13);
 }
 

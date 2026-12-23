@@ -1299,11 +1299,17 @@ async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Resu
 
 /// The error of a failed web bundle, with the error of the server module when that fails too: one run shows the
 /// errors of the two parts, the web errors first. A cancelled build is only cancelled.
-async fn with_server_errors(web: BuildError, app: &Path, fields_modules: &BTreeMap<String, String>, app_argument: &str) -> BuildError {
+async fn with_server_errors(
+    web: BuildError,
+    app: &Path,
+    fields_modules: &BTreeMap<String, String>,
+    imports: &crate::PackageImports,
+    app_argument: &str,
+) -> BuildError {
     if matches!(web, BuildError::Cancelled) {
         return web;
     }
-    match crate::server_module::build_directory_packages(app, fields_modules, app_argument).await.0 {
+    match crate::server_module::build_directory_packages(app, fields_modules, imports, app_argument).await.0 {
         Ok(_) => web,
         Err(server) => BuildError::WebAndServer { web: Box::new(web), server: Box::new(server) },
     }
@@ -1773,6 +1779,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let client = watch.client_packages();
+    // The server build that this build makes itself (its caller gave none) resolves peer entries by the same map.
+    let imports = watch.package_imports();
     check_client_packages(app, &client)?;
     let scan = scan_routes_with(app, ClientTarget::Web, &client)?;
     let tsconfig = Tsconfig::load(app)?;
@@ -1813,7 +1821,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         Ok(bundled) => bundled,
         // A server module that the caller built has no error to add.
         Err(web) if options.server_bundle.is_some() => return Err(web),
-        Err(web) => return Err(with_server_errors(web, app, server_fields_modules, app_argument).await),
+        Err(web) => return Err(with_server_errors(web, app, server_fields_modules, &imports, app_argument).await),
     };
     collected.warnings.extend(bundled.env_warnings);
     collected.keep_pending();
@@ -1862,7 +1870,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     // It comes after the web bundle, so that a web module that imports server code gets the web guard's error.
     let server = match &options.server_bundle {
         Some(server) => server.clone(),
-        None => crate::server_module::build_directory_packages(app, server_fields_modules, app_argument).await.0?,
+        None => crate::server_module::build_directory_packages(app, server_fields_modules, &imports, app_argument).await.0?,
     };
     write_server_bundle(out, &server)?;
     let server_files = ServerFiles::of_bundle(&server)?;

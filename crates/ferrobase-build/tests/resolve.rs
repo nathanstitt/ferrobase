@@ -556,6 +556,28 @@ fn count(files: &[(String, String)], needle: &str) -> usize {
     files.iter().map(|(_, code)| code.matches(needle).count()).sum()
 }
 
+/// The map of the imports between the example's packages, as the binary reads it: `notes` publishes the `exports` of its
+/// `package.json`, and `drive` requires `notes` (its server code imports `@ferrobase-example/notes/lib/emoji/normalize`).
+fn example_imports() -> ferrobase_build::PackageImports {
+    let packages = repo().join("example/packages");
+    let notes_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(packages.join("notes/package.json")).unwrap()).unwrap();
+    let package = |name: &str, npm: Option<&str>, exports, required: &[&str]| ferrobase_build::ImportingPackage {
+        name: name.to_string(),
+        npm: npm.map(str::to_string),
+        dir: packages.join(name).canonicalize().unwrap(),
+        schema: None,
+        exports,
+        required_peers: required.iter().map(|peer| (*peer).to_string()).collect(),
+        optional_peers: Vec::new(),
+        peer_sources: Default::default(),
+    };
+    let notes_exports = ferrobase_build::parse_exports(&notes_json["exports"]).unwrap();
+    let notes = package("notes", notes_json["name"].as_str(), notes_exports, &[]);
+    let drive = package("drive", None, ferrobase_build::PackageExports::default(), &["notes"]);
+    ferrobase_build::PackageImports::new(vec![notes, drive], Default::default()).unwrap()
+}
+
 /// The bundle of the example must hold one copy of `@tanstack/db` and one of React: a second copy breaks
 /// collections and hooks. The example's `tsconfig.json` maps `@tanstack/db` to its `node_modules` directory: without it,
 /// the example's `tsc --noEmit` sees two declarations of its types and fails (G47). The bundle has one copy because
@@ -569,7 +591,8 @@ async fn the_example_bundle_has_one_copy_of_tanstack_db_and_of_react() {
     use ferrobase_build::ReactCompiler;
     for (react_compiler, internals) in [(ReactCompiler::Off, 3), (ReactCompiler::FromApp, 4)] {
         let out = ferrobase_testlog::private_tempdir();
-        let options = ferrobase_build::BuildOptions { minify: true, react_compiler, ..Default::default() };
+        let watch = ferrobase_build::CompileWatch::default().with_package_imports(example_imports());
+        let options = ferrobase_build::BuildOptions { minify: true, react_compiler, watch, ..Default::default() };
         let output = ferrobase_build::build_web(&repo().join("example"), out.path(), &options).await.unwrap();
         assert_eq!(output.react_compiler.compiled_files > 0, react_compiler == ReactCompiler::FromApp, "{:?}", output.react_compiler);
         let files = read_all(out.path());

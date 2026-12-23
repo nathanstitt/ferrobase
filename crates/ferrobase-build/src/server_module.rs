@@ -1639,13 +1639,15 @@ pub fn server_entry(dir: &Path, declared: Option<&str>, seed: Option<&str>) -> O
 
 /// The server build of the packages that the app holds as directories of `packages/` (no manifest is read, so each entry
 /// is the default one of [`server_entry`], and none has a seed: a seed matters only in the server build), in the order of the names. The web build uses it when its caller gives no server
-/// build. `fields_modules` gives the text of each package by name.
+/// build. `fields_modules` gives the text of each package by name; `imports` is the map of the imports between packages
+/// that the web build read from its watch (spec 14.4), so that a server file that imports a peer entry resolves.
 ///
 /// # Errors
-/// Those of [`build_server_bundle_with_files`].
+/// Those of [`build_server_bundle_with_imports`].
 pub(crate) async fn build_directory_packages(
     app: &Path,
     fields_modules: &BTreeMap<String, String>,
+    imports: &PackageImports,
     app_argument: &str,
 ) -> (Result<ServerBundle, BuildError>, Vec<PathBuf>) {
     let dirs = match crate::schema_bundle::package_dirs(app) {
@@ -1665,7 +1667,7 @@ pub(crate) async fn build_directory_packages(
             seed: None,
         })
         .collect();
-    build_server_bundle_with_files(app, &inputs, app_argument).await
+    build_server_bundle_with_imports(app, &inputs, imports, app_argument).await
 }
 
 /// The check of `server/ferrobase-fields.ts` of `owner` against the text that it must have (CRLF counts as LF:

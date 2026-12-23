@@ -117,18 +117,22 @@ fn down_waits_for_the_packages_that_require_it() {
     drop(start_app(app.path(), data.path()));
     let data_arg = data.path().to_str().unwrap();
 
-    let refused = migrate("down", app.path(), &["--data", data_arg, "--package", "notes", "--to", "none"]);
+    // `crm` and the example's `drive` both require `notes`.
+    let notes = ["--data", data_arg, "--package", "notes", "--to", "none"];
+    let refused = migrate("down", app.path(), &notes);
     refused.assert_code(1);
-    assert!(refused.stderr.contains("the package crm requires notes"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("requires notes"), "{}", refused.stderr);
     // Nothing was reversed.
     let status = migrate("status", app.path(), &["--data", data_arg]);
     assert!(!status.stdout.contains("pending"), "{}", status.stdout);
 
-    // Dependant first, then the package.
-    let mut crm = vec!["--data", data_arg, "--package", "crm", "--to", "none"];
-    let reversed = migrate("down", app.path(), &crm);
+    // The dependants first, then the package: with `crm` reversed, `drive` still holds `notes`.
+    let reversed = migrate("down", app.path(), &["--data", data_arg, "--package", "crm", "--to", "none"]);
     reversed.assert_code(0);
     assert!(reversed.stdout.contains("reversed crm/0001_init.sql"), "{}", reversed.stdout);
-    crm[3] = "notes";
-    migrate("down", app.path(), &crm).assert_code(0);
+    let refused = migrate("down", app.path(), &notes);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("the package drive requires notes"), "{}", refused.stderr);
+    migrate("down", app.path(), &["--data", data_arg, "--package", "drive", "--to", "none"]).assert_code(0);
+    migrate("down", app.path(), &notes).assert_code(0);
 }
