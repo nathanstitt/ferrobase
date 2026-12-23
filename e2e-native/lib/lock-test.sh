@@ -281,6 +281,38 @@ fi
 check "a guard whose wait-pid.py fails names the error and stops the runner" "$status"
 wait_free
 
+# 11. A runner with its stderr closed, which leads its own group (a job of a shell with job control, as from a
+# terminal): its guard still lives, and after a kill -9 of the runner it stops the runner's child.
+cat > "$WORK/leader.sh" << 'SH'
+#!/bin/bash
+set -euo pipefail
+source "$LOCK_SH"
+device_lock "$@"
+cat "$NEVER" > /dev/null &
+echo "locked $$ ${FERROBASE_DEVICE_LOCK_GUARD:-none} $!" > "$FIFO1"
+kill -9 $$
+SH
+chmod +x "$WORK/leader.sh"
+set -m
+"$WORK/leader.sh" 2>&- &
+set +m
+read_line L
+if [ "$WORD" = locked ] && [ "$GUARD" != none ]; then
+    wait_pid "$HOLDER"
+    wait_pid "$GUARD"
+    if kill -0 "$CHILDREN" 2> /dev/null; then
+        status=1
+        kill -9 "$CHILDREN"
+    else
+        status=0
+    fi
+else
+    status=1
+fi
+check "the guard of a group-leader runner with a closed stderr stops its child after a kill -9 of the runner" "$status"
+release
+wait_free
+
 if [ "$FAILED" != 0 ]; then
     echo "lock-test: $PASSED checks ok, $FAILED failed"
     exit 1
