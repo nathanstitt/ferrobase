@@ -299,6 +299,7 @@ struct AttachedServices {
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
     auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
@@ -1722,6 +1723,7 @@ impl Place {
             route: call.route.as_ref().map(|route| route.scope()),
             seq: call.seq.clone(),
             auth_events: services.auth_events,
+            auth_delete: services.auth_delete,
             clock: services.clock,
             files: services.files,
             mail: services.mail,
@@ -1751,6 +1753,7 @@ impl Place {
             push: pool.push(),
             convert: pool.convert(),
             auth_events: pool.auth_events(),
+            auth_delete: pool.auth_delete(),
             seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {

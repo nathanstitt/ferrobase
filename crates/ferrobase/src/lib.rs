@@ -6,6 +6,7 @@
 pub mod app;
 mod app_users;
 pub mod auth_command;
+pub mod auth_delete_service;
 pub mod auth_events_service;
 mod backend;
 pub mod backup_command;
@@ -1793,6 +1794,8 @@ async fn start(
     // The seat check of a write with no session of its own follows the live generation too: it replaces the pool of
     // `finish_backend`.
     seat_code::attach_live(&database, server_code.clone(), &live);
+    // The JS offboard hooks of a user delete follow the live generation too (plan offboard, F11).
+    auth.set_offboard(Arc::new(offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone(), server_code.clone())));
     // A `call` frame runs a function of the live generation, with the limits of a route call (spec 2d section 8.2).
     let calls_pool: calls_service::PoolSource = {
         let live = Arc::downgrade(&live);

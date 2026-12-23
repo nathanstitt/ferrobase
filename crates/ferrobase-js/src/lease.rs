@@ -14,8 +14,8 @@ const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, Operation, PackageName, Row,
-    SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
+    HookCall, HookDeadline, HookError, HookInput, HookKind, HookOutcome, HookReply, HookSession, HookTable, OffboardInput, Operation,
+    PackageName, Row, SeatActor, SeatInput, SeatUser, TimeoutKind, TxServer, User, Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -309,10 +309,6 @@ impl Lease {
         tx: &mut dyn TxServer,
         deadline: HookDeadline,
     ) -> (Result<HookReply, HookError>, Option<Outcome>, Option<Duration>) {
-        // The runtime has no offboard hook yet: a call fails, so the delete fails closed.
-        if call.kind == HookKind::Offboard {
-            return (Err(HookError::Failed(OFFBOARD_NOT_BUILT.to_string())), None, None);
-        }
         let input = match input_text(&call) {
             Ok(input) => input,
             Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None, None),
@@ -521,9 +517,6 @@ impl Drop for Lease {
 /// The message of `NoRuntime::call`.
 const NO_RUNTIME: &str = "a session with no runtime got a hook call";
 
-/// The failure of an offboard hook call, until the runtime runs `hooks.offboard`.
-const OFFBOARD_NOT_BUILT: &str = "offboard is not built";
-
 /// The session of a transaction that no hook can need (spec section 8.5): the table of the pool, and no runtime.
 pub(crate) struct NoRuntime {
     /// The table with no guard, no `before` hook and no `beforeCommit` hook.
@@ -556,8 +549,8 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
                 Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
                 None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
             },
+            HookKind::Offboard => offboard_reply(&result),
             HookKind::Guard | HookKind::Before | HookKind::BeforeCommit | HookKind::Seat => Ok(HookReply::Done),
-            HookKind::Offboard => Err(HookError::Failed(OFFBOARD_NOT_BUILT.to_string())),
         },
         CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
             (Some("rejected"), Some(reason)) => Err(HookError::Rejected { reason, message, field }),
@@ -574,6 +567,18 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generat
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }
+}
+
+/// The reply of an offboard hook that returned the JSON text `result` (ruling C2): nothing, or a flat object whose each value
+/// is a whole number of 0 or more. The data layer checks the keys and the limits of the counts.
+fn offboard_reply(result: &str) -> Result<HookReply, HookError> {
+    if result == "null" {
+        return Ok(HookReply::Done);
+    }
+    let bad = || HookError::Failed("an offboard hook returns nothing or a flat object of whole counts of 0 or more".to_string());
+    let fields: Map<String, Value> = serde_json::from_str(result).map_err(|_| bad())?;
+    let counts = fields.into_iter().map(|(key, value)| value.as_u64().map(|count| (key, count)).ok_or_else(bad));
+    Ok(HookReply::Counts(counts.collect::<Result<_, _>>()?))
 }
 
 /// A row from the JSON text of a record. Each value is read as `Value::from_json` reads it; the write path then checks
@@ -635,11 +640,27 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
             context.insert("changes".to_string(), Value::Array(changes));
             context.insert("user".to_string(), caller);
         }
-        // `call_now` refuses an offboard call before its input is made: the runtime has no offboard hook yet.
-        HookInput::Offboard { .. } => {}
+        HookInput::Offboard { input, .. } => return offboard_text(input),
         HookInput::Seat(input) => return seat_text(input),
     }
     serde_json::to_string(&Value::Object(context))
+}
+
+/// The context of an offboard hook as JSON text (`client/src/server.d.ts`, `OffboardContext`): the leaver as the row was
+/// before the delete (its email goes to package server code, which is trusted), the new owner, the actor, the options and
+/// the marks. The runtime adds `db` and freezes `options`.
+fn offboard_text(input: &OffboardInput) -> Result<String, serde_json::Error> {
+    let user = &input.user;
+    let to = input.to.as_ref().map_or(Value::Null, |to| json!({ "id": to.id.as_str(), "name": to.name, "role": to.role }));
+    let context = json!({
+        "user": { "id": user.id.as_str(), "name": user.name, "email": user.email, "username": user.username, "role": user.role },
+        "to": to,
+        "actor": input.actor.as_ref().map_or(Value::Null, user_value),
+        "options": input.options,
+        "dryRun": input.dry_run,
+        "self": input.self_delete,
+    });
+    serde_json::to_string(&context)
 }
 
 /// The context of a seat rule as JSON text (`client/src/server.d.ts`, `SeatContext`): `kind`, `user`, `old`, `actor` and

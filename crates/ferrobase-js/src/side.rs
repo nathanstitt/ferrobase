@@ -73,6 +73,9 @@ pub(crate) enum SideKind {
     /// `ctx.auth.events` (the read of the audit log by managers, Task 4): a page of the audit log for the caller of the
     /// call. Served only in a route call with a caller and in a call of `rpc.define`.
     AuthEvents,
+    /// `auth.admin.remove` and `auth.removeSelf` (plan offboard, rulings C4 and C6): a user delete as the user of the
+    /// call. Served only in a route call, a call of `rpc.define` and a listener call.
+    AuthDelete,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -122,6 +125,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "listener.authenticate" => Some(SideKind::ListenerAuthenticate),
         "listener.frame" => Some(SideKind::ListenerFrame),
         "auth.events" => Some(SideKind::AuthEvents),
+        "auth.delete" => Some(SideKind::AuthDelete),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -162,6 +166,7 @@ impl SideKind {
             SideKind::ListenerAuthenticate => "listener.authenticate",
             SideKind::ListenerFrame => "listener.frame",
             SideKind::AuthEvents => "auth.events",
+            SideKind::AuthDelete => "auth.delete",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -196,6 +201,7 @@ impl SideKind {
                 | SideKind::ListenerAuthenticate
                 | SideKind::ListenerFrame
                 | SideKind::AuthEvents
+                | SideKind::AuthDelete
         )
     }
 
@@ -210,6 +216,7 @@ impl SideKind {
             SideKind::Fetch
                 | SideKind::MailSend
                 | SideKind::AuthEvents
+                | SideKind::AuthDelete
                 | SideKind::PushSend
                 | SideKind::FilesPut
                 | SideKind::FilesGet
@@ -249,6 +256,8 @@ impl SideKind {
             // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
             // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
+            // A delete is a write: a transaction that waits for it holds the writer that the delete needs.
+            SideKind::AuthDelete => true,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
         }
@@ -554,6 +563,8 @@ pub(crate) struct SideContext {
     pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
     /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
     pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
+    /// The user delete that `auth.delete` uses; `None` when none is attached to the pool.
+    pub(crate) auth_delete: Option<Arc<dyn crate::auth_delete::AppAuthDelete>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -643,6 +654,10 @@ impl Side {
                 Err(answer) => self.answer_now(request, answer),
             },
             Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthDelete) => match crate::auth_delete::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -932,6 +947,7 @@ mod tests {
             route: None,
             seq: None,
             auth_events: None,
+            auth_delete: None,
         }
     }
 

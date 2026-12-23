@@ -126,6 +126,7 @@ mod npm_live;
 mod npm_ops;
 mod npm_real_build;
 mod npm_settings;
+mod offboard;
 mod operation_direct;
 mod operation_live;
 mod operation_native;

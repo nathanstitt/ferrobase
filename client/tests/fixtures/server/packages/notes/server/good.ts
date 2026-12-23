@@ -39,6 +39,9 @@ import {
     type ListenerContext,
     type ListenerResult,
     type NextFrame,
+    type DeleteAnswer,
+    type OffboardContext,
+    auth,
     listeners,
     log,
     registries,
@@ -351,3 +354,21 @@ listeners.define<{ greeted: boolean; count: number }>('notes.hello', {
     },
 })
 listeners.define('notes.plain', { port: 7001, onFrame: (_frame: Uint8Array, _ctx: ListenerContext<unknown>) => undefined })
+
+// The offboard hooks of a user delete: the context, `ctx.db` as a `Tx`, nothing or counts as the result.
+hooks.offboard(async (ctx: OffboardContext) => {
+    const heir: string | null = ctx.to === null ? null : ctx.to.id
+    const actor: string | null = ctx.actor === null ? null : `${ctx.actor.id} ${ctx.actor.session.kind}`
+    const email: string | null = ctx.user.email
+    const tx: Tx = ctx.db
+    await tx.create('notes/notes', { ...draft, title: `${ctx.user.name} ${heir} ${actor} ${email} ${ctx.dryRun} ${ctx.self}` })
+    return { moved: Object.keys(ctx.options).length }
+})
+hooks.offboard.before(() => undefined)
+
+// A user delete of server code, as the user of the route call.
+routes.post('/leave', async () => {
+    const left: DeleteAnswer = await auth.removeSelf({ options: { why: 'done' } })
+    const removed = await auth.admin.remove('u2', { transferTo: 'u1', dryRun: true })
+    return Response.json({ left: left.dryRun, moved: removed.reassigned['notes/notes.owner'] ?? 0, counts: removed.packages })
+})

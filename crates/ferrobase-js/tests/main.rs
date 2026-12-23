@@ -24,6 +24,7 @@ mod logging;
 mod mail;
 mod migration_step;
 mod native_loops;
+mod offboard;
 mod package_config;
 mod packages_load;
 mod packages_primitives;

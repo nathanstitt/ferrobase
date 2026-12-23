@@ -768,6 +768,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Before => "before",
         RegistrationKind::BeforeCommit => "beforeCommit",
         RegistrationKind::Seat => "seat",
+        RegistrationKind::Offboard => "offboard",
         RegistrationKind::After => "after",
         RegistrationKind::Job => "job",
         RegistrationKind::Cron => "cron",

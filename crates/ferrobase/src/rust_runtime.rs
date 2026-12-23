@@ -698,6 +698,10 @@ impl ServerCode for PinnedCode {
     fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
         self.code.seat_session()
     }
+
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        self.code.offboard_session()
+    }
 }
 
 /// The code source of the data handles: at each call, the server code and the writer generation that `read` gives (one

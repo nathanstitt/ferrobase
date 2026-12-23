@@ -812,6 +812,8 @@ pub(crate) fn attach_services(pool: &Arc<Pool>, services: &Services, app: &App) 
     pool.attach_mail(services.mail.clone());
     // `ctx.auth.events` of a route call and an rpc call reads the audit log for the caller (the read by managers, Task 4).
     pool.attach_auth_events(Arc::new(crate::auth_events_service::AuthEventsService::of(&services.auth)));
+    // `auth.admin.remove` and `auth.removeSelf` of a route, an rpc and a listener call delete as the user of the call.
+    pool.attach_auth_delete(Arc::new(crate::auth_delete_service::AuthDeleteService::of(&services.auth)));
     // `channels.publish` of server code goes to the hub of the backend (ruling 4 of plan 2d-2).
     pool.attach_channels(services.channels.clone());
     // Each generation's pool gets the same one convert service, so all of them share its set of places.
@@ -1030,9 +1032,11 @@ pub(crate) fn finish_backend(
             .map_err(StartFailure::After)?;
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
         // Each backend runs user deletes (`serve`, `dev` and the seed runs): the CLI with no server opens no backend, so it
-        // has no source and refuses them (plan offboard, F7). The one source of the backend: the start of the Rust
-        // packages fills its table later, and the stop of a package empties its part, so the source is never set again.
-        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone())));
+        // has no source and refuses them (plan offboard, F7). The start of the Rust packages fills the table of the source
+        // later, and the stop of a package empties its part. The JS offboard hooks are those of this pool; `serve` sets the
+        // source again with the server code of the live generation.
+        let code = crate::seat_code::weak_pool_code(&pool);
+        service.set_offboard(Arc::new(crate::offboard::InstanceOffboard::new(inputs.app.rust.clone(), started_packages.clone(), code)));
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
         // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The

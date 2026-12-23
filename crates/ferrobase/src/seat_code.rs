@@ -55,6 +55,19 @@ impl ServerCode for PoolSeatCode {
             None => Err(Busy),
         }
     }
+
+    fn offboard_session(&self) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        match self.0.upgrade() {
+            Some(pool) => pool.offboard_session(),
+            None => Err(Busy),
+        }
+    }
+}
+
+/// The server code of a backend's own pool, held weakly: a gone pool is busy. The offboard source of the backend uses it
+/// until `serve` sets the live code.
+pub(crate) fn weak_pool_code(pool: &Arc<Pool>) -> Arc<dyn ServerCode> {
+    Arc::new(PoolSeatCode(Arc::downgrade(pool)))
 }
 
 /// The source that always gives `code`. `code` must hold the pool weakly.
