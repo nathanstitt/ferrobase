@@ -489,6 +489,43 @@ declare module 'ferrobase:server' {
         delete: RouteRegistration
     }
 
+    /** The request of a page document for a `pages.frameAncestors` function. */
+    export interface FrameRequest {
+        /** The decoded value of each `:name` of the pattern. */
+        readonly params: Readonly<Record<string, string>>
+        /** The raw path of the request: the percent forms stay, and the query is not in it. */
+        readonly path: string
+    }
+    /**
+     * The context of a `pages.frameAncestors` function. It has no user. `admin.db` has full authority; the module's `db`
+     * throws `unavailable_here` in the call.
+     */
+    export interface FrameContext {
+        readonly params: Readonly<Record<string, string>>
+        readonly admin: { readonly db: Db }
+    }
+    /**
+     * The `frame-ancestors` sources of a page: `'any'` (each origin), `'none'`, or a list of 0 to 32 origins
+     * (`https://host[:port]` or `http://host[:port]`; no `*`, no user, no path, query or fragment). An empty list is
+     * `'none'`.
+     */
+    export type FrameAncestorsAnswer = 'any' | 'none' | readonly string[]
+    /**
+     * The frame policy of the page documents of the app (not of `/api`, files or assets). `pattern` is a page path in the
+     * grammar of `routes` with literals and `:name` only: a `*name` is refused, so a sub-path never matches. A pattern whose
+     * first segment is `api`, `ws`, `ota`, `assets` or `_test` is refused. Two patterns of one shape, in one package or in
+     * two packages, refuse the load (`frame_conflict`). It works only while the entry module loads.
+     *
+     * The server calls `fn` at each load of a page document whose path matches. A throw, a timeout, an answer of another
+     * shape, or one origin that is not valid gives `'none'` (the page cannot be framed).
+     */
+    export const pages: {
+        frameAncestors(
+            pattern: string,
+            fn: (request: FrameRequest, ctx: FrameContext) => FrameAncestorsAnswer | Promise<FrameAncestorsAnswer>,
+        ): void
+    }
+
     /** The context of a function of `rpc.define`. It has no `params` and no `route`: a call is no request. */
     export interface RpcContext {
         /** The caller. A call always has one. */

@@ -111,7 +111,7 @@ pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES,
-    MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
+    MAX_REGISTRATIONS, RESERVED_PAGE_SEGMENTS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;

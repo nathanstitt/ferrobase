@@ -784,6 +784,16 @@ function listenerApiOf(P) {
     })
 }
 
+// `pages.frameAncestors(pattern, fn)`: the function gives the `frame-ancestors` sources of each page document whose path
+// matches the pattern. Rust checks the pattern; a call after the load throws `unavailable_here`.
+function pagesOf(P) {
+    return ObjectFreeze({
+        frameAncestors(pattern, run) {
+            register(P, 'frameAncestors', 'pages.frameAncestors', null, null, null, null, run, null, null, null, null, pattern)
+        },
+    })
+}
+
 function routesOf(P) {
     return ObjectFreeze({
         get(path, run, options) {
@@ -2260,6 +2270,7 @@ export function bind() {
         cron: cronOf(P),
         registries: registriesOf(P),
         routes: routesOf(P),
+        pages: pagesOf(P),
         rpc: rpcOf(P),
         channels: channelsOf(P),
         listeners: listenerApiOf(P),

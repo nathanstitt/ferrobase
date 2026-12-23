@@ -132,6 +132,21 @@ impl RoutePattern {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// True when the last segment is `*name`.
+    #[must_use]
+    pub fn has_rest(&self) -> bool {
+        matches!(self.segments.last(), Some(Segment::Rest(_)))
+    }
+
+    /// The text of the first segment when it is a literal; `None` for the root, a `:name` or a `*name` first segment.
+    #[must_use]
+    pub fn first_segment(&self) -> Option<&str> {
+        match self.segments.first() {
+            Some(Segment::Literal(text)) => Some(text),
+            _ => None,
+        }
+    }
 }
 
 /// A parameter name that no earlier segment has; `names` gets it.
@@ -236,15 +251,19 @@ impl RouteTable {
     /// shape (the same literals in the same places, a parameter in the same places, whatever the names); the table
     /// does not change.
     pub fn insert(&mut self, entry: RouteEntry) -> Result<(), String> {
-        let conflict = |held: &RouteEntry, entry: &RouteEntry| {
-            format!(
-                "route_conflict: {} {} and {} {}",
-                held.method.as_str(),
-                held.pattern.text(),
-                entry.method.as_str(),
-                entry.pattern.text()
-            )
-        };
+        let method = entry.method;
+        let text = entry.pattern.text().to_string();
+        self.insert_or_held(entry)
+            .map_err(|held| format!("route_conflict: {} {} and {} {text}", held.method.as_str(), held.pattern.text(), method.as_str()))
+    }
+
+    /// Adds `entry`, as `insert`.
+    ///
+    /// # Errors
+    ///
+    /// A copy of the entry that holds the place of `entry` (the same method and the same shape); the table does not
+    /// change.
+    pub(crate) fn insert_or_held(&mut self, entry: RouteEntry) -> Result<(), RouteEntry> {
         let mut node = self.tries.entry(entry.method).or_default();
         let (walk, ends_in_rest) = match entry.pattern.segments.split_last() {
             Some((Segment::Rest(_), init)) => (init, true),
@@ -258,7 +277,7 @@ impl RouteTable {
         }
         let slot = if ends_in_rest { &mut node.rest } else { &mut node.leaf };
         if let Some(held) = slot {
-            return Err(conflict(held, &entry));
+            return Err(held.clone());
         }
         *slot = Some(entry);
         Ok(())
