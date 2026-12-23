@@ -398,6 +398,28 @@ async fn send_as_members_only() {
     assert_eq!(fay, BTreeMap::from([(fx.sales.clone(), MemberRole::Owner)]), "not support after the group row went");
 }
 
+/// T5b (core spec 6a): a deleted user is not a user of mail, as a guest is not, although the `members` rows that name the
+/// user stay. After the delete of ann, she sends as no address of her mailbox, has no mailbox, and is no user of
+/// `support` (so no writer: the sweep takes her drafts). The twin: before the delete, she is each of these.
+#[tokio::test]
+async fn a_deleted_user_is_no_member() {
+    let fx = fixture().await;
+    let system = fx.system();
+    let users_of_support = || -> BTreeSet<String> {
+        mailbox_users(&system, &fx.support).expect("the users of support").into_iter().map(|(user, _)| user).collect()
+    };
+    let ann = SendAs::Allowed { mailbox: fx.ann_box.clone(), address_id: fx.a_ann.clone() };
+    assert_eq!(send_as(&system, &fx.ann, "ann@example.test"), Ok(ann), "the twin: ann sends as her address");
+    assert!(!user_mailboxes(&system, &fx.ann).expect("ann's mailboxes").is_empty(), "the twin: ann has mailboxes");
+    assert!(users_of_support().contains(&fx.ann), "the twin: ann is a user of support");
+
+    fx.h.delete_user(&fx.ann).await;
+    assert_eq!(send_as(&system, &fx.ann, "ann@example.test"), Ok(SendAs::Denied), "a deleted user sends as no address");
+    assert_eq!(user_mailboxes(&system, &fx.ann), Ok(Vec::new()), "a deleted user has no mailbox");
+    assert!(!users_of_support().contains(&fx.ann), "a deleted user is no user of support");
+    assert!(system.get(MEMBERS, &test_id("s-ann")).expect("a read").is_some(), "the member row of ann stays");
+}
+
 /// T6: the quota of a mailbox: NULL is the default, 0 is none; the room at and around the quota.
 #[tokio::test]
 async fn quota_room() {

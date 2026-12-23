@@ -413,6 +413,23 @@ async fn the_last_owner_is_kept() {
     assert!(fx.system().get(MEMBERS, own).expect("a read").is_none());
 }
 
+/// R6b (ruling 10; core spec 6a): the owner row of a deleted user stays, but it is no other owner for the last-owner
+/// guard: after the delete of `dan`, a second owner, `ann` cannot step down. The twin: a group owner row (`team`) is
+/// another owner, and then she can.
+#[tokio::test]
+async fn a_deleted_owner_is_no_other_owner() {
+    let fx = fixture().await;
+    let ann = fx.user(&fx.ann);
+    let own = &fx.member_ann;
+    let second = row(&[("id", text(&test_id("m-dan"))), ("mailbox", text(&fx.support)), ("user", text(&fx.dan)), ("role", text("owner"))]);
+    passed(ann.insert(MEMBERS, second), "ann adds dan as a second owner");
+    fx.h.delete_user(&fx.dan).await;
+    assert!(fx.system().get(MEMBERS, &test_id("m-dan")).expect("a read").is_some(), "the owner row of dan stays");
+    refused(ann.update(MEMBERS, own, row(&[("role", text("member"))]), None), "a deleted owner is no other owner");
+    passed(ann.update(MEMBERS, &test_id("m-team"), row(&[("role", text("owner"))]), None), "the group team is an owner");
+    passed(ann.update(MEMBERS, own, row(&[("role", text("member"))]), None), "the twin: a group owner row is another owner");
+}
+
 /// R7 (fact B5): no client inserts a message, a thread, a thread state, a delivery or a state row (no create rule), and
 /// no client deletes a state row. `system()` inserts a message with a `raw` file id, and the write attaches the file to
 /// the row. A relation to the core `user_groups` is accepted.
@@ -1102,7 +1119,7 @@ async fn each_rule_is_at_most_8_exists() {
         ("members.create", 3),
         ("members.delete", 3),
         ("members.read", 3),
-        ("members.update", 4),
+        ("members.update", 7),
         ("messages.read", 3),
         ("profiles.read", 0),
         ("profiles.update", 1),

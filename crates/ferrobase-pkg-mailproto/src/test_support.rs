@@ -286,6 +286,33 @@ impl MailHarness {
         id
     }
 
+    /// Deletes the user `id` with the core op `user.delete` (core spec 6a): the row stays in the state "deleted", and the
+    /// rows of the package that name the user stay.
+    ///
+    /// # Panics
+    /// When the delete fails: this is a test helper.
+    pub async fn delete_user(&self, id: &str) {
+        let (service, id) = (self.auth.auth().clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_delete(&service, &ferrobase_auth::Actor::Cli { uid: 0 }, &id))
+            .await
+            .expect("the task ends")
+            .expect("the user delete");
+    }
+
+    /// Removes the row of the user `id`, as the seeds do (core spec 6a): the state "deleted", then the purge of the row in
+    /// the auth scope. The foreign keys of the package then act (cascade, set null).
+    ///
+    /// # Panics
+    /// When the delete or the purge fails: this is a test helper.
+    pub async fn purge_user(&self, id: &str) {
+        self.delete_user(id).await;
+        let (service, id) = (self.auth.auth().clone(), id.to_string());
+        ferrobase_spawn::spawn_blocking(move || ferrobase_auth::ops::user_purge(&service, &id))
+            .await
+            .expect("the task ends")
+            .expect("the user purge");
+    }
+
     /// A user with `role` and a password, signed in: its id and the value of an `Authorization` header with its access
     /// token (`Bearer <token>`). The sign-in goes to the auth server of the harness (a loopback port of the system).
     ///
