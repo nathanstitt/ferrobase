@@ -45,6 +45,7 @@ trap on_int INT
     printf 'bin=%s\n' "$FERROBASE_BIN"
     printf 'app=%s\n' "$FERROBASE_APP"
     printf 'prebuilt=%s\n' "$FERROBASE_PREBUILT"
+    printf 'prebuilt_app=%s\n' "$FERROBASE_PREBUILT_APP"
     printf 'cwd=%s\n' "$PWD"
     printf 'tz=%s\n' "${TZ-<unset>}"
     printf 'caller_tz=%s\n' "${FERROBASE_CALLER_TZ-<unset>}"
@@ -269,6 +270,7 @@ fn playwright_gets_the_arguments_and_the_env_and_gives_its_exit_code() {
     let binary = Path::new(env!("CARGO_BIN_EXE_ferrobase")).canonicalize().unwrap();
     assert_eq!(app.value("bin").map(PathBuf::from), Some(binary));
     assert_eq!(app.value("app").map(PathBuf::from), Some(app.app.clone()));
+    assert_eq!(app.value("prebuilt_app").map(PathBuf::from), Some(app.app.clone()), "the realpath of --app");
     assert_eq!(app.value("cwd").map(PathBuf::from), Some(app.app.clone()));
     assert_eq!(app.value("built").as_deref(), Some("yes"), "FERROBASE_PREBUILT is a build: {:?}", app.record());
     // Ruling 25: the caller had no TZ, so Playwright has none (the engine of `ferrobase` runs on UTC), and the private

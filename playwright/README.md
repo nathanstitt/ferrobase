@@ -104,11 +104,13 @@ With `browserClock: 'server'` (the default), `signInPage` and `newContext` set t
 
 ## The build
 
-Without `FERROBASE_PREBUILT`, the global setup of `defineFerrobaseConfig` runs `ferrobase build` one time into a private temporary directory (mode 0700) and sets `FERROBASE_PREBUILT` for the workers. Each server then starts with `--prebuilt`. The teardown removes the directory. `ferrobase test e2e` sets `FERROBASE_PREBUILT` itself, and the global setup then does nothing.
+Without `FERROBASE_PREBUILT`, the global setup of `defineFerrobaseConfig` runs `ferrobase build` one time into a private temporary directory (mode 0700) and sets `FERROBASE_PREBUILT` for the workers. It also sets `FERROBASE_PREBUILT_APP` to the realpath of the app of the build. Each server then starts with `--prebuilt`. The teardown removes the directory. `ferrobase test e2e` sets `FERROBASE_PREBUILT` and `FERROBASE_PREBUILT_APP` itself, and the global setup then does nothing.
 
-`ferrobase test e2e --app <app> -- <playwright args>` builds one time and then runs `<app>/node_modules/.bin/playwright test` with `FERROBASE_BIN`, `FERROBASE_APP` and `FERROBASE_PREBUILT` in env (see "Web e2e" in the README of the repository). Playwright gets the `TZ` of the caller, as under `playwright test` alone, and the test servers run on UTC. The command removes the build when Playwright has ended. It sends a SIGTERM on to Playwright. It sends no SIGINT: a Ctrl-C of a terminal reaches Playwright from the terminal. So a SIGINT to the pid of `ferrobase` alone does not stop the run: send it to the process group.
+Before each start, the fixture compares the realpath of its app with `FERROBASE_PREBUILT_APP`. When they are not the same, the start throws an error: a server never serves the build of another app. When you set `FERROBASE_PREBUILT` yourself and do not set `FERROBASE_PREBUILT_APP`, the fixture does no check and uses your build for each app.
 
-A run builds one app: the global setup refuses projects with two apps or two binaries. A file that sets another app with `test.use` gets the build of the config's app.
+`ferrobase test e2e --app <app> -- <playwright args>` builds one time and then runs `<app>/node_modules/.bin/playwright test` with `FERROBASE_BIN`, `FERROBASE_APP`, `FERROBASE_PREBUILT` and `FERROBASE_PREBUILT_APP` in env (see "Web e2e" in the README of the repository). Playwright gets the `TZ` of the caller, as under `playwright test` alone, and the test servers run on UTC. The command removes the build when Playwright has ended. It sends a SIGTERM on to Playwright. It sends no SIGINT: a Ctrl-C of a terminal reaches Playwright from the terminal. So a SIGINT to the pid of `ferrobase` alone does not stop the run: send it to the process group.
+
+A run builds one app: the global setup refuses projects with two apps or two binaries. A file that sets another app with `test.use` gets an error at the start of its server.
 
 ## Isolation
 

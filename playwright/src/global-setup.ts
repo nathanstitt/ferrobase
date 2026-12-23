@@ -1,8 +1,9 @@
 // The global setup of `defineFerrobaseConfig`: one web build of the app for the whole run, so that each test server
 // starts with `--prebuilt` and builds nothing. With `FERROBASE_PREBUILT` set (by `ferrobase test e2e`, or by hand) it
-// does nothing. It imports only the types of `@playwright/test` (see index.ts).
+// does nothing. `FERROBASE_PREBUILT_APP` names the app of the build, for the check of each start (prebuilt.ts). It
+// imports only the types of `@playwright/test` (see index.ts).
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { FullConfig } from '@playwright/test'
@@ -29,9 +30,9 @@ function run(binary: string, args: string[]): Promise<void> {
 }
 
 /**
- * Builds the app of the projects into a private temporary directory (0700) and sets `FERROBASE_PREBUILT` to the build,
- * which the workers inherit. The result is the teardown: it removes the directory. A run has one app: projects that
- * name two apps (or two binaries) are refused.
+ * Builds the app of the projects into a private temporary directory (0700) and sets `FERROBASE_PREBUILT` to the build
+ * and `FERROBASE_PREBUILT_APP` to the realpath of the app, which the workers inherit. The result is the teardown: it
+ * removes the directory. A run has one app: projects that name two apps (or two binaries) are refused.
  */
 export default async function globalSetup(config: FullConfig): Promise<(() => Promise<void>) | undefined> {
     if (process.env.FERROBASE_PREBUILT) return undefined
@@ -44,10 +45,14 @@ export default async function globalSetup(config: FullConfig): Promise<(() => Pr
         binaries.add(option.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase')
     }
     if (apps.size > 1) throw new Error(`@ferrobase/playwright: a run builds one app, and the projects name ${[...apps].join(', ')}`)
-    if (binaries.size > 1) throw new Error(`@ferrobase/playwright: a run uses one binary, and the projects name ${[...binaries].join(', ')}`)
+    if (binaries.size > 1) {
+        throw new Error(`@ferrobase/playwright: a run uses one binary, and the projects name ${[...binaries].join(', ')}`)
+    }
     const [app] = apps
     const [binary] = binaries
     if (app === undefined || binary === undefined) return undefined
+    // The app of the build, for the check of each start (prebuilt.ts): a server of another app is refused.
+    const builtApp = await realpath(app)
     // mkdtemp makes the directory with the mode 0700.
     const dir = await mkdtemp(join(tmpdir(), 'ferrobase-e2e-build-'))
     const web = join(dir, 'web')
@@ -58,8 +63,10 @@ export default async function globalSetup(config: FullConfig): Promise<(() => Pr
         throw error
     }
     process.env.FERROBASE_PREBUILT = web
+    process.env.FERROBASE_PREBUILT_APP = builtApp
     return async () => {
         Reflect.deleteProperty(process.env, 'FERROBASE_PREBUILT')
+        Reflect.deleteProperty(process.env, 'FERROBASE_PREBUILT_APP')
         await rm(dir, { recursive: true, force: true })
     }
 }

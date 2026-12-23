@@ -19,6 +19,7 @@ import type {
     PlaywrightWorkerOptions,
     TestType,
 } from '@playwright/test'
+import { prebuiltFor } from './prebuilt.ts'
 
 export type { TestServer } from '@ferrobase/client/testing'
 
@@ -141,7 +142,7 @@ function startOptions(ferrobase: FerrobaseOptions, options: ServerOptions = {}):
     const settings = { ...ferrobase.settings, ...options.settings }
     return {
         app,
-        prebuilt: process.env.FERROBASE_PREBUILT || undefined,
+        prebuilt: prebuiltFor(app),
         env: options.env ?? ferrobase.env,
         settings,
         throttles: options.throttles,

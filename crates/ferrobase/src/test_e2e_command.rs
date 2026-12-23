@@ -1,6 +1,7 @@
 //! `ferrobase test e2e` (plan test-e2e, rulings 13, 14 and 22): one web build of the app, then the Playwright of the app
 //! project, `<app>/node_modules/.bin/playwright test <the arguments after -->`, with the binary, the app and the build in
-//! env (`FERROBASE_BIN`, `FERROBASE_APP`, `FERROBASE_PREBUILT`). It starts no server: the fixture of
+//! env (`FERROBASE_BIN`, `FERROBASE_APP`, `FERROBASE_PREBUILT`, and `FERROBASE_PREBUILT_APP`, the realpath of the app
+//! of the build). It starts no server: the fixture of
 //! `@ferrobase/playwright` starts one test server for each worker, from that build.
 //!
 //! The build is in a private temporary directory (0700), which the command removes after Playwright ended, also after a
@@ -142,7 +143,15 @@ async fn build_and_run(
         return Ok(signal_outcome(signal));
     }
     let mut command = tokio::process::Command::new(playwright);
-    command.arg("test").args(arguments).env("FERROBASE_BIN", binary).env("FERROBASE_APP", app).env("FERROBASE_PREBUILT", &web);
+    // FERROBASE_PREBUILT_APP names the app of the build (`app` is a realpath), so that the fixture refuses to start
+    // another app on it.
+    command
+        .arg("test")
+        .args(arguments)
+        .env("FERROBASE_BIN", binary)
+        .env("FERROBASE_APP", app)
+        .env("FERROBASE_PREBUILT", &web)
+        .env("FERROBASE_PREBUILT_APP", app);
     // Ruling 25: the engine runs on UTC, and Playwright gets the TZ of the caller (none when the caller had none).
     match crate::utc_zone::caller_zone() {
         Some(zone) => command.env("TZ", zone),

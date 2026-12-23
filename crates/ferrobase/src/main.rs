@@ -985,7 +985,8 @@ enum TestCommand {
     /// Build the web app one time, then run the Playwright of the app project with that build.
     ///
     /// It runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`, in the current directory, with
-    /// FERROBASE_BIN (this binary), FERROBASE_APP (the app directory) and FERROBASE_PREBUILT (the build) in env, and
+    /// FERROBASE_BIN (this binary), FERROBASE_APP (the app directory), FERROBASE_PREBUILT (the build) and
+    /// FERROBASE_PREBUILT_APP (the realpath of the app of the build) in env, and
     /// with the stdin, stdout and stderr of this command, and with the TZ of the caller (the engine runs on UTC; with no
     /// TZ at the caller, Playwright gets none). It starts no server: the fixture of `@ferrobase/playwright`
     /// starts one test server for each worker, from the build. The build is in a private temporary directory, which the

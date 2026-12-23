@@ -1788,8 +1788,9 @@ The command builds the web app one time, then runs `<app>/node_modules/.bin/play
 - `FERROBASE_BIN`: the path of the `ferrobase` binary that runs the command.
 - `FERROBASE_APP`: the app directory.
 - `FERROBASE_PREBUILT`: the build.
+- `FERROBASE_PREBUILT_APP`: the realpath of `--app`, the app of the build.
 
-The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is always of `--app`. A fixture option `app` that names another app gets that build. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
+The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is always of `--app`. A fixture option `app` that names another app (another realpath than `FERROBASE_PREBUILT_APP`) makes the start of its server fail with an error: the fixture never serves the build of another app. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
 
 The signals:
 

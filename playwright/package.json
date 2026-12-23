@@ -12,7 +12,7 @@
     },
     "scripts": {
         "typecheck": "tsc --noEmit",
-        "test": "node --test tests/orphans.test.ts"
+        "test": "node --test tests/prebuilt.test.ts tests/orphans.test.ts"
     },
     "peerDependencies": {
         "@playwright/test": ">=1.64"
