@@ -451,6 +451,9 @@ pub(crate) struct Shared {
     pub(crate) after: Backlog,
     /// The HTTP client of `fetch` and its limits: one for the pool.
     pub(crate) egress: Arc<Egress>,
+    /// The pauses of the watchdog that a test asked for (`Pool::pause_watchdog_for_tests`).
+    #[cfg(feature = "test-support")]
+    pub(crate) watchdog_pause: Mutex<Option<Arc<watchdog::Pause>>>,
 }
 
 /// A failed load with the stack of its throw mapped through `map`.
@@ -489,6 +492,14 @@ impl Shared {
         let mut generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
         generations.retain(|weak| weak.strong_count() > 0);
         generations.push(Arc::downgrade(generation));
+    }
+
+    /// Counts a thread that the watchdog abandoned, then wakes each wait for the counts. The count is a change of the
+    /// pool of its own: a wait that woke at the take-out of the thread and read the count before it would wait for one
+    /// more change, which may never come.
+    pub(crate) fn count_abandoned(&self) {
+        self.threads.count_abandoned();
+        self.changes.bump();
     }
 
     /// Counts one hold on `generation` (`Generation::holds`).
@@ -801,6 +812,8 @@ impl Pool {
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
             egress,
+            #[cfg(feature = "test-support")]
+            watchdog_pause: Mutex::new(None),
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
@@ -1275,6 +1288,22 @@ impl Pool {
         self.shared.queue.wake_for_tests();
         // The watchdog reads the timer again too: a turn or a load past its end and its grace is abandoned now.
         self.shared.watch.notify_one();
+    }
+
+    /// Stops the watchdog at each point of the abandonment of a write thread until the test lets it go on (see
+    /// [`WatchdogPauses`](crate::WatchdogPauses)). A drop of the value ends the pauses.
+    #[cfg(feature = "test-support")]
+    pub fn pause_watchdog_for_tests(&self) -> crate::WatchdogPauses {
+        let (pauses, pause) = crate::WatchdogPauses::new();
+        *self.shared.watchdog_pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(pause));
+        pauses
+    }
+
+    /// The count of the changes of the pool that wake the waits for the counts (`wait_for_counts`).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn changes_for_tests(&self) -> u64 {
+        self.shared.changes.count()
     }
 
     /// Blocks until the thread of the write runtime `slot` started `count` reloads of its runtime (the test event of

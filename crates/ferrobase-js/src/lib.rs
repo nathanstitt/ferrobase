@@ -114,6 +114,8 @@ pub use table::{
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;
+#[cfg(feature = "test-support")]
+pub use watchdog::WatchdogPauses;
 
 use std::time::Duration;
 

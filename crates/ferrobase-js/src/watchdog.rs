@@ -40,6 +40,61 @@ fn due(end: Instant) -> Option<Instant> {
     end.checked_add(THREAD_GRACE)
 }
 
+/// The pauses of the watchdog of one pool (feature `test-support`): at each named point of the abandonment of a write
+/// thread, the watchdog sends the name of the point and waits for `go`, so that a test reads the state of the pool in
+/// that window. A drop of the test's side ends each wait.
+#[cfg(feature = "test-support")]
+pub(crate) struct Pause {
+    reached: std::sync::mpsc::Sender<&'static str>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// The test's side of the pauses of the watchdog (`Pool::pause_watchdog_for_tests`).
+#[cfg(feature = "test-support")]
+pub struct WatchdogPauses {
+    reached: std::sync::mpsc::Receiver<&'static str>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl WatchdogPauses {
+    pub(crate) fn new() -> (WatchdogPauses, Pause) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        (WatchdogPauses { reached: reached_rx, go }, Pause { reached, go: std::sync::Mutex::new(go_rx) })
+    }
+
+    /// Blocks until the watchdog stops at the point `point`.
+    ///
+    /// # Panics
+    ///
+    /// The watchdog stopped at another point, or at no point in [`crate::WAIT_GUARD`].
+    pub fn reached(&self, point: &str) {
+        match self.reached.recv_timeout(crate::WAIT_GUARD) {
+            Ok(at) => assert_eq!(at, point, "the watchdog stopped at {at:?}, not at {point:?}"),
+            Err(error) => panic!("WatchdogPauses::reached: the watchdog did not stop at {point:?} in {:?}: {error}", crate::WAIT_GUARD),
+        }
+    }
+
+    /// Lets the watchdog go on from the point where it stopped.
+    pub fn go(&self) {
+        // A watchdog that ended reads no message: the test then fails at its next `reached`.
+        let _ = self.go.send(());
+    }
+}
+
+/// Stops the watchdog at `point` while a test holds the pauses of the pool. The runtime of the watchdog blocks: only a
+/// test that asked for the pauses gets them.
+#[cfg(feature = "test-support")]
+fn pause_at(shared: &Shared, point: &'static str) {
+    let pause = shared.watchdog_pause.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let Some(pause) = pause else { return };
+    if pause.reached.send(point).is_ok() {
+        // A dropped test side, or no `go` in the guard, lets the watchdog go on: the test fails at its assertion.
+        let _ = pause.go.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(crate::WAIT_GUARD);
+    }
+}
+
 async fn watch(shared: &Arc<Shared>) {
     loop {
         let notified = shared.watch.notified();
@@ -57,7 +112,11 @@ async fn watch(shared: &Arc<Shared>) {
             let Some(due) = running.and_then(|(_, end)| due(end)) else { continue };
             if now >= due {
                 if let Some(taken) = shared.queue.take_out(slot, &thread) {
-                    shared.threads.count_abandoned();
+                    #[cfg(feature = "test-support")]
+                    pause_at(shared, "taken out");
+                    shared.count_abandoned();
+                    #[cfg(feature = "test-support")]
+                    pause_at(shared, "counted");
                     tracing::warn!(kind = "write", slot, "a write runtime is stuck in a turn past its end; the pool abandons its thread");
                     shared::drop_later(shared, taken);
                 }
