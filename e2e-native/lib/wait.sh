@@ -85,18 +85,22 @@ app_watch() {
             # assert-log.py exits 1, and the watcher says so.
             local file="$WAIT_FILE.watch-$pid"
             (
-                # Its stderr is kept: a logcat that ends early names its cause there.
+                # The file exists before the wait opens it. The redirect of a background job runs in the child, so
+                # with no file made here the wait can open the path first and fail (FileNotFoundError, exit 1).
+                : > "$file"
+                # The stderr of logcat and of the wait are kept: a watcher that ends early names its cause.
                 adb_device logcat -b events -b main -T 1 > "$file" 2> "$file.err" &
                 reader=$!
                 if n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
-                    "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader"); then
+                    "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader" 2> "$file.wait-err"); then
                     kill "$reader"
                     line=$(sed -n "${n}p" "$file")
                     printf '{"runner":"app-ended","pid":%s,"detail":%s}\n' "$pid" "$(jq -Rn --arg l "$line" '$l')" >> "$WAIT_FILE"
                 else
                     kill "$reader"
                     printf '{"runner":"watcher-ended","pid":%s,"detail":%s}\n' "$pid" \
-                        "$(jq -Rn --arg e "$(head -c 400 "$file.err")" '"logcat ended before the end of the app; its stderr: " + $e')" \
+                        "$(jq -Rn --arg e "$(head -c 400 "$file.err")" --arg w "$(tail -c 400 "$file.wait-err")" \
+                            '"the watch of the app ended before the end of the app; logcat stderr: " + $e + "; wait stderr: " + $w')" \
                         >> "$WAIT_FILE"
                 fi
             ) 2> /dev/null &

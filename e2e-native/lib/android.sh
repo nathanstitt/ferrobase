@@ -143,6 +143,8 @@ install_clean() {
 LOG_READER_PID=
 log_reader_start() {
     LOG_FILE="$RUN/logcat.txt"
+    # The file exists before a wait opens it (the redirect of a background job runs in the child).
+    : > "$LOG_FILE"
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I AndroidJUnitRunner:V \
         TestRunner:V Maestro:V '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
@@ -170,6 +172,8 @@ log_dump() {
 LOG_WAIT_PID=
 LOG_WAIT_AFTER=0
 log_wait_start() {
+    # The file exists before log_wait_attached opens it (the redirect of a background job runs in the child).
+    : > "$1"
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
     LOG_WAIT_PID=$!
     log_wait_attached "$1"

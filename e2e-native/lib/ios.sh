@@ -131,6 +131,8 @@ log_dump() {
 LOG_WAIT_PID=
 LOG_WAIT_AFTER=0
 log_wait_start() {
+    # The file exists before the wait below opens it (the redirect of a background job runs in the child).
+    : > "$1"
     xcrun simctl spawn "$DEVICE" log stream --style compact \
         --predicate "eventMessage CONTAINS \"[fixture\" OR eventMessage BEGINSWITH \"e2e-runner \" OR (process == \"launchd_sim\" AND eventMessage CONTAINS \"UIKitApplication:${APP_ID}[\")" \
         > "$1" 2> "$1.err" &
