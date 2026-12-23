@@ -1494,6 +1494,14 @@ fn offboard_needs_a_relation_to_core_users() {
                 ("things", r#""who":{"type":"relation","target":"notes","onDelete":"restrict","required":false,"offboard":"reassign"}"#),
             ]),
         ),
+        // A target of the built-in package that is not users: only the name clause refuses it.
+        (
+            "a relation to another core collection",
+            collections(&[(
+                "things",
+                r#""who":{"type":"relation","target":"ferrobase/other","onDelete":"restrict","required":false,"offboard":"reassign"}"#,
+            )]),
+        ),
         ("a text field", collections(&[("things", r#""who":{"type":"text","required":false,"offboard":"reassign"}"#)])),
         (
             "the value keep",

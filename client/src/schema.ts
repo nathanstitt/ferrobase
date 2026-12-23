@@ -915,7 +915,8 @@ function refuseBadOffboard(collectionName: string, fieldName: string, field: Com
         return
     }
     if (option !== 'reassign') {
-        throw offboardRefusal(collectionName, fieldName, `unknown offboard ${describeValue(option)}; use reassign`)
+        const shown = typeof option === 'string' ? JSON.stringify(option) : describeValue(option)
+        throw offboardRefusal(collectionName, fieldName, `unknown offboard ${shown}; use reassign`)
     }
     if (field.type !== 'relation') {
         throw offboardRefusal(collectionName, fieldName, `${OFFBOARD_ONLY}; this field is not a relation`)

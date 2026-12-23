@@ -227,6 +227,16 @@ describe('compiled schema', () => {
         expect(local).toThrow(/^offboard_field_invalid: collection "tasks", field "assignee": /)
     })
 
+    it('offboard with another value or on a field that is not a relation throws offboard_field_invalid', () => {
+        // A JS schema has no types, so the run-time check is the only guard.
+        const keep = () => defineSchema({ tasks: collection({ fields: { assignee: relation('users', { offboard: 'keep' } as never) } }) })
+        expect(keep).toThrow(/^offboard_field_invalid: collection "tasks", field "assignee": unknown offboard "keep"; use reassign$/)
+        // text() never copies the key, so the spec is made by hand, as a JS schema can.
+        const handMade = { compiled: { type: 'text', required: false, offboard: 'reassign' }, unique: false } as never
+        const notRelation = () => defineSchema({ tasks: collection({ fields: { title: handMade } }) })
+        expect(notRelation).toThrow(/^offboard_field_invalid: collection "tasks", field "title": .*this field is not a relation$/)
+    })
+
     it('compiles a file field with each option, and with none', () => {
         const { compiled } = defineSchema({
             notes: collection({
