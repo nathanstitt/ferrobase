@@ -1,6 +1,6 @@
-//! `LOCK` and `UNLOCK` of a file, a folder, the root folder of a file entry, a calendar or a calendar object (spec 3,
-//! 13.2, 13.4; RFC 4918 sections 9.10 and 9.11), and the lock check that each write method calls before its hook
-//! ([`check`]).
+//! `LOCK` and `UNLOCK` of a file, a folder, the root folder of a file entry, a calendar, a calendar object or an
+//! address book (spec 3, 13.2, 13.4; RFC 4918 sections 9.10 and 9.11; R-C10), and the lock check that each write method
+//! calls before its hook ([`check`]). The LOCK of a card comes in dav-4 Task 3.
 //!
 //! A LOCK of a missing calendar object is 409 `dav_lock_no_object` and makes nothing: an empty object is not a valid
 //! calendar text, so the lock-null resource of a file has no calendar twin.
@@ -135,6 +135,7 @@ pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
             Resource::Folder(entry, row) => Written::at(path, entry, None, text_of(row, "id").map(str::to_string), None),
             Resource::FileEntryRoot(entry) => Written::at(path, entry, None, None, Some(path_user(path).to_string())),
             Resource::Calendar(calendar) => Written { target: none().target.with_ancestors(vec![calendar.props_key()]), ..none() },
+            Resource::Book(book) => Written { target: none().target.with_ancestors(vec![book.props_key()]), ..none() },
             _ => none(),
         },
         Resource::FileEntryRoot(entry) => Written::folder(path, entry, None),
@@ -149,24 +150,40 @@ pub(crate) fn written(path: &DavPath, resource: &Resource) -> Written {
                 None => Written { target, ..none() },
             }
         }
+        // An address book and a card have the keys of a calendar and a calendar object (R-C10).
+        Resource::Book(book) => Written { target: none().target.with_row(&book.props_key()), ..none() },
+        Resource::Card(book, row) => {
+            let target = none().target.with_ancestors(vec![book.props_key()]);
+            match text_of(row, "id") {
+                Some(id) => Written { target: target.with_row(&format!("{}:{id}", book.entry.name)), ..none() },
+                None => Written { target, ..none() },
+            }
+        }
         _ => none(),
     }
 }
 
-/// The calendar of a calendar object at `path` (an object or a new name in it): a write that binds or unbinds a member in
-/// it. `None` for another resource.
+/// The calendar of a calendar object, or the address book of a card, at `path` (an object or a new name in it): a write
+/// that binds or unbinds a member in it. `None` for another resource.
 fn calendar_parent(path: &DavPath, resource: &Resource) -> Option<Written> {
-    let calendar = match resource {
-        Resource::CalObject(calendar, _) => calendar,
+    let key = match resource {
+        Resource::CalObject(calendar, _) => calendar.props_key(),
+        Resource::Card(book, _) => book.props_key(),
         Resource::Missing { parent: Some(parent) } => match parent.as_ref() {
-            Resource::Calendar(calendar) => calendar,
+            Resource::Calendar(calendar) => calendar.props_key(),
+            Resource::Book(book) => book.props_key(),
             _ => return None,
         },
         _ => return None,
     };
-    let DavPath::CalObject { user, entry, parent, .. } = path else { return None };
-    let path = DavPath::Calendar { user: user.clone(), entry: entry.clone(), parent: parent.clone() };
-    let target = LockTarget::at(&lock_path(&path)).with_row(&calendar.props_key());
+    let path = match path {
+        DavPath::CalObject { user, entry, parent, .. } => {
+            DavPath::Calendar { user: user.clone(), entry: entry.clone(), parent: parent.clone() }
+        }
+        DavPath::Card { user, entry, parent, .. } => DavPath::Book { user: user.clone(), entry: entry.clone(), parent: parent.clone() },
+        _ => return None,
+    };
+    let target = LockTarget::at(&lock_path(&path)).with_row(&key);
     Some(Written { target, entry: None, from: None, skip: 0, root_owner: None, always: false })
 }
 
@@ -486,7 +503,7 @@ fn answer(target: &Target<'_>, lock: &Lock, status: StatusCode, new: bool) -> Re
 pub async fn lock(target: &Target<'_>, headers: &HeaderMap, body: Body) -> Result<Response, DavError> {
     let Target { state, user, mapping, path, resource, .. } = *target;
     match (path, resource) {
-        (DavPath::Files { .. } | DavPath::Calendar { .. }, _) => {}
+        (DavPath::Files { .. } | DavPath::Calendar { .. } | DavPath::Book { .. }, _) => {}
         // An empty object is not a valid calendar text: a LOCK of a new name makes no row and no lock (fix round 2).
         (DavPath::CalObject { .. }, Resource::Missing { .. }) => return Err(refusal(409, "dav_lock_no_object")),
         (DavPath::CalObject { .. }, _) => {}

@@ -93,12 +93,13 @@ async fn answer(state: &Arc<DavState>, request: Request) -> Result<Response, Dav
     let Some((root, dav_path)) = parse(&path, &mapping.roots()) else { return Err(not_found()) };
     let resource = resolve(state, &user, &mapping, &dav_path).await?;
     // A PUT, a MKCOL and a LOCK make a resource at a missing path of a file entry, a MKCALENDAR and a MKCOL a calendar
-    // at a missing calendar path, and a PUT an object at a missing object path (a LOCK there gets its own 409); each
-    // other method needs a resource.
+    // at a missing calendar path, a MKCOL an address book at a missing book path, and a PUT an object at a missing
+    // object path (a LOCK there gets its own 409); each other method needs a resource.
     let makes = matches!(
         (request.method().as_str(), &dav_path),
         ("PUT" | "MKCOL" | "LOCK", DavPath::Files { .. })
             | ("MKCALENDAR" | "MKCOL", DavPath::Calendar { .. })
+            | ("MKCOL", DavPath::Book { .. })
             | ("PUT" | "LOCK", DavPath::CalObject { .. })
     );
     if matches!(resource, Resource::Missing { .. }) && !makes {

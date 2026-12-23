@@ -24,6 +24,7 @@ use ferrobase_packages::package_data::PackageData;
 use crate::DavError;
 use crate::auth::server_error;
 use crate::caldav::entry::{CalendarEntryTyped, ObjectMap};
+use crate::carddav::entry::BookEntryTyped;
 use crate::resolve::{read_error, text_of};
 
 pub use delete::delete_object;
@@ -136,6 +137,29 @@ impl ObjectEntry {
             },
             codec: Arc::new(crate::caldav::codec::ICalCodec),
             components: entry.components.clone(),
+        }
+    }
+
+    /// The object entry of the address-book entry `entry`, with the vCard codec (ruling 2: the keys of the mark are the
+    /// spec's keys of [`CardKey`](crate::carddav::entry::CardKey)). An address book serves no components.
+    #[must_use]
+    pub fn of_book(entry: &BookEntryTyped) -> ObjectEntry {
+        let objects = &entry.objects;
+        ObjectEntry {
+            name: entry.name.clone(),
+            package: entry.package.clone(),
+            map: ObjectMap {
+                collection: objects.collection.clone(),
+                parent: objects.parent.clone(),
+                raw: objects.raw.clone(),
+                mark: objects.mark.clone(),
+                href: objects.href.clone(),
+                deleted_at: objects.deleted_at.clone(),
+                modified: objects.modified.clone(),
+                index: objects.index.iter().map(|(key, column)| (key.spec_key(), column.clone())).collect(),
+            },
+            codec: Arc::new(crate::carddav::codec::VCardCodec),
+            components: Vec::new(),
         }
     }
 

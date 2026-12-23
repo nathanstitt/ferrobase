@@ -138,6 +138,7 @@ pub fn resource_key(resource: &Resource) -> Option<String> {
     match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => text_of(row, "id").map(|id| format!("{}:{id}", entry.name)),
         Resource::Calendar(calendar) => Some(calendar.props_key()),
+        Resource::Book(book) => Some(book.props_key()),
         _ => None,
     }
 }
@@ -184,7 +185,7 @@ fn privilege_xml(privileges: &Privileges) -> String {
 
 /// The inner XML of the `lockdiscovery` of `resource` at `path` for `user`: one `activelock` for each live lock that
 /// covers it, also a lock of depth infinity on a folder above it at the path of another user (fix round 1, I1); empty
-/// outside the file tree and the calendars. The chains are read through `walker`, the memo of the request: the members of one listing
+/// outside the file tree, the calendars and the address books. The chains are read through `walker`, the memo of the request: the members of one listing
 /// share the chain of their folder (fix round 2, N1).
 async fn lock_xml(
     state: &DavState,
@@ -196,7 +197,13 @@ async fn lock_xml(
 ) -> Result<String, DavError> {
     if !matches!(
         resource,
-        Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..) | Resource::Calendar(_) | Resource::CalObject(..)
+        Resource::FileEntryRoot(_)
+            | Resource::Folder(..)
+            | Resource::File(..)
+            | Resource::Calendar(_)
+            | Resource::CalObject(..)
+            | Resource::Book(_)
+            | Resource::Card(..)
     ) {
         return Ok(String::new());
     }
@@ -369,7 +376,13 @@ impl LiveProps for Live<'_> {
                 names.extend(dav(&["supportedlock", "lockdiscovery"]));
                 names
             }
-            Resource::CalObject(..) => dav(&OBJECT_NAMES),
+            Resource::Book(_) => {
+                // A book is lockable as a calendar is (R-C10).
+                let mut names = crate::carddav::props::book_names();
+                names.extend(dav(&["supportedlock", "lockdiscovery"]));
+                names
+            }
+            Resource::CalObject(..) | Resource::Card(..) => dav(&OBJECT_NAMES),
             Resource::Missing { .. } => Vec::new(),
         }
     }
@@ -391,7 +404,7 @@ impl LiveProps for Live<'_> {
             "supported-report-set" if matches!(self.resource, Resource::Principal(_) | Resource::Principals) => {
                 return Some(PropValue::Xml(PRINCIPAL_REPORTS.to_string()));
             }
-            "supported-report-set" if matches!(self.resource, Resource::Calendar(_)) => {}
+            "supported-report-set" if matches!(self.resource, Resource::Calendar(_) | Resource::Book(_)) => {}
             "supported-report-set" => return Some(PropValue::Empty),
             "getctag" => return self.sync.as_ref().map(|(tag, _)| PropValue::Text(tag.clone())),
             "sync-token" => return self.sync.as_ref().map(|(_, token)| PropValue::Text(token.clone())),
@@ -425,17 +438,22 @@ impl LiveProps for Live<'_> {
             Resource::CardHome => home(local, "Contacts"),
             Resource::Principals => home(local, "Principals"),
             Resource::FileEntryRoot(entry) => home(local, &entry.name),
-            Resource::CalObject(calendar, row) => self.object_value(calendar, row, local),
+            Resource::CalObject(calendar, row) => self.object_value(&crate::object::ObjectEntry::of_calendar(&calendar.entry), row, local),
+            Resource::Book(book) if local == "owner" && name.ns == crate::xml::names::NS_DAV => {
+                text_of(&book.row, &book.entry.parent.owner).map(|owner| PropValue::Href(self.principal_href(owner)))
+            }
+            Resource::Book(book) => crate::carddav::props::book_value(book, name, self.limits.0),
+            Resource::Card(book, row) => self.object_value(&crate::object::ObjectEntry::of_book(&book.entry), row, local),
             Resource::Missing { .. } => None,
         }
     }
 }
 
 impl Live<'_> {
-    /// The value of a property of the calendar object `row` of `calendar`. `getetag` and `getcontentlength` are of the
-    /// text that GET answers (spec 16.4), absent when it could not be made.
-    fn object_value(&self, calendar: &crate::caldav::home::CalendarRef, row: &ferrobase_data::Row, local: &str) -> Option<PropValue> {
-        let entry = crate::object::ObjectEntry::of_calendar(&calendar.entry);
+    /// The value of a property of the object `row` of `entry` (a calendar object or a card). `getetag` and
+    /// `getcontentlength` are of the text that GET answers (spec 16.4), absent when it could not be made (a card: until
+    /// the codec of dav-4 Task 3).
+    fn object_value(&self, entry: &crate::object::ObjectEntry, row: &ferrobase_data::Row, local: &str) -> Option<PropValue> {
         let modified = entry.map.modified.as_ref().and_then(|column| match row.get(column) {
             Some(Value::Int(ms)) => Some(*ms),
             _ => None,

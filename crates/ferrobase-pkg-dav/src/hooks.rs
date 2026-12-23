@@ -127,7 +127,10 @@ fn mapped_columns(mapping: &Mapping, input: &Value, target: HookTarget) -> Optio
             HookTarget::Objects => raw_of(&entry.raw.raw),
             HookTarget::Parent => Some((entry.parent_columns(), entry.parent.collection.clone())),
         }),
-        Some(KIND_ADDRESSBOOKS) => mapping.books.iter().find(|entry| entry.name == name).and_then(|entry| raw_of(&entry.raw)),
+        Some(KIND_ADDRESSBOOKS) => mapping.book(name).and_then(|entry| match target {
+            HookTarget::Objects => raw_of(&entry.raw.raw),
+            HookTarget::Parent => Some((entry.parent_columns(), entry.parent.collection.clone())),
+        }),
         _ => None,
     }
 }

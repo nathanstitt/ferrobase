@@ -309,13 +309,13 @@ fn parse(entry: &CalendarEntry) -> Result<CalendarEntryTyped, (String, String)> 
     })
 }
 
-const fn want(key: &'static str, kinds: &'static [FieldKind], required: bool) -> FieldWant {
+pub(crate) const fn want(key: &'static str, kinds: &'static [FieldKind], required: bool) -> FieldWant {
     FieldWant { key, kinds, required }
 }
 
-const RELATION: &[FieldKind] = &[FieldKind::Relation];
-const TEXT: &[FieldKind] = &[FieldKind::Text];
-const DATE: &[FieldKind] = &[FieldKind::Date];
+pub(crate) const RELATION: &[FieldKind] = &[FieldKind::Relation];
+pub(crate) const TEXT: &[FieldKind] = &[FieldKind::Text];
+pub(crate) const DATE: &[FieldKind] = &[FieldKind::Date];
 const ORDER: &[FieldKind] = &[FieldKind::Int, FieldKind::Text];
 
 /// The first fault of the parent collection `def` of `entry`: the kind of each column, and `owner` a relation to `users`.
@@ -343,7 +343,7 @@ fn parent_fault(def: &Collection, entry: &CalendarEntryTyped) -> Option<(&'stati
 
 /// The first fault of the members collection `def`: `user` a relation to `users` that leads an index (the home reads the
 /// members of one user), `parent` a relation to the parent collection, `color` a text.
-fn members_fault(def: &Collection, parent: &str, members: &ParentMembers) -> Option<(&'static str, String)> {
+pub(crate) fn members_fault(def: &Collection, parent: &str, members: &ParentMembers) -> Option<(&'static str, String)> {
     let wants = [
         (want("members.user", RELATION, true), Some(members.user.as_str())),
         (want("members.parent", RELATION, true), Some(members.parent.as_str())),
@@ -363,7 +363,7 @@ fn members_fault(def: &Collection, parent: &str, members: &ParentMembers) -> Opt
 
 /// True when `def` has an index whose fields are `fields` in their order, or (with `unique`) a unique index of these
 /// fields in any order.
-fn has_index(def: &Collection, fields: [&str; 2], unique: bool) -> bool {
+pub(crate) fn has_index(def: &Collection, fields: [&str; 2], unique: bool) -> bool {
     def.indexes.iter().any(|index| {
         let leads = index.fields.len() >= 2 && index.fields[0] == fields[0] && index.fields[1] == fields[1];
         let same = index.fields.len() == 2 && fields.iter().all(|field| index.fields.iter().any(|own| own == field));

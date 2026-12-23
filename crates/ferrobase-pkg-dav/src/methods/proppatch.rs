@@ -88,6 +88,9 @@ pub async fn proppatch(target: &Target<'_>, headers: &HeaderMap, body: Body) -> 
     if let Resource::Calendar(calendar) = resource {
         return crate::caldav::props::proppatch_calendar(target, headers, ops, calendar).await;
     }
+    if let Resource::Book(book) = resource {
+        return crate::carddav::props::proppatch_book(target, headers, ops, book).await;
+    }
     let key = resource_key(resource);
     let row_of = match resource {
         Resource::Folder(entry, row) | Resource::File(entry, row, _) => Some((entry, row)),

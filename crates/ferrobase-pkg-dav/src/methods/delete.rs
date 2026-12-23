@@ -16,15 +16,16 @@
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use ferrobase_data::{Row, Value, WriteError};
+use ferrobase_data::{PackageName, Row, Value, WriteError};
 use ferrobase_packages::package_data::{DataError, DataOp};
 use serde_json::json;
 
 use crate::caldav::home::CalendarRef;
+use crate::carddav::home::BookRef;
 use crate::dead_props::DeadProps;
 use crate::error::DavError;
 use crate::files::{allowed, id_of, need_privileges, new_row_id, props_key, refusal, user_data, version_of, write_refusal};
-use crate::hooks::{HookEvent, KIND_CALENDARS, KIND_FILES, call_hook};
+use crate::hooks::{HookEvent, KIND_ADDRESSBOOKS, KIND_CALENDARS, KIND_FILES, call_hook};
 use crate::mapping::FileEntry;
 use crate::methods::{Target, lock};
 use crate::resolve::{Resource, blocking, read_error};
@@ -87,6 +88,9 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
     if let Resource::Calendar(calendar) = target.resource {
         return delete_calendar(target, headers, calendar).await;
     }
+    if let Resource::Book(book) = target.resource {
+        return delete_book(target, headers, book).await;
+    }
     if let Resource::CalObject(..) = target.resource {
         return crate::object::delete::delete(target, headers).await;
     }
@@ -134,24 +138,87 @@ pub async fn delete(target: &Target<'_>, headers: &HeaderMap) -> Result<Response
 /// row is resolved again one time, and the conditions, the locks, the rule and the hook run again (final review B,
 /// minor 4); a calendar that is gone then is 409.
 async fn delete_calendar(target: &Target<'_>, headers: &HeaderMap, calendar: &CalendarRef) -> Result<Response, DavError> {
-    let Target { state, user, mapping, .. } = *target;
     let entry = &calendar.entry;
-    let (collection, id, key) = (entry.parent.collection.clone(), calendar.parent_id.clone(), calendar.props_key());
+    let parent = Parent {
+        kind: KIND_CALENDARS,
+        entry: &entry.name,
+        package: &entry.package,
+        collection: &entry.parent.collection,
+        deleted_at: entry.parent.deleted_at.as_ref(),
+        id: &calendar.parent_id,
+        key: calendar.props_key(),
+    };
+    let id = calendar.parent_id.clone();
+    delete_parent(target, headers, &parent, move |resource| match resource {
+        Resource::Calendar(again) if again.parent_id == id => Some(again.row.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// The `DELETE` of an address book (spec 13.2), as the DELETE of a calendar: the lock check of the book and of each card
+/// in it, the rule of the write as the user (the mark of `deletedAt`, else the delete; 403 `need-privileges`), the
+/// `beforeDelete` hook of kind `addressbooks`, then one transaction as the user with the row version: the write of the
+/// parent row and the delete of its `_dav_props` rows. The cards of a deleted row go by the cascade of the schema.
+async fn delete_book(target: &Target<'_>, headers: &HeaderMap, book: &BookRef) -> Result<Response, DavError> {
+    let entry = &book.entry;
+    let parent = Parent {
+        kind: KIND_ADDRESSBOOKS,
+        entry: &entry.name,
+        package: &entry.package,
+        collection: &entry.parent.collection,
+        deleted_at: entry.parent.deleted_at.as_ref(),
+        id: &book.parent_id,
+        key: book.props_key(),
+    };
+    let id = book.parent_id.clone();
+    delete_parent(target, headers, &parent, move |resource| match resource {
+        Resource::Book(again) if again.parent_id == id => Some(again.row.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// The parent row of a calendar or an address book that a DELETE removes.
+struct Parent<'a> {
+    /// The `kind` of the hook input.
+    kind: &'static str,
+    /// The name of the entry.
+    entry: &'a str,
+    /// The package of the entry: its hook runs.
+    package: &'a PackageName,
+    /// The parent collection.
+    collection: &'a str,
+    /// The date column of a soft delete.
+    deleted_at: Option<&'a String>,
+    /// The id of the row.
+    id: &'a str,
+    /// The `_dav_props` key of the row.
+    key: String,
+}
+
+/// The DELETE of the parent row `parent` (a calendar or an address book). `row_of` gives the row of a resource that is
+/// still the same parent; `None` (another resource, or gone) is 409 after a stale row.
+async fn delete_parent(
+    target: &Target<'_>,
+    headers: &HeaderMap,
+    parent: &Parent<'_>,
+    row_of: impl Fn(&Resource) -> Option<Row>,
+) -> Result<Response, DavError> {
+    let Target { state, user, mapping, .. } = *target;
+    let (collection, id, key) = (parent.collection.to_string(), parent.id.to_string(), parent.key.clone());
     let mut resource = target.resource.clone();
     for attempt in 0..2 {
         if attempt > 0 {
             resource = crate::resolve::resolve(state, user, mapping, target.path).await?;
         }
-        let row = match &resource {
-            Resource::Calendar(again) if again.parent_id == id => again.row.clone(),
-            _ => return Err(refusal(409, "conflict")),
-        };
+        let Some(row) = row_of(&resource) else { return Err(refusal(409, "conflict")) };
         let etags: Vec<_> = lock::etag_pair(target, headers, target.path, &resource).await?.into_iter().collect();
-        // The calendar and each object in it (fix round 2): a lock of an object blocks the DELETE of its calendar.
+        // The parent and each object in it (fix round 2): a lock of an object blocks the DELETE of its parent.
         let checked = lock::check(target, headers, vec![lock::written(target.path, &resource).deep()], &etags).await?;
         let removed = checked.into_iter().next().ok_or_else(crate::auth::server_error)?;
         let data = user_data(state, user)?;
-        let op = match &entry.parent.deleted_at {
+        let op = match parent.deleted_at {
             Some(column) => DataOp::Update {
                 collection: collection.clone(),
                 id: id.clone(),
@@ -170,8 +237,8 @@ async fn delete_calendar(target: &Target<'_>, headers: &HeaderMap, calendar: &Ca
         if !permitted {
             return Err(need_privileges());
         }
-        let input = json!({ "kind": KIND_CALENDARS, "entry": entry.name, "user": user.id.as_str(), "resource": id });
-        call_hook(state, mapping, &entry.package, HookEvent::BeforeDelete, input, &user.user()).await?;
+        let input = json!({ "kind": parent.kind, "entry": parent.entry, "user": user.id.as_str(), "resource": id });
+        call_hook(state, mapping, parent.package, HookEvent::BeforeDelete, input, &user.user()).await?;
         let also_key = key.clone();
         let written =
             blocking(move || Ok(data.batch_also(vec![op], move |tx| DeadProps::delete_resource_in(tx, &also_key).map(Ok::<(), ()>))))

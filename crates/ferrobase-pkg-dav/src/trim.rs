@@ -181,16 +181,16 @@ fn each_page(db: &PackageDb, statement: &'static str, mut each: impl FnMut(Vec<S
     }
 }
 
-/// The collections whose rows can have a key of the entry name `name`: the items of a file entry, and the calendars and objects
-/// of a calendar entry (S28: a file entry and a calendar entry can have one name, so a key is gone only when no collection of
-/// that name holds its row). `None` when the trim cannot tell: an address-book entry has the name (dav-4 adds its
-/// check), or no valid entry has it.
+/// The collections whose rows can have a key of the entry name `name`: the items of a file entry, the calendars and objects
+/// of a calendar entry, and the books and cards of an address-book entry (S28: entries of different kinds can have one
+/// name, so a key is gone only when no collection of that name holds its row). `None` when the trim cannot tell: no
+/// valid entry has the name.
 fn collections_of(mapping: &Mapping, name: &str) -> Option<Vec<String>> {
-    if mapping.books.iter().any(|entry| entry.name == name) {
-        return None;
-    }
     let mut collections: Vec<String> = mapping.file(name).map(|entry| entry.items.clone()).into_iter().collect();
     if let Some(entry) = mapping.calendar(name) {
+        collections.extend([entry.parent.collection.clone(), entry.objects.collection.clone()]);
+    }
+    if let Some(entry) = mapping.book(name) {
         collections.extend([entry.parent.collection.clone(), entry.objects.collection.clone()]);
     }
     (!collections.is_empty()).then_some(collections)
@@ -264,18 +264,17 @@ struct ScopeKind<'a> {
     column: &'a str,
 }
 
-/// The kinds of sync scope of the entry name `name`: of its file entry and of its calendar entry (S28: both can have one
-/// name). Empty when the trim cannot tell: an address-book entry has the name (dav-4 adds its check), or no valid entry
-/// has it.
+/// The kinds of sync scope of the entry name `name`: of its file entry, its calendar entry and its address-book entry
+/// (S28: each can have one name). Empty when the trim cannot tell: no valid entry has the name.
 fn scope_kinds<'a>(mapping: &'a Mapping, name: &'a str) -> Vec<ScopeKind<'a>> {
-    if mapping.books.iter().any(|entry| entry.name == name) {
-        return Vec::new();
-    }
     let mut kinds = Vec::new();
     if let Some(entry) = mapping.file(name) {
         kinds.push(ScopeKind { name, parents: &entry.items, items: &entry.items, column: &entry.parent });
     }
     if let Some(entry) = mapping.calendar(name) {
+        kinds.push(ScopeKind { name, parents: &entry.parent.collection, items: &entry.objects.collection, column: &entry.objects.parent });
+    }
+    if let Some(entry) = mapping.book(name) {
         kinds.push(ScopeKind { name, parents: &entry.parent.collection, items: &entry.objects.collection, column: &entry.objects.parent });
     }
     kinds

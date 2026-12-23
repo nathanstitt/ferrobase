@@ -1,8 +1,8 @@
 //! The checked mapping of one pool generation (plan rulings 4, 9 and 11; spec 9.6). The first request of a generation
-//! reads the three data registries, checks each `dav.files` and `dav.calendars` entry against the schema, leaves out each
-//! entry that fails (one `error` line `dav_mapping_invalid` for each, for the generation), and watches the scope column of
-//! each valid entry: the folders of a file entry and the objects of a calendar entry, in one call (plan dav-3 D6). The
-//! address books keep their raw value until dav-4 adds their check.
+//! reads the three data registries, checks each `dav.files`, `dav.calendars` and `dav.addressbooks` entry against the
+//! schema, leaves out each entry that fails (one `error` line `dav_mapping_invalid` for each, for the generation), and
+//! watches the scope column of each valid entry: the folders of a file entry and the objects of a calendar entry and of
+//! an address-book entry, in one call (plan dav-3 D6).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::auth::server_error;
 use crate::caldav::entry::{CalendarEntryTyped, check_calendar_entry};
+use crate::carddav::entry::{BookEntryTyped, check_book_entry};
 use crate::error::DavError;
 use crate::registries::{ADDRESSBOOKS, CALENDARS, FILES};
 use crate::state::DavState;
@@ -32,8 +33,8 @@ pub struct Mapping {
     pub files: Vec<FileEntry>,
     /// The valid `dav.calendars` entries, in registry order.
     pub calendars: Vec<Arc<CalendarEntryTyped>>,
-    /// The `dav.addressbooks` entries (the check of their schema comes in dav-4).
-    pub books: Vec<BookEntry>,
+    /// The valid `dav.addressbooks` entries, in registry order.
+    pub books: Vec<Arc<BookEntryTyped>>,
     /// The aliases of the entries above, each one time (spec 10.3).
     pub aliases: Vec<String>,
 }
@@ -49,6 +50,12 @@ impl Mapping {
     #[must_use]
     pub fn calendar(&self, name: &str) -> Option<&Arc<CalendarEntryTyped>> {
         self.calendars.iter().find(|entry| entry.name == name)
+    }
+
+    /// The address-book entry `name`.
+    #[must_use]
+    pub fn book(&self, name: &str) -> Option<&Arc<BookEntryTyped>> {
+        self.books.iter().find(|entry| entry.name == name)
     }
 
     /// The roots of the DAV tree: `/dav` and each alias.
@@ -123,7 +130,7 @@ pub struct CalendarEntry {
     pub raw: Value,
 }
 
-/// One `dav.addressbooks` entry; dav-4 fills its typed form.
+/// One `dav.addressbooks` entry as the package gave it; [`BookEntryTyped`] is its checked form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookEntry {
     /// The name of the entry.
@@ -446,8 +453,8 @@ struct Watched {
     column: String,
 }
 
-/// Watches the scope column of each item of `items` (the folders of the file entries and the objects of the calendar
-/// entries) in one call: the call replaces each watch of the package, all or nothing, so a second call for one registry
+/// Watches the scope column of each item of `items` (the folders of the file entries and the objects of the calendar and
+/// address-book entries) in one call: the call replaces each watch of the package, all or nothing, so a second call for one registry
 /// would remove the watches of the other. When the call is refused, a call for each item finds the refused ones, and a
 /// last call watches the others. Gives the (registry, entry) of each refused item, with a fault for each.
 fn watch(changes: &PackageChanges, items: &[Watched], retention: Duration, faults: &mut Vec<Fault>) -> BTreeSet<(&'static str, String)> {
@@ -477,6 +484,12 @@ fn watch(changes: &PackageChanges, items: &[Watched], retention: Duration, fault
     refused
 }
 
+/// The fault of the entry `entry` of `registry` from the fault text `<key>: <reason>` of its check.
+fn entry_fault(registry: &'static str, entry: String, fault: &str) -> Fault {
+    let (field, reason) = fault.split_once(": ").map_or((fault, ""), |(field, reason)| (field, reason));
+    Fault { registry, entry, field: field.to_string(), reason: reason.to_string() }
+}
+
 /// The mapping of the generation of `pool` and the faults of the entries that it leaves out. It blocks.
 fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges>, retention: Duration) -> (Mapping, Vec<Fault>) {
     let mut faults = Vec::new();
@@ -494,10 +507,15 @@ fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges
         let raw = CalendarEntry { name: name.clone(), package: value.package, raw: value.value };
         match check_calendar_entry(&raw, &reader) {
             Ok(entry) => calendars.push(Arc::new(entry)),
-            Err(fault) => {
-                let (field, reason) = fault.split_once(": ").map_or((fault.as_str(), ""), |(field, reason)| (field, reason));
-                faults.push(Fault { registry: CALENDARS.name, entry: name, field: field.to_string(), reason: reason.to_string() });
-            }
+            Err(fault) => faults.push(entry_fault(CALENDARS.name, name, &fault)),
+        }
+    }
+    let mut books = Vec::new();
+    for (name, value) in named_values(pool, ADDRESSBOOKS.name, &mut faults) {
+        let raw = BookEntry { name: name.clone(), package: value.package, raw: value.value };
+        match check_book_entry(&raw, &reader) {
+            Ok(entry) => books.push(Arc::new(entry)),
+            Err(fault) => faults.push(entry_fault(ADDRESSBOOKS.name, name, &fault)),
         }
     }
     if let Some(changes) = changes {
@@ -515,19 +533,23 @@ fn build(pool: &PackagePool, data: &PackageData, changes: Option<&PackageChanges
             collection: entry.objects.collection.clone(),
             column: entry.objects.parent.clone(),
         });
-        let items: Vec<Watched> = files.chain(objects).collect();
+        let cards = books.iter().map(|entry| Watched {
+            registry: ADDRESSBOOKS.name,
+            entry: entry.name.clone(),
+            field: "objects.parent",
+            collection: entry.objects.collection.clone(),
+            column: entry.objects.parent.clone(),
+        });
+        let items: Vec<Watched> = files.chain(objects).chain(cards).collect();
         let refused = watch(changes, &items, retention, &mut faults);
         valid.retain(|(entry, _)| !refused.contains(&(FILES.name, entry.name.clone())));
         calendars.retain(|entry| !refused.contains(&(CALENDARS.name, entry.name.clone())));
+        books.retain(|entry| !refused.contains(&(ADDRESSBOOKS.name, entry.name.clone())));
     }
     let mut aliases: Vec<String> = valid.iter().flat_map(|(_, aliases)| aliases.iter().cloned()).collect();
     let files: Vec<FileEntry> = valid.into_iter().map(|(entry, _)| entry).collect();
-    let books: Vec<BookEntry> = named_values(pool, ADDRESSBOOKS.name, &mut faults)
-        .into_iter()
-        .map(|(name, value)| BookEntry { name, package: value.package, raw: value.value })
-        .collect();
     aliases.extend(calendars.iter().flat_map(|entry| entry.aliases.iter().cloned()));
-    aliases.extend(books.iter().flat_map(|entry| aliases_of(&entry.raw)));
+    aliases.extend(books.iter().flat_map(|entry| entry.aliases.iter().cloned()));
     let mut seen = BTreeSet::new();
     aliases.retain(|alias| seen.insert(alias.clone()));
     (Mapping { files, calendars, books, aliases }, faults)

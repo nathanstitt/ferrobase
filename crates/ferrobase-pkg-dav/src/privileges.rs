@@ -7,10 +7,10 @@ use ferrobase_data::{Row, Value};
 use ferrobase_packages::package_data::PackageData;
 
 use crate::auth::server_error;
-use crate::caldav::home::CalendarRef;
 use crate::error::DavError;
 use crate::files::allowed;
 use crate::mapping::FileEntry;
+use crate::object::ObjectEntry;
 use crate::resolve::{Resource, blocking, text_of};
 use crate::state::DavState;
 
@@ -106,8 +106,16 @@ fn of_files(data: &PackageData, user: &str, resource: &Resource) -> Result<Privi
     }
 }
 
-/// The privileges of a calendar object `row` in `calendar`, as the user of `data` at the time `now_ms`: the read of its
-/// calendar, and the write rules of its own row (final review B, minor 5).
+/// The parent of an object for [`of_object`]: the collection and the id of its calendar or address book, and whether the
+/// probe of dav-3 ruling 10 made it read only.
+struct ObjectParent<'a> {
+    collection: &'a str,
+    id: &'a str,
+    read_only: bool,
+}
+
+/// The privileges of an object `row` (a calendar object or a card) of `objects` in `parent`, as the user of `data` at the
+/// time `now_ms`: the read of its parent, and the write rules of its own row (final review B, minor 5).
 ///
 /// - `unbind` runs the rule as DELETE does: the update of `deletedAt` to `now_ms` and `href` to null for a soft delete,
 ///   else the delete.
@@ -116,18 +124,18 @@ fn of_files(data: &PackageData, user: &str, resource: &Resource) -> Result<Privi
 ///   not known before the PUT, so the probe does not set them: the rule sees their stored values there. A rule that
 ///   reads one of them can refuse the PUT of a text that the probe passed; the PUT then runs the rule again (403).
 ///
-/// A read-only calendar gives no write. An object has no members and no properties of its own: no `bind`, and
+/// A read-only parent gives no write. An object has no members and no properties of its own: no `bind`, and
 /// `write-properties` is `write-content`.
-fn of_object(data: &PackageData, calendar: &CalendarRef, row: &Row, now_ms: i64) -> Result<Privileges, DavError> {
-    let read = allowed(data.can_read(&calendar.entry.parent.collection, &calendar.parent_id))?;
+fn of_object(data: &PackageData, parent: &ObjectParent<'_>, entry: &ObjectEntry, row: &Row, now_ms: i64) -> Result<Privileges, DavError> {
+    let read = allowed(data.can_read(parent.collection, parent.id))?;
     let Some(id) = text_of(row, "id") else { return Err(server_error()) };
-    if calendar.read_only {
+    if parent.read_only {
         return Ok(Privileges { read, ..Privileges::default() });
     }
-    let objects = &calendar.entry.objects;
-    // The href that a PUT at the path of the row writes: the stored one, or `<row id>.ics` for a row with none.
-    let href = crate::object::ObjectEntry::of_calendar(&calendar.entry).name_of(row);
-    let written = Row::from([(objects.parent.clone(), Value::Text(calendar.parent_id.clone())), (objects.href.clone(), Value::Text(href))]);
+    let objects = &entry.map;
+    // The href that a PUT at the path of the row writes: the stored one, or `<row id>.<extension>` for a row with none.
+    let href = entry.name_of(row);
+    let written = Row::from([(objects.parent.clone(), Value::Text(parent.id.to_string())), (objects.href.clone(), Value::Text(href))]);
     let write_content = allowed(data.can_update(&objects.collection, id, &written))?;
     let unbind = match &objects.deleted_at {
         Some(column) => {
@@ -140,8 +148,9 @@ fn of_object(data: &PackageData, calendar: &CalendarRef, row: &Row, now_ms: i64)
 }
 
 /// The privileges of `user` on `resource`, from the `can_*` checks of the act-as-user handle (spec 12). A calendar has the
-/// privileges of `caldav::props::privileges_of_calendar` (ruling 10); a calendar object has the write rules of its own
-/// row (the LOCK of an object needs one, as its PUT and DELETE do). A resource that has no row (the context root, the
+/// privileges of `caldav::props::privileges_of_calendar` (ruling 10) and an address book those of
+/// `carddav::props::privileges_of_book`; a calendar object and a card have the write rules of their own row (the LOCK of
+/// an object needs one, as its PUT and DELETE do; FR-2). A resource that has no row (the context root, the
 /// principal, a home, the inbox and the outbox) is read only.
 ///
 /// # Errors
@@ -155,7 +164,26 @@ pub async fn privileges_of(state: &DavState, user: &VerifiedUser, resource: &Res
     if let Resource::CalObject(calendar, row) = resource {
         let data = crate::caldav::home::data_of(state, user)?;
         let (calendar, row, now_ms) = (calendar.as_ref().clone(), row.clone(), state.clock.now_ms());
-        return blocking(move || of_object(&data, &calendar, &row, now_ms)).await;
+        return blocking(move || {
+            let parent =
+                ObjectParent { collection: &calendar.entry.parent.collection, id: &calendar.parent_id, read_only: calendar.read_only };
+            of_object(&data, &parent, &ObjectEntry::of_calendar(&calendar.entry), &row, now_ms)
+        })
+        .await;
+    }
+    if let Resource::Book(book) = resource {
+        let data = crate::caldav::home::data_of(state, user)?;
+        let book = book.as_ref().clone();
+        return blocking(move || crate::carddav::props::privileges_of_book(&data, &book)).await;
+    }
+    if let Resource::Card(book, row) = resource {
+        let data = crate::caldav::home::data_of(state, user)?;
+        let (book, row, now_ms) = (book.as_ref().clone(), row.clone(), state.clock.now_ms());
+        return blocking(move || {
+            let parent = ObjectParent { collection: &book.entry.parent.collection, id: &book.parent_id, read_only: book.read_only };
+            of_object(&data, &parent, &ObjectEntry::of_book(&book.entry), &row, now_ms)
+        })
+        .await;
     }
     if !matches!(resource, Resource::FileEntryRoot(_) | Resource::Folder(..) | Resource::File(..)) {
         return Ok(Privileges::read_only());

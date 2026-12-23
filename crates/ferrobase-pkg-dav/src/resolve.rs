@@ -9,6 +9,7 @@ use ferrobase_packages::package_data::{DataError, PackageData, PackageFiles};
 
 use crate::auth::server_error;
 use crate::caldav::home::CalendarRef;
+use crate::carddav::home::BookRef;
 use crate::error::DavError;
 use crate::mapping::{FileEntry, Mapping};
 use crate::path::DavPath;
@@ -44,8 +45,12 @@ pub enum Resource {
     Inbox,
     /// The scheduling outbox of the user.
     Outbox,
-    /// The address-book home: empty until dav-4 serves the address books.
+    /// The address-book home: the address books of the user.
     CardHome,
+    /// An address book of the home of the user (boxed, as a calendar).
+    Book(Box<BookRef>),
+    /// A live card that the user reads: its address book and its row (spec 10.1, 12; ruling P4).
+    Card(Box<BookRef>, Row),
     /// The file home: one folder for each file entry.
     FileHome,
     /// The root folder of a file entry: the user's roots and shared roots.
@@ -63,10 +68,10 @@ pub enum Resource {
 }
 
 impl Resource {
-    /// True for a resource that is a collection: each kind but a file, a calendar object and a missing resource.
+    /// True for a resource that is a collection: each kind but a file, a calendar object, a card and a missing resource.
     #[must_use]
     pub fn is_collection(&self) -> bool {
-        !matches!(self, Resource::File(..) | Resource::CalObject(..) | Resource::Missing { .. })
+        !matches!(self, Resource::File(..) | Resource::CalObject(..) | Resource::Card(..) | Resource::Missing { .. })
     }
 }
 
@@ -160,17 +165,20 @@ pub async fn resolve(state: &DavState, user: &VerifiedUser, mapping: &Mapping, p
         DavPath::CalObject { entry, parent, href, .. } => {
             crate::caldav::home::resolve_object(state, user, mapping, entry, parent, href).await
         }
+        DavPath::Book { entry, parent, .. } => crate::carddav::home::resolve_book(state, user, mapping, entry, parent).await,
+        DavPath::Card { entry, parent, href, .. } => crate::carddav::home::resolve_card(state, user, mapping, entry, parent, href).await,
         DavPath::Inbox { .. } => Ok(Resource::Inbox),
         DavPath::Outbox { .. } => Ok(Resource::Outbox),
-        // The address books and the items of the inbox come in dav-4 and dav-5.
+        // The items of the inbox come in dav-5.
         _ => Ok(Resource::Missing { parent: None }),
     }
 }
 
 /// The members of the collection `resource` at `path` for `user`, each with its path, in the order of a `Depth: 1`
-/// answer: the calendars of the user, then the inbox and the outbox (the calendar home), the folder of each file entry
-/// (the file home), the roots and the shared roots of the user (the root folder of an entry), the rows of a folder, or
-/// the objects of a calendar, each at its `href` or `<row id>.ics`. A name that two rows of a folder have is shown with
+/// answer: the calendars of the user, then the inbox and the outbox (the calendar home), the address books of the user
+/// (the address-book home), the folder of each file entry (the file home), the roots and the shared roots of the user
+/// (the root folder of an entry), the rows of a folder, the objects of a calendar, each at its `href` or
+/// `<row id>.ics`, or the cards of an address book, each at its `href` or `<row id>.vcf`. A name that two rows of a folder have is shown with
 /// its id for the second and later rows (plan ruling 15). Each other resource has no members.
 ///
 /// A list has at most `maxTreeItems` rows: a longer list is cut, with a `warn` line `dav_list_cut`.
@@ -207,6 +215,17 @@ pub async fn members(
         }
         (DavPath::Calendar { .. }, Resource::Calendar(calendar)) => {
             return crate::caldav::home::objects_in(state, user, calendar).await;
+        }
+        (DavPath::CardHome { .. }, Resource::CardHome) => {
+            let books = crate::carddav::home::books_in(state, user, mapping).await?;
+            let members = books.into_iter().map(|book| {
+                let path = DavPath::Book { user: own.clone(), entry: book.entry.name.clone(), parent: book.parent_id.clone() };
+                (path, Resource::Book(Box::new(book)))
+            });
+            return Ok(members.collect());
+        }
+        (DavPath::Book { .. }, Resource::Book(book)) => {
+            return crate::carddav::home::cards_in(state, user, book).await;
         }
         (DavPath::FileHome { .. }, Resource::FileHome) => {
             let members = mapping.files.iter().map(|entry| {
