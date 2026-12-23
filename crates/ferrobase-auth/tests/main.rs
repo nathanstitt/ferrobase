@@ -35,6 +35,7 @@ mod manage;
 mod mfa;
 mod oauth_flow;
 mod oauth_kinds;
+mod offboard;
 mod oidc;
 mod otp;
 mod owner_role_start;

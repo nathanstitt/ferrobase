@@ -163,6 +163,12 @@ describe('what must not type-check', () => {
             enumOf(['a', 'b'], { default: 'c' })
             // @ts-expect-error 'drop' is not an onDelete action
             relation('users', { onDelete: 'drop' })
+            // @ts-expect-error offboard is only for a relation to users
+            relation('notes', { offboard: 'reassign' })
+            // @ts-expect-error a text field has no offboard
+            text({ offboard: 'reassign' })
+            relation('users', { offboard: 'reassign' })
+            relation('ferrobase/users', { offboard: 'reassign' })
             // @ts-expect-error the schema has no collection nope
             void schema.nope
             // @ts-expect-error user has no name

@@ -66,7 +66,7 @@ fn user(name: &str, role: &str) -> User {
 
 /// Alice, a member, who signed in with a session (no scopes).
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, session: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {

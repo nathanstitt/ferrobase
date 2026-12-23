@@ -16,6 +16,10 @@ pub struct AuthError {
     /// The source of a fault, for the log of the caller: the database text, never a value of the request. It is not in
     /// `Display` and never goes into an answer.
     pub cause: Option<String>,
+    /// The detail of the error for the caller (plan offboard, F12): a JSON value that the HTTP answer puts at
+    /// `error.detail`, and the answer of the control socket too. It never holds a secret or the cause of a fault. It is
+    /// boxed because each auth result carries this type: a large error makes each result large.
+    pub detail: Option<Box<serde_json::Value>>,
 }
 
 /// The result of an auth operation.
@@ -25,7 +29,14 @@ impl AuthError {
     /// An error with a code and its status.
     #[must_use]
     pub fn new(code: &'static str, status: u16, message: impl Into<String>) -> AuthError {
-        AuthError { code, status, message: message.into(), retry_after: None, cause: None }
+        AuthError { code, status, message: message.into(), retry_after: None, cause: None, detail: None }
+    }
+
+    /// The error with `detail` for the caller ([`AuthError::detail`]).
+    #[must_use]
+    pub fn with_detail(mut self, detail: serde_json::Value) -> AuthError {
+        self.detail = Some(Box::new(detail));
+        self
     }
 
     /// The error with the source of the fault, for the log of the caller. A `storage` error whose cause is a write that

@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::{
     HttpState,
-    guard::{Bearer, ClientInfo, JsonBody, ProviderIdPath, UlidId},
+    guard::{Bearer, ClientInfo, JsonBody, MaybeJsonBody, ProviderIdPath, UlidId},
     session_routes::{caller, request_of},
 };
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
     oidc::providers::{AppleFields, ProviderArgs, ProviderKind, providers_json},
-    ops::{UserPatch, settings_get, settings_set, user_delete_from, user_end_sessions_from, user_reset_mfa_from},
+    ops::{DeleteRequest, UserPatch, settings_get, settings_set, user_delete_from, user_end_sessions_from, user_reset_mfa_from},
     service::{Actor, Auth, Caller},
     sessions::source_of,
 };
@@ -198,7 +198,7 @@ fn invalid(message: impl Into<String>) -> AuthError {
 }
 
 /// The parameters of a query: each name of `names` at most one time, and no other name.
-fn query_of(query: Option<&str>, names: &[&'static str]) -> AuthResult<HashMap<&'static str, String>> {
+pub(super) fn query_of(query: Option<&str>, names: &[&'static str]) -> AuthResult<HashMap<&'static str, String>> {
     let mut found = HashMap::new();
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
         let name = names.iter().find(|name| **name == key).ok_or_else(|| invalid(format!("the query takes only {}", names.join(", "))))?;
@@ -337,13 +337,49 @@ async fn revoke_invite(State(state): State<HttpState>, UlidId(id): UlidId, beare
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// R44: the delete of a user, with step-up.
-async fn delete_user(State(state): State<HttpState>, UlidId(id): UlidId, bearer: Bearer, client: ClientInfo) -> AuthResult<Response> {
+/// The body of R44 and R57 (plan offboard, ruling C1): `options` is the one key, and a body is optional.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteBody {
+    #[serde(default)]
+    options: Option<serde_json::Value>,
+}
+
+impl DeleteBody {
+    /// The options of the body, checked ([`DeleteRequest::options_of`]).
+    pub(super) fn options(self) -> AuthResult<serde_json::Map<String, serde_json::Value>> {
+        DeleteRequest::options_of(self.options)
+    }
+}
+
+/// `dryRun` of a query: `true` or `false`; absent is false.
+pub(super) fn dry_run_of(value: Option<&String>) -> AuthResult<bool> {
+    match value.map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(invalid("dryRun must be true or false")),
+    }
+}
+
+/// R44: the delete of a user, with step-up (plan offboard, D4 and rulings C1, C2, C5). The query takes `transferTo`
+/// (the id of the new owner of the declared rows) and `dryRun`; the body takes `options`. The answer is the counts.
+async fn delete_user(
+    State(state): State<HttpState>,
+    UlidId(id): UlidId,
+    bearer: Bearer,
+    client: ClientInfo,
+    RawQuery(query): RawQuery,
+    MaybeJsonBody(body): MaybeJsonBody<DeleteBody>,
+) -> AuthResult<Response> {
     let (caller, actor) = admin(&state, &bearer, "R44", false).await?;
+    let query = query_of(query.as_deref(), &["transferTo", "dryRun"])?;
+    // The write checks the new owner (`transfer_target_invalid`), with the id as a bound value.
+    let transfer_to = query.get("transferTo").cloned();
+    let request = DeleteRequest { transfer_to, options: body.unwrap_or_default().options()?, dry_run: dry_run_of(query.get("dryRun"))? };
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));
-    state.auth.blocking(move |auth| user_delete_from(auth, &actor, &id, &source)).await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    let answer = state.auth.blocking(move |auth| user_delete_from(auth, &actor, &id, &request, &source)).await?;
+    Ok(Json(answer).into_response())
 }
 
 /// R46: the MFA reset of a user, with step-up (spec 19.4): the enrolment and the recovery codes go and each session of

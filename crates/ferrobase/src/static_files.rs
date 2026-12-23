@@ -22,6 +22,7 @@ use axum::{
 };
 use ferrobase_auth::{AuthError, AuthResult, settings::AuthSettings};
 use ferrobase_build::BuildManifest;
+use ferrobase_js::FrameAncestors;
 use sha2::{Digest, Sha256};
 
 /// The total size of the manifest's files up to which they are held in memory: 64 MiB.
@@ -157,14 +158,78 @@ impl Drop for StaticSite {
     }
 }
 
+/// The `csp.connectSrc` origins of one installed package, as its manifest holds them (plan G73).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageConnect {
+    /// The name of the package.
+    pub package: String,
+    /// The origins of its manifest, in their order.
+    pub origins: Vec<String>,
+}
+
+/// The most characters of a dropped entry that its warn line repeats.
+const MAX_DROPPED_ENTRY_CHARS: usize = 120;
+
+/// The origins of `packages` in their order, each checked again as a strict origin (ruling C8). A stored manifest
+/// reads its list with no check, so no text enters the header before this check. A bad entry is dropped with the
+/// warn line `package_connect_src_dropped`, and the other origins stay. The read has no count check either, so at
+/// most `MAX_CONNECT_SRC` checked origins of one package join; the excess is dropped with one warn line
+/// `package_connect_src_excess`.
+fn checked_package_origins(packages: &[PackageConnect]) -> Vec<String> {
+    let max = ferrobase_packages::manifest::MAX_CONNECT_SRC;
+    let mut origins = Vec::new();
+    for package in packages {
+        let mut taken = 0;
+        let mut excess = 0;
+        for entry in &package.origins {
+            match ferrobase_js::pages::web_origin(entry, &ferrobase_packages::manifest::CONNECT_SCHEMES) {
+                Some(_) if taken == max => excess += 1,
+                Some(origin) => {
+                    taken += 1;
+                    origins.push(origin);
+                }
+                None => {
+                    let shown = match entry.char_indices().nth(MAX_DROPPED_ENTRY_CHARS) {
+                        Some((end, _)) => format!("{}...", &entry[..end]),
+                        None => entry.clone(),
+                    };
+                    tracing::warn!(
+                        event = "package_connect_src_dropped",
+                        package = %package.package,
+                        entry = %shown.escape_debug(),
+                        "package_connect_src_dropped: an entry of csp.connectSrc of the package {} is not an origin, so it is not in connect-src",
+                        package.package
+                    );
+                }
+            }
+        }
+        if excess > 0 {
+            tracing::warn!(
+                event = "package_connect_src_excess",
+                package = %package.package,
+                dropped = excess,
+                "package_connect_src_excess: csp.connectSrc of the package {} has more than {max} origins, so {excess} are not in connect-src",
+                package.package
+            );
+        }
+    }
+    origins
+}
+
 /// The headers of each HTML answer of the static site (auth spec 11.2): the policy, `X-Frame-Options: DENY` and
 /// `Referrer-Policy: no-referrer`. `script-src` is `'self'` and the hash of each inline script of the built
-/// `index.html` (fact B9); `http.csp` adds sources to a directive (the settings refuse what it may not add).
+/// `index.html` (fact B9); `http.csp` adds sources to a directive (the settings refuse what it may not add). After
+/// the sources of `http.csp`, `connect-src` gets the origins of `package_connect` in their order (plan G73), each
+/// source once.
 ///
 /// # Errors
 ///
 /// `storage` when the policy is not a header value (the settings let only printable ASCII through).
-pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthResult<Vec<(HeaderName, HeaderValue)>> {
+pub fn html_headers(
+    settings: &AuthSettings,
+    script_hashes: &[String],
+    package_connect: &[PackageConnect],
+) -> AuthResult<Vec<(HeaderName, HeaderValue)>> {
     let origin = settings.public_origin();
     let ws = match origin.split_once("://") {
         Some(("https", rest)) => format!("wss://{rest}"),
@@ -200,6 +265,13 @@ pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthRe
                 sources.push(source.clone());
             }
         }
+        if directive == "connect-src" {
+            for origin in checked_package_origins(package_connect) {
+                if !sources.contains(&origin) {
+                    sources.push(origin);
+                }
+            }
+        }
         parts.push(format!("{directive} {}", sources.join(" ")));
     }
     let policy = HeaderValue::from_str(&parts.join("; "))
@@ -209,6 +281,37 @@ pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthRe
         (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
         (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
     ])
+}
+
+/// The headers of a page document with the frame policy `policy`: the one `frame-ancestors` part of the base policy
+/// gets the sources of `policy`, and each other byte of the policy stays. `X-Frame-Options` goes only when the policy
+/// lets an origin frame the page. A base with no policy, a policy with no `frame-ancestors` part or with more than one,
+/// or a new value that is not a header value gives the base (fail closed). Each of these logs the warn line
+/// `frame_ancestors_failed`, except a base with no policy (`dev`, or no build).
+pub(crate) fn framed_headers(base: &[(HeaderName, HeaderValue)], policy: &FrameAncestors) -> Vec<(HeaderName, HeaderValue)> {
+    let Some((_, csp)) = base.iter().find(|(name, _)| name == header::CONTENT_SECURITY_POLICY) else {
+        return base.to_vec();
+    };
+    let Ok(text) = csp.to_str() else {
+        tracing::warn!("frame_ancestors_failed: the base policy is not text, so no origin can frame the page");
+        return base.to_vec();
+    };
+    // `split` and `join` with the same separator give back each byte, so only the replaced part changes.
+    let mut parts: Vec<String> = text.split("; ").map(str::to_string).collect();
+    let mut frame_parts = parts.iter_mut().filter(|part| part.starts_with("frame-ancestors "));
+    let (Some(part), None) = (frame_parts.next(), frame_parts.next()) else {
+        tracing::warn!("frame_ancestors_failed: the base policy has no single frame-ancestors part, so no origin can frame the page");
+        return base.to_vec();
+    };
+    *part = format!("frame-ancestors {}", policy.source_list());
+    let Ok(value) = HeaderValue::from_str(&parts.join("; ")) else {
+        tracing::warn!("frame_ancestors_failed: the policy is not a header value, so no origin can frame the page");
+        return base.to_vec();
+    };
+    base.iter()
+        .filter(|(name, _)| !(policy.allows_frame() && name == header::X_FRAME_OPTIONS))
+        .map(|(name, old)| (name.clone(), if name == header::CONTENT_SECURITY_POLICY { value.clone() } else { old.clone() }))
+        .collect()
 }
 
 /// The texts of the inline scripts of an HTML page: each `<script>` element with no `src` attribute, in order. A text
@@ -435,6 +538,17 @@ impl StaticSite {
 
     /// The answer to a request that no other route took. Only GET and HEAD are answered.
     pub async fn respond(&self, method: &Method, url_path: &str, headers: &HeaderMap) -> Response {
+        self.respond_with(method, url_path, headers, || std::future::ready(None)).await
+    }
+
+    /// The same, with the frame policy of a page: `page_policy` is called at most once, and only when the answer is the
+    /// SPA document of a page request (not for an exact file, an asset, a stub or an error). `None` keeps the base
+    /// headers.
+    pub async fn respond_with<F, Fut>(&self, method: &Method, url_path: &str, headers: &HeaderMap, page_policy: F) -> Response
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<FrameAncestors>>,
+    {
         if method != Method::GET && method != Method::HEAD {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")])
                 .into_response();
@@ -455,7 +569,10 @@ impl StaticSite {
         if is_page_request(&key, headers)
             && let Some(index) = self.entries.get("index.html")
         {
-            return send(index, self.extra_headers(index), headers, head).await;
+            return match page_policy().await {
+                Some(policy) => send(index, &framed_headers(&self.html_headers, &policy), headers, head).await,
+                None => send(index, self.extra_headers(index), headers, head).await,
+            };
         }
         not_found()
     }
@@ -762,6 +879,182 @@ mod tests {
         assert!(matches!(StaticSite::load(dir.path(), &manifest), Err(LoadError::Changed { .. })));
     }
 
+    const BASE_CSP: &str = "default-src 'self'; script-src 'self' 'sha256-x'; frame-ancestors 'none'";
+
+    /// Three base headers, built by hand, as `html_headers` gives them.
+    fn base_headers() -> Vec<(HeaderName, HeaderValue)> {
+        vec![
+            (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(BASE_CSP)),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        ]
+    }
+
+    fn framed_site(dir: &Path) -> StaticSite {
+        let mut site = site(dir, &[("index.html", "<html></html>"), ("about.html", "<p>"), ("assets/a.js", "x")], MEMORY_LIMIT);
+        site.set_html_headers(base_headers());
+        site
+    }
+
+    fn value_of<'a>(headers: &'a [(HeaderName, HeaderValue)], name: &HeaderName) -> Option<&'a [u8]> {
+        headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_bytes())
+    }
+
+    /// The parts of the policy other than `frame-ancestors`, in order, and the source list of `frame-ancestors`.
+    fn split_policy(policy: &[u8]) -> (Vec<String>, Option<String>) {
+        let text = std::str::from_utf8(policy).unwrap();
+        let mut others = Vec::new();
+        let mut frame = None;
+        for part in text.split("; ") {
+            match part.strip_prefix("frame-ancestors ") {
+                Some(sources) => frame = Some(sources.to_string()),
+                None => others.push(part.to_string()),
+            }
+        }
+        (others, frame)
+    }
+
+    #[test]
+    fn framed_headers_replace_only_frame_ancestors() {
+        let base = base_headers();
+        let (base_others, _) = split_policy(BASE_CSP.as_bytes());
+        let listed = FrameAncestors::Origins(vec!["https://a.example".to_string(), "http://b.example:8080".to_string()]);
+        let table = [
+            (FrameAncestors::Any, "*", None),
+            (listed, "https://a.example http://b.example:8080", None),
+            (FrameAncestors::None, "'none'", Some(&b"DENY"[..])),
+        ];
+        for (policy, sources, frame_options) in table {
+            let framed = framed_headers(&base, &policy);
+            let csp = value_of(&framed, &header::CONTENT_SECURITY_POLICY).expect("a policy");
+            let (others, frame) = split_policy(csp);
+            assert_eq!(others, base_others, "{policy:?}: the other parts are byte-equal, in order");
+            assert_eq!(frame.as_deref(), Some(sources), "{policy:?}");
+            let whole = BASE_CSP.replace("frame-ancestors 'none'", &format!("frame-ancestors {sources}"));
+            assert_eq!(csp, whole.as_bytes(), "{policy:?}: the whole policy, with the part in its place");
+            assert_eq!(value_of(&framed, &header::X_FRAME_OPTIONS), frame_options, "{policy:?}");
+            assert_eq!(value_of(&framed, &header::REFERRER_POLICY), Some(&b"no-referrer"[..]), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn framed_headers_of_a_base_with_no_policy_are_the_base() {
+        let (framed, text) = crate::test_log::capture(|| framed_headers(&[], &FrameAncestors::Any));
+        assert!(framed.is_empty());
+        assert!(!text.contains("frame_ancestors_failed"), "no policy (dev) logs nothing: {text}");
+    }
+
+    #[test]
+    fn framed_headers_of_a_base_with_no_single_frame_ancestors_warn_and_are_the_base() {
+        let with_policy = |value: HeaderValue| {
+            vec![(header::CONTENT_SECURITY_POLICY, value), (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"))]
+        };
+        let table = [
+            ("no frame-ancestors part", with_policy(HeaderValue::from_static("default-src 'self'"))),
+            (
+                "two frame-ancestors parts",
+                with_policy(HeaderValue::from_static("frame-ancestors 'none'; default-src 'self'; frame-ancestors 'none'")),
+            ),
+            ("a policy that is not text", with_policy(HeaderValue::from_bytes(b"default-src \xff; frame-ancestors 'none'").unwrap())),
+        ];
+        for (case, base) in table {
+            let (framed, text) = crate::test_log::capture(|| framed_headers(&base, &FrameAncestors::Any));
+            assert_eq!(framed, base, "{case}: the base, so no origin can frame the page");
+            assert_eq!(text.matches("frame_ancestors_failed").count(), 1, "{case}: one warn line: {text}");
+        }
+    }
+
+    /// The answer of `method path` with `accept`, where the policy closure counts its calls in `asked` and gives
+    /// `policy`.
+    async fn ask(
+        site: &StaticSite,
+        method: Method,
+        path: &str,
+        accept: Option<&'static str>,
+        policy: Option<FrameAncestors>,
+        asked: &std::sync::atomic::AtomicUsize,
+    ) -> Response {
+        let mut headers = HeaderMap::new();
+        if let Some(accept) = accept {
+            headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
+        }
+        site.respond_with(&method, path, &headers, || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(policy)
+        })
+        .await
+    }
+
+    fn header_of<'a>(response: &'a Response, name: &HeaderName) -> Option<&'a [u8]> {
+        response.headers().get(name).map(HeaderValue::as_bytes)
+    }
+
+    #[tokio::test]
+    async fn only_the_page_fallback_asks_for_the_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ferrobase_testlog::private_tempdir();
+        let site = framed_site(dir.path());
+        let asked = AtomicUsize::new(0);
+        let others = [
+            (Method::GET, "/index.html", StatusCode::OK),
+            (Method::GET, "/about.html", StatusCode::OK),
+            (Method::GET, "/assets/a.js", StatusCode::OK),
+            (Method::GET, "/assets/x.js", StatusCode::NOT_FOUND),
+            (Method::GET, "/assets/a_1_preload.js", StatusCode::OK),
+            (Method::GET, "/x.png", StatusCode::NOT_FOUND),
+            (Method::POST, "/p", StatusCode::METHOD_NOT_ALLOWED),
+        ];
+        for (method, path, status) in others {
+            let response = ask(&site, method.clone(), path, Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+            assert_eq!(response.status(), status, "{method} {path}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{method} {path} must not ask for the policy");
+            if path.ends_with(".html") {
+                assert_eq!(header_of(&response, &header::CONTENT_SECURITY_POLICY), Some(BASE_CSP.as_bytes()), "{path}");
+                assert_eq!(header_of(&response, &header::X_FRAME_OPTIONS), Some(&b"DENY"[..]), "{path}");
+            }
+        }
+        let page = ask(&site, Method::GET, "/p/forms/a", Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the page document asks one time");
+        let (_, frame) = split_policy(header_of(&page, &header::CONTENT_SECURITY_POLICY).expect("a policy"));
+        assert_eq!(frame.as_deref(), Some("*"));
+        assert_eq!(header_of(&page, &header::X_FRAME_OPTIONS), None);
+    }
+
+    #[tokio::test]
+    async fn head_of_a_page_asks_for_the_policy_like_get() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ferrobase_testlog::private_tempdir();
+        let site = framed_site(dir.path());
+        let asked = AtomicUsize::new(0);
+        let get = ask(&site, Method::GET, "/p/forms/a", Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let head = ask(&site, Method::HEAD, "/p/forms/a", Some("text/html"), Some(FrameAncestors::Any), &asked).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a HEAD asks one time too");
+        assert_eq!(head.status(), StatusCode::OK);
+        let csp = header_of(&get, &header::CONTENT_SECURITY_POLICY).map(<[u8]>::to_vec);
+        assert_eq!(header_of(&head, &header::CONTENT_SECURITY_POLICY).map(<[u8]>::to_vec), csp);
+        assert_ne!(csp.as_deref(), Some(BASE_CSP.as_bytes()), "the policy of the answer is the framed one");
+        assert_eq!(header_of(&head, &header::X_FRAME_OPTIONS), None);
+        assert!(body(head).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_policy_is_none_keeps_the_base_headers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ferrobase_testlog::private_tempdir();
+        let site = framed_site(dir.path());
+        let asked = AtomicUsize::new(0);
+        for policy in [None, Some(FrameAncestors::None)] {
+            let page = ask(&site, Method::GET, "/p/forms/a", Some("text/html"), policy.clone(), &asked).await;
+            assert_eq!(page.status(), StatusCode::OK, "{policy:?}");
+            assert_eq!(header_of(&page, &header::CONTENT_SECURITY_POLICY), Some(BASE_CSP.as_bytes()), "{policy:?}");
+            assert_eq!(header_of(&page, &header::X_FRAME_OPTIONS), Some(&b"DENY"[..]), "{policy:?}");
+            assert_eq!(header_of(&page, &header::REFERRER_POLICY), Some(&b"no-referrer"[..]), "{policy:?}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn one_preload_artifacts_get_stubs_and_an_asset_that_is_missing_gets_404() {
         let dir = ferrobase_testlog::private_tempdir();
@@ -772,5 +1065,80 @@ mod tests {
         assert_eq!(body(stub).await, b"export default Promise.resolve()");
         let gone = site.respond(&Method::GET, "/assets/route-gone-abc.js", &headers).await;
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn settings_with_csp(csp: &str) -> AuthSettings {
+        let layers = ferrobase_config::Layers {
+            flags: vec![("http.publicUrl".into(), "https://app.example.test".into()), ("http.csp".into(), csp.into())],
+            flag_names: AuthSettings::flag_names(),
+            ..Default::default()
+        };
+        AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap()
+    }
+
+    fn connect(package: &str, origins: &[&str]) -> PackageConnect {
+        PackageConnect { package: package.to_string(), origins: origins.iter().map(ToString::to_string).collect() }
+    }
+
+    /// Ruling C8: the join checks each origin again, so an entry that did not pass the manifest check (a stored row, a
+    /// struct built by hand) never enters the header. A bad entry is dropped with one warn line that names the package
+    /// and the clipped entry; the other origins still join, each once, after `http.csp`.
+    #[test]
+    fn a_package_origin_that_is_not_an_origin_is_dropped_with_one_warn_line() {
+        let settings = settings_with_csp(r#"{"connect-src":["https://x.example"]}"#);
+        let long = format!("https://{}", "a".repeat(400));
+        let packages = [
+            connect("notes", &["https://a.example", "https://evil.example; script-src *", "wss://push.example:8443"]),
+            connect("crm", &["https://x.example", "HTTPS://A.Example/", &long]),
+        ];
+        let log = ferrobase_testlog::Capturing::start();
+        let headers = html_headers(&settings, &[], &packages).unwrap();
+        let lines: Vec<_> = log.all().into_iter().filter(|event| event.field("event") == Some("package_connect_src_dropped")).collect();
+        let policy = std::str::from_utf8(value_of(&headers, &header::CONTENT_SECURITY_POLICY).unwrap()).unwrap();
+        let connect_src = policy.split("; ").find(|part| part.starts_with("connect-src ")).unwrap();
+        assert_eq!(connect_src, "connect-src 'self' wss://app.example.test https://x.example https://a.example wss://push.example:8443");
+        assert!(!policy.contains("evil") && !policy.contains("aaaa"), "{policy}");
+        assert_eq!(policy.matches("script-src").count(), 1, "{policy}");
+        assert_eq!(policy.matches("frame-ancestors").count(), 1, "{policy}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|event| event.level == tracing::Level::WARN));
+        assert_eq!(lines[0].field("package"), Some("notes"));
+        assert_eq!(lines[0].field("entry"), Some("https://evil.example; script-src *"));
+        assert_eq!(lines[1].field("package"), Some("crm"));
+        let clipped = lines[1].field("entry").unwrap();
+        assert!(clipped.len() < 200 && clipped.ends_with("..."), "{clipped}");
+    }
+
+    /// A stored manifest reads its list with no count check, so the join takes at most `MAX_CONNECT_SRC` checked
+    /// origins of one package, in their order. The excess is dropped with one warn line that names the package, and
+    /// the origins of the next package still join.
+    #[test]
+    fn at_most_max_connect_src_origins_of_one_package_join_connect_src() {
+        let max = ferrobase_packages::manifest::MAX_CONNECT_SRC;
+        let settings = settings_with_csp("{}");
+        let many: Vec<String> = (0..max + 3).map(|index| format!("https://o{index}.example")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let packages = [connect("notes", &many), connect("crm", &["https://crm.example"])];
+        let log = ferrobase_testlog::Capturing::start();
+        let headers = html_headers(&settings, &[], &packages).unwrap();
+        let lines: Vec<_> = log.all().into_iter().filter(|event| event.field("event") == Some("package_connect_src_excess")).collect();
+        let policy = std::str::from_utf8(value_of(&headers, &header::CONTENT_SECURITY_POLICY).unwrap()).unwrap();
+        let connect_src = policy.split("; ").find(|part| part.starts_with("connect-src ")).unwrap();
+        let mut expected = vec!["connect-src".to_string(), "'self'".to_string(), "wss://app.example.test".to_string()];
+        expected.extend((0..max).map(|index| format!("https://o{index}.example")));
+        expected.push("https://crm.example".to_string());
+        assert_eq!(connect_src, expected.join(" "));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, tracing::Level::WARN);
+        assert_eq!(lines[0].field("package"), Some("notes"));
+    }
+
+    /// With no package origin, the policy is the one of `http.csp` alone.
+    #[test]
+    fn no_package_origin_keeps_the_policy() {
+        let settings = settings_with_csp(r#"{"connect-src":["https://x.example"]}"#);
+        let alone = html_headers(&settings, &[], &[]).unwrap();
+        let empty = html_headers(&settings, &[], &[connect("notes", &[])]).unwrap();
+        assert_eq!(alone, empty);
     }
 }
