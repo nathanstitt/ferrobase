@@ -266,7 +266,7 @@ const rows = await ctx.db.read(async (read) => {
 ```
 
 **Where.** `read` is on each view that acts for a user outside a transaction: `ctx.db` of a route with a caller, `ctx.db`
-of a listener after `authenticate`, `db.as(user)` (in a job, an `after` hook, a registry function) and
+of a function of `rpc.define`, `ctx.db` of a function rule of a channel, `ctx.db` of a listener after `authenticate`, `db.as(user)` (in a job, an `after` hook, a registry function) and
 `ctx.admin.db.as(user)`. These places throw `unavailable_here`: full authority (`db.read`, `ctx.admin.db.read`; full
 authority has `db.sql`), a guard, a `before` or `beforeCommit` hook, a data step, and a call with an open transaction
 (`tx.read` and `tx.as(user).read` do not exist). While a transaction of the call is open, each request of an open read
@@ -274,7 +274,8 @@ throws `unavailable_here` too; the end of the read and the close of a stream sti
 
 **Types** (`client/src/server.d.ts`). `UserReadDb extends UserDb` has `read<T>(fn: (read: Read) => Promise<T>, options?:
 { holdMs?: number }): Promise<T>`. `Db.as(user)` gives `UserReadDb`; `Tx.as(user)` stays `UserDb`. `RouteContext.db` and
-`ListenerContext.db` are `UserReadDb & ReadDb`. `Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
+`ListenerContext.db` are `UserReadDb & ReadDb`, and so are `RpcContext.db` and `ChannelRuleContext.db` (at run time
+each is the route view of the caller). `Db`, `Tx` and the contexts of a guard and a hook have no `read`. The
 other types are `Read`, `Fragment` (a brand: only the functions of `read` make one), `ReadAllOptions`,
 `ReadStreamOptions` and `QueryPlanRow`.
 

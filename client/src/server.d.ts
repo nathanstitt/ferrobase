@@ -539,8 +539,11 @@ declare module 'ferrobase:server' {
     export interface RpcContext {
         /** The caller. A call always has one. */
         readonly user: User
-        /** The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot write). */
-        readonly db: Db
+        /**
+         * The rules of the caller: each read and write of it is one that the caller may make (a token without `write` cannot
+         * write). `read` is a read with SQL as the caller.
+         */
+        readonly db: UserReadDb & ReadDb
         /** Full authority; `ctx.admin.db` is the only way to act beyond the caller's rights. */
         readonly admin: { readonly db: AdminDb }
         /** The read of the auth event log for the caller. */
@@ -572,8 +575,8 @@ declare module 'ferrobase:server' {
         readonly user: User
         /** The key of the subscription (the text after the `:` of the channel), or null when it has none. */
         readonly key: string | null
-        /** The rules of the user: each read of it is one that the user may make. */
-        readonly db: Db
+        /** The rules of the user: each read of it is one that the user may make. `read` is a read with SQL as the user. */
+        readonly db: UserReadDb & ReadDb
     }
 
     /**

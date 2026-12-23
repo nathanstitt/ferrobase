@@ -297,6 +297,18 @@ const addNote = rpc.define('notes.addNote', async (args: { title: string }, ctx)
 })
 const countNotes = rpc.define('notes.countNotes', async (_args: null, ctx) => (await ctx.db.find('notes/notes', {})).length, { scope: 'read' })
 const noResult = rpc.define('notes.noResult', () => undefined)
+// A function and a function rule of a channel read with SQL as the caller.
+rpc.define(
+    'notes.titles',
+    async (_args: null, ctx) => ctx.db.read(async (read) => read.all<{ title: string }>(read.sql`SELECT title FROM ${read.table('notes/notes')}`)),
+    { scope: 'read' }
+)
+channels.define('notes.board', {
+    subscribe: async (ctx) => {
+        const rows = await ctx.db.read(async (read) => read.all<{ n: number }>(read.sql`SELECT count(*) AS n FROM ${read.table('notes/notes')} WHERE id = ${ctx.key}`))
+        return (rows[0]?.n ?? 0) > 0
+    },
+})
 export type NoteRpc = RpcMap<{ addNote: typeof addNote; countNotes: typeof countNotes }>
 export const rpcShape: NoteRpc = {
     'notes.addNote': { args: { title: 'a' }, result: { id: 'x', total: 1, call: 'c' } },
