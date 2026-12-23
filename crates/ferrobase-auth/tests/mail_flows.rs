@@ -1214,7 +1214,10 @@ async fn invite_by_mail_proves_the_address() {
     let owner = auth.make_user("owner").await;
     let token = auth.sign_in(&owner).await.access_token;
     let admin = auth.http().with_bearer(&token);
-    let invite = |name: &str, send_mail: bool| json!({"id": test_id(name), "email": format!("{name}@example.test"), "role": "member", "sendMail": send_mail});
+    let invite = |name: &str, send_mail: bool| {
+        let email = format!("{name}@example.test");
+        json!({"id": test_id(name), "email": email, "role": "member", "sendMail": send_mail})
+    };
     let accept = |invite_token: String| {
         let http = auth.http();
         async move {

@@ -1952,7 +1952,8 @@ async fn dev_has_no_test_session_route() {
     let h = start().await;
     let head = |method: &str, path: &str| {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nx-ferrobase-control: fbc_probe\r\nContent-Length: 0",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+             x-ferrobase-control: fbc_probe\r\nContent-Length: 0",
             h.port
         )
     };

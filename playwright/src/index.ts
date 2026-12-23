@@ -225,8 +225,12 @@ export const ferrobaseFixtures: Fixtures<
     _ferrobaseLog: async ({ context }, use, testInfo) => {
         const entries: BrowserLogEntry[] = []
         const watch = (watched: BrowserContext) => {
-            watched.on('console', (message) => entries.push({ type: message.type(), text: message.text(), url: message.page()?.url() ?? '' }))
-            watched.on('weberror', (error) => entries.push({ type: 'pageerror', text: error.error().message, url: error.page()?.url() ?? '' }))
+            watched.on('console', (message) => {
+                entries.push({ type: message.type(), text: message.text(), url: message.page()?.url() ?? '' })
+            })
+            watched.on('weberror', (error) => {
+                entries.push({ type: 'pageerror', text: error.error().message, url: error.page()?.url() ?? '' })
+            })
         }
         watch(context)
         const log: BrowserLog = { entries, errors: () => entries.filter((entry) => entry.type === 'error' || entry.type === 'pageerror') }
@@ -273,7 +277,9 @@ export const ferrobaseFixtures: Fixtures<
             if (!response.ok()) throw new Error(`signInPage: ${CLAIM_PATH} answered ${response.status()}: ${await response.text()}`)
             const name = (response.headers()['set-cookie'] ?? '').split('=')[0] ?? ''
             const kept = (await context.cookies(target.url)).some((cookie) => cookie.name === name)
-            if (name === '' || !kept) throw new Error(`signInPage: the browser did not keep the refresh cookie of ${origin} (WebKit is not supported)`)
+            if (name === '' || !kept) {
+                throw new Error(`signInPage: the browser did not keep the refresh cookie of ${origin} (WebKit is not supported)`)
+            }
             // The web client refreshes with the cookie at its start only when localStorage names a last user. Each page
             // of the context that opens the origin gets the id, unless it has a user or the sign-out mark already.
             await context.addInitScript(

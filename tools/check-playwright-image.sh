@@ -43,7 +43,8 @@ image=$(sed -n 's|.*mcr\.microsoft\.com/playwright:v\([0-9.]*\)-noble.*|\1|p' "$
 
 stock=$(locked playwright e2e/stock/pnpm-lock.yaml)
 echo "image: $image; stock Playwright of e2e/stock: ${stock:-none or several}"
-[ "$stock" = "$image" ] || fail "set the tag of the Playwright image in $workflow and the @playwright/test of e2e/stock/package.json to one version"
+[ "$stock" = "$image" ] ||
+    fail "set the tag of the Playwright image in $workflow and the @playwright/test of e2e/stock/package.json to one version"
 
 for lock in e2e/pnpm-lock.yaml playwright/pnpm-lock.yaml; do
     if grep -q '^  playwright@' "$lock"; then
@@ -54,10 +55,12 @@ e2e=$(locked flashwright e2e/pnpm-lock.yaml)
 types=$(locked flashwright playwright/pnpm-lock.yaml)
 e2eTest=$(locked flashwright-test e2e/pnpm-lock.yaml)
 typesTest=$(locked flashwright-test playwright/pnpm-lock.yaml)
-echo "Flashwright of e2e: ${e2eTest:-none or several} (runner ${e2e:-none or several}); of playwright/: ${typesTest:-none or several} (runner ${types:-none or several})"
+echo "Flashwright of e2e: ${e2eTest:-none or several} (runner ${e2e:-none or several});" \
+    "of playwright/: ${typesTest:-none or several} (runner ${types:-none or several})"
 [ -n "$e2e" ] && [ -n "$e2eTest" ] || fail "e2e/pnpm-lock.yaml does not lock exactly one version of flashwright-test and of flashwright"
 [ "$e2e" = "$e2eTest" ] || fail "e2e/pnpm-lock.yaml locks flashwright-test $e2eTest with the runner flashwright $e2e"
-[ "$e2e" = "$types" ] && [ "$e2eTest" = "$typesTest" ] || fail "set the @playwright/test of playwright/package.json to the alias of e2e/package.json"
+[ "$e2e" = "$types" ] && [ "$e2eTest" = "$typesTest" ] ||
+    fail "set the @playwright/test of playwright/package.json to the alias of e2e/package.json"
 
 # The browsers of a browsers.json, one line `<name> <revision> <revision overrides>` for each, sorted. The file is `$2`,
 # or (when `$2` is empty) the browsers.json of the playwright-core under the `@playwright/test` of directory `$1`,

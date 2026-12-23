@@ -134,7 +134,8 @@ export const pageStates: readonly GuardState[] = [
         set: async (_page, context) => {
             await context.route(`**${ROUTE_PATH}`, (route) => route.fulfill({ contentType: 'text/plain', body: ROUTE_TEXT }))
         },
-        present: (page) => page.evaluate(async ({ path, text }) => (await (await fetch(path)).text()) === text, { path: ROUTE_PATH, text: ROUTE_TEXT }),
+        present: (page) =>
+            page.evaluate(async ({ path, text }) => (await (await fetch(path)).text()) === text, { path: ROUTE_PATH, text: ROUTE_TEXT }),
     },
     {
         name: 'init script',
@@ -176,6 +177,7 @@ export const installedClockState: GuardState = {
     set: (page) => page.clock.install(),
     present: (page) => page.evaluate(() => '__pwClock' in globalThis),
 }
+
 /**
  * Offline is its own state: while it is on, no navigation loads, so the guards read it on the document that the page
  * has (`navigator.onLine` needs none of the origin) and set it last.

@@ -34,6 +34,7 @@ test('browserLog has the console messages and page errors of the pages of the te
     await expect.poll(texts).toContain('error: probe of the default page')
     await expect.poll(texts).toContain('warning: probe of a new context')
     await expect.poll(texts).toContain('pageerror: page error probe')
-    expect(browserLog.errors().map((entry) => entry.text)).toEqual(expect.arrayContaining(['probe of the default page', 'page error probe']))
+    const errors = browserLog.errors().map((entry) => entry.text)
+    expect(errors).toEqual(expect.arrayContaining(['probe of the default page', 'page error probe']))
     expect(browserLog.errors().map((entry) => entry.text)).not.toContain('probe of a new context')
 })

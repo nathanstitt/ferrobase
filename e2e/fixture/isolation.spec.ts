@@ -1,5 +1,13 @@
 import { expect, test } from './fixture'
-import { chromiumContextId, expectsRecycled, GUARD_PATH, installedClockState, offlineState, pageStates, statesWhere } from './isolation-states'
+import {
+    chromiumContextId,
+    expectsRecycled,
+    GUARD_PATH,
+    installedClockState,
+    offlineState,
+    pageStates,
+    statesWhere,
+} from './isolation-states'
 
 // The isolation guards of the built-in `page` (ruling 16). Under Flashwright's default `isolation: 'recycled'` (Chromium
 // only), a worker keeps one browser context and gives each test a new tab in it after a reset; under stock Playwright,
@@ -40,5 +48,6 @@ test('B: the next test of the worker has none of the states of A', async ({ page
     expect(await statesWhere([installedClockState, ...pageStates], page, true), 'states left by A').toEqual([])
     // The guard proves something only if B ran in the recycled context of A under Flashwright, and in a new one under
     // stock Playwright.
-    expect(earlier.contextId === (await chromiumContextId(page)), 'B is in the Chromium context of A').toBe(expectsRecycled(info, browserName))
+    const sameContext = earlier.contextId === (await chromiumContextId(page))
+    expect(sameContext, 'B is in the Chromium context of A').toBe(expectsRecycled(info, browserName))
 })

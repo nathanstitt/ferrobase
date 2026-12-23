@@ -187,7 +187,10 @@ it('ready_line_listeners_are_read', async () => {
 // (an app with no seed, a superuser exists) gives `undefined`, and a seed of another shape is refused.
 it('ready_line_seed_is_read', async () => {
     const line = (seed: string, more = '') => `{"event":"ready","url":"http://127.0.0.1:1","seed":${seed}${more}}`
-    const ready = line('{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-300,"env":"test","key":"k1"}', ',"setupToken":"fb_setup_x"')
+    const ready = line(
+        '{"day":"2026-03-15","startMs":1773576000000,"utcOffsetMinutes":-300,"env":"test","key":"k1"}',
+        ',"setupToken":"fb_setup_x"'
+    )
     const seeded = await startServer({ app, binary: readyStub('seeded-server.sh', ready) })
     expect(seeded.seed).toEqual({ day: '2026-03-15', startMs: 1773576000000, utcOffsetMinutes: -300, env: 'test', key: 'k1' })
     expect(seeded.setupToken).toBe('fb_setup_x')
@@ -235,7 +238,13 @@ it('settings, setupToken, clock.now and reset', async () => {
     const made = await server.fetch('/api/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: server.setupToken, id: '01JFZ9Q7X8K2M3N4P5R6S7T8V9', email: 'root@example.test', name: 'Root', password: 'Correct-Horse-Battery-9-Staple' }),
+        body: JSON.stringify({
+            token: server.setupToken,
+            id: '01JFZ9Q7X8K2M3N4P5R6S7T8V9',
+            email: 'root@example.test',
+            name: 'Root',
+            password: 'Correct-Horse-Battery-9-Staple',
+        }),
     })
     expect(made.status, await made.clone().text()).toBe(200)
 })
@@ -283,7 +292,11 @@ it('signIn of a role that is not a role name rejects with the answer of the serv
 it('a control call with no control token or a wrong one is refused', async () => {
     const server = await start()
     const call = (headers: Record<string, string>) =>
-        fetch(`${server.url}/_test/user`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ role: 'member' }) })
+        fetch(`${server.url}/_test/user`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify({ role: 'member' }),
+        })
     const refused: Record<string, string>[] = [{}, { 'x-ferrobase-control': 'fbc_wrong' }]
     for (const headers of refused) {
         const answer = await call(headers)
@@ -302,7 +315,11 @@ it('sessionClaim gives a code that /_test/claim takes one time, with no control 
     const claimed = await server.sessionClaim(`${member.id.toLowerCase()}@example.test`)
     expect(claimed.id).toBe(member.id)
     const claim = () =>
-        fetch(`${server.url}${CLAIM_PATH}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: claimed.claim }) })
+        fetch(`${server.url}${CLAIM_PATH}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: claimed.claim }),
+        })
     const first = await claim()
     expect(first.status).toBe(200)
     expect(first.headers.get('set-cookie')).toMatch(/^__Host-fb_refresh=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict/)
@@ -337,7 +354,9 @@ it('mail, push, stats, records and a browser session', async () => {
     }
     expect((await server.mail()).map((mail) => mail.to)).toEqual(['a@example.test', 'b@example.test'])
     const toA = await server.mail({ to: 'a@example.test', kind: 'app' })
-    expect(toA).toEqual([{ to: 'a@example.test', kind: 'app', subject: 'Hello', text: 'Hello a@example.test', html: null, link: null, replyTo: null }])
+    expect(toA).toEqual([
+        { to: 'a@example.test', kind: 'app', subject: 'Hello', text: 'Hello a@example.test', html: null, link: null, replyTo: null },
+    ])
     expect(await server.mail({ kind: 'invite' })).toEqual([])
     expect(await server.stats()).toEqual({ openSockets: 0, droppedMails: 0 })
 

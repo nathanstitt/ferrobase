@@ -727,7 +727,9 @@ fn types_not_written(error: &anyhow::Error, app: &std::path::Path, failure: Buil
     }
     let command = crate::types_command::types_command_line(app);
     let message = format!(
-        "the generated types of the server code could not be written ({error:#}), and the server code imports a ferrobase-fields.ts of a package, which is not current. Run `{command}` on a copy of the app that can be written, or serve a build of it with --prebuilt <dir>"
+        "the generated types of the server code could not be written ({error:#}), and the server code imports a \
+         ferrobase-fields.ts of a package, which is not current. Run `{command}` on a copy of the app that can be \
+         written, or serve a build of it with --prebuilt <dir>"
     );
     BuildFailure { errors: vec![Diagnostic::new("server_fields_stale", message)], ..failure }
 }

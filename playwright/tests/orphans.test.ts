@@ -80,7 +80,10 @@ test('a SIGKILL of the process that started the servers leaves no server and no 
         })
         if (child.stdout === null) throw new Error('the child has no stdout')
         const lines = createInterface({ input: child.stdout })
-        const line = await Promise.race([once(lines, 'line').then(([text]) => String(text)), exitFails(child, 'hold-servers.ts', () => stderr)])
+        const line = await Promise.race([
+            once(lines, 'line').then(([text]) => String(text)),
+            exitFails(child, 'hold-servers.ts', () => stderr),
+        ])
         servers = pidsIn(line).map(record)
         assert.equal(servers.length, 2)
         assert.deepEqual(servers.filter(alive), servers, 'the servers run')

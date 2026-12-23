@@ -63,7 +63,10 @@ export interface TestServer {
         settled(): Promise<void>
     }
     readonly clock: {
-        /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
+        /**
+         * Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since
+         * the Unix epoch.
+         */
         advance(ms: number): Promise<number>
         /**
          * The time of the server now, in ms since the Unix epoch. The browser clock does not follow it: a test that needs
@@ -261,7 +264,14 @@ interface Exit {
 const STDERR_TAIL = 8192
 
 function isReady(event: unknown): event is { event: 'ready'; url: string } {
-    return typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string'
+    return (
+        typeof event === 'object' &&
+        event !== null &&
+        'event' in event &&
+        event.event === 'ready' &&
+        'url' in event &&
+        typeof event.url === 'string'
+    )
 }
 
 /** The host of each JS listener of `test-server`: it binds each one on the IPv4 loopback address. */
@@ -408,7 +418,12 @@ function launch(binary: string, args: string[]): Promise<Launched> {
 
 function isUser(answer: unknown): answer is { id: string; token: string } {
     return (
-        typeof answer === 'object' && answer !== null && 'id' in answer && typeof answer.id === 'string' && 'token' in answer && typeof answer.token === 'string'
+        typeof answer === 'object' &&
+        answer !== null &&
+        'id' in answer &&
+        typeof answer.id === 'string' &&
+        'token' in answer &&
+        typeof answer.token === 'string'
     )
 }
 
@@ -692,7 +707,9 @@ export async function startServer(options: {
         async stop() {
             child.stdin?.end()
             const { code, signal } = await exited
-            if (code !== 0) throw new Error(`ferrobase test-server did not stop in order (code ${code}, signal ${signal}): ${stderr().trim()}`)
+            if (code !== 0) {
+                throw new Error(`ferrobase test-server did not stop in order (code ${code}, signal ${signal}): ${stderr().trim()}`)
+            }
         },
     }
 }

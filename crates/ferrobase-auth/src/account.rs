@@ -412,7 +412,8 @@ impl Auth {
                 if api_tokens {
                     let tokens: Vec<(String, String, String)> = tx
                         .prepare(
-                            "SELECT id, name, scopes FROM _api_tokens WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
+                            "SELECT id, name, scopes FROM _api_tokens \
+                             WHERE user = ?1 AND kind = 'personal' AND revoked_at IS NULL ORDER BY id",
                         )?
                         .query_map([user.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .collect::<rusqlite::Result<_>>()?;
@@ -594,8 +595,8 @@ impl Auth {
     /// R13 (spec 14.1, 15.4): a reset token for the user of `email`, by mail. The answer does not wait: this function
     /// returns before the lookup, which runs in a task after it, with the row write and the mail. The receiver fires
     /// when that task ends. Class M counts the request by the client address and by the address first; past a limit no
-    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a user who exists, is not disabled and
-    /// has accepted the invite. Any spelling of the address with the same normal form finds the user.
+    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a
+    /// user who exists, is not disabled and has accepted the invite. Any spelling of the address with the same normal form finds the user.
     pub fn password_reset_request(&self, email: &str, request: &Request<'_>) -> oneshot::Receiver<()> {
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref(), MailKind::Reset).is_ok();

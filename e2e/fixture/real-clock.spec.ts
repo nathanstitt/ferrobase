@@ -6,7 +6,9 @@ import { addNote, expect, noteRow, test } from './fixture'
 // in, syncs and writes with no renewal for each call: at most the refresh of the start and none after it.
 test.use({ ferrobase: { ...example, browserClock: 'real' } })
 
-test('with the real browser clock far from the server clock, a page signs in and makes no renewal storm', async ({ page, server, signInPage }) => {
+const TITLE = 'with the real browser clock far from the server clock, a page signs in and makes no renewal storm'
+
+test(TITLE, async ({ page, server, signInPage }) => {
     const refreshes: string[] = []
     page.on('request', (request) => {
         if (request.url().endsWith('/api/auth/refresh')) refreshes.push(request.url())
