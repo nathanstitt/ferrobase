@@ -49,8 +49,8 @@ const BODY_MAX: usize = 1 << 20;
 /// The most bytes of a filter of `/_test/mail` (`to`, `kind`).
 const MAIL_FILTER_MAX: usize = 320;
 
-/// The header of the control token (plan test-e2e, Task 5 review): each `/_test` request sends the token of the ready line
-/// in it, else the control guard answers 403 `forbidden`.
+/// The header of the control token (plan test-e2e, Task 5 review): each request to a control route of test-server sends the
+/// token of the ready line in it, else the control guard answers 403 `forbidden`.
 pub const CONTROL_HEADER: &str = "x-ferrobase-control";
 
 /// The path of the reset route, which is on the outer router of test-server (ruling 1e), not in [`control_router`].
@@ -277,7 +277,7 @@ fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_js
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--set <key>=<value>]...`: `serve` with a temporary data
 /// directory, the shifted clock and the control routes. It prints one ready line
-/// `{"event":"ready","url":...,"buildId":...,"controlToken":...}` (the token that each `/_test` request sends in
+/// `{"event":"ready","url":...,"buildId":...,"controlToken":...}` (the token that each request to a control route sends in
 /// [`CONTROL_HEADER`]; with `"listeners": {"<package>.<name>": port}` when a listener is bound, `"seed": {"day": "YYYY-MM-DD", "startMs": ms,
 /// "utcOffsetMinutes": minutes, "env": name, "key": key}` when the app has a seed, and `"setupToken"` while no superuser
 /// exists) and stops at the end of its stdin or at SIGTERM or SIGINT, then removes its data directory and its build
@@ -1352,8 +1352,11 @@ pub fn control_router(control: Arc<dyn Control>, port: u16, token: ControlToken)
         .with_state(control)
 }
 
-/// The paths of [`control_router`], in its order. With [`RESET_PATH`] they are each `/_test` path of test-server: the guard
-/// test and the test of the absence on `serve` and `dev` read them here, so a new route cannot be missed.
+/// The paths of [`control_router`], in its order. With [`RESET_PATH`] they are the control routes of test-server (product
+/// build): the guard test and the test of the absence on `serve` and `dev` read them here, so a new route cannot be
+/// missed. A build with the feature `test-support` also merges other unguarded `/_test` routes into each instance
+/// (`/_test/convert*`, `/_test/log/*`, `/_test/live`, in `instance.rs`); they are not control routes, are in no product
+/// build, and these tests leave them out.
 #[must_use]
 pub fn control_paths() -> Vec<&'static str> {
     control_routes().into_iter().map(|(path, _)| path).collect()

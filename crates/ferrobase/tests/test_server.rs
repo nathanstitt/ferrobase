@@ -558,8 +558,9 @@ fn probe(url: &str, method: &str, path: &str) -> (u16, Option<String>, String) {
     (status, allow, response.into_string().unwrap_or_default())
 }
 
-/// X4, X9, X10 and item C of the Task 5 review: `serve` has none of the `/_test` paths of test-server (`control_paths` and
-/// `RESET_PATH`). For each of them, a `GET` and a `POST` with the headers of a control call get what a path that does not
+/// X4, X9, X10 and item C of the Task 5 review: `serve` has none of the control routes of test-server (product build:
+/// `control_paths` and `RESET_PATH`). The routes of the feature `test-support` (`/_test/convert*`, `/_test/log/*`,
+/// `/_test/live`) are not control routes and are left out: this test binary has that feature, a product build does not. For each of them, a `GET` and a `POST` with the headers of a control call get what a path that does not
 /// exist gets (the page of the app for a `GET`, 405 and `Allow: GET, HEAD` for a `POST`), never 401 or 403, and
 /// no answer has the error code `forbidden` of the control guard.
 #[test]
@@ -699,7 +700,8 @@ async fn through(router: &axum::Router, peer: &str, path: &str, body: &str, head
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// X5b, and the guard test of the Task 5 review (items A and B): each `/_test` path of test-server, through the real
+/// X5b, and the guard test of the Task 5 review (items A and B): each control route of test-server (product build; the
+/// unguarded routes of the feature `test-support`, `/_test/convert*`, `/_test/log/*` and `/_test/live`, are left out), through the real
 /// routers in this process (the control router and the outer router with `/_test/reset`), refuses with 403 `forbidden` a
 /// peer that is not loopback, a wrong host, two hosts, a type that is not JSON, no control token and a wrong one, and
 /// `/_test/record` does not run then. The twin: with each check right no path answers 403, and the record runs. The set
