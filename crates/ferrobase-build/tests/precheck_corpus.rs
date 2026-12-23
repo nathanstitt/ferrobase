@@ -1,6 +1,9 @@
 //! The Oxc pre-check of the plain scripts of `node_modules` against the SWC path alone, on each such script of
 //! `example/node_modules` and `e2e-native/fixture/node_modules`: the Flow decision of the native and the web build
 //! and the bytes of the native build's SWC transforms are the same with and without the pre-check.
+//!
+//! Scope: the native transforms with no map and no worklets, and the web build's Flow decision. The web build's field
+//! step and the mapped path (dev with maps) are not compared: they call the same functions on the same `ScriptText`.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
