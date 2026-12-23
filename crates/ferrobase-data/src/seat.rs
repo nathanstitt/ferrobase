@@ -74,7 +74,9 @@ impl SeatKind {
 pub enum SeatActor {
     /// A user (an admin, or the user of a client write).
     User(UserId),
-    /// A package (its `users()` handle, its server code).
+    /// A package (its `users()` handle, its server code). Only a seated system write gives it (the actor of its
+    /// [`SeatCause`]): `Authority` names no package, so a write with no cause gives the user of its authority or origin,
+    /// else [`SeatActor::System`]. `PackageDb::write_for_user` is a write of its user: its actor is that user.
     Package(PackageName),
     /// The command line (a control op).
     Cli,
@@ -160,13 +162,15 @@ pub(crate) enum SeatSlot {
     Absent,
     /// The session of the seat hooks.
     Held(Box<dyn HookSession>),
-    /// No runtime was free: a seat-granting op of the write is refused with `seat_check_failed`.
-    Busy,
+    /// No session could be taken (no free runtime, or a panic of the server code), with the cause for the log: a
+    /// seat-granting op of the write is refused with `seat_check_failed`. Nothing is logged when no op grants a seat.
+    Unavailable(String),
 }
 
 impl SeatSlot {
     /// The slot of a write of `ops` with no session of its own, from `source`. The source is asked only when an op is an
-    /// insert or update of `users`. A panic of the server code is taken as [`SeatSlot::Busy`] (fail closed).
+    /// insert or update of `users`. [`Busy`] and a panic of the server code give [`SeatSlot::Unavailable`] (fail closed).
+    /// It logs nothing: `check_seat` logs the one line of a refused op, with its kind.
     pub(crate) fn take(source: Option<&SeatCodeSource>, ops: &[Op]) -> SeatSlot {
         let Some(source) = source else { return SeatSlot::Absent };
         if !ops.iter().any(|op| matches!(op, Op::Insert { collection, .. } | Op::Update { collection, .. } if is_users(collection))) {
@@ -176,10 +180,9 @@ impl SeatSlot {
         match taken {
             Ok(None | Some(Ok(None))) => SeatSlot::Absent,
             Ok(Some(Ok(Some(session)))) => SeatSlot::Held(session),
-            Ok(Some(Err(Busy))) => SeatSlot::Busy,
+            Ok(Some(Err(Busy))) => SeatSlot::Unavailable("no runtime was free for the seat hook".into()),
             Err(payload) => {
-                tracing::error!(event = "seat_check_failed", cause = %panic_message(payload), "the server code panicked when the seat session was taken");
-                SeatSlot::Busy
+                SeatSlot::Unavailable(format!("the server code panicked when it gave the seat session: {}", panic_message(payload)))
             }
         }
     }
@@ -232,10 +235,12 @@ pub(crate) fn granted(old: Option<&Row>, new: &Row, insert: SeatKind) -> Option<
     None
 }
 
-/// The counts of the live rows of `users` other than `id`: one static statement with one bound value.
+/// The counts of the live rows of `users` other than `id`: one static statement with one bound value. A NULL flag reads
+/// as false, as `live` reads a missing flag.
 fn counts(conn: &Connection, id: &str) -> rusqlite::Result<SeatCounts> {
     let mut statement = conn.prepare_cached(
-        "SELECT role, count(*), coalesce(sum(superuser), 0) FROM users WHERE deleted = 0 AND disabled = 0 AND id <> ?1 GROUP BY role",
+        "SELECT role, count(*), coalesce(sum(coalesce(superuser, 0)), 0) FROM users \
+         WHERE coalesce(deleted, 0) = 0 AND coalesce(disabled, 0) = 0 AND id <> ?1 GROUP BY role",
     )?;
     let mut counts = SeatCounts::default();
     let rows = statement.query_map([id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
@@ -299,21 +304,24 @@ pub(crate) fn check_seat(
     old: Option<&Row>,
     new: &Row,
 ) -> Result<(), WriteError> {
-    let busy = matches!(w.seat, SeatSlot::Busy) && session.is_none();
+    let unavailable = match (&session, &w.seat) {
+        (None, SeatSlot::Unavailable(cause)) => Some(cause.clone()),
+        _ => None,
+    };
     let hooks: Vec<usize> = match (&session, &w.seat) {
         (Some(session), _) => session.table().seat.clone(),
         (None, SeatSlot::Held(session)) => session.table().seat.clone(),
-        (None, SeatSlot::Absent | SeatSlot::Busy) => Vec::new(),
+        (None, SeatSlot::Absent | SeatSlot::Unavailable(_)) => Vec::new(),
     };
-    if hooks.is_empty() && !busy {
+    if hooks.is_empty() && unavailable.is_none() {
         return Ok(());
     }
     let cause = w.seat_cause.clone();
     let insert = cause.as_ref().map_or(SeatKind::Create, |cause| cause.kind);
     let Some(kind) = granted(old, new, insert) else { return Ok(()) };
     let id = text(new, "id").unwrap_or_default();
-    if busy {
-        return Err(failed(kind, &id, "no runtime was free for the seat hook"));
+    if let Some(unavailable) = unavailable {
+        return Err(failed(kind, &id, &unavailable));
     }
     let seats = counts(w.conn, &id).map_err(|error| failed(kind, &id, &format!("the count of the live users failed: {error}")))?;
     let actor = cause.map_or_else(|| actor_of(authority, place), |cause| cause.actor);
@@ -326,9 +334,10 @@ pub(crate) fn check_seat(
         (Some(session), _) => session,
         (None, SeatSlot::Held(session)) => session.as_mut(),
         // The slot was read above: it holds a session.
-        (None, SeatSlot::Absent | SeatSlot::Busy) => return Err(failed(kind, &id, "the seat session is gone")),
+        (None, SeatSlot::Absent | SeatSlot::Unavailable(_)) => return Err(failed(kind, &id, "the seat session is gone")),
     };
     let mut outcome = Ok(());
+    let mut calls = 0;
     for index in hooks {
         let call = HookCall {
             kind: HookKind::Seat,
@@ -342,6 +351,7 @@ pub(crate) fn check_seat(
             outcome = Err(failed(kind, &id, "the time of the seat hooks was used up before a call"));
             break;
         }
+        calls += 1;
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut RefuseAll, deadline.real)));
         match result {
             Ok(Ok(_)) => {}
@@ -361,7 +371,7 @@ pub(crate) fn check_seat(
         }
     }
     let spent = timer.now().saturating_duration_since(started);
-    w.batch.clock.count_seat(spent, place.outer.is_none());
+    w.batch.clock.count_seat(spent, calls, place.outer.is_none());
     outcome
 }
 

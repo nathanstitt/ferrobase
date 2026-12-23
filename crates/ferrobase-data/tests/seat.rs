@@ -4,7 +4,7 @@
 //! write, a write of a Rust package and a write of a hook's `db`. Raw SQL is not checked (the reviewed exception).
 //!
 //! Test rules: no sleep, no poll, no time bound, no random input.
-use crate::{scripted, support};
+use crate::{scripted, support, timer::TestTimer};
 
 use std::{
     collections::BTreeSet,
@@ -84,10 +84,20 @@ fn open() -> Fx {
 }
 
 fn open_with(core: &str) -> Fx {
+    open_options(core, Options::default())
+}
+
+/// The fixture with a hook timer that only the test moves.
+fn open_timed() -> (Fx, Arc<TestTimer>) {
+    let timer = Arc::new(TestTimer::default());
+    (open_options(CORE, Options { hook_timer: timer.clone(), ..Options::default() }), timer)
+}
+
+fn open_options(core: &str, options: Options) -> Fx {
     let dir = ferrobase_testlog::private_tempdir();
     let mut schema = Schema::from_compiled(&PackageName::builtin(), core).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), APP).unwrap()).unwrap();
-    let options = Options { durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let options = Options { durability: ferrobase_data::Durability::Off, ..options };
     let db = Database::open(&dir.path().join("db"), schema.clone(), options).unwrap();
     let ddl = support::ddl(&schema);
     db.with_writer(move |conn| conn.execute_batch(&ddl).and_then(|()| conn.execute_batch(PRIVATE_DDL))).unwrap().unwrap();
@@ -501,11 +511,21 @@ fn a_panic_of_the_session_refuses_the_write() {
     let fx = with_two();
     let script = SeatScript::new(|_| panic!("the seat session panicked"));
     fx.db.attach_seat_code(script.source());
-    let error = system(&fx.db, vec![insert("c", "member", &[])]).expect_err("a panic fails closed");
+    let (log, result) = ferrobase_testlog::capture(|| system(&fx.db, vec![insert("c", "member", &[])]));
+    let error = result.expect_err("a panic fails closed");
     assert_eq!(error.code(), "seat_check_failed", "{error:?}");
+    assert_one_failure(&log, &["create"]);
     assert_eq!(stored(&fx.db).len(), 2);
     // The writer goes on.
     system(&fx.db, vec![update("a", &[("name", text("Alice"))])]).unwrap();
+}
+
+/// The `seat_check_failed` lines of `log`: exactly one ERROR line for each kind of `kinds`, in order.
+fn assert_one_failure(log: &ferrobase_testlog::Captured, kinds: &[&str]) {
+    let failures: Vec<_> = log.events.iter().filter(|event| event.field("event") == Some("seat_check_failed")).collect();
+    let got: Vec<_> = failures.iter().map(|event| (event.level, event.field("kind"))).collect();
+    let want: Vec<_> = kinds.iter().map(|kind| (tracing::Level::ERROR, Some(*kind))).collect();
+    assert_eq!(got, want, "{failures:?}");
 }
 
 #[test]
@@ -515,14 +535,104 @@ fn busy_refuses_a_seat_and_passes_a_rename() {
     script.set_busy(true);
     fx.db.attach_seat_code(script.source());
     let before = (stored(&fx.db), audit_and_seq(&fx.db));
-    let error = system(&fx.db, vec![insert("c", "member", &[])]).expect_err("no runtime");
-    assert_eq!(error.code(), "seat_check_failed", "{error:?}");
-    let error = fx.db.write_as(&Authority::Full, vec![update("a", &[("role", text("admin"))])]).expect_err("no runtime");
-    assert_eq!(error.code(), "seat_check_failed", "{error:?}");
+    let (log, (insert_error, role_error)) = ferrobase_testlog::capture(|| {
+        let insert_error = system(&fx.db, vec![insert("c", "member", &[])]).expect_err("no runtime");
+        let role_error = fx.db.write_as(&Authority::Full, vec![update("a", &[("role", text("admin"))])]).expect_err("no runtime");
+        (insert_error, role_error)
+    });
+    assert_eq!(insert_error.code(), "seat_check_failed", "{insert_error:?}");
+    assert_eq!(role_error.code(), "seat_check_failed", "{role_error:?}");
+    assert_one_failure(&log, &["create", "role"]);
     assert_eq!((stored(&fx.db), audit_and_seq(&fx.db)), before);
-    // An op that grants no seat needs no runtime.
-    system(&fx.db, vec![update("a", &[("name", text("Alice"))])]).unwrap();
+    // An op that grants no seat needs no runtime, and logs no failure.
+    let (log, renamed) = ferrobase_testlog::capture(|| system(&fx.db, vec![update("a", &[("name", text("Alice"))])]));
+    renamed.unwrap();
+    assert_one_failure(&log, &[]);
     assert_eq!(script.calls(), 0);
+}
+
+/// Server code whose `seat_session` panics.
+struct PanicsCode;
+
+impl ferrobase_data::ServerCode for PanicsCode {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, ferrobase_data::Busy> {
+        Ok(None)
+    }
+
+    fn guard(&self, _: &mut dyn HookSession, _: &User, _: &str, _: &[Op], _: &[Option<Row>]) -> Result<(), WriteError> {
+        Ok(())
+    }
+
+    fn seat_session(&self) -> Result<Option<Box<dyn HookSession>>, ferrobase_data::Busy> {
+        panic!("the server code panicked when it gave a seat session")
+    }
+}
+
+/// A panic of the server code when the seat session is taken fails closed with one line that has the kind, and only
+/// for an op that grants a seat.
+#[test]
+fn a_panic_when_the_seat_session_is_taken_logs_once_with_the_kind() {
+    let fx = with_two();
+    let code: Arc<dyn ferrobase_data::ServerCode> = Arc::new(PanicsCode);
+    fx.db.attach_seat_code(Arc::new(move || Some(code.clone())));
+    let (log, result) = ferrobase_testlog::capture(|| system(&fx.db, vec![insert("c", "member", &[])]));
+    let error = result.expect_err("a panic fails closed");
+    assert_eq!(error.code(), "seat_check_failed", "{error:?}");
+    assert_one_failure(&log, &["create"]);
+    let cause = log.events.iter().find(|event| event.field("event") == Some("seat_check_failed")).and_then(|event| event.field("cause"));
+    assert!(cause.is_some_and(|cause| cause.contains("panicked")), "{cause:?}");
+    assert_eq!(stored(&fx.db).len(), 2);
+    let (log, renamed) = ferrobase_testlog::capture(|| system(&fx.db, vec![update("a", &[("name", text("Alice"))])]));
+    renamed.unwrap();
+    assert_one_failure(&log, &[]);
+}
+
+/// A write of an explicit transaction is checked on the session of the transaction; a refused write leaves no row.
+#[test]
+fn an_explicit_transaction_write_over_the_cap_is_refused() {
+    let fx = with_two();
+    let script = SeatScript::cap(2);
+    let tx = fx.db.transaction(origin(), script.session_box()).unwrap();
+    let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("c", "member", &[])] });
+    match reply {
+        TxReply::Failed(error) => assert_eq!((error.code, error.message.as_str()), ("seat_refused", "no free seat")),
+        other => panic!("the write was not refused: {other:?}"),
+    }
+    // The refusal is a decision: the transaction goes on, and its commit has no row of the refused write.
+    let guest = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![insert("g", "guest", &[])] });
+    assert!(matches!(guest, TxReply::Written(_)), "{guest:?}");
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(script.calls(), 2);
+    let ids: BTreeSet<String> = stored(&fx.db).into_iter().map(|row| row.0).collect();
+    assert_eq!(ids, ["a", "b", "g"].iter().map(|name| test_id(name)).collect());
+}
+
+/// The seat hooks of one op share one deadline: when the first hook uses it up, the next is not called, and the write is
+/// refused with `seat_check_failed`.
+#[test]
+fn a_seat_deadline_used_up_before_a_call_fails_closed() {
+    let (fx, timer) = open_timed();
+    system(&fx.db, vec![insert("a", "member", &[])]).unwrap();
+    let second = Arc::new(AtomicUsize::new(0));
+    let counted = second.clone();
+    let held = timer.clone();
+    let slow: Script = Arc::new(move |_: &HookCall, _: &mut dyn TxServer, _: &mut dyn HookSession, _| {
+        held.advance(std::time::Duration::from_secs(3600));
+        Ok(HookReply::Done)
+    });
+    let next: Script = Arc::new(move |_: &HookCall, _: &mut dyn TxServer, _: &mut dyn HookSession, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(HookReply::Done)
+    });
+    let (session, _) = Scripted::boxed(HookTable { seat: vec![0, 1], ..HookTable::default() }, vec![slow, next]);
+    let (log, result) = ferrobase_testlog::capture(|| {
+        fx.db.write_keyed_with(&Authority::Full, origin(), None, vec![insert("c", "member", &[])], Some(session))
+    });
+    let error = result.expect_err("the deadline passed");
+    assert_eq!(error.code(), "seat_check_failed", "{error:?}");
+    assert_eq!(second.load(Ordering::SeqCst), 0);
+    assert_one_failure(&log, &["create"]);
+    assert_eq!(stored(&fx.db).len(), 1);
 }
 
 #[test]

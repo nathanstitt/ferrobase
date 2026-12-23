@@ -1909,13 +1909,13 @@ pub(crate) struct HookClock {
 }
 
 impl HookClock {
-    /// Counts the seat hook calls of one op (`crate::seat`), which took `spent`: in the hook time of the transaction
-    /// when they are `outermost` (not inside a hook), as `call_hook` counts a call.
-    pub(crate) fn count_seat(&mut self, spent: Duration, outermost: bool) {
+    /// Counts the `calls` seat hook calls of one op (`crate::seat`), which took `spent` together: in the hook time of the
+    /// transaction when they are `outermost` (not inside a hook), as `call_hook` counts a call.
+    pub(crate) fn count_seat(&mut self, spent: Duration, calls: usize, outermost: bool) {
         if outermost {
             self.used = self.used.saturating_add(spent);
         }
-        self.calls += 1;
+        self.calls += calls;
     }
 }
 
@@ -2285,23 +2285,23 @@ fn stored_record(
 /// the record limit from now, the rest of the transaction limit for hooks from now, and in an explicit transaction
 /// the end of `db.transaction` (spec section 8.7). On a tie the earlier limit of that list names the time-out.
 fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
-    if let Some(outer) = place.outer {
-        return outer;
-    }
-    let record = Deadline::after(w.timer.as_ref(), w.limits.record, Limit::Record);
-    let transaction = Deadline::after(w.timer.as_ref(), w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
-    [Some(transaction), w.cap].into_iter().flatten().fold(record, |earliest, next| if next.at < earliest.at { next } else { earliest })
+    deadline_of(w, place, Limit::Record)
 }
 
 /// The deadline of the seat hooks of an op (`crate::seat`): as `op_deadline`, but its own record limit is
 /// `Limit::Seat` (the duration of `HookLimits::record`). A nested write has the deadline of the hook that made it.
 pub(crate) fn seat_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
+    deadline_of(w, place, Limit::Seat)
+}
+
+/// The deadline of `op_deadline`, whose record limit (the duration of `HookLimits::record`) is named `limit`.
+fn deadline_of(w: &Writing<'_, '_>, place: &Place<'_>, limit: Limit) -> Deadline {
     if let Some(outer) = place.outer {
         return outer;
     }
-    let seat = Deadline::after(w.timer.as_ref(), w.limits.record, Limit::Seat);
+    let record = Deadline::after(w.timer.as_ref(), w.limits.record, limit);
     let transaction = Deadline::after(w.timer.as_ref(), w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
-    [Some(transaction), w.cap].into_iter().flatten().fold(seat, |earliest, next| if next.at < earliest.at { next } else { earliest })
+    [Some(transaction), w.cap].into_iter().flatten().fold(record, |earliest, next| if next.at < earliest.at { next } else { earliest })
 }
 
 /// Runs the `before` hooks of `collection` and `operation`, in registration order: each gets the record as the
