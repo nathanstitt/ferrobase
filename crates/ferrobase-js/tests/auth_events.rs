@@ -57,6 +57,14 @@ routes.get('/raw/:case', async (request, ctx) => {
     const cases = { extra: { other: 1 }, float: { since: 1.5 }, text: { limit: '5' }, user: { user: 5 } }
     return Response.json(await raw(cases[ctx.params.case]))
 })
+routes.get('/cap', async (request, ctx) => {
+    const held = []
+    for (let i = 0; i < 8; i++) held.push(ctx.auth.events({}))
+    const ninth = await run(() => ctx.auth.events({}))
+    // The call stays open until the held reads end: the end of a call drops the reads that did not start.
+    await Promise.all(held)
+    return Response.json(ninth)
+})
 rpc.define('notes.events', async (args, ctx) => run(() => ctx.auth.events({ event: 'sign_in' })))
 jobs.define('raw', async () => raw({}))
 jobs.define('has', async (ctx) => ctx.auth === undefined)
@@ -126,6 +134,11 @@ fn server() -> Server {
 impl Server {
     /// The JSON body of the `GET` route `path` of `caller`; the answer must be 200.
     fn get(&self, path: &str, caller: Option<RouteIdentity>) -> Json {
+        self.runtime.block_on(self.get_async(path, caller))
+    }
+
+    /// `get` as a future, for a test that does more while the call runs.
+    async fn get_async(&self, path: &str, caller: Option<RouteIdentity>) -> Json {
         let matched = match self.pool.find_route("notes", "GET", path) {
             RouteLookup::Found(found) => found,
             other => panic!("GET {path} finds no route: {other:?}"),
@@ -139,10 +152,7 @@ impl Server {
             body: None,
             request_id: "request-1".to_string(),
         };
-        let pool = self.pool.clone();
-        let answer = self
-            .runtime
-            .block_on(async move { tokio::time::timeout(HANG_GUARD, pool.route(request, limits())).await.expect("the route answers") });
+        let answer = tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits())).await.expect("the route answers");
         let RouteResponse::Head { status, body, .. } = answer else { panic!("an error answer for {path}") };
         let RouteResponseBody::Bytes(bytes) = body else { panic!("a body in memory for {path}") };
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
@@ -284,8 +294,8 @@ fn a_bad_filter_is_refused_in_js_and_in_rust() {
     );
     for (case, message) in [
         ("extra", "other is not a filter of ctx.auth.events"),
-        ("float", "since must be a whole number"),
-        ("text", "limit must be a whole number"),
+        ("float", "since must be a whole number from 1 to 9223372036854775807"),
+        ("text", "limit must be a whole number from 1 to 100"),
         ("user", "user must be a string"),
     ] {
         let answer = server.get(&format!("/raw/{case}"), manager());
@@ -302,4 +312,23 @@ fn no_service_is_unavailable_here() {
     let answer = server.get("/events", Some(caller("manager", "admin")));
     assert_eq!(answer["code"], "unavailable_here", "{answer}");
     assert!(answer["message"].as_str().unwrap().contains("needs a server"), "{answer}");
+}
+
+/// T9: a call has as many reads in flight as it has fetches (8), as `mail.send` does; the one past is `limit_exceeded`
+/// and never reaches the service.
+#[test]
+fn reads_in_flight_are_capped_in_one_call() {
+    let server = server();
+    server.events.hold();
+    let released = async {
+        server.events.arrived(8).await;
+        assert_eq!(server.events.calls().len(), 8, "the eight held reads reached the service");
+        server.events.release();
+    };
+    let (answer, ()) =
+        server.runtime.block_on(async { tokio::join!(server.get_async("/cap", Some(caller("manager", "admin"))), released) });
+    assert_eq!(answer["code"], "limit_exceeded", "{answer}");
+    assert_eq!(server.events.calls().len(), 8, "the ninth never reached the service");
+    // The twin: with nothing held, the permits of the ended call are free and a read works.
+    assert_eq!(server.get("/events", Some(caller("manager", "admin")))["next"], Json::Null);
 }

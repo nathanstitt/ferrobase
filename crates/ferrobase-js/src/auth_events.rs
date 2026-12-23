@@ -19,7 +19,7 @@ use ferrobase_data::SessionKindValue;
 use serde_json::Value;
 
 use crate::route_call::{CallerGone, RouteIdentity};
-use crate::side::{SideContext, error_message, unavailable_here};
+use crate::side::{SideContext, Taken, error_message, unavailable_here};
 
 /// The filter of `ctx.auth.events` as server code gave it: names and types checked, values not yet checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,14 +87,17 @@ fn string(json: &serde_json::Map<String, Value>, field: &str) -> Result<Option<S
     }
 }
 
-/// The whole number `field`: `None` when it is absent or null. A number that is not whole or that is outside `i64` is
-/// refused here; the service checks the range.
-fn whole(json: &serde_json::Map<String, Value>, field: &str) -> Result<Option<i64>, String> {
+/// The largest `limit`: the page size of the audit log (`EVENTS_PAGE` of `ferrobase-auth`, which checks it again).
+const LIMIT_MAX: i64 = 100;
+
+/// The whole number `field`, of 1 to `max`: `None` when it is absent or null. A number that is not whole or that is
+/// outside `i64` is refused here; the service checks the range.
+fn whole(json: &serde_json::Map<String, Value>, field: &str, max: i64) -> Result<Option<i64>, String> {
     match json.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => match value.as_i64() {
             Some(number) => Ok(Some(number)),
-            None => Err(invalid(&format!("{field} must be a whole number from 1 to {}", i64::MAX))),
+            None => Err(invalid(&format!("{field} must be a whole number from 1 to {max}"))),
         },
     }
 }
@@ -111,10 +114,10 @@ fn read(text: &str) -> Result<AuthEventsFilter, String> {
     Ok(AuthEventsFilter {
         user: string(&json, "user")?,
         event: string(&json, "event")?,
-        since: whole(&json, "since")?,
-        until: whole(&json, "until")?,
-        before: whole(&json, "before")?,
-        limit: whole(&json, "limit")?,
+        since: whole(&json, "since", i64::MAX)?,
+        until: whole(&json, "until", i64::MAX)?,
+        before: whole(&json, "before", i64::MAX)?,
+        limit: whole(&json, "limit", LIMIT_MAX)?,
     })
 }
 
@@ -135,12 +138,16 @@ async fn fresh(caller: RouteIdentity, record: Option<Arc<crate::rpc::CallSeq>>) 
         Ok(Err(CallerGone::Fault)) => {
             Err(error_message("server_busy", "ctx.auth.events: the session of this request could not be read; send it again"))
         }
-        Err(cause) => Err(error_message("server_error", &format!("the check of the caller of ctx.auth.events failed: {cause}"))),
+        Err(cause) => {
+            // The cause can name the internals of the server: it goes to the log, and server code gets a fixed message.
+            tracing::error!(%cause, "the recheck of the caller of ctx.auth.events did not end");
+            Err(error_message("server_error", "the caller of ctx.auth.events could not be checked"))
+        }
     }
 }
 
 /// Checks the request `text` of `auth.events` and gives the work that answers it, or the answer of a refusal.
-pub(crate) fn prepare(text: &str, context: &SideContext) -> Result<Work, String> {
+pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(caller) = served_caller(context) else {
         return Err(unavailable_here(
             "ctx.auth.events does not work here: it works only in a route call with a caller and in an rpc call".to_string(),
@@ -150,8 +157,14 @@ pub(crate) fn prepare(text: &str, context: &SideContext) -> Result<Work, String>
         return Err(unavailable_here("ctx.auth.events needs a server".to_string()));
     };
     let filter = read(text)?;
+    // A call has as many reads in flight as it has fetches (the same permits, taken when the JS made the request); one
+    // past the cap is refused at once, as `mail.send` is.
+    let permit = taken.ok_or_else(|| {
+        error_message("limit_exceeded", "a call has too many reads of the audit log or fetches in flight: wait for one to end")
+    })?;
     let record = context.seq.clone();
     Ok(Box::pin(async move {
+        let _held = permit;
         let caller = match fresh(caller, record).await {
             Ok(caller) => caller,
             Err(answer) => return answer,

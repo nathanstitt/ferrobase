@@ -202,12 +202,14 @@ impl SideKind {
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
     /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
-    /// while it waits for a place of the convert service.
+    /// while it waits for a place of the convert service. A read of the audit log takes one, so that one call cannot
+    /// park an unbounded number of reads on the blocking pool.
     pub(crate) fn takes_permit(self) -> bool {
         matches!(
             self,
             SideKind::Fetch
                 | SideKind::MailSend
+                | SideKind::AuthEvents
                 | SideKind::PushSend
                 | SideKind::FilesPut
                 | SideKind::FilesGet
@@ -244,7 +246,8 @@ impl SideKind {
             SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText => true,
             // The frame is in Rust already; the JS half asks for it before the handler runs, so no transaction is open.
             SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame => false,
-            // A read of the auth tables on a read connection: it waits on no peer and never on the writer.
+            // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
+            // the writer, so a transaction that waits for them holds the writer for no peer.
             SideKind::AuthEvents => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
@@ -639,7 +642,7 @@ impl Side {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
-            Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context) {
+            Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
