@@ -52,6 +52,31 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
     }
 }
 
+/// Plan nb-nb5 (R1): the web build has no `exports` fallback. The package of the native fallback test
+/// (`native::an_exports_miss_falls_back_to_the_main_fields_on_native`, `fx-fb-root`), whose `exports` give no file
+/// for the web conditions, stops the web build with the import's file and name; its main fields are not used.
+#[tokio::test]
+async fn an_exports_miss_fails_the_web_build() {
+    let app = tiny_web_app("import { m } from 'fx-fb-root'\nexport default function Page() { return m }\n");
+    write_file(
+        app.path(),
+        "node_modules/fx-fb-root/package.json",
+        "{\"name\": \"fx-fb-root\", \"main\": \"./main.js\", \"react-native\": \"./rn.js\", \"exports\": {\".\": {\"node\": \"./exp.js\"}}}",
+    );
+    for (file, suffix) in [("main.js", "MAIN"), ("rn.js", "RN"), ("exp.js", "EXP")] {
+        write_file(app.path(), &format!("node_modules/fx-fb-root/{file}"), &format!("export const m = 'MARKER_FXFBROOT_{suffix}'\n"));
+    }
+    let out = ferrobase_testlog::private_tempdir();
+    let result =
+        ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    let error = match result {
+        Ok(output) => panic!("the web build passed: {:?}", output.warnings),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("index.tsx") && error.contains("fx-fb-root"), "{error}");
+    assert!(!out.path().join("index.html").exists(), "the web build wrote its output");
+}
+
 // The web guard (spec 5.1): a web module must not import a file under the canonical `<app>/packages/<name>/server/` or `ferrobase:server`.
 
 const SERVER_SECRET: &str = "export const secret = 'MARKER_SERVER_ONLY'\n";
