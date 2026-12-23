@@ -126,6 +126,97 @@ pub fn open_dir(parent: impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
         .map_err(io_error)
 }
 
+/// The flags of the open of a directory above the last component of a path in [`open_dir_path`]: on Linux `O_PATH`,
+/// so that a directory that the process can only search (`/srv` of 0711) can be passed; else `O_RDONLY`.
+#[cfg(target_os = "linux")]
+const ABOVE_FLAGS: OFlag = OFlag::O_PATH.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
+
+/// The flags of the open of a directory above the last component of a path on another system.
+#[cfg(not(target_os = "linux"))]
+const ABOVE_FLAGS: OFlag = OFlag::O_RDONLY.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
+
+/// The flags of the open of the last component of a path in [`open_dir_path`]: a descriptor that reads and changes.
+const LAST_FLAGS: OFlag = OFlag::O_RDONLY.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
+
+/// The error of a path with the symbolic link `link` in it: the error names the link.
+fn link_in_path(link: &std::path::Path, path: &std::path::Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is a symbolic link; the path {} must have no symbolic link in it", link.display(), path.display()),
+    )
+}
+
+/// Opens the directory `path` by descriptors: from `/` (from the current directory for a relative path), each
+/// component is opened from the descriptor of its parent with `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, so no
+/// component is followed as a link. A component that is a symbolic link gives an error that names it; `..` is
+/// refused. The caller keeps the descriptor and does not resolve the path again.
+///
+/// # Errors
+///
+/// `InvalidInput` for a link in the path or a `..`; the error of the system.
+pub fn open_dir_path(path: &std::path::Path) -> io::Result<OwnedFd> {
+    open_path(path, None)
+}
+
+/// [`open_dir_path`], which first makes the last component with the mode `mode` when it does not exist (its parent
+/// must exist).
+///
+/// # Errors
+///
+/// As [`open_dir_path`].
+pub fn open_dir_path_made(path: &std::path::Path, mode: u32) -> io::Result<OwnedFd> {
+    open_path(path, Some(mode))
+}
+
+/// [`open_dir_path`], with the mode of the last component to make when it does not exist.
+fn open_path(path: &std::path::Path, make: Option<u32>) -> io::Result<OwnedFd> {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => parts.push(name),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the path {} has a `..`", path.display())));
+            }
+        }
+    }
+    let start = if path.is_absolute() { "/" } else { "." };
+    let start_flags = if parts.is_empty() { LAST_FLAGS } else { ABOVE_FLAGS };
+    let mut current = nix::fcntl::open(start, start_flags.difference(OFlag::O_NOFOLLOW), Mode::empty()).map_err(io_error)?;
+    let mut walked = std::path::PathBuf::from(start);
+    for (index, name) in parts.iter().enumerate() {
+        walked.push(name);
+        let last = index + 1 == parts.len();
+        if let (true, Some(mode)) = (last, make)
+            && facts_at(&current, name)?.is_none()
+        {
+            match mkdir_at(&current, name, mode) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if facts_at(&current, name)?.is_some_and(|found| found.kind == Kind::Link) {
+            return Err(link_in_path(&walked, path));
+        }
+        let c_name = component(name)?;
+        let flags = if last { LAST_FLAGS } else { ABOVE_FLAGS };
+        // A link that took the place of the directory after the check above is not followed: ELOOP, or (O_PATH) a
+        // descriptor of the link, which the kind check refuses.
+        let next = openat(&current, c_name.as_c_str(), flags, Mode::empty()).map_err(|errno| match errno {
+            Errno::ELOOP => link_in_path(&walked, path),
+            other => io_error(other),
+        })?;
+        match facts_of(&next)?.kind {
+            Kind::Dir => current = next,
+            Kind::Link => return Err(link_in_path(&walked, path)),
+            _ => return Err(io_error(Errno::ENOTDIR)),
+        }
+    }
+    Ok(current)
+}
+
 /// The facts of the open file `fd`.
 ///
 /// # Errors

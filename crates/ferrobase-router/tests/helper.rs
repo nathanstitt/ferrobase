@@ -2675,6 +2675,49 @@ async fn h17b_body() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// P1: the root and the cgroup root are opened by descriptors from `/`, with no follow of a link at any component.
+
+/// True when `result` is an error whose text names `link`.
+fn names_link<T>(result: &Result<T, String>, link: &Path) -> bool {
+    result.as_ref().err().is_some_and(|text| text.contains(&format!("{} is a symbolic link", link.display())))
+}
+
+/// P1 (Task 2 of plan 9-3, the controller's item): a root or a cgroup root below a symbolic link (`<parent>/via` is a
+/// link to `<parent>`) is refused by `Direct` and by the helper, with an error that names the link; a root that is a
+/// link itself too; a path with `..` is refused. The twins: the same directories by a path with no link open, and
+/// the helper serves.
+#[tokio::test]
+async fn p1_a_root_below_a_link_is_refused_with_the_name_of_the_link() {
+    let parent = private_dir();
+    let base = parent.path().to_path_buf();
+    std::fs::create_dir(base.join("root")).unwrap();
+    std::fs::create_dir(base.join("cgroup")).unwrap();
+    std::os::unix::fs::symlink(&base, base.join("via")).unwrap();
+    std::os::unix::fs::symlink(base.join("root"), base.join("link-root")).unwrap();
+    let bin = Path::new("/usr/local/bin/ferrobase");
+    let clock = || -> Arc<dyn Timer> { Arc::new(TestClock::at(0)) };
+    let direct = |root: &Path, cgroup: Option<&Path>| Direct::with(root, bin, cgroup, clock()).map(drop).map_err(|error| error.to_string());
+
+    assert!(names_link(&direct(&base.join("via/root"), None), &base.join("via")), "{:?}", direct(&base.join("via/root"), None));
+    assert!(names_link(&direct(&base.join("link-root"), None), &base.join("link-root")), "the root is a link itself");
+    let cgroup_below = direct(&base.join("root"), Some(&base.join("via/cgroup")));
+    assert!(names_link(&cgroup_below, &base.join("via")), "the cgroup root: {cgroup_below:?}");
+    let up = ferrobase_router::fsat::open_dir_path(&base.join("root/../root")).map(drop).map_err(|error| error.to_string());
+    assert!(up.as_ref().is_err_and(|text| text.contains("`..`")), "{up:?}");
+    let config = HelperConfig::for_test(&base.join("via/root"), bin);
+    let served = tokio::time::timeout(HANG_GUARD, helper::serve(config, clock())).await.expect("the start ends");
+    let served = served.map_err(|error| error.to_string());
+    assert!(names_link(&served, &base.join("via")), "the helper: {served:?}");
+
+    // The twins.
+    assert_eq!(direct(&base.join("root"), Some(&base.join("cgroup"))), Ok(()));
+    assert!(ferrobase_router::fsat::open_dir_path(&base.join("root")).is_ok());
+    let running = Running::start_in(parent, Some("exit 0"), |config, _| config).await;
+    let (_control, session) = running.session().await;
+    assert!(session > 0, "the helper of the root with no link serves");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // A8: bounded directory reads (plan 9-3, ruling 36). Each test has a directory of BIG entries (more than three batches)
 // and checks that the result is the same set as before and that no read gave more than LIST_BATCH names; the counts
 // come from a `ReadStats` that the test owns.

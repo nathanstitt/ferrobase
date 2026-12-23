@@ -438,6 +438,34 @@ async fn rh3_an_org_of_root_is_bad_path() {
     assert_eq!(given["answer"], "given", "{given}");
 }
 
+/// RH6 (Task 2 of plan 9-3; the twin: P1 of `tests/helper.rs`, and each `RootHelper::start`): a real helper as root
+/// whose `--root` is below a symbolic link (`<parent>/via` is a link to `<parent>`) does not start, and its error names
+/// the link. Each other root test is the twin: its root has no link, and the helper binds `helper.sock` through the
+/// descriptor of `helper/`.
+#[tokio::test]
+#[ignore = "needs root: see the header of tests/root_uid.rs"]
+async fn rh6_a_root_below_a_link_is_refused_with_the_name_of_the_link() {
+    assert_eq!(nix::unistd::geteuid().as_raw(), 0, "the root tests run as root");
+    let parent = private_dir_in(Path::new("/run"));
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let via = parent.path().join("via");
+    std::os::unix::fs::symlink(parent.path(), &via).unwrap();
+    let bin = root_bins::shared_copy(&ferrobase_bin(), &bin_base().join(root_bins::SHARED_DIR), "ferrobase");
+    let args = HelperArgs {
+        router_uid: ROUTER_UID,
+        router_gid: ROUTER_GID,
+        uid_base: RANGE_UID,
+        uid_range: RANGE_COUNT,
+        ferrobase_bin: bin,
+        cgroup_root: None,
+    };
+    let config = HelperConfig::from_args(via.join("root"), args);
+    let served = tokio::time::timeout(HANG_GUARD, helper::serve(config, Arc::new(TestClock::at(0)))).await.expect("the start ends");
+    let text = served.map_err(|error| error.to_string()).unwrap_err();
+    assert!(text.contains(&via.display().to_string()), "{text}");
+    assert!(!parent.path().join("root").exists(), "no root was made through the link");
+}
+
 /// RH4 (the twin: H8): a SIGKILL of the client that holds the session and one shard ends the shard (the test waits on
 /// the helper's exit event), and the next `Hello` is answered after that exit.
 #[tokio::test]

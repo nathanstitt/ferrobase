@@ -31,7 +31,7 @@ use crate::{
     forms::{Layout, SpawnForm},
     fsat::{self, Kind},
     lines::ChildLine,
-    privileged::{Code, PrivError, open_root, sha256_file},
+    privileged::{Code, PrivError, sha256_file},
     uids::{UidMap, UidRange},
 };
 use checks::{HelperFlags, HostHelperSystem, helper_peer_ok, start_checks};
@@ -502,14 +502,9 @@ pub async fn serve(config: HelperConfig, timer: Arc<dyn Timer>) -> Result<(), He
 /// Makes or checks each directory of the top of the root (rulings 3 and 35), and opens the root.
 fn prepare_root(root: &Path, ids: &UidMap) -> Result<OwnedFd, HelperError> {
     let made = |what: &str| step(format!("the directory {what}"));
-    match std::fs::symlink_metadata(root) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir(root).map_err(made("<root>"))?;
-        }
-        Err(error) => return Err(made("<root>")(error)),
-    }
-    let root_fd = open_root(root).map_err(made("<root>"))?;
+    // From `/` by descriptors, with no follow of a link at any component of `--root` (a link gives an error that names
+    // it); a missing root is made in its parent's descriptor. Each later step uses this descriptor, not the path.
+    let root_fd = fsat::open_dir_path_made(root, 0o711).map_err(made("<root>"))?;
     // In the helper of a test the root is a directory of the test, which can hold its own entries.
     if ids.own.is_none() {
         fsat::chown_fd(&root_fd, ids.root_uid, 0).map_err(made("<root>"))?;
@@ -566,6 +561,11 @@ fn bind(helper: &Helper) -> Result<UnixListener, HelperError> {
         }
         fsat::remove_tree(&dir, name).map_err(step("the old helper.sock"))?;
     }
+    // On Linux the bind goes through the open descriptor of `helper/` (`/proc/self/fd/<fd>/helper.sock`), so the path of
+    // the root is not resolved again; another system has no such path, and binds by the path of the root.
+    #[cfg(target_os = "linux")]
+    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/helper.sock", std::os::fd::AsRawFd::as_raw_fd(&dir)));
+    #[cfg(not(target_os = "linux"))]
     let path = helper.flags.root.join(HELPER_SOCKET);
     let listener = UnixListener::bind(&path).map_err(step("the bind of helper.sock"))?;
     // The mode goes through the descriptor of `helper/` (a directory that only root can write), and only to the socket

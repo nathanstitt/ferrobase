@@ -201,15 +201,15 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Opens the root `root` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+/// Opens the root `root` by descriptors from `/`, with no follow of a link at any component
+/// ([`crate::fsat::open_dir_path`]): a link in the path gives an error that names it. Each later step uses this
+/// descriptor, not the path.
 ///
 /// # Errors
 ///
-/// The error of the system.
+/// `InvalidInput` for a link in the path; the error of the system.
 pub fn open_root(root: &Path) -> io::Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW).open(root)?;
-    Ok(OwnedFd::from(file))
+    crate::fsat::open_dir_path(root)
 }
 
 impl Privileged {
