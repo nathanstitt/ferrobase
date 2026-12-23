@@ -791,7 +791,7 @@ function parseReadyAuth(value: unknown): ReadyAuth | null {
 }
 
 /** The seven Yjs limits of `ready.limits` (2d spec section 19). Each is required and a positive safe integer, as each
- * other required limit is (`parseLimits`). */
+ * other required limit is except `ratePerSecond`, which may be 0 (`parseLimits`). */
 type YjsWireLimits = Pick<WireLimits, 'maxDocuments' | 'maxUpdateBytes' | 'chunkBytes' | 'chunkWindow' | 'maxTransferBytes' | 'yjsRatePerSecond' | 'yjsRateBurst'>
 
 function parseYjsLimits(value: Obj): YjsWireLimits | null {
@@ -811,7 +811,11 @@ function parseYjsLimits(value: Obj): YjsWireLimits | null {
 }
 
 function isPositiveCount(value: unknown): value is number {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+    return isCount(value) && value > 0
+}
+
+function isCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 function parseLimits(value: unknown): WireLimits | null {
@@ -827,7 +831,8 @@ function parseLimits(value: unknown): WireLimits | null {
         !isPositiveCount(maxSnapshotRows) ||
         !isPositiveCount(maxSubscriptions) ||
         !isPositiveCount(writeKeyRetentionSeconds) ||
-        !isPositiveCount(ratePerSecond) ||
+        // A rate of 0 is a server value: a burst, then no refill (`Limits { rate_per_second: 0 }` in the server's tests).
+        !isCount(ratePerSecond) ||
         !isPositiveCount(rateBurst) ||
         !isPositiveCount(callLimitMs) ||
         !isPositiveCount(maxCallsInFlight) ||

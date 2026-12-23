@@ -184,11 +184,19 @@ describe('parseServerMessage', () => {
         for (const key of Object.keys(limits)) {
             const { [key]: _removed, ...without } = limits as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
-            for (const bad of ['1', 0, -1, 2.5, null]) {
+            // `ratePerSecond` may be 0 (a burst, then no refill); each other required limit is at least 1 on the server.
+            const bads = key === 'ratePerSecond' ? ['1', -1, 2.5, null] : ['1', 0, -1, 2.5, null]
+            for (const bad of bads) {
                 expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: bad } })), `${key} ${String(bad)}`).toBeNull()
             }
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: null }))).toBeNull()
+    })
+
+    it('takes a ready with a rate of 0, and refuses one with a burst of 0', () => {
+        const zeroRate = parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, ratePerSecond: 0 } }))
+        expect(zeroRate?.t === 'ready' ? zeroRate.limits.ratePerSecond : null).toBe(0)
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, rateBurst: 0 } }))).toBeNull()
     })
 
     it('reads the seven Yjs limits of a ready, and refuses a ready that lacks one (plan 2d-3 Task 8, X12)', () => {
