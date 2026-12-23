@@ -162,6 +162,10 @@ struct GuardState {
 }
 
 /// What the control routes act on.
+///
+/// It is `pub`, not behind `test-support`: test-server of a release build serves the control routes through it
+/// (`instance.rs` gives [`control_router`] the running instance), and the integration tests implement it with a stub to
+/// drive [`control_router`] alone.
 pub trait Control: Send + Sync {
     /// Resolves when no `after` hook runs or waits.
     fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -354,7 +358,8 @@ fn set_flags(set: Vec<(String, String)>, origin: &str) -> anyhow::Result<Vec<(St
             let owned = OWNED_KEYS.iter().any(|owned| key.strip_prefix(owned).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
             if owned {
                 anyhow::bail!(
-                    "invalid_config: test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself, so --set cannot give them (key {key}); a listener has --listen and the --listeners-* flags"
+                    "invalid_config: test-server sets mail.*, push.*, tls.*, http.publicUrl and listeners.* itself, so \
+                     --set cannot give them (key {key}); a listener has --listen and the --listeners-* flags"
                 );
             }
             let value = match value.strip_prefix(ORIGIN) {
@@ -375,11 +380,11 @@ fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_js
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--set <key>=<value>]...`: `serve` with a temporary data
 /// directory, the shifted clock and the control routes. It prints one ready line
 /// `{"event":"ready","url":...,"buildId":...,"controlToken":...}` (the token that each request to a control route sends in
-/// [`CONTROL_HEADER`]; with `"listeners": {"<package>.<name>": port}` when a listener is bound, `"seed": {"day": "YYYY-MM-DD", "startMs": ms,
-/// "utcOffsetMinutes": minutes, "env": name, "key": key}` when the app has a seed, and `"setupToken"` while no superuser
-/// exists) and stops at the end of its stdin or at SIGTERM or SIGINT, then removes its data directory and its build
-/// directory. It binds its listener itself and serves the instance through a [`Slot`]; SIGHUP is ignored (plan test-e2e,
-/// rulings 1a and 1b). `/_test/reset` opens a new instance on a new data directory under the same listener (rulings 1-3,
+/// [`CONTROL_HEADER`]; with `"listeners": {"<package>.<name>": port}` when a listener is bound,
+/// `"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes, "env": name, "key": key}` when the app has a
+/// seed, and `"setupToken"` while no superuser exists) and stops at the end of its stdin or at SIGTERM or SIGINT, then
+/// removes its data directory and its build directory. It binds its listener itself and serves the instance through a
+/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b). `/_test/reset` opens a new instance on a new data directory under the same listener (rulings 1-3,
 /// 1d, 1e); a reset that fails stops it with an error.
 ///
 /// # Errors
@@ -735,6 +740,9 @@ async fn build_once(app_dir: &Path, dir: &Path, interrupt: crate::build_command:
 /// The instance that `test-server` serves now, under the one listener of the process (plan test-e2e, ruling 1a): the
 /// instance and a clone of its router, as an org of a shard holds them. Each request, a WebSocket upgrade too, goes to the
 /// router of the current instance, so a new instance can take the place of the old one under the same port.
+///
+/// It is `pub` because the integration tests (`tests/instance.rs`) serve an instance through it; the calls that only
+/// they make (`Slot::new`, `Slot::serve`, `Slot::open_sockets`) are behind the feature `test-support`.
 pub struct Slot {
     /// The router of the current instance; `None` after the close. A request holds it for reading until its handler ends
     /// (the body of the answer can stream after that), also when its client goes away: the read guard is owned by the task
@@ -795,7 +803,9 @@ enum ResetError {
 const RESET_MESSAGE_MAX: usize = 4096;
 
 impl Slot {
-    /// A slot that holds `instance`, opened with `Embedding::Bound`, with no `/_test/reset`.
+    /// A slot that holds `instance`, opened with `Embedding::Bound`, with no `/_test/reset` (feature `test-support`: only
+    /// the integration tests serve a slot with no reset).
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn new(instance: crate::Instance) -> Arc<Slot> {
         Slot::holding(instance, None)
@@ -817,12 +827,14 @@ impl Slot {
     }
 
     /// Serves the slot on `tcp` until the listener ends: each request goes to the router of the current instance, with the
-    /// peer address (`ConnectInfo`) that the router reads.
+    /// peer address (`ConnectInfo`) that the router reads (feature `test-support`; test-server serves with
+    /// `serve_until_failed`).
+    #[cfg(feature = "test-support")]
     pub fn serve(self: &Arc<Self>, tcp: tokio::net::TcpListener) -> crate::tls_service::Serving {
         crate::tls_service::serving(ferrobase_sync::server::listener(tcp), self.outer())
     }
 
-    /// As [`Slot::serve`], and the listener ends after a failed reset: it takes no new connection, and it ends when the
+    /// As `Slot::serve`, and the listener ends after a failed reset: it takes no new connection, and it ends when the
     /// answers in flight (the answer of the failed reset too) are written.
     fn serve_until_failed(self: &Arc<Self>, tcp: tokio::net::TcpListener) -> crate::tls_service::Serving {
         let mut state = self.state.subscribe();
@@ -916,6 +928,9 @@ impl Slot {
         let mut router = self.router.write().await;
         let mut held = self.instance.lock().await;
         let Some(old) = held.take() else { return Err(ResetError::Stopped) };
+        // At once, so that a request that waits for the router never clones the router of the old instance, also when
+        // the open below panics and the write guard drops: it gets 503 `server_stopped`.
+        *router = None;
         tracing::info!(event = "reset_closes", "no request runs: the reset closes the old instance");
         match reopen.open_again(old, throttles).await {
             Ok((instance, line)) => {
@@ -926,7 +941,6 @@ impl Slot {
                 Ok(instance_fields(&line))
             }
             Err(error) => {
-                *router = None;
                 let message = format!("{error:#}");
                 tracing::error!(event = "reset_failed", error = %message, "reset_failed: the reset failed; the server stops");
                 self.fail(message.clone());
@@ -940,7 +954,8 @@ impl Slot {
         self.state.send_modify(|state| state.failure = Some(message));
     }
 
-    /// The sync sockets of the current instance that are open now; 0 after the close.
+    /// The sync sockets of the current instance that are open now; 0 after the close (feature `test-support`).
+    #[cfg(feature = "test-support")]
     pub async fn open_sockets(&self) -> usize {
         self.instance.lock().await.as_ref().map_or(0, crate::Instance::open_sockets)
     }
@@ -1291,7 +1306,15 @@ impl Control for Running {
 /// when the mail has none). `kind` is the name of the kind of the capture file (`invite`, `email_change`, `app`, ...).
 fn mail_json(mail: Mail) -> serde_json::Value {
     let kind = serde_json::to_value(mail.kind).unwrap_or(serde_json::Value::Null);
-    json!({"to": mail.to, "kind": kind, "subject": mail.subject, "text": mail.text, "html": mail.html, "link": mail.link, "replyTo": mail.reply_to})
+    json!({
+        "to": mail.to,
+        "kind": kind,
+        "subject": mail.subject,
+        "text": mail.text,
+        "html": mail.html,
+        "link": mail.link,
+        "replyTo": mail.reply_to,
+    })
 }
 
 /// The refusal of a route whose instance has closed (a reset or the stop runs).
@@ -1571,7 +1594,8 @@ fn is_loopback(ip: IpAddr) -> bool {
 }
 
 fn forbidden() -> Response {
-    let body = json!({"error": {"code": "forbidden", "message": "the control routes answer only a loopback peer that sends JSON and the control token to this server's own host"}});
+    let message = "the control routes answer only a loopback peer that sends JSON and the control token to this server's own host";
+    let body = json!({"error": {"code": "forbidden", "message": message}});
     (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
@@ -1931,7 +1955,10 @@ mod tests {
         let dir = ferrobase_testlog::private_tempdir();
         let schema = ferrobase_data::Schema::from_compiled(
             &ferrobase_data::PackageName::parse("demo").unwrap(),
-            r#"{"formatVersion":6,"collections":{"items":{"fields":{"title":{"type":"text","required":false}},"indexes":[],"rules":{"read":{}}}}}"#,
+            concat!(
+                r#"{"formatVersion":6,"collections":{"items":{"fields":{"title":{"type":"text","required":false}},"#,
+                r#""indexes":[],"rules":{"read":{}}}}}"#,
+            ),
         )
         .unwrap();
         // The tables in the DDL of the migration generator, as the tests of `ferrobase-data` make them.
