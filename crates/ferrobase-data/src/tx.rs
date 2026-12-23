@@ -604,7 +604,7 @@ pub(crate) fn serve_transaction(
             let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
             let actor = crate::audit::AuditActor::of(origin);
             let audit = tools.audit(schema, &actor);
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit) {
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref(), audit, origin, authority) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply }

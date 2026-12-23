@@ -546,6 +546,50 @@ pub(crate) fn audit_changes(feed: &Feed<'_>, schema: &Schema, collection: &Colle
     Ok(changes)
 }
 
+/// One change of a collection with `after` hooks, for the rows of its runs (`crate::after_rows`).
+pub(crate) enum HookedChange {
+    /// The change, with its rows as their fields hold them.
+    Read { collection: CollectionName, change: RecordChange },
+    /// A change whose row has no text id, or a value that its field cannot hold.
+    Unreadable { collection: CollectionName, operation: Operation },
+}
+
+/// The changes so far that a record write touched (`by_record`) of each collection for which `hooked` is true, as the
+/// `after` hooks get them: the capture's view (the merge of `to_changes`), in the order of each record's first change
+/// over all tables. A record that the transaction made and removed is no change. A row of another collection, and a
+/// row that only raw SQL changed, is left out before its values are read. Reads the capture only: no statement runs.
+///
+/// A row that cannot be read is no error here (as it is for [`record_changes`]): it is a
+/// [`HookedChange::Unreadable`], so that the commit can stay with no run of its hooks.
+pub(crate) fn hooked_changes(feed: &Feed<'_>, schema: &Schema, hooked: impl Fn(&CollectionName) -> bool) -> Vec<HookedChange> {
+    let mut changes = Vec::new();
+    for merged in merge(feed.capture.all(), feed.tables, feed.columns) {
+        if !merged.by_record || !hooked(&merged.name) {
+            continue;
+        }
+        let operation = match (&merged.old, &merged.new) {
+            (None, None) => continue,
+            (None, Some(_)) => Operation::Create,
+            (Some(_), Some(_)) => Operation::Update,
+            (Some(_), None) => Operation::Delete,
+        };
+        let Merged { name, id, old, new, .. } = merged;
+        let (Some(spec), Some(names)) = (schema.collections.get(&name), feed.columns.get(&name)) else { continue };
+        // `Some(None)`: a row that does not convert.
+        let old = old.map(|values| to_row(values, names, &name, spec));
+        let new = new.map(|values| to_row(values, names, &name, spec));
+        let readable = !matches!(old, Some(None)) && !matches!(new, Some(None));
+        match id {
+            Some(id) if readable => changes.push(HookedChange::Read {
+                collection: name,
+                change: RecordChange { operation, id: RowId::from(id.as_str()), record: new.flatten(), old: old.flatten() },
+            }),
+            _ => changes.push(HookedChange::Unreadable { collection: name, operation }),
+        }
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

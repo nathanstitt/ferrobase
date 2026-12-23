@@ -29,6 +29,7 @@ mod timer;
 #[path = "support/two_valued.rs"]
 mod two_valued;
 
+mod after_rows;
 mod aggregate;
 mod aggregate_differential;
 mod audit;

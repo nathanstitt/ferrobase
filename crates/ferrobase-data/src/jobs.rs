@@ -123,6 +123,46 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     }
 }
 
+/// The row of one run of an `after` hook before its insert (ruling 1 of g88): the package of the hook, the reference
+/// text of the hook (`<collection>:<operation>:<ordinal>`), and the context of the run as JSON text. The context is not
+/// held to [`MAX_JOB_PAYLOAD`]: the row limits of its collection bound the record in it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AfterRow {
+    pub(crate) package: String,
+    pub(crate) name: String,
+    pub(crate) payload: String,
+}
+
+/// The insert of an `after` row, a constant: no key, `waiting`, no attempt, due at once.
+const INSERT_AFTER: &str = "INSERT INTO _jobs (id, kind, package, name, payload, key, state, attempts, run_at, origin, created_at, \
+     updated_at, mark_session, mark_actor, mark_user) VALUES (?1, 'after', ?2, ?3, ?4, NULL, 'waiting', 0, ?5, ?6, ?5, ?5, ?7, ?8, ?9)";
+
+/// Inserts the `after` row `row` with the id `id` on `conn` (in the transaction of its commit), due at the commit time
+/// `now_ms`. `_jobs.origin` holds the request id of `origin`, and the mark columns hold its mark.
+///
+/// # Errors
+///
+/// `storage` for a failure of SQLite.
+pub(crate) fn insert_after_on(conn: &Connection, row: &AfterRow, origin: &Origin, now_ms: i64, id: &str) -> Result<(), DbError> {
+    let mark = origin.mark.as_ref();
+    conn.execute(
+        INSERT_AFTER,
+        params![
+            id,
+            row.package,
+            row.name,
+            row.payload,
+            now_ms,
+            origin.request_id,
+            mark.map(|mark| mark.session.as_str()),
+            mark.map(|mark| mark.actor.as_str()),
+            mark.map(|mark| mark.user.as_str()),
+        ],
+    )
+    .map_err(|error| storage(&error))?;
+    Ok(())
+}
+
 /// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
 pub const MAX_JOB_ERROR: usize = 8 * 1024;
 
@@ -479,7 +519,6 @@ pub(crate) fn new_job_id(now_ms: i64, seed: Option<&crate::seed::SeedSource>, fa
 /// of the run in its commit, so the first attempts start in commit order. A commit cannot have more than `u32::MAX`
 /// changes, so an index never wraps. The random part comes from the same source as [`new_job_id`]: a database with a
 /// seed takes it from the seed, so a seed run makes the same ids at each run.
-#[cfg_attr(not(test), expect(dead_code, reason = "the commit writes the after rows in task 2 of g88"))]
 pub(crate) fn new_after_id(
     seq: u64,
     index: u32,

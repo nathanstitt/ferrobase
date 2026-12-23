@@ -541,6 +541,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
     ("database::Database::enqueue_job", Bound::NoRows),
     ("database::Database::job_wake", Bound::NoRows),
+    // G88, Task 2: the wake of the after runner, and the `after` hooks that a commit reads; no row of a collection.
+    ("database::Database::after_wake", Bound::NoRows),
+    ("database::Database::set_after_hooks", Bound::NoRows),
     ("database::Database::commit_wake", Bound::NoRows),
     // The commands of the job runner read and write `_jobs` only (plan 2, Task 3).
     ("database::Database::claim_job", Bound::NoRows),
