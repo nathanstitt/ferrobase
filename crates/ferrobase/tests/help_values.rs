@@ -43,6 +43,7 @@ export default defineManifest({
     },
     client: {
         helpTokens: { 'notes-host': { setting: 'host' } },
+        slotTypes: { cards: 'lib/slots#NoteCard' },
     },
 })
 ";

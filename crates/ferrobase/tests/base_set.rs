@@ -215,9 +215,9 @@ async fn each_failure_of_the_set_is_in_the_message() {
 async fn the_example_loads() {
     let app = common::example_copy();
     let loaded = App::load(app.path(), &[], rust()).await.unwrap();
-    // `drive` needs the Rust package `dav`, so `dav` comes before it.
+    // `drive` needs the Rust package `dav` and the package `notes`, so both come before it.
     let names: Vec<&str> = loaded.packages.iter().map(|package| package.name.as_str()).collect();
-    assert_eq!(names, ["dav", "drive", "notes"]);
+    assert_eq!(names, ["dav", "notes", "drive"]);
     let notes = loaded.packages.iter().find(|package| package.name.as_str() == "notes").unwrap();
     assert_eq!(notes.manifest.version, "1.0.0");
 }
@@ -275,8 +275,8 @@ async fn a_schema_names_a_collection_of_a_peer_only_when_the_peer_is_required() 
     let message = error_of(optional.path()).await;
     assert!(message.contains("optional_peer_reference") && message.contains("notes/notes"), "{message}");
 
-    // The twin: the same schema with `notes` as a required peer loads, with `notes` before `crm` (the packages `dav`
-    // and `drive` of the example come before them).
+    // The twin: the same schema with `notes` as a required peer loads, with `notes` before `crm` (the package `dav` of
+    // the example comes first; `drive`, which also needs `notes`, comes after `crm` in name order).
     let required = crm_app(&crm_manifest(", notes: '^1.0'", ""));
-    assert_eq!(names_of(required.path()).await, ["dav", "drive", "notes", "crm"]);
+    assert_eq!(names_of(required.path()).await, ["dav", "notes", "crm", "drive"]);
 }
