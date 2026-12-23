@@ -1548,11 +1548,13 @@ fn no_decode_runs_a_js_loop_over_the_bytes() {
     assert!(over.is_empty(), "{over:?}");
 }
 
-/// The hooks of the tests of the hook context: each records the `user` and the `authority` of its context. A `before` hook
-/// of `notes/notes` puts them in the title; a `beforeCommit` and an `after` hook of `notes/notes` write a row of
-/// `notes/vault` with full authority, whose own `before` hook adds what it sees (the context of a hook's own write). The
-/// guard refuses each write whose context does not have the authority `user` (a guard runs only for a user's op) or
-/// whose `user` is not the owner of the note (the user whose rules the op has: each write here makes a note of it).
+/// The hooks of the tests of the hook context: each records the `user`, the `authority` and the `origin` of its context. A
+/// `before` hook of `notes/notes` puts them in the title and writes a row of `notes/vault`; a `beforeCommit` and an `after`
+/// hook of `notes/notes` write a row of `notes/vault` too. Each of these writes has full authority, and the `before` hook
+/// of `notes/vault` adds what it sees (the context of a hook's own write). The guard refuses each write whose context
+/// does not have the authority `user` (a guard runs only for a user's op), whose `user` is not the owner of the note (the
+/// user whose rules the op has: each write here makes a note of it), or whose `origin` is not `client` for the note of a
+/// client write (title `from-client`) and `server` for the others.
 /// `/as` and `/as-db` write as bob for the caller alice: `tx.as(bob)` in a transaction of `ctx.admin.db`, and
 /// `ctx.admin.db.as(bob)` outside a transaction.
 fn context_hooks() -> String {
@@ -1569,11 +1571,17 @@ routes.post('/as-db', async (request, ctx) => Response.json(await ctx.admin.db.a
 
 /// The part of [`context_hooks`] that names no test id.
 const CONTEXT_HOOKS: &str =
-    "const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority })
+    "const seen = (ctx) => JSON.stringify({ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority, origin: ctx.origin })
 hooks.guard('notes/notes', 'create', (ctx) => {
-    if (ctx.authority !== 'user' || ctx.user === null || ctx.user.id !== ctx.values.owner) throw reject('bad_context', seen(ctx))
+    const origin = ctx.values.title === 'from-client' ? 'client' : 'server'
+    if (ctx.authority !== 'user' || ctx.user === null || ctx.user.id !== ctx.values.owner || ctx.origin !== origin) {
+        throw reject('bad_context', seen(ctx))
+    }
 })
-hooks.before('notes/notes', 'create', (ctx) => { ctx.record.title = 'before:' + seen(ctx) })
+hooks.before('notes/notes', 'create', async (ctx) => {
+    ctx.record.title = 'before:' + seen(ctx)
+    await ctx.db.create('notes/vault', { title: 'nested:' + seen(ctx) })
+})
 hooks.beforeCommit('notes/notes', async (ctx) => { await ctx.db.create('notes/vault', { title: 'commit:' + seen(ctx) }) })
 hooks.after('notes/notes', 'create', async (ctx) => { await ctx.db.create('notes/vault', { title: 'after:' + seen(ctx) }) })
 hooks.before('notes/vault', 'create', (ctx) => { ctx.record.title = ctx.record.title + '|vault:' + seen(ctx) })
@@ -1585,9 +1593,9 @@ routes.post('/admin-tx', async (request, ctx) =>
     Response.json(await ctx.admin.db.transaction((tx) => tx.create('notes/notes', { owner: ctx.user.id }))))
 ";
 
-/// What a hook context records: `{"user":…,"authority":…}`.
-fn seen(user: Option<&str>, authority: &str) -> String {
-    json!({ "user": user, "authority": authority }).to_string()
+/// What a hook context records: `{"user":…,"authority":…,"origin":…}`.
+fn seen(user: Option<&str>, authority: &str, origin: &str) -> String {
+    json!({ "user": user, "authority": authority, "origin": origin }).to_string()
 }
 
 impl Server {
@@ -1621,35 +1629,42 @@ impl Server {
     }
 }
 
-/// The note title and the vault titles of one write by alice whose `before` hook sees the authority `before` and whose
-/// `beforeCommit` and `after` hooks see the authority `commit`. The `before` hook of the write of the `beforeCommit` hook
-/// (full authority) keeps the caller; that of the write of the `after` run has no caller.
-fn expected(before: &str, commit: &str) -> (String, std::collections::BTreeSet<String>) {
+/// The note title and the vault titles of one write by alice from `origin` whose `before` hook sees the authority `before`
+/// and whose `beforeCommit` and `after` hooks see the authority `commit`; each of the three sees `origin`. The `before`
+/// hooks of the writes of the `before` and the `beforeCommit` hook (full authority) keep the caller and see the origin
+/// `hook`; that of the write of the `after` run has no caller and sees the origin `server` (a new transaction).
+fn expected(before: &str, commit: &str, origin: &str) -> (String, std::collections::BTreeSet<String>) {
     let alice = alice_id();
-    let title = format!("before:{}", seen(Some(&alice), before));
+    let title = format!("before:{}", seen(Some(&alice), before, origin));
     let vault = [
-        format!("commit:{}|vault:{}", seen(Some(&alice), commit), seen(Some(&alice), "full")),
-        format!("after:{}|vault:{}", seen(Some(&alice), commit), seen(None, "full")),
+        format!("nested:{}|vault:{}", seen(Some(&alice), before, origin), seen(Some(&alice), "full", "hook")),
+        format!("commit:{}|vault:{}", seen(Some(&alice), commit, origin), seen(Some(&alice), "full", "hook")),
+        format!("after:{}|vault:{}", seen(Some(&alice), commit, origin), seen(None, "full", "server")),
     ];
     (title, vault.into_iter().collect())
 }
 
-/// The hook context of a client write: the caller as `user`, the authority `user`.
+/// The hook context of a client write: the caller as `user`, the authority `user`, the origin `client`.
 #[test]
 fn the_hooks_of_a_client_write_see_the_caller_and_user_authority() {
     let server = server(&context_hooks());
-    let row: Row = [("id".to_string(), Value::Text(test_id("c1"))), ("owner".to_string(), Value::Text(alice_id()))].into();
+    let row: Row = [
+        ("id".to_string(), Value::Text(test_id("c1"))),
+        ("owner".to_string(), Value::Text(alice_id())),
+        ("title".to_string(), Value::Text("from-client".to_string())),
+    ]
+    .into();
     let written = server.client_write(&alice().user, vec![Op::Insert { collection: collection("notes/notes"), row }]);
-    assert_eq!(written, Ok(()), "the guard sees the authority user and alice as its user");
+    assert_eq!(written, Ok(()), "the guard sees the authority user, alice as its user and the origin client");
     let title = server.row_text("notes/notes", &test_id("c1"), "title").unwrap();
-    assert_eq!((title, server.vault_titles()), expected("user", "user"));
+    assert_eq!((title, server.vault_titles()), expected("user", "user", "client"));
 }
 
 /// The hook context of the writes of a route: `user` is the caller of the route for `ctx.db` and also for `ctx.admin.db`;
 /// `authority` says how the write ran. A transaction of `ctx.db` is the caller's (`user`); one of `ctx.admin.db` is
 /// `full`, also when its op runs through `tx.as(bob)`, whose `before` hook sees `user`. An op of `as(bob)` keeps the caller
 /// alice as `user`, not bob; outside a transaction (`db.as(bob)`) it is the write at depth 0, so its `beforeCommit` and
-/// `after` hooks see `user` too.
+/// `after` hooks see `user` too. Each is a write of server code: its hooks see the origin `server`.
 #[test]
 fn the_hooks_of_a_route_write_see_the_caller_and_the_authority_of_the_write() {
     let cases = [
@@ -1664,6 +1679,6 @@ fn the_hooks_of_a_route_write_see_the_caller_and_the_authority_of_the_write() {
         let server = server(&context_hooks());
         let body = json_of(&server, server.route("POST", path, Some(alice())), 200);
         let title = server.row_text("notes/notes", body["id"].as_str().unwrap(), "title").unwrap();
-        assert_eq!((title, server.vault_titles()), expected(before, commit), "{path}");
+        assert_eq!((title, server.vault_titles()), expected(before, commit, "server"), "{path}");
     }
 }

@@ -641,7 +641,7 @@ fn bad_keys_and_assets() {
 fn context_hooks() -> String {
     let user = ferrobase_data::test_id("u1");
     format!(
-        "const seen = (ctx) => JSON.stringify({{ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority }})
+        "const seen = (ctx) => JSON.stringify({{ user: ctx.user === null ? null : ctx.user.id, authority: ctx.authority, origin: ctx.origin }})
 const first = (title) => typeof title === 'string' && title.startsWith('before')
 hooks.before('demo/notes', 'create', (ctx) => {{ ctx.record.title = (ctx.record.title ?? 'before') + ':' + seen(ctx) }})
 hooks.beforeCommit('demo/notes', async (ctx) => {{
@@ -678,14 +678,15 @@ impl Seeded {
 }
 
 /// The titles of one write of no caller with the authority `authority`: its `before`, `beforeCommit` and `after` hooks
-/// see `user` null and `authority`; the hooks of the full-authority writes of the `beforeCommit` and the `after` hook see
-/// `user` null and `full`.
+/// see `user` null, `authority` and the origin `server`; the hooks of the full-authority writes of the `beforeCommit` and
+/// the `after` hook see `user` null and `full`, and the origin `hook` (a write inside the transaction) and `server` (an
+/// `after` run is a new transaction).
 fn no_caller_titles(authority: &str) -> std::collections::BTreeSet<String> {
-    let seen = |authority: &str| serde_json::json!({ "user": null, "authority": authority }).to_string();
+    let seen = |authority: &str, origin: &str| serde_json::json!({ "user": null, "authority": authority, "origin": origin }).to_string();
     [
-        format!("before:{}", seen(authority)),
-        format!("commit:{}:{}", seen(authority), seen("full")),
-        format!("after:{}:{}", seen(authority), seen("full")),
+        format!("before:{}", seen(authority, "server")),
+        format!("commit:{}:{}", seen(authority, "server"), seen("full", "hook")),
+        format!("after:{}:{}", seen(authority, "server"), seen("full", "server")),
     ]
     .into_iter()
     .collect()
@@ -697,7 +698,7 @@ fn no_caller_titles(authority: &str) -> std::collections::BTreeSet<String> {
 fn the_hooks_of_a_seed_or_job_write_see_no_user_and_the_authority_of_the_write() {
     let server = seeded(&context_hooks(), Recording::default(), |_| {});
     server.run().unwrap_or_else(|error| panic!("the seed failed: {error:?}"));
-    let seen = serde_json::json!({ "user": null, "authority": "full" }).to_string();
+    let seen = serde_json::json!({ "user": null, "authority": "full", "origin": "server" }).to_string();
     assert_eq!(server.title(&seed_row_id("demo", "test", "first").unwrap()), Some(Value::Text(format!("before:{seen}"))));
     assert_eq!(server.titles(), no_caller_titles("full"), "the seed");
     for (job, authority) in [("make", "full"), ("make-as", "user")] {
