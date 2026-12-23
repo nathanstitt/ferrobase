@@ -89,6 +89,21 @@ fn flow_strip_error_names_the_file() {
     assert!(error.to_string().contains("node_modules/pkg/broken.js"), "{error}");
 }
 
+/// A Flow enum member with no value has its own name as its value (Flow's rule, as Metro's
+/// `babel-plugin-transform-flow-enums` gives it), not a number (TypeScript's rule).
+#[test]
+fn a_flow_enum_member_has_its_name_as_its_value() {
+    let out = strip_flow_for_tests("node_modules/react-native/e.js", "// @flow\nenum E {A, B}\nexport const v = E.A\n").unwrap();
+    assert!(!out.contains("= 0"), "{out}");
+    assert!(out.contains("v = \"A\"") || out.contains("E[\"A\"] = \"A\""), "{out}");
+    let out = strip_flow_for_tests("node_modules/react-native/e.js", "// @flow\nenum E {A, B}\nmodule.exports = [E.A, E.B];\n").unwrap();
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = format!("var module = {{}};\n{out}\nmodule.exports.join()");
+    let result: String = context.with(|ctx| ctx.eval(script)).unwrap();
+    assert_eq!(result, "A,B", "{out}");
+}
+
 #[test]
 fn block_scoping_gives_each_loop_turn_its_own_binding() {
     let out = lower_block_scoping_for_tests("var f=[];for(let i=0;i<2;i++){f.push(()=>i)}", false).unwrap();

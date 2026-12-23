@@ -452,9 +452,16 @@ pub(crate) fn flow_strip_sources(id: &str, code: &str) -> Result<Vec<String>, Bu
 /// uses its names in types only, so the imported module runs as under Metro (React Native's `ScrollView.js` imports
 /// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does. The class fields follow
 /// Babel's rule too (`BabelFlowClassFields`): a field with no value and no decorator is removed (typed or not), and a
-/// `declare` field is an error.
+/// `declare` field is an error. `flow_syntax` turns on the Flow rules of SWC's type strip (its doc: set it when the
+/// strip reads `Syntax::Flow`): an enum member with no value has its name as its value, as Metro's
+/// `babel-plugin-transform-flow-enums` gives it (TypeScript would give a number).
 fn strip_flow_types(unresolved: Mark, top_level: Mark) -> impl Pass {
-    let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, verbatim_module_syntax: true, ..Default::default() };
+    let config = swc_ecma_transforms_typescript::Config {
+        no_empty_export: true,
+        verbatim_module_syntax: true,
+        flow_syntax: true,
+        ..Default::default()
+    };
     (
         swc_ecma_visit::visit_mut_pass(BabelFlowImports),
         swc_ecma_visit::visit_mut_pass(BabelFlowClassFields),
