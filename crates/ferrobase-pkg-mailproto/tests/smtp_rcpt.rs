@@ -58,8 +58,8 @@ pub(crate) struct Fx {
     pub(crate) inst: Arc<MailInstance>,
     _listener: Listener,
     pub(crate) addr: SocketAddr,
-    /// The stop watch of the owner: it never turns true.
-    _stop: watch::Sender<bool>,
+    /// The stop watch of the owner: only tests/dnsbl.rs turns it true.
+    pub(crate) stop: watch::Sender<bool>,
     ann: String,
     ann_box: String,
     bob_box: String,
@@ -151,7 +151,7 @@ async fn fixture_on(settings: &[(&str, &str)], managers: &[&str], ann_box: bool,
         Arc::new(InboundHandler::new(Arc::clone(&inst))),
         stopping,
     );
-    Fx { h, inst, _listener: listener, addr, _stop: stop, ann, ann_box: ann_box_id, bob_box: bob_box_id, support }
+    Fx { h, inst, _listener: listener, addr, stop, ann, ann_box: ann_box_id, bob_box: bob_box_id, support }
 }
 
 /// The fixture of the module text with `settings` and the default manager roles.

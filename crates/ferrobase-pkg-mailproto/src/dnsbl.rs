@@ -2,8 +2,10 @@
 //!
 //! The session starts the lookups when it reads the first `MAIL` command, all zones at once ([`Dnsbl::start`]), and
 //! waits for them before its first `RCPT` reply ([`DnsblLookup::finish`]). The lookup of a zone is `Dns::a` of the query
-//! name ([`Dnsbl::query_name`]). An answer with an address in `127.0.0.0/8` is "listed". Another answer, an NXDOMAIN, a
-//! failure and a time-out are "not listed": the check is fail-open, as spec 12.3 says.
+//! name ([`Dnsbl::query_name`]). An answer with an address in `127.0.0.0/8` is "listed", except `127.255.255.0/24`: that
+//! answer means that the zone refused the query, and it gives one `warn` line `mail_dnsbl_refused` with the zone
+//! (controller ruling of 2026-12-23). Another answer, an NXDOMAIN, a failure and a time-out are "not listed": the check
+//! is fail-open, as spec 12.3 says.
 //!
 //! Each zone lookup has the time limit of the `Dns` resolver. All the zones of a session also have one bound together,
 //! [`WAIT`] from the start of the lookups (pre-flight F2). A zone with no answer in that bound is "not listed", and its
@@ -50,6 +52,8 @@ enum Outcome {
     Listed,
     /// An answer outside `127.0.0.0/8`, an NXDOMAIN, or a name with no A record.
     NotListed,
+    /// An answer in `127.255.255.0/24` only: the zone refused the query.
+    Refused,
     /// A failure or a time-out of the resolver, with its code.
     Failed(String),
 }
@@ -126,11 +130,22 @@ fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86_400 * 365)
 }
 
+/// True for an answer in `127.255.255.0/24`: the zone refused the query (Spamhaus gives `127.255.255.252`, `.254` and
+/// `.255` for a query through a public resolver or over its limit). It is not a listing.
+fn is_refusal(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [127, 255, 255, _])
+}
+
+/// True for an answer that lists the client: in `127.0.0.0/8` (`is_loopback`), and not a refusal.
+fn is_listing(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() && !is_refusal(ip)
+}
+
 /// The outcome of the answer of one zone.
 fn outcome(answer: Result<Vec<Ipv4Addr>, DnsError>) -> Outcome {
     match answer {
-        // `is_loopback` is the network `127.0.0.0/8`.
-        Ok(found) if found.iter().any(Ipv4Addr::is_loopback) => Outcome::Listed,
+        Ok(found) if found.iter().any(|ip| is_listing(*ip)) => Outcome::Listed,
+        Ok(found) if found.iter().any(|ip| is_refusal(*ip)) => Outcome::Refused,
         Ok(_) | Err(DnsError::NxDomain | DnsError::NoRecords) => Outcome::NotListed,
         Err(error) => Outcome::Failed(error.to_string()),
     }
@@ -156,6 +171,10 @@ impl DnsblLookup {
                             }
                         }
                         Outcome::NotListed => {}
+                        Outcome::Refused => {
+                            let zone = self.zones.get(index).map_or("", String::as_str);
+                            tracing::warn!(event = "mail_dnsbl_refused", zone, "a DNSBL zone refused the query");
+                        }
                         Outcome::Failed(code) => self.log_failed(index, &code),
                     }
                 }

@@ -449,16 +449,26 @@ impl SmtpSession {
         };
     }
 
-    /// The answer of the DNSBL lookups: the first call after the start waits for them, in their bound.
-    async fn dnsbl_result(&mut self) -> DnsblResult {
+    /// The answer of the DNSBL lookups: the first call after the start waits for them, in their bound. `None` when the
+    /// listener stops in the wait (ruling 26): the drop of the lookup stops its tasks.
+    async fn dnsbl_result(&mut self) -> Option<DnsblResult> {
         let state = std::mem::replace(&mut self.dnsbl, DnsblState::NotStarted);
         let result = match state {
-            DnsblState::Running(lookup) => lookup.finish().await,
+            DnsblState::Running(lookup) => {
+                let mut stopping = self.conn.stopping();
+                self.inst.note_dnsbl_wait();
+                tokio::select! {
+                    biased;
+                    // A closed watch is a stop too: the listener is gone.
+                    _ = stopping.wait_for(|stopped| *stopped) => return None,
+                    result = lookup.finish() => result,
+                }
+            }
             DnsblState::Done(result) => result,
             DnsblState::NotStarted => DnsblResult::default(),
         };
         self.dnsbl = DnsblState::Done(result.clone());
-        result
+        Some(result)
     }
 
     /// `RCPT TO`: inside a transaction, with no parameter (`offered`). The checks of ruling 10 run in order
@@ -471,7 +481,7 @@ impl SmtpSession {
         if !offered {
             return self.answer(&codec::UNKNOWN_PARAMETER);
         }
-        let dnsbl = self.dnsbl_result().await;
+        let Some(dnsbl) = self.dnsbl_result().await else { return self.close_with(&codec::SHUTTING_DOWN, "stop").await.into() };
         let Some(transaction) = self.transaction.as_mut() else { return self.answer(&codec::BAD_SEQUENCE) };
         let count = transaction.envelope.rcpts.len();
         let add = transaction.envelope.size_hint.unwrap_or(0);

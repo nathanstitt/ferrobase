@@ -1,4 +1,5 @@
-//! The DNSBL lookups (plan mail-3, Task 5; spec 12.3; rulings 10, 11, 25; pre-flight F2; security C25, C42, C51, C52).
+//! The DNSBL lookups (plan mail-3, Task 5; spec 12.3; rulings 10, 11, 25, 26; pre-flight F2; security C25, C42, C51,
+//! C52).
 //!
 //! The session tests use the fixture of tests/smtp_rcpt.rs (the domain `a.test`, ann the admin with a personal mailbox,
 //! the address `ann@a.test`) with a `FakeDns` in place of the resolver of the settings. The client of each session is
@@ -19,6 +20,9 @@ use serde_json::{Value, json};
 use crate::smtp_rcpt::{Fx, ask, codes, end_data, fixture_dns, rcpt};
 
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// The limit of a wait that must end: it fires only on a failure of the test.
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// The query name of the session client `127.0.0.1` in `bl.test`.
 const CLIENT_NAME: &str = "1.0.0.127.bl.test";
@@ -177,4 +181,54 @@ async fn the_wait_has_a_bound() {
     client.send(b"RCPT TO:<ann@a.test>\r\n").await;
     answer.send_replace(Some(vec![Ipv4Addr::new(127, 0, 0, 2)]));
     assert_eq!(client.reply().await, listed(), "twin: one hour and an answer: listed");
+}
+
+/// L7 (controller ruling of 2026-12-23): an answer in `127.255.255.0/24` is a refusal of the zone (Spamhaus
+/// `127.255.255.252/254/255`), not a listing: "not listed", with one `warn` line `mail_dnsbl_refused` that names the
+/// zone and no address. Twin: `127.0.0.2` of another zone lists, and an answer of both lists.
+#[tokio::test]
+async fn a_refusal_of_the_zone_is_not_listed() {
+    let client: IpAddr = "192.0.2.1".parse().expect("an address");
+    let dns = fake(&json!({ "a": {
+        "1.2.0.192.refuses.test": ["127.255.255.254"],
+        "1.2.0.192.bl.test": ["127.0.0.2"],
+        "1.2.0.192.both.test": ["127.255.255.254", "127.0.0.3"],
+    } }));
+    let zones = ["refuses.test", "bl.test", "both.test"].map(str::to_string).to_vec();
+    let dnsbl = Dnsbl::new(Arc::clone(&dns) as Arc<dyn Dns>, zones);
+    let (log, result) = ferrobase_testlog::capture_async(dnsbl.check(client)).await;
+    assert_eq!(result.listed, ["bl.test", "both.test"], "127.255.255.254 alone is not a listing");
+    let lines: Vec<_> = log
+        .events
+        .iter()
+        .filter(|event| event.field("event") == Some("mail_dnsbl_refused"))
+        .map(|event| (event.field("zone"), event.level))
+        .collect();
+    assert_eq!(lines, [(Some("refuses.test"), tracing::Level::WARN)]);
+    for event in &log.events {
+        let text = format!("{} {:?}", event.message, event.fields);
+        assert!(!text.contains("192.0.2.1") && !text.contains("127.255.255.254"), "an address: {text}");
+    }
+}
+
+/// L8 (ruling 26): a stop of the listener while the first RCPT waits for a held DNSBL lookup ends the wait: the client
+/// reads `421 4.3.2` and the end of the stream. The session waits with a bound of one hour, so only the stop can end it.
+/// Twin: L6, where the same held lookup with its answer gives the RCPT reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stop_ends_the_dnsbl_wait() {
+    let mut table = FakeDns::from_json(&json!({})).expect("the DNS table");
+    let _never = table.hold_a(CLIENT_NAME);
+    let dns = Arc::new(table);
+    let fx = fixture(&[("dnsbl.zones", "bl.test")], &dns).await;
+    fx.inst.set_dnsbl_wait(HOUR);
+    let mut waits = fx.inst.dnsbl_waits();
+    let mut client = fx.in_transaction("").await;
+    client.send(b"RCPT TO:<ann@a.test>\r\n").await;
+    tokio::time::timeout(HANG_GUARD, waits.wait_for(|count| *count >= 1))
+        .await
+        .expect("the RCPT waits before the hang guard")
+        .expect("the probe");
+    fx.stop.send_replace(true);
+    assert_eq!(client.reply().await, (421, "4.3.2 Service shutting down".to_string()));
+    assert_eq!(client.rest().await, b"", "the connection closes after the reply");
 }

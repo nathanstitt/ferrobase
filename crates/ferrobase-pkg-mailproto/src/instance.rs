@@ -39,6 +39,9 @@ pub struct MailInstance {
     /// [`crate::dnsbl::WAIT`].
     #[cfg(feature = "test-support")]
     dnsbl_wait: Mutex<Option<Duration>>,
+    /// The number of DNSBL waits of `RCPT` that started in the SMTP sessions of this instance (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    dnsbl_waits: watch::Sender<u64>,
     /// The ids of new messages whose attachment text is to be extracted (ruling 6). Each `store_copy` caller sends the id.
     pub extract_queue: mpsc::Sender<String>,
     /// The receiver of [`MailInstance::extract_queue`], until the extraction task takes it (Task 12).
@@ -153,6 +156,8 @@ impl MailInstance {
             dnsbl,
             #[cfg(feature = "test-support")]
             dnsbl_wait: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            dnsbl_waits: watch::Sender::new(0),
             extract_queue,
             extract_jobs: Mutex::new(Some(extract_jobs)),
             stop,
@@ -398,6 +403,19 @@ impl MailInstance {
             return wait;
         }
         crate::dnsbl::WAIT
+    }
+
+    /// Tells the probe that an `RCPT` starts to wait for the DNSBL lookups (feature `test-support`; else nothing).
+    pub(crate) fn note_dnsbl_wait(&self) {
+        #[cfg(feature = "test-support")]
+        self.dnsbl_waits.send_modify(|waits| *waits = waits.saturating_add(1));
+    }
+
+    /// The number of DNSBL waits of `RCPT` that started (feature `test-support`): a test waits on it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn dnsbl_waits(&self) -> watch::Receiver<u64> {
+        self.dnsbl_waits.subscribe()
     }
 
     /// Whether the test seam makes the quota read of `mailbox` fail (feature `test-support`; else `false`).
