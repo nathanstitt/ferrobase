@@ -71,7 +71,8 @@ gate() { # gate <label> <load>...: runs load_gate with the loads; sets code, out
     code=0
     load_gate "$label" > "$WORK/out" 2> "$WORK/err" || code=$?
     out=$(cat "$WORK/out")
-    err=$(cat "$WORK/err")
+    err=$(tr '\n' '|' < "$WORK/err")
+    err=${err%|}
     pauses=$(wc -l < "$WORK/pauses" | tr -d ' ')
 }
 
@@ -118,6 +119,148 @@ gate step-bad 1
 check "load_gate with a bad override exits 1 with no read ($code, $(cat "$WORK/reads"), $err)" \
     "$([ "$code" = 1 ] && [ "$(cat "$WORK/reads")" = 0 ] && [[ "$err" == *FERROBASE_E2E_LOAD_MAX* ]] && echo 0)"
 unset FERROBASE_E2E_LOAD_MAX
+
+# --- system_dialog_parse: window lists in the AOSP form of `dumpsys window windows` (no recorded text with a dialog
+# exists). A dialog window is titled `Application Not Responding: <process>` (AppNotRespondingDialog) or
+# `Application Error: <process>` (AppErrorDialog); the titles are not localized.
+cat > "$WORK/anr.txt" << 'TXT'
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #3 Window{5e3a1c2 u0 Application Not Responding: com.android.systemui}:
+    mDisplayId=0 rootTaskId=1 mSession=Session{8d1e2f0 581:1000} mOwnerUid=1000 showForAllUsers=true
+    mAttrs={(0,0)(wrapxwrap) gr=CENTER sim={adjust=pan} ty=SYSTEM_ALERT fmt=TRANSLUCENT}
+  Window #4 Window{3c4d5e6 u0 org.ferrobase.e2e.fixture/org.ferrobase.e2e.fixture.MainActivity}:
+    mDisplayId=0 rootTaskId=12 mSession=Session{77a1b2c 4321:u0a190} mOwnerUid=10190 showForAllUsers=false
+  mCurrentFocus=Window{5e3a1c2 u0 Application Not Responding: com.android.systemui}
+  mFocusedApp=ActivityRecord{9f8e7d6 u0 org.ferrobase.e2e.fixture/.MainActivity t12}
+TXT
+cat > "$WORK/two.txt" << 'TXT'
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #2 Window{a1b2c3d u0 Application Not Responding: org.ferrobase.e2e.fixture}:
+  Window #3 Window{5e3a1c2 u0 Application Not Responding: com.android.systemui}:
+  Window #4 Window{3c4d5e6 u0 org.ferrobase.e2e.fixture/org.ferrobase.e2e.fixture.MainActivity}:
+  mCurrentFocus=Window{a1b2c3d u0 Application Not Responding: org.ferrobase.e2e.fixture}
+TXT
+cat > "$WORK/crash.txt" << 'TXT'
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #3 Window{6b7c8d9 u0 Application Error: com.google.android.gms EXITING}:
+  Window #4 Window{4d5e6f7 u0 Application Error: org.ferrobase.e2e.fixture}:
+  mCurrentFocus=Window{4d5e6f7 u0 Application Error: org.ferrobase.e2e.fixture}
+TXT
+cat > "$WORK/normal.txt" << 'TXT'
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #4 Window{3c4d5e6 u0 org.ferrobase.e2e.fixture/org.ferrobase.e2e.fixture.MainActivity}:
+    mDisplayId=0 rootTaskId=12 mSession=Session{77a1b2c 4321:u0a190} mOwnerUid=10190 showForAllUsers=false
+  mCurrentFocus=Window{3c4d5e6 u0 org.ferrobase.e2e.fixture/org.ferrobase.e2e.fixture.MainActivity}
+  mFocusedApp=ActivityRecord{9f8e7d6 u0 org.ferrobase.e2e.fixture/.MainActivity t12}
+TXT
+# The recorded logcat line of the ANR of the NB-1 run: an ANR line outside a window entry does not count.
+cat > "$WORK/logcat.txt" << 'TXT'
+12-23 05:39:12.345   581   601 E ActivityManager: ANR in com.android.systemui
+E/ActivityManager(  581): ANR in com.android.systemui
+TXT
+out=$(system_dialog_parse < "$WORK/anr.txt")
+check "system_dialog_parse of one ANR gives its title ($out)" \
+    "$([ "$out" = 'Application Not Responding: com.android.systemui' ] && echo 0)"
+out=$(system_dialog_parse < "$WORK/two.txt" | sort)
+want=$(printf '%s\n' 'Application Not Responding: com.android.systemui' \
+    'Application Not Responding: org.ferrobase.e2e.fixture' | sort)
+check "system_dialog_parse of two ANRs gives the set of both ($(tr '\n' ',' <<< "$out"))" \
+    "$([ "$out" = "$want" ] && echo 0)"
+out=$(system_dialog_parse < "$WORK/crash.txt" | sort)
+want=$(printf '%s\n' 'Application Error: com.google.android.gms' 'Application Error: org.ferrobase.e2e.fixture' | sort)
+check "system_dialog_parse of two crash dialogs gives the set of both ($(tr '\n' ',' <<< "$out"))" \
+    "$([ "$out" = "$want" ] && echo 0)"
+out=$(system_dialog_parse < "$WORK/normal.txt")
+check "system_dialog_parse of a list with no dialog gives nothing ($out)" "$([ -z "$out" ] && echo 0)"
+out=$(system_dialog_parse < "$WORK/logcat.txt")
+check "system_dialog_parse of a logcat ANR line gives nothing ($out)" "$([ -z "$out" ] && echo 0)"
+
+# --- device_gate and device_dialog_check: the load is below the limit; the window list is a fixture.
+load_read() { echo 1; }
+RUN="$WORK/run"
+mkdir -p "$RUN"
+DEVICE=emulator-5554
+RESULT="$RUN/result.txt"
+dialog() { # dialog <fixture or -fail> <gate|check> <label>: runs the gate in a subshell; sets code, out, err
+    local fixture=$1 gate=$2 label=$3
+    : > "$RESULT"
+    code=0
+    (
+        if [ "$fixture" = -fail ]; then
+            system_dialog_windows() { return 1; }
+        else
+            system_dialog_windows() { cat "$WORK/$fixture"; }
+        fi
+        if [ "$gate" = gate ]; then
+            device_gate "$label"
+        else
+            device_dialog_check "$label"
+        fi
+    ) > "$WORK/out" 2> "$WORK/err" || code=$?
+    out=$(cat "$WORK/out")
+    err=$(cat "$WORK/err")
+}
+
+dialog anr.txt gate flow-x
+check "device_gate with an ANR on the screen exits 1 ($code)" "$([ "$code" = 1 ] && echo 0)"
+check "its error names flow-x, the dialog and that the run does not dismiss it ($err)" \
+    "$([[ "$err" == *flow-x* ]] && [[ "$err" == *'"Application Not Responding: com.android.systemui"'* ]] \
+        && [[ "$err" == *'does not dismiss'* ]] && [[ "$err" == *"$DEVICE"* ]] && echo 0)"
+check "the result has the FAIL line ($(cat "$RESULT"))" \
+    "$([ "$(cat "$RESULT")" = '  FAIL flow-x: a system dialog covers the screen: "Application Not Responding: com.android.systemui"; the run stops' ] && echo 0)"
+check "the window list is in \$RUN/windows-flow-x.txt" "$(cmp -s "$WORK/anr.txt" "$RUN/windows-flow-x.txt" && echo 0)"
+check "the error names the window list file" "$([[ "$err" == *"$RUN/windows-flow-x.txt"* ]] && echo 0)"
+
+dialog crash.txt check 'ota-1 smoke'
+check "device_dialog_check with a crash dialog exits 1 ($code)" "$([ "$code" = 1 ] && echo 0)"
+check "its error names both dialogs ($err)" \
+    "$([[ "$err" == *'"Application Error: com.google.android.gms"'* ]] \
+        && [[ "$err" == *'"Application Error: org.ferrobase.e2e.fixture"'* ]] && echo 0)"
+check "a label with a space gives a file-safe name (windows-ota-1_smoke.txt)" \
+    "$(cmp -s "$WORK/crash.txt" "$RUN/windows-ota-1_smoke.txt" && echo 0)"
+
+dialog normal.txt gate flow-n
+check "device_gate with no dialog exits 0 with no output ($code, '$out$err')" \
+    "$([ "$code" = 0 ] && [ -z "$out$err" ] && [ ! -s "$RESULT" ] && [ ! -e "$RUN/windows-flow-n.txt" ] && echo 0)"
+
+dialog -fail gate flow-f
+check "device_gate with an unreadable window list exits 1 ($code)" "$([ "$code" = 1 ] && echo 0)"
+check "its error says that it cannot read the windows ($err)" \
+    "$([[ "$err" == *'cannot read the windows'* ]] && [[ "$err" == *flow-f* ]] && echo 0)"
+
+load_read() { return 1; }
+dialog normal.txt gate flow-l
+check "device_gate with an unreadable load exits 1 ($code, $err)" \
+    "$([ "$code" = 1 ] && [[ "$err" == *'1-min load'* ]] && echo 0)"
+load_read() { echo 1; }
+
+# --- the platform readers: iOS prints nothing; Android asks adb (a stub) for the window list of $DEVICE. The
+# platform files set their paths from HERE, so HERE is the work dir there and LIB is this directory.
+LIB=$HERE
+code=0
+out=$(
+    HERE=$WORK
+    # shellcheck source=SCRIPTDIR/ios.sh
+    source "$LIB/ios.sh" || exit 9
+    device_gate flow-y 2>&1
+) || code=$?
+check "on iOS device_gate exits 0 with no output ($code, '$out')" "$([ "$code" = 0 ] && [ -z "$out" ] && echo 0)"
+
+cat > "$WORK/adb" << 'SH'
+#!/bin/sh
+echo "adb $*"
+SH
+chmod +x "$WORK/adb"
+out=$(
+    HERE=$WORK
+    APP_ID=org.ferrobase.e2e.fixture
+    # shellcheck source=SCRIPTDIR/android.sh
+    source "$LIB/android.sh" || exit 9
+    ADB=$WORK/adb
+    system_dialog_windows
+)
+check "on Android system_dialog_windows asks adb of the device for its windows ($out)" \
+    "$([ "$out" = 'adb -s emulator-5554 shell dumpsys window windows' ] && echo 0)"
 
 if [ "$FAILED" != 0 ]; then
     echo "device-gate-test: $PASSED checks ok, $FAILED failed"

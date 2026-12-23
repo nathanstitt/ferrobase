@@ -83,3 +83,41 @@ load_gate() {
     done
     [ "$pauses" = 0 ] || echo "load gate ($label): 1-min load $load < $max, go on after $((pauses * LOAD_GATE_POLL)) s"
 }
+
+# system_dialog_parse: reads a window list (`dumpsys window windows`) on stdin and prints each distinct title of a
+# system dialog window, one a line: `Application Not Responding: <process>` (AOSP AppNotRespondingDialog) or
+# `Application Error: <process>` (AppErrorDialog, "keeps stopping"). The titles are not localized. Only a window
+# entry `Window{<hash> u<user> <title>}` counts (a `Window #` line or `mCurrentFocus=`), not a logcat `ANR in` line.
+system_dialog_parse() {
+    grep -oE 'Window\{[0-9a-f]+ u[0-9]+ (Application Not Responding|Application Error): [^} ]+' \
+        | sed -E 's/^Window\{[0-9a-f]+ u[0-9]+ //' | sort -u
+}
+
+# device_dialog_check <label>: stops the run (exit 1) when a system dialog covers the screen of $DEVICE, or when its
+# window list cannot be read. Every flow after such a dialog fails, so going on would give a false result. The run
+# does not dismiss the dialog: the saved window list ($RUN/windows-<label>.txt) and the screen show what it was.
+# The FAIL line goes to $RESULT when it is set. Never call it in a subshell: its exit must stop the runner (whose
+# EXIT trap then cleans up as always).
+device_dialog_check() {
+    local label=$1 windows titles file quoted
+    if ! windows=$(system_dialog_windows); then
+        echo "error: $label: cannot read the windows of $DEVICE. The run stops." >&2
+        [ -z "${RESULT:-}" ] || echo "  FAIL $label: cannot read the windows of the device; the run stops" >> "$RESULT"
+        exit 1
+    fi
+    titles=$(printf '%s\n' "$windows" | system_dialog_parse)
+    [ -n "$titles" ] || return 0
+    file="$RUN/windows-$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' _).txt"
+    printf '%s\n' "$windows" > "$file"
+    quoted=$(printf '%s\n' "$titles" | sed 's/.*/"&"/' | paste -sd , - | sed 's/,/, /g')
+    echo "error: $label: a system dialog covers the screen of $DEVICE: $quoted. The run does not dismiss it. The window list is in $file. The run stops." >&2
+    [ -z "${RESULT:-}" ] || echo "  FAIL $label: a system dialog covers the screen: $quoted; the run stops" >> "$RESULT"
+    exit 1
+}
+
+# device_gate <label>: the gate before a device step that is not a boot: the load gate, then the system dialog check.
+# Exits 1 when either stops the run. Never call it in a subshell.
+device_gate() {
+    load_gate "$1" || exit 1
+    device_dialog_check "$1"
+}
