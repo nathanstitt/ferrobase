@@ -362,3 +362,27 @@ fn types_remove_only_their_own_declaration_file() {
     types_stdout(app.path());
     assert!(!app.path().join("packages/notes/ferrobase-optional.d.ts").exists(), "the twin: our file goes");
 }
+
+/// The shell recipe of the README: the root `tsconfig.json` sets no `paths` and extends `tsconfig.base.json`, then the
+/// generated `tsconfig.ferrobase.json`. After the peer `cal` is removed, the next run drops its paths: the generated paths
+/// never come back as the app's own paths.
+#[test]
+fn types_drop_the_paths_of_a_removed_peer_when_the_root_loads_the_generated_file() {
+    let app = imports_app(NOTES_EXPORTS, true);
+    types_stdout(app.path());
+    assert!(paths_of(app.path(), "").contains_key("@t/cal/api"));
+
+    write(app.path(), "tsconfig.base.json", "{ \"compilerOptions\": { \"paths\": { \"~/*\": [\"./*\"] } } }\n");
+    write(app.path(), "tsconfig.json", "{ \"extends\": [\"./tsconfig.base.json\", \"./tsconfig.ferrobase.json\"] }\n");
+    types_stdout(app.path());
+    assert_eq!(keys(&paths_of(app.path(), "")), set(&["~/*", "@t/cal/api"]));
+
+    std::fs::remove_dir_all(app.path().join("packages/cal")).unwrap();
+    types_stdout(app.path());
+    let shell = paths_of(app.path(), "");
+    assert_eq!(keys(&shell), set(&["~/*"]), "{shell:?}");
+    assert_eq!(shell["~/*"], serde_json::json!(["./*"]));
+    let extra = paths_of(app.path(), "packages/extra");
+    assert!(!extra.contains_key("@t/cal/api"), "{extra:?}");
+    assert_eq!(extra["~/*"], serde_json::json!(["../../*"]));
+}
