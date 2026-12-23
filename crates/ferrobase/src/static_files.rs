@@ -172,13 +172,22 @@ const MAX_DROPPED_ENTRY_CHARS: usize = 120;
 
 /// The origins of `packages` in their order, each checked again as a strict origin (ruling C8). A stored manifest
 /// reads its list with no check, so no text enters the header before this check. A bad entry is dropped with the
-/// warn line `package_connect_src_dropped`, and the other origins stay.
+/// warn line `package_connect_src_dropped`, and the other origins stay. The read has no count check either, so at
+/// most `MAX_CONNECT_SRC` checked origins of one package join; the excess is dropped with one warn line
+/// `package_connect_src_excess`.
 fn checked_package_origins(packages: &[PackageConnect]) -> Vec<String> {
+    let max = ferrobase_packages::manifest::MAX_CONNECT_SRC;
     let mut origins = Vec::new();
     for package in packages {
+        let mut taken = 0;
+        let mut excess = 0;
         for entry in &package.origins {
             match ferrobase_js::pages::web_origin(entry, &ferrobase_packages::manifest::CONNECT_SCHEMES) {
-                Some(origin) => origins.push(origin),
+                Some(_) if taken == max => excess += 1,
+                Some(origin) => {
+                    taken += 1;
+                    origins.push(origin);
+                }
                 None => {
                     let shown = match entry.char_indices().nth(MAX_DROPPED_ENTRY_CHARS) {
                         Some((end, _)) => format!("{}...", &entry[..end]),
@@ -193,6 +202,15 @@ fn checked_package_origins(packages: &[PackageConnect]) -> Vec<String> {
                     );
                 }
             }
+        }
+        if excess > 0 {
+            tracing::warn!(
+                event = "package_connect_src_excess",
+                package = %package.package,
+                dropped = excess,
+                "package_connect_src_excess: csp.connectSrc of the package {} has more than {max} origins, so {excess} are not in connect-src",
+                package.package
+            );
         }
     }
     origins
@@ -1089,6 +1107,30 @@ mod tests {
         assert_eq!(lines[1].field("package"), Some("crm"));
         let clipped = lines[1].field("entry").unwrap();
         assert!(clipped.len() < 200 && clipped.ends_with("..."), "{clipped}");
+    }
+
+    /// A stored manifest reads its list with no count check, so the join takes at most `MAX_CONNECT_SRC` checked
+    /// origins of one package, in their order. The excess is dropped with one warn line that names the package, and
+    /// the origins of the next package still join.
+    #[test]
+    fn at_most_max_connect_src_origins_of_one_package_join_connect_src() {
+        let max = ferrobase_packages::manifest::MAX_CONNECT_SRC;
+        let settings = settings_with_csp("{}");
+        let many: Vec<String> = (0..max + 3).map(|index| format!("https://o{index}.example")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let packages = [connect("notes", &many), connect("crm", &["https://crm.example"])];
+        let log = ferrobase_testlog::Capturing::start();
+        let headers = html_headers(&settings, &[], &packages).unwrap();
+        let lines: Vec<_> = log.all().into_iter().filter(|event| event.field("event") == Some("package_connect_src_excess")).collect();
+        let policy = std::str::from_utf8(value_of(&headers, &header::CONTENT_SECURITY_POLICY).unwrap()).unwrap();
+        let connect_src = policy.split("; ").find(|part| part.starts_with("connect-src ")).unwrap();
+        let mut expected = vec!["connect-src".to_string(), "'self'".to_string(), "wss://app.example.test".to_string()];
+        expected.extend((0..max).map(|index| format!("https://o{index}.example")));
+        expected.push("https://crm.example".to_string());
+        assert_eq!(connect_src, expected.join(" "));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, tracing::Level::WARN);
+        assert_eq!(lines[0].field("package"), Some("notes"));
     }
 
     /// With no package origin, the policy is the one of `http.csp` alone.

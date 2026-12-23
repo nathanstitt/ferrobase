@@ -345,3 +345,24 @@ fn a_function_that_answers_any_for_each_input_changes_no_other_path() {
         assert_eq!(reply.header("x-frame-options"), None, "{path}");
     }
 }
+
+/// Plan G73 with G11: the `csp.connectSrc` origin of the package that frames a page is in `connect-src` of that page
+/// and of `/a`, byte for byte; only `frame-ancestors` differs.
+#[test]
+fn a_package_connect_src_origin_is_in_the_framed_page_and_in_each_other_page() {
+    let app = example_with_forms();
+    std::fs::write(
+        app.path().join("packages/forms/manifest.ts"),
+        "export default { name: 'forms', version: '1.0.0', description: 'Test package forms', peerVersions: { ferrobase: '*' }, csp: { connectSrc: ['https://api.example'] } }\n",
+    )
+    .unwrap();
+    let served = Served::start(app);
+    put_form(served.server(), "listed", serde_json::json!(["https://a.example"]));
+    let (framed, plain) = (navigate(served.server(), "/p/forms/listed"), navigate(served.server(), "/a"));
+    let connect_src =
+        |reply: &Reply| csp(reply).split("; ").find(|part| part.starts_with("connect-src ")).expect("connect-src").to_string();
+    assert!(connect_src(&framed).split(' ').any(|source| source == "https://api.example"), "{}", csp(&framed));
+    assert_eq!(connect_src(&framed), connect_src(&plain));
+    assert_eq!(frame_sources(csp(&framed)), "https://a.example");
+    assert_eq!(frame_sources(csp(&plain)), "'none'");
+}
