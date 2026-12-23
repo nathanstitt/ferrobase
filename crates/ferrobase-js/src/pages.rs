@@ -20,13 +20,14 @@ use crate::trace::{Outcome, record_end, route_span};
 
 impl Pool {
     /// The page pattern of `pages.frameAncestors` that `path` (a page path, as the request has it) matches in the
-    /// table of page patterns of the current generation (`RouteTable::find` with `GET`), or `None`. The match holds
-    /// the generation until `frame_ancestors` takes a place, as `find_route` does.
+    /// table of page patterns of the current generation (`RouteTable::find` with `GET`), or `None`. Each literal
+    /// segment of the pattern must also be the raw segment of `path`, byte for byte (`literals_match_raw`); a parameter
+    /// stays decoded. The match holds the generation until `frame_ancestors` takes a place, as `find_route` does.
     #[must_use]
     pub fn find_frame(&self, path: &str) -> Option<RouteMatch> {
         let hold = Arc::new(self.hold_current());
         match hold.registrations().frames.find("GET", path) {
-            RouteLookup::Found(mut found) => {
+            RouteLookup::Found(mut found) if found.entry.pattern.literals_match_raw(path) => {
                 found.hold = Some(hold);
                 Some(found)
             }

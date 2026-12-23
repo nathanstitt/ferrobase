@@ -348,3 +348,15 @@ fn a_path_with_no_pattern_finds_none() {
     assert!(server.pool.find_frame("/p/forms/x/y").is_none(), "a sub-path does not match");
     assert!(server.pool.find_frame("/p/forms/x").is_some(), "the twin: the pattern matches");
 }
+
+/// Ruling C12: the client router compares raw paths, so a literal segment matches only its own bytes. A percent form of
+/// a literal is another screen of the client (a sign-in, say), and it keeps `'none'`; a parameter is still decoded.
+#[test]
+fn a_percent_form_of_a_literal_segment_finds_none() {
+    let server = server(FORMS);
+    assert!(server.pool.find_frame("/p/%66orms/x").is_none(), "an encoded literal of the second segment");
+    assert!(server.pool.find_frame("/%70/forms/x").is_none(), "an encoded literal of the first segment");
+    let Some(found) = server.pool.find_frame("/p/forms/%78") else { panic!("a percent form of a parameter matches") };
+    assert_eq!(found.params.get("token").map(String::as_str), Some("x"), "the parameter is decoded");
+    assert!(server.pool.find_frame("/p/forms/x/").is_some(), "the twin: a trailing `/` is dropped, as before");
+}

@@ -331,8 +331,20 @@ fn a_function_that_answers_any_for_each_input_changes_no_other_path() {
     let base_csp = csp(&base).to_string();
     assert_eq!(frame_sources(&base_csp), "'none'");
     let accept = ("Accept", "text/html,application/xhtml+xml,*/*;q=0.8");
-    let html =
-        ["/", "/index.html", "/a", "/p", "/p/forms", "/p/forms/x/y", "/p/forms/x/y/z", "/P/forms/x", "/p/Forms/x", "/p/forms/static.html"];
+    let html = [
+        "/",
+        "/index.html",
+        "/a",
+        "/p",
+        "/p/forms",
+        "/p/forms/x/y",
+        "/p/forms/x/y/z",
+        "/P/forms/x",
+        "/p/Forms/x",
+        "/p/forms/static.html",
+        "/p/%66orms/open",
+        "/%70/forms/open",
+    ];
     for path in html {
         for method in ["GET", "HEAD"] {
             let reply = request(server, method, path, &[accept]);

@@ -147,6 +147,23 @@ impl RoutePattern {
             _ => None,
         }
     }
+
+    /// True when each literal segment of the pattern is, byte for byte, the segment at its place in `path` (the raw
+    /// request path, with its percent forms, split as `RouteTable::find` splits it). A page frame match needs it: the
+    /// client router compares raw paths, so `/p/%66orms/x` is another screen than `/p/forms/x` (ruling C12).
+    #[must_use]
+    pub fn literals_match_raw(&self, path: &str) -> bool {
+        let path = path.strip_prefix('/').unwrap_or(path);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let mut raw = path.split('/').filter(|_| !path.is_empty());
+        self.segments.iter().all(|segment| {
+            let part = raw.next();
+            match segment {
+                Segment::Literal(text) => part == Some(text.as_str()),
+                Segment::Param(_) | Segment::Rest(_) => true,
+            }
+        })
+    }
 }
 
 /// A parameter name that no earlier segment has; `names` gets it.
