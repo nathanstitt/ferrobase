@@ -354,9 +354,12 @@ declare module 'ferrobase:server' {
          *
          * A filter that is not a plain object (such as a string), or a filter field of a wrong type, throws a `TypeError`
          * (no code); `undefined` and `null` are no filter. An unknown field or a bad value throws
-         * `invalid_request`. Other codes: `forbidden` (no manager or superuser, or an API token caller), `rate_limited`
-         * (600 calls in 5 minutes for each user), `session_ended` (the caller's session ended), `server_busy`, and
-         * `unavailable_here` (a public route with no caller, or a server with no auth service).
+         * `invalid_request`. Other codes: `forbidden` (no manager or superuser, an API token caller, or a session that is
+         * not a sign-in or an impersonation session), `rate_limited` (600 calls in 5 minutes for each user),
+         * `session_ended` (the caller's session ended), `server_busy` (the caller could not be read again, or the server is
+         * stopping), `limit_exceeded` (past the cap of reads in flight in one call), `server_error` (a server fault; the log
+         * has the cause), and `unavailable_here` (a public route with no caller, a `ctx.auth` kept and called in a call
+         * that has no caller, or a server with no auth service).
          */
         events(filter?: EventFilter): Promise<EventPage>
     }

@@ -89,7 +89,7 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
 - **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code, provider secret and app password, and the TLS certificates and the ACME account (see "TLS"), and ends each session. A master key rotation also deletes each app password.
 - **App passwords:** a password of one user for one device, for a client that can send only HTTP Basic (a CalDAV, CardDAV or mail client). See "App passwords" below.
-- **The audit log:** each auth event is a row of `_auth_events`. A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role in `auth.managerRoles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another user did the act or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
+- **The audit log:** each auth event is a row of `_auth_events`. A user reads the own events (R11). R48 (`auth.admin.events` of the client) and `ctx.auth.events` of server code take the filters `user`, `event`, `since`, `until`, `before` and `limit`. A superuser reads each event. A manager (a role that is in `auth.managerRoles` and in `auth.roles`) reads the manager view: the own events and the events of the users that the manager may act on (no superuser, a role strictly below the own role), of the kinds of `MANAGER_EVENTS`, with only the listed detail keys. A manager does not see a row of a superuser time. The address, the browser, the session and the token of a row are blank when another actor did the act (another user, or the CLI, whose actor is `cli`) or when it was an impersonation. A `user` outside the view gives an empty page. Each other caller gets `forbidden`. Spec section 23.1 has the rules.
 - **An older data directory:** a data directory whose `_auth_events` table has no `subject_superuser` or `impersonation` column does not start (`storage`). There is no upgrade path: start with a new data directory.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage({ platform: Platform.OS })` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
@@ -4680,6 +4680,8 @@ export const addNote = rpc.define('notes.add', async (args: { title: string }, c
 
 `ctx.auth.events(filter)` reads a page of the audit log for the caller. It is in the `ctx` of a route call with a caller and of a function of `rpc.define`. The filter is `{ user?, event?, since?, until?, before?, limit? }`, with the checks of R48, and the answer is `{ events, next }`, as R48 gives it. A superuser reads each event; a manager reads the manager view (see "Auth"). An impersonation caller reads as the user that it acts as. `ctx.admin` has no read of the log: the call never reads with full authority.
 
+The `ctx` of a job, a hook, an `after` hook, cron, a seed, a migration step, a listener or a channel rule has no `ctx.auth`, so a call of `ctx.auth.events` there is a JS `TypeError`. The server checks the call that sends the request, not the `ctx` that the function came from: a `ctx.auth` kept from a route or rpc call and called in a call that has no caller throws `unavailable_here`. So does a call in a public route with no caller, and a call when the server has no auth service.
+
 ```ts
 import { rpc } from 'ferrobase:server'
 
@@ -4691,13 +4693,14 @@ export const signIns = rpc.define('notes.signIns', async (args: { user: string }
 
 | Code | When |
 |---|---|
-| `unavailable_here` | A public route with no caller, a job, `after`, cron, a hook, a seed, a migration step, a listener, a function rule of a channel, or a server with no auth service |
+| `unavailable_here` | A public route with no caller, a call that has no caller (a `ctx.auth` kept from a route or rpc call), or a server with no auth service |
 | `invalid_request` | An unknown filter field or a bad value (a filter field of a wrong type throws a `TypeError`) |
-| `forbidden` | The caller is no superuser or manager, is disabled, or is an API token (also of a superuser) |
+| `forbidden` | The caller is no superuser or manager, is disabled, is an API token (also of a superuser), or has another kind of session than a sign-in or an impersonation session |
 | `rate_limited` | More than 600 calls in 5 minutes for one user (class G, by user id) |
 | `session_ended` | The session of the caller ended |
-| `server_busy` | The caller could not be read again; send the call again |
-| `limit_exceeded` | The call has too many reads of the log and fetches in flight |
+| `server_busy` | The caller could not be read again, or the server is stopping; send the call again |
+| `limit_exceeded` | The call has too many reads of the log and fetches in flight (past the cap of reads in flight in one call) |
+| `server_error` | A fault of the server; the log has the cause |
 
 `channels.define(name, options)` registers a channel (see "Channels" in "Sync protocol"). Like `rpc.define`, it works only while the entry module loads. `channels.publish(channel, data)` sends a message of server code to the subscribers of a channel of its own package.
 
