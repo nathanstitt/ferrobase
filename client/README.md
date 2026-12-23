@@ -240,6 +240,43 @@ routes.post('/submit', async (_request, ctx) => {
 - A route cannot set a cookie whose name starts with `__Host-fb_` (the cookies of 1c): the server drops that `Set-Cookie`. The buffer cap for waiting bodies is `--route-calls` times `--route-body-limit-mb`; with large values it is no cap.
 - A route call acts for its caller during the whole call: before each write, each `begin` and each commit, the server checks the session again. An ended session, a disabled user, or a role that changed gives `session_ended` (401). A call that outlives its access token (10 min) refuses later writes.
 
+### Pages in a frame of another site
+
+By default, no other site can show a page of the app in a frame (`frame-ancestors 'none'`, `X-Frame-Options: DENY`). `pages.frameAncestors(pattern, fn)` lets the origins that `fn` gives frame the page documents whose path matches `pattern`. It works only while the entry module loads. The example app lets a site frame the form `/p/forms/:token`:
+
+```ts
+// server/index.ts: the origins that may frame the form page of a token, else none.
+pages.frameAncestors('/p/forms/:token', async ({ params }) => (await kv.get<'any' | string[]>(`embed:${params.token}`)) ?? 'none')
+
+// server/routes.ts: a signed-in user stores the origins of a token. The first user that sets a token owns it.
+routes.post('/embeds', async (request, ctx) => {
+    // … check the body: { token, origins: 'any' | string[] } …
+    const claimed = await kv.set(`embed-owner:${token}`, ctx.user.id, { ifAbsent: true })
+    if (!claimed && (await kv.get<string>(`embed-owner:${token}`)) !== ctx.user.id) {
+        return Response.json({ error: { code: 'not_owner', message: 'another user owns this token' } }, { status: 403 })
+    }
+    await kv.set(`embed:${token}`, origins)
+    return Response.json({ token })
+})
+```
+
+```html
+<!-- The page of the other site. -->
+<script src="https://app.example.com/forms-embed.js"></script>
+<script>ferrobaseEmbed(document.getElementById('form'), 'https://app.example.com/p/forms/abc123')</script>
+```
+
+- `fn({ params, path }, ctx)` runs at each load of a matched page, with no user. `ctx` is `{ params, admin: { db } }` (frozen). `ctx.admin.db` has full authority; the imported `db` throws `unavailable_here`. The answer is `'any'`, `'none'` or a list of at most 32 origins (`https://host[:port]`, or `http://` for local development). Use `https` origins in production.
+- Each failure (a throw, a timeout, a bad answer, one bad origin, the server busy) gives `'none'`, and the page still loads. The server replaces only the `frame-ancestors` part of the policy, and removes `X-Frame-Options` only when an origin can frame the page.
+- Each load of a matched page counts in class R, by the client address. At most 4 frame calls run at one time; a load past it gets `'none'`.
+- The page runs signed out in the frame: the browser does not send the session cookie to a frame of another site. Give the page a public route for its data, and limit that route with `ctx.limit`.
+- The policy holds only for the document that the server sent. A page that allows a frame must not link into the rest of the app and must not offer sign-in.
+- Post a message to the host only at its origin: `location.ancestorOrigins[0]`, else the origin of `document.referrer`, never `'*'` (see `example/app/p/forms/[token].tsx`). In Firefox, a host page that sends no referrer gets no messages.
+- In the example, the client picks the token, and the first user that sets it owns it. A real app keeps the owner on its form row, and the server issues the token.
+- `ferrobase dev` refuses a frame of another site (403). Test the frame with `ferrobase serve` or `ferrobase test-server`.
+
+The full rules are in the main README (`../README.md`), "A page in a frame of another site". The manifest field `csp.connectSrc` adds origins that the app can connect to (`connect-src`): see "Packages" in the main README.
+
 ### Tokens and codes
 
 `tokens.sign` and `tokens.verify` make and check a signed text for a public route. Read these limits before you use them:

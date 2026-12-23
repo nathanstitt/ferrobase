@@ -464,6 +464,10 @@ Referrer-Policy: no-referrer
 - This is the main defence for the risk that D9 leaves: a script on the page can use the session while the page is open.
 - The `index.html` of `ferrobase build` (part 5a) has four inline scripts with fixed text (fact B9 of the plan's facts file). At load, the server computes the SHA-256 of each inline script of the built `index.html`, and `script-src` is `'self'` and one `'sha256-…'` value for each.
 
+**A page in a frame (plan G11, `docs/plans/2026-12-23-client-addr-frames-design.md`, F1-F5).** `frame-ancestors` stays `'none'` for each HTML answer, except the SPA fallback of a page path that a pattern of `pages.frameAncestors` matches. For that page, `serve` calls the function of the package at each load, and replaces only the `frame-ancestors` part of the policy with the answer: `*` (`'any'`), a checked list of `http` or `https` origins, or `'none'`. Each other byte of the policy stays the same. `X-Frame-Options: DENY` goes only when the answer lets an origin frame the page; with `'none'` it stays. Each failure (a throw, a timeout, no place, a bad answer, a bad origin, a refused class-R count, more than 4 frame calls at one time) gives `'none'` and `DENY` (fail closed). The main README, "A page in a frame of another site", has the rules.
+
+**`connect-src` of a package (plan G73, F8).** The manifest field `csp.connectSrc` of a package adds origins to `connect-src`. The order is: the base sources, then the sources of `http.csp`, then the origins of each package in the order of the packages; each source is there one time. `http.csp` still cannot change `frame-ancestors`: only `pages.frameAncestors` changes it, and only for a matched page.
+
 ### 11.3 Error codes
 
 | Code | Status | Meaning |
