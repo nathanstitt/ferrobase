@@ -18,10 +18,13 @@ use ferrobase_data::{Authority, CollectionName, Expr, Op, Row, Scalar, Value, te
 use ferrobase_packages::package_data::PackageData;
 use ferrobase_pkg_mailproto::MailInstance;
 use ferrobase_pkg_mailproto::MailSettings;
-use ferrobase_pkg_mailproto::model::SpecialFolder;
+use ferrobase_pkg_mailproto::ids::ClockIds;
+use ferrobase_pkg_mailproto::model::{Direction, SpecialFolder, Verdict};
 use ferrobase_pkg_mailproto::reconcile::{MAX_NAME_SUFFIX, NoFreeName, ReconcileCount, ReconcileReason, email_name, reconcile};
 use ferrobase_pkg_mailproto::route::{Recipient, resolve};
 use ferrobase_pkg_mailproto::store::blob::{RawSource, put_raw};
+use ferrobase_pkg_mailproto::store::deliver::{CopyMeta, CopyOutcome, CopyTarget, QuotaMode, StateTarget, Store, store_copy};
+use ferrobase_pkg_mailproto::store::parse::{ParseLimits, parse_message};
 use ferrobase_pkg_mailproto::test_support::MailHarness;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -35,6 +38,7 @@ const PROFILES: &str = "mailproto/profiles";
 const FOLDERS: &str = "mailproto/folders";
 const THREADS: &str = "mailproto/threads";
 const MESSAGES: &str = "mailproto/messages";
+const STATES: &str = "mailproto/states";
 
 const T0: i64 = 1_800_000_000_000;
 const LIMIT: u64 = 26_214_400;
@@ -602,8 +606,9 @@ async fn wait_requests(inst: &MailInstance, count: u64) {
 }
 
 /// Fix 1 (security T9): a `Route` request that waits behind a run, with a `Changes` request before it in the queue, still
-/// gets the counter repair: the one more run repairs the counters because a `Route` request is in it. The twin is C4: a
-/// run with no `Route` request repairs nothing.
+/// gets the counter repair: the one more run repairs the counters because a `Route` request is in it. That run is the
+/// run of the `Changes` caller, which covers both requests: it repairs although its own caller asked for no repair, and
+/// the `Route` caller gets its answer. The twins: the first run (no `Route` request) repairs nothing, and so does C4.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_request_behind_a_run_repairs_the_counters() {
     let fx = fixture().await;
@@ -628,14 +633,76 @@ async fn a_route_request_behind_a_run_repairs_the_counters() {
     let route = spawn(ReconcileReason::Route);
     wait_requests(&fx.inst, 3).await;
     held.release.send(()).expect("the release");
-    for call in [first, changes] {
-        tokio::time::timeout(HANG_GUARD, call).await.expect("the call ends").expect("no panic").expect("the run");
-    }
+    let first = tokio::time::timeout(HANG_GUARD, first).await.expect("the first call ends").expect("no panic").expect("the run");
+    assert_eq!(first.counters, 0, "the twin: the first run had no Route request: {first:?}");
+    let changes = tokio::time::timeout(HANG_GUARD, changes).await.expect("the call ends").expect("no panic").expect("the run");
+    assert_eq!(changes.counters, 1, "the run of the Changes caller repairs the counters for the Route request: {changes:?}");
     let count = tokio::time::timeout(HANG_GUARD, route).await.expect("the call ends").expect("no panic").expect("the run");
-    assert_eq!(count.counters, 1, "{count:?}");
+    assert_eq!(count.counters, 1, "the Route caller gets the answer of that run: {count:?}");
     let mailbox = fx.system().get(MAILBOXES, &help).expect("the read").expect("the mailbox");
     assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (0, 0));
     assert_eq!(held.runs.load(Ordering::SeqCst), 2, "one more run for the two requests");
+}
+
+/// Drafts are shared by the members of a mailbox, so no run deletes a draft, also a draft of an author who left. The
+/// draft of bob, who left the shared mailbox, stays with its state row after a `Start` run and an `Hourly` run, its bytes
+/// stay in the counters, and ann, a writer of the mailbox, reads the message and its state row. The twin: before bob
+/// leaves, the same reads give the same rows.
+#[tokio::test]
+async fn the_draft_of_an_author_who_left_stays() {
+    let fx = fixture().await;
+    let support = test_id("box-drafts");
+    fx.insert(MAILBOXES, &[("id", text(&support)), ("kind", text("shared")), ("name", text("drafts"))]);
+    for (name, user, role) in [("ann", &fx.ann, "owner"), ("bob", &fx.bob, "member")] {
+        let id = test_id(&format!("dm-{name}"));
+        fx.insert(MEMBERS, &[("id", text(&id)), ("mailbox", text(&support)), ("user", text(user)), ("role", text(role))]);
+    }
+    fx.run(ReconcileReason::Start).await;
+
+    let raw = b"Message-ID: <d-bob@x>\r\nFrom: Bob <bob@corp.test>\r\nSubject: draft\r\n\r\nthe text\r\n";
+    let files = fx.h.cx().files().expect("the files service");
+    let blob = put_raw(&files, None, RawSource::Bytes(Bytes::from_static(raw)), LIMIT).await.expect("the blob");
+    let draft = test_id("d-bob");
+    let meta = CopyMeta {
+        id: draft.clone(),
+        direction: Direction::Draft,
+        verdict: Verdict::Accept,
+        score: 0.0,
+        reasons: Vec::new(),
+        auth: None,
+        envelope_from: None,
+        sent_by: Some(fx.bob.clone()),
+        received_at: T0,
+        quota: QuotaMode::Grace,
+    };
+    let target = CopyTarget {
+        mailbox: support.clone(),
+        delivered_to: None,
+        state: StateTarget { folder: SpecialFolder::Drafts, seen: true, flagged: false },
+    };
+    let (system, ids) = (fx.system(), ClockIds::new(fx.h.cx().clock()));
+    let store = Store { data: &system, files: &files, settings: &fx.settings, ids: &ids };
+    let limits = ParseLimits { max_parts: 256, max_text_bytes: 1 << 20, max_message_bytes: 26_214_400 };
+    let outcome = store_copy(store, &blob, &parse_message(raw, &limits), &target, &meta, &[]).expect("the draft");
+    assert!(matches!(&outcome, CopyOutcome::Stored { message, .. } if *message == draft), "{outcome:?}");
+    let size = i64::try_from(blob.size).expect("a small blob");
+
+    let writer_reads = |label: &str| {
+        let ann = fx.h.as_user(&fx.ann);
+        assert!(ann.get(MESSAGES, &draft).expect("the read").is_some(), "{label}: ann reads the draft");
+        let states = ann.find(STATES, Some(&eq("message", &draft)), &[], None).expect("the states");
+        assert_eq!(states.len(), 1, "{label}: ann reads the state row of the draft");
+        let mailbox = fx.system().get(MAILBOXES, &support).expect("the read").expect("the mailbox");
+        assert_eq!((int_of(&mailbox, "used_bytes"), int_of(&mailbox, "message_count")), (size, 1), "{label}: the counters");
+    };
+    writer_reads("the twin, before bob leaves");
+
+    let member = fx.system().get(MEMBERS, &test_id("dm-bob")).expect("the read").expect("the member row of bob");
+    fx.system().delete(MEMBERS, &test_id("dm-bob"), Some(int_of(&member, "_version"))).expect("bob leaves");
+    fx.run(ReconcileReason::Start).await;
+    fx.run(ReconcileReason::Hourly).await;
+    assert!(fx.system().get(MESSAGES, &draft).expect("the read").is_some(), "the draft of bob stays");
+    writer_reads("after bob left and a Start and an Hourly run");
 }
 
 /// Fix 2: an `email_name` that a manager set to a reserved name or to a form that the generator never gives (`*`,

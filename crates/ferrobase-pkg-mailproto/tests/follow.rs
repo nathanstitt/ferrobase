@@ -672,7 +672,7 @@ async fn a_failed_start_reconcile_writes_no_cursor() {
 
 /// The names of the collections whose changes a task reads, and the fields of a row that a batch holds.
 const SLIM_COLLECTIONS: [&str; 7] = [STATES, "group_members", DOMAINS, DOMAIN_GROUPS, ADDRESSES, "user_groups", MAILBOXES];
-const SLIM_FIELDS: [&str; 4] = ["user", "thread", "mailbox", "_version"];
+const SLIM_FIELDS: [&str; 3] = ["thread", "mailbox", "_version"];
 
 /// F10 (fix round 2, item 2; security): a message with a large text body is delivered. The batches of `changes()` hold
 /// only the collections that a task reads, with only the fields that the tasks read: no body, no `messages` row. The
