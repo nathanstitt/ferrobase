@@ -186,6 +186,10 @@ pub const LAZY_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 
 /// The most lazy requests that wait for a `hello`, of all ids: the size of the lazy queue of the loop. Each one keeps a
 /// connection open; a request over the limit gets 404 at once.
+///
+/// Any client that passes the guard (same origin, or a listed peer) can keep all places full with random ids. A real
+/// reloaded page then gets 404 at once, as before the hold. Accepted for the dev server (controller ruling,
+/// 2026-12-22).
 pub const MAX_HELD_LAZY: usize = 64;
 
 /// The most lazy requests of one client id that wait for its `hello`. A page asks for its layouts and its route before
@@ -397,16 +401,13 @@ impl Clients {
         0
     }
 
-    /// The end of the wait for `hello` of a socket whose upgrade had the mark `mark`.
+    /// The end of the wait for `hello` of a socket whose upgrade had the mark `mark`. In a test build only
+    /// [`Clients::fire_hello_limit`] ends it, so no test depends on how fast the machine is (review M4 of NB-3).
     async fn hello_limit(&self, mark: u64) {
         #[cfg(feature = "test-support")]
         {
-            let mut fired = self.hello_fired.subscribe();
-            tokio::select! {
-                () = tokio::time::sleep(HELLO_LIMIT) => {}
-                // The sender lives as long as `self`.
-                _ = fired.wait_for(|fired| *fired > mark) => {}
-            }
+            // The sender lives as long as `self`.
+            let _ = self.hello_fired.subscribe().wait_for(|fired| *fired > mark).await;
         }
         #[cfg(not(feature = "test-support"))]
         {
@@ -427,18 +428,23 @@ impl Clients {
     /// - [`PageWait::Joined`]: the page of the id joined, at once or during the wait. Its `Joined` is then in the queue
     ///   of the loop, and each select of the loop takes the events of the sockets before the lazy requests: the loop
     ///   knows the page when it judges the request.
-    /// - [`PageWait::Refused`]: a `hello` of the id was refused; the page reloads with another id.
-    /// - [`PageWait::Limit`]: no `hello` within [`LAZY_HOLD_LIMIT`].
+    /// - [`PageWait::Refused`]: a `hello` of the id was refused during the wait; the page reloads with another id. A
+    ///   `hello` refused before the request came does not end its wait (ruling R3 is of a wait that exists): the
+    ///   request waits for its limit, then gets 404.
+    /// - [`PageWait::Limit`]: no `hello` within [`LAZY_HOLD_LIMIT`] (in a test build: until
+    ///   [`Clients::fire_lazy_hold_limit`]).
     /// - [`PageWait::Full`]: [`MAX_HELD_LAZY_PER_PAGE`] requests of the id, or [`MAX_HELD_LAZY`] in all, wait already.
     /// - [`PageWait::Closed`]: the session ended.
     pub async fn wait_for_page(&self, client: &str) -> PageWait {
         if self.lock_pages().contains_key(client) {
             return PageWait::Joined;
         }
+        // The mark comes before the place: a fire after the count of the place is visible (`until_lazy_held`) is
+        // after the mark, so it ends this wait.
+        let mark = self.lazy_hold_mark();
         let Some(_hold) = Hold::take(self, client) else {
             return PageWait::Full;
         };
-        let mark = self.lazy_hold_mark();
         // The place is taken before the first check: `serve` changes `held` after it inserts the page or refuses the
         // `hello`, and `wait_for` checks the current value first, so no `hello` is missed. The check takes the lock of
         // `pages` under the read lock of `held`; `serve` never changes `held` under the lock of `pages`.
@@ -473,16 +479,13 @@ impl Clients {
         0
     }
 
-    /// The end of the wait of a lazy request that began with the mark `mark`.
+    /// The end of the wait of a lazy request that began with the mark `mark`. In a test build only
+    /// [`Clients::fire_lazy_hold_limit`] ends it, so no test depends on how fast the machine is (review I1 of NB-3).
     async fn lazy_hold_limit(&self, mark: u64) {
         #[cfg(feature = "test-support")]
         {
-            let mut fired = self.lazy_hold_fired.subscribe();
-            tokio::select! {
-                () = tokio::time::sleep(LAZY_HOLD_LIMIT) => {}
-                // The sender lives as long as `self`.
-                _ = fired.wait_for(|fired| *fired > mark) => {}
-            }
+            // The sender lives as long as `self`.
+            let _ = self.lazy_hold_fired.subscribe().wait_for(|fired| *fired > mark).await;
         }
         #[cfg(not(feature = "test-support"))]
         {
@@ -789,6 +792,7 @@ async fn close_with(mut socket: WebSocket, code: u16, reason: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrobase_sync::test_support::HANG_GUARD;
 
     fn state(build: u64) -> PageState {
         PageState { build, error: None, route_errors: BTreeMap::new() }
@@ -808,6 +812,35 @@ mod tests {
         assert_eq!(answer(ClientPlatform::Web, 3), Err(HelloRefused::Reload(5)));
         // No engine of the platform: no bundle of this session can name it.
         assert_eq!(answer(ClientPlatform::Android, 3), Err(HelloRefused::NoEngine));
+    }
+
+    /// The limits of the product: the tests end each wait with a fire, so this is the one check of the values.
+    #[test]
+    fn the_limits_of_the_product_are_5_s_for_a_lazy_request_and_10_s_for_a_hello() {
+        assert_eq!(LAZY_HOLD_LIMIT, std::time::Duration::from_secs(5));
+        assert_eq!(HELLO_LIMIT, std::time::Duration::from_secs(10));
+    }
+
+    fn clients() -> Arc<Clients> {
+        Clients::new("s".into(), Arc::new(SessionSecret::new().unwrap())).0
+    }
+
+    /// Review I1 of NB-3: in a test build only the fire ends a lazy hold, so no test depends on how fast the machine is.
+    /// The paused clock of this runtime goes to the next timer when the runtime has nothing to do: a timer of the hold
+    /// would end it before the hang guard.
+    #[tokio::test(start_paused = true)]
+    async fn in_a_test_build_no_timer_ends_a_lazy_hold() {
+        let clients = clients();
+        let wait = tokio::time::timeout(HANG_GUARD, clients.wait_for_page("0b7f3c4e-2d1a-4c55-9a7e-1f2b3c4d5e6f")).await;
+        assert!(wait.is_err(), "a timer ended the hold: {wait:?}");
+    }
+
+    /// Review M4 of NB-3: in a test build only the fire ends the wait for `hello`.
+    #[tokio::test(start_paused = true)]
+    async fn in_a_test_build_no_timer_ends_the_wait_for_hello() {
+        let clients = clients();
+        let mark = clients.hello_mark();
+        assert!(tokio::time::timeout(HANG_GUARD, clients.hello_limit(mark)).await.is_err(), "a timer ended the wait");
     }
 
     #[test]
