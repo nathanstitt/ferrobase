@@ -83,6 +83,7 @@ mod packages_table;
 mod projection;
 mod raw_sql;
 mod read_fragment;
+mod read_layer;
 mod read_only;
 mod read_plans;
 mod read_scan;

@@ -307,10 +307,6 @@ fn joined(parts: Vec<Sql>, glue: &str) -> Sql {
 /// values of the join, and its other pairs joined by `AND` (empty text for none), with their values.
 pub(crate) struct ExistsParts {
     /// The alias of the `exists` table, `o<N>`.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "no reader outside the test entries until the assembly of a read")
-    )]
     pub(crate) alias: String,
     /// `<prefix>"<table>" AS o<N>`, with ` JOIN <prefix>"<join table>" AS o<N+1> ON <pairs with _other>` for a join step.
     pub(crate) from: Sql,

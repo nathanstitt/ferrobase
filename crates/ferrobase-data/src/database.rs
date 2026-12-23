@@ -6913,6 +6913,84 @@ impl Database {
         .map_err(|error| DbError::from(&error))
     }
 
+    /// One read statement as `user`, for code of the package of `scope`, in one read (one reader, one `BEGIN`): the
+    /// assembly of `pieces` with `values` (`user_read::assemble`), its prepare under the read layer
+    /// (`user_read::prepare_read`) and its rows (`user_read::run_all`, at most [`MAX_SQL_RESULT_BYTES`]). The progress
+    /// handler stops it at the limit of `db.transaction`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the three steps, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_once_for_tests(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        pieces: &[crate::user_read::Piece],
+        values: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, DbError> {
+        self.user_read_once(user, scope, (pieces, values), false)
+    }
+
+    /// As [`Database::read_once_for_tests`], with `user_read::explain` in place of the run: the rows of `EXPLAIN QUERY
+    /// PLAN` (`id`, `parent`, `detail`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::read_once_for_tests`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn explain_once_for_tests(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        pieces: &[crate::user_read::Piece],
+        values: &[SqlValue],
+    ) -> Result<Vec<SqlRow>, DbError> {
+        self.user_read_once(user, scope, (pieces, values), true)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn user_read_once(
+        &self,
+        user: &User,
+        scope: &SqlScope,
+        (pieces, values): (&[crate::user_read::Piece], &[SqlValue]),
+        plan: bool,
+    ) -> Result<Vec<SqlRow>, DbError> {
+        let schema = self.schema();
+        let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
+        self.with_watched_reader(|conn, stopped| {
+            let mut ctx = crate::user_read::ReadContext::new(conn, schema, scope.clone(), user.clone());
+            let statement = match crate::user_read::assemble(pieces, values, &mut ctx) {
+                Ok(statement) => statement,
+                Err(error) => return Ok(Err(error)),
+            };
+            let rows = if plan {
+                crate::user_read::explain(conn, &statement, end, &self.timer, stopped)
+            } else {
+                crate::user_read::prepare_read(conn, &statement, end, &self.timer, stopped)
+                    .and_then(|prepared| crate::user_read::run_all(prepared, crate::raw_sql::MAX_SQL_RESULT_BYTES))
+            };
+            Ok(rows.map_err(RawFailure::into_db_error))
+        })
+        .map_err(|error| DbError::from(&error))?
+    }
+
+    /// Prepares `statement` on a reader under the read layer (`user_read::prepare_read`), with no scan and no assembly,
+    /// and runs nothing: the second and third locks of a read as a user, for a statement built by hand.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of `prepare_read`, as a [`DbError`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prepare_statement_for_tests(&self, statement: crate::user_read::Statement) -> Result<(), DbError> {
+        let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
+        self.with_watched_reader(|conn, stopped| {
+            Ok(crate::user_read::prepare_read(conn, &statement, end, &self.timer, stopped).map(drop).map_err(RawFailure::into_db_error))
+        })
+        .map_err(|error| DbError::from(&error))?
+    }
+
     /// One raw statement of server code, outside a transaction (spec section 6.5), with full authority and under
     /// the authorizer (`crate::raw_sql`). The text is prepared on a reader first: a read-only statement
     /// (`sqlite3_stmt_readonly`) runs there, in the reader's transaction; any other statement runs on the writer as

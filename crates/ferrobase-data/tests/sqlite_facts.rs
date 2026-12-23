@@ -806,6 +806,22 @@ fn the_authorizer_names_the_table_and_the_column_of_an_update() {
     }
 }
 
+/// The read layer of a read as a user (plan user-sql-read, ruling 12) allows `json_each` and `json_tree` over one bound
+/// value by the action that SQLite gives for them: a `Read` of each column of the table-valued function that the
+/// statement names (not its hidden argument column), and no `Function` action.
+#[test]
+fn a_table_valued_json_each_is_a_read_of_json_each() {
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
+    let set = |sql: &str| actions(&conn, sql).into_iter().collect::<std::collections::BTreeSet<String>>();
+    let read = |table: &str, column: &str| format!(r#"Read {{ table_name: "{table}", column_name: "{column}" }}"#);
+    let select = "Select".to_string();
+    assert_eq!(set("SELECT value FROM json_each(?1)"), [select.clone(), read("json_each", "value")].into_iter().collect());
+    assert_eq!(
+        set("SELECT key, value FROM json_tree(?1)"),
+        [select, read("json_tree", "key"), read("json_tree", "value")].into_iter().collect()
+    );
+}
+
 #[test]
 fn sqlite3_stmt_readonly_tells_a_read_from_a_write() {
     let conn = ferrobase_data::connection::open_in_memory().expect("open");

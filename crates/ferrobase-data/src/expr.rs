@@ -327,7 +327,6 @@ pub(crate) enum Truth {
 
 /// The answer of [`Expr::fold_user`]: the value of a condition that reads no row field, or `Row` for one that reads the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "no caller outside the test entries until the assembly of a read"))]
 pub(crate) enum Folded {
     /// The condition reads no row field: its value for the user, the same for each row.
     Known(Truth),
@@ -709,10 +708,6 @@ impl Expr {
     /// The value of the condition for `user` when it reads no row field (three-valued: `Truth::Unknown` stays
     /// unknown), else `Folded::Row`. A condition that `check_shape` refuses is `Row`: its caller keeps it whole, so
     /// the rule fails closed as `to_sql` does.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "no caller outside the test entries until the assembly of a read")
-    )]
     pub(crate) fn fold_user(&self, user: &User) -> Folded {
         if self.row_fields().is_empty() && self.check_shape().is_ok() {
             Folded::Known(self.eval_condition(&Row::new(), user))

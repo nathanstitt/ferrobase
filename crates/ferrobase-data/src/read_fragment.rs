@@ -7,6 +7,8 @@
 //!  FROM main."<table>" AS r WHERE <read rule>)
 //! ```
 //!
+//! The columns of a fragment are `id` and the fields of the collection; it has no `_version` and no `_seq` column.
+//!
 //! The rule parts are the SQL of the rule compiler (`rule_sql.rs`, `Expr::condition_sql`), with two changes, both
 //! answered on the connection of the read (one snapshot) and kept in the [`FragmentCache`] of that read only:
 //!
@@ -153,11 +155,19 @@ impl ReadScope {
         ReadScope { user, params: Params::default(), cache: FragmentCache::default() }
     }
 
-    /// The number of `value` among the values of the read (see [`Params::number`]): a value of the statement shares the
-    /// number of an equal value of a fragment.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside the unit tests until the assembly of a read"))]
+    /// The number of `value` among the values of the statement (see [`Params::number`]): a value of the statement shares
+    /// the number of an equal value of a fragment.
     pub(crate) fn number(&mut self, value: SqlValue) -> usize {
         self.params.number(value)
+    }
+
+    /// Starts the values of the next statement of the read: no value, and no cached fragment text (its numbers are those
+    /// of the statement before). The grant lists and the folded `exists` answers stay: they belong to the snapshot of
+    /// the read, and the next fragments use them with no new statement on the reader. So each statement binds only its
+    /// own values, and the limit of 32,766 values holds for each statement, not for the read.
+    pub(crate) fn next_statement(&mut self) {
+        self.params = Params::default();
+        self.cache.by_collection.clear();
     }
 
     /// The values of the read, in the order of their numbers (`?1` first).
@@ -166,6 +176,7 @@ impl ReadScope {
     }
 
     /// The statements that the fragments of the read ran on the reader (grant reads and folded `exists`).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reads(&self) -> usize {
         self.cache.reads
     }
@@ -818,6 +829,31 @@ mod tests {
         assert!(made.sql.contains(r#"FROM main."t_extras" AS o0"#), "{}", made.sql);
         assert_eq!(made.tables, BTreeSet::from(["t_items".to_string(), "t_extras".to_string()]));
         assert_eq!(made.collections, BTreeSet::from([items(), others()]));
+    }
+
+    /// The next statement of a read binds only its own values: the numbers start again at 1, and the fragment is made
+    /// again with them, from the grant answers of the read (no new statement on the reader).
+    #[test]
+    fn the_next_statement_numbers_its_values_again_and_keeps_the_grants() {
+        let conn = open(&[true; 5]);
+        let mut schema = schema();
+        if let Some(own) = schema.collections.get_mut(&items()) {
+            let me = Operand::User(crate::rule::UserValue::Id);
+            own.rules.read = Some(RowRule::new(exists(vec![("h", Operand::Field("f".into())), ("owner", me)])));
+        }
+        let mut scope = ReadScope::new(user("member", SessionKindValue::User, false));
+        assert_eq!(scope.number(SqlValue::Text("first".into())), 1);
+        fragment(&conn, &schema, &items(), &mut scope).unwrap();
+        let reads = scope.reads();
+        assert!(reads > 0, "the grant is read once");
+        let fragment_values = scope.values()[1..].to_vec();
+        assert!(!fragment_values.is_empty(), "the fragment binds the grant list");
+        scope.next_statement();
+        assert!(scope.values().is_empty());
+        let second = fragment(&conn, &schema, &items(), &mut scope).unwrap();
+        assert_eq!(scope.reads(), reads, "the grant answer of the read is used again");
+        assert_eq!(scope.values(), fragment_values, "only the values of the fragment, from ?1");
+        assert!(second.sql.contains("?1") && !second.sql.contains(&format!("?{}", fragment_values.len() + 1)), "{}", second.sql);
     }
 
     /// Test DDL with `COLLATE NOCASE` text columns: the pairs of the rule path compare by bytes (`COLLATE BINARY`), so
