@@ -1,8 +1,13 @@
 package {{kotlinPackage}}
 
+import androidx.annotation.Keep
+import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.core.Promise
 
 // The Android code of {{Name}}. Each method rejects until it has its code.
+// Only JNI finds this class (by its name), so R8 must keep it.
+@Keep
+@DoNotStrip
 class Hybrid{{Name}} : Hybrid{{Name}}Spec() {
     override val apiVersion: Double = {{apiVersion}}.0
 

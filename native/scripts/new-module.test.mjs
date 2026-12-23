@@ -145,7 +145,10 @@ describe('new-module', () => {
 
         const kotlin = readFileSync(join(native, 'android/src/main/java/com/margelo/nitro/ferrobase/Probe/HybridProbe.kt'), 'utf8')
         assert.match(kotlin, /^package com\.margelo\.nitro\.ferrobase\n/)
-        assert.match(kotlin, /class HybridProbe : HybridProbeSpec\(\) \{/)
+        // R8 can remove a class that only JNI finds by its name.
+        assert.match(kotlin, /^import androidx\.annotation\.Keep$/m)
+        assert.match(kotlin, /^import com\.facebook\.proguard\.annotations\.DoNotStrip$/m)
+        assert.match(kotlin, /^@Keep\n@DoNotStrip\nclass HybridProbe : HybridProbeSpec\(\) \{/m)
         assert.match(kotlin, /"Unsupported: Probe\.example is not implemented"/)
         const swift = readFileSync(join(native, 'ios', 'Probe', 'HybridProbe.swift'), 'utf8')
         assert.match(swift, /class HybridProbe: HybridProbeSpec \{/)
@@ -167,6 +170,15 @@ describe('new-module', () => {
         for (const path of added.filter((p) => !p.startsWith('native/nitrogen/'))) {
             assert.doesNotMatch(readFileSync(join(repo, path), 'utf8'), /\{\{\w+\}\}/, `${path} has no placeholder left`)
         }
+    })
+
+    test('the cache variable of a getter is not a JS reserved word', () => {
+        generate('Delete')
+        const index = readFileSync(join(native, 'src', 'index.ts'), 'utf8')
+        assert.match(index, /^let cachedDelete: Delete \| undefined$/m)
+        assert.match(index, /^ {4}cachedDelete \?\?= NitroModules\.createHybridObject<Delete>\('Delete'\)$/m)
+        assert.match(index, /^ {4}return cachedDelete$/m)
+        assert.doesNotMatch(index, /\bdelete\b/)
     })
 
     test('a second module keeps the first and gets its own getter', () => {
