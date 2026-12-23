@@ -8005,7 +8005,10 @@ impl Database {
         // Read before the open: a raise during the open gives the new reader the older number, and it is only closed
         // sooner.
         let current = self.stats.load(std::sync::atomic::Ordering::SeqCst);
-        while let Some(reader) = lock_or_inner(&self.readers).pop() {
+        loop {
+            // The guard of the pool ends at this statement: an old reader is closed outside the lock.
+            let popped = lock_or_inner(&self.readers).pop();
+            let Some(reader) = popped else { break };
             if reader.stats >= current {
                 return Ok(reader);
             }
