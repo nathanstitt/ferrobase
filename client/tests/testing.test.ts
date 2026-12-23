@@ -296,6 +296,19 @@ it('a control call with no control token or a wrong one is refused', async () =>
     expect((await server.signIn()).id).toMatch(/^[0-9A-Z]{26}$/)
 })
 
+it('controlHeaders gives the header of the control token, which another HTTP client sends', async () => {
+    const server = await start()
+    const headers = server.controlHeaders()
+    expect(Object.keys(headers)).toEqual(['x-ferrobase-control'])
+    const answer = await fetch(`${server.url}/_test/clock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ advanceMs: 0 }),
+    })
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).toMatchObject({ now: expect.any(Number) })
+})
+
 it('serve has no /_test/user', async () => {
     const served = await startServe()
     try {

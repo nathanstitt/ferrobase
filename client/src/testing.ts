@@ -37,6 +37,13 @@ export interface TestServer {
     reset(options?: { throttles?: boolean }): Promise<ResetAnswer>
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
+    /**
+     * The header of the control token (`{ [CONTROL_HEADER]: token }`), for a control call that must go through another
+     * HTTP client: `@ferrobase/playwright` posts `/_test/session` through the `request` of a browser context, so that the
+     * cookie of the answer lands in the jar of that context. The token is a secret of the run: do not log it or attach it
+     * to a report. Throws when the ready line had no `controlToken`.
+     */
+    controlHeaders(): Readonly<Record<string, string>>
     readonly jobs: {
         /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
         idle(): Promise<void>
@@ -572,6 +579,10 @@ export async function startServer(options: {
             return current
         },
         fetch: (path, init) => fetch(new URL(path, url), init),
+        controlHeaders() {
+            if (target.token === undefined) throw new Error('the ready line of the server has no controlToken')
+            return { [CONTROL_HEADER]: target.token }
+        },
         jobs: {
             async idle() {
                 await control(target, '/_test/jobs-idle', {})
