@@ -569,6 +569,8 @@ pub(crate) struct SideContext {
 /// Serves `{ op: 'read.cancel', h, read, as: { id } }` of the package `package` (ruling 2 of plan user-sql-read): the
 /// read is a read of this call that `package` began as that user. A read that is not open, a read of another package or
 /// another user, and a read that runs no statement, are not an error: nothing stops. The answer is `{ done: true }`.
+/// The user comes from the text of the request, so it is a second guard only: the limits are the package of the asker
+/// (`package`, from the natives that sent the request) and the call (`context.reads` holds the reads of this call only).
 pub(crate) fn serve_read_cancel(text: &str, package: &ferrobase_data::PackageName, context: &SideContext) -> String {
     let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
         return unavailable_here("a read.cancel request is a JSON object".to_string());

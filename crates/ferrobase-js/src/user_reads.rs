@@ -91,11 +91,25 @@ impl SchemaNames {
 #[derive(Clone, Default)]
 pub(crate) struct ReadCancels(Arc<Mutex<HashMap<u64, ReadCanceller>>>);
 
-/// The cancel of one open read, with the package and the user of the read (as `UserReads::get` checks them).
-#[derive(Clone)]
-struct ReadCanceller {
+/// The package of the code that began a read and the user that it reads as: a request names a read of the call, and only
+/// the same package as the same user reaches it.
+#[derive(Clone, Debug)]
+struct Owner {
     package: PackageName,
     user: UserId,
+}
+
+impl Owner {
+    /// True when `package` began the read as `user`.
+    fn is(&self, package: &PackageName, user: &UserId) -> bool {
+        &self.package == package && &self.user == user
+    }
+}
+
+/// The cancel of one open read, with its owner (as `UserReads::get` checks it).
+#[derive(Clone)]
+struct ReadCanceller {
+    owner: Owner,
     cancel: ReadCancel,
 }
 
@@ -109,7 +123,7 @@ impl ReadCancels {
     /// error: nothing stops.
     pub(crate) fn cancel(&self, read: u64, package: &PackageName, user: &UserId) {
         let found = self.lock().get(&read).cloned();
-        if let Some(found) = found.filter(|found| &found.package == package && &found.user == user) {
+        if let Some(found) = found.filter(|found| found.owner.is(package, user)) {
             found.cancel.cancel();
         }
     }
@@ -118,8 +132,7 @@ impl ReadCancels {
 /// One open read of a call: the handle, the package of the code that began it and the user that it reads as.
 struct OpenRead {
     read: UserRead,
-    package: PackageName,
-    user: UserId,
+    owner: Owner,
 }
 
 /// The open reads of one call (ruling 3). They live in the call loop beside the writer scope; their drop at the end of
@@ -148,9 +161,9 @@ impl UserReads {
     pub(crate) fn add(&mut self, read: UserRead, package: PackageName, user: UserId) -> u64 {
         let number = self.next;
         self.next += 1;
-        let canceller = ReadCanceller { package: package.clone(), user: user.clone(), cancel: read.canceller() };
-        self.cancels.lock().insert(number, canceller);
-        self.open.insert(number, OpenRead { read, package, user });
+        let owner = Owner { package, user };
+        self.cancels.lock().insert(number, ReadCanceller { owner: owner.clone(), cancel: read.canceller() });
+        self.open.insert(number, OpenRead { read, owner });
         number
     }
 
@@ -158,7 +171,7 @@ impl UserReads {
     /// another package or another user holds).
     pub(crate) fn get(&self, number: u64, package: &PackageName, user: &UserId, name: &str) -> Result<&UserRead, DbError> {
         match self.open.get(&number) {
-            Some(open) if &open.package == package && &open.user == user => Ok(&open.read),
+            Some(open) if open.owner.is(package, user) => Ok(&open.read),
             _ => Err(ended(name)),
         }
     }
@@ -184,4 +197,24 @@ fn invalid(message: String) -> DbError {
 /// The refusal of a request on a read that is not open in the call.
 fn ended(name: &str) -> DbError {
     invalid(format!("{name}: the read has ended, or it is not a read of this call"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(name: &str) -> PackageName {
+        PackageName::parse(name).unwrap()
+    }
+
+    /// Only the package that began a read, as the same user, reaches it: another package as the same user, and the same
+    /// package as another user (the user of a `read.cancel` is a text of the request), reach nothing.
+    #[test]
+    fn only_the_same_package_as_the_same_user_owns_a_read() {
+        let owner = Owner { package: package("books"), user: UserId::from("alice") };
+        assert!(owner.is(&package("books"), &UserId::from("alice")));
+        assert!(!owner.is(&package("crm"), &UserId::from("alice")), "another package");
+        assert!(!owner.is(&package("books"), &UserId::from("bob")), "another user");
+        assert!(!owner.is(&package("crm"), &UserId::from("bob")), "another package and another user");
+    }
 }
