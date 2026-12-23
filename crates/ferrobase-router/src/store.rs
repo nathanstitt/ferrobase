@@ -309,6 +309,18 @@ pub fn check_slug(slug: &str) -> Result<(), StoreError> {
 /// One write: it runs on the writer thread with the writer connection.
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
 
+/// B12: the drop of this value at the end of the writer thread writes one `error` line when a panic ends the thread.
+/// The normal end (each sender is gone) writes nothing.
+struct WriterEnd;
+
+impl Drop for WriterEnd {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!("the writer thread of the store ended by a panic; each later write of the store fails");
+        }
+    }
+}
+
 /// The control store. A clone shares the one writer and the one reader.
 #[derive(Clone)]
 pub struct Store {
@@ -334,7 +346,8 @@ impl Store {
         Store::open_file(&root.path().join(STORE_FILE))
     }
 
-    /// Opens or makes the store file `path`. A new file is 0600; a link at `path` is refused.
+    /// Opens or makes the store file `path`. A new file is 0600; a link at `path` is refused. When the writer thread
+    /// ends by a panic, it writes one `error` line ([`WriterEnd`]); each later write gives [`StoreError::Closed`].
     ///
     /// # Errors
     ///
@@ -352,6 +365,7 @@ impl Store {
         reader.execute_batch("PRAGMA busy_timeout = 5000;")?;
         let (sender, receiver) = mpsc::channel::<WriteJob>();
         ferrobase_spawn::thread("router-store").spawn(move || {
+            let _end = WriterEnd;
             while let Ok(job) = receiver.recv() {
                 job(&mut writer);
             }
@@ -488,15 +502,25 @@ impl Store {
         .await
     }
 
-    /// Marks the org `slug` as purged: the status `archived` and `purged = 1`, in one write (ruling 5).
+    /// Marks the org `slug` as purged at `at`: the status `archived` and `purged = 1`, with the event `purged`, in one
+    /// transaction (ruling 5; B6, as [`Store::change_org`]).
     ///
     /// # Errors
     ///
     /// [`StoreError::UnknownOrg`], or a failure of the store.
-    pub async fn set_purged(&self, slug: &str) -> Result<(), StoreError> {
+    pub async fn set_purged(&self, slug: &str, at: i64) -> Result<(), StoreError> {
         let slug = slug.to_owned();
         self.write(move |conn| {
-            one_org(conn.prepare_cached("UPDATE orgs SET status = 'archived', purged = 1 WHERE slug = ?1")?.execute(params![slug])?)
+            // A dropped transaction rolls back: an error of the event undoes the change.
+            let tx = conn.transaction()?;
+            let id: String = tx
+                .query_row("SELECT id FROM orgs WHERE slug = ?1", params![slug], |row| row.get(0))
+                .optional()?
+                .ok_or(StoreError::UnknownOrg)?;
+            tx.execute("UPDATE orgs SET status = 'archived', purged = 1 WHERE id = ?1", params![id])?;
+            tx.execute("INSERT INTO events (org, kind, at, detail) VALUES (?1, 'purged', ?2, NULL)", params![id, at])?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }

@@ -762,7 +762,7 @@ async fn purge(inner: Arc<OpsInner>, org: OrgRow) -> Result<(), HookError> {
     .await
     .map_err(|error| HookError(format!("the delete stopped: {error}")))?
     .map_err(|error| HookError(format!("the directory of the org cannot be deleted: {error}")))?;
-    inner.store.set_purged(&org.slug).await.map_err(|error| HookError(error.to_string()))?;
+    inner.store.set_purged(&org.slug, inner.timer.now_ms()).await.map_err(|error| HookError(error.to_string()))?;
     tracing::info!(org = %org.slug, "an org was purged");
     drop(hold);
     Ok(())

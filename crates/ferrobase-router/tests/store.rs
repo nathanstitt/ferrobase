@@ -167,10 +167,13 @@ async fn t5_the_status_moves_and_frees_nothing() {
 
     store.set_status("acme", OrgStatus::Purging).await.unwrap();
     assert_eq!(store.org_by_slug("acme").await.unwrap().unwrap().status, OrgStatus::Purging);
-    store.set_purged("acme").await.unwrap();
+    store.set_purged("acme", 77).await.unwrap();
     let purged = store.org_by_slug("acme").await.unwrap().unwrap();
     assert_eq!(purged.status, OrgStatus::Archived);
     assert!(purged.purged);
+    // B6: the event `purged` is in the same write.
+    let events: Vec<(String, i64)> = store.events(&purged.id).await.unwrap().into_iter().map(|event| (event.kind, event.at)).collect();
+    assert_eq!(events.last(), Some(&("purged".to_string(), 77)), "{events:?}");
     assert!(matches!(store.create_org(new_org("acme"), 3).await, Err(StoreError::SlugTaken)));
     assert_eq!(store.orgs().await.unwrap().len(), 1);
 
@@ -185,7 +188,7 @@ async fn t5_the_status_moves_and_frees_nothing() {
     assert!(matches!(store.set_plan("nobody", "small").await, Err(StoreError::UnknownOrg)));
     assert!(matches!(store.set_hidden("nobody", true).await, Err(StoreError::UnknownOrg)));
     assert!(matches!(store.set_build("nobody", "k", "h").await, Err(StoreError::UnknownOrg)));
-    assert!(matches!(store.set_purged("nobody").await, Err(StoreError::UnknownOrg)));
+    assert!(matches!(store.set_purged("nobody", 1).await, Err(StoreError::UnknownOrg)));
 }
 
 /// T6: the events of an org come back in the order of their writes, with no event of another org.

@@ -240,7 +240,10 @@ pub async fn run(root: &Path, log: Option<Delivery>) -> Result<(), ServeError> {
     drop(sweep);
     drop(restores);
     stop(&front, &shards, &placement, &*timer).await;
-    std::fs::remove_file(&socket)?;
+    // B7: a failed remove does not stop the end of the log writer and the unlock of the root.
+    if let Err(error) = std::fs::remove_file(&socket) {
+        tracing::error!(path = %socket.display(), error = %error, "the admin socket cannot be removed at the stop");
+    }
     if let Some(delivery) = log {
         // The writer ends before the lock of the root goes.
         let _ = ferrobase_spawn::spawn_blocking(move || delivery.stop()).await;

@@ -396,7 +396,7 @@ async fn a3_purge_needs_archived_and_the_confirm() {
     cli_ok(&root, &["org", "purge", "gone", "--confirm", "gone"]).await;
     assert_eq!(fixture.row("gone").await.status, OrgStatus::Purging);
     assert_eq!(fixture.hooks.calls(), [("on_purge", "gone".to_owned(), OrgStatus::Purging)]);
-    fixture.store.set_purged("kept").await.unwrap();
+    fixture.store.set_purged("kept", 1).await.unwrap();
     cli_refused(&root, &["org", "purge", "kept", "--confirm", "kept"], "bad_status").await;
     assert_eq!(fixture.hooks.calls().len(), 1);
 
@@ -405,7 +405,7 @@ async fn a3_purge_needs_archived_and_the_confirm() {
     let again =
         Admin::start(fixture.store.clone(), &settings, Arc::new(Recording::default()), Arc::new(fixture.clock.clone())).await.unwrap();
     assert_eq!(again.resume_purges(), ["gone".to_owned()]);
-    fixture.store.set_purged("gone").await.unwrap();
+    fixture.store.set_purged("gone", 1).await.unwrap();
     let after =
         Admin::start(fixture.store.clone(), &settings, Arc::new(Recording::default()), Arc::new(fixture.clock.clone())).await.unwrap();
     assert!(after.resume_purges().is_empty(), "no org is purging");
