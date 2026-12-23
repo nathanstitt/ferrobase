@@ -80,7 +80,8 @@ fn tsc_accepts_the_example_with_its_slot_files() {
 #[tokio::test]
 async fn slot_of_the_example_runs() {
     let app = App::load(Path::new(EXAMPLE), &[], ferrobase::rust_packages::compiled_in().unwrap()).await.unwrap();
-    let code = ferrobase_build::packages_module_for_tests(&app.client_packages(), &BTreeMap::new());
+    let mounts = ferrobase_build::package_mounts(Path::new(EXAMPLE)).unwrap();
+    let code = ferrobase_build::packages_module_for_tests(&app.client_packages(), &BTreeMap::new(), &mounts);
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
     let results = context.with(|ctx| -> Value {
