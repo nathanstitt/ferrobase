@@ -424,11 +424,14 @@ pub struct PackageData {
     db: PackageDb,
     /// The user that [`PackageData::with_actor`] named: the actor of the audit rows of each write (`Origin::actor`).
     actor: Option<UserId>,
+    /// True for the handle of a route caller with an API token (the caller has scopes). It does not read the audit
+    /// log, whatever kind of session its user has: the same two checks as `ctx.db.auditLog` of a JS route.
+    token: bool,
 }
 
 impl PackageData {
     pub(crate) fn new(package: PackageName, parts: DataParts, cache: Arc<EntryCache>, authority: Authority, db: PackageDb) -> PackageData {
-        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None }
+        PackageData { reach: Reach { package, parts, cache }, authority, mark: None, may_write: true, db, actor: None, token: false }
     }
 
     /// The same handle, whose writes record `user` as their actor in the audit log (design 4.3): for a user's action that
@@ -441,9 +444,10 @@ impl PackageData {
     }
 
     /// The handle of a checked route caller: its impersonation mark goes into each write, and an API token with no `write`
-    /// scope (`may_write` false) may not write. `None` (fail closed) when the mark does not fit the user of the handle: a
-    /// mark goes only with a user of an impersonation session, and it names that user; such a session always has one.
-    pub(crate) fn for_caller(self, mark: Option<CommitMark>, may_write: bool) -> Option<PackageData> {
+    /// scope (`may_write` false) may not write. `token` is true for a caller with an API token (it has scopes): it does
+    /// not read the audit log. `None` (fail closed) when the mark does not fit the user of the handle: a mark goes only
+    /// with a user of an impersonation session, and it names that user; such a session always has one.
+    pub(crate) fn for_caller(self, mark: Option<CommitMark>, may_write: bool, token: bool) -> Option<PackageData> {
         let impersonation = self.authority.user().filter(|user| user.session.kind == SessionKindValue::Impersonation);
         let fits = match (impersonation, &mark) {
             (Some(user), Some(mark)) => mark.user == user.id,
@@ -454,7 +458,7 @@ impl PackageData {
             tracing::error!("a route caller has a mark that does not fit its user; the data handle is refused");
             return None;
         }
-        Some(PackageData { mark, may_write, ..self })
+        Some(PackageData { mark, may_write, token, ..self })
     }
 
     /// A page of the audit log (design `docs/specs/2026-12-22-audit-core-design.md`, section 12), newest first. A handle
@@ -471,10 +475,11 @@ impl PackageData {
         let page = match &self.authority {
             Authority::Full => self.database().audit_log(AuditReader::All, query),
             Authority::User(user) => {
-                // The handle of a route caller with an API token has the user of the token, of the kind `api_token`.
+                // The handle of a route caller with an API token has the user of the token, of the kind `api_token`, and
+                // the token mark: each of the two refuses it.
                 let session =
                     matches!(user.session.kind, SessionKindValue::User | SessionKindValue::Impersonation | SessionKindValue::Server);
-                if !session {
+                if self.token || !session {
                     return Err(audit_error(AuditLogError::Forbidden));
                 }
                 self.database().audit_log_as(user.id.as_str(), query)
@@ -919,11 +924,11 @@ mod tests {
         let database = Arc::new(Database::open(&dir.path().join("data"), Schema::default(), Options::default()).expect("open"));
         let signed_in = || handle(&database, user("ann", SessionKindValue::User));
         let acting = || handle(&database, user("ann", SessionKindValue::Impersonation));
-        assert!(signed_in().for_caller(Some(mark("ann")), true).is_none(), "a mark of a sign-in");
-        assert!(acting().for_caller(Some(mark("bob")), true).is_none(), "a mark of another user");
-        assert!(acting().for_caller(None, true).is_none(), "an impersonation with no mark");
-        assert!(acting().for_caller(Some(mark("ann")), true).is_some(), "the twin: the mark of the user");
-        assert!(signed_in().for_caller(None, true).is_some(), "the twin: a sign-in with no mark");
+        assert!(signed_in().for_caller(Some(mark("ann")), true, false).is_none(), "a mark of a sign-in");
+        assert!(acting().for_caller(Some(mark("bob")), true, false).is_none(), "a mark of another user");
+        assert!(acting().for_caller(None, true, false).is_none(), "an impersonation with no mark");
+        assert!(acting().for_caller(Some(mark("ann")), true, false).is_some(), "the twin: the mark of the user");
+        assert!(signed_in().for_caller(None, true, false).is_some(), "the twin: a sign-in with no mark");
     }
 
     /// A user handle of the kind `api_token` (the handle of a route caller with an API token) is `forbidden` before any
@@ -937,6 +942,9 @@ mod tests {
         let query = AuditQuery::default();
         let token = handle(&database, user("ann", SessionKindValue::ApiToken));
         assert_eq!(token.audit_log(&query).expect_err("a token kind").code(), "forbidden");
+        // A caller with scopes is a token caller, also when its user has the kind `user`.
+        let scoped = handle(&database, user("ann", SessionKindValue::User)).for_caller(None, true, true).expect("a handle");
+        assert_eq!(scoped.audit_log(&query).expect_err("a token caller").code(), "forbidden");
         let twin = handle(&database, user("ann", SessionKindValue::User)).audit_log(&query).expect_err("no audit table");
         assert_ne!(twin.code(), "forbidden", "{twin:?}");
     }
