@@ -377,9 +377,10 @@ pub enum BuildError {
         file: String,
     },
     /// A file of one package imports a file of another package, by a path, by a link, or through a file that belongs to
-    /// no package. Packages meet through collections and registries only.
+    /// no package. A package may import a published pure module of a peer by its npm name (spec 14.4), and packages
+    /// also meet through collections and registries.
     #[error(
-        "server_cross_package_import: {} (package {}) imports {}, a file of the package {}; packages meet through collections and registries",
+        "server_cross_package_import: {} (package {}) imports {}, a file of the package {}; import a published pure module of a peer by its npm name (an entry of the exports of its package.json, spec 14.4), or meet it through collections and registries",
         .0.importer, .0.package, .0.import, .0.other
     )]
     ServerCrossPackageImport(Box<CrossPackageImport>),
