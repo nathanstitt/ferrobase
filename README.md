@@ -834,7 +834,8 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
 | `duplicate_declaration` | `build`, `build-native` and both dev servers: a TypeScript module declares one name twice where Metro (Babel) refuses it: a value import and a `let`/`const`/class of the same name; a value import and a later `var` or function (none before the import); a default or namespace import and any value declaration or enum; or, in a module, two function declarations, a function and a class, or a function and a `var` in one scope. It has the file, line and column of the second declaration and names the first, as written in the file. Type merges, overloads, `declare` forms, type-only imports and the function pairs of a file with no module syntax (`import`, `export`, `import.meta`, top-level `await`) stay allowed, as in Babel. JavaScript modules give `syntax_error` for these (Oxc). |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
-| `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
+| `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. `invalid_route_file` is also a route file of a package that is in its `routes` and its `publicRoutes` as one real file (see "The mount"). |
+| `route_conflict_package`, `route_public_dir_missing` | `route_conflict_package` has three causes (see "The mount"). A route of the shell is at the mount of a package or below it. A mount of routes holds a mount of public routes. A mount starts at a reserved name. `route_public_dir_missing`: a package has `client.publicRoutes`, and the app has no `ferrobase.packageRoutes.publicDir`. The message names the package and the key. |
 | `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. The message of `server_code_imported` names the importer and the import chain from the start of the graph (a route or another client file) to the server file (`a > b > c`). `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
 | `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
@@ -868,6 +869,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
 | `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
 | `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
+| `app_package_routes` | `ferrobase.packageRoutes` of the app's `package.json` is wrong (see "The mount"). It is not an object with only the keys `dir` and `publicDir`. Or a directory has a bad form, or a path of the core would hide it. Or the two URL paths overlap. Or a URL path overlaps a declared top-level path of an installed Rust package. The load of the package set stops. A build that mounts the routes of a package also checks the form of the key, with the same code. The message names the field. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
 
@@ -1056,7 +1058,7 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 { "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false, "iosBundleId": "org.example.fixture", "seed": { "clock": "today" } } }
 ```
 
-The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
+The top keys of `"ferrobase"` are `auth` (see "Auth"), `http` (see "Configuration"), `seed` (see "Seed data"), `pkg` (see "Keys of a package" in "Rust packages"), `packages` (see "The base set: `ferrobase.packages`"), `optionalPackages` (see "The shell: `ferrobase.optionalPackages`"), `packageRoutes` (see "The mount"), `reactCompiler` (see "React Compiler"), `nativeAppName` and `nativeFiles` (see below and "The fingerprint") and `iosBundleId` (see "Native dev mode"). Another key stops the start with a message that names the key. A `"ferrobase"` that is not an object stops the start with a message that names `ferrobase`.
 
 `reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
@@ -2489,7 +2491,7 @@ registries.provide('dav.files', {
 - **The staging mark.** A COPY of a folder writes its rows with `deletedAt` = 1 ms after the epoch. It clears the mark when the copy is complete. An app must not show such a row in its trash. It must not let a user set or clear the mark. The `drive` example does this.
 - **Two rows of one name.** The web app can make two rows of one name in one folder. DAV shows the second and later rows (in id order) as `<stem> (<last 6 characters of the id>).<ext>`. A PUT, MKCOL, COPY or MOVE to such a name is 409 `dav_name_shown`.
 
-**Aliases.** An entry can have at most 4 aliases. An alias is `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`. It is another root of the whole DAV tree: `/drive/files/<user id>/…` is `/dav/files/<user id>/…`, and each href of the answer uses the root that the client used. An alias is a shared path (see "Shared paths"), so it is also the mount of the web routes of the package. A request goes to `dav` when its method is not `GET` or `HEAD`, or when it has `Authorization: Basic`. Each other request (a browser that opens the page) goes to the web shell. An alias cannot be `/dav`, a core path, a declared path or another claim (`path_claim_refused`).
+**Aliases.** An entry can have at most 4 aliases. An alias is `/` and one segment of 2 to 32 characters of `a-z`, `0-9` and `-`. It is another root of the whole DAV tree: `/drive/files/<user id>/…` is `/dav/files/<user id>/…`, and each href of the answer uses the root that the client used. An alias is a shared path (see "Shared paths"). A request goes to `dav` when its method is not `GET` or `HEAD`, or when it has `Authorization: Basic`. Each other request (a browser that opens the page) goes to the web shell. With no `ferrobase.packageRoutes.dir`, the alias `/drive` is also the mount of the web routes of the package `drive`. With a `dir`, the web routes of the package are below that directory (for example `/a/drive`), not at the alias. A browser that opens `/drive/…` then gets the shell's own page for that path, or none. DAV clients keep the alias. Make the links of a package to its own pages with `mount` or `publicMount` of `ferrobase:packages`, not with the alias. An alias cannot be `/dav`, a core path, a declared path or another claim (`path_claim_refused`).
 
 **The hooks `dav.hooks`.** A package can give one function entry, which `dav` calls before a write of an entry of that package. The call has a limit of 5 s.
 
@@ -2869,35 +2871,54 @@ nativeModules: ['react-native-mmkv'],
 ```
 
 - `client.routes` is the directory of the routes. The default is `routes`, when that directory exists.
+- `client.publicRoutes` is the directory of the public routes: pages that open with no session, such as a share link. It has no default: a package must name it. It cannot be the directory of `client.routes`, and neither directory can be inside the other (`manifest_client`). The public routes mount below `ferrobase.packageRoutes.publicDir` of the app (see "The mount").
 - `client.help` is the directory of the help topics. The default is `help`, when that directory exists.
-- A path of `client` (`routes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
+- A path of `client` (`routes`, `publicRoutes`, `help`, a settings `component`) with a part that starts with `.` or that is `node_modules` is the error `manifest_client`.
 - `client.slotTypes` declares the client slots of the package, and `client.slots` gives entries to slots. See "Client slots" below.
 - `ferrobase package check` does not run the client checks. Each client build runs them: an error in a help file shows at the first build.
 - A package from npm has client code too. The build reads an npm package of the base set through its link `node_modules/<npm>`, never through a store of the package manager. An operator package from npm is in the module tree of the data directory, usually outside the app: it is an operator package for these rules. Its bare imports resolve in the tree. `react` and the other one-copy packages (their scripts and their other files, such as CSS) resolve from the app, for the package and for each of its dependencies, also when the data directory is inside the app.
 
 ### The mount
 
-The routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/about.tsx` is the page `/p/about`. The `_layout` of the package wraps its routes, and the root layout of the shell wraps the package. No file is written into `app/`.
+With no `ferrobase.packageRoutes.dir`, the routes of the package `p` mount at `/<p>/`. The file `packages/p/routes/about.tsx` is the page `/p/about`. The `_layout` of the package wraps its routes, and the root layout of the shell wraps the package. No file is written into `app/`.
 
-- A route of the shell whose first segment (after the groups) is the name of a package that mounts routes is the build error `route_conflict_package`. Examples: `app/notes.tsx`, `app/notes/x.tsx` and `app/(g)/notes/_layout.tsx` beside a package `notes` with routes. A package with no routes reserves no name.
-- A package that mounts routes cannot have the name `index`, `status`, `message`, `hot` or `symbolicate` (`route_conflict_package`, with a reason). The shell's home page or `dev` would hide that mount.
+The app can set the directories of the shell where the packages mount, with the key `packageRoutes` of `"ferrobase"` in its `package.json`:
+
+```json
+{ "ferrobase": { "packageRoutes": { "dir": "a/(app)", "publicDir": "p" } } }
+```
+
+- `dir` is a route directory of the shell for the routes of each package. With `"a/(app)"`, the file `packages/notes/routes/x.tsx` is the page `/a/notes/x`. Its route key is `app/a/(app)/notes/x.tsx`, so the layouts `app/_layout.tsx`, `app/a/_layout.tsx` and `app/a/(app)/_layout.tsx` wrap it, as they wrap a file `app/a/(app)/notes/x.tsx` of the shell. A group adds no segment to the URL. With no `dir`, the mount is `/<p>/`, as above.
+- `publicDir` is a route directory of the shell for the public routes of each package (`client.publicRoutes`). With `"p"`, the file `packages/drive/public-routes/share/[id].tsx` is the page `/p/drive/share/:id`. The layouts of `app/` down to `app/p/` wrap it, and no layout of `dir` wraps it. Put the session gate of the shell in a layout of `dir` (for example `app/a/(app)/_layout.tsx`), not in the root layout: a public page then opens with no session.
+- A package with `client.publicRoutes` in an app with no `publicDir` is the build error `route_public_dir_missing`. A public page never gets the layouts of `dir` by accident.
+- Each of `dir` and `publicDir` has 1 to 8 parts, divided by `/`. A part is a name of `a-z`, `0-9` and `-` (1 to 32 characters), or a group `(<name>)`. A dynamic part (`[x]`), `+`, a dot and a first `_` are not parts. `publicDir` must have a part that is not a group. The first segment of the URL path cannot be the first segment of a path of the core (`/api`, `/ws`, `/ota`, `/assets` and the others). It also cannot be `index`, `status`, `message`, `hot` or `symbolicate`. The URL paths of `dir` and `publicDir` must differ, and neither can be below the other. The URL path of each also cannot be, hold or be below a declared top-level path of an installed Rust package. Another value is the error `app_package_routes`. `null` is the same as no key. An unknown key in `packageRoutes` is also `app_package_routes`.
+- Build again after a change of `packageRoutes`. A prebuilt directory (`serve --prebuilt`) keeps the mounts of its build. `dev` starts a new build when the root `package.json` changes.
+- A route of the shell whose URL path (groups left out) is the mount of a package, or is below it, is the build error `route_conflict_package`. The mount of a package is `/<dir path>/<p>` (or `/<p>` with no `dir`) for its routes, and `/<publicDir path>/<p>` for its public routes. Examples with no `dir`: `app/notes.tsx`, `app/notes/x.tsx` and `app/(g)/notes/_layout.tsx` beside a package `notes` with routes. Examples with `dir` `a/(app)`: `app/a/(other)/notes.tsx` is at `/a/notes`, a conflict; `app/notes.tsx` is no conflict. A package with no routes reserves no name.
+- A mount of routes cannot hold a mount of public routes. With no `dir` and `publicDir` `p`, a package with the name `p` mounts at `/p`, which holds `/p/<package>`: `route_conflict_package`.
+- A package that mounts routes cannot mount at a first segment `index`, `status`, `message`, `hot` or `symbolicate` (`route_conflict_package`, with a reason). The shell's home page or `dev` would hide that mount.
+- A route file is in one route directory of its package. A file can be in `routes` and in `publicRoutes` as one real file. For example, a directory is a link to the other, a file is a hard link, or one directory has two names on a file system that ignores case. Such a file is the build error `invalid_route_file`.
+- The build checks the route files of each mount, not the imports of a route file. A public route can import a file of `routes` by a relative path, and the build does not refuse it. The page still opens below `publicDir`, with no layout of `dir`. Keep code that both use outside the two directories. The rules of each collection decide what a public page can read.
 - The walk of a routes directory ignores each hidden file or directory and each `node_modules`, with one warning `route_file_ignored` for each.
 - A dynamic segment cannot use a param name that React Navigation reserves: `screen`, `params`, `initial`, `state`, `path` and `pop`. Such a route file is the error `invalid_route_file`, in the shell and in a package.
 - Open the routes of a package through the router only. A route file that another file imports by a relative path can become two modules when the package is a link.
 
 ### The module `ferrobase:packages`
 
-The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, a navigation entry, a settings screen or a help topic. A package that has only slots or slot entries is not in it: read its slots with `slots` and `slot()` (see "Client slots"). A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
+The build gives the virtual module `ferrobase:packages`. Its export `packages` (also the default export) is an array, in package name order. It holds each package that has routes, public routes, a navigation entry, a settings screen or a help topic. A package that has only slots or slot entries is not in it: read its slots with `slots` and `slot()` (see "Client slots"). A package with `client.help` and no topic gives the warning `help_empty` and is not in the list for its help.
 
 ```ts
 {
     name: 'notes', version: '1.0.0',
     mount: '/notes',                       // null when the package mounts no routes
+    publicMount: null,                     // '/p/notes' with public routes and publicDir 'p'
     nav: { label: 'Notes', icon: 'notebook', order: 10 },   // or null
     settings: [{ id: 'general', label: 'General', load: () => import(...) }],
     help: [{ id: 'notes:sharing', topic: 'sharing', title, summary, tags, order, hiddenWhen, load: () => import(...) }],
 }
 ```
+
+- `mount` is the URL path of the routes of the package, with the groups of `ferrobase.packageRoutes.dir` left out: `/notes` with no `dir`, `/a/notes` with `dir` `a/(app)`. It is `null` when the package has no routes. The navigation entry of the shell links to `mount`.
+- `publicMount` is the URL path of the public routes of the package: `/p/notes` with `publicDir` `p`. It is `null` when the package has no public routes. A package with only public routes is in the list, with `mount: null`.
 
 - Each settings screen and each help topic is a lazy import. On the web, they are not in the first chunk.
 - The help topics of a package are in `order` (the topics with an order first, ascending), then in topic id order. The settings screens are in manifest order.

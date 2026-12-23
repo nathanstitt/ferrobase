@@ -116,7 +116,7 @@ pub trait RouteCaller: Send + Sync {
     /// The caller of the bearer `token`.
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>>;
 
-    /// The full identity of the bearer `token`, with its binding (the v1 data API, [`api_caller`]): a [`RouteIdentity`]
+    /// The full identity of the bearer `token`, with its binding (the v1 data API, `api_caller`): a [`RouteIdentity`]
     /// has no binding. The default refuses each bearer (`invalid_token`, 401).
     fn identity<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<Identity, CallerRefusal>> + Send + 'a>> {
         Box::pin(async { Err(invalid_token()) })

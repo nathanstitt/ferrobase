@@ -410,7 +410,7 @@ fn drop_unlisted_triggers(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteErr
 
 /// Makes the private tables, their indexes and the auth triggers (each of [`TRIGGERS`]), makes again each trigger that
 /// is missing or changed, and then sets the guard. All of it is one system write with no op: it makes no commit number.
-/// A second call changes nothing. A trigger of [`CORE_TABLE_TRIGGERS`] is made only when the core migrations made its
+/// A second call changes nothing. A trigger of `CORE_TABLE_TRIGGERS` is made only when the core migrations made its
 /// table.
 ///
 /// # Errors

@@ -290,6 +290,7 @@ pub const CLIENT_PROBE_DECL: PackageDecl = PackageDecl {
     client: Some(ClientDecl {
         npm: "@ferrobase/fbclient-client",
         routes: Some("routes"),
+        public_routes: None,
         help: Some("help"),
         nav: Some(NavDecl { label: "Test", icon: "flask", order: 99 }),
         settings: &[SettingsDecl { id: "main", label: "Main", component: "settings/main" }],

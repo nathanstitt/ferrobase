@@ -238,7 +238,7 @@ impl SdkManifest {
     }
 
     /// The frameworks that `code` names, as One's plugin finds them: each match of
-    /// `["'`]([A-Za-z_][A-Za-z0-9_]*)_([a-f0-9]{16})["'`]` whose hex part is the generation and whose name is a
+    /// ``["'`]([A-Za-z_][A-Za-z0-9_]*)_([a-f0-9]{16})["'`]`` whose hex part is the generation and whose name is a
     /// framework of the manifest.
     #[must_use]
     pub fn frameworks_in(&self, code: &str) -> BTreeSet<String> {

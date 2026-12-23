@@ -36,7 +36,7 @@ pub trait TokenKey: Send + Sync {
     fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError>;
 }
 
-/// A source of random bytes: the system source (`SystemBytes`) in production, a fixed list in a test.
+/// A source of random bytes: `SystemBytes` in production, a fixed list in a test.
 pub trait ByteSource {
     /// The next byte.
     ///

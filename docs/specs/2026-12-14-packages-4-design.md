@@ -124,7 +124,8 @@ export default defineManifest({
 | `secrets` | no | Secret settings: a key name and `description`. Each one becomes the secret key `pkg.<name>.<key>` |
 | `capabilities` | no | `fetch` (host patterns), `sql` (true), `listen` (listener names). Section 16 |
 | `csp` | no | `connectSrc`: at most 16 origins that join `connect-src` of the app HTML (plan G73). Each origin is `https`, `wss`, `http` or `ws`, a host and an optional port, with no path, no `*` and no user. A bad entry, a duplicate or a 17th entry is the error `manifest_csp` |
-| `client.routes` | no | The directory of client routes, mounted at `/<name>/` (section 14) |
+| `client.routes` | no | The directory of client routes, mounted at `/<name>/`, or below the app's `ferrobase.packageRoutes.dir` (section 14.1) |
+| `client.publicRoutes` | no | The directory of the public routes, mounted below the app's `ferrobase.packageRoutes.publicDir` (section 14.1). No default |
 | `client.nav` | no | `label`, `icon`, `order`: one entry in the app's navigation |
 | `client.settings` | no | Settings screens: `id`, `label`, `component` (a module path in the package) |
 | `client.help` | no | The directory of help topics (`<id>.md` with front matter) |
@@ -530,12 +531,13 @@ The master spec says that after an upgrade the server refuses an old client. Par
 ### 14.1 Routes
 
 - The build makes the route tree from the shell's `app/` directory and from the `client.routes` directory of each package, mounted at `/<package>/`. The rules of One's file routes (5a) apply in each directory.
-- A route of the shell under `app/<name>/` where `<name>` is a package name is a build error (`route_conflict_package`). So a package mount never hides a route of the shell.
+- The app can set the mount directories with `ferrobase.packageRoutes` `{ "dir", "publicDir" }` of its `package.json` (plan 2026-12-22 package-mounts). With `dir` `a/(app)`, the route key of `packages/<p>/routes/x.tsx` is `app/a/(app)/<p>/x.tsx`: the page is `/a/<p>/x`, and the layouts of `app/` down to `app/a/(app)/` wrap it, as they wrap a shell file with that key. With `publicDir` `p`, the route key of `packages/<p>/<publicRoutes>/y.tsx` is `app/p/<p>/y.tsx`: the page is `/p/<p>/y`, with the layouts of `app/` down to `app/p/` and no layout of `dir`. A package with public routes in an app with no `publicDir` is a build error (`route_public_dir_missing`).
+- A route of the shell whose URL path (groups left out) is the mount path of a package (`/<dir path>/<package>`, `/<publicDir path>/<package>`, or `/<package>` with no `dir`) or is below it is a build error (`route_conflict_package`). So a package mount never hides a route of the shell.
 - A route file of a package can import files of its package, `@ferrobase/client`, npm modules, the published schema of its peers, and the entries of its peers by npm name (section 14.4). It cannot import a file of another package by a relative path, by a link, or by a bare name that resolves through `node_modules` (`client_cross_package_import`).
 
 ### 14.2 The package registry of the client
 
-- The build gives the virtual module `ferrobase:packages`. It exports the list of installed packages that have client parts: name, version, `nav`, `settings` (each component as a lazy import), and help topics (the front matter, and the text as a lazy import).
+- The build gives the virtual module `ferrobase:packages`. It exports the list of installed packages that have client parts: name, version, `mount` (the URL path of the routes, or `null`), `publicMount` (the URL path of the public routes, or `null`), `nav`, `settings` (each component as a lazy import), and help topics (the front matter, and the text as a lazy import).
 - The client shell reads it to make the navigation, the settings screens and the help hub. The shell of Ferrobase does not name a package.
 
 ### 14.3 Native modules
@@ -1376,3 +1378,21 @@ The plan of imports between packages (G25, G50) made these decisions. Where one 
 **Codes**
 
 - Ruling 17: `npm_dependency_is_package` stays; its text names the fix: `<name> is a Ferrobase package; name it in peerDependencies and in peerVersions, and import its exports by its npm name`.
+
+The plan of package mounts (G33) made these decisions. Where one differs from the text above, this section decides. The plan is `docs/plans/2026-12-22-package-mounts.md`; "ruling n" is a ruling of that plan. Section 14.1 has the rules; the README section "The mount" has the guide.
+
+**The keys**
+
+- Ruling 1: the app key is `ferrobase.packageRoutes`, an object `{ "dir", "publicDir" }`, both optional (`AppKey::PackageRoutes`). `null` is the same as no key. Another value, and an unknown key inside it, is `app_package_routes`.
+- Ruling 2: the manifest key is `client.publicRoutes`, a directory of the package with no default. It is the last key of the compiled `client` object. The Rust `ClientDecl` has `public_routes`. `client.routes` and `client.publicRoutes` that are the same directory, or one inside the other, are `manifest_client`.
+- Ruling 4: `dir` and `publicDir` have 1 to 8 parts: a name of `[a-z0-9-]` (1 to 32 characters) or a group `(<name>)`. The URL path of `publicDir` is not empty. Its first segment is not a name of `RESERVED_MOUNTS` and not the first segment of a core path. The two URL paths differ, and neither is below the other. At load, a URL path that is, holds or is below a declared top-level path of an installed Rust package is also `app_package_routes`. The code is a `ManifestError` at load and a `BuildError` in the build, from one check function.
+
+**The mounts**
+
+- Ruling 3: no `dir` keeps the mount `/<package>`. Public routes in an app with no `publicDir` are `route_public_dir_missing`: a public page never gets the session layouts by accident.
+- Ruling 5: the route key of a package file is `app/<dir>/<package>/<rel>`, or `app/<publicDir>/<package>/<rel>`. The layout chain of a package page is the chain of a shell file with that key. The conflict check compares URL paths with the groups left out. A mount of routes that is, holds or is below a mount of public routes is `route_conflict_package` (review of Task 1, M1).
+- Ruling 8: each route directory of a package is its own mount. A file is checked against the directory of its own mount. A file in two mounts as one real file (the same device and inode on unix) is `invalid_route_file` (reviews of Tasks 1 and 2).
+- Ruling 6: `ferrobase:packages` gives `mount` (the URL path, groups left out, or `null`) and `publicMount` (or `null`). A package with only public routes is in the list. The nav entry links to `mount`.
+- Ruling 7: a DAV alias keeps its requests for DAV clients. Only a `GET` or `HEAD` with no `Authorization: Basic` (a browser) goes to the web shell. With a `dir`, the web routes of the package are not at the alias.
+- Conflict C1: one build reads `package.json` for the mounts once. `RouteScan` carries the mounts to the module `ferrobase:packages` and to the entry check.
+- A prebuilt directory records no input of the app's `package.json`: build again after a change of `packageRoutes`. `dev` makes a new engine when the root `package.json` changes.

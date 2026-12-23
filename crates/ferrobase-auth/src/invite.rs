@@ -211,7 +211,7 @@ impl Auth {
     }
 
     /// The mail of `kind` with the token of `issued` to `to`, for the user `name`: the link of the template in the
-    /// text and in [`Mail::link`], else the bare token (spec 15.2). The mail queue renders it.
+    /// text and in `Mail::link`, else the bare token (spec 15.2). The mail queue renders it.
     pub(crate) fn token_mail(&self, kind: MailKind, to: &str, name: Option<&str>, issued: &IssuedToken) -> MailDraft {
         let minutes = minutes_of_life(issued.expires_at, issued.issued_at);
         let values = MailValues {

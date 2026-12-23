@@ -10,7 +10,7 @@ use crate::npm::NpmName;
 use crate::rust::duration_ms;
 use crate::version::{PackageVersion, VersionRange};
 
-/// The `formatVersion` of the compiled manifest (spec 5.1). **[hard]**
+/// The `formatVersion` of the compiled manifest (spec 5.1). **\[hard\]**
 pub const MANIFEST_FORMAT: u32 = 1;
 
 /// A JS package or a Rust package (spec 3).
@@ -165,6 +165,10 @@ pub struct ClientParts {
     /// The entries that the package gives to slots (`client.slots`), by `<definer>.<name>`.
     #[serde(default, deserialize_with = "slots_of_input")]
     pub slots: BTreeMap<String, Vec<SlotEntry>>,
+    /// The directory of the public routes (`client.publicRoutes`), the pages that open with no session. It has no
+    /// default: a default name would make a directory public in silence. A stored text of an older binary has none.
+    #[serde(default)]
+    pub public_routes: Option<String>,
 }
 
 /// One entry that a package gives to a slot.
@@ -226,7 +230,7 @@ pub struct HelpTokenSource {
     pub setting: String,
 }
 
-/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always
+/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **\[hard\]** The keys are written in this order, each always
 /// but `routeMemoryMb`, which is written only when it has a value.
 ///
 /// `migrations` is `None` (`null`) when the manifest gives no path and the directory `migrations` is absent
@@ -341,6 +345,8 @@ pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledMan
     let mut client = raw.client.unwrap_or_default();
     client.routes = ctx.path(&root, "client.routes", client.routes, "routes", true)?;
     client.help = ctx.path(&root, "client.help", client.help, "help", true)?;
+    client.public_routes = ctx.path(&root, "client.publicRoutes", client.public_routes, "", true)?;
+    check_routes_apart_on_disk(&ctx, &root, &client)?;
 
     let config = raw.config.unwrap_or_default();
     let secrets = raw.secrets.unwrap_or_default();
@@ -988,15 +994,44 @@ fn check_slots(ctx: &Ctx, slots: &BTreeMap<String, Vec<SlotEntry>>) -> Checked<(
     Ok(())
 }
 
+/// The message of `client.routes` and `client.publicRoutes` that are one directory, or one inside the other.
+const ROUTES_NOT_APART: &str =
+    "the public routes and the routes must be two directories, neither inside the other: a file of both would open as a public page";
+
+/// Whether the relative paths `a` and `b` are one directory, or one is inside the other, by their parts.
+fn nested(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// `client.routes` and `client.publicRoutes` of a JS package are apart as real directories too: a link inside the
+/// package can give one directory two names (the security checklist of plan package-mounts).
+fn check_routes_apart_on_disk(ctx: &Ctx, root: &Path, client: &ClientParts) -> Checked<()> {
+    let (Some(routes), Some(public)) = (&client.routes, &client.public_routes) else { return Ok(()) };
+    let real =
+        |field: &str, path: &str| root.join(path).canonicalize().map_err(|_| ctx.err("manifest_path", field, "the path cannot be read"));
+    let (routes, public) = (real("client.routes", routes)?, real("client.publicRoutes", public)?);
+    if routes.starts_with(&public) || public.starts_with(&routes) {
+        return Err(ctx.err("manifest_client", "client.publicRoutes", ROUTES_NOT_APART));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_client(ctx: &Ctx, client: &ClientParts, config: &BTreeMap<String, ConfigKey>) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
     if client.settings.len() > MAX_ENTRIES {
         return Err(fail("client.settings", &format!("more than {MAX_ENTRIES} screens")));
     }
-    for (field, path) in [("client.routes", &client.routes), ("client.help", &client.help)] {
+    for (field, path) in [("client.routes", &client.routes), ("client.publicRoutes", &client.public_routes), ("client.help", &client.help)]
+    {
         if path.as_deref().is_some_and(has_hidden_part) {
             return Err(fail(field, "a path part must not start with . or be node_modules"));
         }
+    }
+    if let (Some(routes), Some(public)) = (&client.routes, &client.public_routes)
+        && nested(routes, public)
+    {
+        return Err(fail("client.publicRoutes", ROUTES_NOT_APART));
     }
     check_help_tokens(ctx, client, config)?;
     check_slot_types(ctx, &client.slot_types)?;

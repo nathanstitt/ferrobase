@@ -50,7 +50,7 @@ pub const SPAWNS_PER_MINUTE: u32 = 60;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// The flags of `ferrobase-router helper` (ruling 35). The root is the global `--root` of the binary. There is no flag
-/// for the test mode (ruling 41): only [`HelperConfig::for_test`] makes one, with the feature `test-support`.
+/// for the test mode (ruling 41): only `HelperConfig::for_test` makes one, with the feature `test-support`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct HelperArgs {
     /// The router's uid: the only peer that the helper serves.
@@ -360,7 +360,7 @@ fn give_faulted(_helper: &Helper, _target: &crate::uids::GiveTarget, _to: crate:
     false
 }
 
-/// Waits while a test holds the gives ([`HelperConfig::with_give_hold`]); in production it never waits.
+/// Waits while a test holds the gives (`HelperConfig::with_give_hold`); in production it never waits.
 async fn give_held(helper: &Helper) {
     #[cfg(feature = "test-support")]
     if let Some(mut hold) = helper.give_hold.clone() {
@@ -371,7 +371,7 @@ async fn give_held(helper: &Helper) {
     let _ = helper;
 }
 
-/// Ends when a test stops the helper ([`HelperConfig::with_stop`]); in production it never ends.
+/// Ends when a test stops the helper (`HelperConfig::with_stop`); in production it never ends.
 async fn stopped(helper: &Helper) {
     #[cfg(feature = "test-support")]
     if let Some(mut stop) = helper.stop.clone()

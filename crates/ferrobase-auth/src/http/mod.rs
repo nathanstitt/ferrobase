@@ -861,7 +861,7 @@ impl HttpState {
     }
 }
 
-/// The router of `/api/auth`, for [`api`] to nest. Each route runs behind [`guard::guard`]; a path that no route
+/// The router of `/api/auth`, for [`api`] to nest. Each route runs behind `guard::guard`; a path that no route
 /// takes is 404 `not_found`, as JSON.
 pub fn router(state: HttpState) -> Router {
     router_with(state, Router::new())

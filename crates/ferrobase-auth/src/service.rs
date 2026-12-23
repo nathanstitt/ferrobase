@@ -1005,7 +1005,7 @@ impl Auth {
         std::mem::take(&mut *self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Notes one database step of R23 for [`Auth::take_otp_steps`]; nothing outside the tests.
+    /// Notes one database step of R23 for `Auth::take_otp_steps`; nothing outside the tests.
     pub(crate) fn otp_step(&self, step: &'static str) {
         #[cfg(feature = "test-support")]
         self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner).push(step);
@@ -1172,7 +1172,7 @@ impl Auth {
         }
     }
 
-    /// Ends when each job of [`Auth::after_commit`] that was queued so far has ended: the mails of the flows, and the
+    /// Ends when each job of `Auth::after_commit` that was queued so far has ended: the mails of the flows, and the
     /// lookup of R13. It waits for an event, not for a time.
     pub async fn mails_settled(&self) {
         self.outbox.lookups_settled().await;

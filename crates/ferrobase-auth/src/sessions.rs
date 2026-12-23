@@ -2,7 +2,7 @@
 //! the end of sessions and the ended-session set, the bearer check, and the sign-in with a password.
 //!
 //! [`Auth::end_sessions`], the refresh and the trim are the only code that sets `ended_at`; each ends through
-//! [`Auth::ended_in`] and [`Auth::after_end`]: the commit, then the ended-session set, then the sockets.
+//! `Auth::ended_in` and `Auth::after_end`: the commit, then the ended-session set, then the sockets.
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ferrobase_data::{UserId, WriteError};
 use ferrobase_sync::auth::{AuthRefusal, Binding, SessionKind};

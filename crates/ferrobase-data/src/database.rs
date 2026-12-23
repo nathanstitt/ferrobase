@@ -357,7 +357,7 @@ pub struct CommitMark {
     pub user: UserId,
 }
 
-/// A failure point of [`Options::request_fault`]: the writer's connection and the request; an error replaces the
+/// A failure point of `Options::request_fault`: the writer's connection and the request; an error replaces the
 /// result of the request.
 pub type RequestFault = Box<dyn Fn(&Connection, &TxRequest) -> Option<WriteError> + Send + Sync>;
 
@@ -390,7 +390,7 @@ pub fn timer_is_held(timer: &dyn HookTimer) -> bool {
     timer.held()
 }
 
-/// [`HookTimer::held`] of `timer`: always false in a build without the feature `test-support`, so that a release build
+/// `HookTimer::held` of `timer`: always false in a build without the feature `test-support`, so that a release build
 /// has no branch of a held clock.
 #[cfg(not(any(test, feature = "test-support")))]
 #[must_use]
@@ -1779,8 +1779,8 @@ fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, st
     }
 }
 
-/// A UNIQUE failure. SQLite's text is "UNIQUE constraint failed: <table>.<column>, ..." or, for some indexes,
-/// "UNIQUE constraint failed: index '<name>'": the name is resolved to its fields by the schema (`index_name`). A
+/// A UNIQUE failure. SQLite's text is `UNIQUE constraint failed: <table>.<column>, ...` or, for some indexes,
+/// `UNIQUE constraint failed: index '<name>'`: the name is resolved to its fields by the schema (`index_name`). A
 /// failure on `id` alone is the `id` of the write's row (the primary key, as SQLite can report it for a text key):
 /// `Conflict` names that id, which the caller sent. Any other index is `Taken`, which names the fields and no row. When
 /// the fields cannot be found (no text, another form, an index name that the schema does not have), that is a
@@ -6993,7 +6993,7 @@ impl Database {
 
     /// Attaches the code source of the seat check (`crate::seat`), or replaces the one before: `finish_backend` attaches
     /// the pool, and `serve` replaces it with the hub's server code. Each later write that has no session of its own
-    /// and has an insert or update of `users` asks the source for a seat session ([`ServerCode::seat_session`]). The
+    /// and has an insert or update of `users` asks the source for a seat session (`ServerCode::seat_session`). The
     /// source must not hold the database strongly (the server code holds it): give it a `Weak`.
     pub fn attach_seat_code(&self, source: crate::seat::SeatCodeSource) {
         *self.seat_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
@@ -7749,7 +7749,7 @@ impl Database {
 
     /// One read statement as `user`, for code of the package of `scope`, in one read (one reader, one `BEGIN`): the
     /// assembly of `pieces` with `values` (`user_read::assemble`), its prepare under the read layer
-    /// (`user_read::prepare_read`) and its rows (`user_read::run_all`, at most [`MAX_SQL_RESULT_BYTES`]). The progress
+    /// (`user_read::prepare_read`) and its rows (`user_read::run_all`, at most `MAX_SQL_RESULT_BYTES`). The progress
     /// handler stops it at the limit of `db.transaction`.
     ///
     /// # Errors
@@ -8456,7 +8456,7 @@ impl Database {
     /// blocking task takes one reader for the life of the read and serves the requests of the handle in order, in one
     /// snapshot (`BEGIN DEFERRED`: the snapshot starts at the first statement). The read is in the registry of the reads
     /// that run for its whole life: a stop round of the WAL ceiling ends it, running or idle (`server_busy`), and so does
-    /// `shutdown`. It ends at [`UserRead::end`], at the drop of the handle, and at the end of `options.hold`
+    /// `shutdown`. It ends at `UserRead::end`, at the drop of the handle, and at the end of `options.hold`
     /// (`read_expired`); then it rolls back and gives its reader back to the pool.
     ///
     /// Call it inside a Tokio runtime: the task is a blocking task of it.

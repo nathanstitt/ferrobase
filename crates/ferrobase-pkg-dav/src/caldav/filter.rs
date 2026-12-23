@@ -5,7 +5,7 @@
 //! [`MAX_FILTER_ELEMENTS`] elements and a `text-match` at most [`MAX_TEXT_MATCH_BYTES`] bytes (403 `supported-filter`:
 //! the server does not serve a filter that large). The nesting has the depth limit of the XML reader.
 //!
-//! [`matches`] tests a parsed text. Each `time-range` goes to the caller's function, which has the zones and the
+//! [`fn@matches`] tests a parsed text. Each `time-range` goes to the caller's function, which has the zones and the
 //! expansion of the text (`caldav::query::Expander`).
 
 use calcard::icalendar::{ICalendar, ICalendarComponent, ICalendarEntry, ICalendarValue};
@@ -311,7 +311,7 @@ pub(crate) fn filter_of(root: &Element) -> Result<CompFilter, DavError> {
 /// default request).
 ///
 /// # Errors
-/// 403 `supported-filter` or `supported-collation`; 400 `valid-filter`; the refusals of [`data_request_of`] and of the
+/// 403 `supported-filter` or `supported-collation`; 400 `valid-filter`; the refusals of `data_request_of` and of the
 /// XML reader.
 pub fn parse_filter(xml: &str, limits: XmlLimits) -> Result<(CompFilter, DataRequest), DavError> {
     let root = parse_raw(xml, limits)?;

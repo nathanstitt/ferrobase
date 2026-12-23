@@ -264,7 +264,7 @@ fn is_generated_tsconfig(file: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// As [`Tsconfig::load`]: a file that cannot be read or parsed, or a target outside the app.
+/// As `Tsconfig::load`: a file that cannot be read or parsed, or a target outside the app.
 pub fn app_tsconfig_paths(app: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, BuildError> {
     let Some(tsconfig) = Tsconfig::load(app)? else { return Ok(Vec::new()) };
     let mut chain = Vec::new();

@@ -332,7 +332,7 @@ fn trim_scope(cx: &PackageContext, system: &PackageData, kind: &ScopeKind<'_>, s
 }
 
 /// Deletes the `_dav_sync_names` rows that no sync can need: the names of a gone user, of a gone folder or calendar (the
-/// scope row is in no collection of the entry name, [`scope_kinds`]), and of a gone member whose departure no valid token
+/// scope row is in no collection of the entry name, `scope_kinds`), and of a gone member whose departure no valid token
 /// needs. Uses `system()` for id reads only (spec 8.2). Gives the count of the
 /// deleted rows.
 ///
@@ -412,7 +412,7 @@ const FIRST: Duration = Duration::from_secs(60 * 60);
 /// The time between two trims.
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The trim one time a day, the first one [`FIRST`] after the start. The stop of the package ends it (its task is one of
+/// The trim one time a day, the first one `FIRST` after the start. The stop of the package ends it (its task is one of
 /// [`crate::tree::Walks`]). A trim that fails is logged; the next one comes a day later.
 pub async fn daily(state: Arc<DavState>) {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + FIRST, EVERY);

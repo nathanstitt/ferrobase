@@ -1668,6 +1668,32 @@ async fn a_new_package_route_reloads_and_the_entry_has_it() {
     h.stop().await;
 }
 
+/// Plan package-mounts: an edit of `ferrobase.packageRoutes` in the root `package.json` is the `config` class (a new
+/// engine), and its full build has the route keys at the new mount.
+#[tokio::test]
+async fn a_change_of_package_routes_is_a_new_engine() {
+    let mut h = start_with_client().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/shelf/index.tsx\""), "{entry}");
+    let mut socket = page_on_home(&mut h).await;
+    let package = h
+        .read("package.json")
+        .replace("\"type\": \"module\"", "\"type\": \"module\", \"ferrobase\": { \"packageRoutes\": { \"dir\": \"a/(app)\" } }");
+    h.send_one(h.write("package.json", &package));
+    assert_eq!(next_action(&mut h).await, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    socket.close().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/a/(app)/shelf/index.tsx\"") && !entry.contains("\"/app/shelf/index.tsx\""), "{entry}");
+    // The new engine has the number 2: its patches are under its own path.
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_MOUNTS_TWO:")));
+    assert_eq!(next_action(&mut h).await, Action::Refresh);
+    let frame = socket.next().await;
+    assert!(frame["js"]["url"].as_str().is_some_and(|url| url.starts_with("/__ferrobase/dev/payload/2/")), "{frame}");
+    h.stop().await;
+}
+
 /// Spec 14.4.7: a change of the `exports` or of the `name` of a package's `package.json` is a full build (the files of
 /// the imports by npm name can change); a change of another field is not.
 #[tokio::test]

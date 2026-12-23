@@ -11,7 +11,7 @@
 //! `generate` and `check` touch no data directory. The current shape of a package comes from its
 //! migration files: core's embedded migrations, the files of each required peer of the package (the closure, in the
 //! dependency order of the app) and the package's files run through the real runner
-//! ([`up`]) into a new in-memory database. The package's part of that shape is what its own
+//! (`up`) into a new in-memory database. The package's part of that shape is what its own
 //! migrations made (the tables that are new after its files, never a core table or a table of a peer: the runner
 //! refuses a package file that changes one), and the tables of its collections. So a package whose `schema.ts` declares
 //! no collection still owns the tables that its migrations made, and its last collection can be dropped.

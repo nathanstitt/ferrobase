@@ -9,7 +9,7 @@ use crate::database::{Database, QueryError, WriteError, write_storage};
 
 /// The table of the operations. The generated column `active` is 1 for a `planned` and a `running` row and NULL for the
 /// others, and its unique index lets at most one row be active: one operation at a time is a fact of the database too
-/// (two processes, or a crash), not only of the one-run mutex. **[hard]**
+/// (two processes, or a crash), not only of the one-run mutex. **\[hard\]**
 pub const PACKAGE_OPS_DDL: &str = "CREATE TABLE IF NOT EXISTS _package_ops (id TEXT PRIMARY KEY NOT NULL, \
   kind TEXT NOT NULL CHECK (kind IN ('install','upgrade','downgrade','uninstall','base_set')), plan TEXT NOT NULL, \
   state TEXT NOT NULL CHECK (state IN ('planned','running','done','done_with_errors','failed','interrupted')), \

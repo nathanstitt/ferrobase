@@ -15,7 +15,7 @@ pub const ANSWER_BYTES: usize = 64 * 1024 * 1024;
 /// review A, M6).
 pub const MAX_OBJECT_BYTES: u64 = PAGE_BYTES / 2;
 
-/// The value of `maxObjectBytes` for the configured value `configured`: at most [`MAX_OBJECT_BYTES`].
+/// The value of `maxObjectBytes` for the configured value `configured`: at most `MAX_OBJECT_BYTES`.
 #[must_use]
 pub fn object_bytes(configured: u64) -> u64 {
     configured.min(MAX_OBJECT_BYTES)
@@ -26,7 +26,7 @@ pub fn object_bytes(configured: u64) -> u64 {
 pub struct DavSettings {
     /// The realm of the Basic challenge.
     pub realm: String,
-    /// The most bytes of one calendar object or contact; at most [`MAX_OBJECT_BYTES`].
+    /// The most bytes of one calendar object or contact; at most `MAX_OBJECT_BYTES`.
     pub max_object_bytes: u64,
     /// The most bytes of an XML request body.
     pub max_xml_bytes: usize,
