@@ -93,11 +93,12 @@ app_watch() {
                 reader=$!
                 if n=$(python3 -I "$WAIT_LIB/assert-log.py" wait "$file" 0 \
                     "am_proc_died.*[\\[,]$pid,|am_kill.*[\\[,]$pid,|$APP_END_PATTERN" "$reader" 2> "$file.wait-err"); then
-                    kill "$reader"
+                    # logcat can have ended already; under the caller's errexit a failed kill would end the watcher.
+                    kill "$reader" 2> /dev/null || true
                     line=$(sed -n "${n}p" "$file")
                     printf '{"runner":"app-ended","pid":%s,"detail":%s}\n' "$pid" "$(jq -Rn --arg l "$line" '$l')" >> "$WAIT_FILE"
                 else
-                    kill "$reader"
+                    kill "$reader" 2> /dev/null || true
                     printf '{"runner":"watcher-ended","pid":%s,"detail":%s}\n' "$pid" \
                         "$(jq -Rn --arg e "$(head -c 400 "$file.err")" --arg w "$(tail -c 400 "$file.wait-err")" \
                             '"the watch of the app ended before the end of the app; logcat stderr: " + $e + "; wait stderr: " + $w')" \

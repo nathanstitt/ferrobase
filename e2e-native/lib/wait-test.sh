@@ -114,22 +114,33 @@ app_unwatch
 left=$(pgrep -P "$watcher" || true)
 [ -z "$left" ] && ! kill -0 "$watcher" 2> /dev/null
 check "android: a stopped watcher leaves no process (${left:-none})" $?
-! grep -q watcher-ended "$WORK/stream"
-check "android: a stopped watcher writes no watcher-ended line" $?
+if grep -q watcher-ended "$WORK/stream"; then status=1; else status=0; fi
+check "android: a stopped watcher writes no watcher-ended line" "$status"
 
 # 3c. Android: logcat ends (the device went away) with no line of the end of the app: the read ends with 1 and
 # watcher-ended (the review's probe: the read waited for ever).
 adb_device() { echo "logcat started then ended"; return 1; }
+# The watcher starts under errexit, as in run-dev.sh and run.sh (set -euo pipefail): the watcher's subshell inherits it.
+set -e
 app_watch android
-wait_event '.served == "never"'
-code=$?
+set +e
+# The watcher ends by itself here (logcat ended). The test waits for that end and then reads the stream, so a watcher
+# that ends with no line is a failed check, not a read that waits for ever.
+wait "$WATCH_PID" 2> /dev/null
+WATCH_PID=
+if grep -q '"runner":"watcher-ended"' "$WORK/stream"; then
+    wait_event '.served == "never"'
+    code=$?
+else
+    code=none
+    WAIT_FAILURE='{"runner":"no line"}'
+fi
 if [ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = watcher-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = 4242 ]; then
     status=0
 else
     status=1
 fi
-check "android: the end of logcat ends the read with 1 ($WAIT_FAILURE)" "$status"
-app_unwatch
+check "android: the end of logcat ends the read with 1, also under errexit ($WAIT_FAILURE)" "$status"
 
 # 3d. The server's output never blocks it: the stand-in server writes 2 MiB of lines and then `{"burst":"done"}`
 # before any read; the test waits for that line in the server's log file (a kernel event of the file), and only then
