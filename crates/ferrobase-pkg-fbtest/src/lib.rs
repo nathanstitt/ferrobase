@@ -800,7 +800,7 @@ static HANG_END: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// `GET /api/fbtest/hang`: a request that does not end on its own, also after the close of its instance and after its
 /// client went away, to test a stop and a reset while a request cannot end. It counts itself first, so a test knows when it
-/// runs (`GET /api/fbtest/hangs`). A connection to `greet` ends it ([`HANG_END`]): it logs `fbtest_hang_ended` and answers
+/// runs (`GET /api/fbtest/hangs`, or the log line `fbtest_hang_begun`). A connection to `greet` ends it ([`HANG_END`]): it logs `fbtest_hang_ended` and answers
 /// `{"ended": true}`. A hang whose future is dropped before that logs `fbtest_hang_dropped`.
 async fn hang() -> Response {
     let ended = HANG_END.notified();
@@ -808,6 +808,8 @@ async fn hang() -> Response {
     // Registered before the count, so that a connection to `greet` after the test saw the count is not lost.
     ended.as_mut().enable();
     HANGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // After the count, so a test that waits for this line sees the hang begun with no poll.
+    tracing::info!(event = "fbtest_hang_begun", "a hang request began");
     let mut dropped = HangDropped(true);
     ended.await;
     dropped.0 = false;

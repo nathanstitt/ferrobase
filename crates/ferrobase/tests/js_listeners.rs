@@ -941,7 +941,7 @@ fn a_stop_of_the_test_server_ends_while_a_request_cannot_end() {
 
 /// Item E of the Task 5 review (concern 2): a request that the slot forwards holds the slot until its handler ends, also
 /// when its client goes away. `GET /api/fbtest/hang` cannot end on its own; its client sends it, sees it begin
-/// (`/api/fbtest/hangs`) and closes the connection. A reset then waits (`reset_waits`): the old instance is not closed, so its
+/// (the log line `fbtest_hang_begun`) and closes the connection. A reset then waits (`reset_waits`): the old instance is not closed, so its
 /// listener `greet` answers, and that connection is the seam that ends the hang (`fbtest_hang_ended`). Only after that does
 /// the reset close the old instance (`reset_closes`) and answer 200. A forward that let the hang go with its client would
 /// drop it (`fbtest_hang_dropped`) and close the instance under it.
@@ -955,15 +955,7 @@ fn a_reset_waits_for_a_request_whose_client_went_away() {
     let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     client.write_all(format!("GET /api/fbtest/hang HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
-    let begun = || -> u64 {
-        let answer = ureq::get(&format!("{url}/api/fbtest/hangs")).call().unwrap_or_else(|error| panic!("hangs: {error}"));
-        serde_json::from_str::<Value>(&answer.into_string().unwrap()).unwrap()["begun"].as_u64().unwrap()
-    };
-    // The route gives no event to wait on, so this is a wait with a deadline: a request that never began fails here.
-    let deadline = std::time::Instant::now() + HANG_GUARD;
-    while begun() == 0 {
-        assert!(std::time::Instant::now() < deadline, "GET /api/fbtest/hang did not begin within {HANG_GUARD:?}");
-    }
+    server.lines_until(&["fbtest_hang_begun"]);
     drop(client);
 
     let request = control_post(&url, &server.ready, "/_test/reset");
