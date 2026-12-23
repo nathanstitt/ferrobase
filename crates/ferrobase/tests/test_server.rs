@@ -598,6 +598,39 @@ fn test_server_has_no_data_option() {
     );
 }
 
+/// `--trusted-proxy` is a flag of the key `http.trustedProxy`: a value that is no range is refused with that key. The twin:
+/// a range starts the server, and the instance of a reset still reads `X-Forwarded-For` of that proxy (a reset opens with
+/// the settings of the first start).
+#[test]
+fn test_server_takes_the_trusted_proxy_flag_as_the_key() {
+    let harness = harness();
+    let output = exit_output(&mut ferrobase(&[
+        "test-server",
+        "--app",
+        harness.app.to_str().unwrap(),
+        "--prebuilt",
+        harness.web.to_str().unwrap(),
+        "--trusted-proxy",
+        "not-a-range",
+    ]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("http.trustedProxy"), "{stderr}");
+    let tmp = ferrobase_testlog::private_tempdir();
+    let mut server =
+        start_test_server_with(&harness.app, &harness.web, tmp.path(), &[], &["--trusted-proxy", "127.0.0.1/32"], Stdio::inherit());
+    assert_eq!(server.ready["event"], "ready");
+    let forwarded = |server: &TestServer| {
+        let response = ureq::get(&format!("{}/api/notes/client", server.url)).set("X-Forwarded-For", "203.0.113.9").call();
+        json_of(response.unwrap_or_else(|error| panic!("/api/notes/client: {error}")))
+    };
+    let client = json!({"address": "203.0.113.9", "network": "203.0.113.9/32"});
+    assert_eq!(forwarded(&server), client);
+    assert_eq!(reset_of(&server).0, 200);
+    assert_eq!(forwarded(&server), client, "the instance of the reset keeps the trusted proxy");
+    assert!(server.end_stdin().success());
+}
+
 /// A control target of the router tests: it counts the calls of `/_test/record`, so that a test sees that a refused request
 /// did not run.
 #[derive(Default)]

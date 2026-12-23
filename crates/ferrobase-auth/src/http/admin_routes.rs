@@ -28,7 +28,7 @@ use super::{
 use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
-    events::EVENTS,
+    events_read::{EventFilter, EventReader},
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
     oidc::providers::{AppleFields, ProviderArgs, ProviderKind, providers_json},
@@ -36,9 +36,6 @@ use crate::{
     service::{Actor, Auth, Caller},
     sessions::source_of,
 };
-
-/// The most bytes of the user id of the filter of R48.
-const USER_BYTES: usize = 64;
 
 /// The routes R39 to R53.
 pub(crate) fn routes() -> Router<HttpState> {
@@ -161,8 +158,8 @@ async fn change_settings(State(state): State<HttpState>, bearer: Bearer, JsonBod
     Ok(Json(settings).into_response())
 }
 
-/// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R48); else
-/// a manager or a superuser passes (spec 6). Another caller is `forbidden`.
+/// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R49 to R53);
+/// else a manager or a superuser passes (spec 6). Another caller is `forbidden`.
 async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: bool) -> AuthResult<(Caller, Actor)> {
     let caller = caller(state, bearer, route).await?;
     let actor = if caller.kind == SessionKind::ApiToken {
@@ -368,20 +365,23 @@ async fn sign_out_user(State(state): State<HttpState>, UlidId(id): UlidId, beare
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// R48: a page of the events of each user, newest first, with the filters `user` and `event`.
+/// R48: a page of the auth event log, newest first, with the filters `user`, `event`, `since` and `until`. A superuser
+/// reads each row; a manager reads the manager view ([`EventReader`]). Another caller is `forbidden`.
 async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
-    admin(&state, &bearer, "R48", true).await?;
-    let query = query_of(query.as_deref(), &["user", "event", "before", "limit"])?;
-    let user = query.get("user").cloned();
-    if user.as_deref().is_some_and(|user| user.is_empty() || user.len() > USER_BYTES) {
-        return Err(invalid(format!("user must be a user id of 1 to {USER_BYTES} bytes")));
-    }
-    let event = query.get("event").cloned();
-    if event.as_deref().is_some_and(|event| !EVENTS.contains(&event)) {
-        return Err(invalid("event must be the name of an event of the audit log"));
-    }
-    let before = number(query.get("before"), "before", i64::MAX)?;
-    let limit = limit(query.get("limit"), EVENTS_PAGE)?;
-    let page = state.auth.blocking(move |auth| auth.admin_events(user, event, before, limit)).await?;
+    let (_, actor) = admin(&state, &bearer, "R48", false).await?;
+    let reader = EventReader::of(&state.settings, &actor)?;
+    let query = query_of(query.as_deref(), &["user", "event", "since", "until", "before", "limit"])?;
+    // The texts become numbers here; `EventFilter::query` makes the checks of the values, which the server call
+    // `ctx.auth.events` shares.
+    let filter = EventFilter {
+        user: query.get("user").cloned(),
+        event: query.get("event").cloned(),
+        since: number(query.get("since"), "since", i64::MAX)?,
+        until: number(query.get("until"), "until", i64::MAX)?,
+        before: number(query.get("before"), "before", i64::MAX)?,
+        limit: number(query.get("limit"), "limit", i64::from(EVENTS_PAGE))?,
+    };
+    let query = filter.query()?;
+    let page = state.auth.blocking(move |auth| auth.read_events(&reader, query)).await?;
     Ok(Json(page).into_response())
 }

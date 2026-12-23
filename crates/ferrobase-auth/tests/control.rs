@@ -700,7 +700,8 @@ async fn control_password_reset_link_refuses_an_invited_user() {
     assert_eq!(error_code(&auth.control(&reset_link_request("nobody@example.test")).await), "not_found");
 }
 
-/// Plan Task 11: `OPS` is the list of this task (and `user.password_reset_link` of plan 9-2 ruling 30), compared as
+/// Plan Task 11: `OPS` is the list of this task (and `user.password_reset_link` of plan 9-2 ruling 30, and the
+/// `api_token` ops of the remote CLI spec), compared as
 /// sets, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {
@@ -729,6 +730,9 @@ async fn control_ops_list() {
         "secret.list",
         "app_password.list",
         "app_password.revoke",
+        "api_token.create",
+        "api_token.list",
+        "api_token.revoke",
         "user.password_reset_link",
     ]);
     let names: std::collections::BTreeSet<&str> = OPS.iter().copied().collect();

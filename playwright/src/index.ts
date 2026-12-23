@@ -34,6 +34,11 @@ export interface FerrobaseOptions {
     readonly env?: string
     /** Settings of the server, each one as `--set <key>=<value>`; a link template may start with `{origin}`. */
     readonly settings?: Readonly<Record<string, string>>
+    /**
+     * `true` makes the loopback address a trusted proxy (`startServer({ trustProxy: true })`), so that `fetchFrom` of the
+     * server sets the client address of a request. Default `false`.
+     */
+    readonly trustProxy?: boolean
     /** When the server goes back to its seed. Default `test`. */
     readonly reset?: ResetMode
     /** The `ferrobase` binary. Left out: `FERROBASE_BIN`, else `ferrobase` on the PATH. */
@@ -54,6 +59,8 @@ export interface ServerOptions {
     readonly settings?: Readonly<Record<string, string>>
     /** `true` counts the auth throttles from the start; they are held by default. */
     readonly throttles?: boolean
+    /** See `FerrobaseOptions.trustProxy`. */
+    readonly trustProxy?: boolean
 }
 
 /** One console message or page error of a page of the test. */
@@ -146,6 +153,7 @@ function startOptions(ferrobase: FerrobaseOptions, options: ServerOptions = {}):
         env: options.env ?? ferrobase.env,
         settings,
         throttles: options.throttles,
+        trustProxy: options.trustProxy ?? ferrobase.trustProxy,
         binary: ferrobase.binary,
     }
 }

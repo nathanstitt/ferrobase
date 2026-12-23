@@ -4,7 +4,9 @@
 //! The binary opens `/message` (its packager connection) and `/hot` (the stock HMR client) when its JavaScript starts,
 //! and also when the bundle failed and the red screen shows (fact N1). Neither socket can carry the secret. The server
 //! reads and drops each frame of both. It sends one frame only: [`RELOAD_FRAME`] on `/message`, when a platform must
-//! reload and has no dev socket (ruling R13): the JavaScript of the bundle did not start, so no shell can reload.
+//! reload and has no dev socket (ruling R13): the JavaScript of the bundle did not start, so no shell can reload. An app
+//! whose bundle request came and whose dev socket did not say `hello` yet is in its start, and gets no reload frame
+//! (G81).
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -100,8 +102,65 @@ pub struct StockSockets {
     hot_open: watch::Sender<usize>,
     /// The app ids of the bundle requests, by platform (at most [`MAX_APPS`] for each).
     apps: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+    /// The apps that are in their start, by platform (at most [`MAX_APPS`] for each), by the app id of the bundle
+    /// request (empty when the request named no app). See [`StockSockets::bundle_requested`].
+    starting: Mutex<BTreeMap<&'static str, BTreeMap<String, Start>>>,
+    /// The number of the next [`Start`].
+    next_start: AtomicU64,
     /// `true` when the session ended: each socket closes, and no new socket opens.
     closing: watch::Sender<bool>,
+}
+
+/// The start of one app: the bundle request that began it, and the client id of its good answer.
+#[derive(Debug, Clone)]
+struct Start {
+    /// The number of the request. A later request of the same app replaces the start, so an earlier request does not
+    /// end it.
+    request: u64,
+    /// The client id of the good answer; `None` while the request waits for its answer.
+    client: Option<String>,
+}
+
+/// The start that one bundle request began ([`StockSockets::bundle_requested`]). The start ends when the answer is an
+/// error ([`StartMark::failed`]), and when the request ends with no whole answer (the mark is dropped before
+/// [`StartMark::sent`]: the binary dropped the connection, or the answer has no body). A start that a later request
+/// of the same app replaced is not changed.
+#[derive(Debug)]
+pub struct StartMark {
+    sockets: Arc<StockSockets>,
+    platform: Platform,
+    app: String,
+    /// `None` when the start was not recorded (a long app id, or [`MAX_APPS`] starts of the platform).
+    request: Option<u64>,
+    /// `true` after the whole answer went out, or after an error answer.
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl StartMark {
+    /// The good answer has the client id `client`: its `hello` ends the start ([`StockSockets::said_hello`]).
+    pub fn served(&self, client: &str) {
+        self.sockets.with_start(self, |start| start.client = Some(client.to_string()));
+    }
+
+    /// The answer is an error: the app shows a red screen, so it is not in its start, and it gets the reload by
+    /// `/message` (ruling R13).
+    pub fn failed(&self) {
+        self.done.store(true, Ordering::Relaxed);
+        self.sockets.end_start(self);
+    }
+
+    /// The whole answer went out.
+    pub fn sent(&self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for StartMark {
+    fn drop(&mut self) {
+        if !self.done.load(Ordering::Relaxed) {
+            self.sockets.end_start(self);
+        }
+    }
 }
 
 /// One `/message` socket: its query, and the channel of its reload frames.
@@ -151,6 +210,8 @@ impl StockSockets {
             message_open: watch::Sender::new(0),
             hot_open: watch::Sender::new(0),
             apps: Mutex::default(),
+            starting: Mutex::default(),
+            next_start: AtomicU64::new(0),
             closing: watch::Sender::new(false),
         })
     }
@@ -218,13 +279,72 @@ impl StockSockets {
         }
     }
 
+    /// Records that a bundle request of the app `app` (`None`: the request named no app) of `platform` came: the app is
+    /// in its start (G81) from now on, also while the request waits for a task. Its JavaScript loads or runs, and its
+    /// dev socket is not open yet, so a reload by `/message` would make React Native tear down the context in the
+    /// middle of the start. A starting app gets no reload by `/message`; its dev socket says `hello` with the old build
+    /// and gets `reload` through itself.
+    ///
+    /// The start ends at that `hello` ([`StockSockets::said_hello`]), at an error answer ([`StartMark::failed`]), and
+    /// when the request ends with no whole answer (the mark is dropped before [`StartMark::sent`]). A new `/message`
+    /// socket does not end it: the iOS binary opens `/message` when its bundle is loaded, before the script runs.
+    /// When [`MAX_APPS`] apps of the platform are in their start, a new app is not recorded: it gets the reload by
+    /// `/message`, as before.
+    pub fn bundle_requested(self: &Arc<Self>, platform: Platform, app: Option<&str>) -> StartMark {
+        let app = app.unwrap_or_default().to_string();
+        let mut request = None;
+        if app.len() <= MAX_APP_ID {
+            let mut starting = lock(&self.starting);
+            let apps = starting.entry(platform.as_str()).or_default();
+            if apps.len() < MAX_APPS || apps.contains_key(&app) {
+                let number = self.next_start.fetch_add(1, Ordering::Relaxed);
+                apps.insert(app.clone(), Start { request: number, client: None });
+                request = Some(number);
+            }
+        }
+        StartMark { sockets: self.clone(), platform, app, request, done: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Records that the dev socket of the client `client` of `platform` said `hello`: the start of its app ended.
+    pub fn said_hello(&self, platform: Platform, client: &str) {
+        if let Some(apps) = lock(&self.starting).get_mut(platform.as_str()) {
+            apps.retain(|_, start| start.client.as_deref() != Some(client));
+        }
+    }
+
+    /// Runs `change` on the start of `mark`, when a later request did not replace it.
+    fn with_start(&self, mark: &StartMark, change: impl FnOnce(&mut Start)) {
+        let Some(request) = mark.request else { return };
+        if let Some(start) = lock(&self.starting)
+            .get_mut(mark.platform.as_str())
+            .and_then(|apps| apps.get_mut(&mark.app))
+            .filter(|start| start.request == request)
+        {
+            change(start);
+        }
+    }
+
+    /// Ends the start of `mark`, when a later request did not replace it.
+    fn end_start(&self, mark: &StartMark) {
+        let Some(request) = mark.request else { return };
+        let mut starting = lock(&self.starting);
+        if let Some(apps) = starting.get_mut(mark.platform.as_str())
+            && apps.get(&mark.app).is_some_and(|start| start.request == request)
+        {
+            apps.remove(&mark.app);
+        }
+    }
+
     /// Sends [`RELOAD_FRAME`] to each `/message` socket of `platform` (and to each socket with no platform), of the app
-    /// when the socket names one. The count.
+    /// when the socket names one. A socket of an app in its start ([`StockSockets::bundle_requested`]) gets none; a socket that
+    /// names no app gets none while an app of the platform is in its start. The count.
     pub fn reload(&self, platform: Platform) -> usize {
         let apps = lock(&self.apps).get(platform.as_str()).cloned().unwrap_or_default();
+        let starting = lock(&self.starting).get(platform.as_str()).cloned().unwrap_or_default();
         lock(&self.message)
             .values()
             .filter(|socket| socket.query.takes(platform, &apps))
+            .filter(|socket| socket.query.app.as_ref().map_or(starting.is_empty(), |app| !starting.contains_key(app)))
             // A full channel already has a reload that waits.
             .filter(|socket| !matches!(socket.reload.try_send(()), Err(mpsc::error::TrySendError::Closed(()))))
             .count()
@@ -347,7 +467,7 @@ mod tests {
         tungstenite::{Error, Message},
     };
 
-    use super::{MAX_STOCK_FRAME, MAX_STOCK_SOCKETS, MessageQuery, RELOAD_FRAME, StockSockets, code_frame};
+    use super::{MAX_APPS, MAX_STOCK_FRAME, MAX_STOCK_SOCKETS, MessageQuery, RELOAD_FRAME, StockSockets, code_frame};
     use crate::dev::frames::SourceLine;
 
     type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -526,6 +646,92 @@ mod tests {
         // Both reloads went to it: one frame or two (a second reload before the first went out changes nothing).
         let frames = until_end(&mut unknown).await;
         assert!(!frames.is_empty() && frames.len() <= 2 && frames.iter().all(|frame| frame == RELOAD_FRAME), "{frames:?}");
+    }
+
+    /// G81: an app in its start gets no reload by `/message`, from its bundle request on; the start ends at the `hello`
+    /// of the client of its good answer, at an error answer, or when the request ends with no whole answer. A new
+    /// `/message` socket does not end it.
+    #[tokio::test]
+    async fn an_app_in_its_start_gets_no_reload_by_message() {
+        const APP: &str = "org.ferrobase.e2e.fixture";
+        let sockets = StockSockets::new();
+        let port = serve(sockets.clone()).await;
+        sockets.bundle_asked(Platform::Android, APP);
+        let android = open(port, &format!("/message?app={APP}")).await.unwrap();
+        let ios = open(port, "/message?role=ios").await.unwrap();
+        sockets.until_message_sockets(2).await;
+        // A request of each platform that waits for its answer: no reload goes to either app.
+        let android_start = sockets.bundle_requested(Platform::Android, Some(APP));
+        let ios_start = sockets.bundle_requested(Platform::Ios, Some(APP));
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        assert_eq!(sockets.reload(Platform::Ios), 0);
+        // The good answer, and the whole answer went out: the start stays.
+        android_start.served("client-a");
+        android_start.sent();
+        drop(android_start);
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        // A new `/message` socket of the app does not end the start (the iOS binary opens it before the script runs).
+        let again = open(port, &format!("/message?app={APP}")).await.unwrap();
+        sockets.until_message_sockets(3).await;
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        // A `hello` of another client, or of the client on another platform, ends no start.
+        sockets.said_hello(Platform::Android, "client-other");
+        sockets.said_hello(Platform::Ios, "client-a");
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        // The `hello` of the client ends the start.
+        sockets.said_hello(Platform::Android, "client-a");
+        assert_eq!(sockets.reload(Platform::Android), 2);
+        // An error answer ends the start.
+        ios_start.failed();
+        drop(ios_start);
+        assert_eq!(sockets.reload(Platform::Ios), 1);
+        // A request that ends with no whole answer (the connection dropped) ends the start.
+        let dropped = sockets.bundle_requested(Platform::Android, Some(APP));
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        dropped.served("client-b");
+        drop(dropped);
+        assert_eq!(sockets.reload(Platform::Android), 2);
+        // A later request of the same app replaces the start: the end of the earlier request does not change it.
+        let earlier = sockets.bundle_requested(Platform::Android, Some(APP));
+        let later = sockets.bundle_requested(Platform::Android, Some(APP));
+        earlier.failed();
+        drop(earlier);
+        assert_eq!(sockets.reload(Platform::Android), 0);
+        drop(later);
+        assert_eq!(sockets.reload(Platform::Android), 2);
+        // A request with no `app=` holds the sockets that name no app, and not the sockets of an app.
+        let no_app = (sockets.bundle_requested(Platform::Ios, None), sockets.bundle_requested(Platform::Android, None));
+        assert_eq!(sockets.reload(Platform::Ios), 0);
+        assert_eq!(sockets.reload(Platform::Android), 2);
+        drop(no_app);
+        for mut socket in [android, ios, again] {
+            socket.close(None).await.unwrap();
+            let frames = until_end(&mut socket).await;
+            assert!(frames.iter().all(|frame| frame == RELOAD_FRAME), "{frames:?}");
+        }
+    }
+
+    #[test]
+    fn the_apps_in_their_start_are_at_most_16_for_each_platform() {
+        let sockets = StockSockets::new();
+        let marks: Vec<_> =
+            (0..MAX_APPS + 4).map(|index| sockets.bundle_requested(Platform::Android, Some(&format!("app.{index}")))).collect();
+        // The same app again takes no new place: its newest request replaces the old one.
+        let newest = sockets.bundle_requested(Platform::Android, Some("app.0"));
+        newest.served("client-new");
+        let long = sockets.bundle_requested(Platform::Android, Some(&"x".repeat(super::MAX_APP_ID + 1)));
+        {
+            let starting = super::lock(&sockets.starting);
+            let apps = &starting[Platform::Android.as_str()];
+            assert_eq!(apps.len(), MAX_APPS);
+            assert_eq!(apps.get("app.0").and_then(|start| start.client.as_deref()), Some("client-new"));
+        }
+        // The replaced mark and the marks that were not recorded change nothing when they end.
+        drop((marks, long));
+        let starting = super::lock(&sockets.starting);
+        assert_eq!(starting[Platform::Android.as_str()].keys().collect::<Vec<_>>(), ["app.0"]);
+        drop(starting);
+        newest.sent();
     }
 
     #[tokio::test]

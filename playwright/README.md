@@ -56,6 +56,7 @@ test('Ann sees her notes', async ({ page, signInPage }) => {
 | `app` | `FERROBASE_APP` | The app directory. Use an absolute path. |
 | `env` | the setting `seed.env`, else `test` | The seed environment (`--env`). |
 | `settings` | none | Settings of the server, each one as `--set <key>=<value>`. A link template can start with `{origin}`. |
+| `trustProxy` | `false` | `true`: the loopback address is a trusted proxy (`--trusted-proxy 127.0.0.1/32`), so that `server.fetchFrom(address, …)` sets the client address of a request. |
 | `reset` | `test` | `test`: the server goes back to its seed before each test. `file`: before the first test of each file. `never`: no reset. Under Flashwright with more than one worker, the default `testOrder: 'longest-first'` can run files out of order. Do not rely on file order with `reset: 'file'` or `'never'`, or set `testOrder: 'file'`. |
 | `binary` | `FERROBASE_BIN`, else `ferrobase` on the PATH | The `ferrobase` binary. |
 | `browserClock` | `server` | `server`: `signInPage` and `newContext` set the browser clock of their context to the time of the server. `real`: they leave it. See "The clocks". |
@@ -77,7 +78,7 @@ A reset closes the old instance, copies the snapshot and opens a new instance. A
 ## The fixtures
 
 - `server` (worker): the test server of the worker. `baseURL` is `server.url`, so `page.goto('/')` opens the app.
-- `servers.start(options?)` (test): one more server, from the same build, with its own port and data. The options are `env`, `settings` and `throttles`. The `settings` are added to the `settings` of the worker option. The fixture stops each such server at the end of the test.
+- `servers.start(options?)` (test): one more server, from the same build, with its own port and data. The options are `env`, `settings`, `throttles` and `trustProxy`. The `settings` are added to the `settings` of the worker option. The fixture stops each such server at the end of the test.
 - `newContext(options?)` (test): a new browser context with the `baseURL` and the `contextOptions` of the project. The options of the call come last. The fixture closes each such context at the end of the test.
 - `signInPage(page, email, { server? })` (test): signs the context of `page` in as the user with `email`, with no form. It gives `{ id, token }`. See below.
 - `browserLog` (test): the console messages and the page errors of the default context and of the contexts of `newContext()`. `browserLog.entries` has each entry, the oldest first: `{ type, text, url }`, where `type` is the console type (`log`, `error`, `warning`, ...) or `pageerror`. `browserLog.errors()` gives the entries of type `error` and `pageerror`. When a test fails and the log has entries, the log is attached to its report as `browser log`: plain text, one line for each entry (`<type>: <text> (<url>)`). In Chromium, a CSP refusal is a console error.

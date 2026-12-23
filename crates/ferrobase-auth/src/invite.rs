@@ -2,7 +2,7 @@
 //! reads it and R20 accepts it. There is no open sign-up. A user who has not accepted has no password and no provider
 //! identity, so the user cannot sign in. Each check of a manager on a target runs again inside the write (review 20,
 //! item 1).
-use ferrobase_data::{Op, Row, UserId, Value as DataValue, WriteError};
+use ferrobase_data::{Op, Row, SeatKind, UserId, Value as DataValue, WriteError};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,7 +16,7 @@ use crate::{
     mail_tokens::{self, IssuedToken, MailTokenKind, NewToken},
     manage::{Act, Refusal, allow, check_in},
     names,
-    ops::{check_role, map_guard, note_from, users},
+    ops::{check_role, map_guard, note_from, seat_cause, users},
     password::UserNames,
     secrets::MacLabel,
     service::{Actor, Auth, ProviderView, Request, SignedIn, UserView},
@@ -136,12 +136,14 @@ fn already_active() -> AuthError {
 impl Auth {
     /// R40: a new user with an invite token, at once (spec 16.1). The role must be one that the actor can give
     /// (spec 6). The `users` row, its `_credentials` row with no password, the token and the event `invite.created`
-    /// commit together. With `send_mail` the invite mail goes to the email.
+    /// commit together. With `send_mail` the invite mail goes to the email. The seat check of the app runs in the same
+    /// write with the kind `invite`; a refusal writes nothing and sends no mail.
     ///
     /// # Errors
     ///
     /// `invalid_request`, `invalid_email`, `invalid_username`, `invalid_role`, `forbidden`, `conflict` (the email,
-    /// username or id is in use), `session_ended`, `user_disabled`, `storage`.
+    /// username or id is in use), `session_ended`, `user_disabled`, `seat_refused` (402, the app's message),
+    /// `seat_check_failed` (503), `storage`.
     pub fn invite(&self, actor: &Actor, args: InviteArgs) -> AuthResult<Invited> {
         self.invite_from(actor, args, &Source::default())
     }
@@ -181,12 +183,13 @@ impl Auth {
             }
         };
         let sent_to = if args.send_mail { email.clone() } else { String::new() };
+        let cause = seat_cause(actor, SeatKind::Invite);
         let (settings, actor, source, kept) = (self.settings.clone(), actor.clone(), source.clone(), refusal.clone());
         let (id, role, send_mail) = (args.id.clone(), args.role.clone(), args.send_mail);
         self.admin_write_step();
         let (_, issued) = self
             .db
-            .system_write_checked(first, vec![Op::Insert { collection: users()?, row }], move |tx| {
+            .system_write_seated(cause, first, vec![Op::Insert { collection: users()?, row }], move |tx| {
                 tx.execute(
                     "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, NULL, 0)",
                     params![id, email, username],
@@ -410,7 +413,11 @@ impl Auth {
                     })
                     .map_err(|error| {
                         refusal.or(error, |error| {
-                            if matches!(error, WriteError::NotFound { .. }) { mail_tokens::invalid_token() } else { storage(error) }
+                            if matches!(error, WriteError::NotFound { .. }) {
+                                mail_tokens::invalid_token()
+                            } else {
+                                crate::ops::storage_or_seat(error)
+                            }
                         })
                     })?;
                 Ok(())

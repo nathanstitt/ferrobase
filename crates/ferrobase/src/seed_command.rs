@@ -228,6 +228,15 @@ fn pending_migrations(file: &Path, migrations: &[PackageMigrations]) -> anyhow::
     Ok(status.iter().flat_map(|package| package.pending.iter().map(|name| format!("{}/{name}", package.package.as_str()))).collect())
 }
 
+/// The command that applies the pending migrations, with the paths of the seed, quoted for the shell. A dev-marked database
+/// is migrated by a start of `dev`. Any other database is migrated only by a start of `serve`, which makes the
+/// pre-migration backup.
+fn migrating_command(marked: bool, app: &Path, data: &Path) -> String {
+    let command = if marked { "dev" } else { "serve" };
+    let (app, data) = (ferrobase_build::shell_word(&app.to_string_lossy()), ferrobase_build::shell_word(&data.to_string_lossy()));
+    format!("ferrobase {command} --app {app} --data {data}")
+}
+
 /// An in-place run on the database `file` (ruling 42): the checks first, with no open, then the start of `serve` with the
 /// settings of the directory.
 async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
@@ -243,8 +252,9 @@ async fn in_place(args: &SeedArgs, file: &Path) -> anyhow::Result<SeedReport> {
         .context("the check of the migrations did not end")??;
     if !pending.is_empty() {
         bail!(
-            "seed_migrations_pending: the database has migrations that are not applied ({}): start `ferrobase serve` once, then run the seed again",
-            pending.join(", ")
+            "seed_migrations_pending: the database has migrations that are not applied ({}): start `{}` once, stop it, then run the seed again",
+            pending.join(", "),
+            migrating_command(marked, &args.app, &args.data)
         );
     }
     if !marked {
@@ -362,4 +372,19 @@ fn remove_path(path: &Path) -> anyhow::Result<()> {
         Err(error) => Err(error),
     };
     removed.with_context(|| format!("cannot remove {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_migrating_command_quotes_a_path_for_the_shell() {
+        let (app, data) = (Path::new("/work/my app"), Path::new("/srv/data$1"));
+        assert_eq!(migrating_command(true, app, data), "ferrobase dev --app '/work/my app' --data '/srv/data$1'");
+        assert_eq!(
+            migrating_command(false, Path::new("/work/app"), Path::new("/srv/it's")),
+            r"ferrobase serve --app /work/app --data '/srv/it'\''s'"
+        );
+    }
 }

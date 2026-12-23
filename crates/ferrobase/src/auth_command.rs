@@ -236,6 +236,12 @@ pub enum AuthCommand {
         #[command(subcommand)]
         command: AppPasswordCommand,
     },
+    /// Make, list or revoke the API tokens of a user, with no app screen.
+    ApiToken {
+        /// Create, list or revoke.
+        #[command(subcommand)]
+        command: ApiTokenCommand,
+    },
     /// Read or change the org settings.
     Settings {
         /// Get or set.
@@ -308,6 +314,55 @@ pub enum AppPasswordCommand {
         #[arg(long)]
         id: Option<String>,
         /// Each app password of the user.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+/// The commands of `ferrobase auth api-token`.
+#[derive(Debug, Subcommand)]
+pub enum ApiTokenCommand {
+    /// Make an API token of a user and print its text one time. The token ends after --expires-in-days (1 to 180).
+    /// Only a superuser gets the scope admin.
+    Create {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// A scope: read, write or admin. Give the flag one time for each scope.
+        #[arg(long = "scope", value_name = "SCOPE", required = true)]
+        scopes: Vec<String>,
+        /// The days until the token ends: 1 to 180.
+        #[arg(long, value_name = "DAYS", required = true)]
+        expires_in_days: u32,
+        /// The name of the token. The default is "ferrobase auth api-token create".
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Print the live API tokens of a user, oldest first, with no secret.
+    List {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Revoke one API token of a user (--id) or each one (--all). A client that uses it is refused at once.
+    #[command(group(ArgGroup::new("which").required(true).args(["id", "all"])))]
+    Revoke {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The id of the API token.
+        #[arg(long)]
+        id: Option<String>,
+        /// Each API token of the user.
         #[arg(long)]
         all: bool,
     },
@@ -404,6 +459,10 @@ impl AuthCommand {
             | AuthCommand::ResetSecrets { common, .. }
             | AuthCommand::Events { common, .. }
             | AuthCommand::AppPassword { command: AppPasswordCommand::List { common, .. } | AppPasswordCommand::Revoke { common, .. } }
+            | AuthCommand::ApiToken {
+                command:
+                    ApiTokenCommand::Create { common, .. } | ApiTokenCommand::List { common, .. } | ApiTokenCommand::Revoke { common, .. },
+            }
             | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } }
             | AuthCommand::Provider {
                 command: ProviderCommand::Set { common, .. } | ProviderCommand::Remove { common, .. } | ProviderCommand::List { common },
@@ -530,6 +589,22 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
                 args["id"] = Value::from(id.as_str());
             }
             Ok(("app_password.revoke".into(), args))
+        }
+        AuthCommand::ApiToken { command: ApiTokenCommand::Create { user, scopes, expires_in_days, name, .. } } => {
+            let mut args = json!({"user": user, "scopes": scopes, "expiresInDays": expires_in_days});
+            if let Some(name) = name {
+                args["name"] = Value::from(name.as_str());
+            }
+            Ok(("api_token.create".into(), args))
+        }
+        AuthCommand::ApiToken { command: ApiTokenCommand::List { user, .. } } => user_op("api_token.list", user),
+        AuthCommand::ApiToken { command: ApiTokenCommand::Revoke { user, id, .. } } => {
+            // `--all` sends no id: the op then revokes each token of the user. Clap takes exactly one of the two flags.
+            let mut args = json!({"user": user});
+            if let Some(id) = id {
+                args["id"] = Value::from(id.as_str());
+            }
+            Ok(("api_token.revoke".into(), args))
         }
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
@@ -899,6 +974,8 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
             }
             text
         }
+        // The text of the new token alone: it is shown this one time.
+        AuthCommand::ApiToken { command: ApiTokenCommand::Create { .. } } => format!("{}\n", result["token"].as_str().unwrap_or_default()),
         AuthCommand::Token { .. } => {
             let mut text = format!("{}\n", result["accessToken"].as_str().unwrap_or_default());
             if let Some(refresh) = result["refreshToken"].as_str() {
@@ -1028,10 +1105,18 @@ fn unavailable_packages(data: &Path) -> anyhow::Result<Option<Value>> {
 }
 
 async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobase_log::spawn::FileLock) -> anyhow::Result<Value> {
+    // The direct path has no JS pool, so no seat rule runs here (ruling R8 of the seat plan): the operator, who holds the
+    // data directory, is told. The mark is read before the open, with a read-only connection; a mark that cannot be read
+    // gives the line too. The line comes only after the open succeeded, so a refused open (`package_unavailable`) prints
+    // no line for an op that did not run.
+    let not_checked = seat_granting(line) && crate::seat_code::marked(data).unwrap_or(true);
     let (auth, user_changes) = match open_direct_parts(data, inputs).await? {
         Ok(opened) => opened,
         Err(answer) => return Ok(answer),
     };
+    if not_checked {
+        eprintln!("{}", crate::seat_code::NOT_CHECKED);
+    }
     let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
     // The changes of this command are handled before the database closes; a row that is still left goes at the next
@@ -1043,6 +1128,16 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: ferrobas
     drop(auth);
     drop(lock);
     Ok(answer)
+}
+
+/// True for a request whose op can give a user a seat: `user.create` (also an invite), `user.set_role`, `user.enable`, and
+/// `user.set_superuser` with `on`. A superuser removal never runs the seat rule.
+fn seat_granting(line: &Value) -> bool {
+    match line["op"].as_str() {
+        Some("user.create" | "user.set_role" | "user.enable") => true,
+        Some("user.set_superuser") => line["args"]["on"] == true,
+        _ => false,
+    }
 }
 
 /// The database of `data` with the core schema, its pending core migrations run, and the auth tables and guard.

@@ -179,7 +179,7 @@ impl Driver {
             parent,
             target,
             input: input.to_string(),
-            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin::new(format!("call-{id}"), None),
             deadline,
             cpu: None,
             events: events.into(),
@@ -613,7 +613,7 @@ pub fn note(id: &str, title: &str) -> Row {
 
 /// The origin of a client write of alice.
 pub fn origin() -> Origin {
-    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
+    Origin::new("pool-test".to_string(), Some(alice()))
 }
 
 /// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
@@ -768,7 +768,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
     TopCall {
         target: TopTarget::Job { package, name: name.to_string() },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
-        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
+        origin: Origin::new(format!("job-{name}"), None),
         limit,
         job: None,
         route: None,
@@ -812,4 +812,72 @@ pub fn spawn_call(
 /// The result of a job of `spawn_job`; a wait past `HANG_GUARD`, or no place, fails the test.
 pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: &str) -> Result<String, CallError> {
     within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
+}
+
+/// The read of the audit log of the tests of `ctx.auth.events`: it records each call (the caller and the filter), and
+/// answers a caller of the role `admin` with one row and each other caller `forbidden`, as the binary does for a manager
+/// and a member.
+pub struct RecordingEvents {
+    calls: Mutex<Vec<(ferrobase_js::RouteIdentity, ferrobase_js::auth_events::AuthEventsFilter)>>,
+    /// The number of calls that reached the service.
+    arrivals: tokio::sync::watch::Sender<usize>,
+    /// While false, a call does not end until the test opens the gate.
+    gate: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for RecordingEvents {
+    fn default() -> Self {
+        Self { calls: Mutex::default(), arrivals: tokio::sync::watch::channel(0).0, gate: tokio::sync::watch::channel(true).0 }
+    }
+}
+
+impl RecordingEvents {
+    /// The calls so far, in order.
+    pub fn calls(&self) -> Vec<(ferrobase_js::RouteIdentity, ferrobase_js::auth_events::AuthEventsFilter)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// From now on, a call does not end until `release`.
+    pub fn hold(&self) {
+        self.gate.send_replace(false);
+    }
+
+    /// Ends the held calls and each call after.
+    pub fn release(&self) {
+        self.gate.send_replace(true);
+    }
+
+    /// Waits until `count` calls have reached the service (an event, not a time).
+    pub async fn arrived(&self, count: usize) {
+        let mut arrivals = self.arrivals.subscribe();
+        if tokio::time::timeout(HANG_GUARD, arrivals.wait_for(|arrived| *arrived >= count)).await.is_err() {
+            panic!("{count} calls did not reach the service in {HANG_GUARD:?}");
+        }
+    }
+}
+
+impl ferrobase_js::auth_events::AppAuthEvents for RecordingEvents {
+    fn events(
+        &self,
+        caller: ferrobase_js::RouteIdentity,
+        filter: ferrobase_js::auth_events::AuthEventsFilter,
+    ) -> ferrobase_js::auth_events::AuthEventsFuture {
+        let admin = caller.user.role == "admin";
+        let user = caller.user.id.to_string();
+        self.calls.lock().unwrap().push((caller, filter));
+        self.arrivals.send_modify(|count| *count += 1);
+        let mut gate = self.gate.subscribe();
+        Box::pin(async move {
+            // The sender lives as long as the service, which outlives each call.
+            let _ = gate.wait_for(|open| *open).await;
+            if admin {
+                Ok(serde_json::json!({ "events": [{ "id": 7, "event": "sign_in", "user": user }], "next": null }))
+            } else {
+                Err(ferrobase_js::auth_events::AuthEventsRefusal {
+                    code: "forbidden",
+                    message: "only a superuser or a manager can read the auth event log".to_string(),
+                })
+            }
+        })
+    }
 }

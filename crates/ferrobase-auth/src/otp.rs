@@ -384,7 +384,9 @@ impl Auth {
                 Ok::<(), WriteError>(())
             })
             .map_err(|error| {
-                refusal.or(error, |error| if matches!(error, WriteError::NotFound { .. }) { invalid_code() } else { storage(error) })
+                refusal.or(error, |error| {
+                    if matches!(error, WriteError::NotFound { .. }) { invalid_code() } else { crate::ops::storage_or_seat(error) }
+                })
             })?;
         Ok(())
     }

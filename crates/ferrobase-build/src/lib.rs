@@ -9,6 +9,7 @@ mod css;
 mod depfix;
 pub mod dev;
 mod diagnostic;
+mod duplicates;
 mod env;
 mod error;
 mod fingerprint;
@@ -38,6 +39,7 @@ mod syntax;
 mod tailwind;
 mod text;
 mod uniwind;
+pub mod walk;
 mod web;
 
 pub use client_packages::{ClientNav, ClientPackage, ClientPackages, ClientSettings, ClientSlotEntry, companion_link};
@@ -131,6 +133,27 @@ pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[Str
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    web_resolve_kind(app, importer, specifier, rolldown_common::ImportKind::Import)
+}
+
+/// As [`web_resolve_for_tests`], for a `require()` of `specifier`: the resolver takes the `require` condition, not
+/// `import`.
+///
+/// # Errors
+/// The text of the resolve error.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn web_require_for_tests(app: &std::path::Path, importer: &std::path::Path, specifier: &str) -> Result<std::path::PathBuf, String> {
+    web_resolve_kind(app, importer, specifier, rolldown_common::ImportKind::Require)
+}
+
+#[cfg(feature = "test-support")]
+fn web_resolve_kind(
+    app: &std::path::Path,
+    importer: &std::path::Path,
+    specifier: &str,
+    kind: rolldown_common::ImportKind,
+) -> Result<std::path::PathBuf, String> {
     use oxc_resolver::FileSystem as _;
     let resolver = rolldown_resolver::Resolver::new(
         rolldown_fs::OsFileSystem::new(false),
@@ -140,7 +163,7 @@ pub fn web_resolve_for_tests(app: &std::path::Path, importer: &std::path::Path, 
         resolve::web_resolve_options(),
     );
     resolver
-        .resolve(Some(importer), specifier, rolldown_common::ImportKind::Import, false)
+        .resolve(Some(importer), specifier, kind, false)
         .map(|resolved| std::path::PathBuf::from(resolved.path.as_str()))
         .map_err(|error| error.to_string())
 }

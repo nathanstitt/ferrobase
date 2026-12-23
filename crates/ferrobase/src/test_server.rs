@@ -300,6 +300,9 @@ pub struct TestServerArgs {
     pub prebuilt: Option<PathBuf>,
     /// The seed environment (`--env`); `None`: the setting `seed.env`, else `test`.
     pub env: Option<String>,
+    /// The trusted proxies (`--trusted-proxy`, CIDR ranges): each one is a flag of the key `http.trustedProxy`, and the
+    /// layers check it as a value of that key.
+    pub trusted_proxy: Vec<String>,
     /// The limits of routes and of `fetch` (`--route-*` and `--fetch-*`). Each setting of server code that no flag gives
     /// comes from the layers, as for `serve` (the process env; the data directory is new, so it has no `.env`): a test
     /// can raise the limit of an `after` hook that waits for the test.
@@ -377,15 +380,16 @@ fn instance_fields(line: &serde_json::Value) -> serde_json::Map<String, serde_js
     ["seed", "setupToken"].into_iter().filter_map(|key| line.get(key).map(|value| (key.to_string(), value.clone()))).collect()
 }
 
-/// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--set <key>=<value>]...`: `serve` with a temporary data
-/// directory, the shifted clock and the control routes. It prints one ready line
+/// `ferrobase test-server --app <dir> [--prebuilt <dir>] [--trusted-proxy <CIDR>]... [--set <key>=<value>]...`: `serve`
+/// with a temporary data directory, the shifted clock and the control routes. It prints one ready line
 /// `{"event":"ready","url":...,"buildId":...,"controlToken":...}` (the token that each request to a control route sends in
 /// [`CONTROL_HEADER`]; with `"listeners": {"<package>.<name>": port}` when a listener is bound,
 /// `"seed": {"day": "YYYY-MM-DD", "startMs": ms, "utcOffsetMinutes": minutes, "env": name, "key": key}` when the app has a
 /// seed, and `"setupToken"` while no superuser exists) and stops at the end of its stdin or at SIGTERM or SIGINT, then
 /// removes its data directory and its build directory. It binds its listener itself and serves the instance through a
-/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b). `/_test/reset` opens a new instance on a new data directory under the same listener (rulings 1-3,
-/// 1d, 1e); a reset that fails stops it with an error.
+/// [`Slot`]; SIGHUP is ignored (plan test-e2e, rulings 1a and 1b). `/_test/reset` opens a new instance on a new data
+/// directory under the same listener (rulings 1-3, 1d, 1e), with the same settings (so the same trusted proxies); a reset
+/// that fails stops it with an error.
 ///
 /// # Errors
 ///
@@ -429,6 +433,7 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let mut flags = vec![("http.publicUrl".to_string(), origin.clone())];
     // The flags of the listeners are flags of their keys: the layers check each value as the value of its key.
     flags.extend(args.listeners.flags());
+    flags.extend(args.trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
     crate::serve_settings::refuse_doubled(&crate::serve_settings::ServeGiven::default(), &args.server_code, &args.set)?;
     let (throttles, set) = throttles_of(args.set)?;
     let set = set_flags(set, &origin)?;
@@ -1403,7 +1408,8 @@ fn record_of(
         None => (current.as_ref(), None),
     };
     let session = code.session(&ops).map_err(|_| record_refusal("server_busy", "no runtime of the server code was free".to_string()))?;
-    let origin = Origin { request_id: "_test/record".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+    // A write of the harness acts for no user: its audit rows record the actor kind `system`.
+    let origin = Origin::new("_test/record".to_string(), None);
     let written = database
         .write_keyed_marked_stamped(&Authority::Full, origin, None, ops, session, None, decided)
         .map_err(|error| record_refusal(error.code(), error.to_string()))?;

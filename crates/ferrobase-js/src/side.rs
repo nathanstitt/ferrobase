@@ -70,6 +70,9 @@ pub(crate) enum SideKind {
     ListenerAuthenticate,
     /// The frame of a listener call: its bytes, once, before the handler runs. Served only in a listener call.
     ListenerFrame,
+    /// `ctx.auth.events` (the read of the audit log by managers, Task 4): a page of the audit log for the caller of the
+    /// call. Served only in a route call with a caller and in a call of `rpc.define`.
+    AuthEvents,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -118,6 +121,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "listener.write" => Some(SideKind::ListenerWrite),
         "listener.authenticate" => Some(SideKind::ListenerAuthenticate),
         "listener.frame" => Some(SideKind::ListenerFrame),
+        "auth.events" => Some(SideKind::AuthEvents),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -157,6 +161,7 @@ impl SideKind {
             SideKind::ListenerWrite => "listener.write",
             SideKind::ListenerAuthenticate => "listener.authenticate",
             SideKind::ListenerFrame => "listener.frame",
+            SideKind::AuthEvents => "auth.events",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -190,18 +195,21 @@ impl SideKind {
                 | SideKind::ListenerWrite
                 | SideKind::ListenerAuthenticate
                 | SideKind::ListenerFrame
+                | SideKind::AuthEvents
         )
     }
 
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests. A
     /// conversion takes one too: its input, which can be large, is held in Rust outside the memory limit of the call
-    /// while it waits for a place of the convert service.
+    /// while it waits for a place of the convert service. A read of the audit log takes one, so that one call cannot
+    /// park an unbounded number of reads on the blocking pool.
     pub(crate) fn takes_permit(self) -> bool {
         matches!(
             self,
             SideKind::Fetch
                 | SideKind::MailSend
+                | SideKind::AuthEvents
                 | SideKind::PushSend
                 | SideKind::FilesPut
                 | SideKind::FilesGet
@@ -238,6 +246,9 @@ impl SideKind {
             SideKind::ConvertFile | SideKind::ConvertRead | SideKind::ConvertWrite | SideKind::ConvertText => true,
             // The frame is in Rust already; the JS half asks for it before the handler runs, so no transaction is open.
             SideKind::Cancel | SideKind::BodyOutgoing | SideKind::ListenerFrame => false,
+            // The recheck of the caller and the read of the page are both reads on the auth read connection, not on
+            // the writer, so a transaction that waits for them holds the writer for no peer.
+            SideKind::AuthEvents => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
         }
@@ -534,6 +545,15 @@ pub(crate) struct SideContext {
     /// The connection of a listener call (plan 3c-2, ruling 16): `Some` only in the attempt of a listener call. The
     /// listener requests take the connection from here, never from the text of a request.
     pub(crate) listener: Option<Arc<crate::listener_call::ListenerCallSide>>,
+    /// The caller of a route call, of a call of `rpc.define`, of a function rule of a channel and of a listener call
+    /// (`RouteChannels::scope`); `None` for each other call. `auth.events` takes its caller from here, never from the text
+    /// of a request.
+    pub(crate) route: Option<crate::route_call::RouteScope>,
+    /// The record of a call of `rpc.define`, of a function rule of a channel and of a listener call: a caller that a
+    /// recheck found gone marks it. `None` for each other call.
+    pub(crate) seq: Option<Arc<crate::rpc::CallSeq>>,
+    /// The read of the audit log that `auth.events` uses; `None` when none is attached to the pool.
+    pub(crate) auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -619,6 +639,10 @@ impl Side {
                 self.files(request, kind, text, bytes, context, taken);
             }
             Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::AuthEvents) => match crate::auth_events::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -905,6 +929,9 @@ mod tests {
             convert: None,
             fetch: Arc::new(fetch::FetchGrant { package: None, grants: ferrobase_data::Grants::app_code() }),
             listener: None,
+            route: None,
+            seq: None,
+            auth_events: None,
         }
     }
 

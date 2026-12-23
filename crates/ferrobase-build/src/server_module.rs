@@ -1191,8 +1191,9 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 ///
 /// The output is ES modules with code splitting and no minify. TypeScript types are removed (`import type` only: an unused
 /// value import stays, so a wrong path in it is an error). Bare imports resolve from `<app>/node_modules` with the
-/// conditions `browser`, `import` and `default` and the main fields `module`, `browser` and `main` (the runtime has no
-/// Node built-ins, so a package's browser build is the one that can run) and the object form of the `browser` field (a
+/// conditions `browser`, `default`, and `import` for an import or `require` for a `require()`, and the main fields
+/// `module`, `browser` and `main` (the runtime has no Node built-ins, so a package's browser build is the one that can
+/// run) and the object form of the `browser` field (a
 /// path or a bare module remapped to a path, or stubbed with `false` as an empty module); `process.env.NODE_ENV` is
 /// `"production"`.
 /// The source maps have no `sourcesContent`, and their sources are relative to the app (`packages/<name>/…` for a file of a
@@ -1427,6 +1428,21 @@ fn one_module(key: &str, modules: &mut Vec<OutputModule>) -> Result<OutputModule
     Ok(modules.remove(0))
 }
 
+/// The resolve options of the server bundle.
+pub(crate) fn server_resolve_options() -> ResolveOptions {
+    ResolveOptions {
+        extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
+        // `browser` comes before `main`, and is a condition: the runtime has no Node built-ins, so the entry of a
+        // package that has a browser build (`debug` reads `tty` in its Node entry, `nanoid` `node:crypto`) is the
+        // one that can run here. The resolver adds `import` for an import and `require` for a `require()`.
+        condition_names: Some(["browser", "default"].map(String::from).to_vec()),
+        main_fields: Some(["module", "browser", "main"].map(String::from).to_vec()),
+        // The object form of the field: a path or a bare module remapped to a path, or stubbed with `false`.
+        alias_fields: Some(vec![vec!["browser".to_string()]]),
+        ..Default::default()
+    }
+}
+
 /// The build of `build_server_bundle_with_files` for the canonical `app`. The plugin records what it read in `reads`,
 /// and `watched` gets the files that Rolldown watches for the build, also when it fails.
 async fn build_in_span(
@@ -1518,17 +1534,7 @@ async fn build_in_span(
             ..Default::default()
         }),
         define: Some([("process.env.NODE_ENV".to_string(), "\"production\"".to_string())].into_iter().collect()),
-        resolve: Some(ResolveOptions {
-            extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
-            // `browser` comes before `main`, and is a condition: the runtime has no Node built-ins, so the entry of a
-            // package that has a browser build (`debug` reads `tty` in its Node entry, `nanoid` `node:crypto`) is the
-            // one that can run here.
-            condition_names: Some(["browser", "import", "default"].map(String::from).to_vec()),
-            main_fields: Some(["module", "browser", "main"].map(String::from).to_vec()),
-            // The object form of the field: a path or a bare module remapped to a path, or stubbed with `false`.
-            alias_fields: Some(vec![vec!["browser".to_string()]]),
-            ..Default::default()
-        }),
+        resolve: Some(server_resolve_options()),
         // Keep an unused value import: TypeScript's default drops it before it is resolved, so a wrong path in it
         // would pass the build unseen. Only `import type` is removed, before the schema check sees the import.
         transform: Some(BundlerTransformOptions {
@@ -1891,6 +1897,42 @@ fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file that the resolver of the server bundle gives for `specifier`, imported from `importer` of the fixture
+    /// with `kind`.
+    fn server_resolve(importer: &str, specifier: &str, kind: rolldown_common::ImportKind) -> Result<String, String> {
+        use oxc_resolver::FileSystem as _;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-require-condition").canonicalize().unwrap();
+        let resolver = rolldown_resolver::Resolver::new(
+            rolldown_fs::OsFileSystem::new(false),
+            fixture.clone(),
+            Platform::Neutral,
+            &rolldown_common::TsConfig::Auto(false),
+            server_resolve_options(),
+        );
+        resolver
+            .resolve(Some(&fixture.join(importer)), specifier, kind, false)
+            .map(|resolved| Path::new(resolved.path.as_str()).strip_prefix(&fixture).unwrap().to_string_lossy().replace('\\', "/"))
+            .map_err(|error| error.to_string())
+    }
+
+    /// The server bundle resolves a `require()` with the `require` condition and an import with `import` (G79): a
+    /// CommonJS file gets the CommonJS file of a dual package and of `@babel/runtime`'s helper, an ES module the ES
+    /// module files. A package with only `import` does not resolve from a `require()`.
+    #[test]
+    fn a_require_takes_the_require_condition_in_the_server_bundle() {
+        use rolldown_common::ImportKind::{Import, Require};
+        let cjs = "node_modules/fx-lib/lib/commonjs/rows.js";
+        let esm = "node_modules/fx-lib/esm/index.mjs";
+        let helper = "@babel/runtime/helpers/interopRequireDefault";
+        assert_eq!(server_resolve(cjs, "fx-dual", Require).unwrap(), "node_modules/fx-dual/cjs.cjs");
+        assert_eq!(server_resolve(cjs, helper, Require).unwrap(), "node_modules/@babel/runtime/helpers/interopRequireDefault.js");
+        assert_eq!(server_resolve(esm, "fx-dual", Import).unwrap(), "node_modules/fx-dual/esm.mjs");
+        assert_eq!(server_resolve(esm, helper, Import).unwrap(), "node_modules/@babel/runtime/helpers/esm/interopRequireDefault.js");
+        assert_eq!(server_resolve(esm, "fx-import-only", Import).unwrap(), "node_modules/fx-import-only/esm.mjs");
+        let refused = server_resolve(cjs, "fx-import-only", Require);
+        assert!(refused.is_err(), "{refused:?}");
+    }
 
     /// A build of one step that gives no module or a chunk beside the module is refused with `step_module_chunks`.
     #[test]

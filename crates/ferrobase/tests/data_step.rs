@@ -367,9 +367,11 @@ fn dump(conn: &rusqlite::Connection) -> Vec<(String, String, Option<String>)> {
         .unwrap()
 }
 
-/// A database of its own with the contents of the database of `data`, at `to`.
+/// A database of its own with the contents of the database of `data`, at `to`. It is the online backup of SQLite, as
+/// the backup of the server makes: `VACUUM INTO` writes the copy with an insert into each table, and the read-only
+/// layer of the authorizer refuses an insert into `audit`.
 fn copy_database(data: &Path, to: &Path) -> rusqlite::Connection {
-    database(data).execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
+    database(data).backup("main", to, None).unwrap();
     ferrobase_data::connection::open(to).unwrap()
 }
 

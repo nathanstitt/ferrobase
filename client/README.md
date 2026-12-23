@@ -227,6 +227,16 @@ routes.get('/notes/:id/title', async (_request, ctx) => {
 - A route answer gets `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` when the `Response` has no `Cache-Control`. The server sends no CORS header.
 - A private route takes the caller from the bearer of 1c: a session token or an API token. A bearer that is not valid gets 401. An API token needs the scope `read` for `GET` and `HEAD`, and the scopes `read` and `write` for each other method, because each answer carries data (403 `insufficient_scope`). Its `ctx.db` refuses a read without the scope `read` and a write without the scope `write`. The table of each entry point is "The scopes of an API token" in the main README (`../README.md`). A request with a bearer over plain HTTP from a peer that is not loopback and not in `--lan` gets 403 `insecure_transport`. Each route request, public or private, counts in a rate limit of its own (class R of the throttle of 1c): 3,000 requests in 5 minutes for one client address (an IPv6 address counts by its /64). Past it, the answer is 429 with `Retry-After`. Sign-in and refresh of 1c have another budget (600 in 5 minutes), so route traffic never stops a sign-in. A sender that comes from few addresses and sends more than about 10 requests a second on average gets 429.
 - A public route refuses each `Authorization` header that is not a `Bearer` (401, before the route runs), so a sender that uses HTTP Basic cannot call it. The route never sees the header `Authorization` or `Cookie`.
+- `ctx.client` is the client address of the request, `{ address, network }` (frozen), or `null` for a request or a socket with no peer address (mostly in a test). The `ctx` of a job, a hook or a cron task has no `client`. `network` is the address with `/32` for IPv4 and its `/64` for IPv6. The server computes it one time for each request, with the rule of the class-R limit: the socket peer, or, behind a trusted proxy (`http.trustedProxy`, `FERROBASE_HTTP_TRUSTED_PROXY`, `--trusted-proxy`), the forwarded client. A route never sees `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. A function of `rpc.define` has the same `ctx.client`. See "Behind a reverse proxy" in the main README.
+- `ctx.limit` is `kv.limit` of the package (see "KV and cron"). For example, a limit of 5 form posts a minute for each client network:
+
+```ts
+routes.post('/submit', async (_request, ctx) => {
+    if (ctx.client === null) return new Response(null, { status: 400 })
+    const hit = await ctx.limit({ key: `forms:${ctx.client.network}`, max: 5, windowMs: 60_000 })
+    return Response.json(hit, { status: hit.allowed ? 200 : 429 })
+}, { public: true })
+```
 - A route cannot set a cookie whose name starts with `__Host-fb_` (the cookies of 1c): the server drops that `Set-Cookie`. The buffer cap for waiting bodies is `--route-calls` times `--route-body-limit-mb`; with large values it is no cap.
 - A route call acts for its caller during the whole call: before each write, each `begin` and each commit, the server checks the session again. An ended session, a disabled user, or a role that changed gives `session_ended` (401). A call that outlives its access token (10 min) refuses later writes.
 
@@ -275,6 +285,7 @@ routes.get('/hello', async () => {
 ### KV and cron
 
 - `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` keep JSON values (at most 64 KiB) under keys of 1 to 512 bytes. In a hook or in `db.transaction`, a KV call is part of the transaction. A guard cannot use KV.
+- `kv.limit({ key, max, windowMs })` counts one hit on a fixed-window counter of the package, and gives `{ allowed, remaining, retryAfterMs }`. The first counted hit starts a window of `windowMs`. A hit counts only while the window has fewer than `max` hits. A refused hit does not count. A counted hit gives `remaining` = `max` minus the count and `retryAfterMs: 0`; a refused hit gives `remaining: 0` and the milliseconds to the end of the window (at least 1). `key` is 1 to 512 bytes of UTF-8, `max` a whole number from 1 to 1,000,000, `windowMs` a whole number from 1 ms to 30 days; a value out of its range is a `TypeError`. Parallel hits never count more than `max`. In a hook or in `db.transaction` a hit is part of the transaction, and a rollback takes it back: call an abuse limit outside `db.transaction`. The counters are not KV rows (`kv.list` does not show them). The trim deletes a counter whose window ended, and an uninstall of the package deletes its counters.
 - `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
 
 ### The DAV package: `dav.files` and `dav.hooks`
@@ -357,6 +368,18 @@ The server is a child process of the test (`server.pid` is its process id). It s
 ```ts
 const alice = await server.signIn({ role: 'member' })
 const answer = await alice.fetch('/api/notes/notes/n1/title')
+```
+
+`startServer({ trustProxy: true })` starts the server with `--trusted-proxy 127.0.0.1/32`: the loopback address of the test is then a trusted proxy. `server.fetchFrom(address, path, init)` and `user.fetchFrom(...)` send the request with `X-Forwarded-For: <address>`, so `ctx.client.address` of the route is `address`. `address` must be an IPv4 or IPv6 address, else `fetchFrom` throws a `TypeError`. An IPv6 zone (`fe80::1%eth0`) has no meaning to the server: it drops the zone. Without `trustProxy`, `fetchFrom` throws an `Error` and sends nothing, because the server would ignore the header. A test of the route `/submit` above:
+
+```ts
+const server = await startServer({ app, prebuilt, binary, trustProxy: true })
+const statuses: number[] = []
+for (let submit = 0; submit < 6; submit++) {
+    statuses.push((await server.fetchFrom('203.0.113.1', '/api/notes/submit', { method: 'POST' })).status)
+}
+expect(statuses).toEqual([200, 200, 200, 200, 200, 429])
+expect((await server.fetchFrom('203.0.113.2', '/api/notes/submit', { method: 'POST' })).status).toBe(200)
 ```
 
 `server.listeners` has the address of each JS listener that the app defines, by its full name. `test-server` binds each one on `127.0.0.1` with a free port, in plain mode (no TLS). An app with no JS listener gets an empty map. A test connects with `node:net`:

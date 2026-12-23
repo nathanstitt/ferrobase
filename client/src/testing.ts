@@ -2,6 +2,7 @@
 // process of the test (the server is a Rust binary: no Node add-on is allowed), with a temporary data directory of its
 // own, a clock that the test moves and the control routes below `/_test/`.
 import { type ChildProcess, spawn } from 'node:child_process'
+import { isIP } from 'node:net'
 import { createInterface } from 'node:readline'
 import { keysOf, signedOutKeyOf } from './auth/storage.ts'
 
@@ -54,6 +55,15 @@ export interface TestServer {
     reset(options?: { throttles?: boolean }): Promise<ResetAnswer>
     /** `fetch` of `path` against `url`. */
     fetch(path: string, init?: RequestInit): Promise<Response>
+    /**
+     * `fetch` of `path` against `url`, as a request from the client `address` (an IPv4 or IPv6 address): it sends
+     * `X-Forwarded-For: <address>`. Only for a server of `startServer({ trustProxy: true })`: the loopback address is then
+     * the trusted proxy, so the server reads `X-Forwarded-For` of the test's own requests, and `ctx.client` is `address`.
+     * Rejects, and sends nothing, when the server has no trusted proxy (it would ignore the header) or when `address` is no
+     * IP address. An IPv6 zone (`fe80::1%eth0`) has no meaning to the server: it drops the zone, so `ctx.client.address`
+     * has none. Do not use a zone.
+     */
+    fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
     readonly jobs: {
         /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
         idle(): Promise<void>
@@ -170,6 +180,8 @@ export interface SignedIn {
     readonly token: string
     /** `fetch` of `path` against the server, as this user. */
     fetch(path: string, init?: RequestInit): Promise<Response>
+    /** `TestServer.fetchFrom` as this user: the request has the bearer and `X-Forwarded-For: <address>`. */
+    fetchFrom(address: string, path: string, init?: RequestInit): Promise<Response>
 }
 
 /** A session of `TestServer.session` with `cookie: true`. */
@@ -427,8 +439,22 @@ function isUser(answer: unknown): answer is { id: string; token: string } {
     )
 }
 
+/**
+ * `fetch` of `path` against `url` with `X-Forwarded-For: <address>` (and the headers of `init`, then `more`). The server
+ * reads the header only from a trusted proxy: with `trustProxy` the loopback address of the test is that proxy. The
+ * address goes into a header value, so only an IP address is accepted (no line break, no host name).
+ */
+async function fetchFrom(url: string, trustProxy: boolean, address: string, path: string, init?: RequestInit, more?: Headers): Promise<Response> {
+    if (!trustProxy) throw new Error('fetchFrom needs startServer({ trustProxy: true }): without a trusted proxy the server ignores X-Forwarded-For')
+    if (isIP(address) === 0) throw new TypeError(`fetchFrom: the address must be an IPv4 or IPv6 address, not ${JSON.stringify(address)}`)
+    const headers = new Headers(init?.headers)
+    for (const [name, value] of more ?? []) headers.set(name, value)
+    headers.set('X-Forwarded-For', address)
+    return fetch(new URL(path, url), { ...init, headers })
+}
+
 /** The user that a control route `path` answered with, as a `SignedIn` of the server at `url`. */
-function signedIn(url: string, path: string, answer: unknown): SignedIn {
+function signedIn(url: string, path: string, answer: unknown, trustProxy: boolean): SignedIn {
     if (!isUser(answer)) throw new Error(`${path} answered ${JSON.stringify(answer)}`)
     const { id, token } = answer
     return {
@@ -439,6 +465,7 @@ function signedIn(url: string, path: string, answer: unknown): SignedIn {
             headers.set('Authorization', `Bearer ${token}`)
             return fetch(new URL(path, url), { ...init, headers })
         },
+        fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init, new Headers({ Authorization: `Bearer ${token}` })),
     }
 }
 
@@ -577,7 +604,9 @@ function recordOf(answer: unknown): StoredRecord {
  * (`auth.urls.reset`, `verify`, `emailChange`, `invite`, `setup`, `oauthReturn`) a leading `{origin}` is the origin of the
  * server, whose port is not known before the start: `{ 'auth.urls.invite': '{origin}/invite#token={token}' }`. The auth
  * throttles (spec 14.2) are held by default, since one test worker is one client address; `throttles: true` counts them
- * as `serve` does (`--set test.throttles=on`), for the tests of a limit.
+ * as `serve` does (`--set test.throttles=on`), for the tests of a limit. `trustProxy` (`--trusted-proxy 127.0.0.1/32`)
+ * makes the loopback address a trusted proxy: the server then reads `X-Forwarded-For` of the test's own requests, so
+ * that `fetchFrom` can set the client address of a request. A reset keeps it.
  */
 export async function startServer(options: {
     app: string
@@ -585,12 +614,15 @@ export async function startServer(options: {
     env?: string
     settings?: Readonly<Record<string, string>>
     throttles?: boolean
+    trustProxy?: boolean
     binary?: string
 }): Promise<TestServer> {
     const binary = options.binary ?? process.env.FERROBASE_BIN ?? 'ferrobase'
+    const trustProxy = options.trustProxy === true
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
     if (options.env !== undefined) args.push('--env', options.env)
+    if (trustProxy) args.push('--trusted-proxy', '127.0.0.1/32')
     for (const [key, value] of Object.entries(options.settings ?? {})) args.push('--set', `${key}=${value}`)
     if (options.throttles !== undefined) args.push('--set', `test.throttles=${options.throttles ? 'on' : 'off'}`)
     const launched = await launch(binary, args)
@@ -626,6 +658,7 @@ export async function startServer(options: {
             return current
         },
         fetch: (path, init) => fetch(new URL(path, url), init),
+        fetchFrom: (address, path, init) => fetchFrom(url, trustProxy, address, path, init),
         jobs: {
             async idle() {
                 await control(target, '/_test/jobs-idle', {})
@@ -641,21 +674,21 @@ export async function startServer(options: {
             now: () => advanceClock(0),
         },
         async signIn(options) {
-            return signedIn(url, '/_test/user', await control(target, '/_test/user', { role: options?.role ?? 'member' }))
+            return signedIn(url, '/_test/user', await control(target, '/_test/user', { role: options?.role ?? 'member' }), trustProxy)
         },
         async signInAs(email) {
-            return signedIn(url, '/_test/session', await control(target, '/_test/session', { email }))
+            return signedIn(url, '/_test/session', await control(target, '/_test/session', { email }), trustProxy)
         },
         async session(email, options) {
             const response = await post(target, '/_test/session', { email, cookie: options.cookie })
             const setCookie = response.headers.get('set-cookie')
-            const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response))
+            const user = signedIn(url, '/_test/session', await bodyOf('/_test/session', response), trustProxy)
             if (setCookie === null) throw new Error('/_test/session answered no Set-Cookie')
             return { ...user, setCookie }
         },
         async sessionClaim(email) {
             const answer = await control(target, '/_test/session', { email, cookie: true, claim: true })
-            const user = signedIn(url, '/_test/session', answer)
+            const user = signedIn(url, '/_test/session', answer, trustProxy)
             const claim = typeof answer === 'object' && answer !== null && 'claim' in answer ? answer.claim : undefined
             if (typeof claim !== 'string') throw new Error('/_test/session answered no claim')
             return { ...user, claim }

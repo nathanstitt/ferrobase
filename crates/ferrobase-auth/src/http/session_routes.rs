@@ -61,8 +61,12 @@ pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> A
     if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
         return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
     }
-    if let Some(scopes) = caller.scopes {
-        super::api_token_allows(route, scopes)?;
+    match caller.scopes {
+        Some(scopes) => super::api_token_allows(route, scopes)?,
+        None if super::api_token_only(route) => {
+            return Err(AuthError::new("not_allowed", 403, "this route describes an API token"));
+        }
+        None => {}
     }
     let user = caller.user.clone();
     state.auth.blocking(move |auth| auth.refuse_disabled(&user)).await?;

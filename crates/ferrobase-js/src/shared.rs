@@ -298,6 +298,7 @@ struct AttachedServices {
     mail: Option<Arc<dyn crate::mail::AppMail>>,
     push: Option<Arc<dyn crate::push::AppPush>>,
     convert: Option<Arc<dyn crate::convert::AppConvert>>,
+    auth_events: Option<Arc<dyn crate::auth_events::AppAuthEvents>>,
     seed: Option<Arc<dyn crate::seed::SeedServices>>,
 }
 
@@ -1717,6 +1718,10 @@ impl Place {
         SideContext {
             seed,
             listener: call.listener.clone(),
+            // The caller of `ctx.auth.events` comes from the call, never from the text of a request.
+            route: call.route.as_ref().map(|route| route.scope()),
+            seq: call.seq.clone(),
+            auth_events: services.auth_events,
             clock: services.clock,
             files: services.files,
             mail: services.mail,
@@ -1745,6 +1750,7 @@ impl Place {
             mail: pool.mail(),
             push: pool.push(),
             convert: pool.convert(),
+            auth_events: pool.auth_events(),
             seed: pool.seed_services(),
         };
         if Arc::strong_count(&pool) == 1 {
