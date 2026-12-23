@@ -1789,17 +1789,17 @@ The command builds the web app one time, then runs `<app>/node_modules/.bin/play
 - `FERROBASE_APP`: the app directory.
 - `FERROBASE_PREBUILT`: the build.
 
-The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
+The command starts no server. The fixture of `@ferrobase/playwright` (see `playwright/README.md`) starts one `test-server` for each worker, with `--prebuilt` on that build. A fixture option `app` or `binary` wins over the env values. The build is always of `--app`. A fixture option `app` that names another app gets that build. The build is in a private temporary directory (mode 0700). The command removes it when Playwright has ended, also after a signal.
 
 The signals:
 
 - SIGTERM: the command sends SIGTERM to Playwright and waits for its end.
 - SIGINT: the command sends nothing and waits for Playwright. A Ctrl-C of a terminal goes to the whole process group, so Playwright gets it from the terminal and stops its run with its teardown. A second Ctrl-C stops Playwright at once, with no teardown. A SIGINT to the pid of `ferrobase` alone does not stop Playwright: send it to the process group (`kill -INT -<pgid>`), or send SIGTERM.
-- A signal during the build stops the build. No Playwright runs, and the exit code is 128 + the signal number.
+- A signal during the build, or after the build and before Playwright starts, stops the run. No Playwright runs, and the exit code is 128 + the signal number.
 
 The exit code is the code of Playwright. When a signal ended Playwright, it is 128 + the signal number (143 for SIGTERM), as a shell gives it. A failed build exits with 1 and prints the errors as `ferrobase build` does.
 
-Playwright gets the environment of `ferrobase`, and that has `TZ=UTC`: when `TZ` has another value, the binary starts itself again with `TZ=UTC`, so that server JS runs on UTC. Playwright and its browsers then also get `TZ=UTC`. For a test in another zone, set `timezoneId` in the Playwright config.
+Playwright gets the environment of the caller of `ferrobase`, with its `TZ`. The engine of `ferrobase` runs on UTC: when `TZ` has another value, the binary starts itself again with `TZ=UTC`, and keeps the first value in the private variable `FERROBASE_CALLER_TZ`. The command gives Playwright that first value, or no `TZ` when the caller had none, and does not pass `FERROBASE_CALLER_TZ` on. So Playwright and its browsers run in the zone that they have under `playwright test` alone, and the test servers that they start run on UTC.
 
 ## Rust packages
 

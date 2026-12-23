@@ -985,7 +985,8 @@ enum TestCommand {
     ///
     /// It runs `<app>/node_modules/.bin/playwright test` with the arguments after `--`, in the current directory, with
     /// FERROBASE_BIN (this binary), FERROBASE_APP (the app directory) and FERROBASE_PREBUILT (the build) in env, and
-    /// with the stdin, stdout and stderr of this command. It starts no server: the fixture of `@ferrobase/playwright`
+    /// with the stdin, stdout and stderr of this command, and with the TZ of the caller (the engine runs on UTC; with no
+    /// TZ at the caller, Playwright gets none). It starts no server: the fixture of `@ferrobase/playwright`
     /// starts one test server for each worker, from the build. The build is in a private temporary directory, which the
     /// command removes after Playwright ended, also after a signal. A SIGTERM goes on to Playwright. A SIGINT does not:
     /// a Ctrl-C of a terminal reaches Playwright too, so a SIGINT to the pid of ferrobase alone does not stop
@@ -2093,9 +2094,16 @@ async fn run(
                 .await
                 .map(done)
         }
+        #[cfg(unix)]
         Command::Test { command: TestCommand::E2e { app, playwright } } => {
             ferrobase::test_e2e_command::run(ferrobase::test_e2e_command::TestE2eArgs { app, playwright }).await
         }
+        #[cfg(not(unix))]
+        Command::Test { command: TestCommand::E2e { .. } } => Ok(Outcome {
+            code: 1,
+            stdout: String::new(),
+            stderr: "error: ferrobase test e2e is not supported on this platform\n".to_string(),
+        }),
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
             let results = ferrobase::dev::device::device(&args, &ferrobase::dev::device::SystemRunner)?;

@@ -5,7 +5,8 @@
 //!
 //! The build is in a private temporary directory (0700), which the command removes after Playwright ended, also after a
 //! signal. Playwright is a child process (`tokio::process::Command`) in the process group of `ferrobase`, with the
-//! stdin, stdout and stderr of `ferrobase`. A SIGTERM of `ferrobase` goes on to Playwright. A SIGINT does not: a Ctrl-C of
+//! stdin, stdout and stderr of `ferrobase`, and with the TZ of the caller of `ferrobase` (the engine runs on UTC; see
+//! [`crate::utc_zone::caller_zone`]). A SIGTERM of `ferrobase` goes on to Playwright. A SIGINT does not: a Ctrl-C of
 //! a terminal reaches the whole process group, so Playwright has it already, and a second SIGINT from `ferrobase` would
 //! make Playwright stop at once with no teardown. So a SIGINT to the pid of `ferrobase` alone leaves Playwright to run
 //! on. In both cases `ferrobase` waits for the end of Playwright.
@@ -19,6 +20,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use nix::sys::signal::Signal;
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
 
 use crate::{
@@ -112,35 +114,42 @@ async fn build_and_run(
     let (stop, interrupt) = Interrupt::manual();
     let build = build_command::build_with(&build_args, Some(interrupt), TypesFirst::Check);
     tokio::pin!(build);
-    let stopped_by = tokio::select! {
-        built = &mut build => {
-            match built {
-                Ok(report) => eprint!("{}", build_command::render_report(&build_args, &report).stderr),
-                Err(failure) => return Ok(build_command::render_failure(false, &failure)),
-            }
-            None
-        }
-        Some(()) = signals.int.recv() => Some(("SIGINT", nix::libc::SIGINT)),
-        Some(()) = signals.term.recv() => Some(("SIGTERM", nix::libc::SIGTERM)),
+    // The signals first: a signal that has come wins over a build that ended in the same poll.
+    let first = tokio::select! {
+        biased;
+        Some(()) = signals.int.recv() => Err(Signal::SIGINT),
+        Some(()) = signals.term.recv() => Err(Signal::SIGTERM),
+        built = &mut build => Ok(built),
     };
-    if let Some((name, number)) = stopped_by {
-        tracing::info!(event = "stopping", signal = name, "a signal stops the run during its build");
-        // Stopped, not dropped: the build task ends and deletes its staging directory before the directory goes.
-        stop.send_replace(Some(name));
-        match build.await {
-            Ok(_) => tracing::info!(event = "build_stopped", "the build had ended before the stop"),
-            Err(error) => tracing::info!(event = "build_stopped", error = %error_text(&error), "the build stopped"),
+    match first {
+        Err(signal) => {
+            tracing::info!(event = "stopping", signal = signal.as_str(), "a signal stops the run during its build");
+            // Stopped, not dropped: the build task ends and deletes its staging directory before the directory goes.
+            stop.send_replace(Some(signal.as_str()));
+            match build.await {
+                Ok(_) => tracing::info!(event = "build_stopped", "the build had ended before the stop"),
+                Err(error) => tracing::info!(event = "build_stopped", error = %error_text(&error), "the build stopped"),
+            }
+            return Ok(signal_outcome(signal));
         }
-        return Ok(Outcome { code: signal_code(number), stdout: String::new(), stderr: String::new() });
+        Ok(Err(failure)) => return Ok(build_command::render_failure(false, &failure)),
+        Ok(Ok(report)) => eprint!("{}", build_command::render_report(&build_args, &report).stderr),
     }
-    let mut child = tokio::process::Command::new(playwright)
-        .arg("test")
-        .args(arguments)
-        .env("FERROBASE_BIN", binary)
-        .env("FERROBASE_APP", app)
-        .env("FERROBASE_PREBUILT", &web)
-        .spawn()
-        .with_context(|| format!("cannot start {}", playwright.display()))?;
+    // A signal that came after the build and before this point is not lost: it stops the run, and no Playwright starts.
+    // One that comes after this point is handled as a signal of the run of Playwright, below.
+    if let Some(signal) = pending(signals).await {
+        tracing::info!(event = "stopping", signal = signal.as_str(), "a signal stops the run before Playwright starts");
+        return Ok(signal_outcome(signal));
+    }
+    let mut command = tokio::process::Command::new(playwright);
+    command.arg("test").args(arguments).env("FERROBASE_BIN", binary).env("FERROBASE_APP", app).env("FERROBASE_PREBUILT", &web);
+    // Ruling 25: the engine runs on UTC, and Playwright gets the TZ of the caller (none when the caller had none).
+    match crate::utc_zone::caller_zone() {
+        Some(zone) => command.env("TZ", zone),
+        None => command.env_remove("TZ"),
+    };
+    command.env_remove(crate::utc_zone::CALLER_ZONE_ENV);
+    let mut child = command.spawn().with_context(|| format!("cannot start {}", playwright.display()))?;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status.context("cannot wait for the end of Playwright")?,
@@ -162,9 +171,24 @@ async fn build_and_run(
 /// Sends SIGTERM to the child `pid` (`None`: the child has been waited for already, so there is no process to stop).
 fn forward_term(pid: Option<u32>) {
     let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else { return };
-    if let Err(error) = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM) {
+    if let Err(error) = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM) {
         tracing::warn!(error = %error, "cannot send SIGTERM to Playwright");
     }
+}
+
+/// The signal that has come and is not taken yet, if one has: a poll of both streams that does not wait.
+async fn pending(signals: &mut Signals) -> Option<Signal> {
+    tokio::select! {
+        biased;
+        Some(()) = signals.int.recv() => Some(Signal::SIGINT),
+        Some(()) = signals.term.recv() => Some(Signal::SIGTERM),
+        () = std::future::ready(()) => None,
+    }
+}
+
+/// The outcome of a run that `signal` stopped before Playwright ran.
+fn signal_outcome(signal: Signal) -> Outcome {
+    Outcome { code: signal_code(signal as i32), stdout: String::new(), stderr: String::new() }
 }
 
 /// The first code of a build error, as the first word of the log field.
@@ -182,7 +206,8 @@ fn exit_code(status: ExitStatus) -> u8 {
     }
 }
 
-/// 128 + `number`, the code of a shell for a death by that signal.
+/// 128 + `number`, the code of a shell for a death by that signal. A number, not a [`Signal`]: the number of a death
+/// comes from the system, and it can be a signal that `Signal` does not name (a real-time signal).
 fn signal_code(number: i32) -> u8 {
     u8::try_from(number.saturating_add(128)).unwrap_or(1)
 }

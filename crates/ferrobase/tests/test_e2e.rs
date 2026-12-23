@@ -46,6 +46,8 @@ trap on_int INT
     printf 'app=%s\n' "$FERROBASE_APP"
     printf 'prebuilt=%s\n' "$FERROBASE_PREBUILT"
     printf 'cwd=%s\n' "$PWD"
+    printf 'tz=%s\n' "${TZ-<unset>}"
+    printf 'caller_tz=%s\n' "${FERROBASE_CALLER_TZ-<unset>}"
     [ -f "$FERROBASE_PREBUILT/build.json" ] && printf 'built=yes\n'
 } > "$record"
 echo ready
@@ -269,6 +271,10 @@ fn playwright_gets_the_arguments_and_the_env_and_gives_its_exit_code() {
     assert_eq!(app.value("app").map(PathBuf::from), Some(app.app.clone()));
     assert_eq!(app.value("cwd").map(PathBuf::from), Some(app.app.clone()));
     assert_eq!(app.value("built").as_deref(), Some("yes"), "FERROBASE_PREBUILT is a build: {:?}", app.record());
+    // Ruling 25: the caller had no TZ, so Playwright has none (the engine of `ferrobase` runs on UTC), and the private
+    // value of the exec does not reach it.
+    assert_eq!(app.value("tz").as_deref(), Some("<unset>"), "{:?}", app.record());
+    assert_eq!(app.value("caller_tz").as_deref(), Some("<unset>"), "{:?}", app.record());
     let prebuilt = PathBuf::from(app.value("prebuilt").unwrap());
     let private = prebuilt.parent().unwrap();
     assert_eq!(private.parent(), Some(app.tmp.as_path()), "the build is in TMPDIR: {}", prebuilt.display());
@@ -279,6 +285,20 @@ fn playwright_gets_the_arguments_and_the_env_and_gives_its_exit_code() {
     assert_eq!(code, Some(7), "{output}");
     assert_eq!(app.value("build_at_exit").as_deref(), Some("yes"), "the build stays until Playwright ends: {:?}", app.record());
     assert_eq!(app.left(), BTreeSet::new(), "the build directory is removed at the exit:\n{output}");
+}
+
+/// Ruling 25: Playwright gets the TZ of the caller (here a POSIX zone that is not UTC), not the UTC of the engine.
+#[test]
+fn playwright_gets_the_tz_of_the_caller() {
+    let zone = "NZST-12NZDT,M9.5.0,M4.1.0/3";
+    let app = e2e_app(true);
+    let mut run = Run::start(&app, &[], false, &[("TZ", zone)]);
+    run.stdout_line("ready");
+    assert_eq!(app.value("tz").as_deref(), Some(zone), "{:?}", app.record());
+    assert_eq!(app.value("caller_tz").as_deref(), Some("<unset>"), "{:?}", app.record());
+    run.send("exit 0");
+    let (code, output) = run.end();
+    assert_eq!(code, Some(0), "{output}");
 }
 
 /// Ruling 22: a SIGTERM of `ferrobase` (its pid only) goes to Playwright. The stand-in dies of it, which is the exit code
@@ -311,23 +331,44 @@ fn a_sigint_to_the_group_waits_for_playwright() {
     run.send("exit 5");
     let (code, output) = run.end();
     assert_eq!(code, Some(5), "the exit code of Playwright, after the SIGINT:\n{output}");
+    // The stand-in prints `interrupted` at each SIGINT that it takes: one, from the group, until its exit.
+    let interrupted = output.lines().filter(|line| *line == "stdout: interrupted").count();
+    assert_eq!(interrupted, 0, "the line of the one SIGINT was read above, and no second one came:\n{output}");
     let signals: Vec<String> = app.record().into_iter().filter(|line| line.starts_with("signal=")).collect();
     assert_eq!(signals, ["signal=INT"], "the SIGINT of the group only; ferrobase sends no signal:\n{output}");
     assert_eq!(app.value("build_at_exit").as_deref(), Some("yes"), "the build stays until Playwright ends: {:?}", app.record());
     assert_eq!(app.left(), BTreeSet::new(), "the build directory is removed after Playwright ended:\n{output}");
 }
 
-/// Ruling 14: a SIGINT during the build (a test hook holds the evaluation of a schema in it) stops the build in order,
-/// starts no Playwright, removes the build directory, and exits with 128 + 2.
-#[test]
-fn a_sigint_during_the_build_removes_the_build_directory() {
+/// A signal during the build (a test hook holds the evaluation of a schema in it): to the group with `group`, else to the
+/// pid. It stops the build in order, starts no Playwright, removes the build directory, and the exit code is `code`.
+fn a_signal_during_the_build(signal: Signal, group: bool, code: i32) {
     let app = e2e_app(true);
-    let mut run = Run::start(&app, &[], true, &[("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")]);
+    let mut run = Run::start(&app, &[], group, &[("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")]);
     run.stderr_line("test hook: the schema evaluation is held");
-    assert_eq!(app.left().len(), 1, "the build directory is there during the build");
-    killpg(run.pid(), Signal::SIGINT).unwrap();
-    let (code, output) = run.end();
-    assert_eq!(code, Some(130), "{output}");
+    let left = app.left();
+    // The whole set: exactly one name, and it is the build directory of the run.
+    let build: Vec<bool> = left.iter().map(|name| name.starts_with("ferrobase-e2e-build-")).collect();
+    assert_eq!(build, [true], "the build directory alone is there during the build: {left:?}");
+    if group {
+        killpg(run.pid(), signal).unwrap();
+    } else {
+        kill(run.pid(), signal).unwrap();
+    }
+    let (exit, output) = run.end();
+    assert_eq!(exit, Some(code), "{output}");
     assert!(!app.record.exists(), "no Playwright ran:\n{output}");
     assert_eq!(app.left(), BTreeSet::new(), "the build directory is removed after the stop of the build:\n{output}");
+}
+
+/// Ruling 14: a SIGINT to the group during the build; the exit code is 128 + 2.
+#[test]
+fn a_sigint_during_the_build_removes_the_build_directory() {
+    a_signal_during_the_build(Signal::SIGINT, true, 130);
+}
+
+/// Ruling 14: a SIGTERM of the pid during the build; the exit code is 128 + 15.
+#[test]
+fn a_sigterm_during_the_build_removes_the_build_directory() {
+    a_signal_during_the_build(Signal::SIGTERM, false, 143);
 }
