@@ -139,10 +139,12 @@ test('every route kind opens by a link with no reload, and its chunk loads only 
     await expect(page.getByText('MARKER_HOME_PAGE')).toBeVisible()
     await page.evaluate(() => ((window as unknown as { marker: number }).marker = 7))
     // The marker shows after the chunk of the home route ran, and `load` comes after every file of the document: the
-    // requests of the first load are in `requested`. The link prefetch of One is 'intent' by default (the generated app
-    // sets no other): it starts only on a move of the pointer, and no pointer has moved yet. Not 'networkidle': that is
-    // a quiet time of 500 ms, not an event of the page (Flashwright warns on it).
+    // requests of the first load are in `requested`; one idle callback after it lets work that the page puts off to an
+    // idle time start first. The link prefetch of One is 'intent' when ONE_LINK_PREFETCH is not set (one/src/views/
+    // PreloadLinks.tsx; Ferrobase's build sets no such value): it starts only on a move of the pointer, and no pointer
+    // has moved yet. Not 'networkidle': that is a quiet time of 500 ms, not an event of the page (Flashwright warns on it).
     await page.waitForLoadState('load')
+    await page.evaluate(() => new Promise<void>((resolveIdle) => requestIdleCallback(() => resolveIdle())))
     // On the home page, no other route's chunk has been requested.
     for (const key of ['/users/[id]', '/docs/[slug]', '/styled', '/media', '/files/[...rest]', '/env', '/pkg', '/platform']) {
         expect(requested, key).not.toContain(chunkOf(key))
