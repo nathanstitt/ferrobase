@@ -745,7 +745,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `package_import_optional_form` | A `?optional` import that is not one default import: a named import, `import * as`, a re-export or `import()`. |
 | `package_import_optional_use` | A use of the binding of a `?optional` import that is not a member with a fixed name or a presence test (for example `cal ?? x` or `const { a } = cal`). |
 | `package_npm_name_taken` | Two installed packages have one npm name, or `ferrobase.optionalPackages` gives an installed package another npm name than it has. The load of the package set stops. |
-| `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names. |
+| `package_exports`, `app_optional_packages` | The load of the package set stops. `package_exports`: the `exports` of a package's `package.json` has a bad shape, or the file cannot be read or is not JSON. `app_optional_packages`: `ferrobase.optionalPackages` of the app's `package.json` is not an object of package names with npm names, or it gives two packages one npm name. |
 
 The server bundle (the server entry of each package and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from the entry. A warning does not stop the build.
 
@@ -1710,7 +1710,7 @@ An install, an upgrade or a downgrade solves the versions of the Ferrobase packa
 
 ### `peerSources`
 
-A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. A bad entry is `manifest_peer_sources`.
+A manifest can name the npm package of each peer. The key is a key of `peerVersions` (not `ferrobase`). The value is an npm name. There are at most 256 entries. Two keys cannot have one npm name. A bad entry is `manifest_peer_sources`.
 
 ```ts
 export default defineManifest({
@@ -1834,7 +1834,7 @@ A package from npm builds like a local one: its server code, its schema and its 
 | `npm_not_a_package`, `npm_package_missing`, `npm_name_mismatch`, `npm_version_needed`, `npm_pin_missing` | An npm package of the app, or a request, fails its check |
 | `npm_lock_edge`, `npm_lock_duplicate` | The lockfile is not consistent (an edge to a row that is not there, or two rows for one version) |
 | `package_store_missing` | A start or a build needs an entry that the store lacks and the registry did not give |
-| `manifest_peer_sources` | A bad `peerSources` field |
+| `manifest_peer_sources` | A bad `peerSources` field, or two keys with one npm name |
 | `package_list` | `ferrobase.packages` is not a list of names |
 | `no_solution`, `peer_missing`, `package_name_taken`, `package_name_reserved_by_binary` | The solve fails |
 
@@ -2901,7 +2901,7 @@ The key is optional. Only a `?optional` import in the shell needs it, and no oth
 { "ferrobase": { "optionalPackages": { "calendar": "@acme/calendar" } } }
 ```
 
-- The key is the package name. The value is its npm name. The list has at most 256 items. A bad value is `app_optional_packages`.
+- The key is the package name. The value is its npm name. The list has at most 256 items. Two keys cannot have one npm name. A bad value is `app_optional_packages`.
 - A `?optional` import in the shell of an npm name that the list does not name is `package_import_unknown`, also when the package is installed.
 - An installed package with another npm name than the list gives is `package_npm_name_taken`. An item whose npm name another installed package has is `package_npm_name_taken` too.
 - A plain import in the shell of a package of the list is `package_import_optional`, installed or not.

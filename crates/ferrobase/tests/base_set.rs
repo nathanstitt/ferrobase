@@ -411,6 +411,26 @@ async fn optional_packages_must_be_a_map_of_npm_names() {
     assert_eq!(loaded.package_imports().shell_optional(), &expected);
 }
 
+/// Final review I2: two entries of `ferrobase.optionalPackages` with one npm name are `app_optional_packages`, and the
+/// message names both keys: the build would take the first and `ferrobase types` the last.
+#[tokio::test]
+async fn two_optional_packages_with_one_npm_name_are_refused() {
+    let app = imports_app(&cal_json(&serde_json::json!({})));
+    let json = serde_json::json!({ "ferrobase": { "packages": ["@t/cal"], "optionalPackages": { "gone": "@t/gone", "gone2": "@t/gone" } } });
+    std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+    let failure = load_failure(app.path()).await;
+    assert_eq!((failure.code, failure.file.as_str()), ("app_optional_packages", "package.json"), "{failure}");
+    for text in ["\"gone\"", "\"gone2\"", "@t/gone"] {
+        assert!(failure.message.contains(text), "{text} is not in {}", failure.message);
+    }
+
+    // The twin: one npm name each.
+    let json = serde_json::json!({ "ferrobase": { "packages": ["@t/cal"], "optionalPackages": { "gone": "@t/gone", "gone2": "@t/gone2" } } });
+    std::fs::write(app.path().join("package.json"), json.to_string()).unwrap();
+    let loaded = App::load(app.path(), &[], rust()).await.unwrap();
+    assert_eq!(loaded.package_imports().shell_optional().len(), 2);
+}
+
 /// Ruling 20 of plan package-imports: with no `ferrobase.optionalPackages` the load passes and the map is empty.
 #[tokio::test]
 async fn no_optional_packages_is_an_empty_map() {

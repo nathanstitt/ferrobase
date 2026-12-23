@@ -500,8 +500,8 @@ const MAX_OPTIONAL_PACKAGES: usize = 256;
 /// the shell imports with `?optional`, by package name. No key, or no `package.json`, is an empty map (ruling 20).
 ///
 /// # Errors
-/// `app_optional_packages` for a value that is not an object of at most 256 package names, each with an npm name; a
-/// `package.json` that cannot be read or is not JSON.
+/// `app_optional_packages` for a value that is not an object of at most 256 package names, each with an npm name, or that
+/// gives two packages one npm name; a `package.json` that cannot be read or is not JSON.
 fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     let file = dir.join("package.json");
     let text = match std::fs::read_to_string(&file) {
@@ -538,6 +538,9 @@ fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
         return Err(refuse(whole, format!("ferrobase.optionalPackages has {} entries; at most {MAX_OPTIONAL_PACKAGES}", entries.len())));
     }
     let mut found = BTreeMap::new();
+    // The package that each npm name was given to first: the build takes the first package of a duplicate and
+    // `ferrobase types` the last (final review I2 of plan package-imports).
+    let mut givers: BTreeMap<String, String> = BTreeMap::new();
     for (name, npm) in entries {
         let shown: String = name.chars().take(40).flat_map(char::escape_debug).collect();
         let field = format!("ferrobase.optionalPackages[\"{shown}\"]");
@@ -547,6 +550,13 @@ fn shell_optional_of(dir: &Path) -> anyhow::Result<BTreeMap<String, String>> {
         let Some(npm) = npm.as_str().and_then(|npm| NpmName::parse(npm).ok()) else {
             return Err(refuse(field, format!("the value of {shown} in ferrobase.optionalPackages must be an npm name (@scope/name)")));
         };
+        if let Some(first) = givers.insert(npm.as_str().to_string(), shown.clone()) {
+            let message = format!(
+                "ferrobase.optionalPackages gives the packages \"{first}\" and \"{shown}\" one npm name {}; give each package its own",
+                npm.as_str()
+            );
+            return Err(refuse(field, message));
+        }
         found.insert(name.clone(), npm.as_str().to_string());
     }
     Ok(found)
