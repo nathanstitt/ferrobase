@@ -33,6 +33,7 @@
 //! `aggChange` when the groups changed, sent between two turns of the loop.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    net::IpAddr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -1650,14 +1651,19 @@ fn keep_socket(_socket: &mut crate::head_timeout::HeadTimeoutIo<tokio::net::TcpS
 /// socket under it, so that after a frame over the limit it can send the close frame and then read and
 /// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
 /// the close frame on the client.
+///
+/// This endpoint has no address of the client: its calls get `None` (`ctx.client` is `null`).
 async fn upgrade(State(hub): State<Arc<Hub>>, request: Request) -> Response {
-    upgrade_on(hub, request).await
+    upgrade_on(hub, None, request).await
 }
 
 /// The upgrade of the sync socket for `hub`, for a router that chooses the hub for each request (a server that
 /// starts its backend again in the process serves a new hub on the same listener). The checks are those of the
 /// endpoint of [`router`]; a hub after [`Hub::close_all`] answers 503.
-pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
+///
+/// `client` is the address of the client, which the caller computes one time from the peer and its trusted proxies. The
+/// hub keeps it for the life of the socket and gives it to each call; no later frame changes it.
+pub async fn upgrade_on(hub: Arc<Hub>, client: Option<IpAddr>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -1699,7 +1705,7 @@ pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
-                    serve(socket, hub, id, slot, generation_closes).await;
+                    serve(socket, hub, id, slot, client, generation_closes).await;
                 }
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
@@ -2386,6 +2392,8 @@ pub(crate) struct Connection {
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
     began: std::time::Instant,
+    /// The address of the client from the upgrade (`upgrade_on`); each call gets it. No frame changes it.
+    client: Option<IpAddr>,
 }
 
 /// The text of a `chpub` over the publish rate of its subscription: over its bucket, or over the wait list of its
@@ -3312,6 +3320,7 @@ impl Connection {
             scopes: session.scopes,
             mark: session.mark.clone(),
             binding: session.binding.clone(),
+            client: self.client,
         };
         // A panic of the call future is caught here: the client gets `server_error` with a fixed message.
         let running = std::panic::AssertUnwindSafe(calls.call(request)).catch_unwind();
@@ -5363,7 +5372,14 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
     matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut generation_closes: watch::Receiver<u64>) {
+async fn serve(
+    mut socket: Socket,
+    hub: Arc<Hub>,
+    id: u64,
+    slot: SocketSlot,
+    client: Option<IpAddr>,
+    mut generation_closes: watch::Receiver<u64>,
+) {
     #[cfg(feature = "test-support")]
     let task = LiveTask::start(hub.slots.clone());
     tracing::debug!("connection opened");
@@ -5398,6 +5414,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot, mut
         expiry: None,
         bucket,
         began,
+        client,
     };
     let mut closed = None;
     // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).

@@ -149,6 +149,7 @@ impl Server {
             url: format!("https://app.test{path}"),
             headers: Vec::new(),
             caller,
+            client: None,
             body: None,
             request_id: "request-1".to_string(),
         };
@@ -163,7 +164,8 @@ impl Server {
     fn rpc(&self, identity: RouteIdentity) -> Result<RpcAnswer, RpcFailure> {
         let found = self.pool.find_function("notes.events").expect("the function");
         let pool = self.pool.clone();
-        let request = RpcRequest { args: json!({}), call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity };
+        let request =
+            RpcRequest { args: json!({}), call_id: "call-1".to_string(), request_id: "request-1".to_string(), identity, client: None };
         self.runtime
             .block_on(async move { tokio::time::timeout(HANG_GUARD, pool.rpc(found, request, limits())).await.expect("the call answers") })
     }

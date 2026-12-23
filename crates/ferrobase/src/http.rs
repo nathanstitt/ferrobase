@@ -14,6 +14,7 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport, guard::INSECURE_TRANSPO
 use ferrobase_sync::server::{Hub, upgrade_on};
 
 use crate::ota::OtaService;
+use crate::routes_http::{RouteCaller, request_client};
 use crate::rust_runtime::TopLevel;
 use crate::static_files::Site;
 
@@ -56,7 +57,7 @@ pub const CORE_PATH_PREFIXES: &[&str] = &[
 ///
 /// The fallback answers `/ota/v1` first, then the top-level paths that the Rust packages declared (`rust`), then the files.
 pub fn app_router(
-    hub: Arc<Hub>,
+    sync: SyncSocket,
     plain_http: PlainHttpPeers,
     api: Router,
     routes: Router,
@@ -64,7 +65,7 @@ pub fn app_router(
     ota: Option<Arc<OtaService>>,
     rust: TopLevel,
 ) -> Router {
-    sync_router(hub, plain_http).merge(api).merge(routes).fallback(move |request: Request| {
+    sync_router(sync, plain_http).merge(api).merge(routes).fallback(move |request: Request| {
         // The files of one build answer the whole request, also when a reload replaces them meanwhile.
         let files = site.current();
         let ota = ota.clone();
@@ -90,25 +91,44 @@ pub fn serve_plain_http(auth: &ferrobase_auth::service::Auth) -> PlainHttpPeers 
     PlainHttpPeers::LoopbackAndProxies(auth.settings().trusted_proxies.clone())
 }
 
-/// `/ws`: the sync socket of `hub`. Each socket sends a token in its `hello`, so over plain HTTP an upgrade needs a peer
-/// that `plain_http` allows, as a bearer does; the refusal comes before the hub reads anything or counts a place.
-fn sync_router(hub: Arc<Hub>, plain_http: PlainHttpPeers) -> Router {
+/// The sync socket of [`app_router`]: the hub, and the caller whose rule (with its trusted proxies) gives the address of
+/// the client at the upgrade, as for a route.
+pub struct SyncSocket {
+    /// The hub that serves the sockets.
+    pub hub: Arc<Hub>,
+    /// The rule of the client address: the same as the routes and the data API.
+    pub caller: Arc<dyn RouteCaller>,
+}
+
+/// `/ws`: the sync socket of `sync.hub`. Each socket sends a token in its `hello`, so over plain HTTP an upgrade needs a
+/// peer that `plain_http` allows, as a bearer does; the refusal comes before the hub reads anything or counts a place.
+fn sync_router(sync: SyncSocket, plain_http: PlainHttpPeers) -> Router {
     let plain_http = Arc::new(plain_http);
+    let SyncSocket { hub, caller } = sync;
     Router::new().route(
         "/ws",
         get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request| {
-            let (hub, plain_http) = (hub.clone(), plain_http.clone());
-            async move { sync_upgrade(hub, &plain_http, peer, request).await }
+            let (hub, caller, plain_http) = (hub.clone(), caller.clone(), plain_http.clone());
+            async move { sync_upgrade(hub, caller.as_ref(), &plain_http, peer, request).await }
         }),
     )
 }
 
-async fn sync_upgrade(hub: Arc<Hub>, plain_http: &PlainHttpPeers, peer: SocketAddr, request: Request) -> Response {
+/// The upgrade of `/ws`. The address of the client is computed here, one time, from the peer and the trusted proxies of
+/// `caller`; the hub keeps it for the life of the socket.
+async fn sync_upgrade(
+    hub: Arc<Hub>,
+    caller: &dyn RouteCaller,
+    plain_http: &PlainHttpPeers,
+    peer: SocketAddr,
+    request: Request,
+) -> Response {
     let tls = request.extensions().get::<TlsTransport>().is_some();
     if !plain_http.allows(peer.ip(), tls, request.headers().contains_key(ORIGIN)) {
         return crate::routes_http::refuse(403, "insecure_transport", INSECURE_TRANSPORT);
     }
-    upgrade_on(hub, request).await
+    let client = request_client(caller, request.headers(), peer.ip());
+    upgrade_on(hub, Some(client), request).await
 }
 
 #[cfg(test)]
@@ -130,7 +150,8 @@ mod tests {
     fn router() -> Router {
         let rule = PlainHttpPeers::LoopbackAndProxies(vec!["10.0.0.0/8".parse().unwrap()]);
         let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
-        super::app_router(Hub::new(), rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
+        let sync = super::SyncSocket { hub: Hub::new(), caller: Arc::new(crate::routes_http::NoCallers) };
+        super::app_router(sync, rule, Router::new(), Router::new(), site, None, crate::rust_runtime::TopLevel::none())
     }
 
     /// The status and the error code ("" for none) of an upgrade of `/ws` from `peer`, over TLS when `tls`.

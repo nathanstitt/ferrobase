@@ -58,7 +58,8 @@ pub(crate) fn bundler_options(app: &Path, out: &Path, name: &str, entry: &str) -
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
         resolve: Some(ResolveOptions {
             extensions: Some(EXTENSIONS.map(String::from).to_vec()),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
+            // The resolver adds `import` for an import and `require` for a `require()`.
+            condition_names: Some(["default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             ..Default::default()
         }),

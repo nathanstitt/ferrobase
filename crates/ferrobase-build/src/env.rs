@@ -449,7 +449,7 @@ pub(crate) struct EnvUse {
 
 /// The line and column (from 1) of the byte `offset` of `source`. Oxc's offsets count a BOM at the start; the column
 /// does not (an editor does not show it).
-fn position(source: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn position(source: &str, offset: usize) -> (usize, usize) {
     let before = &source[..offset.min(source.len())];
     let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     let line = before.matches('\n').count() + 1;

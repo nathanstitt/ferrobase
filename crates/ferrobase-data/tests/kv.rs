@@ -3,15 +3,19 @@
 //! it, a set in a transaction exists exactly when it commits, a package sees only its own rows, and neither a client nor
 //! raw SQL reaches the table. A test of "no row" has its twin that makes the row. The clock of the database is a
 //! `TestClock` that only the test moves: no sleep, no bound on elapsed time.
+//!
+//! The fixed-window counter `KvOp::Limit` (docs/plans/2026-12-23-client-addr-frames-1.md, Task 3) is in its own table
+//! `_kv_limits`: a refused hit does not count, parallel hits allow exactly `max`, and the trim deletes ended windows.
 use crate::scripted;
 use crate::support;
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use ferrobase_data::{
-    CollectionName, Database, DbError, HookTable, KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS,
-    MAX_KV_VALUE_BYTES, Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, test_id,
+    CollectionName, Database, DbError, HookTable, KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIMIT_MAX, MAX_KV_LIST, MAX_KV_LIST_BYTES,
+    MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES, Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, test_id,
 };
 use scripted::Scripted;
 
@@ -47,6 +51,29 @@ fn open() -> Fx {
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     Fx { db: Arc::new(db), clock, _dir: dir }
+}
+
+/// Closes the database and opens the same files again with the same clock.
+fn reopen(fx: Fx) -> Fx {
+    let Fx { db, clock, _dir: dir } = fx;
+    drop(db);
+    let options = Options { clock: Arc::new(clock.clone()), durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    Fx { db: Arc::new(db), clock, _dir: dir }
+}
+
+fn limit(package: &str, key: &str, max: i64, window_ms: i64) -> KvOp {
+    KvOp::Limit { package: package.into(), key: key.into(), max, window_ms }
+}
+
+/// A hit that counted, with `remaining` hits left in the window.
+fn allowed(remaining: i64) -> KvAnswer {
+    KvAnswer::Limit { allowed: true, remaining, retry_after_ms: 0 }
+}
+
+/// A hit that did not count; the window ends after `retry_after_ms`.
+fn refused(retry_after_ms: i64) -> KvAnswer {
+    KvAnswer::Limit { allowed: false, remaining: 0, retry_after_ms }
 }
 
 fn origin() -> Origin {
@@ -94,6 +121,28 @@ impl Fx {
             .with_writer(|conn| {
                 let mut statement = conn.prepare("SELECT package, key FROM _kv ORDER BY package, key").unwrap();
                 statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<Vec<(String, String)>, _>>().unwrap()
+            })
+            .unwrap()
+    }
+
+    /// The count of the counter (`package`, `key`) in `_kv_limits`, ended or not, read on the writer thread.
+    fn count(&self, package: &str, key: &str) -> Option<i64> {
+        let (package, key) = (package.to_string(), key.to_string());
+        self.db
+            .with_writer(move |conn| {
+                let mut statement = conn.prepare("SELECT count FROM _kv_limits WHERE package = ?1 AND key = ?2").unwrap();
+                let mut rows = statement.query([package, key]).unwrap();
+                rows.next().unwrap().map(|row| row.get(0).unwrap())
+            })
+            .unwrap()
+    }
+
+    /// The keys of `_kv_limits`, read on the writer thread.
+    fn limit_keys(&self) -> BTreeSet<String> {
+        self.db
+            .with_writer(|conn| {
+                let mut statement = conn.prepare("SELECT key FROM _kv_limits").unwrap();
+                statement.query_map([], |r| r.get(0)).unwrap().collect::<Result<BTreeSet<String>, _>>().unwrap()
             })
             .unwrap()
     }
@@ -455,4 +504,205 @@ fn a_kv_write_that_changes_nothing_does_not_commit_the_transaction() {
     assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(u64::try_from(seq).unwrap()));
     assert_eq!(fx.seq(), seq, "a write that changed nothing took no number");
     assert_eq!(fx.value("k").as_deref(), Some("1"));
+}
+
+/// Three hits of max 3 in one window of 1000 ms at `NOW`, each checked.
+fn three_hits(fx: &Fx) {
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(2));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(1));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(0));
+}
+
+#[test]
+fn a_limit_allows_max_hits_in_a_window_and_refuses_the_next_without_counting_it() {
+    let fx = open();
+    three_hits(&fx);
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), refused(1000));
+    fx.clock.advance(Duration::from_millis(400));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), refused(600));
+    fx.clock.advance(Duration::from_millis(599));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), refused(1), "one millisecond before the end of the window");
+    assert_eq!(fx.count("app", "k"), Some(3), "a refused hit does not count");
+}
+
+#[test]
+fn a_limit_window_starts_again_at_its_end() {
+    let fx = open();
+    three_hits(&fx);
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), refused(1000));
+    fx.clock.advance(Duration::from_millis(1000));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(2), "at its end the window starts again");
+    assert_eq!(fx.count("app", "k"), Some(1));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(1));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(0));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), refused(1000), "the new window ends 1000 ms after its first hit");
+}
+
+#[test]
+fn a_lower_max_on_a_full_window_refuses_and_does_not_count() {
+    let fx = open();
+    three_hits(&fx);
+    assert_eq!(fx.kv(limit("app", "k", 2, 1000)), refused(1000));
+    assert_eq!(fx.count("app", "k"), Some(3));
+}
+
+#[test]
+fn limits_of_two_packages_and_two_keys_are_apart() {
+    let fx = open();
+    let counters = [("a", "k"), ("a", "j"), ("b", "k")];
+    for (package, key) in counters {
+        assert_eq!(fx.kv(limit(package, key, 1, 1000)), allowed(0), "{package} {key}");
+    }
+    for (package, key) in counters {
+        assert_eq!(fx.kv(limit(package, key, 1, 1000)), refused(1000), "{package} {key}");
+    }
+}
+
+#[test]
+fn a_limit_is_not_a_kv_row() {
+    let fx = open();
+    assert_eq!(fx.kv(limit("app", "k", 1, 1000)), allowed(0));
+    assert_eq!(fx.kv(get("app", "k")), KvAnswer::Value(None));
+    assert_eq!(fx.kv(list("", None, 10)), page(&[], false));
+    assert_eq!(fx.kv(set("app", "k", "1")), KvAnswer::Set(true));
+    assert_eq!(fx.kv(limit("app", "k", 1, 1000)), refused(1000), "the set did not touch the counter");
+}
+
+#[test]
+fn a_limit_hit_in_a_transaction_counts_only_when_it_commits() {
+    let fx = open();
+    let seq = fx.seq();
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, limit("app", "k", 1, 1000)), allowed(0));
+    assert!(matches!(tx.request(TxRequest::Rollback), TxReply::Done));
+    assert_eq!(fx.count("app", "k"), None, "a rollback takes the hit back");
+    // The twin: the same with a commit. The hit is the only change, so the transaction commits for it.
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, limit("app", "k", 1, 1000)), allowed(0));
+    let committed = u64::try_from(seq + 1).unwrap();
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(committed));
+    assert_eq!(fx.count("app", "k"), Some(1));
+    // A refused hit changes nothing: no new number.
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, limit("app", "k", 1, 1000)), refused(1000));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(committed), "the number of the commit before");
+    assert_eq!(fx.count("app", "k"), Some(1));
+}
+
+#[test]
+fn the_trim_deletes_ended_windows_and_keeps_live_ones() {
+    let fx = open();
+    fx.kv(limit("app", "short", 5, 1000));
+    fx.kv(limit("app", "long", 5, 5000));
+    fx.clock.advance(Duration::from_millis(1000));
+    assert_eq!(fx.limit_keys(), BTreeSet::from(["long".to_string(), "short".to_string()]), "both before the trim");
+    fx.db.trim_now().unwrap();
+    assert_eq!(fx.limit_keys(), BTreeSet::from(["long".to_string()]));
+}
+
+#[test]
+fn limit_values_out_of_range_are_invalid_row_and_the_bounds_pass() {
+    let fx = open();
+    let long_key = "k".repeat(MAX_KV_KEY_BYTES);
+    let bad = [
+        (limit("app", "", 1, 1000), "key"),
+        (limit("app", &format!("{long_key}k"), 1, 1000), "key"),
+        (limit("app", "k", 0, 1000), "max"),
+        (limit("app", "k", MAX_KV_LIMIT_MAX + 1, 1000), "max"),
+        (limit("app", "k", 1, 0), "window"),
+        (limit("app", "k", 1, MAX_KV_TTL_MS + 1), "window"),
+    ];
+    for (op, field) in bad {
+        let error = refusal(&fx, op.clone());
+        assert_eq!((error.code, error.field.as_deref()), ("invalid_row", Some(field)), "{op:?}");
+    }
+    assert_eq!(fx.limit_keys(), BTreeSet::new(), "a refused value makes no counter");
+    assert_eq!(fx.kv(limit("app", &long_key, MAX_KV_LIMIT_MAX, MAX_KV_TTL_MS)), allowed(MAX_KV_LIMIT_MAX - 1));
+}
+
+#[test]
+fn parallel_hits_on_one_key_allow_exactly_max() {
+    let fx = open();
+    let threads = 16;
+    let start = Barrier::new(threads);
+    let answers: Vec<KvAnswer> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                ferrobase_spawn::spawn_scoped(scope, || {
+                    start.wait();
+                    (0..8).map(|_| fx.kv(limit("app", "k", 50, 60_000))).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+    });
+    let remaining: BTreeSet<i64> = answers
+        .iter()
+        .filter_map(|answer| match answer {
+            KvAnswer::Limit { allowed: true, remaining, .. } => Some(*remaining),
+            _ => None,
+        })
+        .collect();
+    let allowed_count = answers.iter().filter(|answer| matches!(answer, KvAnswer::Limit { allowed: true, .. })).count();
+    let refused_count = answers.iter().filter(|answer| matches!(answer, KvAnswer::Limit { allowed: false, .. })).count();
+    assert_eq!((allowed_count, refused_count), (50, 78));
+    assert_eq!(remaining, (0..=49).collect::<BTreeSet<i64>>(), "each allowed hit has its own count");
+    assert_eq!(fx.count("app", "k"), Some(50));
+}
+
+#[test]
+fn a_limit_survives_a_reopen() {
+    let fx = open();
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(2));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(1));
+    let fx = reopen(fx);
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), allowed(0));
+    assert_eq!(fx.kv(limit("app", "k", 3, 1000)), refused(1000));
+}
+
+#[test]
+fn raw_sql_cannot_read_or_write_kv_limits() {
+    let fx = open();
+    fx.kv(limit("app", "k", 1, 1000));
+    let statements = [
+        "SELECT * FROM _kv_limits",
+        "SELECT count FROM _kv_limits WHERE package = 'app'",
+        "SELECT count(*) FROM main._kv_limits",
+        "SELECT * FROM \"_KV_LIMITS\"",
+        "WITH x AS (SELECT * FROM _kv_limits) SELECT * FROM x",
+        "SELECT (SELECT count FROM _kv_limits LIMIT 1)",
+        "SELECT * FROM demo_notes WHERE title IN (SELECT key FROM _kv_limits)",
+        "INSERT INTO _kv_limits (package, key, count, window_end) VALUES ('app', 'x', 1, 0)",
+        "REPLACE INTO _kv_limits (package, key, count, window_end) VALUES ('app', 'k', 0, 0)",
+        "INSERT INTO _kv_limits (package, key, count, window_end) VALUES ('app', 'k', 0, 0) ON CONFLICT (package, key) DO UPDATE SET count = 0",
+        "UPDATE _kv_limits SET count = 0",
+        "DELETE FROM _kv_limits",
+        "DELETE FROM main._kv_limits WHERE key = 'k'",
+        "DROP TABLE _kv_limits",
+        "DROP INDEX _kv_limits_end",
+        "ALTER TABLE _kv_limits RENAME TO limits_stolen",
+        "CREATE TABLE limits_copy AS SELECT * FROM _kv_limits",
+        "CREATE TEMP VIEW limits_view AS SELECT * FROM _kv_limits",
+        "CREATE TEMP TRIGGER limits_spy AFTER INSERT ON demo_notes BEGIN DELETE FROM _kv_limits; END",
+        "CREATE INDEX limits_by_count ON _kv_limits (count)",
+        "PRAGMA table_info(_kv_limits)",
+        "SELECT * FROM pragma_table_info('_kv_limits')",
+        "SELECT name FROM sqlite_master WHERE name = '_kv_limits'",
+    ];
+    for text in statements {
+        let error = fx.db.sql(origin(), text, &[]).unwrap_err();
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+    }
+    assert_eq!(fx.count("app", "k"), Some(1), "nothing changed");
+    // In a transaction too, and the transaction stays usable.
+    let tx = fx.begin();
+    for text in statements {
+        let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new(), scope: None }) else {
+            panic!("{text} is not refused in a transaction")
+        };
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+    }
+    assert!(matches!(tx.request(TxRequest::Rollback), TxReply::Done));
+    assert_eq!(fx.count("app", "k"), Some(1));
+    assert_eq!(fx.kv(limit("app", "k", 1, 1000)), refused(1000), "the counter is as it was");
 }

@@ -463,6 +463,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 25: `ClientPackage` has slot types, slot entries and optional peers (G32): a test literal of react_compiler.rs
     // changed; the step is the same.
     (25, "5c8ecb19e874d9550981aa5b3c4d266ba381aca272e239dae8632b1925cb893c"),
+    // 26: one tag writer (`write_tag`) for every cache directory, with a generic tag text (G83); the step is the same.
+    (26, "b5712c11b13c8a568b92295219d0afa2d0afe3281b5f8e2588c87ad825b466e1"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

@@ -17,8 +17,8 @@ use ferrobase_data::{
     Authority, CollectionName, Database, Durability, HookTimer, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id,
 };
 use ferrobase_js::{
-    BodyEnd, CallerCheck, CallerGone, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup,
-    RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
+    BodyEnd, CallerCheck, CallerGone, ClientAddress, EngineCounts, Pool, PoolSettings, Recheck, RouteBody, RouteIdentity, RouteLimits,
+    RouteLookup, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
 };
 use serde_json::{Value as Json, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
@@ -141,6 +141,7 @@ impl Server {
             url: format!("https://app.test{path}"),
             headers: vec![("x-test".to_string(), "one".to_string())],
             caller,
+            client: None,
             body,
             request_id: "request-1".to_string(),
         }
@@ -1681,4 +1682,67 @@ fn the_hooks_of_a_route_write_see_the_caller_and_the_authority_of_the_write() {
         let title = server.row_text("notes/notes", body["id"].as_str().unwrap(), "title").unwrap();
         assert_eq!((title, server.vault_titles()), expected(before, commit, "server"), "{path}");
     }
+}
+
+/// The routes of the tests of `ctx.client`: the client as the route sees it, and the sorted names of the request headers.
+const CLIENT_ROUTES: &str = "routes.get('/client', async (_request, ctx) => Response.json({
+    client: ctx.client, frozen: ctx.client === null || Object.isFrozen(ctx.client),
+}), { public: true })
+routes.get('/headers', async (request) => {
+    const names = []
+    for (const [name] of request.headers) names.push(name)
+    return Response.json(names.sort())
+}, { public: true })
+";
+
+/// The public request `GET path` with the client `client` and the headers `headers`.
+fn client_request(server: &Server, path: &str, client: Option<ClientAddress>, headers: &[(&str, &str)]) -> RouteRequest {
+    let mut request = server.request("GET", path, None, None);
+    request.client = client;
+    request.headers = headers.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+    request
+}
+
+/// G19: a request with no client (no socket peer) gives `ctx.client === null`.
+#[test]
+fn ctx_client_is_null_for_a_request_with_no_client() {
+    let server = server(CLIENT_ROUTES);
+    let answer = server.route_request(client_request(&server, "/client", None, &[]));
+    assert_eq!(json_of(&server, answer, 200), json!({ "client": null, "frozen": true }));
+}
+
+/// G19, R3: `ctx.client` has the address and the network of the server, and the route cannot change it.
+#[test]
+fn ctx_client_has_the_address_and_the_network_and_is_frozen() {
+    let server = server(CLIENT_ROUTES);
+    let client = ClientAddress { address: "2001:db8:1:2::5".parse().unwrap(), network: "2001:db8:1:2::/64".parse().unwrap() };
+    let answer = server.route_request(client_request(&server, "/client", Some(client), &[]));
+    assert_eq!(
+        json_of(&server, answer, 200),
+        json!({ "client": { "address": "2001:db8:1:2::5", "network": "2001:db8:1:2::/64" }, "frozen": true })
+    );
+}
+
+/// G19, ruling 6: `ctx.limit` of a route is the same function object as `kv.limit`.
+#[test]
+fn ctx_limit_is_kv_limit_in_a_route() {
+    let server =
+        server("routes.get('/limit', async (_request, ctx) => Response.json(typeof kv.limit === 'function' && ctx.limit === kv.limit))");
+    assert_eq!(json_of(&server, server.route("GET", "/limit", Some(alice())), 200), json!(true));
+}
+
+/// G19, R4 (ruling 11): the pool drops each header that can carry a client address, as the HTTP layer does.
+#[test]
+fn the_pool_drops_the_forwarded_chain_too() {
+    let server = server(CLIENT_ROUTES);
+    let headers = [
+        ("x-forwarded-for", "203.0.113.9"),
+        ("Forwarded", "for=203.0.113.9"),
+        ("x-real-ip", "203.0.113.9"),
+        ("True-Client-IP", "203.0.113.9"),
+        ("cf-connecting-ip", "203.0.113.9"),
+        ("x-test", "one"),
+    ];
+    let answer = server.route_request(client_request(&server, "/headers", None, &headers));
+    assert_eq!(json_of(&server, answer, 200), json!(["x-test"]));
 }

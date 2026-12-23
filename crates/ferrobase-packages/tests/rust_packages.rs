@@ -14,7 +14,7 @@ use ferrobase_data::{
 };
 use ferrobase_js::channels::RowCan;
 use ferrobase_js::rpc::FunctionScope;
-use ferrobase_js::{PackageSecretError, PackageSecrets, RouteIdentity, RouteScopes};
+use ferrobase_js::{ClientAddress, PackageSecretError, PackageSecrets, RouteIdentity, RouteScopes};
 use ferrobase_listen::{ConnThrottle, TlsMode};
 use ferrobase_packages::itip::{ItipIncoming, ItipOutgoing, ItipReceiver, ItipRefusal, ItipStatus, ItipTransport};
 use ferrobase_packages::package_auth::PackageAuth;
@@ -750,7 +750,7 @@ async fn a_write_only_caller_cannot_read_through_call_db() {
             mark: None,
             recheck: None,
         };
-        RustCall::new(identity, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
+        RustCall::new(identity, None, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
     };
     let writer = call(false);
     let found = writer.db().find("crm/deals", json!(null)).await.expect_err("a find needs read");
@@ -761,4 +761,19 @@ async fn a_write_only_caller_cannot_read_through_call_db() {
     let reader = call(true);
     assert_eq!(reader.db().find("crm/deals", json!(null)).await.expect("find").len(), 1);
     assert!(reader.db().get("crm/deals", &test_id("d1")).await.expect("get").is_some());
+}
+
+/// G19: a Rust function reads the client address that the server gave its call (`RustCall::client`, as `ctx.client` of a
+/// JS function); a call with no socket peer has none.
+#[tokio::test]
+async fn a_rust_call_gives_the_client_it_was_given() {
+    let dir = ferrobase_testlog::private_tempdir();
+    let cx = Arc::new(deals_context(&dir));
+    let call = |client: Option<ClientAddress>| {
+        let identity = RouteIdentity { user: test_user(test_id("alice"), "member"), scopes: None, mark: None, recheck: None };
+        RustCall::new(identity, client, "c1".into(), "r1".into(), json!(null), cx.clone(), (CallRecord::new(), Arc::new(NoServerCode)))
+    };
+    let client = ClientAddress { address: "203.0.113.9".parse().unwrap(), network: "203.0.113.9/32".parse().unwrap() };
+    assert_eq!(call(Some(client)).client(), Some(&client));
+    assert_eq!(call(None).client(), None);
 }
