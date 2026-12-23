@@ -62,6 +62,13 @@ impl Lease {
         Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false, charges: Vec::new() }
     }
 
+    /// The number of the slot of the lease.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn slot_for_tests(&self) -> usize {
+        self.slot
+    }
+
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
     fn on_thread(&mut self, work: impl FnOnce(&RuntimeThread) -> Result<(), ThreadGone>) -> Result<(), ThreadGone> {
         let result = match self.thread.upgrade() {

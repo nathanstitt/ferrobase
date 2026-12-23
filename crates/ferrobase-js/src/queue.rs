@@ -6,6 +6,12 @@
 //! holds no thread (spec 7.5). Only the session at the head of the line takes a free slot, so the grants come in
 //! arrival order.
 //!
+//! A free slot takes a new session only when its thread is settled (`Settle`, spec 7.4 and 7.5): no call runs on it,
+//! and its runtime is loaded. A runtime that is made again after a call loads before its slot takes the next session,
+//! so that load is a wait in the line, before the writer and outside each hook limit. The engine thread changes the
+//! state, and its wake takes the lock of the queue first. A slot whose new load failed is the last choice: the take
+//! loads it again before it gives the lease.
+//!
 //! Client sessions and server sessions wait in one line. At most `server_cap` server sessions are in the line or hold
 //! a slot at one time; a server session beyond the cap waits outside the line, with no position in the arrival order,
 //! and it goes to the end of the line when a server session of the line or of a slot ends. Only client sessions count
@@ -18,6 +24,7 @@ use ferrobase_data::{Busy, HookTimer};
 
 use crate::RuntimeThread;
 use crate::pool::Generation;
+use crate::runtime::{Settle, SettleWake};
 
 /// The period of the event `runtime_queue_full`, on the pool's timer: a full queue logs at most one event in it, with
 /// the count of the writes that it refused since the event before (review 4 of 3a, item 5).
@@ -37,6 +44,9 @@ pub(crate) enum Grant {
         thread: Weak<Mutex<RuntimeThread>>,
         /// The generation of the slot.
         generation: Arc<Generation>,
+        /// True when the last load of the runtime failed (`Settle::LoadFailed`): the session loads it again first,
+        /// before it has its lease.
+        prepare: bool,
     },
     /// The thread of the slot ended, or its restart failed: the session starts a new thread of the generation first.
     Dead {
@@ -77,10 +87,37 @@ struct Slot {
 }
 
 impl Slot {
-    /// A free slot of `generation` with the thread `thread`.
-    fn new(thread: RuntimeThread, generation: &Arc<Generation>) -> Slot {
+    /// A free slot of `generation` with the thread `thread`, whose settle wakes `queue`.
+    fn new(thread: RuntimeThread, generation: &Arc<Generation>, queue: &Weak<Queue>) -> Slot {
+        thread.on_settle(settle_wake(queue));
         Slot { thread: Some(Arc::new(Mutex::new(thread))), free: true, generation: generation.clone(), old: false }
     }
+
+    /// The `Settle` state of the thread of the slot; `None` for a dead slot. The lock order is the queue, then the
+    /// thread.
+    fn settled(&self) -> Option<Settle> {
+        self.thread.as_ref().and_then(|thread| thread.lock().unwrap_or_else(PoisonError::into_inner).settled())
+    }
+
+    /// True when no session holds the slot and its thread is not settled: a call still runs on it (a lease that ended at
+    /// its wall end), or its runtime loads again. Such a slot takes no new session. A state that is not known counts as
+    /// not settled (fail closed).
+    fn settling(&self) -> bool {
+        self.free && !self.old && self.thread.is_some() && !matches!(self.settled(), Some(Settle::Ready | Settle::LoadFailed))
+    }
+}
+
+/// The wake of a thread of `queue` when it settles: it takes the lock of the queue before it wakes the sessions that
+/// wait, so a session that reads the state under the lock and then sleeps cannot miss the wake. The weak reference
+/// keeps no pool alive. The pool closes the queue (its threads leave it) before the queue drops, so the drop of a
+/// last reference on the engine thread drops no thread.
+fn settle_wake(queue: &Weak<Queue>) -> SettleWake {
+    let queue = queue.clone();
+    Box::new(move || {
+        if let Some(queue) = queue.upgrade() {
+            queue.settled();
+        }
+    })
 }
 
 /// The state of the queue, behind its lock.
@@ -140,19 +177,25 @@ fn log_full(limit: usize, refused: u64) {
 }
 
 impl State {
-    /// Takes the free slot with the lowest number that has a thread; else the free dead slot with the lowest number.
+    /// Takes the free slot with the lowest number whose runtime is ready (`Settle::Ready`); else the free dead slot with
+    /// the lowest number; else the free slot with the lowest number whose last load failed (`Settle::LoadFailed`). A
+    /// slot that settles is never taken (spec 7.5).
     fn grant(&mut self) -> Option<Grant> {
         let open = |entry: &Slot| entry.free && !entry.old;
-        let live = self.slots.iter().find(|(_, entry)| open(entry) && entry.thread.is_some()).map(|(slot, _)| *slot);
-        let slot = live.or_else(|| self.slots.iter().find(|(_, entry)| open(entry)).map(|(slot, _)| *slot))?;
+        let first =
+            |wanted: &dyn Fn(&Slot) -> bool| self.slots.iter().find(|(_, entry)| open(entry) && wanted(entry)).map(|(slot, _)| *slot);
+        let slot = first(&|entry| entry.settled() == Some(Settle::Ready))
+            .or_else(|| first(&|entry| entry.thread.is_none()))
+            .or_else(|| first(&|entry| entry.settled() == Some(Settle::LoadFailed)))?;
         let entry = self.slots.get_mut(&slot)?;
+        let prepare = entry.settled() == Some(Settle::LoadFailed);
         entry.free = false;
         let generation = entry.generation.clone();
         // The grant holds its generation, under the lock of the queue: a swap that comes after it sees the hold. The
         // lease (or the caller of a failed restart) ends it with `Shared::release`.
         crate::pool::Shared::hold(&generation);
         Some(match &entry.thread {
-            Some(thread) => Grant::Live { slot, thread: Arc::downgrade(thread), generation },
+            Some(thread) => Grant::Live { slot, thread: Arc::downgrade(thread), generation, prepare },
             None => Grant::Dead { slot, generation },
         })
     }
@@ -189,6 +232,11 @@ impl State {
     /// The client sessions in the line.
     fn clients_waiting(&self) -> usize {
         self.waiting.iter().filter(|waiting| waiting.kind == Kind::Client).count()
+    }
+
+    /// The free slots that settle (`Slot::settling`): each one takes a session when it settles.
+    fn settling(&self) -> usize {
+        self.slots.values().filter(|entry| entry.settling()).count()
     }
 }
 
@@ -237,6 +285,8 @@ impl Drop for InLine<'_> {
 
 /// The slots of the write runtimes and the sessions that wait for one.
 pub(crate) struct Queue {
+    /// This queue, for the settle wake of each thread that goes into a slot.
+    me: Weak<Queue>,
     state: Mutex<State>,
     /// Wakes the sessions of `take`, which block.
     changed: Condvar,
@@ -298,10 +348,22 @@ impl Queue {
         server_cap: usize,
         changes: Arc<Changes>,
         watch: Arc<tokio::sync::Notify>,
+    ) -> Arc<Queue> {
+        Arc::new_cyclic(|me| Queue::of(me, threads, generation, server_cap, changes, watch))
+    }
+
+    fn of(
+        me: &Weak<Queue>,
+        threads: Vec<RuntimeThread>,
+        generation: &Arc<Generation>,
+        server_cap: usize,
+        changes: Arc<Changes>,
+        watch: Arc<tokio::sync::Notify>,
     ) -> Queue {
         let next_slot = threads.len();
-        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation))).collect();
+        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation, me))).collect();
         Queue {
+            me: me.clone(),
             state: Mutex::new(State {
                 slots,
                 next_slot,
@@ -356,6 +418,13 @@ impl Queue {
         self.changed.notify_all();
         self.notify.notify_waiters();
         self.changes.bump();
+    }
+
+    /// A thread of a slot settled (`Control::settle`, on the engine thread): the sessions that wait read the slots
+    /// again. The lock comes before the wake, so no wake is lost; the engine thread holds no other lock here.
+    fn settled(&self) {
+        let _state = self.state();
+        self.wake();
     }
 
     /// Wakes the sessions that wait, so that each reads the held timer again (`HookTimer::held`).
@@ -484,7 +553,9 @@ impl Queue {
             self.wake();
             return Ok(Entered::Granted(grant));
         }
-        if kind == Kind::Client && state.clients_waiting() >= limit {
+        // A free slot that settles is room that comes soon, not a full queue: a client may wait for it beyond the
+        // limit, which counts the clients that wait for slots that sessions hold.
+        if kind == Kind::Client && state.clients_waiting() >= limit.saturating_add(state.settling()) {
             // A full queue is a `warn` event (spec 12.2, item 5), at most one in each `QUEUE_FULL_LOG_PERIOD` with the
             // count of the refusals since the event before; the client gets `server_busy`. A count that waits is logged
             // by the watchdog at the end of its period (`log_full_when_due`), or at the stop of the pool (review 5 of
@@ -603,7 +674,7 @@ impl Queue {
         for thread in threads {
             let slot = state.next_slot;
             state.next_slot += 1;
-            state.slots.insert(slot, Slot::new(thread, generation));
+            state.slots.insert(slot, Slot::new(thread, generation, &self.me));
         }
         self.wake();
         ended
@@ -616,6 +687,7 @@ impl Queue {
         if state.closed {
             return Err(thread);
         }
+        thread.on_settle(settle_wake(&self.me));
         let thread = Arc::new(Mutex::new(thread));
         let weak = Arc::downgrade(&thread);
         if let Some(entry) = state.slots.get_mut(&slot) {
@@ -644,10 +716,17 @@ impl Queue {
         self.state().slots.get(&slot).and_then(|entry| entry.thread.clone())
     }
 
-    /// True when no session holds a slot and no old slot is left: no write of the pool runs.
+    /// The slots that no session holds and whose runtime is not settled.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn settling_for_tests(&self) -> usize {
+        self.state().settling()
+    }
+
+    /// True when no session holds a slot, no slot settles (a new load runs) and no old slot is left: no write of the
+    /// pool runs.
     pub(crate) fn all_free(&self) -> bool {
         let state = self.state();
-        state.clients_waiting() == 0 && state.slots.values().all(|entry| entry.free && !entry.old)
+        state.clients_waiting() == 0 && state.slots.values().all(|entry| entry.free && !entry.old && !entry.settling())
     }
 
     /// The counts now. The recreations are read from each thread.

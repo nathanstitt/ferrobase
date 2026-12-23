@@ -405,8 +405,9 @@ pub enum SessionFor<'a> {
 
 /// What the pool and its leases share.
 pub(crate) struct Shared {
-    /// The slots of the write runtimes and the sessions that wait.
-    pub(crate) queue: Queue,
+    /// The slots of the write runtimes and the sessions that wait. Each write thread holds a weak reference to it, for
+    /// its settle wake.
+    pub(crate) queue: Arc<Queue>,
     /// The clock of the deadlines of the calls.
     pub(crate) timer: Arc<dyn HookTimer>,
     /// The id of the next call; an id is not used again in the pool.
@@ -1342,6 +1343,51 @@ impl Pool {
         receiver
     }
 
+    /// The gate `name` of `__test.block(name)` on the thread of the write slot `slot`. A block in a load (no call) sends
+    /// no request.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn write_gate_for_tests(&self, slot: usize, name: &str) -> std::sync::mpsc::Sender<()> {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        thread.lock().unwrap_or_else(PoisonError::into_inner).gate_for_tests(name)
+    }
+
+    /// Sets or clears the flag `name` of `__test.flag(name)` on the thread of the write slot `slot` only.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    pub fn set_write_flag_for_tests(&self, slot: usize, name: &str, on: bool) {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        thread.lock().unwrap_or_else(PoisonError::into_inner).set_flag_for_tests(name, on);
+    }
+
+    /// The loads of the bundle on the thread of the write slot `slot`: its first load and each new load of its runtime.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn write_loads_for_tests(&self, slot: usize) -> u64 {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        control.loads.load(Ordering::SeqCst)
+    }
+
+    /// The write slots that no session holds and whose runtime is not settled: a call still runs on it, or its new
+    /// load runs. Such a slot takes no new session.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn settling_write_for_tests(&self) -> usize {
+        self.shared.queue.settling_for_tests()
+    }
+
     /// Ends the limit of each call whose limit started before now.
     #[cfg(feature = "test-support")]
     pub fn end_limits_for_tests(&self) {
@@ -1736,9 +1782,10 @@ impl Pool {
         let shared = self.shared.clone();
         let grant = shared.queue.take_async(Kind::Server, shared.queue_limit, rest.min(shared.queue_wait), shared.timer.as_ref()).await?;
         match grant {
-            Grant::Live { .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
-            // A panic of the start is `Busy`, as a start that failed.
-            Grant::Dead { .. } => {
+            Grant::Live { prepare: false, .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
+            // The start of a new thread, or a new load of a runtime whose last load failed. A panic of it is `Busy`, as
+            // a load that failed.
+            Grant::Live { prepare: true, .. } | Grant::Dead { .. } => {
                 ferrobase_log::spawn_blocking(move || Pool::lease_of(&shared, grant, Kind::Server)).await.map_err(|_| Busy)?.map(Some)
             }
         }
@@ -1784,11 +1831,22 @@ impl Pool {
         Pool::lease_of(shared, grant, kind)
     }
 
-    /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first: a load of the
-    /// bundle, which blocks.
+    /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first, and a slot whose
+    /// last load failed loads its runtime again first: a load of the bundle, which blocks. So no load is left for the
+    /// writer or for a hook limit.
     fn lease_of(shared: &Arc<Shared>, grant: Grant, kind: Kind) -> Result<Lease, Busy> {
         let (slot, thread, generation) = match grant {
-            Grant::Live { slot, thread, generation } => (slot, thread, generation),
+            Grant::Live { slot, thread, generation, prepare } => {
+                if prepare && let Err(gone) = Pool::prepare(shared, &thread) {
+                    // A thread that ended makes the slot dead: the next take starts a new thread.
+                    if let Some(ended) = shared.queue.give_back(slot, kind, gone) {
+                        crate::shared::drop_later(shared, ended);
+                    }
+                    shared.release(&generation);
+                    return Err(Busy);
+                }
+                (slot, thread, generation)
+            }
             Grant::Dead { slot, generation } => match shared.restart(&generation) {
                 Ok(thread) => match shared.queue.install(slot, thread) {
                     Ok(thread) => {
@@ -1821,6 +1879,28 @@ impl Pool {
             },
         };
         Ok(Lease::new(shared.clone(), slot, kind, thread, generation))
+    }
+
+    /// Loads the write runtime of the thread `thread` again (`Message::Prepare`), for the take of a slot whose last load
+    /// failed. The wait has the end of the wait for a first load: the wall backstop of the load limit plus
+    /// [`crate::THREAD_GRACE`]; past it the watchdog takes the thread out. `Err(true)`: the thread ended; `Err(false)`: the load
+    /// failed or did not answer in the wait.
+    fn prepare(shared: &Shared, thread: &Weak<Mutex<RuntimeThread>>) -> Result<(), bool> {
+        let asked = match thread.upgrade() {
+            Some(thread) => thread.lock().unwrap_or_else(PoisonError::into_inner).prepare(),
+            None => return Err(true),
+        };
+        let Ok(answer) = asked else { return Err(true) };
+        let wait = crate::engine::load_backstop(shared.runtime.load_limit).and_then(|backstop| backstop.checked_add(crate::THREAD_GRACE));
+        let ready = match wait {
+            Some(wait) => answer.recv_timeout(wait).map_err(|error| error == std::sync::mpsc::RecvTimeoutError::Disconnected),
+            None => answer.recv().map_err(|_| true),
+        };
+        match ready {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(false),
+            Err(gone) => Err(gone),
+        }
     }
 
     /// The settings that the pool started with: its sizes and its limits.
@@ -1874,9 +1954,12 @@ impl Pool {
         let Some(thread) = self.shared.queue.thread(slot) else {
             panic!("the slot {slot} has no thread");
         };
-        let thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
-        let ended = thread.ended_for_tests();
-        let _ = thread.panic_in_host_for_tests();
+        let guard = thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = guard.ended_for_tests();
+        let _ = guard.panic_in_host_for_tests();
+        // The end of the thread settles it, and its wake takes the lock of the queue, which holds a thread lock in its
+        // reads: the wait for the end holds no thread lock (the lock order is the queue, then the thread).
+        drop(guard);
         if let Some(ended) = ended {
             assert!(
                 matches!(ended.recv_timeout(Duration::from_secs(60)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
