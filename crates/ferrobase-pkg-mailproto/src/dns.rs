@@ -77,8 +77,9 @@ pub struct TlsaAnswer {
 
 /// The DNS lookups of the package. An `Ok` answer has 1 to [`MAX_RECORDS`] records; no record is [`DnsError::NoRecords`].
 ///
-/// A name is ASCII: an internationalized name is given in its punycode form (`xn--…`). A name that is not ASCII gives
-/// `Failed("bad_name")`.
+/// A name is ASCII: an internationalized name is given in its punycode form (`xn--…`). A name that is not ASCII, an
+/// empty name, a label of more than 63 octets and a name of more than 255 octets give `Failed("bad_name")` with no
+/// query ([`is_lookup_name`]).
 ///
 /// With DANE on, `Failed("dns_dnssec_bogus")` and `Failed("dns_nsec")` of a TLSA lookup are indeterminate: the delivery
 /// is deferred (RFC 7672, section 2.2). Only [`DnsError::NxDomain`] and [`DnsError::NoRecords`] mean "no DANE".
@@ -178,6 +179,12 @@ impl HickoryDns {
             Err(_) => Err(DnsError::Timeout),
         }
     }
+}
+
+/// True when a [`Dns`] lookup of `name` sends a query: false for each name that gives `Failed("bad_name")`.
+#[must_use]
+pub fn is_lookup_name(name: &str) -> bool {
+    absolute(name).is_ok()
 }
 
 /// The absolute name of a query: the search domains of the system configuration are never added.
@@ -343,6 +350,22 @@ mod tests {
         }
     }
 
+    /// The names that `HickoryDns` refuses with no query: an empty name, a name that is not ASCII, a label of 64
+    /// octets, and a name of more than 255 octets. The twins: a label of 63 octets, a name of 253 octets, and
+    /// underscore labels (`_dmarc`, `_domainkey`) are looked up.
+    #[test]
+    fn a_name_that_cannot_exist_is_not_looked_up() {
+        let label63 = "a".repeat(63);
+        let long = format!("{label63}.{label63}.{label63}.{}.test", "b".repeat(56));
+        assert_eq!(long.len(), 253);
+        for name in ["", "é.test", &format!("{}.test", "a".repeat(64)), &format!("c.{long}"), &format!("cc.{long}")] {
+            assert!(!is_lookup_name(name), "{name}");
+        }
+        for name in [&format!("{label63}.test"), long.as_str(), "_dmarc.a.test", "s1._domainkey.a.test."] {
+            assert!(is_lookup_name(name), "{name}");
+        }
+    }
+
     fn name(text: &str) -> Name {
         Name::from_ascii(text).expect("a name")
     }
@@ -394,7 +417,9 @@ mod fake {
 
     use serde_json::Value;
 
-    use super::{Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, all_or_refused, answer_name, capped, normal_name};
+    use super::{
+        Dns, DnsError, DnsFuture, MxRecord, TlsaAnswer, TlsaRecord, all_or_refused, answer_name, capped, is_lookup_name, normal_name,
+    };
 
     /// One answer of the table.
     #[derive(Debug, Clone)]
@@ -465,7 +490,9 @@ mod fake {
         /// The answer of `name` for `kind`, and the query in the list.
         fn answer(&self, kind: &'static str, name: String) -> Result<Answer, DnsError> {
             self.queries.lock().unwrap_or_else(PoisonError::into_inner).push((kind.to_string(), name.clone()));
-            if !name.is_ascii() {
+            // The refusal of `HickoryDns`: a name that is not ASCII, empty, with a label over 63 octets or over 255
+            // octets.
+            if kind != "ptr" && !is_lookup_name(&name) {
                 return Err(DnsError::Failed("bad_name".to_string()));
             }
             if let Some(error) = self.fails.get(&name) {

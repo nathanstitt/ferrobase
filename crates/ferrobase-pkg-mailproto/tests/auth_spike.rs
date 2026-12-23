@@ -10,15 +10,15 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferrobase_pkg_mailproto::auth_results::{AuthCheck, DnsBridge, MAX_ARC_KEYS, PrepareCount};
+use ferrobase_pkg_mailproto::auth_results::{AuthCheck, DnsBridge, MAX_ARC_KEYS, MAX_LOOKUPS, PrepareCount};
 use ferrobase_pkg_mailproto::dns::FakeDns;
 use mail_auth::arc::ArcSealer;
 use mail_auth::crypto::{Ed25519Key, RsaKey, Sha256, SigningKey};
 use mail_auth::dkim::DkimSigner;
+use mail_auth::dmarc::Policy;
 use mail_auth::dmarc::verify::DmarcParameters;
 use mail_auth::headers::HeaderWriter;
 use mail_auth::hickory_resolver::proto::op::ResponseCode;
-use mail_auth::spf::verify::SpfParameters;
 use mail_auth::{ArcOutput, AuthenticatedMessage, AuthenticationResults, DkimResult, DmarcResult, Error, IprevResult, SpfResult};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -62,6 +62,21 @@ fn ed25519() -> Ed25519Key {
 fn signature(key: impl SigningKey<Hasher = Sha256>, selector: &str) -> String {
     let signed = DkimSigner::from_key(key).domain("a.test").selector(selector).headers(SIGNED).sign(BODY.as_bytes());
     signed.expect("a signature").to_header()
+}
+
+/// The `DKIM-Signature` field of `body`, by `domain` with the `rsa2048` key and `selector`, with `atps=` when given.
+fn signature_by(domain: &str, selector: &str, atps: Option<&str>, body: &str) -> String {
+    let signer = DkimSigner::from_key(rsa("rsa2048")).domain(domain).selector(selector).headers(SIGNED);
+    let signer = match atps {
+        Some(atps) => signer.atps(atps),
+        None => signer,
+    };
+    signer.sign(body.as_bytes()).expect("a signature").to_header()
+}
+
+/// `BODY` with the `From` address `from` in place of `ann@a.test`.
+fn body_from(from: &str) -> String {
+    BODY.replacen("ann@a.test", from, 1)
 }
 
 /// `BODY` signed by `a.test` with `key` and `selector`.
@@ -119,6 +134,8 @@ struct Checked {
     arc: DkimResult,
     dmarc_dkim: DmarcResult,
     dmarc_spf: DmarcResult,
+    /// The DMARC policy that applies to the `From` domain.
+    policy: Policy,
     iprev: IprevResult,
     /// The reads of the checks that the caches did not hold.
     misses: usize,
@@ -136,15 +153,20 @@ impl Checked {
 /// Prepares the bridge for `raw` from `table` and runs each check of `mail-auth` (MAIL FROM `ann@a.test`, HELO
 /// `mx.a.test`, from the client 192.0.2.1).
 async fn check(table: &Value, raw: &[u8], client: IpAddr, mail_from: &str) -> Checked {
+    check_at(table, raw, client, HELO, mail_from, FROM_DOMAIN).await
+}
+
+/// [`check`] with the HELO name `helo` and the `From` domain `from_domain`.
+async fn check_at(table: &Value, raw: &[u8], client: IpAddr, helo: &str, mail_from: &str, from_domain: &str) -> Checked {
     let dns = Arc::new(FakeDns::from_json(table).expect("the table"));
     let mut bridge = DnsBridge::new(Arc::<FakeDns>::clone(&dns)).expect("a bridge");
-    let count = bridge.prepare(client, HELO, mail_from, FROM_DOMAIN, raw).await;
+    let count = bridge.prepare(client, helo, mail_from, from_domain, raw).await;
     let message = AuthenticatedMessage::parse(raw).expect("a message");
     let auth = bridge.resolver();
-    let spf = auth.verify_spf(bridge.parameters(AuthCheck::Spf, SpfParameters::mail_from(client, HELO, "", mail_from))).await;
+    let spf = auth.verify_spf(bridge.spf_parameters(client, helo, mail_from)).await;
     let dkim = auth.verify_dkim(bridge.parameters(AuthCheck::Dkim, &message)).await;
     let arc = auth.verify_arc(bridge.parameters(AuthCheck::Arc, &message)).await;
-    let mail_from_domain = mail_from.rsplit_once('@').map_or(HELO, |(_, domain)| domain);
+    let mail_from_domain = mail_from.rsplit_once('@').map_or(helo, |(_, domain)| domain);
     let dmarc = auth.verify_dmarc(bridge.parameters(AuthCheck::Dmarc, DmarcParameters::new(&message, &dkim, mail_from_domain, &spf))).await;
     let iprev = auth.verify_iprev(bridge.parameters(AuthCheck::Iprev, client)).await;
     Checked {
@@ -157,6 +179,7 @@ async fn check(table: &Value, raw: &[u8], client: IpAddr, mail_from: &str) -> Ch
         arc: arc.result().clone(),
         dmarc_dkim: dmarc.dkim_result().clone(),
         dmarc_spf: dmarc.spf_result().clone(),
+        policy: dmarc.policy(),
         iprev: iprev.result().clone(),
         misses: bridge.misses(),
         queries: dns.queries(),
@@ -416,4 +439,164 @@ async fn each_check_reads_its_own_record_kind() {
     assert_eq!(checked.dkim(), &DkimResult::Pass, "{checked:?}");
     assert_eq!(checked.dmarc_dkim, DmarcResult::Pass, "{checked:?}");
     assert_eq!(checked.misses, 0, "{checked:?}");
+}
+
+/// C1 (a name that cannot exist): a DKIM signature of `a.test` with a selector of 64 octets. `HickoryDns` (and the
+/// fake) refuse the key name, and `mail-auth` itself gives `Error::Parse` for it: DKIM is `permerror`, and the DMARC
+/// DKIM result is not `temperror`. From 203.0.113.5 SPF fails, so DMARC fails with `p=reject`.
+#[tokio::test]
+async fn a_key_name_that_cannot_exist_is_permerror() {
+    let selector = "s".repeat(64);
+    let raw = format!("{}{BODY}", signature_by("a.test", &selector, None, BODY));
+    let client: IpAddr = "203.0.113.5".parse().expect("an address");
+    let checked = check(&table(), raw.as_bytes(), client, MAIL_FROM).await;
+    assert_eq!(checked.dkim(), &DkimResult::PermError(Error::Parse), "{checked:?}");
+    assert_eq!(checked.dmarc_dkim, DmarcResult::None, "not temperror: {checked:?}");
+    assert_eq!(checked.dmarc_spf, DmarcResult::None, "{checked:?}");
+    assert_eq!(checked.policy, Policy::Reject, "{checked:?}");
+    assert_eq!(checked.misses, 0, "{checked:?}");
+    assert!(txt_queries(&checked.queries, "._domainkey.a.test").is_empty(), "no query: {:?}", checked.queries);
+}
+
+/// C1: a `From` domain of 250 octets under `a.test` (`p=reject`). `_dmarc.<domain>` is longer than a DNS name can be,
+/// so `mail-auth` gives `Error::Parse` at the first name of the tree walk: DMARC is `permerror`, never `temperror`.
+/// The twin: a `From` domain of 240 octets has a valid `_dmarc` name, and DMARC passes with the DKIM key of `a.test`.
+#[tokio::test]
+async fn a_dmarc_name_that_cannot_exist_is_permerror() {
+    let label = "l".repeat(63);
+    for (size, expected) in [(250, DmarcResult::PermError(Error::Parse)), (240, DmarcResult::Pass)] {
+        let middle = "m".repeat(size - 3 * 64 - "a.test".len() - 1);
+        let from_domain = format!("{label}.{label}.{label}.{middle}.a.test");
+        assert_eq!(from_domain.len(), size);
+        let body = body_from(&format!("ann@{from_domain}"));
+        let raw = format!("{}{body}", signature_by("a.test", "sel", None, &body));
+        let checked = check_at(&table(), raw.as_bytes(), client(), HELO, MAIL_FROM, &from_domain).await;
+        assert_eq!(checked.dkim(), &DkimResult::Pass, "{size}: {checked:?}");
+        assert_eq!(checked.dmarc_dkim, expected, "{size}: {checked:?}");
+        assert_eq!(checked.misses, 0, "{size}: {checked:?}");
+    }
+}
+
+/// I2 (ATPS, RFC 6541): a third-party signature of `third.test` with `atps=a.test` (the `From` domain). With the ATPS
+/// record of `a.test`, DKIM passes. The twin: with no ATPS record, DKIM is `permerror` (no record), not `temperror`.
+#[tokio::test]
+async fn an_atps_signature_reads_its_record() {
+    let raw = format!("{}{BODY}", signature_by("third.test", "s", Some("a.test"), BODY));
+    let mut table = table();
+    table["txt"]["s._domainkey.third.test"] = json!([rsa_record("rsa2048")]);
+    let without = table.clone();
+    table["txt"]["third.test._atps.a.test"] = json!(["v=ATPS1;"]);
+    let checked = check(&table, raw.as_bytes(), client(), MAIL_FROM).await;
+    assert_eq!(checked.dkim(), &DkimResult::Pass, "{checked:?}");
+    assert_eq!(checked.misses, 0, "{checked:?}");
+    let checked = check(&without, raw.as_bytes(), client(), MAIL_FROM).await;
+    assert_eq!(checked.dkim(), &DkimResult::PermError(not_found(ResponseCode::NXDomain)), "the twin: {checked:?}");
+    assert_eq!(checked.misses, 0, "the twin: {checked:?}");
+}
+
+/// The DNS of a hostile sender `evil.test` in `table`, and its message: 16 signatures of the domains `h<n>.evil.test`,
+/// each with a key, and the SPF records of `helo.evil.test` and `mf.evil.test`, each with 10 `mx` terms of 12 hosts
+/// (an `include` chain for `mf.evil.test`).
+fn hostile(table: &mut Value) -> String {
+    let mut raw = String::new();
+    for n in 0..16 {
+        table["txt"][format!("s._domainkey.h{n}.evil.test")] = json!([rsa_record("rsa2048")]);
+        raw.push_str(&signature_by(&format!("h{n}.evil.test"), "s", None, BODY));
+    }
+    table["mx"] = json!({});
+    for prefix in ["hm", "fm"] {
+        for n in 0..10 {
+            let hosts: Vec<Value> = (0..12).map(|host| json!([10, format!("x{host}.{prefix}{n}.evil.test")])).collect();
+            table["mx"][format!("{prefix}{n}.evil.test")] = Value::Array(hosts);
+        }
+    }
+    let mx = |prefix: &str, from: usize, to: usize| (from..to).map(|n| format!("mx:{prefix}{n}.evil.test")).collect::<Vec<_>>().join(" ");
+    table["txt"]["helo.evil.test"] = json!([format!("v=spf1 {} -all", mx("hm", 0, 10))]);
+    table["txt"]["mf.evil.test"] = json!(["v=spf1 include:i1.evil.test -all"]);
+    table["txt"]["i1.evil.test"] = json!([format!("v=spf1 include:i2.evil.test {} -all", mx("fm", 0, 4))]);
+    table["txt"]["i2.evil.test"] = json!([format!("v=spf1 {} -all", mx("fm", 4, 10))]);
+    raw.push_str(BODY);
+    raw
+}
+
+/// I1 (the limit of the lookups): the hostile message of [`hostile`] from `a.test`. The bridge sends at most
+/// [`MAX_LOOKUPS`] lookups and does no DMARC tree walk for a signing domain that cannot align with `a.test`. The DMARC
+/// result of `a.test` is its real result: the DKIM passes do not align (`fail`), and SPF of `mf.evil.test` does not
+/// align (`none`). Neither is `temperror`, and the policy is `p=reject`.
+#[tokio::test]
+async fn a_hostile_message_has_a_lookup_limit() {
+    let mut table = table();
+    let raw = hostile(&mut table);
+    let checked = check_at(&table, raw.as_bytes(), client(), "helo.evil.test", "x@mf.evil.test", FROM_DOMAIN).await;
+    assert!(checked.count.lookups <= MAX_LOOKUPS, "{} lookups", checked.count.lookups);
+    assert!(checked.count.over_limit > 0, "the limit is reached: {:?}", checked.count);
+    assert_eq!(checked.dmarc_dkim, DmarcResult::Fail(Error::NotAligned), "{:?}", checked.dmarc_dkim);
+    assert_eq!(checked.dmarc_spf, DmarcResult::None, "{:?}", checked.dmarc_spf);
+    assert_eq!(checked.policy, Policy::Reject);
+    let evil = txt_queries(&checked.queries, ".evil.test");
+    assert!(!evil.is_empty(), "the keys are looked up");
+    assert!(evil.iter().all(|name| !name.starts_with("_dmarc.")), "no walk for a domain that cannot align: {evil:?}");
+    assert!(txt_queries(&checked.queries, "_dmarc.a.test").contains("_dmarc.a.test"), "the From domain is walked");
+}
+
+/// I1 (the order of the lookups): the hostile signatures and HELO name of [`hostile`], with the MAIL FROM `ann@a.test`.
+/// The lookups of `a.test` (DMARC, SPF) are sent before the lookups that the sender chooses, so the limit does not
+/// cut them: the DMARC SPF result of `a.test` passes, never `temperror`.
+#[tokio::test]
+async fn the_lookups_of_the_from_domain_come_first() {
+    let mut table = table();
+    let raw = hostile(&mut table);
+    let checked = check_at(&table, raw.as_bytes(), client(), "helo.evil.test", MAIL_FROM, FROM_DOMAIN).await;
+    assert!(checked.count.lookups <= MAX_LOOKUPS, "{} lookups", checked.count.lookups);
+    assert!(checked.count.over_limit > 0, "the limit is reached: {:?}", checked.count);
+    assert_eq!(checked.dmarc_spf, DmarcResult::Pass, "{checked:?}");
+}
+
+/// I3 (the branches of the SPF walk): `ptr`, `%{p}`, an IPv6 client, an IPv4-mapped client, `mx` with 11 hosts, an
+/// `include` in an `include`, and a `redirect` in an included record. Each result is that of `mail-auth`, and no read
+/// misses the caches.
+#[tokio::test]
+async fn the_spf_walk_follows_each_branch() {
+    let mut table = table();
+    let txt = [
+        ("ptr.test", "v=spf1 ptr:a.test -all"),
+        ("p.test", "v=spf1 exists:%{p}.ok.test -all"),
+        ("v6.test", "v=spf1 a:h6.v6.test mx -all"),
+        ("mx11.test", "v=spf1 mx -all"),
+        ("n1.test", "v=spf1 include:n2.test -all"),
+        ("n2.test", "v=spf1 include:n3.test -all"),
+        ("n3.test", "v=spf1 ip4:198.51.100.21 -all"),
+        ("r1.test", "v=spf1 include:r2.test -all"),
+        ("r2.test", "v=spf1 redirect=r3.test"),
+        ("r3.test", "v=spf1 ip4:198.51.100.22 -all"),
+    ];
+    for (name, record) in txt {
+        table["txt"][name] = json!([record]);
+    }
+    table["a"]["mx.a.test.ok.test"] = json!(["127.0.0.2"]);
+    table["aaaa"] = json!({ "h6.v6.test": ["2001:db8::7"] });
+    let hosts: Vec<Value> = (0..11).map(|host| json!([10, format!("h{host}.mx11.test")])).collect();
+    table["mx"] = json!({ "mx11.test": hosts });
+    table["a"]["h3.mx11.test"] = json!(["198.51.100.33"]);
+    let raw = BODY.as_bytes();
+    for (address, domain, expected) in [
+        ("192.0.2.1", "ptr.test", SpfResult::Pass),
+        ("203.0.113.9", "ptr.test", SpfResult::Fail),
+        ("192.0.2.1", "p.test", SpfResult::Pass),
+        ("203.0.113.9", "p.test", SpfResult::Fail),
+        ("2001:db8::7", "v6.test", SpfResult::Pass),
+        ("2001:db8::99", "v6.test", SpfResult::Fail),
+        ("::ffff:192.0.2.1", "a.test", SpfResult::Pass),
+        ("198.51.100.33", "mx11.test", SpfResult::Pass),
+        ("198.51.100.34", "mx11.test", SpfResult::PermError),
+        ("198.51.100.21", "n1.test", SpfResult::Pass),
+        ("198.51.100.29", "n1.test", SpfResult::Fail),
+        ("198.51.100.22", "r1.test", SpfResult::Pass),
+        ("198.51.100.23", "r1.test", SpfResult::Fail),
+    ] {
+        let ip: IpAddr = address.parse().expect("an address");
+        let checked = check(&table, raw, ip, &format!("ann@{domain}")).await;
+        assert_eq!(checked.spf, expected, "{address} {domain}: {checked:?}");
+        assert_eq!(checked.misses, 0, "{address} {domain}: {checked:?}");
+    }
 }

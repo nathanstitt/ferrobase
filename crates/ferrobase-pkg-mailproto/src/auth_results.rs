@@ -6,18 +6,26 @@
 //! [`MessageCache`] of one message: one for SPF and iprev, one for the DKIM and ARC keys, one for DMARC (a name can hold
 //! a record of each kind). Each check gets its caches from [`DnsBridge::parameters`]. The resolver of `mail-auth` has
 //! no name server, no hosts file and no search domain, so a lookup that the caches do not hold opens no socket: it
-//! fails as `DnsError::Resolver("no connections available")`, which each check reads as `temperror` (plan B1).
+//! fails as `DnsError::Resolver("no connections available")`, which each check reads as `temperror` (plan B1). The
+//! one exception: `hickory-resolver` answers the special-use names (`localhost.`, `*.localhost.`, `127.in-addr.arpa`,
+//! `::1`, `.invalid`, `.onion`) itself, with no network, so an A, AAAA or PTR miss of such a name gets that answer
+//! (a loopback address or NXDOMAIN) in place of the resolver error.
 //!
 //! The walk of [`DnsBridge::prepare`] follows the logic of `mail-auth` 0.17.3: the SPF terms of RFC 7208 (at most 10
-//! lookups, section 4.6.4; at most 10 MX hosts), the `<s>._domainkey.<d>` keys of DKIM and ARC, the DMARC tree walk
-//! (`_dmarc.<name>` for each name from the domain up to its last label, at most 8), the PTR names of the client and
-//! their addresses. A lookup that the walk does not do is a cache miss, which gives `temperror`, never `pass`.
+//! lookups, section 4.6.4; at most 10 MX hosts), the `<s>._domainkey.<d>` keys of DKIM and ARC and the ATPS record
+//! of a third-party signature, the DMARC tree walk (`_dmarc.<name>` for each name from the domain up to its last label,
+//! at most 8) of the From domain and of each identity that can align with it, the PTR names of the client and their
+//! addresses. A lookup that the walk does not do is a cache miss, which gives `temperror`. A `temperror` is not a safe
+//! result: the DMARC action does not follow it (security C41), so the walk must give each check every answer it
+//! reads.
 //!
 //! The map of a [`Dns`] answer (ruling 2): `Ok` is the record; `NxDomain` and `NoRecords` are a negative answer (no
 //! record); `Timeout` and each `Failed(_)` are a lookup failure, which gives `temperror` for SPF, DKIM, DMARC and iprev.
 //! A TXT failure is in the cache as `DnsError::Resolver(<code>)`. The other caches of `mail-auth` hold only a record or
 //! a negative answer, so an A, AAAA, MX or PTR failure stays out of the cache: the check asks the resolver with no name
-//! server, and that is the `temperror`.
+//! server, and that is the `temperror`. A name that cannot exist (a label over 63 octets, a name over 255 octets) is
+//! not looked up: a TXT name is `Error::Parse` in the cache, and another name stays out of the cache, where the parse
+//! of `mail-auth` gives `Error::Parse`. That is `permerror`, the result of `mail-auth` itself.
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -27,23 +35,37 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use mail_auth::dkim::{DomainKey, VerifySignature};
-use mail_auth::dmarc::DmarcRecord;
+use data_encoding::BASE32_NOPAD;
+use mail_auth::dkim::{AtpsRecord, DomainKey, Signature, VerifySignature};
+use mail_auth::dmarc::{DmarcRecord, Psd};
 use mail_auth::dns::{ToFqdn, TxtRecordParser};
 use mail_auth::hickory_resolver::config::{ResolveHosts, ResolverConfig, ResolverOpts};
 use mail_auth::hickory_resolver::proto::op::ResponseCode;
+use mail_auth::hickory_resolver::proto::rr::Name;
+use mail_auth::spf::verify::SpfParameters;
 use mail_auth::spf::{Mechanism, SpfRecord, Variables};
 use mail_auth::{
     AuthenticatedMessage, DnsCache, DnssecStatus, Error, MessageAuthenticator, Mx, Negative, Parameters, RecordSet, ResolverCache,
     TxtRecord,
 };
 
-use crate::dns::{Dns, DnsError};
+use crate::dns::{Dns, DnsError, is_lookup_name};
 
 /// The most `_domainkey` names of the ARC sets of one message that the bridge looks up (a chain of 50 sets has 51
 /// names). Each later name is a negative answer with the code `Refused` (no lookup): the ARC check is `permerror`,
 /// never `temperror`. The DKIM keys need no limit of their own: the parse of `mail-auth` keeps at most 16 signatures.
 pub const MAX_ARC_KEYS: usize = 10;
+
+/// The most [`Dns`] lookups of one message. [`DnsBridge::prepare`] sends first the lookups whose records the sender
+/// does not choose: the DMARC tree walk and the `np` A lookup of the From domain, then the keys (and ATPS records) of
+/// the DKIM signatures that can align with the From domain and their DMARC walks, then the walk and the SPF check of a
+/// MAIL FROM domain that can align. Then it sends the lookups that the sender chooses: the other keys, the ARC keys,
+/// SPF of a MAIL FROM domain that cannot align, SPF of the HELO name, and iprev. After the limit, each lookup is not
+/// sent and stays out of the caches, so its check is `temperror`; the DMARC result of the From domain does not read
+/// these lookups. A hostile message (16 signatures, two SPF records of 10 `mx` terms with 10 hosts each) needs about
+/// 250 lookups. Cost: a From domain whose own records need more than this limit (more than 10 lookups of 10 hosts in
+/// its SPF record) can get `temperror`.
+pub const MAX_LOOKUPS: usize = 100;
 
 /// The most lookups of one SPF check (RFC 7208, section 4.6.4), as `mail-auth` counts them.
 const SPF_LOOKUPS: u32 = 10;
@@ -64,6 +86,8 @@ pub struct PrepareCount {
     pub lookups: usize,
     /// The lookups that failed (`Timeout` or `Failed(_)`); a negative answer is not a failure.
     pub failures: usize,
+    /// The lookups not sent because the message reached [`MAX_LOOKUPS`].
+    pub over_limit: usize,
 }
 
 /// One cache of `mail-auth`, filled only by [`DnsBridge`]. The checks read it; they do not write it.
@@ -194,11 +218,33 @@ enum Target {
 }
 
 impl Target {
+    /// The kind of a TXT record of these caches, but for the ATPS record of a key ([`Kind::Atps`]).
+    fn kind(self) -> Kind {
+        match self {
+            Target::Spf => Kind::Spf,
+            Target::Keys => Kind::Key,
+            Target::Dmarc => Kind::Dmarc,
+        }
+    }
+}
+
+/// The kind of a parsed TXT record, as the check of `mail-auth` reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Spf,
+    Key,
+    Dmarc,
+    /// The ATPS record of a third-party DKIM signature (RFC 6541), in the caches of the keys: the DKIM check reads it.
+    Atps,
+}
+
+impl Kind {
     fn parse(self, records: &[Vec<u8>]) -> TxtRecord {
         match self {
-            Target::Spf => TxtRecord::from(SpfRecord::parse_records(records)),
-            Target::Keys => TxtRecord::from(DomainKey::parse_records(records)),
-            Target::Dmarc => TxtRecord::from(DmarcRecord::parse_records(records)),
+            Kind::Spf => TxtRecord::from(SpfRecord::parse_records(records)),
+            Kind::Key => TxtRecord::from(DomainKey::parse_records(records)),
+            Kind::Dmarc => TxtRecord::from(DmarcRecord::parse_records(records)),
+            Kind::Atps => TxtRecord::from(AtpsRecord::parse_records(records)),
         }
     }
 }
@@ -266,44 +312,69 @@ impl DnsBridge {
     /// The lookups of SPF (RFC 7208 terms, at most 10), DKIM keys, DMARC (and the organizational domain), ARC keys and
     /// iprev, for one message. `from_domain` is the domain of `ParsedMessage::from_address` of the one parse (ruling
     /// 28); `_dmarc` is looked up for it. `helo` and `mail_from` are as SMTP gave them (`mail_from` empty for a null
-    /// sender). The SPF walk evaluates a macro with an empty host domain (`%{r}`) and the time of the walk (`%{t}`).
+    /// sender). The SPF walk evaluates a macro with an empty host domain (`%{r}`, use [`DnsBridge::spf_parameters`]) and
+    /// the time of the walk (`%{t}`).
     ///
-    /// The keys and the DMARC names are filled before the SPF terms. The counts are those of this call.
+    /// The order of the lookups and their limit are those of [`MAX_LOOKUPS`]. The counts are those of this call.
     pub async fn prepare(&mut self, client: IpAddr, helo: &str, mail_from: &str, from_domain: &str, raw: &[u8]) -> PrepareCount {
         let before = self.count;
-        let mut dmarc_domains = vec![a_label(from_domain)];
-        self.target = Target::Keys;
-        if let Some(message) = AuthenticatedMessage::parse(raw) {
-            for domain in self.fill_keys(&message).await {
-                dmarc_domains.push(domain);
-            }
-        }
-        self.target = Target::Dmarc;
+        let message = AuthenticatedMessage::parse(raw);
+        let from = a_label(from_domain);
         let mail_from_domain = mail_from.rsplit_once('@').map_or(helo, |(_, domain)| domain);
-        dmarc_domains.push(a_label(mail_from_domain));
-        dmarc_domains.push(a_label(helo));
-        let mut walked = HashSet::new();
-        for domain in dmarc_domains {
-            if walked.insert(domain.clone()) {
-                for name in dmarc_walk(&domain) {
-                    self.fill_txt(&name).await;
-                }
+        let spf_ip = spf_address(client);
+
+        // First the lookups of the From domain and of the identities that can align with it. The sender does not
+        // choose their records, so the limit cannot cut them to make the DMARC result `temperror`.
+        self.target = Target::Dmarc;
+        let author_org = self.walk_dmarc(&from).await.and_then(|walk| organizational_domain(&walk, &from));
+        // The policy of a domain that does not exist (`np`, DMARCbis): `mail-auth` asks the A records of the From domain.
+        self.fill_a(&from).await;
+        let aligns = |domain: &str| author_org.as_deref().is_some_and(|org| can_align(domain, &from, org));
+        let signatures: Vec<&Signature> =
+            message.iter().flat_map(AuthenticatedMessage::dkim_signatures).map(|signature| &signature.header).collect();
+        for signature in signatures.iter().filter(|signature| aligns(&a_label(&signature.d))) {
+            let key = self.fill_signature(signature).await;
+            // `mail-auth` reads the organizational domain of a DKIM domain only for a pass or a `temperror`.
+            let can_pass = matches!(key, TxtRecord::DomainKey(_) | TxtRecord::Error(Error::Dns(mail_auth::DnsError::Resolver(_))));
+            let domain = a_label(&signature.d);
+            if can_pass && domain != from {
+                self.target = Target::Dmarc;
+                self.walk_dmarc(&domain).await;
             }
         }
-        // The policy of a domain that does not exist (`np`, DMARCbis): `mail-auth` asks the A records of the From domain.
-        self.fill_a(&a_label(from_domain)).await;
+        let mail_from_aligns = aligns(&a_label(mail_from_domain));
+        if mail_from_aligns {
+            let domain = a_label(mail_from_domain);
+            if domain != from {
+                self.target = Target::Dmarc;
+                self.walk_dmarc(&domain).await;
+            }
+            self.target = Target::Spf;
+            self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
+        }
 
+        // Then the lookups that the sender chooses, until the limit.
+        for signature in signatures.iter().filter(|signature| !aligns(&a_label(&signature.d))) {
+            self.fill_signature(signature).await;
+        }
+        if let Some(message) = &message {
+            self.fill_arc_keys(message).await;
+        }
         self.target = Target::Spf;
+        if !mail_from_aligns {
+            self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
+        }
+        self.walk_spf(spf_ip, helo, "", helo).await;
         self.fill_ptr_names(client, client).await;
-        let spf_ip = spf_address(client);
         if spf_ip != client {
             self.fill_ptr_names(spf_ip, spf_ip).await;
         }
 
-        self.walk_spf(spf_ip, helo, "", helo).await;
-        self.walk_spf(spf_ip, mail_from_domain, mail_from, helo).await;
-
-        PrepareCount { lookups: self.count.lookups - before.lookups, failures: self.count.failures - before.failures }
+        PrepareCount {
+            lookups: self.count.lookups - before.lookups,
+            failures: self.count.failures - before.failures,
+            over_limit: self.count.over_limit - before.over_limit,
+        }
     }
 
     /// The `mail-auth` resolver that reads only the filled caches. Give each check [`DnsBridge::parameters`].
@@ -312,7 +383,21 @@ impl DnsBridge {
         &self.authenticator
     }
 
+    /// The input of the SPF check of the MAIL FROM identity (`SpfParameters::mail_from`), with the caches of SPF. The host
+    /// domain (`%{r}`) is empty, as in the walk of [`DnsBridge::prepare`]; give the same `client`, `helo` and
+    /// `mail_from` as to `prepare`.
+    #[must_use]
+    pub fn spf_parameters<'a>(
+        &'a self,
+        client: IpAddr,
+        helo: &'a str,
+        mail_from: &'a str,
+    ) -> Parameters<'a, SpfParameters<'a>, MessageCache> {
+        self.parameters(AuthCheck::Spf, SpfParameters::mail_from(client, helo, "", mail_from))
+    }
+
     /// The input of the check `check` of `mail-auth`, with the filled caches of that check.
+    #[must_use]
     pub fn parameters<T>(&self, check: AuthCheck, input: T) -> Parameters<'_, T, MessageCache> {
         let cache = match check {
             AuthCheck::Spf | AuthCheck::Iprev => &self.spf,
@@ -328,21 +413,33 @@ impl DnsBridge {
         self.spf.misses() + self.keys.misses() + self.dmarc.misses()
     }
 
-    /// The keys of the DKIM signatures (the parse of `mail-auth` keeps at most 16 signatures) and of the ARC sets (at
-    /// most [`MAX_ARC_KEYS`] names). Gives the `d=` domain of each DKIM signature, for the DMARC tree walk of its
-    /// alignment.
-    async fn fill_keys(&mut self, message: &AuthenticatedMessage<'_>) -> Vec<String> {
-        let mut dkim_domains = Vec::new();
-        for signature in message.dkim_signatures() {
-            self.fill_txt(&signature.header.domain_key()).await;
-            dkim_domains.push(a_label(signature.header.domain()));
+    /// The key of one DKIM signature (the parse of `mail-auth` keeps at most 16 signatures), and its ATPS record (RFC
+    /// 6541) when it has `atps=` and a key. Gives the key record.
+    async fn fill_signature(&mut self, signature: &Signature) -> TxtRecord {
+        self.target = Target::Keys;
+        let key = self.fill_txt(&signature.domain_key()).await;
+        if let (TxtRecord::DomainKey(_), Some(atps)) = (&key, &signature.atps) {
+            // The name of `mail-auth`: `d=`, or its hash in base32 (`atpsh=`), then `._atps.<atps>`.
+            let mut name = match &signature.atpsh {
+                Some(algorithm) => BASE32_NOPAD.encode(algorithm.hash(signature.d.as_bytes()).as_ref()),
+                None => signature.d.clone(),
+            };
+            name.push_str("._atps.");
+            name.push_str(atps);
+            name.push('.');
+            self.fill_txt_as(&name, Kind::Atps).await;
         }
+        key
+    }
 
+    /// The keys of the ARC sets (at most [`MAX_ARC_KEYS`] names).
+    async fn fill_arc_keys(&mut self, message: &AuthenticatedMessage<'_>) {
+        self.target = Target::Keys;
         let signatures = message.arc_message_signatures();
         let seals = message.arc_seals();
         if !(1..=ARC_SETS).contains(&signatures.len()) || seals.len() != signatures.len() {
             // `mail-auth` gives the ARC result of a broken chain with no lookup.
-            return dkim_domains;
+            return;
         }
         let names =
             signatures.last().map(|last| last.header.domain_key()).into_iter().chain(seals.iter().map(|seal| seal.header.domain_key()));
@@ -361,17 +458,60 @@ impl DnsBridge {
                 self.cache().txt.map.entry(key).or_insert_with(|| TxtRecord::Error(not_found(ResponseCode::Refused)));
             }
         }
-        dkim_domains
+    }
+
+    /// The DMARC tree walk of `domain` as `mail-auth` does it (into the DMARC caches): the records found, from the
+    /// longest name, or `None` when the walk stops at an error (the check then gives that error).
+    async fn walk_dmarc(&mut self, domain: &str) -> Option<Vec<(String, Arc<DmarcRecord>)>> {
+        self.target = Target::Dmarc;
+        let mut found = Vec::new();
+        for name in dmarc_walk(domain) {
+            match self.fill_txt(&format!("_dmarc.{name}.")).await {
+                TxtRecord::Dmarc(record) => {
+                    let stop = matches!(record.psd, Psd::Yes | Psd::No);
+                    found.push((name, record));
+                    if stop {
+                        break;
+                    }
+                }
+                TxtRecord::Error(Error::Dns(mail_auth::DnsError::RecordNotFound(_) | mail_auth::DnsError::InvalidRecordType)) => {}
+                _ => return None,
+            }
+        }
+        Some(found)
+    }
+
+    /// One more lookup, when the message has not reached [`MAX_LOOKUPS`].
+    fn take_lookup(&mut self) -> bool {
+        if self.count.lookups >= MAX_LOOKUPS {
+            self.count.over_limit += 1;
+            return false;
+        }
+        self.count.lookups += 1;
+        true
     }
 
     /// The TXT record of `name`, parsed as the kind of the target caches. A name of the caches keeps its record.
     async fn fill_txt(&mut self, name: &str) -> TxtRecord {
-        let kind = self.target;
+        let kind = self.target.kind();
+        self.fill_txt_as(name, kind).await
+    }
+
+    /// The TXT record of `name`, parsed as `kind`, in the target caches. A name of the caches keeps its record. A name
+    /// that cannot exist is `Error::Parse` with no lookup, the result of `mail-auth` itself. Over the limit, the name
+    /// stays out of the caches: the check reads the resolver with no name server (`temperror`).
+    async fn fill_txt_as(&mut self, name: &str, kind: Kind) -> TxtRecord {
         let key = fqdn(name);
         if let Some(record) = self.cache().txt.map.get(&key).cloned() {
             return record;
         }
-        self.count.lookups += 1;
+        if !can_exist(&key) {
+            self.cache().txt.map.insert(key, TxtRecord::Error(Error::Parse));
+            return TxtRecord::Error(Error::Parse);
+        }
+        if !self.take_lookup() {
+            return TxtRecord::Error(Error::Dns(mail_auth::DnsError::Resolver("over_limit".to_string())));
+        }
         let record = match self.dns.txt(&dns_name(&key)).await {
             Ok(texts) => kind.parse(&texts.into_iter().map(String::into_bytes).collect::<Vec<_>>()),
             Err(DnsError::NxDomain) => TxtRecord::Error(not_found(ResponseCode::NXDomain)),
@@ -400,7 +540,6 @@ impl DnsBridge {
     /// The answer of one A, AAAA, MX or PTR lookup, as `mail-auth` keeps it, or `None` for a failure (counted, and kept
     /// out of the cache).
     fn answer<T>(&mut self, lookup: Result<Vec<T>, DnsError>) -> Option<Answer<T>> {
-        self.count.lookups += 1;
         match lookup {
             Ok(records) => Some(Ok(RecordSet { records: Arc::from(records), dnssec_status: DnssecStatus::Indeterminate })),
             Err(DnsError::NxDomain) => Some(Err(Negative { code: ResponseCode::NXDomain })),
@@ -420,7 +559,12 @@ impl DnsBridge {
             self.cache().ipv4.map.insert(key, Err(Negative { code: ResponseCode::NoError }));
             return Vec::new();
         }
-        if !self.cache().ipv4.map.contains_key(&key) && !self.failed.contains(&FailedLookup::A(key.clone())) {
+        // A name that cannot exist stays out of the caches: `mail-auth` itself gives `Error::Parse` for it, with no query.
+        if can_exist(&key)
+            && !self.cache().ipv4.map.contains_key(&key)
+            && !self.failed.contains(&FailedLookup::A(key.clone()))
+            && self.take_lookup()
+        {
             let lookup = self.dns.a(&dns_name(&key)).await;
             match self.answer(lookup) {
                 Some(answer) => {
@@ -444,7 +588,11 @@ impl DnsBridge {
             self.cache().ipv6.map.insert(key, Err(Negative { code: ResponseCode::NoError }));
             return Vec::new();
         }
-        if !self.cache().ipv6.map.contains_key(&key) && !self.failed.contains(&FailedLookup::Aaaa(key.clone())) {
+        if can_exist(&key)
+            && !self.cache().ipv6.map.contains_key(&key)
+            && !self.failed.contains(&FailedLookup::Aaaa(key.clone()))
+            && self.take_lookup()
+        {
             let lookup = self.dns.aaaa(&dns_name(&key)).await;
             match self.answer(lookup) {
                 Some(answer) => {
@@ -473,7 +621,11 @@ impl DnsBridge {
     /// The MX hosts of `name`, as `mail-auth` keeps them: in the order of preference, each with a last dot.
     async fn fill_mx(&mut self, name: &str) -> Vec<Box<str>> {
         let key = fqdn(name);
-        if !self.cache().mx.map.contains_key(&key) && !self.failed.contains(&FailedLookup::Mx(key.clone())) {
+        if can_exist(&key)
+            && !self.cache().mx.map.contains_key(&key)
+            && !self.failed.contains(&FailedLookup::Mx(key.clone()))
+            && self.take_lookup()
+        {
             let lookup = self.dns.mx(&dns_name(&key)).await.map(group_mx);
             match self.answer(lookup) {
                 Some(answer) => {
@@ -492,7 +644,7 @@ impl DnsBridge {
 
     /// The PTR names of `ip`, each with a last dot, as `mail-auth` keeps them.
     async fn fill_ptr(&mut self, ip: IpAddr) -> Vec<Box<str>> {
-        if !self.cache().ptr.map.contains_key(&ip) && !self.failed.contains(&FailedLookup::Ptr(ip)) {
+        if !self.cache().ptr.map.contains_key(&ip) && !self.failed.contains(&FailedLookup::Ptr(ip)) && self.take_lookup() {
             let lookup = self
                 .dns
                 .ptr(ip)
@@ -711,8 +863,52 @@ fn group_mx(records: Vec<crate::dns::MxRecord>) -> Vec<Mx> {
     groups.into_iter().map(|(preference, exchanges)| Mx { exchanges: exchanges.into_boxed_slice(), preference }).collect()
 }
 
-/// The names of the DMARC tree walk of `domain` (DMARCbis, as `mail-auth` does it): `_dmarc.<domain>`, then the names
-/// with fewer labels, from at most 7 labels down to the last label. A domain of one label has no walk.
+/// True when `mail-auth` and [`Dns`] can both look up `key`. `mail-auth` gives `Error::Parse` (`permerror`) for a name
+/// that its parse refuses, and `Dns` refuses a name that is not ASCII, has a label over 63 octets or is over 255
+/// octets. A lookup failure would be `temperror`, which stops the DMARC action (C41), and the sender chooses the name.
+fn can_exist(key: &str) -> bool {
+    Name::from_str_relaxed(key).is_ok() && is_lookup_name(&dns_name(key))
+}
+
+/// True when the DMARC check of `mail-auth` can find `domain` aligned with the From domain `from`, whose
+/// organizational domain is `org` (`is_aligned`, relaxed or strict): only then does the check read the organizational
+/// domain of `domain`.
+fn can_align(domain: &str, from: &str, org: &str) -> bool {
+    domain == from || domain.strip_suffix(org).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+}
+
+/// The organizational domain of a DMARC tree walk from `start` (RFC 9989, section 4.10.2), as `mail-auth` selects it.
+/// `None` when the walk found no record: DMARC does not apply.
+fn organizational_domain(walk: &[(String, Arc<DmarcRecord>)], start: &str) -> Option<String> {
+    for (name, record) in walk {
+        match record.psd {
+            Psd::No => return Some(name.clone()),
+            Psd::Yes if name != start => {
+                let depth = name.split('.').filter(|label| !label.is_empty()).count() + 1;
+                let labels = start.split('.').filter(|label| !label.is_empty()).count();
+                return Some(drop_labels(start, labels.saturating_sub(depth)).to_string());
+            }
+            _ => {}
+        }
+    }
+    walk.last().map(|(name, _)| name.clone())
+}
+
+/// `domain` with its `n` first labels removed.
+fn drop_labels(domain: &str, n: usize) -> &str {
+    let mut suffix = domain;
+    for _ in 0..n {
+        match suffix.split_once('.') {
+            Some((_, rest)) => suffix = rest,
+            None => return "",
+        }
+    }
+    suffix
+}
+
+/// The domains of the DMARC tree walk of `domain` (DMARCbis, as `mail-auth` does it): `domain`, then the domains with
+/// fewer labels, from at most 7 labels down to the last label. Each name of the walk is `_dmarc.<domain>.`. A domain
+/// of one label has no walk.
 fn dmarc_walk(domain: &str) -> Vec<String> {
     let labels: Vec<&str> = domain.split('.').filter(|label| !label.is_empty()).collect();
     let total = labels.len();
@@ -723,7 +919,7 @@ fn dmarc_walk(domain: &str) -> Vec<String> {
     let mut count = total;
     while names.len() < DMARC_WALK {
         let start = total - count;
-        names.push(format!("_dmarc.{}.", labels.get(start..).unwrap_or_default().join(".")));
+        names.push(labels.get(start..).unwrap_or_default().join("."));
         if count == 1 {
             break;
         }
@@ -774,12 +970,44 @@ mod tests {
     /// The DMARC tree walk of `mail-auth`: each name from the domain up to its last label, and at most 8 names.
     #[test]
     fn the_dmarc_walk_has_the_names_of_mail_auth() {
-        assert_eq!(dmarc_walk("a.test"), vec!["_dmarc.a.test.", "_dmarc.test."]);
+        assert_eq!(dmarc_walk("a.test"), vec!["a.test", "test"]);
         assert_eq!(dmarc_walk("test"), Vec::<String>::new());
         let long = dmarc_walk("a.b.c.d.e.f.g.h.i.test");
-        assert_eq!(long.first().map(String::as_str), Some("_dmarc.a.b.c.d.e.f.g.h.i.test."));
-        assert_eq!(long.get(1).map(String::as_str), Some("_dmarc.d.e.f.g.h.i.test."), "then 7 labels");
-        assert_eq!(long.last().map(String::as_str), Some("_dmarc.test."));
+        assert_eq!(long.first().map(String::as_str), Some("a.b.c.d.e.f.g.h.i.test"));
+        assert_eq!(long.get(1).map(String::as_str), Some("d.e.f.g.h.i.test"), "then 7 labels");
+        assert_eq!(long.last().map(String::as_str), Some("test"));
         assert_eq!(long.len(), DMARC_WALK);
+    }
+
+    fn record(text: &str) -> Arc<DmarcRecord> {
+        Arc::new(DmarcRecord::parse(text.as_bytes()).expect("a DMARC record"))
+    }
+
+    /// The organizational domain and the alignment of `mail-auth`: the shortest name with a record, a `psd=n` name, or
+    /// one label below a `psd=y` name. A domain can align only when it ends with the organizational domain.
+    #[test]
+    fn the_organizational_domain_is_that_of_mail_auth() {
+        let start = "x.y.a.test";
+        let walk = vec![("y.a.test".to_string(), record("v=DMARC1; p=none")), ("a.test".to_string(), record("v=DMARC1; p=reject"))];
+        assert_eq!(organizational_domain(&walk, start).as_deref(), Some("a.test"));
+        let psd_no = vec![("y.a.test".to_string(), record("v=DMARC1; p=none; psd=n"))];
+        assert_eq!(organizational_domain(&psd_no, start).as_deref(), Some("y.a.test"));
+        let psd_yes = vec![("test".to_string(), record("v=DMARC1; p=reject; psd=y"))];
+        assert_eq!(organizational_domain(&psd_yes, start).as_deref(), Some("a.test"));
+        assert_eq!(organizational_domain(&[], start), None);
+        assert!(can_align("a.test", start, "a.test"));
+        assert!(can_align("m.a.test", start, "a.test"));
+        assert!(can_align(start, start, "x.y.a.test"));
+        assert!(!can_align("xa.test", start, "a.test"));
+        assert!(!can_align("evil.test", start, "a.test"));
+    }
+
+    /// A name that cannot exist (a label of 64 octets, a name over 255 octets) is not looked up; a valid name is.
+    #[test]
+    fn a_name_that_cannot_exist_is_not_a_lookup() {
+        assert!(!can_exist(&format!("{}._domainkey.a.test.", "s".repeat(64))));
+        assert!(!can_exist(&format!("_dmarc.{}.", vec!["l".repeat(63); 4].join("."))));
+        assert!(can_exist(&format!("{}._domainkey.a.test.", "s".repeat(63))));
+        assert!(can_exist("_dmarc.a.test."));
     }
 }
