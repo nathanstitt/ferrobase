@@ -117,7 +117,8 @@ test('a_page_of_another_site_frames_an_allowed_form_sizes_it_and_gets_the_submit
     const csp = answer.headers()['content-security-policy'] ?? ''
     expect(csp.split('; ').filter((part) => part.startsWith('frame-ancestors '))).toEqual([`frame-ancestors ${hostOrigin('embed.test')}`])
     expect(answer.headers()['x-frame-options']).toBeUndefined()
-    // F6: the refresh cookie is `SameSite=Strict`, so the frame of another site runs with no session.
+    // F6: the frame of another site runs with no session. This does not prove `SameSite=Strict`: a browser does not send
+    // a `Lax` cookie with a cross-site frame either. `csrf::refresh_cookie_attributes` pins `Strict`.
     expect((await answer.request().allHeaders()).cookie ?? '').not.toContain('__Host-fb_refresh=')
 
     const frame = host.frameLocator('iframe')

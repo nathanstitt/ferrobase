@@ -8,12 +8,16 @@ import { type LayoutChangeEvent, Pressable, StyleSheet, Text, TextInput, View } 
 // sent, not for a page that the frame opens after it.
 
 /**
- * The origin of the page that framed this one, from its referrer: a message goes to that origin only, never to `'*'`.
- * Null when the page is not in a frame or the host sent no referrer: then the page sends no message.
+ * The origin of the page that framed this one: a message goes to that origin only, never to `'*'`. The browser's
+ * `location.ancestorOrigins` comes first (Chromium and WebKit), then the referrer. Null when the page is not in a frame,
+ * or when neither is there: then the page sends no message. Firefox has no `ancestorOrigins`, so a host that sends no
+ * referrer gets no messages in Firefox.
  */
 function parentOrigin(): string | null {
     const parent = globalThis.parent
     if (parent === undefined || parent === globalThis.window) return null
+    const ancestor = globalThis.location?.ancestorOrigins?.[0]
+    if (ancestor !== undefined && ancestor !== 'null') return ancestor
     const referrer = globalThis.document?.referrer ?? ''
     if (referrer === '') return null
     try {
@@ -35,6 +39,8 @@ function useEmbedForm(token: string) {
     const onLayout = (event: LayoutChangeEvent) => {
         tellParent({ type: 'ferrobase-form-height', height: Math.ceil(event.nativeEvent.layout.height) })
     }
+    // The example only tells the host. A real form posts its answers to a public route that counts each caller with
+    // `kv.limit` (class R), because anyone on the host page can send it.
     const submit = () => {
         setSent(true)
         tellParent({ type: 'ferrobase-form-submitted', token })
